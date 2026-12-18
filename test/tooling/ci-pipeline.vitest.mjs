@@ -132,6 +132,12 @@ test('Split native results require real selected success and reject unapproved f
   assert.throws(() => requireSplitResults(result([passed, darwinSeatSkip], coreSeatFile), {
     project: coreProject, platform: 'linux',
   }), /Unqualified Split case/u)
+  // Browser enforces 0 skipped on Linux now that the Darwin mirror case is retired.
+  const browserFile = 'test/integration/split-process/browser/web-session-cooperation.vitest.ts'
+  const retiredDarwinBrowser = ['tui business process kill keeps the browser page and the durable session', 'skipped']
+  assert.throws(() => requireSplitResults(result([passed, retiredDarwinBrowser], browserFile), {
+    project: 'split-process-browser', platform: 'linux',
+  }), /Unqualified Split case/u)
   // A whole manual file is not a full Release run.
   assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file }))
   assert.doesNotThrow(() => requireSplitResults(result([passed, control]), { project, file, titles: [passed[0]] }))

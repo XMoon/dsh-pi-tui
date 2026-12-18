@@ -135,22 +135,17 @@ export interface ProcessManagedDaemonOptions {
 }
 
 export type ProcessHostScenario =
-  | 'long-turn' | 'job' | 'question' | 'approval-allow' | 'approval-reject'
-  | 'foreground-tool' | 'child' | 'unowned-job' | 'goal-round'
-  | 'plan-review' | 'team-board' | 'acp-po4a'
-  | 'native-skill' | 'command-cancel'
-  | 'shell-execution' | 'shell-sandbox' | 'shell-lifecycle'
+  | 'long-turn' | 'job' | 'question' | 'approval-allow'
+  | 'foreground-tool' | 'child'
+  | 'acp-po4a'
+  | 'shell-execution' | 'shell-sandbox'
   | 'client-file-upload' | 'host-command-attachments'
-  | 'model-defaults' | 'session-policy' | 'session-policy-replay'
-  | 'f7a-authorization' | 'f7b-credential-records' | 'account-composition'
-  | 'web-provider-settings' | 'web-workspace-changes'
-  | 'mcp-server-lifecycle' | 'mcp-server-config'
-  | 'skills-catalog'
-  | 'action-cards'
-  | 'acp-interaction' | 'acp-question'
-  | 'acp-content-input' | 'acp-content-output' | 'acp-stream'
+  | 'account-composition'
+  | 'web-workspace-changes'
+  | 'mcp-server-lifecycle'
+  | 'acp-interaction'
+  | 'acp-content-output'
   | 'acp-scoped-mcp-b1'
-  | 'acp-projection' | 'acp-command' | 'acp-session-config' | 'acp-system-prompt'
   | 'macos-cua'
 
 export type QualificationAcpControl =
@@ -163,26 +158,6 @@ export type QualificationAcpControl =
       op: 'qualification-acp-autostart'
       requestId: string
       acpAutoStart?: boolean
-    }
-
-export type QualificationTuiPreferencesControl =
-  | {
-      op: 'qualification-tui-preferences'
-      requestId: string
-    }
-  | {
-      op: 'qualification-tui-preferences'
-      requestId: string
-      tuiPreferencesField: 'theme'
-      tuiPreferencesValue: 'dark' | 'light'
-      tuiPreferencesRevision: number
-    }
-  | {
-      op: 'qualification-tui-preferences'
-      requestId: string
-      tuiPreferencesField: 'footer'
-      tuiPreferencesValue: 'compact' | 'custom'
-      tuiPreferencesRevision: number
     }
 
 /** A bounded read-authority operation: the Supervisor owns the concrete wire values. */
@@ -218,7 +193,6 @@ export interface StartProcessHostOptions {
   cancelAgent?: true
   imageProbe?: true
   imageSha256?: string
-  commandCancel?: true
   reasoningEffort?: true
   /** Opt-in only: the isolated Web UI fixture (welcome notice/documents). */
   webUi?: true | 'fresh'
@@ -234,12 +208,6 @@ export interface StartProcessHostOptions {
   acpMutationBarrier?: true
   /** Opt-in only: allow one ACP stale-endpoint SIGKILL without the LLM long-turn workload. */
   acpCrash?: true
-  /**
-   * Opt-in only: the one existing root Session whose official live registries
-   * the `acp-projection` second generation watches. The Supervisor validates
-   * the id and confirms it is a real Session of this private profile.
-   */
-  watchSessionId?: string
 }
 
 export interface SplitProcessHostHandle {
@@ -268,7 +236,6 @@ export interface SplitProcessHostHandle {
   readonly timedExpiredBarrierPath?: string | null
   readonly cancelAgentBarrierPath?: string | null
   readonly imageProbePath?: string | null
-  readonly commandCancelReleasePath?: string | null
   /** Present only for a Host started with the ACP mutation barrier. */
   readonly acpMutationBarrierPath?: string | null
   readonly webUi?: 'acknowledged' | 'fresh' | null
@@ -378,8 +345,6 @@ export interface SplitProcessClient {
   readonly ready: SplitProcessClientReady
   /** The controlled Herdr CLI fixture of this Client's own Pane (opt-in only). */
   readonly herdr: PublicDaemonHerdrFacts | null
-  /** The Client-private diagnostics log of the standing catalog (opt-in only). */
-  readonly catalogLogPath: string | null
   /** Whether this Worker already observed the normal terminal close. */
   readonly closed: boolean
   readonly exit: { code: number | null; signal: string | null } | null
@@ -787,9 +752,6 @@ export type QualificationClientMode =
   | 'discovery-refusal'
   | 'identity-changed'
   | 'cross-home-seat-refusal'
-  | 'peer-stale-question'
-  | 'peer-stale-approval'
-  | 'peer-preferences'
   | 'peer-acp'
 
 export type DiscoveryRefusal =
@@ -1311,7 +1273,6 @@ export interface SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl
       | QualificationAcpControl,
   ): Promise<void>
   signalEntry(handle: EntryQualificationHandle | SplitProcessHostHandle, signal: EntrySignal | 'SIGHUP'): Promise<void>
@@ -1620,7 +1581,6 @@ class ProcessClient implements SplitProcessClient {
   readonly recordFile: string
   readonly ready: SplitProcessClientReady
   readonly herdr: PublicDaemonHerdrFacts | null
-  readonly catalogLogPath: string | null
   readonly terminalKind: ProcessClientTerminalMode
   readonly #scene: ProcessScene
   #closed = false
@@ -1634,9 +1594,6 @@ class ProcessClient implements SplitProcessClient {
     this.recordFile = String(payload.recordFile)
     this.ready = payload.ready as SplitProcessClientReady
     this.herdr = payload.herdr ?? null
-    this.catalogLogPath = payload.catalogLogPath === null || payload.catalogLogPath === undefined
-      ? null
-      : String(payload.catalogLogPath)
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
   }
 
@@ -2276,7 +2233,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.cancelAgent === undefined ? {} : { cancelAgent: options.cancelAgent }),
       ...(options.imageProbe === undefined ? {} : { imageProbe: options.imageProbe }),
       ...(options.imageSha256 === undefined ? {} : { imageSha256: options.imageSha256 }),
-      ...(options.commandCancel === undefined ? {} : { commandCancel: options.commandCancel }),
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
       ...(options.webUi === undefined ? {} : { webUi: options.webUi }),
       ...(options.webFault === undefined ? {} : { webFault: options.webFault }),
@@ -2285,7 +2241,6 @@ class ProcessScene implements SplitProcessScene {
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
       ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
-      ...(options.watchSessionId === undefined ? {} : { watchSessionId: options.watchSessionId }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -2311,7 +2266,6 @@ class ProcessScene implements SplitProcessScene {
       timedExpiredBarrierPath: payload.timedExpiredBarrierPath ?? null,
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
-      commandCancelReleasePath: payload.commandCancelReleasePath ?? null,
       acpMutationBarrierPath: payload.acpMutationBarrierPath ?? null,
       webUi: payload.webUi ?? null,
       webFault: payload.webFault ?? null,
@@ -2453,7 +2407,6 @@ class ProcessScene implements SplitProcessScene {
           workspaceResume?: true
           schedule?: true
         }
-      | QualificationTuiPreferencesControl
       | QualificationAcpControl,
   ): Promise<void> {
     await this.request('QUALIFICATION_CLIENT_CONTROL', {

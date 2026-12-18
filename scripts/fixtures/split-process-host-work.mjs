@@ -14,8 +14,7 @@
  *
  * Scenario protocol (frozen):
  *   C1_SCENARIO = long-turn | foreground-tool | job | child | question |
- *                 approval-allow | approval-reject | goal-round | unowned-job |
- *                 web-workspace-changes | f1-shell
+ *                 approval-allow | web-workspace-changes | f1-shell
  *   C1_WORK_ROOT = private 0700 directory under the isolated work dir
  *   C1_HOLD_<NAME> = absolute barrier file path the smoke releases
  *   C1_HAS_LIVE_CLIENT_PROBE = set to sample Gateway.hasLiveClient() transitions
@@ -26,9 +25,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { setTimeout as abortableDelay } from 'node:timers/promises'
 import { symbols } from '@deepseek-ai/cordis'
-import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -50,7 +47,6 @@ const SCENARIOS = new Set([
   'child',
   'question',
   'approval-allow',
-  'approval-reject',
   // PO-3B: held long turns + ONE official approval tool call + the never
   // policy negative, staged against the scoped ACP cancel/approval owner.
   'acp-po3b',
@@ -63,25 +59,6 @@ const SCENARIOS = new Set([
   // PO-4C committed output: the offline model emits standard assistant/tool
   // images that were first stored and re-verified by the official Host Store.
   'acp-po4c',
-  // G-ACP2-PR2 protocol projection: the scripted provider's three real turns
-  // (official `todo_write`, one real `subagent` child, provider usage, then a
-  // step-pressure compaction) are the durable facts an ACP client consumes.
-  'acp-projection',
-  // G-ACP2-PR3A commands: one plain, large assistant answer per prompt with no
-  // tool/subagent side effects, so an explicit `/compact` is deterministic.
-  'acp-command',
-  // G-ACP2-PR3B session policy: the ordinary scripted provider plus the
-  // lifecycle action file that can hold or reject one official Team flush.
-  'acp-session-config',
-  // G-ACP2 transient streaming: the ONLY scripted provider whose deltas and
-  // durable block agree. Its first delta is held so a case can prove the ACP
-  // chunk precedes the durable append, and one prompt selects a deliberately
-  // INCONSISTENT (provider-rewritten) block the View must fail closed on.
-  'acp-transient',
-  // One real automatic Goal round through the official Goal/driver owners.
-  'goal-round',
-  // Retained inert alias for existing default-model consumers; it starts no Job.
-  'unowned-job',
   // S5-PR5 W5-CHANGES: one real `write` tool call through the official
   // standard preset, so the official `workspace-changes` recorder observes a
   // real file intent and a real working-tree change.
@@ -93,87 +70,17 @@ const SCENARIOS = new Set([
   // M6 PR-C: the test-only Host /files command proving a real Client command
   // FILE delivery through the official staged-receipt resolver.
   'command-file-receipt',
-  // M6-1 F6: the Skills cases only need the real Host profile; the scripted
-  // model stays inert and the fault provider is gated by C1_SKILLS_FAULT_DIR.
-  'skills-catalog',
-  'action-cards',
-  'native-skill',
-  'command-cancel',
-  // The PR2-B Host accepted-history lane only needs an ordinary text turn; it
-  // must never reuse the Skills scenario's fault/profile semantics.
-  'history-search',
-  // M6-1 F7A: register the qualification provider flows on the REAL official
-  // `ctx.authorization` service. The flows commit through the official
-  // `AuthorizationSession.commit` write path; this fixture is the provider
-  // plugin boundary, never a replacement for the authorization seam.
-  'f7a-authorization',
-  // M6-1 F7B: seed stored credential RECORDS through the official
-  // `ctx.credentials.modifyRecord()` write path (never a hand-edited YAML).
-  'f7b-credential-records',
-  // M6-1 F8: create two live Sessions and seed independent official
-  // approval/sandbox policy facts; the replay scenario resumes one Session in
-  // a FRESH Host to prove the durable projection replay.
-  'session-policy-f8',
-  'session-policy-f8-replay',
-  // M6-1 F3 closure: seed the official Web settings baseline + a non-functional
-  // credential sentinel through the official Services (never a hand edit).
-  'web-settings-f3',
   // Migrated MCP business scenes: the same real Host composition and the ONE
   // plugin-registered server, addressed by the semantic scene name.
   'mcp-server-lifecycle',
-  'mcp-server-config',
-  // FR8: the official `exit_plan_mode` review and the official Team task board
-  // driven by a real Split Client. Both scenarios only author model chunks; the
-  // official ToolRuntime and the official projections do every write.
-  'plan-review',
-  'team-board',
   // PR1 Host default environment: fixed harmless PATH probes through the
   // official standard-preset `bash` tool (foreground and background) plus one
   // real `ctx.subprocess` spawn. The probes are run-owned executables; the
   // scenario exposes no arbitrary command input.
   'host-default-environment',
-  // ACP v1 client system prompt append: only real scripted text answers plus
-  // the sanitized model-facing system facts; the case owns every assertion.
-  'acp-system-prompt',
   // Root-owned Host Runtime active-profile live-upgrade qualification.
   'active-profile-upgrade',
 ])
-
-/**
- * FR8 Split scenario markers (frozen identities this case owns).
- *
- * The smoke authors these EXACT strings as user prompts; the scripted Host
- * model turns each into the official tool call the scenario names. Nothing
- * else in this fixture reacts to them, and no Session event is written by hand.
- */
-const FR8_PLAN_APPROVE = 'FR8_PLAN_APPROVE'
-const FR8_PLAN_KEEP = 'FR8_PLAN_KEEP'
-const FR8_PLAN_DISMISS = 'FR8_PLAN_DISMISS'
-const FR8_PLAN_NEXT_STEP = 'FR8_PLAN_NEXT_STEP'
-const FR8_TEAM_CREATE = 'FR8_TEAM_CREATE'
-const FR8_TEAM_UPDATE = 'FR8_TEAM_UPDATE'
-const FR8_PLAN_TEXT = '# FR8 official plan\n- 检查真实 Host\n- 保存会话事实\n\nFR8_PLAN_TAIL_END'
-const FR8_TEAM_SUBJECT = 'FR8_BOARD_TASK'
-const FR8_TEAM_DESCRIPTION = 'FR8 official task projection'
-
-/** The FIRST official `team_task_create` result already committed in this
- *  request history (`{ id, revision }`), or undefined. The update addresses
- *  exactly that task — the fixture never invents an id or a revision. */
-const FR8_TEAM_TASK_OF = (messages) => {
-  for (const message of messages ?? []) {
-    if (message?.role !== 'tool' || !Array.isArray(message.content)) continue
-    for (const part of message.content) {
-      if (part?.type !== 'text' || typeof part.text !== 'string') continue
-      try {
-        const parsed = JSON.parse(part.text)
-        if (typeof parsed?.id === 'string' && Number.isInteger(parsed?.revision)) {
-          return { id: parsed.id, revision: parsed.revision }
-        }
-      } catch { /* a non-JSON tool result never carries the task fact */ }
-    }
-  }
-  return undefined
-}
 
 /**
  * PO-4B qualification sample: the offline model emits these two Markdown text
@@ -522,49 +429,6 @@ function recordPromptFacts(options) {
  * request is the real sink; a count is kept per marker so a sibling/child or a
  * retired generation can never pass by sharing one aggregate value.
  */
-const ACP_SYSTEM_PROMPT_MARKER_IDS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']
-
-/** The exact marker text one ACP append case sends for a suffix. */
-function acpSystemPromptMarker(id) {
-  return `ACP_SYSTEM_PROMPT_APPEND_${id}_MARKER`
-}
-
-/** Sanitized model-facing facts of ONE real request in this scenario. */
-function acpSystemPromptRequestFacts(options, sessionId) {
-  // The exact current authored user prompt correlates this sample with the
-  // case-owned turn/step that triggered it; the digest is not user data.
-  const reversed = [...(options.messages ?? [])].reverse()
-  // Runtime-context injections are also user-role messages; prefer the
-  // user-authored source exactly like the durable prompt facts do.
-  const authored = reversed.find(message => message?.role === 'user'
-      && (message?.source?.kind === 'user' || message?.source?.kind === 'agent-message'))
-    ?? reversed.find(message => message?.role === 'user')
-  const userPrompt = authored === undefined ? '' : allUserText([authored])
-  // The case owns its prompt tags; the official TUI may append runtime-context
-  // injections to the same user message, so the tag (not the whole digest) is
-  // the stable correlation fact.
-  const promptTag = /(asp-[a-z0-9-]+)/u.exec(userPrompt)?.[1]
-  const systemChannel = textOf(options.system)
-  const historyChannel = effectiveSystemPromptText({ messages: options.messages })
-  const systemText = [systemChannel, historyChannel].filter(text => text !== '').join('\n')
-  const perChannel = channel => Object.fromEntries(ACP_SYSTEM_PROMPT_MARKER_IDS
-    .map(id => [id, channel.split(acpSystemPromptMarker(id)).length - 1]))
-  return {
-    sessionId,
-    markers: perChannel(systemText),
-    systemChannelMarkers: perChannel(systemChannel),
-    historyChannelMarkers: perChannel(historyChannel),
-    systemChannelLength: systemChannel.length,
-    historyChannelLength: historyChannel.length,
-    systemLength: systemText.length,
-    systemSha256: createHash('sha256').update(systemText).digest('hex'),
-    harnessIdentity: systemText.includes('You are an AI agent powered by DeepSeek Harness.'),
-    literalPreserved: systemText.includes('{{literal}}'),
-    promptTag,
-    afterTool: Array.isArray(options.messages) && options.messages.at(-1)?.role === 'tool',
-  }
-}
-
 /** The Native S qualification markers the B1 model witness counts. */
 const NATIVE_S_A_MARKER = 'NATIVE_S_A_MARKER'
 const NATIVE_S_B_MARKER = 'NATIVE_S_B_MARKER'
@@ -870,7 +734,7 @@ const PR1_FOREGROUND_COMMAND = [
 const PR1_BACKGROUND_COMMAND = 'dsh-pr1-user-probe'
 
 class C1Model extends LlmAdapter {
-  constructor(scenario, proof, root, agentStatusOf, neverSetup, imageProbe, markdownFileProbe, po4eFileProbe, po4c, po4d, probeRegistry, subprocessProbe) {
+  constructor(scenario, proof, root, agentStatusOf, neverSetup, imageProbe, markdownFileProbe, po4eFileProbe, po4c, po4d, subprocessProbe) {
     super()
     this.scenario = scenario
     this.proof = proof
@@ -882,24 +746,12 @@ class C1Model extends LlmAdapter {
     this.po4eFileProbe = po4eFileProbe
     this.po4c = po4c
     this.po4d = po4d
-    this.probeRegistry = probeRegistry
     this.subprocessProbe = subprocessProbe
     this.toolIssued = new Set()
     this.childImageToolIssued = new Set()
     this.longTurnCount = new Map()
     this.failflowStep = new Map()
-    // G-ACP2-PR2: the real provider step counter of the protocol-projection
-    // scenario (one extra turn per official tool result).
-    this.projectionStep = new Map()
     this.childHeld = false
-  }
-
-  projectionStepOf(sessionId) {
-    return this.projectionStep.get(sessionId) ?? 0
-  }
-
-  setProjectionStep(sessionId, step) {
-    this.projectionStep.set(sessionId, step)
   }
 
   /** Emit ONE standard provider tool-call block (the same chunk shape every
@@ -940,11 +792,6 @@ class C1Model extends LlmAdapter {
     const modelSwitchContext = process.env.C1_MODEL_S1_ROUTE === model
       ? { context: { contextWindow: 200_000 } }
       : {}
-    // G-ACP2-PR2: the protocol-projection scenario needs a REAL declared route
-    // capacity so the official token meter can pair provider usage with it.
-    const projectionRouteContext = this.scenario === 'acp-projection' && model === 'c1'
-      ? { context: { contextWindow: Number(process.env.C1_PROJECTION_CONTEXT_WINDOW ?? 200_000) } }
-      : {}
     const modelS1Reasoning = process.env.C1_MODEL_S1_ROUTE === model
       ? { reasoning: { efforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }], defaultEffort: 'low' } }
       : {}
@@ -956,7 +803,6 @@ class C1Model extends LlmAdapter {
       id: model,
       name: model,
       ...modelSwitchContext,
-      ...projectionRouteContext,
       ...modelS1Reasoning,
       ...nativeReasoning,
       ...(po4a && model === 'c1' ? { inputModalities: ['text', 'image'] } : {}),
@@ -996,11 +842,6 @@ class C1Model extends LlmAdapter {
     }
     recordPromptFacts(options)
     const userText = allUserText(options.messages ?? [])
-    // QUALIFICATION-ONLY read-only observation of the official live registries
-    // for ONE watched Session id (`C1_WATCH_SESSION`). The phase marker comes
-    // from the CURRENT authored prompt only: the official agent loop forwards
-    // the derived history, so an older marker must never shadow this step's.
-    // The pack does not ship this.
     const reversedMessages = [...(options.messages ?? [])].reverse()
     // The request's last user message IS this step's prompt; when the message
     // shape carries an explicit source, prefer a human-authored or delegated-
@@ -1009,10 +850,6 @@ class C1Model extends LlmAdapter {
         && (message?.source?.kind === 'user' || message?.source?.kind === 'agent-message'))
       ?? reversedMessages.find(message => message?.role === 'user')
     const phaseText = authored === undefined ? '' : allUserText([authored])
-    const phaseMatch = /projection-registry-marker:([a-z0-9-]+)/u.exec(phaseText)
-    if (phaseMatch !== null) this.record('live-registry-phase', { phase: phaseMatch[1] })
-    const registry = this.probeRegistry?.({ phase: phaseMatch?.[1] ?? null, sessionId })
-    if (registry !== undefined) this.record('live-registry', registry)
     const afterTool = Array.isArray(options.messages) && options.messages.at(-1)?.role === 'tool'
     const token = `${this.scenario}-${sessionId}`
 
@@ -1025,53 +862,6 @@ class C1Model extends LlmAdapter {
       yield { type: 'text-delta', index: 0, text: `c1-scene-seed answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `c1-scene-seed answer ${token}` } }
       yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'action-cards') {
-      const card = {
-        action: 'split-action-card-probe',
-        title: 'Split Action Card',
-        brief: 'Confirm the official action-card projection in the installed Split Client.',
-        details: {},
-      }
-      yield* this.textAnswer(`Split Action Card answer.\n\n\`\`\`action-card\n${JSON.stringify(card)}\n\`\`\``)
-      return
-    }
-
-    // ACP v1 system prompt append: record the exact model-facing system facts
-    // of the real request (both channels), then answer with ordinary text. The
-    // markers are case-owned literals; no prompt text selects a behavior.
-    if (this.scenario === 'acp-system-prompt') {
-      // The trigger is THIS step's authored user prompt, never the joined
-      // conversation history: a later turn must not replay a delegated child
-      // or re-enter the hold branch because an older user message mentions it.
-      const lastUser = reversedMessages.find(message => message?.role === 'user')
-      const lastUserText = lastUser === undefined ? '' : allUserText([lastUser])
-      // B5: hold ONE real foreign request while the ACP View detaches. The
-      // already-sampled request keeps its append; after the detach the SAME
-      // turn's next step (the tool-result step below) must carry none.
-      if (lastUserText.includes('asp-hold') && afterTool !== true) {
-        this.record('acp-system-prompt-held', acpSystemPromptRequestFacts(options, sessionId))
-        await waitForBarrier(process.env.C1_SYSTEM_PROMPT_HOLD, signal)
-        this.record('acp-system-prompt-released', { sessionId })
-        yield* this.toolCall('todo_write', `asp-hold-todo-${sessionId}`, {
-          todos: [{ content: 'held step', status: 'in_progress' }],
-        })
-        return
-      }
-      // B2: delegate ONE real formal child. The child has its own Agent scope,
-      // so the parent's scoped append must never reach the child's request.
-      if (lastUserText.includes('asp-child-parent') && afterTool !== true) {
-        this.record('acp-system-prompt-request', acpSystemPromptRequestFacts(options, sessionId))
-        yield* this.toolCall('subagent', `asp-child-${sessionId}`, {
-          description: 'asp child probe',
-          prompt: 'asp-child-task',
-        })
-        return
-      }
-      this.record('acp-system-prompt-request', acpSystemPromptRequestFacts(options, sessionId))
-      yield* this.textAnswer(`acp-system-prompt answer ${sessionId}`)
       return
     }
 
@@ -1113,40 +903,6 @@ class C1Model extends LlmAdapter {
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: `host-default-environment answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `host-default-environment answer ${token}` } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'acp-transient') {
-      // A provider whose streamed text IS its committed text: the two deltas
-      // accumulate to exactly the block-end block. The hold between them lets a
-      // case observe the first ACP chunk BEFORE the durable `assistant/message`
-      // append, which is the whole transient-stream settlement contract.
-      // The new ACP-C selector decides the divergent branch from THIS step's
-      // authored prompt only; the legacy whole-history match would keep every
-      // later turn divergent after one inconsistent prompt.
-      const markerText = ACP_CONTENT_VITEST ? phaseText : userText
-      if (markerText.includes('ts-inconsistent')) {
-        // Deliberate negative control: the provider rewrites the block it
-        // already streamed. ACP v1 cannot retract the provisional bytes, so the
-        // View must fail the request closed instead of pretending the rewritten
-        // committed text was delivered.
-        this.record('acp-transient-inconsistent', { sessionId })
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `acp-transient provisional ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `acp-transient committed ${token}` } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      const first = `acp-transient first ${token} `
-      const second = `acp-transient second ${token}`
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: first }
-      this.record('acp-transient-held', { sessionId, userText: userText.slice(0, 200) })
-      await waitForBarrier(process.env.C1_HOLD_ACP_TRANSIENT, signal)
-      this.record('acp-transient-released', { sessionId })
-      yield { type: 'text-delta', index: 0, text: second }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: `${first}${second}` } }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -1358,154 +1114,6 @@ class C1Model extends LlmAdapter {
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: `po4c answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `po4c answer ${token}` } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'acp-command') {
-      if (options.purpose === 'compaction') {
-        const hold = process.env.C1_COMPACT_HOLD
-        if (typeof hold === 'string' && hold !== '') {
-          appendFileSync(`${hold}.entered`, `${String(process.pid)}\n`, { mode: 0o600 })
-          const deadline = Date.now() + 30_000
-          while (!existsSync(`${hold}.release`)) {
-            if (options.signal?.aborted === true) {
-              appendFileSync(`${hold}.aborted`, `${String(process.pid)}\n`, { mode: 0o600 })
-              throw options.signal.reason instanceof Error
-                ? options.signal.reason
-                : new Error('acp-command compaction hold aborted')
-            }
-            if (Date.now() > deadline) throw new Error('acp-command compaction hold timed out')
-            await new Promise(resolveWait => setTimeout(resolveWait, 25))
-          }
-        }
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'acp command compaction summary' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'acp command compaction summary' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      const turnHold = process.env.C1_TURN_HOLD
-      if (typeof turnHold === 'string' && turnHold !== '' && existsSync(turnHold)) {
-        const targets = readFileSync(turnHold, 'utf8').split('\n').map(line => line.trim()).filter(Boolean)
-        if (targets.includes(sessionId)) {
-          appendFileSync(`${turnHold}.entered`, `${String(process.pid)}\n`, { mode: 0o600 })
-          appendFileSync(`${turnHold}.entered.${sessionId}`, `${String(process.pid)}\n`, { mode: 0o600 })
-          const deadline = Date.now() + 30_000
-          const release = `${turnHold}.release.${sessionId}`
-          while (!existsSync(`${turnHold}.release`) && !existsSync(release)) {
-            if (options.signal?.aborted === true) {
-              throw options.signal.reason instanceof Error
-                ? options.signal.reason
-                : new Error('acp-command turn hold aborted')
-            }
-            if (Date.now() > deadline) throw new Error('acp-command turn hold timed out')
-            await new Promise(resolveWait => setTimeout(resolveWait, 25))
-          }
-        }
-      }
-      const answer = `acp command answer ${token} ${'acp command long context '.repeat(6_000)}`
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: answer }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'acp-projection') {
-      // The compaction summarizer runs with its OWN purpose: the answer must be
-      // a plain text summary, never one of the scenario's tool turns.
-      if (options.purpose === 'compaction') {
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: 'projection compaction summary' }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'projection compaction summary' } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      // A delegated CHILD session first sends ONE real message to its creator
-      // through the official `send_message` tool — the only real producer of a
-      // durable `source.kind:'agent-message'` — and then answers its own task.
-      if (userText.includes('projection-child-task')) {
-        if (!afterTool) {
-          yield* this.toolCall('send_message', `projection-child-message-${sessionId}`, {
-            agent: 'lead',
-            message: `projection child message ${token}`,
-          })
-          return
-        }
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: `projection child answer ${token}` }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: `projection child answer ${token}` } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        return
-      }
-      // G-ACP2-PR2 protocol projection: three REAL provider turns per Session.
-      // Step 0 writes the official whole-list todo snapshot through the real
-      // `todo_write` tool, step 1 delegates one REAL subagent child through the
-      // `subagent` tool, and step 2 answers with text plus its own provider
-      // usage so the official token meter has a real occupancy sample.
-      const step = this.projectionStepOf(sessionId)
-      this.setProjectionStep(sessionId, step + 1)
-      if (step === 0) {
-        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield {
-          type: 'block-end',
-          index: 0,
-          block: {
-            type: 'tool-call',
-            id: `projection-todo-${sessionId}`,
-            name: 'todo_write',
-            arguments: JSON.stringify({
-              todos: [
-                { content: 'inspect the projection', status: 'in_progress' },
-                { content: 'prove the replay', status: 'pending' },
-              ],
-            }),
-          },
-        }
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-        return
-      }
-      if (step === 1) {
-        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield {
-          type: 'block-end',
-          index: 0,
-          block: {
-            type: 'tool-call',
-            id: `projection-child-${sessionId}`,
-            name: 'subagent',
-            arguments: JSON.stringify({
-              description: 'projection child',
-              prompt: `projection-child-task ${token}`,
-            }),
-          },
-        }
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-        return
-      }
-      // The first prompt's CLOSING answer reports a LARGE provider occupancy,
-      // so the official step-pressure check compacts the context before the
-      // NEXT prompt's first step. Any later answer reports a small real sample.
-      // The closing answer of the FIRST prompt is deliberately large and
-      // reports the scripted provider's occupancy: the next step's official
-      // pressure check then has a real surface to compact (the retained tail is
-      // the big assistant node, the prefix is the system prompt + first user
-      // message), which is what makes a REAL durable compaction happen.
-      const closingAnswer = step === 2
-        ? {
-          text: `projection answer ${token} ${'projection long context '.repeat(6_000)}`,
-          usage: {
-            inputTokens: Number(process.env.C1_PROJECTION_PRESSURE_TOKENS ?? 150_000),
-            outputTokens: 20,
-            totalTokens: Number(process.env.C1_PROJECTION_PRESSURE_TOKENS ?? 150_000) + 20,
-          },
-        }
-        : { text: `projection answer ${token}`, usage: { inputTokens: 1_200, outputTokens: 20, totalTokens: 1_220 } }
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: closingAnswer.text }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: closingAnswer.text } }
-      yield { type: 'usage', usage: closingAnswer.usage }
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -1811,30 +1419,6 @@ class C1Model extends LlmAdapter {
       return
     }
 
-    if (this.scenario === 'native-skill') {
-      if (!this.toolIssued.has(sessionId)) {
-        this.toolIssued.add(sessionId)
-        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-        yield {
-          type: 'block-end',
-          index: 0,
-          block: {
-            type: 'tool-call',
-            id: `c1-skill-${sessionId}`,
-            name: 'skill',
-            arguments: JSON.stringify({ name: 'native-skill' }),
-          },
-        }
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-        return
-      }
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: `skill answer ${token}` }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: `skill answer ${token}` } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
     if (this.scenario === 'job') {
       const outputRequest = /native-resource-job-output\s+(\S+)/u.exec(phaseText)
       if (outputRequest !== null && afterTool !== true) {
@@ -2057,84 +1641,7 @@ class C1Model extends LlmAdapter {
       return
     }
 
-    if (this.scenario === 'goal-round' || this.scenario === 'unowned-job' || this.scenario === 'history-search') {
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: `${this.scenario} answer ${token}` }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: `${this.scenario} answer ${token}` } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'plan-review') {
-      // FR8: the ONLY authored markers, matched against the NEWEST authored
-      // user text (the Host appends its own user-role context after it). Every
-      // other prompt keeps the ordinary text answer, so `/plan` and the other
-      // real Client gestures are never turned into tool calls.
-      const authoredUser = [...(options.messages ?? [])].reverse()
-        .find(message => message?.role === 'user' && message?.source?.kind === 'user')
-      const authoredText = (authoredUser?.content ?? [])
-        .map(part => typeof part?.text === 'string' ? part.text : '')
-        .join('')
-      for (const [marker, review] of [
-        [FR8_PLAN_APPROVE, 'approve'],
-        [FR8_PLAN_KEEP, 'keep'],
-        [FR8_PLAN_DISMISS, 'dismiss'],
-      ]) {
-        if (!authoredText.includes(marker)) continue
-        // One exit_plan_mode per authored marker per Session: a repeated prompt
-        // must not fabricate a second review of the same identity.
-        const callId = `c1-plan-${review}-${sessionId}`
-        if (this.toolIssued.has(callId)) break
-        this.toolIssued.add(callId)
-        yield* this.toolCall('exit_plan_mode', callId, { plan: FR8_PLAN_TEXT })
-        return
-      }
-      const answer = `${authoredText.includes(FR8_PLAN_NEXT_STEP) ? 'next-step' : 'plan-review'} answer ${token}`
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: answer }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'team-board') {
-      // FR8: the created task's identity and revision come from the OFFICIAL
-      // `team_task_create` tool result in this SAME request history — never a
-      // pre-seeded task, never a guessed id.
-      const authoredUser = [...(options.messages ?? [])].reverse()
-        .find(message => message?.role === 'user' && message?.source?.kind === 'user')
-      const authoredText = (authoredUser?.content ?? [])
-        .map(part => typeof part?.text === 'string' ? part.text : '')
-        .join('')
-      if (authoredText.includes(FR8_TEAM_CREATE) && !this.toolIssued.has(`team-create:${sessionId}`)) {
-        this.toolIssued.add(`team-create:${sessionId}`)
-        yield* this.toolCall('team_task_create', `c1-team-create-${sessionId}`, {
-          subject: FR8_TEAM_SUBJECT,
-          description: FR8_TEAM_DESCRIPTION,
-        })
-        return
-      }
-      if (authoredText.includes(FR8_TEAM_UPDATE) && !this.toolIssued.has(`team-update:${sessionId}`)) {
-        this.toolIssued.add(`team-update:${sessionId}`)
-        const created = FR8_TEAM_TASK_OF(options.messages)
-        if (created === undefined) throw new Error('m4-c1-host-work: team-board update has no official create result to address')
-        yield* this.toolCall('team_task_update', `c1-team-update-${sessionId}`, {
-          task_id: created.id,
-          expected_revision: created.revision,
-          action: 'reassign',
-          owner: 'lead',
-        })
-        return
-      }
-      const answer = `team-board answer ${token}`
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: answer }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-      return
-    }
-
-    if (this.scenario === 'approval-allow' || this.scenario === 'approval-reject') {
+    if (this.scenario === 'approval-allow') {
       if (process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1'
         && phaseText.includes('interaction-keyless-approval')
         && !this.toolIssued.has(`interaction-keyless-approval:${sessionId}`)) {
@@ -2505,24 +2012,6 @@ class C1Model extends LlmAdapter {
         },
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
-      return
-    }
-
-    if (this.scenario === 'acp-session-config') {
-      // One real official `exit_plan_mode` call: the review question is a real
-      // `user-questions/request` the ACP View projects as a standard Form; the
-      // approved target is committed by the SAME accepted in-turn pre-step.
-      if (userText.includes('PR3B_EXIT_PLAN') && !this.toolIssued.has(`pr3b-exit-plan:${sessionId}`)) {
-        this.toolIssued.add(`pr3b-exit-plan:${sessionId}`)
-        yield* this.toolCall('exit_plan_mode', `pr3b-exit-plan-${sessionId}`, {
-          plan: '# ACP session-config smoke plan\n\n1. Leave plan mode through the official review.\n2. Continue the ordinary turn.',
-        })
-        return
-      }
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: `pr3b answer ${token}` }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: `pr3b answer ${token}` } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
 
@@ -3034,26 +2523,6 @@ export async function apply(ctx) {
     ? await createPo4dFileProbe(ctx, record)
     : undefined
 
-  const watchSession = process.env.C1_WATCH_SESSION
-  const probeRegistry = watchSession === undefined || watchSession === ''
-    ? undefined
-    : ({ phase, sessionId }) => {
-      // Global live counts come from the official registries' own `list()`; the
-      // call's OWN session is the known-live positive control, so a probe that
-      // always reports false cannot pass.
-      const sessionIds = ctx.get('sessions')?.list().map(session => session.id) ?? []
-      const agentIds = ctx.get('agents')?.list().map(agent => agent.id) ?? []
-      return {
-        phase,
-        watched: watchSession,
-        watchedSessionLive: sessionIds.includes(watchSession),
-        watchedAgentLive: agentIds.includes(watchSession),
-        sessionCount: sessionIds.length,
-        agentCount: agentIds.length,
-        selfSessionLive: sessionIds.includes(sessionId),
-        selfAgentLive: agentIds.includes(sessionId),
-      }
-    }
   // PR1: one REAL bare-command spawn through the official `ctx.subprocess`
   // service. It is the same provider `dsh-tool-bash` uses; this fixture never
   // substitutes the executor or its credential/PATH scrub.
@@ -3076,47 +2545,9 @@ export async function apply(ctx) {
   const model = new C1Model(scenario, proof, root, sessionId => {
     const agent = ctx.agents.get(sessionId)
     return agent === undefined ? undefined : agent.status
-  }, neverSetup, imageProbe, markdownFileProbe, po4eFileProbe, po4c, po4d, probeRegistry, subprocessProbe)
+  }, neverSetup, imageProbe, markdownFileProbe, po4eFileProbe, po4c, po4d, subprocessProbe)
 
   ctx.effect(() => ctx.llm.registerAdapter(['c1-qualification'], model))
-
-  // The ACP system-prompt scenario needs ONE real blank-session preset switch
-  // (complete minimal preset) through the SAME official `agentPresets.select`
-  // the TUI command uses. The case writes a narrow control action; the fixture
-  // invokes only that official service and records its real result.
-  const systemPromptControl = process.env.C1_SYSTEM_PROMPT_CONTROL
-  if (scenario === 'acp-system-prompt' && typeof systemPromptControl === 'string' && systemPromptControl !== '') {
-    let handled
-    const timer = setInterval(() => {
-      if (!existsSync(systemPromptControl)) return
-      let request
-      try {
-        request = JSON.parse(readFileSync(systemPromptControl, 'utf8'))
-      } catch {
-        return
-      }
-      if (request?.actionId === handled) return
-      handled = request?.actionId
-      const agentPresets = ctx.reflect.get('agentPresets')
-      const agent = request?.sessionId === undefined ? undefined : ctx.agents.get(String(request.sessionId))
-      if (request?.action !== 'select-preset' || agentPresets === undefined || agent === undefined) {
-        record('acp-system-prompt-control', {
-          actionId: request?.actionId, action: request?.action, ok: false, reason: 'unavailable',
-        })
-        return
-      }
-      agentPresets.select(agent, String(request.preset)).then(selected => {
-        record('acp-system-prompt-control', {
-          actionId: request.actionId, action: request.action, ok: true, sessionId: agent.id, preset: selected,
-        })
-      }, error => {
-        record('acp-system-prompt-control', {
-          actionId: request.actionId, action: request.action, ok: false, reason: String(error?.code ?? error?.message ?? error).slice(0, 200),
-        })
-      })
-    }, 25)
-    ctx.effect(() => () => clearInterval(timer), 'acp-system-prompt-control')
-  }
 
   if (scenario === 'acp-scoped-mcp-b1') {
     createScopedMcpB1Workload(ctx, { root, record })
@@ -3222,7 +2653,7 @@ export async function apply(ctx) {
     })))
   }
 
-  if (scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config') {
+  if (scenario === 'mcp-server-lifecycle') {
     // One PLUGIN-OWNED server contributed for this Host row's lifetime. It has
     // no settings entry, so the management surface must classify it
     // Plugin-owned (never Configured) while it is registered.
@@ -3280,219 +2711,9 @@ export async function apply(ctx) {
     }), 'po3b-discarded-observer')
   }
 
-  // M6-1 F6 qualification fault: an EMPTY official provider that reports an
-  // INCOMPLETE observation while the control file exists. The real filesystem
-  // provider keeps contributing its candidates, so the catalog can prove
-  // "incomplete must not replace the same-target last-good, then a complete
-  // observation recovers".
-  //
-  // The `skills-catalog` selector scopes the control files to the ONE
-  // canonical primary Host project derived from this Host's own HOME: a held or
-  // incomplete read for another cwd (the peer/Client-local projects, the live
-  // Session root) must stay a normal complete observation, so a peer/project
-  // read can never be mistaken for the primary provider's fault.
-  const skillsFaultDir = process.env.C1_SKILLS_FAULT_DIR
-  if (skillsFaultDir !== undefined && skillsFaultDir !== '') {
-    const canonicalPathOf = (value) => {
-      if (typeof value !== 'string' || value === '') return undefined
-      try {
-        return realpathSync(value)
-      } catch {
-        return value
-      }
-    }
-    const scopedSkillsTarget = canonicalPathOf(join(process.env.HOME ?? '', 'skills-workspace-primary'))
-    let skillsReadSequence = 0
-    ctx.skills.registerProvider((control) => ({
-      name: 'c1-skills-fault',
-      list: async (options) => {
-        const lookupCwd = typeof options?.cwd === 'string' ? options.cwd : undefined
-        const applies = lookupCwd !== undefined && canonicalPathOf(lookupCwd) === scopedSkillsTarget
-        const sequence = ++skillsReadSequence
-        const incomplete = applies && existsSync(join(skillsFaultDir, 'incomplete'))
-        const held = applies && existsSync(join(skillsFaultDir, 'slow'))
-        const readsPath = join(skillsFaultDir, 'fault-reads.jsonl')
-        const record = (phase, extra = {}) => appendFileSync(readsPath,
-          `${JSON.stringify({
-            phase,
-            incomplete,
-            ...(lookupCwd === undefined ? {} : { cwd: lookupCwd }),
-            seq: sequence,
-            ...extra,
-            time: Date.now(),
-          })}\n`, { mode: 0o600 })
-        record('start', { held })
-        if (held) {
-          // Settle on the real release or official lookup/registration abort.
-          const release = join(skillsFaultDir, 'release-slow')
-          const signals = [options?.signal, control.signal].filter(value => value !== undefined)
-          const abortSignal = signals.length === 0 ? control.signal : AbortSignal.any(signals)
-          try {
-            while (!existsSync(release)) await abortableDelay(20, undefined, { signal: abortSignal })
-          } catch (error) {
-            if (abortSignal.aborted !== true) throw error
-            record('end', { aborted: true })
-            return { candidates: [], complete: false }
-          }
-        }
-        record('end', { held })
-        return incomplete ? { candidates: [], complete: false } : { candidates: [], complete: true }
-      },
-      get: async () => undefined,
-    }))
-  }
-
-  if (scenario === 'web-settings-f3') {
-    // Seed the OFFICIAL rc.2 Web settings baseline with KNOWN values through
-    // the real `ctx.settings` (SettingsForms) write path, and plant a
-    // NON-FUNCTIONAL unique credential sentinel through the official
-    // `ctx.credentials.set` path. Nothing here is a product input; the case
-    // supplies the sentinel and the Search API override URL through its own
-    // environment and later proves neither the sentinel nor a Client guess
-    // reached any observable surface.
-    //
-    // rc.2 schema ONLY: the retired single-endpoint keys `baseURL`, `apiKeyEnv`
-    // and `apiKey` are NEVER written (they no longer control Search/Fetch).
-    // The initial section has NO advanced override: both Billing rows are
-    // writable through the real TUI. AFTER those CAS phases the smoke asks this
-    // fixture (one file-triggered official `ctx.settings.mutate`, never the
-    // TUI) to set `searchBaseURL`, so the Search API override becomes a
-    // read-only Host YAML fact that owns Search Billing while Fetch Billing
-    // stays independently writable, and later clears it again so the shared
-    // lane's profile is left without a fabricated endpoint.
-    // The writes are FULLY DEFERRED (loader settled, own detached task): a
-    // settings write from inside apply() would deadlock the plugin-row startup
-    // the same way the f1-shell row reads settings only from event callbacks.
-    const seedBaseURL = process.env.C1_F3_BASE_URL
-    const sentinel = process.env.C1_F3_SECRET
-    if (seedBaseURL === undefined || seedBaseURL === '' || sentinel === undefined || sentinel === '') {
-      throw new Error('m4-c1-host-work: web-settings-f3 requires C1_F3_BASE_URL and C1_F3_SECRET')
-    }
-    const apiNamespace = 'web-deepseek-api'
-    const webNamespace = 'web'
-    const plainValue = descriptor => descriptor?.value !== null && typeof descriptor?.value === 'object'
-      ? descriptor.value
-      : undefined
-    const apiFactsOf = value => value === null || typeof value !== 'object'
-      ? undefined
-      : {
-          count: value.count,
-          sendOriginalQuestion: value.sendOriginalQuestion,
-          searchBilling: value.searchBilling,
-          fetchBilling: value.fetchBilling,
-          searchBaseURL: value.searchBaseURL,
-          fetchBaseURL: value.fetchBaseURL,
-          // Proof that the rc.2 seed/override wrote NONE of the retired keys.
-          legacyKeys: ['baseURL', 'apiKeyEnv', 'apiKey'].filter(field => value[field] !== undefined),
-        }
-    void (async () => {
-      try {
-        await new Promise(resolve => ctx[symbols.root].loader.await().then(resolve, resolve))
-        // Both Billing rows need their API provider selected: only the
-        // Search/Fetch API consumes a billing mode.
-        await ctx.settings.mutate(webNamespace, [
-          { op: 'set', path: ['searchProvider'], value: 'deepseek-search-api' },
-          { op: 'set', path: ['fetchProvider'], value: 'deepseek-fetch-api' },
-        ])
-        await ctx.settings.mutate(apiNamespace, [
-          // Start from a KNOWN no-override state even if an earlier run of this
-          // case left the YAML-only override in the shared isolated profile.
-          { op: 'unset', path: ['searchBaseURL'] },
-          { op: 'unset', path: ['fetchBaseURL'] },
-          { op: 'set', path: ['count'], value: 10 },
-          { op: 'set', path: ['sendOriginalQuestion'], value: false },
-          { op: 'set', path: ['searchBilling'], value: 'auto' },
-          { op: 'set', path: ['fetchBilling'], value: 'auto' },
-        ])
-        // The late-override control: ONE qualification-only file trigger; the
-        // Host applies the rc.2 YAML field through the official Settings
-        // mutation (never a hand edit, never a TUI write) and records the
-        // resulting effective facts so the smoke can assert the true values.
-        const overrideRequestPath = join(root, 'f3-search-override-request.json')
-        let overrideBusy = false
-        const applySearchOverride = async request => {
-          await ctx.settings.mutate(apiNamespace, [request.op === 'set'
-            ? { op: 'set', path: ['searchBaseURL'], value: seedBaseURL }
-            : { op: 'unset', path: ['searchBaseURL'] }])
-          const descriptor = ctx.settings.describe().find(entry => entry.ns === apiNamespace)
-          record('f3-search-override', {
-            nonce: request.nonce,
-            op: request.op,
-            api: apiFactsOf(plainValue(descriptor)),
-            revision: descriptor?.revision,
-          })
-        }
-        const overrideTimer = setInterval(() => {
-          if (overrideBusy || !existsSync(overrideRequestPath)) return
-          overrideBusy = true
-          let request
-          try {
-            request = JSON.parse(readFileSync(overrideRequestPath, 'utf8'))
-          } catch (error) {
-            rmSync(overrideRequestPath, { force: true })
-            overrideBusy = false
-            record('f3-search-override-failed', {
-              message: error instanceof Error ? error.message : String(error),
-            })
-            return
-          }
-          // Consume the request BEFORE the write: one request means one
-          // mutation, and a repeated poll can never apply it twice.
-          rmSync(overrideRequestPath, { force: true })
-          void applySearchOverride(request)
-            .catch(error => record('f3-search-override-failed', {
-              nonce: request?.nonce,
-              message: error instanceof Error ? error.message : String(error),
-            }))
-            .finally(() => { overrideBusy = false })
-        }, 40)
-        ctx.effect(() => () => clearInterval(overrideTimer))
-        const { credentialRef } = await import('@deepseek-ai/dsh-credentials')
-        const ref = credentialRef('DEEPSEEK_API_KEY')
-        // The sentinel reference is fixture state on the shared lane's ONE
-        // dshHome: snapshot the prior reference value and restore the exact
-        // pre-case state at row disposal (same lifecycle as the f7a/f7b record
-        // seeds) so no later case inherits the sentinel.
-        const previous = await ctx.credentials.resolve(ref)
-        await ctx.credentials.set(ref, sentinel)
-        ctx.effect(() => async () => {
-          if (previous === undefined) await ctx.credentials.unset(ref)
-          else await ctx.credentials.set(ref, previous.value)
-          record('f3-credential-restored', { hadPrevious: previous !== undefined })
-        }, 'f3-credential-restorer')
-        const descriptors = ctx.settings.describe()
-        const revisions = Object.fromEntries(descriptors.map(descriptor => [descriptor.ns, descriptor.revision]))
-        const apiValue = plainValue(descriptors.find(descriptor => descriptor.ns === apiNamespace))
-        const webValue = plainValue(descriptors.find(descriptor => descriptor.ns === webNamespace))
-        const web = webValue === undefined
-          ? undefined
-          : {
-              searchProvider: webValue.searchProvider,
-              fetchProvider: webValue.fetchProvider,
-            }
-        // The sentinel VALUE never enters the proof: only its bounded digest proves
-        // which value the store holds.
-        const sentinelDigest = createHash('sha256').update(sentinel).digest('hex').slice(0, 16)
-        record('f3-host-seed', {
-          namespace: apiNamespace,
-          api: apiFactsOf(apiValue),
-          web,
-          revisions,
-          credentialReference: 'DEEPSEEK_API_KEY',
-          sentinelDigest,
-        })
-      } catch (error) {
-        record('f3-host-seed-failed', {
-          message: error instanceof Error ? error.message : String(error),
-        })
-      }
-    })()
-  }
-
   if (scenario === 'f1-shell') {
     const sessionId = process.env.C1_F1_SESSION_ID
     const cwd = process.env.C1_F1_SESSION_CWD
-    const otherSessionId = process.env.C1_F1_OTHER_SESSION_ID
     if (sessionId === undefined || cwd === undefined) {
       throw new Error('m4-c1-host-work: f1-shell requires its isolated Session id and Host cwd')
     }
@@ -3506,18 +2727,6 @@ export async function apply(ctx) {
       sessionId: String(handle.agent.id),
       cwd: ctx.workingDirectory.get(handle.agent.session),
     })
-    if (otherSessionId !== undefined) {
-      const otherHandle = await ctx.agents.create({
-        sessionId: SessionId(otherSessionId),
-        meta: { cwd },
-        agentOptions: { provider: 'c1-qualification', model: 'c1' },
-      })
-      ctx.effect(() => () => otherHandle.dispose())
-      record('f1-host-other-session-created', {
-        sessionId: String(otherHandle.agent.id),
-        cwd: ctx.workingDirectory.get(otherHandle.agent.session),
-      })
-    }
   }
 
   if (scenario === 'command-file-receipt') {
@@ -3857,37 +3066,6 @@ export async function apply(ctx) {
     })
   })
 
-  // FR8 team-board: after every durable `team/task` write, record the OFFICIAL
-  // `agentTeam` projection of the owning Session. This is a test-only OBSERVER of
-  // the real authority (the same projection the Client's Team page reads) — it
-  // writes nothing and creates no second Team service.
-  if (scenario === 'team-board') {
-    const recordTeamProjection = (sessionId) => {
-      const agent = ctx.agents.get(sessionId)
-      // A Session that is already gone is an honest absence, not a failure: the
-      // observer records nothing and the durable team/task event stays the write
-      // authority. A LIVE Session with no readable projection THROWS — a
-      // swallowed read error would let the case treat a broken read as a board.
-      if (agent === undefined) return
-      const state = ctx.get('sessionProjections').stateOf(agent.session, 'agentTeam')
-      record('team-projection', {
-        sessionId: String(sessionId),
-        enabled: state.enabled,
-        tasks: (state.tasks ?? []).map(task => ({
-          id: task.id,
-          revision: task.revision,
-          subject: task.subject,
-          status: task.status,
-          ownerName: task.ownerName,
-        })),
-      })
-    }
-    ctx.effect(() => ctx.on('session/event', (session, event) => {
-      if (event?.type !== 'team/task' && event?.type !== 'team/mode') return
-      recordTeamProjection(String(session.id))
-    }), 'fr8-team-projection-observer')
-  }
-
   // Observe the official Question/Approval waterfalls without claiming them:
   // each listener records the exact Host request/answer identity and then
   // delegates with `next()`, so the real C2 PiTui answerer remains the only
@@ -4043,76 +3221,6 @@ export async function apply(ctx) {
     ctx.effect(() => () => clearInterval(timer))
   }
 
-  // Produce one official Goal fact after the first real turn, so the Agent is
-  // idle when the Goal is created. The official driver owns the round.
-  if (scenario === 'goal-round') {
-    let sawRunning = false
-    let armed = false
-    const afterFirstTurn = (callback) => {
-      ctx.on('agent/status', ({ agent, status }) => {
-        if (status === 'running') {
-          sawRunning = true
-          return
-        }
-        if (status !== 'idle' || !sawRunning || armed) return
-        if (ctx.subagents.rootOf(agent) !== agent) return
-        armed = true
-        setTimeout(() => { callback(agent) }, 0)
-      })
-    }
-    // Every durable Goal transition is recorded as the official Host event,
-    // never as a value this fixture invents.
-    ctx.on('goal/changed', ({ agent, change }) => {
-      record('goal-changed', {
-        agentId: String(agent.id),
-        goalId: String(change?.ref?.id ?? ''),
-        revision: change?.goal?.revision ?? change?.ref?.revision,
-        operation: change?.operation,
-        goalPhase: change?.goal?.phase,
-        activation: change?.goal?.activation,
-        roundsStarted: change?.goal?.roundsStarted,
-        blockCode: change?.goal?.blockedReason?.code,
-      })
-    })
-    // The REAL goal-round-driver owns the automatic reservation; this fixture
-    // only creates the governing Goal record through the service.
-    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-      const source = message?.source
-      if (source?.kind !== 'goal') return
-      record('goal-round-observed', {
-        agentId: String(agent.id),
-        agentStatus: agent.status,
-        goalId: String(source.goalId),
-        revision: source.revision,
-        round: source.round,
-        inboxNextTurn: agent.inbox.nextTurn.length,
-        inboxNextStep: agent.inbox.nextStep.length,
-      })
-    })
-    afterFirstTurn(agent => {
-      const goals = ctx.get('goals')
-      if (goals === undefined) {
-        record('goal', { phase: 'unavailable' })
-        return
-      }
-      try {
-        const view = goals.create(agent, { objective: 'M4-C2-A qualification goal', maxGoalRounds: 1 })
-        record('goal-created', {
-          agentId: String(agent.id),
-          goalId: String(view.id),
-          revision: view.revision,
-          goalPhase: view.phase,
-          activation: view.activation,
-        })
-      } catch (error) {
-        record('goal-create-failed', {
-          agentId: String(agent.id),
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
-    })
-  }
-
   // M4-C2-B B1: observe the one official Gateway eligibility fact rc.4 exposes.
   // `hasLiveClient()` reports whether ANY owner event stream is open; it never
   // identifies a request, so the proof below only records a boolean transition
@@ -4166,22 +3274,6 @@ export async function apply(ctx) {
     }, 20)
     timer.unref?.()
     ctx.effect(() => () => clearInterval(timer))
-  }
-
-  if (scenario === 'command-cancel') {
-    const root = process.env.C1_COMMAND_CANCEL_ROOT
-    if (root === undefined || root === '') throw new Error('m4-c1-host-work: command-cancel requires C1_COMMAND_CANCEL_ROOT')
-    ctx.effect(() => ctx.commands.register({
-      name: 'native-cancel',
-      description: 'Hold one official command until the qualification barrier is released.',
-      input: { hint: '<task>' },
-      handler: async invocation => {
-        record('command-cancel-started', { sessionId: String(invocation.agent.id), commandId: String(invocation.commandId) })
-        await waitForBarrier(join(root, 'command.release'))
-        record('command-cancel-released', { sessionId: String(invocation.agent.id), commandId: String(invocation.commandId) })
-        return { kind: 'success', text: 'command completed after cancellation' }
-      },
-    }))
   }
 
   if ((scenario === 'approval-allow' && process.env.C1_INTERACTION_KEYLESS_APPROVAL === '1')
@@ -4284,289 +3376,6 @@ export async function apply(ctx) {
         record('po4a-image-admission-released', { imageCount: inputs.length })
       }
       return await saveImages.call(this, inputs)
-    }
-  }
-
-  if (scenario === 'f7a-authorization') {
-    // F7A qualification flows. The official `ctx.authorization` seam owns the
-    // attempt, the mutual exclusion and the credential write; this row only
-    // provides the PROVIDER bodies (the plugin boundary the seam is designed
-    // around). Every step records a proof line; a secret ANSWER is never
-    // recorded, only the fact that the exact prompt was answered.
-    const authorization = ctx.reflect.get('authorization')
-    if (authorization === undefined || typeof authorization.registerFlow !== 'function') {
-      throw new Error('m4-c1-host-work: f7a-authorization requires the official ctx.authorization service')
-    }
-    const barrier = name => join(root, name)
-    const waitFor = async (name, signal) => {
-      await waitForBarrier(barrier(name), signal)
-    }
-    const holdIfPresent = async (holdName, releaseName, phase, signal, run) => {
-      if (!existsSync(barrier(holdName))) return
-      record(`f7a-${phase}-held`, { run })
-      await waitFor(releaseName, signal)
-      record(`f7a-${phase}-released`, { run })
-    }
-    const answer = async (session, prompt) => {
-      const value = await session.prompt(prompt)
-      // The value may be a secret: record only the prompt kind, never the text.
-      record('f7a-prompt-answered', { kind: prompt.kind, message: prompt.message })
-      return value
-    }
-    let mainRunCount = 0
-    const runMain = async session => {
-      mainRunCount += 1
-      const run = mainRunCount
-      record('f7a-run-start', { key: 'llm-pi-ai/f7a-main', run, method: session.method })
-      session.notify({ message: 'F7A sign-in', url: 'https://provider.example/f7a', code: 'F7A-CODE-1' })
-      await holdIfPresent('f7a-hold-before-prompt', 'f7a-release-before-prompt', 'before-prompt', session.signal, run)
-      if (existsSync(barrier('f7a-withdraw'))) {
-        const controller = new AbortController()
-        const losing = session.prompt({
-          kind: 'text',
-          message: 'F7A losing prompt',
-          signal: controller.signal,
-        }).then(
-          () => 'answered',
-          () => 'withdrawn',
-        )
-        // Retire the losing prompt of the race, exactly as a real flow does;
-        // the prompt-level withdrawal must NOT cancel the whole attempt.
-        setTimeout(() => controller.abort(), 50)
-        const outcome = await losing
-        record('f7a-withdrawn-prompt', { outcome, run })
-        if (outcome !== 'withdrawn') throw new Error('m4-c1-host-work: the losing F7A prompt was not withdrawn')
-        await answer(session, { kind: 'text', message: 'F7A winning prompt' })
-      }
-      await answer(session, { kind: 'secret', message: 'F7A secret code', placeholder: 'F7A-SECRET' })
-      const label = await answer(session, { kind: 'text', message: 'F7A account label' })
-      const choice = await answer(session, {
-        kind: 'select',
-        message: 'F7A choose account',
-        options: [{ id: 'primary', label: 'Primary' }, { id: 'secondary', label: 'Secondary' }],
-      })
-      await session.commit({
-        kind: 'grant',
-        payload: { provider: 'f7a-main', label, choice },
-      })
-      record('f7a-committed', { key: 'llm-pi-ai/f7a-main', run })
-      await holdIfPresent('f7a-hold-after-commit', 'f7a-release-after-commit', 'after-commit', session.signal, run)
-      record('f7a-run-end', { key: 'llm-pi-ai/f7a-main', run })
-    }
-    const runOther = async session => {
-      record('f7a-run-start', { key: 'llm-pi-ai/f7a-other', method: session.method })
-      session.notify({ message: 'F7A other sign-in', url: 'https://provider.example/f7a-other' })
-      await answer(session, { kind: 'secret', message: 'F7A other secret' })
-      await session.commit({
-        kind: 'grant',
-        payload: { provider: 'f7a-other' },
-      })
-      record('f7a-committed', { key: 'llm-pi-ai/f7a-other' })
-      record('f7a-run-end', { key: 'llm-pi-ai/f7a-other' })
-    }
-    const register = (id, label, run) => {
-      ctx.effect(() => authorization.registerFlow({
-        key: credentialKey('llm-pi-ai', id),
-        label,
-        methods: [{ id: 'device', label: 'Continue in the browser' }],
-        async run(session) {
-          try {
-            await run(session)
-          } catch (error) {
-            record('f7a-run-failed', {
-              key: `llm-pi-ai/${id}`,
-              aborted: session.signal.aborted,
-              code: typeof error?.code === 'string' ? error.code : undefined,
-            })
-            throw error
-          }
-        },
-      }), `f7a-authorization-${id}`)
-    }
-    register('f7a-main', 'F7A main', runMain)
-    register('f7a-other', 'F7A other', runOther)
-    // The committed flow records are fixture products on the shared lane's ONE
-    // dshHome: snapshot and restore them through the official store at row
-    // disposal so no later case inherits them (same lifecycle as the F7B
-    // seeds). The case asserts the restored listing after shutdown.
-    const credentials = ctx.reflect.get('credentials')
-    if (credentials === undefined || typeof credentials.modifyRecord !== 'function') {
-      throw new Error('m4-c1-host-work: f7a-authorization requires the official ctx.credentials service')
-    }
-    const flowKeys = [credentialKey('llm-pi-ai', 'f7a-main'), credentialKey('llm-pi-ai', 'f7a-other')]
-    const baselineKeys = (await credentials.listRecords()).map(entry => String(entry.key)).sort()
-    const baseline = []
-    for (const key of flowKeys) {
-      baseline.push({ key, pre: await credentials.readRecord(key) })
-    }
-    record('f7a-flows-registered', { keys: ['llm-pi-ai/f7a-main', 'llm-pi-ai/f7a-other'], baselineKeys })
-    ctx.effect(() => async () => {
-      for (const { key, pre } of baseline) {
-        if (pre === undefined) await credentials.deleteRecord(key)
-        else await credentials.modifyRecord(key, async () => pre)
-      }
-      const restored = await credentials.listRecords()
-      record('f7a-records-restored', {
-        baselineKeys,
-        keys: restored.map(entry => String(entry.key)).sort(),
-      })
-    }, 'f7a-records-restorer')
-  }
-
-  if (scenario === 'f7b-credential-records') {
-    // F7B stored-record qualification. The OFFICIAL `ctx.credentials` store is
-    // the only authority: every seed goes through its read-modify-write path,
-    // the fixture never edits the YAML file and never mounts a second
-    // credential service. Sentinels live in the record payloads only; a
-    // qualification proof line records keys/kinds, never a value.
-    const credentials = ctx.reflect.get('credentials')
-    if (credentials === undefined || typeof credentials.modifyRecord !== 'function') {
-      throw new Error('m4-c1-host-work: f7b-credential-records requires the official ctx.credentials service')
-    }
-    const seeds = [
-      {
-        key: credentialKey('llm-pi-ai', 'f7b-grant'),
-        record: { kind: 'grant', payload: { token: 'f7b-grant-token-sentinel-20261112' } },
-      },
-      {
-        key: credentialKey('llm-pi-ai', 'f7b-api-key'),
-        record: {
-          kind: 'api-key',
-          key: 'f7b-api-key-value-sentinel-20261112',
-          env: { F7B_ENV: 'f7b-env-value-sentinel-20261112' },
-        },
-      },
-      {
-        key: credentialKey('other-plugin', 'f7b-orphan'),
-        record: { kind: 'grant', payload: { token: 'f7b-orphan-token-sentinel-20261112' } },
-      },
-      {
-        // The DeepSeek Account grant: seeded so the smoke can prove the generic
-        // records list EXCLUDES it while the Account page owns it.
-        key: credentialKey('deepseek-account-platform', 'default'),
-        record: {
-          kind: 'grant',
-          payload: process.env.C1_ACCOUNT_ISSUER === undefined
-            ? { token: 'f7b-account-token-sentinel-20261112' }
-            : {
-                version: 1,
-                token: 'f7b-account-token-sentinel-20261112',
-                issuer: process.env.C1_ACCOUNT_ISSUER,
-              },
-        },
-      },
-    ]
-    // The shared lane reuses ONE dshHome across cases: snapshot every seed key
-    // BEFORE its write so disposal can restore the exact pre-case record state
-    // through the SAME official authority (a pre-existing record is written
-    // back, a fixture-only record is deleted). Every path that reaches a clean
-    // Host shutdown — case success, assertion failure, exception — disposes
-    // this row, and the restored listing is recorded so the case can assert a
-    // zero record delta before the next case boots.
-    const baselineKeys = (await credentials.listRecords()).map(entry => String(entry.key)).sort()
-    const baseline = []
-    for (const seed of seeds) {
-      baseline.push({ key: seed.key, pre: await credentials.readRecord(seed.key) })
-    }
-    for (const seed of seeds) {
-      await credentials.modifyRecord(seed.key, async () => seed.record)
-    }
-    const listed = await credentials.listRecords()
-    record('f7b-records-seeded', {
-      keys: listed.map(entry => String(entry.key)).sort(),
-      kinds: listed.map(entry => `${String(entry.key)}:${entry.kind}`).sort(),
-      baselineKeys,
-    })
-    // The REAL official record-updated event is the observable commit proof the
-    // smoke waits for after a delete (one key, never a payload).
-    ctx.effect(() => ctx.on('credentials/record-updated', (key) => {
-      record('f7b-record-updated', { key: String(key) })
-    }), 'f7b-record-updated-observer')
-    ctx.effect(() => async () => {
-      for (const { key, pre } of baseline) {
-        if (pre === undefined) await credentials.deleteRecord(key)
-        else await credentials.modifyRecord(key, async () => pre)
-      }
-      const restored = await credentials.listRecords()
-      record('f7b-records-restored', {
-        baselineKeys,
-        keys: restored.map(entry => String(entry.key)).sort(),
-      })
-    }, 'f7b-records-restorer')
-  }
-
-  if (scenario === 'session-policy-f8' || scenario === 'session-policy-f8-replay') {
-    // M6-1 F8 exact-Session policy qualification. The OFFICIAL `ctx.approval`
-    // and `ctx.sandboxPolicy` services are the only policy authority: the
-    // seeds and the replayed facts are computed from THEIR projections, never
-    // from a TUI mirror. The fixture records policy VALUES only (no session
-    // paths, no agent objects).
-    const approval = ctx.reflect.get('approval')
-    const sandboxPolicy = ctx.reflect.get('sandboxPolicy')
-    if (approval === undefined || sandboxPolicy === undefined) {
-      throw new Error('m4-c1-host-work: session-policy-f8 requires the official ctx.approval and ctx.sandboxPolicy services')
-    }
-    const sessionA = process.env.C1_F8_SESSION_A
-    const sessionB = process.env.C1_F8_SESSION_B
-    const cwd = process.env.C1_F8_CWD
-    if (sessionA === undefined || sessionA === '' || cwd === undefined || cwd === '') {
-      throw new Error('m4-c1-host-work: session-policy-f8 requires its isolated Session ids and Host cwd')
-    }
-    const factsOf = session => ({
-      approvalOverride: approval.overrideOf(session) ?? null,
-      approvalEffective: approval.overrideOf(session) ?? approval.config?.policy ?? 'ask',
-      sandboxOverride: sandboxPolicy.overrideOf(session) ?? null,
-      sandboxEffective: sandboxPolicy.resolve({ session }).mode,
-    })
-    if (scenario === 'session-policy-f8-replay') {
-      // DURABLE REPLAY: a FRESH Host loads the persisted Session log through
-      // the official registry and the projections re-derive the facts.
-      const resumed = await ctx.agents.resume({
-        resumeSessionId: SessionId(sessionA),
-        agentOptions: { provider: 'c1-qualification', model: 'c1' },
-      })
-      ctx.effect(() => () => resumed.dispose())
-      record('f8-replayed', {
-        sessionId: String(resumed.agent.id),
-        ...factsOf(resumed.agent.session),
-      })
-    } else {
-      const officialApproval = await import('@deepseek-ai/dsh-user-approval')
-      const officialSandbox = await import('@deepseek-ai/dsh-sandbox-policy')
-      const handles = []
-      for (const sessionId of [sessionA, sessionB]) {
-        if (sessionId === undefined || sessionId === '') {
-          throw new Error('m4-c1-host-work: session-policy-f8 requires BOTH isolated Session ids')
-        }
-        const handle = await ctx.agents.create({
-          sessionId: SessionId(sessionId),
-          meta: { cwd },
-          agentOptions: { provider: 'c1-qualification', model: 'c1' },
-        })
-        ctx.effect(() => () => handle.dispose())
-        handles.push(handle)
-      }
-      const [a, b] = handles
-      // A keeps the deployment defaults (approval ask / sandbox default); B
-      // carries an INDEPENDENT approval never and a workspace-write sandbox
-      // override, written through the OFFICIAL durable event path.
-      officialApproval.setApprovalPolicy(b.agent.session, 'never')
-      officialSandbox.setSandboxMode(b.agent.session, 'workspace-write')
-      // Observe the official durable knob events (type + policy/mode only).
-      ctx.effect(() => ctx.on('session/event', (session, event) => {
-        if (event?.type !== 'approval/policy' && event?.type !== 'sandbox/mode') return
-        record('f8-knob-event', {
-          sessionId: String(session.id),
-          type: event.type,
-          value: event.data?.policy ?? event.data?.mode ?? null,
-        })
-      }), 'f8-knob-observer')
-      record('f8-seeded', {
-        sessions: [
-          { sessionId: String(a.agent.id), ...factsOf(a.agent.session) },
-          { sessionId: String(b.agent.id), ...factsOf(b.agent.session) },
-        ],
-      })
     }
   }
 
