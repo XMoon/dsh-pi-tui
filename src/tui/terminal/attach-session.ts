@@ -70,14 +70,116 @@ interface QueuedInput {
 
 const utf8 = new TextEncoder()
 
-const CPR_REPLY = /^\x1b\[\d+;\d+R$/u
-const DA_REPLY = /^\x1b\[[?>][\d;]*c$/u
-const DSR_REPLY = /^\x1b\[[03]n$/u
-const OSC_COLOR_REPLY = /^\x1b\](?:10|11|12);.*(?:\x07|\x1b\\)$/u
+const TERMINAL_REPLY_PATTERNS: readonly RegExp[] = [
+  /^\x1b\[\d+;\d+R/u, // CPR
+  /^\x1b\[[?>][\d;]*c/u, // DA1 / DA2
+  /^\x1b\[[03]n/u, // DSR
+  /^\x1b\[\?997;[12]n/u, // mode 2031 color-scheme report
+  /^\x1b\[\?[\d;]*u/u, // Kitty keyboard protocol flags reply
+  /^\x1b\[\?\d+;\d+\$y/u, // DECRQM reply
+  /^\x1b\[(?:4|8);\d+;\d+t/u, // cell-size / window-size report
+  /^\x1b\[[IO]/u, // focus in / focus out
+]
+const OSC_COLOR_REPLY = /^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)/u
+const RESTORE_SEQUENCE = [
+  '\x1b[?2004l', // bracketed paste
+  '\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l', // mouse + focus
+  '\x1b[?1l', // normal cursor keys
+  '\x1b[<u', // pop Kitty keyboard flags
+  '\x1b[>4;0m', // modifyOtherKeys
+  '\x1b[r', // default scroll region
+  '\x1b[?7h', // autowrap
+  '\x1b[?25h\x1b[0m\x1b[?1049l', // cursor, SGR, leave alt screen
+].join('')
 
-/** True only when the whole chunk is a pure terminal-protocol query reply. */
+interface TerminalInputSegment {
+  readonly typed: boolean
+  readonly text: string
+}
+
+interface TerminalInputScan {
+  readonly segments: readonly TerminalInputSegment[]
+  readonly pending: string
+}
+
+function matchTerminalReply(text: string): string | undefined {
+  for (const pattern of TERMINAL_REPLY_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match !== null) return match[0]
+  }
+  const osc = OSC_COLOR_REPLY.exec(text)
+  return osc === null ? undefined : osc[0]
+}
+
+function isTerminalReplyPrefix(text: string): boolean {
+  if (text.length < 2 || text.length > 4096 || text.charCodeAt(0) !== 0x1b) return false
+  if (text.startsWith('\x1b[')) {
+    const body = text.slice(2)
+    // Parameter/intermediate bytes can still be completed into a CSI reply;
+    // a final byte means this is not a pending reply prefix.
+    for (let index = 0; index < body.length; index += 1) {
+      const code = body.charCodeAt(index)
+      if (code < 0x20 || code > 0x3f) return false
+    }
+    return true
+  }
+  if (!text.startsWith('\x1b]')) return false
+  const body = text.slice(2)
+  const separator = body.indexOf(';')
+  if (separator === -1) {
+    return /^\d*$/u.test(body)
+      && ['4', '10', '11', '12'].some(selector => selector.startsWith(body))
+  }
+  if (!['4', '10', '11', '12'].includes(body.slice(0, separator))) return false
+  const payload = body.slice(separator + 1)
+  if (payload.includes('\x07')) return false
+  const esc = payload.indexOf('\x1b')
+  return esc === -1 || esc === payload.length - 1
+}
+
+function scanTerminalInput(text: string): TerminalInputScan {
+  const segments: TerminalInputSegment[] = []
+  let user = ''
+  const flushUser = (): void => {
+    if (user === '') return
+    segments.push({ typed: true, text: user })
+    user = ''
+  }
+  let index = 0
+  while (index < text.length) {
+    if (text.charCodeAt(index) === 0x1b) {
+      const rest = text.slice(index)
+      const reply = matchTerminalReply(rest)
+      if (reply !== undefined) {
+        flushUser()
+        const previous = segments.at(-1)
+        if (previous !== undefined && !previous.typed) {
+          segments[segments.length - 1] = { typed: false, text: previous.text + reply }
+        } else {
+          segments.push({ typed: false, text: reply })
+        }
+        index += reply.length
+        continue
+      }
+      if (isTerminalReplyPrefix(rest)) {
+        flushUser()
+        return { segments, pending: rest }
+      }
+    }
+    user += text[index]!
+    index += 1
+  }
+  flushUser()
+  return { segments, pending: '' }
+}
+
+/** True only when the whole chunk consists of terminal-protocol query replies. */
 export function isTerminalProtocolReply(chunk: string): boolean {
-  return CPR_REPLY.test(chunk) || DA_REPLY.test(chunk) || DSR_REPLY.test(chunk) || OSC_COLOR_REPLY.test(chunk)
+  if (chunk.length === 0) return false
+  const scan = scanTerminalInput(chunk)
+  return scan.pending === ''
+    && scan.segments.length > 0
+    && scan.segments.every(segment => !segment.typed)
 }
 
 function windowTitle(title: string): string {
@@ -112,6 +214,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   let inFlightBytes = 0
   let viewportCols = 0
   let viewportRows = 0
+  let pendingReply = ''
 
   const stop = (reason: Exclude<TerminalAttachReason, 'not-tty'>, error?: string): void => {
     if (outcomeReason === undefined) outcomeReason = reason
@@ -166,14 +269,14 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     flushInput()
   }
 
-  const enqueueWrite = (data: string): void => {
+  const enqueueWrite = (data: string, typed: boolean): void => {
     if (!writable || data.length === 0) return
     const inputBytes = utf8.encode(data).byteLength
     enqueue({
       type: 'write',
       sequence: sequence + 1,
       data,
-      ...(isTerminalProtocolReply(data) ? {} : { typed: true }),
+      ...(typed ? { typed: true } : {}),
     }, inputBytes)
   }
 
@@ -187,10 +290,20 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
     if (text.length === 0) return
     if (text.includes('\x1d')) {
+      pendingReply = ''
       stop('detached')
       return
     }
-    enqueueWrite(text)
+    if (!writable) {
+      pendingReply = ''
+      return
+    }
+    const scan = scanTerminalInput(pendingReply + text)
+    pendingReply = scan.pending
+    for (const segment of scan.segments) {
+      if (outcomeReason !== undefined) break
+      enqueueWrite(segment.text, segment.typed)
+    }
   }
 
   const onResize = (): void => {
@@ -230,7 +343,10 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
                 viewportCols = cols
                 viewportRows = rows
                 writable = frame.info.state === 'running' && frame.writable
-                if (writable && (frame.info.cols !== cols || frame.info.rows !== rows)) {
+                if (frame.info.state !== 'running') {
+                  pendingReply = ''
+                  stop('exited', frame.info.state === 'failed' ? frame.info.error : undefined)
+                } else if (writable && (frame.info.cols !== cols || frame.info.rows !== rows)) {
                   enqueueResize(cols, rows)
                 } else {
                   flushInput()
@@ -243,7 +359,12 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
               case 'state': {
                 lastInfo = frame.info
                 writable = frame.info.state === 'running' && frame.writable
-                if (writable) flushInput()
+                if (frame.info.state !== 'running') {
+                  pendingReply = ''
+                  stop('exited', frame.info.state === 'failed' ? frame.info.error : undefined)
+                } else if (writable) {
+                  flushInput()
+                }
                 break
               }
               case 'ack': {
@@ -283,7 +404,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
         stdin.pause()
       }
     } finally {
-      stdout.write('\x1b[?25h\x1b[0m\x1b[?1049l')
+      stdout.write(RESTORE_SEQUENCE)
     }
   }
 

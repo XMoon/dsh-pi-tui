@@ -2611,6 +2611,8 @@ export interface TuiAppOptions {
    * existing composition unchanged.
    */
   onTerminalOwnership?: (owned: boolean) => void
+  /** Re-assert the surface's OSC 0 title after an exclusive terminal handoff. */
+  restoreTerminalTitle?: () => void
   /**
    * The structural icon palette (emoji | symbols | minimal), read once at
    * startup from the persisted settings. Runtime switches go through
@@ -3857,6 +3859,7 @@ export class TuiApp {
   private readonly onProgramStatus: ((status: ProgramStatus) => void) | undefined
   /** The read-only physical terminal ownership observation (see options). */
   private readonly onTerminalOwnership: ((owned: boolean) => void) | undefined
+  private readonly restoreTerminalTitle: (() => void) | undefined
   /**
    * The already-SETTLED outcome of the current main-Agent running interval, as
    * proven by the application evidence fold before this commit. It only
@@ -5458,6 +5461,7 @@ export class TuiApp {
     this.terminalProgressMode = options.terminalProgressMode ?? DEFAULT_TERMINAL_PROGRESS_MODE
     this.onProgramStatus = options.onProgramStatus
     this.onTerminalOwnership = options.onTerminalOwnership
+    this.restoreTerminalTitle = options.restoreTerminalTitle
     this.extensionHost = options.extensionHost
     this.onTerminalResize = options.onTerminalResize
     this.onWorkflowAction = options.onWorkflowAction
@@ -6471,6 +6475,18 @@ export class TuiApp {
     // The suspend stopped the active screen (clearing OSC 9;4 + its
     // keepalive): restore a still-desired busy state (plan §7/§12.7).
     this.enterTerminalPresentation()
+    // The exclusive terminal may have changed focus-reporting or title modes
+    // before restoring them; re-assert the surface-owned presentation facts.
+    try {
+      this.terminal.write(ENABLE_FOCUS_REPORTING)
+    } catch {
+      // A broken stdout degrades focus reporting silently.
+    }
+    try {
+      this.restoreTerminalTitle?.()
+    } catch {
+      // A broken stdout degrades the title update silently.
+    }
     // A screen that was STOPPED owned no terminal, so the SIXEL readiness
     // projection must be re-bound and re-observed here: the suspend also released
     // the OSC 11 observation, and a resize processed while $EDITOR held the tty

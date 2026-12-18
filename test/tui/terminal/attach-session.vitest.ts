@@ -252,6 +252,23 @@ async function waitForScreen(fixture: Awaited<ReturnType<typeof started>>, scree
   })
 }
 
+function assertTerminalRestored(fixture: Awaited<ReturnType<typeof started>>): void {
+  assert.equal(fixture.stdin.rawMode, false, 'raw mode is restored')
+  assert.equal(fixture.stdin.paused, 1, 'stdin is paused again')
+  assert.equal(fixture.stdin.listenerCount(), 0, 'the data listener is removed')
+  assert.equal(fixture.stdout.listenerCount(), 0, 'the resize listener is removed')
+  const output = fixture.stdout.text()
+  assert.ok(output.includes('\x1b[?2004l'), 'bracketed paste is disabled')
+  assert.ok(output.includes('\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l'),
+    'mouse tracking and focus reporting are disabled')
+  assert.ok(output.includes('\x1b[?1l'), 'normal cursor keys are restored')
+  assert.ok(output.includes('\x1b[<u'), 'Kitty keyboard flags are popped')
+  assert.ok(output.includes('\x1b[>4;0m'), 'modifyOtherKeys is disabled')
+  assert.ok(output.includes('\x1b[?7h'), 'autowrap is restored')
+  assert.ok(output.includes('\x1b[?25h\x1b[0m\x1b[?1049l'),
+    'cursor visibility, SGR and the main screen are restored')
+}
+
 test('snapshot renders, output passes through and a clamped resize is sent for a size mismatch', async () => {
   const fixture = await started({ columns: 200, rows: 60, env: { maxCols: 120, maxRows: 40 } })
   const stream = fixture.getStream()!
@@ -275,9 +292,10 @@ test('snapshot renders, output passes through and a clamped resize is sent for a
     info: { ...info, state: 'exited', exitCode: 0 },
     writable: false,
   })
-  stream.finish()
   const result = await fixture.result
   assert.equal(result.reason, 'exited')
+  assert.ok(stream.disposeCalls >= 1, 'the terminal exit disposes the attachment stream')
+  assertTerminalRestored(fixture)
 })
 
 test('Ctrl+] detaches locally without forwarding and restores raw mode and the main screen', async () => {
@@ -292,12 +310,7 @@ test('Ctrl+] detaches locally without forwarding and restores raw mode and the m
     const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
     assert.equal(writes.length, 0, 'the detach chunk is never forwarded to the Host')
     assert.equal(fixture.closeCalls(), 0, 'detaching never closes the Host terminal process')
-    assert.equal(fixture.stdin.rawMode, false, 'raw mode is restored')
-    assert.equal(fixture.stdin.paused, 1, 'stdin is paused again')
-    assert.equal(fixture.stdin.listenerCount(), 0, 'the data listener is removed')
-    assert.equal(fixture.stdout.listenerCount(), 0, 'the resize listener is removed')
-    assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'),
-      'cursor visibility, SGR and the main screen are restored')
+    assertTerminalRestored(fixture)
   }
 })
 
@@ -323,18 +336,32 @@ test('multi-byte UTF-8 split across Buffer chunks reaches the Host intact', asyn
   assert.equal((await fixture.result).reason, 'detached')
 })
 
-test('terminal protocol replies send typed=false while ordinary input sends typed=true', async () => {
+test('terminal protocol replies send typed=false across split and coalesced chunks while ordinary input sends typed=true', async () => {
   const replies = [
     '\x1b[12;34R',
     '\x1b[?1;2c',
     '\x1b[>0;276;0c',
     '\x1b[0n',
     '\x1b[3n',
+    '\x1b[?0u',
+    '\x1b[?997;2n',
+    '\x1b[I',
+    '\x1b[O',
     '\x1b]10;rgb:ffff/ffff/ffff\x07',
     '\x1b]11;rgb:0000/0000/0000\x1b\\',
   ]
   for (const reply of replies) assert.equal(isTerminalProtocolReply(reply), true, reply)
-  for (const input of ['a', '\x1b[12;34R x', 'abc\x1b[12;34R', '\x1b[12;34R\x1b[?1;2c']) {
+  assert.equal(isTerminalProtocolReply('\x1b[12;34R\x1b[?1;2c\x1b[I'), true,
+    'coalesced replies are all protocol replies')
+  for (const input of [
+    'a',
+    '\x1b[12;34R x',
+    'abc\x1b[12;34R',
+    '\x1b[12;',
+    '\x1b[',
+    '\x1b',
+    '\x1b]11;rgb:ffff/ffff/ffff',
+  ]) {
     assert.equal(isTerminalProtocolReply(input), false, input)
   }
 
@@ -342,22 +369,45 @@ test('terminal protocol replies send typed=false while ordinary input sends type
   const stream = fixture.getStream()!
   stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
   await waitForScreen(fixture, 'READY')
-  for (const reply of replies) fixture.stdin.emitData(reply)
-  await vi.waitFor(() => {
-    assert.equal(stream.sent.length, replies.length)
-  })
-  const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
-  assert.equal(writes.length, replies.length)
-  for (const write of writes) assert.equal(write.typed, undefined, 'protocol replies must not claim user takeover')
-  assert.deepEqual(writes.map(write => write.sequence), replies.map((_, index) => index + 1))
 
-  fixture.stdin.emitData('x')
+  fixture.stdin.emitData('\x1b[12;')
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0,
+    'an incomplete protocol reply waits for the rest of its bytes')
+  fixture.stdin.emitData('34R')
   await vi.waitFor(() => {
-    assert.equal(stream.sent.length, replies.length + 1)
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 1)
   })
-  const key = stream.sent.at(-1) as Extract<TerminalInput, { type: 'write' }>
-  assert.equal(key.data, 'x')
-  assert.equal(key.typed, true, 'real keyboard input marks the takeover write as typed')
+  fixture.stdin.emitData('\x1b[?1;2c\x1b[I')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 2)
+  })
+  fixture.stdin.emitData('\x1b]11;rgb:ffff/')
+  fixture.stdin.emitData('ffff/ffff\x07')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 3)
+  })
+  const replyWrites = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
+  assert.deepEqual(replyWrites.map(write => write.data), [
+    '\x1b[12;34R',
+    '\x1b[?1;2c\x1b[I',
+    '\x1b]11;rgb:ffff/ffff/ffff\x07',
+  ])
+  for (const write of replyWrites) assert.equal(write.typed, undefined, 'protocol replies must not claim user takeover')
+  assert.deepEqual(replyWrites.map(write => write.sequence), [1, 2, 3])
+
+  fixture.stdin.emitData('\x1b[1;1Rz')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.length, 5)
+  })
+  assert.deepEqual(stream.sent[3], { type: 'write', sequence: 4, data: '\x1b[1;1R' })
+  assert.deepEqual(stream.sent[4], { type: 'write', sequence: 5, data: 'z', typed: true },
+    'the user byte coalesced with a reply still marks its own frame typed')
+  fixture.stdin.emitData('\x1b')
+  await vi.waitFor(() => {
+    assert.equal(stream.sent.length, 6)
+  })
+  assert.deepEqual(stream.sent[5], { type: 'write', sequence: 6, data: '\x1b', typed: true },
+    'a lone Escape key is ordinary user input, never buffered as a reply prefix')
   fixture.stdin.emitData('\x1d')
   assert.equal((await fixture.result).reason, 'detached')
 })
@@ -402,7 +452,6 @@ test('inputWindow queues input until an acknowledgement releases it', async () =
   fixture.stdin.emitData('c')
   assert.equal(stream.sent.length, 2, 'a refused acknowledgement keeps the stream read-only')
   stream.push({ type: 'state', info: { ...info, state: 'exited', exitCode: 0 }, writable: false })
-  stream.finish()
   assert.equal((await fixture.result).reason, 'exited')
 })
 
@@ -415,10 +464,7 @@ test('an input overflow aborts the attach as input-overflow and restores the ter
   const result = await fixture.result
   assert.equal(result.reason, 'input-overflow')
   assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
-  assert.equal(fixture.stdin.rawMode, false)
-  assert.equal(fixture.stdin.listenerCount(), 0)
-  assert.equal(fixture.stdout.listenerCount(), 0)
-  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+  assertTerminalRestored(fixture)
 })
 
 test('remote exit restores the terminal unconditionally', async () => {
@@ -429,15 +475,29 @@ test('remote exit restores the terminal unconditionally', async () => {
   await waitForScreen(fixture, 'READY')
   assert.equal(fixture.stdin.rawMode, true)
   stream.push({ type: 'state', info: { ...info, state: 'exited', exitCode: 7 }, writable: false })
-  stream.finish()
   const result = await fixture.result
   assert.equal(result.reason, 'exited')
   assert.equal(result.reason === 'exited' ? result.info?.exitCode : undefined, 7)
-  assert.equal(fixture.stdin.rawMode, false)
-  assert.equal(fixture.stdin.paused, 1)
-  assert.equal(fixture.stdin.listenerCount(), 0)
-  assert.equal(fixture.stdout.listenerCount(), 0)
-  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+  assert.ok(stream.disposeCalls >= 1, 'the Host exited state ends the attach without another Ctrl+]')
+  assertTerminalRestored(fixture)
+})
+
+test('a failed Host terminal state exits the attachment with its error and restores the terminal', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  stream.push({
+    type: 'state',
+    info: { ...info, state: 'failed', error: 'pty failed' },
+    writable: false,
+  })
+  const result = await fixture.result
+  assert.equal(result.reason, 'exited')
+  assert.equal(result.reason === 'exited' ? result.info?.state : undefined, 'failed')
+  assert.equal(result.reason === 'exited' ? result.error : undefined, 'pty failed')
+  assertTerminalRestored(fixture)
 })
 
 test('a carrier failure restores the terminal unconditionally', async () => {
@@ -449,10 +509,7 @@ test('a carrier failure restores the terminal unconditionally', async () => {
   const result = await fixture.result
   assert.equal(result.reason, 'carrier-lost')
   assert.match(result.reason === 'carrier-lost' ? result.error ?? '' : '', /carrier lost/u)
-  assert.equal(fixture.stdin.rawMode, false)
-  assert.equal(fixture.stdin.listenerCount(), 0)
-  assert.equal(fixture.stdout.listenerCount(), 0)
-  assert.ok(fixture.stdout.text().includes('\x1b[?25h\x1b[0m\x1b[?1049l'))
+  assertTerminalRestored(fixture)
 })
 
 test('non-TTY streams are refused before any escape sequence or raw-mode change', async () => {

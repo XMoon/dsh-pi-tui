@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
-import { stripTerminalSequences } from '@xmoon76/pi-tui'
+import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import type {
   TerminalCreateRequest,
   TerminalEnvironment,
@@ -18,6 +18,7 @@ import {
   registerTerminalsCommand,
   type TerminalsCommandDeps,
 } from '../../src/tui/commands/terminals.ts'
+import { TerminalsOverlay } from '../../src/tui/components/terminals-overlay.ts'
 import type { TerminalAttachResult } from '../../src/tui/terminal/attach-session.ts'
 import type { TuiCommandSpec } from '../../src/commands.ts'
 import {
@@ -54,14 +55,18 @@ class TestTerminalPort implements TerminalPort {
   handBackCalls: Array<{ readonly terminalId: WebTerminalId; readonly confirmed: boolean }> = []
   handBackOutcomes: TerminalHandBackOutcome[] = ['returned']
   closeCalls: WebTerminalId[] = []
+  environmentCalls = 0
+  maxCols = 120
+  maxRows = 40
 
   async environment(): Promise<TerminalEnvironment> {
+    this.environmentCalls += 1
     return {
       cwd: '/workspace',
       maxInputBytes: 4096,
       maxBufferedBytes: 8192,
-      maxCols: 120,
-      maxRows: 40,
+      maxCols: this.maxCols,
+      maxRows: this.maxRows,
       scrollback: 1000,
     }
   }
@@ -172,6 +177,7 @@ function mount(options: {
   readonly rows?: number
   readonly fullscreen?: boolean
   readonly openExternalEditor?: (draft: string) => Promise<string>
+  readonly restoreTerminalTitle?: () => void
 } = {}) {
   const vt = new VirtualTerminal(options.columns ?? 100, options.rows ?? 30)
   const labels: string[] = []
@@ -188,7 +194,10 @@ function mount(options: {
   const events: TuiAppEvents = options.openExternalEditor === undefined
     ? base
     : { ...base, openExternalEditor: options.openExternalEditor }
-  const app = new TuiApp(vt, events, { displayState: { preset: 'full' } })
+  const app = new TuiApp(vt, events, {
+    displayState: { preset: 'full' },
+    ...(options.restoreTerminalTitle === undefined ? {} : { restoreTerminalTitle: options.restoreTerminalTitle }),
+  })
   app.start()
   startedApps.add(app)
   if (options.fullscreen === true) app.setFullscreen(true)
@@ -201,6 +210,25 @@ function plainLines(vt: VirtualTerminal): string[] {
 
 function plainView(vt: VirtualTerminal): string {
   return plainLines(vt).join('\n')
+}
+
+function findCell(vt: VirtualTerminal, text: string): { readonly row: number; readonly col: number } | undefined {
+  const lines = plainLines(vt)
+  for (let row = 0; row < lines.length; row += 1) {
+    const line = lines[row]!
+    const index = line.indexOf(text)
+    if (index < 0) continue
+    return { row, col: visibleWidth(line.slice(0, index)) }
+  }
+  return undefined
+}
+
+function pressAt(vt: VirtualTerminal, row: number, col: number): void {
+  vt.sendInput(`\x1b[<0;${col + 1};${row + 1}M`)
+}
+
+function releaseAt(vt: VirtualTerminal, row: number, col: number): void {
+  vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`)
 }
 
 async function waitForText(vt: VirtualTerminal, text: string, attempts = 20): Promise<void> {
@@ -374,16 +402,106 @@ test('x requires confirmation, n cancels it, and n creates a terminal from the f
   assert.equal(port.createCalls[0]!.cols, 80)
   assert.equal(port.createCalls[0]!.rows, 24)
   assert.equal(typeof port.createCalls[0]!.id, 'string')
+  assert.equal(port.environmentCalls, 1)
   await vt.waitForRender()
 
   port.availableShells = []
+  port.maxCols = 40
+  port.maxRows = 10
   vt.sendInput('n')
   await vi.waitFor(() => {
     assert.equal(port.createCalls.length, 2)
   })
   assert.equal('shellPath' in port.createCalls[1]!, false, 'an empty shell list omits shellPath')
+  assert.equal(port.createCalls[1]!.cols, 40, 'create clamps to the Host maxCols')
+  assert.equal(port.createCalls[1]!.rows, 10, 'create clamps to the Host maxRows')
   assert.notEqual(port.createCalls[1]!.id, port.createCalls[0]!.id)
   app.closeTerminalsOverlay()
+})
+
+test('the footer drops hints progressively and keeps a clickable Esc at 64 and 44 columns', async () => {
+  for (const [columns, rows] of [[64, 24], [44, 20]] as const) {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({
+      id: AGENT_ID,
+      title: 'Agent term',
+      origin: 'agent',
+      control: 'user',
+      state: 'running',
+    })]
+    const { vt, app, notices } = mount({ columns, rows, fullscreen: true })
+    try {
+      await openOverlay(app, port, notices)
+      await waitForText(vt, 'Agent term')
+      await vt.waitForRender()
+      const view = plainView(vt)
+      assert.match(view, /Esc close/u)
+      if (columns === 44) assert.match(view, /Enter attach/u, '44 cols keeps the primary attach hint')
+      const cell = findCell(vt, 'Esc close')
+      assert.ok(cell !== undefined, `Esc close must be painted at ${columns} columns`)
+      pressAt(vt, cell.row, cell.col)
+      releaseAt(vt, cell.row, cell.col)
+      await vt.waitForRender()
+      await vi.waitFor(() => {
+        assert.equal(port.watchSignals.at(-1)!.aborted, true)
+      })
+      assert.equal(plainView(vt).includes('Agent term'), false)
+    } finally {
+      startedApps.delete(app)
+      app.dispose()
+    }
+  }
+})
+
+test('a one-row overlay footer keeps a clickable Esc instead of dropping every hint', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({
+    id: AGENT_ID,
+    title: 'Agent term',
+    origin: 'agent',
+    control: 'user',
+    state: 'running',
+  })]
+  let closed = 0
+  const overlay = new TerminalsOverlay({
+    sessionId: 'session-1',
+    port,
+    attachTerminal: async () => ({ ok: false }),
+    notify: () => {},
+    close: () => { closed += 1 },
+    requestRender: () => {},
+    runOwned: (label, task, settle) => runOwned(label, task, { ...settle, diag }),
+  })
+  try {
+    overlay.setMaxRows(3)
+    await vi.waitFor(() => {
+      assert.ok(stripTerminalSequences(overlay.render(40).join('\n')).includes('Agent term'))
+    })
+    overlay.setMaxRows(1)
+    const rows = overlay.render(40)
+    const plain = rows.map(line => stripTerminalSequences(line)).join('\n')
+    assert.match(plain, /Esc close/u)
+    const row = rows.length - 1
+    const col = visibleWidth(stripTerminalSequences(rows[row]!).slice(0, stripTerminalSequences(rows[row]!).indexOf('Esc close')))
+    const event = (type: 'press' | 'click'): TuiMouseEvent => ({
+      type,
+      button: 'left',
+      x: col,
+      y: row,
+      screenX: col,
+      screenY: row,
+      width: 40,
+      height: rows.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    })
+    overlay.handleMouse(event('press'))
+    overlay.handleMouse(event('click'))
+    assert.equal(closed, 1)
+  } finally {
+    overlay.dispose()
+  }
 })
 
 test('attach closes the overlay, hints hand back after agent takeover, and an attach error restores the TUI surface', async () => {
@@ -437,13 +555,16 @@ test('attach closes the overlay, hints hand back after agent takeover, and an at
 test('runExclusiveTerminal and $EDITOR are mutually exclusive and preserve the draft round-trip', async () => {
   const gate = deferred<string>()
   let opens = 0
+  let titleRestores = 0
   const { vt, app } = mount({
     openExternalEditor: () => {
       opens += 1
       return gate.promise
     },
+    restoreTerminalTitle: () => { titleRestores += 1 },
   })
   app.setDraft('hello')
+  const focusWritesBefore = vt.writes.filter(write => write.includes('\x1b[?1004h')).length
   const editing = app.launchExternalEditor()
   await vi.waitFor(() => {
     assert.equal(opens, 1)
@@ -458,6 +579,9 @@ test('runExclusiveTerminal and $EDITOR are mutually exclusive and preserve the d
   await editing
   await vt.waitForRender()
   assert.equal(app.getDraft(), 'hello edited')
+  assert.equal(titleRestores, 1, 'the surface title is restored after the editor handoff')
+  assert.ok(vt.writes.filter(write => write.includes('\x1b[?1004h')).length > focusWritesBefore,
+    'focus reporting is re-asserted after the exclusive terminal returns')
 
   const hold = deferred<void>()
   let entered = false
@@ -474,6 +598,7 @@ test('runExclusiveTerminal and $EDITOR are mutually exclusive and preserve the d
   hold.resolve()
   assert.deepEqual(await attaching, { ok: true, value: 'attached' })
   await vt.waitForRender()
+  assert.equal(titleRestores, 2, 'the surface title is restored after an attach handoff')
   app.setDraft('')
   vt.sendInput('ok')
   assert.equal(app.getDraft(), 'ok', 'the surface is live again after the exclusive terminal returns')

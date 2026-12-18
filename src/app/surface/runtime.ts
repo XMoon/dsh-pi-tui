@@ -801,6 +801,8 @@ export interface SurfaceMountDeps {
   readonly events: TuiAppEvents
   /** Read-only physical terminal ownership observation (see TuiAppOptions). */
   readonly onTerminalOwnership?: (owned: boolean) => void
+  /** Re-assert the terminal title after an exclusive terminal handoff. */
+  readonly restoreTerminalTitle?: () => void
   /**
    * The ONE application intake owner of a terminal bracketed pasted image
    * file path. The PiTui branch injects it into `TuiApp` directly; the TSP
@@ -3367,6 +3369,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
 
   const buildOptions = (deps: SurfaceMountDeps, imageLoader: ImageLoader, svgRasterLoader: SvgRasterLoader | undefined): TuiAppOptions => ({
     ...(deps.onTerminalOwnership === undefined ? {} : { onTerminalOwnership: deps.onTerminalOwnership }),
+    ...(deps.restoreTerminalTitle === undefined ? {} : { restoreTerminalTitle: deps.restoreTerminalTitle }),
     // Ctrl+R input-history search: the runner owns the Host/search authority,
     // the surface owns the panel lifecycle.
     ...(deps.historySearchRead === undefined ? {} : { historySearchRead: deps.historySearchRead }),

@@ -3722,6 +3722,7 @@ export function applyRunnerWithRuntime(
               else programResumeReporter.suspend()
             },
           }),
+      restoreTerminalTitle: () => { status.refreshTerminalTitle() },
       terminalPastedPath: pastedImageIntake,
       ...(remoteSources?.actionCards === undefined ? {} : { actionCards: remoteSources.actionCards }),
       ...(rendererMount === undefined ? {} : { renderer: rendererMount }),

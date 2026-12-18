@@ -349,12 +349,15 @@ export class TerminalsOverlay implements Component {
 
   private createTerminal(): void {
     this.runAction('terminals create', async () => {
-      const shells = await this.host.port.shells(this.host.sessionId, this.watchAbort.signal)
+      const [environment, shells] = await Promise.all([
+        this.host.port.environment(this.host.sessionId, this.watchAbort.signal),
+        this.host.port.shells(this.host.sessionId, this.watchAbort.signal),
+      ])
       const shellPath = shells[0]?.path
       await this.host.port.create(this.host.sessionId, {
         id: randomUUID() as WebTerminalId,
-        cols: CREATE_COLS,
-        rows: CREATE_ROWS,
+        cols: Math.min(CREATE_COLS, environment.maxCols),
+        rows: Math.min(CREATE_ROWS, environment.maxRows),
         ...(shellPath === undefined ? {} : { shellPath }),
       }, this.watchAbort.signal)
     }, () => {})
@@ -521,7 +524,18 @@ export class TerminalsOverlay implements Component {
     const prefix = parts.length === 0 ? '' : `${parts.join(SEPARATOR)}${SEPARATOR}`
     const start = visibleWidth(prefix)
     const end = start + visibleWidth(escLabel)
-    if (end > width) return truncateToWidth(color.primary(escLabel), width, '…')
+    if (end > width) {
+      if (width > 0) {
+        hits.push({
+          row,
+          startCol: 0,
+          endCol: width,
+          identity: `esc:${row}:0:${width}`,
+          kind: 'esc',
+        })
+      }
+      return truncateToWidth(color.primary(escLabel), width, '…')
+    }
     let offset = 0
     for (const part of parts) {
       const partWidth = visibleWidth(part)
@@ -564,7 +578,14 @@ export class TerminalsOverlay implements Component {
         return this.paintFooter(parts, escLabel, width, row, hits)
       }
     }
-    return truncateToWidth(color.primary(escLabel), width, '…')
+    return this.paintFooter([], escLabel, width, row, hits)
+  }
+
+  private normalFooter(width: number, row: number, hits: PaintedHit[]): string {
+    const escLabel = 'Esc close'
+    const chosen = [...this.footerHints()]
+    while (chosen.length > 0 && visibleWidth([...chosen, escLabel].join(SEPARATOR)) > width) chosen.pop()
+    return this.paintFooter(chosen, escLabel, width, row, hits)
   }
 
   private layout(width: number): OverlayLayout {
@@ -572,7 +593,7 @@ export class TerminalsOverlay implements Component {
     if (this.maxRows === 1) {
       const hits: PaintedHit[] = []
       const text = this.confirm === undefined
-        ? this.paintFooter(this.footerHints(), 'Esc close', width, 0, hits)
+        ? this.normalFooter(width, 0, hits)
         : this.confirmFooter(width, 0, hits)
       return { rows: [text], hits }
     }
@@ -604,7 +625,7 @@ export class TerminalsOverlay implements Component {
     }
     const footerRow = rows.length
     rows.push(this.confirm === undefined
-      ? this.paintFooter(this.footerHints(), 'Esc close', width, footerRow, hits)
+      ? this.normalFooter(width, footerRow, hits)
       : this.confirmFooter(width, footerRow, hits))
     return { rows, hits }
   }
@@ -629,6 +650,10 @@ function attachNotice(
       return ['Detached from terminal.', 'info']
     }
     case 'exited': {
+      if (result.info?.state === 'failed') {
+        const message = result.error ?? result.info.error ?? 'terminal process failed'
+        return [`Terminal failed: ${sanitizeDisplayText(message)}`, 'error']
+      }
       const code = result.info?.exitCode
       return [code === undefined || code === null ? 'Terminal exited.' : `Terminal exited (${code}).`, 'info']
     }
