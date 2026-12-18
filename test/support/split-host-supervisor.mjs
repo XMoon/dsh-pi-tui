@@ -6434,9 +6434,7 @@ async function handleStartHost(message) {
           ? { shellPolicyPatches: true }
           : fixtureKind === 'file-probe'
             ? { fileProbe: true }
-            : fixtureKind === 'history-extra'
-              ? { historyExtra: true }
-              : fixtureKind === 'model-defaults'
+            : fixtureKind === 'model-defaults'
                 ? { keepBaseDefaultModel: true }
                 : fixtureKind === 'web-settings-probe'
                   ? { webSettingsProbe: true }
@@ -11420,7 +11418,6 @@ function handleProcessClientReadAuthority(message) {
     throw new Error(`INPUT_UNQUALIFIED: PROCESS_CLIENT_READ_AUTHORITY unknown op ${JSON.stringify(op)}`)
   }
   let payload
-  {
   const allowedFields = {
     read: ['op'],
     workspaces: ['op', 'window'],
@@ -11501,7 +11498,6 @@ function handleProcessClientReadAuthority(message) {
       callId,
       answers: { answers: [{ id: 'c1-question', selected: ['Proceed'] }] },
     }
-  }
   }
   assertPriorReadAuthoritySettled(handle)
   const business = handle.businessIdentities[0]
