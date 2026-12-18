@@ -1002,16 +1002,11 @@ test('LaunchAgent restart adopts the installed build without losing user customi
     // ── F. Official close and independent resource cleanup ───────────────────
     assertDaemon(await scene.runProfileDaemon('stop'), { host: 'stopped' }, 'the closing managed stop')
     await waitForPidGone(h2Pid!, 'rollback managed Host H2 after the closing stop')
-    // Closing uninstall runs after rolling back to the OLD build, which may
-    // report either pre-DAC-3 `stopped` or DAC-3 `unknown` for `host`.
-    const uninstalled = assertDaemon(await scene.runProfileDaemon('uninstall'), {
-      manager: 'unmanaged',
-      unit: 'none',
-      unitState: 'not-found',
-    }, 'the closing managed uninstall')
-    assert.ok(uninstalled.host === 'stopped' || uninstalled.host === 'unknown',
-      `the closing uninstall reported unexpected host=${uninstalled.host}`)
-    assert.equal(uninstalled.pid, undefined, 'the closing uninstall published a Host PID')
+    const uninstalled = await scene.runProfileDaemon('uninstall')
+    assert.equal(uninstalled.exitCode, 0,
+      `the closing managed uninstall failed: ${uninstalled.stderr.slice(-500)}`)
+    assert.equal(uninstalled.stdout, 'profile=pi-tui\nunit=none\n',
+      'the closing managed uninstall did not print the honest two-line result')
     assert.equal(existsSync(plistPath), false, 'the closing uninstall did not remove the managed plist')
     assertJobAbsent(label)
     assertNoHost(scene, 'after the closing uninstall')
