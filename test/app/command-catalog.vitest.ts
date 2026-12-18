@@ -126,11 +126,6 @@ function stubRunner(
     get currentSessionId() { return state.agent?.session.id },
     ensureSession: async () => {},
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
-    defaultSelection: () => undefined,
-    defaultIntent: undefined,
-    setDefaultIntent: () => {},
-    defaultIntentRecord: undefined,
-    settleIntent: () => {},
     tuiSettings: options.busyEnter === undefined
       ? undefined
       : {
@@ -204,13 +199,8 @@ function stubRunner(
       return { ok: true, next: await steps.create() }
     },
     currentPreset: () => undefined,
-    pendingPreset: undefined,
     effectivePresetId: undefined,
-    awaitPendingDefaultWrite: async () => {},
-    trackDefaultWrite: () => {},
-    get defaultIntentOutcome() { return undefined },
     setModelSelectionPending: () => {},
-    reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     displayPreset: () => displayPreset,
@@ -291,6 +281,41 @@ test('an initial snapshot installs Client skill wrappers and Host claims SYNCHRO
   assert.equal(wasAdvertised('host-alpha'), true, 'a Host command is advertised')
   assert.equal(wasAdvertised('exit'), true, 'a TUI built-in is advertised')
   assert.equal(wasAdvertised('missing'), false, 'an unknown name is never advertised')
+  app.stop()
+})
+
+test('clearing the catalog for the sessionless empty state removes live-only rows and a new snapshot installs fresh rows', () => {
+  const ctx = new Context()
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  ctx.provide('skills', fakeServices().skills as never)
+  const runner = stubRunner(ctx, app, { agent: fakeAgent('session-a') })
+  const installed = registerTuiCommands(runner, {
+    snapshot: snapshotOf({
+      commands: [{ name: 'host-alpha', description: 'Host alpha' }],
+      skills: [{ name: 'glab', description: 'GitLab CLI' }],
+    }),
+  })
+  assert.ok(runner.clientCommands.get('glab') !== undefined)
+  assert.equal(installed.wasAdvertised('host-alpha'), true)
+  installed.clearCatalogForSessionless()
+  assert.equal(runner.clientCommands.get('glab'), undefined, 'the old skill wrapper is disposed')
+  assert.equal(installed.wasAdvertised('glab'), false, 'the old skill name is no longer advertised')
+  assert.equal(installed.wasAdvertised('host-alpha'), false, 'the retired Host command row/claim is withdrawn')
+  assert.equal(installed.hostCatalogResolves('host-alpha'), false)
+  assert.equal(installed.hostOriginClaimOf({ name: 'host-alpha' }), undefined)
+  assert.equal(installed.wasAdvertised('exit'), true, 'Client built-ins stay available in the empty state')
+  installed.installSnapshot(snapshotOf({
+    commands: [{ name: 'host-beta', description: 'Host beta' }],
+    skills: [{ name: 'fresh-skill', description: 'Fresh live skill' }],
+  }))
+  assert.ok(runner.clientCommands.get('fresh-skill') !== undefined)
+  assert.equal(runner.clientCommands.get('glab'), undefined)
+  assert.equal(installed.wasAdvertised('host-beta'), true)
+  assert.equal(installed.wasAdvertised('host-alpha'), false)
+  assert.equal(installed.wasAdvertised('glab'), false)
   app.stop()
 })
 

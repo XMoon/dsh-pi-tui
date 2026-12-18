@@ -72,7 +72,6 @@ export interface SessionScopeFacts {
   forceContextMeasurementResult(): { readonly value: number | undefined; readonly observation: 'fresh' | 'last-known' | 'unavailable' }
   backendKind: 'direct' | 'remote'
   subscribeSessionScopeInvalidation(listener: () => void): () => void
-  refreshStandingCatalog(presetId: string | undefined, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
   applyPermissionPreset(
     scope: LiveSessionScope,
     presetId: string,
@@ -198,7 +197,6 @@ export function sessionScopeFacts(
       if (!scopeAuthority.isCurrent(scope)) throw new SupersededReadError('the session changed before the read')
       return { kind: 'failed', error: 'catalog refresh not wired in tests' }
     },
-    refreshStandingCatalog: async () => ({ kind: 'failed', error: 'catalog refresh not wired in tests' }),
     // The writes mirror the production stale-before-dispatch refusal.
     applyPermissionPreset: async (scope) => {
       // Two INDEPENDENT axes, exactly like the production provider: a stale scope

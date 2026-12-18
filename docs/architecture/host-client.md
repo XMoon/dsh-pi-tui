@@ -10,7 +10,7 @@ This document owns the long-lived Host/Client boundary: locality, semantic-port 
 | **Client-owned** | Mounted TUI/TSP surface, composer draft, local display disclosure (Compact/Full/Focus), overlays/focus, keybindings, local terminal sanitization, Client-local `./tui` extension UI slots. |
 
 Load-bearing rules:
-- **The Client process cwd/filesystem is never the Host workspace.** `@` file queries, delivered-file reads, and sessionless discovery resolve against Host-issued `workspaceId`, never a Client cwd or path guess.
+- **The Client process cwd/filesystem is never the Host workspace.** `@` file queries and delivered-file reads resolve against a live Host Session; the sessionless empty state issues no Host file discovery and never falls back to a Client cwd or path guess.
 - **No leaked Host objects**: Host service instances, Cordis Context, Agent/Session handles, and raw persistence never cross the Host/Client boundary.
 
 ## Semantic ports and composition
@@ -37,8 +37,8 @@ Load-bearing rules:
 ## Host-owned authorities over the Split wire
 
 - **Host composition**: The Host Profile's Loader is the composition authority for official Host business services (`src/app/host/pi-tui-host-runtime-owner.ts`); Client entries hold no root Host business teardown authority.
-- **Sessionless `@file` discovery**: Uses the Host-issued `workspaceId` from the official workspace authority; the Client never sends a cwd guess or local filesystem probe.
-- **Sessionless default-model write**: Exposed via one Owner-only private Host method that checks `owner-required` before reading config/Loader services.
+- **Sessionless Host discovery and completion (retired on the Client)**: The Client issues no workspace-scoped `piTuiFileReferences/listWorkspace` or `piTuiHostUserShell/completeWorkspace` requests; selecting a Host Workspace immediately binds a real blank Session. Those Host endpoints remain only for `local/3` cross-build compatibility.
+- **Sessionless default-model write (retired on the Client)**: The Client performs no sessionless default-model save; `/model` requires a live Session. The Owner-only Host `piTuiDefaultModel/saveSelection` endpoint remains only for `local/3` cross-build compatibility.
 - **Canonical TUI preferences & migration**: Single-sourced through the official Settings authority; Remote clients read/write typed descriptors over the Settings wire, never local shadow files.
 - **Per-Turn TUI prompt policy**: A same-Session fact frozen **once per Turn** until `turn/end` clears it; sessionless views never receive per-Turn prompt policy sections.
 - **Typed settings sub-domains** (subagent, agent-loop, shell-execution, session-log, saved preset default, per-package extension config): Consumers address typed semantic sub-domains, never raw namespaces or JSON paths. Reset is always the official field `unset` (never `set(inherited)`). Unobservable write settlement is `outcome-unconfirmed` / `indeterminate`, never claimed as success. Unavailable/unreadable settings report explicit status rather than fabricated defaults.

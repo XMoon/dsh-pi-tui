@@ -1020,7 +1020,6 @@ test('an open card retires synchronously when a non-blocking Presenter takes the
   await h.painted(() => h.cardPainted(), 'the card is up')
   const requestsBefore = h.requests.length
   const opened = h.renderer.modelPresentation?.open({
-    subject: { sessionId: 'ses_a', sessionless: false },
     isCurrent: () => true,
     apply: () => Promise.resolve({ outcome: 'committed' } as never),
     retry: () => {},

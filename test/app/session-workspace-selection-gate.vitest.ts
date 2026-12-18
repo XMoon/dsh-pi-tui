@@ -15,9 +15,7 @@ interface SampledSurface {
   readonly resumed: number
 }
 
-function surface(options: {
-  readonly awaitPendingDefaultWrite?: () => Promise<void>
-} = {}): SampledSurface {
+function surface(): SampledSurface {
   const calls = { prompts: 0, failures: [] as string[], resumed: 0, compositions: 0 }
   const record = (..._args: unknown[]): void => {}
   const value: SessionRuntimeSurface = {
@@ -51,7 +49,6 @@ function surface(options: {
     reportFirstSessionCreateFailure: (message: string) => { calls.failures.push(message) },
     promptWorkspaceSelection: () => { calls.prompts += 1 },
     notifyResumeFailure: () => { calls.resumed += 1 },
-    awaitPendingDefaultWrite: options.awaitPendingDefaultWrite ?? (async () => {}),
     newSessionId: () => 'session-new',
     currentOpening: () => 1,
     resetOpening: record,
@@ -97,7 +94,6 @@ function bind(input: {
   readonly host?: HostTape
   readonly sampled?: SampledSurface
   readonly resolve?: (intent: { readonly kind: string; readonly path?: string; readonly workspaceId?: string }) => Promise<ResolvedWorkspaceSelection>
-  readonly awaitPendingDefaultWrite?: () => Promise<void>
   readonly lifecycleSignal?: AbortSignal
 }): {
   readonly runtime: ReturnType<typeof bindSessionRuntime>
@@ -107,9 +103,7 @@ function bind(input: {
 } {
   const owner = createWorkspaceNextIntentOwner(input.launchCwd, input.provenance)
   const host = input.host ?? lifecycle({ ...(input.resolve === undefined ? {} : { resolve: input.resolve }) })
-  const sampled = input.sampled ?? surface({
-    ...(input.awaitPendingDefaultWrite === undefined ? {} : { awaitPendingDefaultWrite: input.awaitPendingDefaultWrite }),
-  })
+  const sampled = input.sampled ?? surface()
   const core = createSessionOwnershipCore({
     isSurfaceDisposed: () => false,
     resetForGeneration: () => {},
@@ -240,39 +234,6 @@ test('a preflight-confirmed AUTO candidate is re-proved at the consumption bound
   // The consumption gate never re-proposed the auto path to the Host.
   assert.deepEqual(host.resolves, [{ kind: 'host-path', path: '/client/cwd' }],
     'the revoked window adds NO second Host resolution')
-})
-
-test('a mount-view change during the LAST default-write wait cancels the create dispatch', async () => {
-  let current = true
-  let release!: () => void
-  const hold = new Promise<void>(resolve => { release = resolve })
-  let entered!: () => void
-  const enteredGate = new Promise<void>(resolve => { entered = resolve })
-  const { runtime, owner, host } = bind({
-    launchCwd: '/client/cwd',
-    provenance: 'auto',
-    autoWorkspaceRevalidate: async () => current,
-    resolve: async () => ({ workspaceId: 'workspace-auto', path: '/host/cwd' }),
-    awaitPendingDefaultWrite: async () => {
-      entered()
-      await hold
-    },
-  })
-  // The preflight and the entry boundary both pass; the create is now parked
-  // in its FINAL await, immediately before the Host dispatch.
-  await runtime.preflightWorkspace()
-  assert.equal(owner.snapshot().status, 'confirmed')
-  const pending = runtime.ensureSession()
-  await enteredGate
-  // The directory object behind the automatic candidate is replaced WHILE the
-  // create waits — exactly the window the entry gate cannot see.
-  current = false
-  release()
-  await assert.rejects(pending, (error: unknown) =>
-    error instanceof WorkspaceSelectionError && error.code === 'workspace/not-selected')
-  assert.deepEqual(host.creates, [],
-    'the final gate must cancel the Host Session create when the proof expires during the last wait')
-  assert.equal(owner.snapshot().status, 'unselected')
 })
 
 test('a late revoked AUTO proof never clears a manual target chosen while the admission proof awaited', async () => {

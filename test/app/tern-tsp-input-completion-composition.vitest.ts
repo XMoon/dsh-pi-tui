@@ -673,7 +673,6 @@ async function mountChain(
       const openQuick = presentation?.openQuick
       assert.ok(openQuick, 'the pane negotiated the native Model quick presentation')
       openQuick({
-        subject: { sessionless: false },
         entry: 'models',
         isCurrent: () => true,
         retry: () => {},
@@ -2219,7 +2218,7 @@ test('a Client-local read in flight through an open History card AND a Modal par
   assert.deepEqual(h.editor(), draftAtAccept, 'the original draft is byte-identical at the end')
 })
 
-test('the @ seat resolves its Host scope at query time -> the sessionless surface asks the workspace cwd, a live Session answers with its own id and no reinstall happens, and an answer captured for the outgoing session is refused mid-flight', async (t) => {
+test('the @ seat resolves its Host scope at query time -> the sessionless empty state carries the unbound sentinel, a live Session answers with its own id and no reinstall happens, and an answer captured for the outgoing session is refused mid-flight', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('pi-tui-tsp-id-at-scope-')
   const h = await mountChain(life, home, {
@@ -2231,8 +2230,8 @@ test('the @ seat resolves its Host scope at query time -> the sessionless surfac
   await h.setDraft('@src/')
   h.pane.input.type(TAB)
   await waitUntil('the workspace-scoped answer painted', () => h.rows().length > 0)
-  assert.deepEqual(h.host.records().at(-1)!.scope, { kind: 'workspace', workspaceId: 'workspace-home', selectionRevision: 1 },
-    'the sessionless @ query carried the CONFIRMED Host Workspace scope (never a cwd)')
+  assert.deepEqual(h.host.records().at(-1)!.scope, { kind: 'workspace', selectionRevision: 0 },
+    'the sessionless @ query carries only the unbound sentinel (no Host Workspace id and no cwd)')
   const installsAfterFirst = h.mountPorts.catalogInstalls.length
 
   // 2. A live Session appears. No reinstall, no second source: the SAME

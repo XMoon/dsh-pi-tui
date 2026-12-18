@@ -53,7 +53,6 @@ import { color, selectListTheme } from '../theme/runtime.ts'
 import type {
   ModelApplyOutcome,
   ModelPickerDirectory,
-  ModelPickerSubject,
   ModelPickerTeamAttempt,
   ModelPickerTeamControl,
 } from '../../app/command/model-presentation.ts'
@@ -79,7 +78,6 @@ export type {
 export type {
   ModelApplyOutcome,
   ModelPickerDirectory,
-  ModelPickerSubject,
   ModelPickerTeamAttempt,
   ModelPickerTeamControl,
 } from '../../app/command/model-presentation.ts'
@@ -99,9 +97,6 @@ function paintModelBadge(badge: ModelDirectoryBadgeDto): string {
 /** The picker's dependencies: the command layer's write/lifecycle seams. The
  *  directory arrives later through {@link ModelPicker.setDirectory}. */
 export interface ModelPickerDeps {
-  /** The write subject the command captured at open: whether the user was
-   *  sessionless. Fixed for this picker's whole life (never re-derived here). */
-  subject: ModelPickerSubject
   /** Commit a selection and resolve with its semantic settlement. */
   apply(selection: ModelSelectionDto): Promise<ModelApplyOutcome> | ModelApplyOutcome
   /** Request a frame so a hydration/effort/Team change renders. */
@@ -329,7 +324,7 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     // Every (re-)hydration starts from a clean latch: only THIS refresh may
     // consume the next key, and only if it actually drops the bound model.
     this.swallowNextKey = false
-    const projection = projectModelDirectory(input.directory, input.current, this.deps.subject.sessionless)
+    const projection = projectModelDirectory(input.directory, input.current)
     // A refresh must NOT discard the user's picker-local effort edits: keep the
     // previous value for every surviving identity while it is still advertised,
     // and only (re-)anchor to configured/default/provider-default otherwise.
@@ -520,11 +515,8 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     if (this.disposed) return
     this.invalidateGestures()
     if (this.selecting) {
-      // A sessionless global-default save is already dispatched and cannot be
-      // cancelled. Its pending panel is still a PRESENTATION: one Esc closes
-      // it (without first walking back to Effort) while every selection/Tab/
-      // Enter stays inert. A live Session apply keeps the old frozen rule.
-      if (this.deps.subject.sessionless && matchesKey(data, 'escape')) this.deps.close()
+      // An admitted Session write keeps its frozen rule: every selection/Tab/
+      // Enter stays inert while the Host request owns settlement.
       return
     }
     // A refresh removed the effort-bound model: consume the triggering key.
@@ -885,10 +877,9 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
     const escape = (text: string): ModelBarSegment => ({ text, priority: 100, actionId: 'escape', ink: 'primary' })
 
     if (this.selecting) {
-      // The sessionless default save's pending panel keeps ONE real exit: the
-      // existing Close action. A live Session apply keeps its frozen bar (the
-      // Host request owns the settlement and offers no cancellation).
-      return this.deps.subject.sessionless ? [escape('Close [Esc]')] : []
+      // A live Session apply keeps its frozen bar: the Host request owns the
+      // settlement and offers no cancellation.
+      return []
     }
     if (this.swallowNextKey) {
       return [escape(this.interactionMode.kind === 'models' ? 'Close [Esc]' : 'Back [Esc]')]

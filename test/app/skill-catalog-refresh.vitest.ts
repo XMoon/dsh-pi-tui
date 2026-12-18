@@ -13,7 +13,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshHooks } from '../../src/app/command/catalog-refresh.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import type { HumanSkillCatalog } from '../../src/domain/catalog/skill.ts'
 import type { SurfaceCatalogSnapshot } from '../../src/domain/catalog/surface.ts'
 
 /** A promise the test resolves manually, to stage late completions. */
@@ -60,21 +59,9 @@ function snapshotOf(overrides: Partial<SurfaceCatalogSnapshot> = {}): SurfaceCat
   })
 }
 
-function catalogOf(skills: string[], complete = true): HumanSkillCatalog {
-  return Object.freeze({
-    skills: Object.freeze(skills.map(name => Object.freeze({ name, description: name }))),
-    complete,
-  })
-}
-
 /** Scripted hooks recording every call. */
 function scriptedHooks(script: {
   read?: (agent: Agent, signal: AbortSignal) => Promise<SurfaceCatalogSnapshot> | never
-  standing?: (
-    presetId: string | undefined,
-    workspaceId: string | undefined,
-    signal: AbortSignal,
-  ) => Promise<{ catalog: HumanSkillCatalog; notice?: string }> | never
 } = {}) {
   const calls: { kind: 'transition' | 'install' }[] = []
   const installed: SurfaceCatalogSnapshot[] = []
@@ -85,13 +72,6 @@ function scriptedHooks(script: {
         return result instanceof Promise ? abortAware(result, signal) : result
       }
       throw new Error('unexpected read')
-    },
-    readStanding: async (presetId, workspaceId, signal) => {
-      if (script.standing !== undefined) {
-        const result = script.standing(presetId, workspaceId, signal)
-        return result instanceof Promise ? abortAware(result, signal) : result
-      }
-      throw new Error('unexpected standing read')
     },
     installSnapshot: (snapshot) => {
       calls.push({ kind: 'install' })
@@ -271,162 +251,34 @@ test('dispose aborts the active refresh so no late install can land', async () =
   assert.deepEqual(installed, [])
 })
 
-test('a preset target reads the STANDING catalog and installs it as a skills-only snapshot', async () => {
-  const readPresets: (string | undefined)[] = []
-  const { hooks, calls, installed } = scriptedHooks({
-    standing: async (presetId) => {
-      readPresets.push(presetId)
-      return { catalog: catalogOf(['glab', 'find-skills']) }
-    },
-  })
-  const { diag, lines } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const outcome = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(outcome.kind, 'applied')
-  if (outcome.kind === 'applied') {
-    assert.deepEqual(outcome.snapshot.commands, [], 'the standing view installs no commands')
-    assert.deepEqual(outcome.snapshot.scopedCommands, [], 'the standing view installs no scoped commands')
-    assert.deepEqual(outcome.snapshot.skills.map(skill => skill.name), ['glab', 'find-skills'],
-      'the coordinator installs the catalog verbatim; the collector owns the sort')
-    assert.equal(outcome.notice, undefined)
-  }
-  assert.deepEqual(readPresets, ['code'], 'the standing read receives the preset id')
-  assert.deepEqual(calls, [{ kind: 'transition' }, { kind: 'install' }])
-  assert.equal(installed.length, 1)
-  assert.ok(lines.some(line => /INFO catalog applied/.test(line) && /source=preset/.test(line)))
-})
-
-test('a standing degradation notice rides the applied outcome', async () => {
-  const { hooks, installed } = scriptedHooks({
-    standing: async () => ({
-      catalog: catalogOf(['global-skill']),
-      notice: 'skill catalog unavailable for preset "code": preset exploded',
-    }),
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const outcome = await coordinator.refresh({
-    source: 'reload',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(outcome.kind, 'applied')
-  if (outcome.kind === 'applied') {
-    assert.match(outcome.notice ?? '', /preset exploded/)
-    assert.deepEqual(outcome.snapshot.skills.map(skill => skill.name), ['global-skill'])
-  }
-  assert.equal(installed.length, 1, 'a degraded read still installs the global layer')
-})
-
-test('a standing read failure keeps the last-good catalog on a same-target reload', async () => {
+test('reset aborts a live refresh, clears the target, and the next live Session installs its own catalog', async () => {
+  const gate = deferred<SurfaceCatalogSnapshot>()
   let calls = 0
   const { hooks, installed } = scriptedHooks({
-    standing: async () => {
+    read: async () => {
       calls += 1
-      if (calls === 1) return { catalog: catalogOf(['glab']) }
-      throw new Error('registry down')
+      return calls === 1 ? gate.promise : snapshotB
     },
   })
   const { diag } = capturingDiag()
   const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const first = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(first.kind, 'applied')
-  const outcome = await coordinator.refresh({
-    source: 'reload',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(outcome.kind, 'failed')
-  assert.deepEqual(installed, [catalogSnapshotOf(['glab'])],
-    'a failed same-target reload installs nothing: the last-good catalog stays')
-})
-
-/** The skills-only snapshot the coordinator wraps a standing catalog into. */
-function catalogSnapshotOf(names: string[]): SurfaceCatalogSnapshot {
-  return Object.freeze({
-    commands: Object.freeze([]),
-    scopedCommands: Object.freeze([]),
-    skills: Object.freeze(names.map(name => Object.freeze({ name, description: name }))),
-    issues: Object.freeze([]),
-  })
-}
-
-test('quick preset switches install only the last preset (A→B race)', async () => {
-  const gateA = deferred<{ catalog: HumanSkillCatalog; notice?: string }>()
-  const { hooks, installed } = scriptedHooks({
-    standing: (presetId, signal) => {
-      if (presetId === 'code') return gateA.promise
-      return Promise.resolve({ catalog: catalogOf(['beta']) })
-    },
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const refreshA = coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  const refreshB = coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'standard' },
-  })
-  const outcomeB = await refreshB
-  assert.equal(outcomeB.kind, 'applied')
-  // A's standing read lands late: only B may install.
-  gateA.resolve({ catalog: catalogOf(['alpha']) })
-  const outcomeA = await refreshA
-  assert.equal(outcomeA.kind, 'superseded')
-  assert.deepEqual(installed, [catalogSnapshotOf(['beta'])], 'only the latest preset installs')
-})
-
-test('a late standing result never replaces a live-agent result', async () => {
-  const standingGate = deferred<{ catalog: HumanSkillCatalog; notice?: string }>()
-  const { hooks, installed } = scriptedHooks({
-    standing: async () => standingGate.promise,
-    read: async () => snapshotOf({
-      commands: Object.freeze([Object.freeze({ name: 'live-cmd', description: 'l' })]),
-      skills: Object.freeze([Object.freeze({ name: 'live-skill', description: 'l' })]),
-    }),
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  // A sessionless standing refresh starts (e.g. /preset), then the first
-  // real Agent is created and refreshes the LIVE surface.
-  const standing = coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  const live = await coordinator.refresh({
+  const retired = coordinator.refresh({
     source: 'live-session',
     target: { kind: 'agent', key: 1 },
-    agent: fakeAgent(),
+    agent: fakeAgent('session-a'),
   })
-  assert.equal(live.kind, 'applied')
-  // The standing result lands AFTER the live agent became the owner: dropped.
-  standingGate.resolve({ catalog: catalogOf(['standing-skill']) })
-  const standingOutcome = await standing
-  assert.equal(standingOutcome.kind, 'superseded')
-  assert.deepEqual(installed, [snapshotOf({
-    commands: Object.freeze([Object.freeze({ name: 'live-cmd', description: 'l' })]),
-    skills: Object.freeze([Object.freeze({ name: 'live-skill', description: 'l' })]),
-  })], 'only the live-agent snapshot installs')
-  assert.ok(!installed.some(snapshot => snapshot.skills.some(skill => skill.name === 'standing-skill')))
-})
-
-test('a refresh from an incomplete request fails soft without installing', async () => {
-  const { hooks, installed } = scriptedHooks()
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const outcome = await coordinator.refresh({
+  coordinator.reset()
+  assert.equal(coordinator.currentSnapshot, undefined)
+  gate.resolve(snapshotA)
+  assert.equal((await retired).kind, 'superseded')
+  assert.deepEqual(installed, [], 'the retired live read never installs after the clear')
+  const fresh = await coordinator.refresh({
     source: 'live-session',
     target: { kind: 'agent', key: 1 },
-    // no agent: the request is incomplete
+    agent: fakeAgent('session-b'),
   })
-  assert.equal(outcome.kind, 'failed')
-  assert.deepEqual(installed, [])
+  assert.equal(fresh.kind, 'applied')
+  assert.deepEqual(installed, [snapshotB], 'the new live Session installs its own snapshot')
 })
 
 test('the coalescing gate runs one refresh per burst and one follow-up on settle', async () => {
@@ -444,130 +296,6 @@ test('the coalescing gate runs one refresh per burst and one follow-up on settle
   gate.notify()
   gate.settled()
   assert.deepEqual(starts, [1, 2, 3])
-})
-
-test('an incomplete standing observation keeps the last-good catalog on a same-target reload', async () => {
-  let calls = 0
-  const { hooks, installed } = scriptedHooks({
-    standing: async () => {
-      calls += 1
-      return calls === 1
-        ? { catalog: catalogOf(['glab']) }
-        : { catalog: catalogOf([], false) }
-    },
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const first = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
-  })
-  assert.equal(first.kind, 'applied')
-  const outcome = await coordinator.refresh({
-    source: 'reload',
-    target: { kind: 'preset', presetId: 'code', workspaceId: 'ws-1' },
-  })
-  assert.equal(outcome.kind, 'applied')
-  if (outcome.kind === 'applied') {
-    assert.equal(outcome.snapshot.issues[0]?.provider, 'skills',
-      'the incomplete observation must carry a detached skills issue')
-    assert.deepEqual(outcome.snapshot.skills.map(skill => skill.name), ['glab'],
-      'the last-good skills survive an incomplete observation (never a blank catalog)')
-  }
-  assert.equal(installed.length, 2)
-  assert.deepEqual(installed[1]?.skills, installed[0]?.skills, 'the merged install keeps the old skills')
-})
-
-test('an incomplete standing observation on a TARGET CHANGE keeps the transition wrappers', async () => {
-  const { hooks, installed } = scriptedHooks({
-    standing: async () => ({ catalog: catalogOf([], false) }),
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const outcome = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(outcome.kind, 'applied')
-  if (outcome.kind === 'applied') {
-    assert.equal(outcome.snapshot.issues[0]?.provider, 'skills')
-    // installSurfaceSnapshot's skillsFailed guard keeps the revalidating
-    // transition wrappers; the coordinator's job is to surface the issue.
-    assert.deepEqual(outcome.snapshot.skills, [])
-  }
-})
-
-test('the same preset on a DIFFERENT Host Workspace is a target change: the previous scoped catalog transitions first', async () => {
-  const reads: Array<{ presetId: string | undefined; workspaceId: string | undefined }> = []
-  const { hooks, calls, installed } = scriptedHooks({
-    standing: async (presetId, workspaceId) => {
-      reads.push({ presetId, workspaceId })
-      return { catalog: catalogOf([workspaceId ?? 'no-workspace']) }
-    },
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const first = await coordinator.refresh({
-    source: 'invalidation',
-    target: { kind: 'preset', presetId: 'standard', workspaceId: 'ws-1' },
-  })
-  assert.equal(first.kind, 'applied')
-  const transitionsBefore = calls.filter(call => call.kind === 'transition').length
-  const second = await coordinator.refresh({
-    source: 'invalidation',
-    target: { kind: 'preset', presetId: 'standard', workspaceId: 'ws-2' },
-  })
-  assert.equal(second.kind, 'applied')
-  assert.equal(
-    calls.filter(call => call.kind === 'transition').length,
-    transitionsBefore + 1,
-    'the Workspace owner changed even though the preset did not: the old wrappers must enter revalidating',
-  )
-  assert.deepEqual(reads, [
-    { presetId: 'standard', workspaceId: 'ws-1' },
-    { presetId: 'standard', workspaceId: 'ws-2' },
-  ], 'each read receives the WorkspaceId captured by its own request')
-  assert.deepEqual(installed.map(snapshot => snapshot.skills.map(skill => skill.name)), [['ws-1'], ['ws-2']])
-})
-
-test('a user preset literally named "default" transitions away from the deployment default', async () => {  const { hooks, calls, installed } = scriptedHooks({
-    standing: async (presetId) => ({ catalog: catalogOf([presetId ?? 'deployment-default']) }),
-  })
-  const { diag } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(hooks, new AbortController().signal, diag)
-  const first = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: undefined },
-  })
-  assert.equal(first.kind, 'applied')
-  const transitionsBefore = calls.filter(call => call.kind === 'transition').length
-  const second = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'default' },
-  })
-  assert.equal(second.kind, 'applied')
-  const transitionsAfter = calls.filter(call => call.kind === 'transition').length
-  assert.equal(transitionsAfter, transitionsBefore + 1,
-    'the deployment default and a preset named "default" are DIFFERENT owners: a transition must fire')
-  assert.equal(installed.length, 2)
-})
-
-test('a throwing transition hook settles as failed — refresh never rejects', async () => {
-  const { hooks, installed } = scriptedHooks({
-    standing: async () => ({ catalog: catalogOf(['glab']) }),
-  })
-  // Make the transition hook throw for THIS coordinator.
-  const throwing = { ...hooks, enterCatalogTransition: (): never => { throw new Error('transition exploded') } }
-  const { diag, lines } = capturingDiag()
-  const coordinator = new CatalogRefreshCoordinator(throwing, new AbortController().signal, diag)
-  const outcome = await coordinator.refresh({
-    source: 'preset',
-    target: { kind: 'preset', presetId: 'code' },
-  })
-  assert.equal(outcome.kind, 'failed')
-  if (outcome.kind === 'failed') assert.equal(outcome.error, 'transition exploded')
-  assert.deepEqual(installed, [])
-  assert.ok(lines.some(line => /WARN catalog unavailable/.test(line) && /transition exploded/.test(line)))
 })
 
 test('a double settled() is idempotent and cannot clear a follow-up refresh', async () => {

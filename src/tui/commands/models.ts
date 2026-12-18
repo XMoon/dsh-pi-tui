@@ -48,27 +48,16 @@ type ModelCommandRunner = Pick<
   | 'config'
   | 'currentPreset'
   | 'currentSessionId'
-  | 'defaultIntentRecord'
   | 'diag'
-  | 'effectivePresetId'
-  | 'isFirstActivationPending'
   | 'isSessionScopeCurrent'
   | 'applyPermissionPreset'
-  | 'modelDefaultWritePending'
-  | 'pendingPreset'
   | 'requireLiveSessionScope'
-  | 'reconcileDefaultIntent'
   | 'refreshSessionCatalog'
-  | 'refreshStandingCatalog'
   | 'refreshStatus'
   | 'sessionBlank'
-  | 'sessionNavigationPending'
-  | 'setDefaultIntent'
   | 'setModelSelectionPending'
-  | 'settleIntent'
   | 'signal'
   | 'teamMode'
-  | 'trackDefaultWrite'
   | 'updateWelcomeCard'
   | 'withSessionTransition'
   | 'withWriter'
@@ -177,26 +166,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
     presentationMode: 'full' | 'quick' = 'full',
   ): Promise<CommandResult> => (async (): Promise<CommandResult> => {
         const presentation = deps.modelPresentation ?? pituiModelPresentation(app)
-        // The SHARED command admission (typed and UI entries alike): a model
-        // picker never opens while the ONE Remote first-owner activation is in
-        // flight, nor while a session transition is replacing a sessionless
-        // surface. The activation fact is the runtime's own synchronous pending
-        // owner — never a `Preparing session` string, the Footer model, a
-        // catalog read or the absence of a session id. The transition fact is
-        // the complete navigation observation (accepted intent + queued/
-        // executing task + in-transition barrier); a live picker keeps its
-        // writer-barrier admission. The typed route already waits on the exact
-        // activation/transition settlement; this guard is the UI entry's
-        // synchronous refusal, stated ONCE and followed by a real re-trigger.
-        const activationPending = runner.isFirstActivationPending?.() === true
-        // The COMPLETE navigation-pending observation, not the executing-only
-        // gate: an accepted sessionless /new can be held at Workspace resolution
-        // before any transition task starts, and that interval must already
-        // refuse the UI entry. A live picker keeps its writer-barrier admission.
-        const navigationPending = runner.sessionNavigationPending?.() === true
-        if (activationPending || (runner.currentSessionId === undefined && navigationPending)) {
-          presentation.notify('Preparing session… — open model selection again when ready', 'info')
-          return { kind: 'success' }
+        // Only a live Session may select a model; the sessionless empty state
+        // routes the user to a Workspace instead of opening a picker.
+        const sessionId = runner.currentSessionId
+        if (sessionId === undefined) {
+          return { kind: 'error', text: 'Select a workspace or session first (/sessions)' }
         }
         const models = runner.catalog.models
         if (!models.available()) return { kind: 'error', text: 'model service unavailable' }
@@ -218,25 +192,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         /** Commit a selection (model, optional effort) and resolve with its
          *  semantic settlement so the picker stays truthful: a rejected write
          *  keeps the picker usable, a committed/indeterminate one dismisses. */
-        const apply = async (next: NonNullable<TuiCommandRunner['defaultIntent']>): Promise<ModelApplyOutcome> => {
-          // A sessionless apply is the ONE global-default write: it must be
-          // refused BEFORE any operation token/intent/marker/dispatch when a
-          // newer activation/transition is replacing the surface (the captured
-          // scope can still be current) or when THIS Remote runner already
-          // holds an unsettled raw default write. Refusing never bumps the
-          // write token, so an older admitted operation keeps its settlement.
-          if (scope.sessionId === undefined) {
-            if (runner.isFirstActivationPending?.() === true || runner.sessionNavigationPending?.() === true) {
-              presentation.notify('Preparing session… — the default was not saved; try again when ready', 'info')
-              closeOwnedPicker()
-              return 'cancelled'
-            }
-            if (runner.modelDefaultWritePending?.() === true) {
-              presentation.notify('A model default save is still pending — wait for the Host to confirm it', 'info')
-              closeOwnedPicker()
-              return 'cancelled'
-            }
-          }
+        const apply = async (
+          next: NonNullable<Parameters<TuiCommandRunner['setModelSelectionPending']>[0]>,
+        ): Promise<ModelApplyOutcome> => {
+          const liveSessionId = scope.sessionId
+          if (liveSessionId === undefined || liveScope === undefined) return 'superseded'
           // This operation owns its footer pending marker and notices; a newer
           // selection invalidates that ownership even on the same generation.
           const token = ++modelOperationToken
@@ -246,117 +206,8 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           if (!runner.isSessionScopeCurrent(scope)) {
             return 'superseded'
           }
-          // The captured scope's session id is the admission identity for the
-          // write below (the fence above already proved it current).
-          const liveSessionId = scope.sessionId
-          if (liveSessionId === undefined) {
-            // Before a Session exists, `/model` is a global-default intent. It
-            // must not create a Session, but it becomes the dynamic creation
-            // fallback and is persisted as the global default. The intent is
-            // TRANSIENT: a committed save clears it (the next /new reads the
-            // persisted default dynamically), a failed save walks the operation
-            // ancestry back to the nearest still-pending operation. The save is
-            // AWAITED so the picker reports a truthful settlement (a failed or
-            // unsupported default write keeps the picker usable).
-            // ONE authoritative directory re-read owned by THIS operation:
-            // after a committed/indeterminate sessionless save the cached Host
-            // directory is invalidated, so the sessionless footer would read an
-            // empty cache as `no model` right after a CONFIRMED save. The
-            // re-read goes through the official `models.catalog()` port
-            // (never the requested value), lets the tracker reconcile an
-            // UNRESOLVED indeterminate intent against the Host truth, and
-            // repaints only while this operation still owns the surface. A
-            // failed re-read is recorded in the diagnostics and never
-            // downgrades the settled write (the next authoritative read —
-            // reopening /model — repairs the display).
-            const reconcileDefaultDirectory = (): void => {
-              runOwned('model default reconcile', () => models.loadDirectory(runner.signal), {
-                diag: runner.diag,
-                sessionId: () => runner.currentSessionId,
-                isCancellation: (error) => token !== modelOperationToken
-                  || !runner.isSessionScopeCurrent(scope)
-                  || runner.signal.aborted
-                  || error instanceof SupersededReadError,
-                onCancel: () => {},
-                onResult: (directory) => {
-                  if (token !== modelOperationToken) return
-                  if (!runner.isSessionScopeCurrent(scope)) return
-                  // The ONE reconciliation entry point owns the rule: only a
-                  // MATCHING authoritative read confirms the unresolved intent;
-                  // an older snapshot must never fail an in-flight write. This
-                  // caller, the /model panel load and every Retry share it.
-                  runner.reconcileDefaultIntent(directory.default)
-                  runner.refreshStatus()
-                  runner.updateWelcomeCard()
-                },
-              })
-            }
-            runner.setDefaultIntent(next)
-            const intentId = runner.defaultIntentRecord?.id
-            // Register the admitted raw write BEFORE any state notification:
-            // a reentrant second apply in the same stack must observe it and
-            // refuse, instead of dispatching over the first write. The
-            // sessionless footer marker is DERIVED from the tracker (see the
-            // runner), so recording the intent is enough to show `(selecting…)`.
-            const write = models.saveDefaultSelection(next)
-            runner.trackDefaultWrite(write)
-            runner.refreshStatus()
-            runner.updateWelcomeCard()
-            const outcome = await write
-            // Settle the transient intent BEFORE the ownership check: a stale
-            // operation must never leak a pending tracker entry (which a later
-            // failure of the newer op would resurrect as an active ancestor).
-            if (intentId !== undefined) {
-              runner.settleIntent(intentId, outcome.kind === 'committed'
-                ? 'committed'
-                : outcome.kind === 'indeterminate' ? 'unresolved' : 'failed')
-            }
-            // A newer `/model` — or a Session that appeared while the write was in
-            // flight — owns the surface: no repaint/notice for a stale operation.
-            if (token !== modelOperationToken) return 'superseded'
-            if (!runner.isSessionScopeCurrent(scope)) {
-              return 'superseded'
-            }
-            if (outcome.kind !== 'committed') {
-              runner.refreshStatus()
-              runner.updateWelcomeCard()
-              const detail = outcome.kind === 'rejected'
-                ? outcome.error.message
-                : outcome.kind === 'indeterminate'
-                  ? `${outcome.error.message} — the default may still land; the display reconciles from the Host`
-                  : outcome.kind === 'unsupported'
-                    ? outcome.reason
-                    : 'the default model save was cancelled'
-              presentation.notify(`model default save: ${detail}`, 'error')
-              // An indeterminate write may still have committed: the SAME
-              // authoritative re-read below reconciles the unresolved intent
-              // (a rejected/cancelled/unsupported outcome invalidated nothing,
-              // so there is nothing to reconcile).
-              if (outcome.kind === 'indeterminate') reconcileDefaultDirectory()
-              // An unsupported backend and a proven refusal keep the picker
-              // usable; an indeterminate settle dismisses with the notice.
-              return outcome.kind
-            }
-            runner.refreshStatus()
-            runner.updateWelcomeCard()
-            // The committed write invalidated the cached model directory: the
-            // sessionless footer would read the EMPTY cache as `no model` even
-            // though the Host just confirmed the save. ONE owned authoritative
-            // re-read repopulates it from the official `models.catalog()`
-            // and repaints; a failed re-read never downgrades the settled save.
-            reconcileDefaultDirectory()
-            return 'committed'
-          }
-          // A live Session model write is NOT a sessionless global-default intent:
-          // the official `session.selectModel` best-effort default save is a Host
-          // side effect, so the runner's DefaultIntentTracker is reserved for the
-          // sessionless path only. Here the Session write settlement plus the
-          // pending marker are the whole owned state.
           // The picker-open subject; re-fenced after EVERY await.
           const ownerLost = (): boolean => !runner.isSessionScopeCurrent(scope)
-          // The live picker's ONE captured owner scope (the same synchronous
-          // capture as `scope`, which was live because `liveSessionId` is).
-          if (liveScope === undefined) return 'superseded'
           runner.setModelSelectionPending(next, token)
           let result: Awaited<ReturnType<typeof models.selectSessionModel>>
           try {
@@ -416,18 +267,8 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           runner.updateWelcomeCard()
           return outcome.kind
         }
-        // The write subject is captured BEFORE the first read (v2 §4.1/UX-D15)
-        // and is fixed for the panel's whole life: the read never re-derives the
-        // subject from a later, possibly different Session.
-        const subject = { sessionless: runner.currentSessionId === undefined }
-        // ONE decision, made by THIS command on the subject it captured: before
-        // a Session exists the quick selector would have nothing to write to, so
-        // a sessionless request gets the full panel with its explicit
-        // `Save default` — the product contract, not a capability fallback. A
-        // renderer without a quick presenter is a loud refusal, never a silent
-        // substitution of another presentation and never an accepted write.
-        const effectiveMode = subject.sessionless ? 'full' : presentationMode
-        if (effectiveMode === 'quick' && presentation.openQuick === undefined) {
+
+        if (presentationMode === 'quick' && presentation.openQuick === undefined) {
           return {
             kind: 'error',
             text: 'the quick model selector is not available in this session (the mounted renderer presents only the full /model panel)',
@@ -562,7 +403,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // catalogue share the same subject, entry hint, read owner, writer and
         // currentness fence, so no quick path can grow a second authority.
         const request: ModelPickerRequest = {
-          subject,
           entry,
           ...(teamControl === undefined ? {} : { team: teamControl }),
           isCurrent: () => surfaceToken === modelSurfaceToken && ownerCurrent(),
@@ -578,7 +418,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             runOwned(label, task, { ...options, diag: runner.diag, sessionId: () => runner.currentSessionId })
           },
         }
-        const picker = effectiveMode === 'quick'
+        const picker = presentationMode === 'quick'
           ? presentation.openQuick!(request)
           : presentation.open(request)
         closeOwnedPicker = () => { if (!picker.isDisposed()) picker.close() }
@@ -620,28 +460,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
                 return
               }
               if (picker.isDisposed()) return
-              // An authoritative Host read reconciles a lingering UNRESOLVED
-              // sessionless default intent (v2 §0.3.2) through the ONE shared
-              // confirm-only rule; a matching snapshot may have just cleared a
-              // stale marker, so the status bar is refreshed here too — the
-              // picker paint alone never recomputes the footer.
-              runner.reconcileDefaultIntent(directory.default)
-              runner.refreshStatus()
-              const sessionId = runner.currentSessionId
               picker.setDirectory({
                 directory,
-                // PR5 (plan §3.3): a live Session's current value comes from the
-                // TRANSPORT-NEUTRAL semantic read `ModelCatalog.sessionSelection`
-                // (Direct: the live Agent's selection owner; Remote: the official
-                // `modelSelection` projection of the retained binding) — never
-                // the Direct-oriented `selected.current` facade, which answers
-                // `undefined` on the Remote branch. A sessionless surface
-                // highlights the directory default and never fabricates a
-                // `current` model. The SUBJECT is the one captured at open: the
-                // scope fence above already proved it did not move.
-                current: subject.sessionless || sessionId === undefined
-                  ? directory.default
-                  : models.sessionSelection(sessionId),
+                current: models.sessionSelection(sessionId),
               })
             },
             onError: (error) => {
@@ -758,6 +579,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const presentation = native ?? pituiPresetPresentation(app)
         const notify = presentation.notify
         const cardless = invocation.agent === undefined
+        if (runner.currentSessionId === undefined) {
+          const text = 'Select a workspace or session first (/sessions)'
+          if (cardless && !invocation.signal.aborted && !runner.signal.aborted) notify(text, 'error')
+          return { kind: 'error', text }
+        }
         if (!presets.available()) {
           const text = 'agent presets unavailable in this deployment'
           if (cardless && !invocation.signal.aborted && !runner.signal.aborted) notify(text, 'error')
@@ -794,15 +620,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const matched = invocation.rawInput.trim().match(/^(\S+)(?:\s+(.*))?$/)
         const verb = matched?.[1] ?? ''
         const rest = matched?.[2]?.trim() ?? ''
-        let standingNotice: string | undefined
-        const reportStandingNotice = (text: string): void => {
-          if (cardless && verb !== '') standingNotice = text
-          else notifyOwned(text, 'error')
-        }
         const finish = (result: CommandResult): CommandResult => {
           if (cardless && current() && result.text) {
-            notify(standingNotice === undefined ? result.text : `${result.text}; ${standingNotice}`,
-              result.kind === 'error' || standingNotice !== undefined ? 'error' : 'info')
+            notify(result.text, result.kind === 'error' ? 'error' : 'info')
           }
           return result
         }
@@ -900,18 +720,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               }
             }
           }
-          // The saved default only affects sessions created from now on. A
-          // standing catalog refresh follows ONLY when no higher-precedence
-          // override (run-local pending or launch-time --preset) masks the
-          // new default. Its failure cannot unsave the confirmed Config fact.
-          if (runner.effectivePresetId === undefined) {
-            try {
-              const outcome = await runner.refreshStandingCatalog(id, 'preset')
-              if (outcome.kind === 'applied' && outcome.notice !== undefined) reportStandingNotice(outcome.notice)
-            } catch (error) {
-              reportStandingNotice(`standing catalog refresh: ${presetErrorText(error)}`)
-            }
-          }
           return sync
         }
         const defaultSyncSuffix = (sync: PresetDefaultSyncOutcome): string => {
@@ -955,7 +763,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // notification/repaint even on the SAME Session generation.
         const applyPresetSelection = async (id: string, pickerOwner?: SessionScope):
           Promise<
-            | { kind: 'pending'; preset: string }
             | { kind: 'switched'; preset: string; refreshError?: string }
             | { kind: 'superseded'; postDispatch?: boolean }
             | { kind: 'locked'; sessionId: string }
@@ -975,29 +782,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             : { kind: 'superseded' }
           try {
           const sessionId = owner.sessionId
-          if (sessionId === undefined) {
-            const resolved = await presets.resolve(id, runner.signal)
-            // A roster that vanished between the availability check and the
-            // resolve is a hard failure (the old compose path threw too) —
-            // never a "preset undefined" success.
-            if (resolved.id === undefined) throw new Error('agent presets unavailable in this deployment')
-            // A Session (or a newer pick) appeared while the resolve awaited: the
-            // sessionless subject is gone — superseded, never staged onto the
-            // now-live surface (v2 §0.2.5).
-            if (token !== presetOperationToken) return superseded()
-            if (!ownerCurrent()) return superseded()
-            runner.pendingPreset = resolved.id
-            // The sessionless catalog follows the choice through the STANDING
-            // scope of the new preset (no Agent, no session — composition
-            // probes are disabled in this deployment, see
-            // docs/architecture/surfaces.md). A failed read degrades inside the
-            // coordinator: the choice itself still applies.
-            const outcome = await runner.refreshStandingCatalog(resolved.id, 'preset')
-            if (token !== presetOperationToken) return superseded()
-            if (!ownerCurrent()) return superseded()
-            if (outcome.kind === 'applied' && outcome.notice !== undefined) reportStandingNotice(outcome.notice)
-            return { kind: 'pending', preset: resolved.id }
-          }
+          if (sessionId === undefined) return superseded()
           // The live-session preset swap runs INSIDE the session-transition
           // gate: the official recompose + `agent-preset/selected` append must
           // never interleave with a concurrent /new, /fork, rewind or switch.
@@ -1116,9 +901,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             notifyOwned(message, 'error')
             return { kind: 'rejected', message }
           }
-          if (outcome.kind === 'pending') {
-            notifyOwned(`new sessions will start on preset ${outcome.preset}`, 'info')
-          } else if (outcome.kind === 'switched') {
+          if (outcome.kind === 'switched') {
             notifyOwned(
               `session preset switched to ${outcome.preset}${outcome.refreshError === undefined
                 ? ''
@@ -1152,9 +935,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         if (verb !== '') {
           try {
             const outcome = await applyPresetSelection(verb, invocationScope)
-            if (outcome.kind === 'pending') {
-              return finish({ kind: 'success', text: `new sessions will start on preset ${outcome.preset}` })
-            }
             if (outcome.kind === 'switched') {
               return finish({
                 kind: 'success',
@@ -1186,9 +966,8 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             return refuse(presetErrorText(error))
           }
         }
-        // The picker belongs to the EXACT Session that opened it (the captured
-        // scope pins the owner and the session id — a sessionless capture
-        // included): a switch during the roster read must not paint the old
+        // The picker belongs to the EXACT live Session that opened it (the
+        // captured scope pins the owner and the session id): a switch during the roster read must not paint the old
         // current preset (or the old blankness) onto the new Session's picker.
         const pickerScope = invocationScope
         const pickerOwnerCurrent = (): boolean => runner.isSessionScopeCurrent(pickerScope)
@@ -1198,7 +977,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // its message). Blankness comes from the Host turn-boundary authority,
         // never from the TUI transcript; an unknown blank state opens the
         // picker and lets the Host be the final authority.
-        if (pickerScope.sessionId !== undefined && runner.sessionBlank() === false) {
+        if (runner.sessionBlank() === false) {
           const message = `preset switching is only available in a new session — session "${pickerScope.sessionId}" has already started; its preset is fixed (use /new for a fresh session, or /preset default <id> for future sessions)`
           return refuse(message, true)
         }
@@ -1207,10 +986,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // and run the roster read as owned background work through the ONE
         // `loadOnce` owner below, so the user gets instant feedback and may
         // type a query while it loads.
-        // The write subject is captured BEFORE the first read and is fixed for
-        // the panel's whole life: the read never re-derives the subject from a
-        // later, possibly different Session.
-        const subject = { sessionless: pickerScope.sessionId === undefined }
         // ONE roster-read owner for the FIRST read and every Retry. The single
         // `reading` latch is the read epoch: a retry while a read is in flight
         // is refused, and a settled response can only belong to the latest
@@ -1225,7 +1000,6 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         let picker: PresetPickerHandle
         try {
           picker = presentation.open({
-            subject,
             isCurrent: () => surfaceToken === presetSurfaceToken && pickerOwnerCurrent(),
             retry: () => loadOnce(),
             apply: (id) => pickPreset(id, pickerScope),
@@ -1328,14 +1102,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
                 return
               }
               // Re-read the live facts AFTER the awaits: never mark a stale
-              // `current`, a stale pending or a stale default. The SUBJECT is
-              // the one captured at open — the fence above proved it did not
-              // move — so a sessionless panel never fabricates a Current and a
-              // live panel never invents a Next-session pending.
+              // current or stale default; the captured scope fence proved the
+              // Session did not move.
               picker.setRoster({
                 roster: read.roster,
-                currentId: subject.sessionless ? undefined : runner.currentPreset(),
-                pendingId: subject.sessionless ? runner.pendingPreset : undefined,
+                currentId: runner.currentPreset(),
                 defaultId: read.defaultId,
                 canSetDefault: runner.config.presetDefault.available(),
               })

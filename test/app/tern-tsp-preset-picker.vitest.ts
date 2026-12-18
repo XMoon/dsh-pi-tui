@@ -204,7 +204,6 @@ function roster(over: Partial<PresetPickerRoster> = {}): PresetPickerRoster {
       defaultId: 'ptc',
     },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: 'ptc',
     canSetDefault: true,
     ...over,
@@ -215,7 +214,6 @@ function roster(over: Partial<PresetPickerRoster> = {}): PresetPickerRoster {
 async function mounted(
   t: { onTestFinished(fn: () => unknown): void },
   options: {
-    readonly subject?: { readonly sessionless: boolean }
     readonly withModel?: boolean
     /**
      * The pane's OWN advertised capability set. A case defaults to the native Preset
@@ -226,7 +224,6 @@ async function mounted(
     readonly paneOptions?: Parameters<typeof installTspPane>[0]
   } = {},
 ) {
-  const subject = options.subject ?? { sessionless: true }
   const pane = installTspPane(options.paneOptions ?? {
     presetPicker: true,
     ...(options.withModel === true ? { modelPicker: true } : {}),
@@ -263,7 +260,6 @@ async function mounted(
   const open = () => {
     assert.ok(renderer.presetPresentation)
     return renderer.presetPresentation.open({
-      subject,
       isCurrent: () => subjectCurrent,
       retry: () => { retries += 1 },
       apply: (id: string) => new Promise<PresetApplyOutcome>((resolve) => {
@@ -282,7 +278,6 @@ async function mounted(
   return {
     pane,
     renderer,
-    subject,
     handle,
     applies,
     defaults,
@@ -406,7 +401,6 @@ test('native Preset: a user preset reusing a shipped id stays Custom and gets no
   await m.ready({
     roster: { presets: [{ id: 'minimal', name: 'My minimal', description: 'mine' }], defaultId: 'minimal' },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: 'minimal',
     canSetDefault: true,
   })
@@ -424,30 +418,20 @@ test('native Preset: a user preset reusing a shipped id stays Custom and gets no
 
 /* --------------------------------------------------------- independent facts */
 
-test('native Preset: Current, Next session, New-session default and Draft are independent', async (t) => {
-  const sessionless = await mounted(t)
-  await sessionless.ready(roster({ pendingId: 'reviewer' }))
-  const pane = sessionless.pane
+test('native Preset: Current, New-session default and Draft are independent', async (t) => {
+  const live = await mounted(t)
+  await live.ready(roster({ currentId: 'standard' }))
+  const pane = live.pane
   assert.equal(hint(pane), 'Tab actions', 'the ONE hint rides the native tooltip slot')
   assert.equal(props(pane).message, undefined, 'the ready phase paints no message copy')
-  assert.deepEqual(props(pane).current, [], 'a sessionless panel paints no current marker')
-  // The browse target starts on the real committed fact and needs no Draft marker.
-  assert.equal(props(pane).selected, 'preset:reviewer')
-  assert.deepEqual(item(pane, 'reviewer')?.badges, [{ text: 'Next session' }])
-  // Browsing elsewhere states the uncommitted target as its OWN marker.
-  browse(pane, 'standard')
-  await waitUntil('browse target', () => props(pane).selected === 'preset:standard')
-  assert.deepEqual(item(pane, 'standard')?.badges, [{ text: 'Draft' }])
-  assert.equal(sessionless.applies.length, 0, 'browsing is never a write')
-
-  const live = await mounted(t, { subject: { sessionless: false } })
-  await live.ready(roster({ currentId: 'standard' }))
-  assert.deepEqual(props(live.pane).current, ['preset:standard'])
-  assert.deepEqual(item(live.pane, 'standard')?.badges, [{ text: 'Current' }])
-  assert.deepEqual(item(live.pane, 'ptc')?.badges, [{ text: 'Default' }])
-  const standardBadges = (item(live.pane, 'standard')?.badges ?? []) as Array<{ text: string }>
-  assert.equal(standardBadges.some((badge) => badge.text === 'Next session'), false,
-    'a live panel invents no Next session')
+  assert.deepEqual(props(pane).current, ['preset:standard'], 'the live panel marks the Session preset')
+  assert.deepEqual(item(pane, 'standard')?.badges, [{ text: 'Current' }])
+  assert.deepEqual(item(pane, 'ptc')?.badges, [{ text: 'Default' }])
+  assert.equal(props(pane).selected, 'preset:standard')
+  browse(pane, 'reviewer')
+  await waitUntil('browse target', () => props(pane).selected === 'preset:reviewer')
+  assert.deepEqual(item(pane, 'reviewer')?.badges, [{ text: 'Draft' }])
+  assert.equal(live.applies.length, 0, 'browsing is never a write')
 })
 
 /* ------------------------------------------------------- select / activate */
@@ -523,7 +507,7 @@ test('native Preset: the footer writes once, and an admitted write offers only C
   browse(pane, 'reviewer')
   await waitUntil('browse', () => props(pane).selected === 'preset:reviewer')
   await tabToCatalogueAction(pane, 'use')
-  assert.equal(action(pane, 'use')?.label, 'Use next [Enter]')
+  assert.equal(action(pane, 'use')?.label, 'Use session [Enter]')
   assert.equal(hint(pane), 'Tab list')
   assert.equal(m.applies.length, 0, 'focusing an entry is not a write')
   pane.key('\r')
@@ -561,7 +545,7 @@ test('native Preset Details: the complete identity, the scope facts and the inli
   assert.equal(identityFact(pane, 'Type'), 'Built-in')
   // The §2.1 scope sentence rides the Details page (Owner ruling "a": the catalogue
   // has no paintable status slot) as ONE value of the Scope row.
-  assert.equal(identityFact(pane, 'Scope'), 'Use: next session only · Default: future new sessions')
+  assert.equal(identityFact(pane, 'Scope'), 'Use: current blank session · Default: future new sessions')
   assert.equal(
     layer(pane).filter((node) => node.k === 'text'
       && /details-(name|id|type|scope)$/.test(node.id)).length,
@@ -666,7 +650,6 @@ test('native Preset Details: every long value is complete and one native scroll 
       defaultId: 'standard',
     },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: 'standard',
     canSetDefault: true,
   })
@@ -715,38 +698,22 @@ test('native Preset Details: every long value is complete and one native scroll 
 
 /* ------------------------------------------------- the negotiated KV grid */
 
-test('native Preset Details: Scope styled spans preserve sessionless/live use scope and default scope', async (t) => {
-  // TWO real mounted panes, never a guessed window: the scope sentence comes from the
-  // subject the panel was opened on.
-  const sessionless = await mounted(t)
-  await sessionless.ready()
-  browse(sessionless.pane, 'standard')
-  await waitUntil('sessionless browse', () => props(sessionless.pane).selected === 'preset:standard')
-  await enterDetails(sessionless.pane)
-  const live = await mounted(t, { subject: { sessionless: false } })
+test('native Preset Details: Scope styled spans preserve the live use scope and default scope', async (t) => {
+  const live = await mounted(t)
   await live.ready(roster({ currentId: 'standard' }))
   browse(live.pane, 'standard')
   await waitUntil('live browse', () => props(live.pane).selected === 'preset:standard')
   await enterDetails(live.pane)
-  for (const entry of [
-    { name: 'sessionless', pane: sessionless.pane, use: 'next session only' },
-    { name: 'live', pane: live.pane, use: 'current blank session' },
-  ]) {
-    const scope = identityPairs(entry.pane).find((pair) => pair.k === 'Scope')
-    assert.ok(scope, `${entry.name}: Scope is one grid fact`)
-    // The four runs and their ROLES, read off the wire: a flattened string could not
-    // prove that the muted prefix survived the SDK's own serialization.
-    assert.deepEqual(kvValueRuns(scope.v), [
-      ['Use: ', 'muted'],
-      [entry.use, ''],
-      [' · Default: ', 'muted'],
-      ['future new sessions', ''],
-    ], `${entry.name}: the muted prefixes and the plain values keep their roles`)
-    assert.equal(identityPairs(entry.pane).length, 4,
-      `${entry.name}: the scope was never split into a Use row and a Default row`)
-    assert.equal(kvValueText(scope.v), `Use: ${entry.use} · Default: future new sessions`,
-      `${entry.name}: the whole sentence is one value`)
-  }
+  const scope = identityPairs(live.pane).find((pair) => pair.k === 'Scope')
+  assert.ok(scope, 'Scope is one grid fact')
+  assert.deepEqual(kvValueRuns(scope.v), [
+    ['Use: ', 'muted'],
+    ['current blank session', ''],
+    [' · Default: ', 'muted'],
+    ['future new sessions', ''],
+  ], 'the muted prefixes and the plain values keep their roles')
+  assert.equal(identityPairs(live.pane).length, 4, 'the scope was never split into a Use row and a Default row')
+  assert.equal(kvValueText(scope.v), 'Use: current blank session · Default: future new sessions')
 })
 
 test('native Preset Details: a pane without kv keeps the complete legacy text Reader and writes nothing', async (t) => {
@@ -771,13 +738,13 @@ test('native Preset Details: a pane without kv keeps the complete legacy text Re
   assert.equal(textOf(pane, 'details-name'), 'PTC mode')
   assert.equal(textOf(pane, 'details-id'), 'ptc')
   assert.equal(textOf(pane, 'details-type'), 'Built-in')
-  assert.equal(textOf(pane, 'details-scope'), 'Use: next session only · Default: future new sessions')
+  assert.equal(textOf(pane, 'details-scope'), 'Use: current blank session · Default: future new sessions')
   assert.equal(layer(pane).find((node) => node.id.endsWith('.details-id'))?.p.wrap, 'char',
     'the legacy long-value wrap survives exactly as before')
   const scopeSpans = layer(pane).find((node) => node.id.endsWith('.details-scope'))?.p.spans
   assert.deepEqual((scopeSpans as Array<Record<string, unknown>>).map((run) => [String(run.t ?? ''), String(run.s ?? '')]), [
     ['Use: ', 'muted'],
-    ['next session only', ''],
+    ['current blank session', ''],
     [' · Default: ', 'muted'],
     ['future new sessions', ''],
   ], 'the legacy scope runs and their roles are untouched')
@@ -827,7 +794,6 @@ test('native Preset Details: kv values sanitize untrusted content and never synt
       defaultId: undefined,
     },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: undefined,
     canSetDefault: true,
   })
@@ -881,7 +847,6 @@ test('native Preset Details: resize and a roster refresh keep one reading, a new
   m.handle.setRoster({
     roster: { presets: [{ id: 'standard', name: 'Renamed standard' }], defaultId: undefined },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: undefined,
     canSetDefault: true,
   })
@@ -936,7 +901,6 @@ test('native Preset Details: a broken preset publishes no description and the gr
       defaultId: 'standard',
     },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: 'standard',
     canSetDefault: true,
   })
@@ -949,7 +913,7 @@ test('native Preset Details: a broken preset publishes no description and the gr
   assert.equal(identityKv(pane) !== undefined, true, 'the broken row still gets the negotiated grid')
   assert.deepEqual(identityPairs(pane).map((pair) => pair.k), ['Name', 'ID', 'Type', 'Scope'])
   assert.deepEqual(identityPairs(pane).map((pair) => kvValueText(pair.v)), [
-    'Legacy preset', 'legacy', 'Custom', 'Use: next session only · Default: future new sessions',
+    'Legacy preset', 'legacy', 'Custom', 'Use: current blank session · Default: future new sessions',
   ], 'four complete facts, none of them a placeholder')
   assert.equal(layer(pane).filter((node) => node.k === 'kv').length, 1, 'and only ONE grid')
   // The load-failure layer is untouched by the grid decision: original label + text.
@@ -1152,7 +1116,6 @@ test('native Preset: an empty roster and a search with no match stay readable an
 
 test('native Preset: a staged, committed or indeterminate write dismisses the picker', async (t) => {
   for (const outcome of [
-    { kind: 'pending' as const, preset: 'reviewer' },
     { kind: 'switched' as const, preset: 'reviewer' },
   ]) {
     const m = await mounted(t)
@@ -1206,7 +1169,7 @@ test('native Preset: a refused write keeps its ORIGIN page usable and states why
   assert.equal(picker(rejected.pane) !== undefined, true, 'the refusal stayed on the catalogue')
   assert.ok(item(rejected.pane, 'reviewer'), 'the cards survive a refused write')
 
-  const locked = await mounted(t, { subject: { sessionless: false } })
+  const locked = await mounted(t, {})
   await locked.ready(roster({ currentId: 'standard' }))
   browse(locked.pane, 'reviewer')
   await waitUntil('browse', () => props(locked.pane).selected === 'preset:reviewer')
@@ -1252,7 +1215,6 @@ test('native Preset: special ids and the search never collide with a control', a
   await m.ready({
     roster: { presets: ids.map((id) => ({ id, name: `Row ${id}` })), defaultId: ids[0] },
     currentId: undefined,
-    pendingId: undefined,
     defaultId: ids[0],
     canSetDefault: true,
   })
@@ -1325,7 +1287,6 @@ test('native Preset: opening Model and Preset alternates one layer, never two', 
   assert.ok(renderer.modelPresentation, 'this pane advertises both native layers')
   assert.equal(pickerNode(pane, M), undefined)
   const model = renderer.modelPresentation.open({
-    subject: { sessionless: true },
     entry: 'models',
     isCurrent: () => true,
     retry() {},
@@ -1362,7 +1323,7 @@ test('native Preset: a modal seat suspends the panel, and hydration/dispose reti
   renderer.display.beginSessionHydration()
   await waitUntil('hydration retires the panel', () => picker(pane) === undefined)
   // A late command callback can never reopen a retired panel.
-  m.handle.setRoster(roster({ pendingId: 'reviewer' }))
+  m.handle.setRoster(roster({}))
   assert.equal(m.handle.isDisposed(), true)
   assert.equal(picker(pane), undefined)
   await renderer.dispose()
@@ -1383,12 +1344,12 @@ test('native Preset: a settlement after the subject moved commits no frame, and 
   const frames = pane.frameCount()
   const admitted = picker(pane)!.id
   m.moveSubject()
-  m.settleApply({ kind: 'pending', preset: 'ptc' })
+  m.settleApply({ kind: 'switched', preset: 'ptc' })
   // Observe completion through the existing handle's retirement, which the real result callback owns.
   await waitUntil('stale settlement retired its owner', () => m.handle.isDisposed())
   assert.equal(pane.frameCount(), frames, 'a stale settlement commits no frame')
   assert.equal(picker(pane)?.id, admitted, 'and it never repaints the panel')
-  m.handle.setRoster(roster({ pendingId: 'reviewer' }))
+  m.handle.setRoster(roster({}))
   assert.equal(m.handle.isDisposed(), true, 'the moved subject retired the panel')
   m.renderer.display.beginSessionHydration()
   await waitUntil('the renderer drops the retired layer', () => picker(pane) === undefined)
@@ -1415,7 +1376,7 @@ test('native Preset: a late settlement never touches the panel that replaced it'
   pane.key('\r')
   await waitUntil('the first panel admitted a write', () => m.applies.length === 1)
   const second = m.open()
-  second.setRoster(roster({ pendingId: 'reviewer' }))
+  second.setRoster(roster({ currentId: 'reviewer' }))
   await waitUntil('the new panel is ready', () => props(pane).state === 'ready'
     && props(pane).selected === 'preset:reviewer')
   const newPanel = picker(pane)!.id
@@ -1439,7 +1400,7 @@ test('native Preset: a late default settlement never touches the replaced panel'
   pane.key('\r')
   await waitUntil('the default write was admitted', () => m.defaults.length === 1)
   const second = m.open()
-  second.setRoster(roster({ pendingId: 'reviewer' }))
+  second.setRoster(roster({ currentId: 'reviewer' }))
   await waitUntil('the new panel is ready', () => props(pane).state === 'ready'
     && props(pane).selected === 'preset:reviewer')
   const newPanel = picker(pane)!.id

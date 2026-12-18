@@ -148,14 +148,9 @@ export function highlightedRow(panel: PresetPickerPanel): PresetPickerRow | unde
   return visibleRows(panel).find((row) => row.id === panel.selected)
 }
 
-/** The live Session's preset (`Current session`), for a live subject. */
+/** The live Session's preset (`Current session`). */
 export function currentId(panel: PresetPickerPanel): string | undefined {
-  return panel.request.subject.sessionless ? undefined : panel.roster?.currentId
-}
-
-/** The run-local pending preset (`Next session`), for a sessionless subject. */
-export function pendingId(panel: PresetPickerPanel): string | undefined {
-  return panel.request.subject.sessionless ? panel.roster?.pendingId : undefined
+  return panel.roster?.currentId
 }
 
 /** The effective new-session default (`New-session default`). */
@@ -172,7 +167,7 @@ export function defaultId(panel: PresetPickerPanel): string | undefined {
 export function draftId(panel: PresetPickerPanel): string | undefined {
   const row = highlightedRow(panel)
   if (row === undefined) return undefined
-  const committed = [currentId(panel), pendingId(panel), defaultId(panel)]
+  const committed = [currentId(panel), defaultId(panel)]
   return committed.includes(row.id) ? undefined : row.id
 }
 
@@ -197,7 +192,6 @@ export function rowDetail(row: PresetPickerRow): string {
 function rowBadges(panel: PresetPickerPanel, row: PresetPickerRow): PickerItem['badges'] {
   const badges: { text: string; tone?: 'error' }[] = []
   if (row.id === currentId(panel)) badges.push({ text: 'Current' })
-  if (row.id === pendingId(panel)) badges.push({ text: 'Next session' })
   if (row.id === defaultId(panel)) badges.push({ text: 'Default' })
   if (row.id === draftId(panel)) badges.push({ text: 'Draft' })
   if (row.broken !== undefined) badges.push({ text: 'Failed to load', tone: 'error' })
@@ -257,9 +251,6 @@ export function statusRelations(panel: PresetPickerPanel, row: PresetPickerRow):
     ...(row.id === currentId(panel)
       ? [{ id: 'relation-current', label: 'Current session', value: row.id }]
       : []),
-    ...(row.id === pendingId(panel)
-      ? [{ id: 'relation-next', label: 'Next session', value: row.id }]
-      : []),
     ...(row.id === defaultId(panel)
       ? [{ id: 'relation-default', label: 'New-session default', value: row.id }]
       : []),
@@ -274,7 +265,7 @@ export function statusRelations(panel: PresetPickerPanel, row: PresetPickerRow):
  * sentence lives on the Details page's status block and the cards' badges.
  */
 export function useLabel(panel: PresetPickerPanel): string {
-  return panel.request.subject.sessionless ? 'Use next' : 'Use session'
+  return 'Use session'
 }
 
 export const DEFAULT_LABEL = 'Set default'

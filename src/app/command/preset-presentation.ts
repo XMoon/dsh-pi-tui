@@ -9,16 +9,6 @@ import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 /** The selected built-in definition owns its card-less result presentation. */
 export const TUI_PRESET_COMMAND_DEFINITION_ID = CommandDefinitionId('@xmoon76/dsh-pi-tui/preset')
 
-/**
- * The write subject, captured by the command at `open()`: whether the user was
- * sessionless. It is fixed for the panel's whole life (a subject that moves
- * invalidates the panel through {@link PresetPickerRequest.isCurrent}), so a
- * presenter never re-derives the subject from a later read.
- */
-export interface PresetPickerSubject {
-  readonly sessionless: boolean
-}
-
 /** One hydrated roster read: the Host fact plus the display facts the command
  *  captured at open. Every field is a DERIVED presentation fact — the durable
  *  authorities stay in the roster port, the Session and the Config owner. */
@@ -26,8 +16,6 @@ export interface PresetPickerRoster {
   readonly roster: PresetRosterDto
   /** The live Session's preset (`Current session`); absent without a Session. */
   readonly currentId: string | undefined
-  /** The run-local pending preset (`Next session`); sessionless subjects only. */
-  readonly pendingId: string | undefined
   /** The effective new-session default (`New-session default`). */
   readonly defaultId: string | undefined
   /** Whether the Config owner can persist a new-session default at all. */
@@ -39,8 +27,6 @@ export interface PresetPickerRoster {
  * outcomes of the command's session-preset write, never a Web-shaped DTO.
  */
 export type PresetApplyOutcome =
-  /** Sessionless: staged as the run-local pending preset (no Session created). */
-  | { readonly kind: 'pending'; readonly preset: string }
   /** A still-blank live Session's durable preset selection committed. A
    *  post-commit catalog refresh failure is carried beside the committed fact;
    *  it never turns the switch into a refusal. */
@@ -87,7 +73,6 @@ export type PresetDefaultOutcome =
   | { readonly kind: 'unconfirmed'; readonly message: string }
 
 export interface PresetPickerRequest {
-  readonly subject: PresetPickerSubject
   /** One explicit `Use` / row-key activation, through the ORIGINAL apply owner. */
   apply(id: string): Promise<PresetApplyOutcome>
   /**

@@ -70,7 +70,6 @@ function openCommand(options: {
         available: () => true,
         loadDirectory: async () => DIRECTORY,
         sessionSelection: () => undefined,
-        saveDefaultSelection: async () => ({ kind: 'committed' }),
         selectSessionModel: async () => ({ ownership: 'current', outcome: { kind: 'committed', value: { provider: 'p', model: 'm' } } }),
       },
       presets: { available: () => false },
@@ -87,11 +86,7 @@ function openCommand(options: {
     teamMode,
     refreshStatus: () => {},
     updateWelcomeCard: () => {},
-    reconcileDefaultIntent: () => {},
-    setDefaultIntent: () => {},
     setModelSelectionPending: () => {},
-    trackDefaultWrite: () => {},
-    settleIntent: () => {},
     sessionTransitionPending: () => false,
     backendKind: 'direct' as const,
     config: {},
@@ -154,14 +149,6 @@ test('a recorded model request makes the OFF gesture require the confirmation se
   // The seat's run still writes once (the seat owns the user's Confirm).
   assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
   assert.deepEqual(team.setCalls, [{ sessionId: 's1', enabled: false }])
-})
-
-test('a sessionless capture refuses without any Host write', async () => {
-  const sessionless = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
-  const sessionlessRequest = await openCommand({ team: sessionless, sessionId: undefined })
-  assert.equal(sessionlessRequest.team!.read().kind, 'unavailable')
-  assert.equal(sessionlessRequest.team!.begin().kind, 'refused')
-  assert.equal(sessionless.setCalls.length, 0)
 })
 
 test('the write re-verifies the captured scope after the confirmation delay', async () => {

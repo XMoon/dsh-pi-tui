@@ -149,7 +149,7 @@ export class TspPresetPicker {
     // Session first, then the run-local pending, then the effective default) — never
     // from a Web-shaped "selected" flag.
     if (panel.selected === undefined) {
-      panel.selected = roster.currentId ?? roster.pendingId ?? roster.defaultId
+      panel.selected = roster.currentId ?? roster.defaultId
     }
     panel.phase = 'ready'
     panel.notice = ''
@@ -413,7 +413,7 @@ export class TspPresetPicker {
         // A staged/committed switch and a true indeterminate settle all dismiss the
         // panel: the authoritative display reconciles from the Host, and the command
         // has already notified the outcome.
-        if (outcome.kind === 'pending' || outcome.kind === 'switched' || outcome.kind === 'indeterminate') {
+        if (outcome.kind === 'switched' || outcome.kind === 'indeterminate') {
           this.close(panel)
           return
         }

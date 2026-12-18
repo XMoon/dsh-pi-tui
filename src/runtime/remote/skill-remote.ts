@@ -8,9 +8,8 @@
  * value; a Host/domain error surfaces as a rejection (never an empty
  * success), and caller cancellation is honored.
  *
- * Sessionless standing reads use the private `piTuiSkills/standing` Host
- * Workspace endpoint; Live Session reads remain on the official
- * `remote.skills.list({sessionId})`. Host `skills/change` invalidation is
+ * Live Session reads use the official `remote.skills.list({sessionId})`. Host
+ * `skills/change` invalidation is
  * consumed through the same package contribution and never carries Skill data.
  * The Client does not scan its own filesystem or read Skill bodies.
  *
@@ -22,12 +21,10 @@ import { remoteFailureMessage } from './write-failure.ts'
 import { SupersededReadError } from '../read-error.ts'
 import type { RemoteStreamHandle } from '@deepseek-ai/dsh-typert-protocol'
 import type { HumanSkillCatalog, HumanSkillSummary } from '../../domain/catalog/skill.ts'
-import type { SkillCatalogCapability, StandingSkillLocation, StandingSkillRead } from '../catalog-port.ts'
+import type { SkillCatalogCapability } from '../catalog-port.ts'
 import {
   parsePiTuiSkillsInvalidationFrame,
   type PiTuiSkillsInvalidationFrame,
-  type PiTuiSkillsStandingCall,
-  type PiTuiSkillsStandingRequest,
 } from './pi-tui-skills-contract.ts'
 import type {
   RemoteConnectionGeneration,
@@ -59,10 +56,6 @@ export interface RemoteSkillRemotes {
 
 /** The private Host Skills namespace mounted by the package's ONE contribution. */
 export interface PiTuiSkillsRemotes {
-  standing(
-    request: PiTuiSkillsStandingRequest,
-    signal?: AbortSignal,
-  ): Promise<PiTuiSkillsStandingCall>
   watchInvalidations(signal?: AbortSignal): RemoteStreamHandle<PiTuiSkillsInvalidationFrame, never>
 }
 
@@ -100,53 +93,6 @@ export class RemoteSkillCatalog implements SkillCatalogCapability {
     this.skills = skills
     this.piTuiSkills = piTuiSkills
     this.generation = generation
-  }
-
-  async standing(
-    presetId: string | undefined,
-    location: StandingSkillLocation,
-    signal?: AbortSignal,
-  ): Promise<StandingSkillRead> {
-    signal?.throwIfAborted()
-    if (location.kind !== 'host-workspace') {
-      throw new Error('the Remote standing skill catalog requires a Host workspace identity')
-    }
-    const capturedGeneration = this.generation.getSnapshot()
-    if (capturedGeneration === undefined) {
-      throw new SupersededReadError('the Remote connection is unavailable for a standing skill read')
-    }
-    const requestSignal = signal ?? new AbortController().signal
-    let result: PiTuiSkillsStandingCall
-    try {
-      result = await this.piTuiSkills.standing({
-        workspaceId: location.workspaceId,
-        ...(presetId === undefined ? {} : { presetId }),
-      }, requestSignal)
-      requestSignal.throwIfAborted()
-    } catch (error) {
-      requestSignal.throwIfAborted()
-      if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
-        throw new SupersededReadError('the Remote connection changed during a standing skill read')
-      }
-      throw error
-    }
-    if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
-      throw new SupersededReadError('the Remote connection changed during a standing skill read')
-    }
-    if (!result.ok) {
-      const error = result.error
-      const code = typeof error === 'object' && error !== null
-        ? (error as { readonly code?: unknown }).code
-        : undefined
-      if (code === 'ABORT_ERR' || code === 'gateway/cancelled') {
-        throw cancellationError('remote standing skill read was aborted')
-      }
-      throw new Error(`piTuiSkills/standing failed: ${remoteFailureMessage(error)}`)
-    }
-    return {
-      catalog: { skills: result.value.skills, complete: result.value.complete },
-      ...(result.value.notice === undefined ? {} : { notice: result.value.notice }),
-    }
   }
 
   async listHumanSkills(sessionId: string, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined> {

@@ -85,7 +85,6 @@ function harness(options: {
     model: {
       selection: () => undefined,
       currentOf: () => undefined,
-      defaultSelection: () => undefined,
       marker: () => undefined,
       preset: () => undefined,
     },

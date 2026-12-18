@@ -472,8 +472,6 @@ function harness(options: {
   readonly hostFile?: TuiCommandRunner['hostFile']
   /** F5-B review EXT-P2: the create-side AUTO evidence check (`/new`). */
   readonly validateAutoWorkspace?: () => Promise<boolean>
-  /** F5-B review EXT-P2: the FINAL default-write wait before a create. */
-  readonly awaitPendingDefaultWrite?: (signal: AbortSignal) => Promise<void>
 }): Harness {
   const vt = new VirtualTerminal(options.frameColumns ?? 100, options.frameRows ?? 30)
   const app = new TuiApp(
@@ -589,7 +587,6 @@ function harness(options: {
     ctx,
     app,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
-    get defaultIntentOutcome() { return undefined },
     openScheduleWorkspace: () => ({ kind: 'success' } as const),
     ...sessionScopeFacts(() => state.agent, () => 1),
     backendKind: 'remote' as const,
@@ -618,11 +615,6 @@ function harness(options: {
     get currentSessionId() { return state.agent?.session.id },
     ensureSession: async () => {},
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
-    defaultSelection: () => undefined,
-    defaultIntent: undefined,
-    setDefaultIntent: () => {},
-    defaultIntentRecord: undefined,
-    settleIntent: () => {},
     tuiSettings: undefined,
     agents: {
       captureWorkspaceNewConversation: () => ({ generation: { id: 1 } }),
@@ -674,12 +666,8 @@ function harness(options: {
     ...(options.activateFirstSession === undefined ? {} : { activateFirstSession: options.activateFirstSession }),
     ...(options.supersedeFirstActivation === undefined ? {} : { supersedeFirstActivation: options.supersedeFirstActivation }),
     currentPreset: () => undefined,
-    pendingPreset: undefined,
     effectivePresetId: undefined,
-    awaitPendingDefaultWrite: options.awaitPendingDefaultWrite ?? (async () => {}),
-    trackDefaultWrite: () => {},
     setModelSelectionPending: () => {},
-    reconcileDefaultIntent: () => {},
     sessionBlank: () => undefined,
     refreshStatus: () => {},
     applyFooterSettings: () => {},
@@ -3184,7 +3172,7 @@ test('the /new recovery entry keeps the full tree at 120x40 and 80x24 and only e
 //    Workspace's `@file` discovery (the real /sessions Add entry → the real
 //    completion scope consumer) ─────────────────────────────────────────────
 
-test('after a REFUSED Add of another directory, @file still discovers the confirmed Workspace', async () => {
+test('after a REFUSED Add of another directory, sessionless @file carries no Workspace target and keeps the confirmed one', async () => {
   const nextIntent = createWorkspaceNextIntentOwner(undefined)
   nextIntent.setResolvedWorkspace('workspace-a', '/host/a')
   assert.equal(nextIntent.snapshot().status, 'confirmed')
@@ -3250,15 +3238,10 @@ test('after a REFUSED Add of another directory, @file still discovers the confir
       await h.vt.waitForRender()
     }
     h.vt.sendInput('@alpha')
-    try {
-      await waitUntil(() => scopes.length > 0, 'the @ mention reached the Host-file port', 6_000)
-    } catch (error) {
-      process.stderr.write(`[p1-frame]\n${h.view()}\n[/p1-frame]\nfull=${String(h.app.isFullscreen())}\n`)
-      throw error
-    }
-    const scope = scopes.at(-1)!
-    assert.deepEqual(scope, { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: revisionBefore },
-      'the still-confirmed Workspace answers @file despite the rejected Add (status is transient)')
+    await h.vt.waitForRender()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.deepEqual(scopes, [{ kind: 'workspace', selectionRevision: 0 }],
+      'the sessionless empty state carries no Workspace id, so the Remote Host-file port dispatches nothing')
     await h.runSessions('')
     await h.vt.waitForRender()
     assert.deepEqual(opens, ['workspace-a', 'workspace-a'], 'reopen uses confirmed identity despite rejection')
@@ -3267,7 +3250,7 @@ test('after a REFUSED Add of another directory, @file still discovers the confir
   }
 })
 
-test('a SUCCESSFUL Add replaces the target; the pre-Add target stops answering', async () => {
+test('a SUCCESSFUL Add replaces the target; sessionless @ carries no Workspace target', async () => {
   const nextIntent = createWorkspaceNextIntentOwner(undefined)
   nextIntent.setResolvedWorkspace('workspace-a', '/host/a')
   const revisionBefore = nextIntent.snapshot().revision
@@ -3313,16 +3296,16 @@ test('a SUCCESSFUL Add replaces the target; the pre-Add target stops answering',
       await h.vt.waitForRender()
     }
     h.vt.sendInput('@beta')
-    await waitUntil(() => scopes.length > 0, 'the @ mention reached the Host-file port', 6_000)
-    const scope = scopes.at(-1)!
-    assert.deepEqual(scope, { kind: 'workspace', workspaceId: 'workspace-b', selectionRevision: nextIntent.snapshot().revision },
-      'the committed replacement owns the completion scope')
+    await h.vt.waitForRender()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.deepEqual(scopes, [{ kind: 'workspace', selectionRevision: 0 }],
+      'the sessionless empty state carries no Workspace id for either target, so the Remote port dispatches nothing')
   } finally {
     h.close()
   }
 })
 
-test('the final pre-dispatch gate cancels a sessionless /new whose auto proof expired during the last wait', async () => {
+test('the final AUTO evidence gate cancels a sessionless /new when the proof expires before create', async () => {
   const owner = createWorkspaceNextIntentOwner('/client/cwd', 'auto')
   // Model the mount preflight's confirmed auto candidate.
   const preflight = owner.beginPathVerification()
@@ -3336,12 +3319,16 @@ test('the final pre-dispatch gate cancels a sessionless /new whose auto proof ex
   let entered!: () => void
   const enteredGate = new Promise<void>(resolve => { entered = resolve })
   const creates: unknown[] = []
+  let checks = 0
   const h = harness({
     workspaceNextIntent: owner,
-    validateAutoWorkspace: async () => current,
-    awaitPendingDefaultWrite: async () => {
-      entered()
-      await hold
+    validateAutoWorkspace: async () => {
+      checks += 1
+      if (checks >= 2) {
+        entered()
+        await hold
+      }
+      return current
     },
     agents: {
       resolveWorkspace: (async () => ({ workspaceId: 'workspace-auto', path: '/host/cwd' })) as never,
@@ -3355,8 +3342,7 @@ test('the final pre-dispatch gate cancels a sessionless /new whose auto proof ex
   try {
     const pending = h.runCommand('new')
     await enteredGate
-    // The launch directory object is replaced DURING the final default-write
-    // wait — after the entry check, immediately before the Host dispatch.
+    // The launch directory proof expires during the final pre-create check.
     current = false
     release()
     const result = await pending

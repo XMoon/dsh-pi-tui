@@ -35,20 +35,18 @@ export class RemoteHostShellCompletionPort implements HostShellCompletionPort {
     readonly signal: AbortSignal
   }): Promise<HostShellCompletionOutcome> {
     input.signal.throwIfAborted()
-    // An unselected scope dispatches NOTHING: no Host read, no fabricated
-    // empty answer and no Client-only fallback — the completion is simply
-    // unavailable until a Session or a Host Workspace is selected.
-    if (input.target.kind === 'unselected') {
-      return { kind: 'unavailable', reason: 'Host shell completion requires a selected Session or Host Workspace' }
+    // Only a live Session dispatches: the sessionless workspace/unselected
+    // scopes dispatch NOTHING (no Host read, no fabricated empty answer and
+    // no Client-only fallback; the legacy `local/3` endpoint stays on Host).
+    if (input.target.kind !== 'session') {
+      return { kind: 'unavailable', reason: 'Host shell completion requires a live Session' }
     }
     const captured = this.generation.getSnapshot()
     if (captured === undefined) return { kind: 'unavailable', reason: 'the Client is not connected to a Host' }
     const current = (): boolean => Object.is(captured, this.generation.getSnapshot())
     let result
     try {
-      result = input.target.kind === 'session'
-        ? await this.namespace.complete(input.target.sessionId, input.request, input.signal)
-        : await this.namespace.completeWorkspace(input.target.workspaceId, input.request, input.signal)
+      result = await this.namespace.complete(input.target.sessionId, input.request, input.signal)
     } catch (error) {
       if (!current()) throw new SupersededReadError('Host shell completion superseded')
       throw error

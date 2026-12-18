@@ -9,7 +9,9 @@
 import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test, vi } from 'vitest'
+import { afterEach, onTestFinished, test, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import LocalFileReferenceService from '@deepseek-ai/dsh-file-reference-local'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -19,30 +21,36 @@ import { RemoteHostFilePort } from '../../src/runtime/remote/host-file-remote.ts
 import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
-/** The fixture's confirmed Workspace scope + registry over its root. */
-const EDITOR_WORKSPACE_ID = 'workspace-editor'
-
+/** A live Session completion port over one fixture root. */
 function workspacePort(cwd: string): HostFilePort {
   const files = workspaceFileFixture()
+  const ctx = new Context()
+  onTestFinished(async () => { await ctx.fiber.dispose() })
+  ctx.provide('agents', { list: () => [], get: () => undefined } as never)
+  ctx.provide('workingDirectory', { ensure: async () => cwd } as never)
+  const search = new LocalFileReferenceService(ctx)
+  const agent = { session: { header: { cwd } } }
+  const official = {
+    list: (_agent: unknown, query: string, signal: AbortSignal) => search.list(agent as never, query, signal) as Promise<readonly { path: string; kind: 'file' | 'directory' }[]>,
+  }
   const runtime = createPiTuiHostFileReferenceRuntime({
     workspaceFiles: () => files,
-    agentFor: () => undefined,
-    official: () => undefined,
+    agentFor: (sessionId) => sessionId === 'session-live' ? agent : undefined,
+    official: () => official,
     fdPath: null,
-    workspaces: () => ({ get: (id: string) => id === EDITOR_WORKSPACE_ID ? { path: cwd } : undefined }),
+    workspaces: () => undefined,
   })
   const generation = { id: 1 }
   return new RemoteHostFilePort(
     {
       list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
-      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
     },
     { getSnapshot: () => generation, subscribe: () => () => {} },
   )
 }
 
 function workspaceScope(): HostFileScope {
-  return { kind: 'workspace', workspaceId: EDITOR_WORKSPACE_ID, selectionRevision: 1 }
+  return { kind: 'session', sessionId: 'session-live' }
 }
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 

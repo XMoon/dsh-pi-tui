@@ -267,7 +267,6 @@ function cwdHarness(options: {
     model: {
       selection: () => undefined,
       currentOf: () => undefined,
-      defaultSelection: () => undefined,
       marker: () => undefined,
       preset: () => undefined,
     },

@@ -1,9 +1,9 @@
 /**
  * Contract tests for the Remote skill catalog adapter
  * (runtime/remote/skill-remote.ts): the official Session-addressed
- * `skills/list` mapping with detached DTOs and truthful failure semantics;
- * the private Host Workspace standing read; and the private Host Skills
- * invalidation stream (first-frame refresh, generation re-arm, disposer).
+ * `skills/list` mapping with detached DTOs and truthful failure semantics,
+ * and the private Host Skills invalidation stream (first-frame refresh,
+ * generation re-arm, disposer).
  * @module @xmoon76/dsh-pi-tui/remote-skill-catalog.test
  */
 
@@ -17,19 +17,11 @@ import {
 } from '../../../src/runtime/remote/skill-remote.ts'
 import type {
   PiTuiSkillsInvalidationFrame,
-  PiTuiSkillsStandingCall,
-  PiTuiSkillsStandingRequest,
 } from '../../../src/runtime/remote/pi-tui-skills-contract.ts'
 import { SupersededReadError } from '../../../src/runtime/read-error.ts'
 import { createObservableGenerationHarness } from '../../support/remote-generation.ts'
 
 type ListCall = { request: { sessionId: string }; signal: AbortSignal | undefined }
-
-interface ScriptedStanding {
-  readonly result?: PiTuiSkillsStandingCall
-  readonly throw?: unknown
-  readonly gate?: Promise<void>
-}
 
 /** One controllable private stream handle (downlink queue + abort). */
 function streamHandle(
@@ -80,11 +72,9 @@ function harness(options: {
   result?: { ok: true; value: RemoteSkillListValue } | { ok: false; error: unknown }
   throw?: unknown
   gate?: Promise<void>
-  standing?: ScriptedStanding
 } = {}) {
   const generation = createObservableGenerationHarness()
   const calls: ListCall[] = []
-  const standingCalls: Array<{ request: PiTuiSkillsStandingRequest; signal: AbortSignal | undefined }> = []
   const streams: Array<{
     readonly signal: AbortSignal
     enqueue(frame: PiTuiSkillsInvalidationFrame): void
@@ -99,13 +89,6 @@ function harness(options: {
     },
   }
   const piTuiSkills: PiTuiSkillsRemotes = {
-    standing: async (request, signal) => {
-      standingCalls.push({ request, signal })
-      if (options.standing?.gate !== undefined) await options.standing.gate
-      if (options.standing?.throw !== undefined) throw options.standing.throw
-      if (options.standing?.result !== undefined) return options.standing.result
-      return { ok: true, value: { skills: [], complete: true } }
-    },
     watchInvalidations: (signal = new AbortController().signal) => {
       const record = { signal, disposed: false, enqueue: (_frame: PiTuiSkillsInvalidationFrame) => {} }
       const stream = streamHandle(signal, () => { record.disposed = true })
@@ -117,21 +100,8 @@ function harness(options: {
   return {
     generation,
     calls,
-    standingCalls,
     streams,
     catalog: new RemoteSkillCatalog(skills, piTuiSkills, generation.source),
-  }
-}
-
-/** One client generation token for standing-read fences. */
-function standingResult(names: readonly string[], complete = true, notice?: string): PiTuiSkillsStandingCall {
-  return {
-    ok: true,
-    value: {
-      skills: names.map(name => ({ name, description: name, modelInvocable: true })),
-      complete,
-      ...(notice === undefined ? {} : { notice }),
-    },
   }
 }
 
@@ -227,72 +197,6 @@ test('no connection reads unavailable without any Host call', async () => {
   assert.equal(await catalog.listHumanSkills('s'), undefined)
   assert.deepEqual(calls, [])
 })
-
-// ── the private Host Workspace standing read ───────────────────────────────
-
-test('standing sends ONLY the captured Host WorkspaceId and the preset over the private RPC', async () => {
-  const { catalog, standingCalls } = harness({ standing: { result: standingResult(['alpha']) } })
-  const controller = new AbortController()
-  const read = await catalog.standing(
-    'standard',
-    { kind: 'host-workspace', workspaceId: 'ws-host-1' },
-    controller.signal,
-  )
-  assert.deepEqual(standingCalls, [{
-    request: { workspaceId: 'ws-host-1', presetId: 'standard' },
-    signal: controller.signal,
-  }], 'the Client cwd never appears in the Host standing request')
-  assert.deepEqual(read, { catalog: { skills: [{ name: 'alpha', description: 'alpha', modelInvocable: true }], complete: true } })
-})
-
-test('a Remote standing read refuses a co-located Client directory instead of reading it', async () => {
-  const { catalog, standingCalls } = harness()
-  await assert.rejects(
-    () => catalog.standing(undefined, { kind: 'co-located-directory', cwd: '/client/cwd' }),
-    /Host workspace identity/,
-    'Client cwd is never a Remote standing location',
-  )
-  assert.deepEqual(standingCalls, [], 'the refused location never reaches the Host')
-})
-
-test('an incomplete Host observation is preserved with its notice', async () => {
-  const { catalog } = harness({
-    standing: { result: standingResult(['alpha'], false, 'Preset scope is unavailable; showing global skills.') },
-  })
-  const read = await catalog.standing(undefined, { kind: 'host-workspace', workspaceId: 'ws-1' })
-  assert.equal(read.catalog.complete, false)
-  assert.equal(read.notice, 'Preset scope is unavailable; showing global skills.')
-})
-
-test('a Host standing failure rejects instead of becoming an empty catalog', async () => {
-  const { catalog } = harness({ standing: { throw: new Error('Host workspace is unavailable') } })
-  await assert.rejects(
-    () => catalog.standing(undefined, { kind: 'host-workspace', workspaceId: 'ws-gone' }),
-    /Host workspace is unavailable/,
-  )
-})
-
-test('no connection refuses a standing read without any Host call', async () => {
-  const { catalog, generation, standingCalls } = harness()
-  generation.set(undefined)
-  await assert.rejects(
-    () => catalog.standing(undefined, { kind: 'host-workspace', workspaceId: 'ws-1' }),
-    SupersededReadError,
-  )
-  assert.deepEqual(standingCalls, [])
-})
-
-test('a Host standing result settling after a generation replacement is refused', async () => {
-  let release!: () => void
-  const gate = new Promise<void>(resolve => { release = resolve })
-  const { catalog, generation } = harness({ standing: { gate, result: standingResult(['stale']) } })
-  const pending = catalog.standing(undefined, { kind: 'host-workspace', workspaceId: 'ws-1' })
-  generation.set({ id: 2 })
-  release()
-  await assert.rejects(pending, SupersededReadError)
-})
-
-// ── the private Host Skills invalidation stream ────────────────────────────
 
 test('a new Connection generation re-arms the stream and the Host first frame invalidates the new owner', async () => {
   const { catalog, generation, streams } = harness()

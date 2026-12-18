@@ -1328,7 +1328,6 @@ test('a materialized Focus Tool toggle waits for the Question Modal and native P
     const modelPresentation = harness.renderer().modelPresentation
     assert.ok(modelPresentation !== undefined, 'the pane negotiated the native Model Picker')
     const picker = modelPresentation.open({
-      subject: { sessionless: false },
       entry: 'models',
       apply() { throw new Error('model selection is not exercised') },
       retry() { throw new Error('model retry is not exercised') },

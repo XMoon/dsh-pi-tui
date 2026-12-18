@@ -48,16 +48,6 @@ export interface ModelPickerTeamControl {
   begin(): ModelPickerTeamAdmission
 }
 
-/**
- * The write subject, captured by the command at `open()`: whether the user was
- * sessionless. It is fixed for the panel's whole life (a subject that moves
- * invalidates the panel through {@link ModelPickerRequest.isCurrent}), so a
- * presenter never re-derives the subject from a later read.
- */
-export interface ModelPickerSubject {
-  readonly sessionless: boolean
-}
-
 /** One hydrated directory read: the Host fact plus the semantic current value. */
 export interface ModelPickerDirectory {
   readonly directory: ModelDirectoryDto
@@ -74,7 +64,6 @@ export interface ModelPickerDirectory {
 export type ModelPickerEntry = 'models' | 'effort'
 
 export interface ModelPickerRequest {
-  readonly subject: ModelPickerSubject
   /**
    * Which entry the panel opens on. The registered `/model` command always
    * passes `models`; a high-frequency control (the TSP composer's Effort

@@ -30,7 +30,6 @@ export interface WorkingFoldEntry {
 
 /** The narrow session-startup inputs (composition readbacks only). */
 export interface SessionStartupDeps {
-  readonly pendingPresetId: () => string | undefined
   readonly launchPresetId: () => string | undefined
   readonly resolvePresetRoster: () => PresetRosterLike | undefined
   readonly warn: (message: string) => void
@@ -73,7 +72,6 @@ export function launchIntentOf(presetId: string | undefined): { agentPreset?: st
 
 export function createSessionStartupHelpers(deps: SessionStartupDeps): SessionStartupHelpers {
   const {
-    pendingPresetId,
     launchPresetId,
     resolvePresetRoster,
     warn,
@@ -86,7 +84,7 @@ export function createSessionStartupHelpers(deps: SessionStartupDeps): SessionSt
   } = deps
 
   const launchComposition = async (): Promise<{ composition: { agentPreset?: string }; failure?: string }> => {
-    const presetId = pendingPresetId() ?? launchPresetId()
+    const presetId = launchPresetId()
     const composition = launchIntentOf(presetId)
     if (presetId !== undefined) {
       const presets = resolvePresetRoster()

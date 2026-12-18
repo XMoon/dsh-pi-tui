@@ -28,7 +28,7 @@
  */
 
 import type { HumanSkillCatalog } from '../domain/catalog/skill.ts'
-import type { OperationResult, WriteOutcome } from './write-outcome.ts'
+import type { OperationResult } from './write-outcome.ts'
 
 /** Semantic emphasis of one provider-authored model badge. */
 export type ModelBadgeTone = 'neutral' | 'info' | 'success' | 'warning'
@@ -131,13 +131,6 @@ export interface ModelCatalog {
   loadDirectory(signal?: AbortSignal): Promise<ModelDirectoryDto>
   /** The global default used only when a Session has no local selection. */
   defaultSelection(): ModelSelectionDto | undefined
-  /** Persist the global default (`agentDefaultModel.saveSelection`) as a
-   *  semantic settlement: a proven pre-write refusal is `rejected`, an
-   *  ambiguous write failure is `indeterminate`. Direct writes in-process; the
-   *  Remote backend delegates to the Owner-only private
-   *  `piTuiDefaultModel/saveSelection` Host service (which calls the official
-   *  `agentDefaultModel.saveSelection`), never a settings/config-RPC write. */
-  saveDefaultSelection(selection: ModelSelectionDto): Promise<WriteOutcome<void>>
   /** The effective selection of one currently live ordinary Session. An
    *  absent answer means unknown/unavailable, never a guessed default. */
   sessionSelection(sessionId: string): ModelSelectionDto | undefined
@@ -228,31 +221,9 @@ export interface PresetCatalog {
   selectSessionPreset(sessionId: string, presetId: string, signal?: AbortSignal): Promise<OperationResult<{ readonly preset: string }>>
 }
 
-/** One standing (sessionless) skill read result: the detached catalog plus the
- * one-shot degradation notice (absent when nothing degraded). This is the
- * port's own result type — the coordinator consumes it without owning it. */
-export interface StandingSkillRead {
-  readonly catalog: HumanSkillCatalog
-  /** One-shot user notice when the standing path degraded to the global
-   * layer (absent when nothing degraded). */
-  readonly notice?: string
-}
-
-export type StandingSkillLocation =
-  | { readonly kind: 'host-workspace'; readonly workspaceId: string }
-  | { readonly kind: 'co-located-directory'; readonly cwd: string }
-
-/** The skill catalog sub-domain: sessionless standing reads, live agent
- *  reads, the loaded-definition path and the host-vs-fallback injection
- *  decision. The pure catalog logic stays in `runtime/direct/skill-catalog.ts`;
- *  the Direct adapter owns the Host service discovery and the session-id →
- *  live-agent resolution. */
+/** The skill catalog sub-domain: live agent reads, the loaded-definition path
+ *  and the host-vs-fallback injection decision. */
 export interface SkillCatalogCapability {
-  /** The sessionless STANDING skill catalog of one preset (the deferred
-   *  start, `/reload` and the `/preset` standing refresh). Never creates
-   *  an Agent/session/turn. The location identity is supplied by the backend
-   *  owner: Remote requires a Host-issued WorkspaceId; Direct is co-located. */
-  standing(presetId: string | undefined, location: StandingSkillLocation, signal?: AbortSignal): Promise<StandingSkillRead>
   /** The live agent's human-invocable skill catalog (the `/skill` picker).
    *  `undefined` = no skill registry reachable for the session. */
   listHumanSkills(sessionId: string, signal?: AbortSignal): Promise<HumanSkillCatalog | undefined>

@@ -12,7 +12,6 @@ export function pituiModelPresentation(app: TuiApp): ModelPresentation {
     open: (request) => {
       let closer: () => void = () => {}
       const picker = new ModelPicker({
-        subject: request.subject,
         apply: (selection) => (request.isCurrent() ? request.apply(selection) : 'superseded'),
         requestRender: () => app.requestRender(),
         isCurrent: () => request.isCurrent(),

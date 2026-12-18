@@ -32,7 +32,7 @@ import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { normalizeSkillInvocation } from '../../domain/command/policy.ts'
 import type { SurfaceCatalogSnapshot, SurfaceCommandSummary } from '../../domain/catalog/surface.ts'
-import type { SkillCatalogCapability, StandingSkillLocation, StandingSkillRead } from '../../runtime/catalog-port.ts'
+import type { SkillCatalogCapability } from '../../runtime/catalog-port.ts'
 import type { SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionRuntime as ApplicationSessionRuntime } from '../session/runtime.ts'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshOutcome, type CatalogRefreshRequest, type CatalogRefreshSource } from './catalog-refresh.ts'
@@ -87,11 +87,8 @@ type ExtensionHealthRef = Parameters<NonNullable<TuiCommandRunner['recordExtensi
  * and `buildRunner` bridges the facade back onto the frozen contract.
  */
 type RunnerFacade<Selection extends ModelSelectionValue, Id extends string> =
-  Omit<TuiCommandRunner, 'selected' | 'defaultSelection' | 'defaultIntent' | 'setDefaultIntent' | 'setModelSelectionPending' | 'enterView'> & {
+  Omit<TuiCommandRunner, 'selected' | 'setModelSelectionPending' | 'enterView'> & {
     readonly selected: SelectionRef<Selection>
-    defaultSelection(): Selection | undefined
-    readonly defaultIntent: Selection | undefined
-    setDefaultIntent(selection: Selection | undefined): void
     setModelSelectionPending(selection: Selection | undefined, token?: number, status?: 'pending' | 'unresolved'): void
     enterView(
       childId: Id,
@@ -208,21 +205,19 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   }
   /** The TRANSPORT-AWARE prepared-prompt builder. */
   readonly prepareTransportMessage: (text: string, requestId: string) => Promise<unknown>
-  /** The semantic catalog capability (skills/change + standing read). */
+  /** The semantic catalog capability (live skills read + invalidation stream). */
   readonly catalog: CommandCatalogCapability
   /** Map one exact Agent onto the semantic catalog port's agent field. The
    *  composition root owns the mapping (the port type stays out of this
    *  module's contract). */
   readonly toCatalogAgent: (agent: ExactAgent) => CatalogRefreshRequest['agent']
-  /** The preset facts (launch/pending/effective/blank), read live. */
+  /** The preset facts (launch/current/blank), read live. */
   readonly presets: {
     readonly launch: string | undefined
-    pending(): string | undefined
-    setPending(id: string | undefined): void
     current(): string | undefined
     blank(): boolean | undefined
   }
-  /** The resolved CLIENT working directory (the standing read scope). */
+  /** The resolved CLIENT working directory for local path handling. */
   readonly clientCwd: string
   /** The mounted-surface seams the runner facade delegates to. */
   readonly surface: {
@@ -505,8 +500,6 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
    * the same registered `/model` command body as `openModelPicker`, presented
    * by the mounted renderer's quick presenter; it is admitted only while that
    * registration is live AND the mounted presenter really offers `openQuick`.
-   * A sessionless subject is NOT a refusal here: the command itself routes it
-   * to the full panel with its explicit `Save default`.
    */
   openModelQuick(): void
   /**
@@ -583,6 +576,9 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
   attachmentForSession(sessionId: string): ExactAgent
   /** Release the catalog coordinator (disposal orchestration). */
   disposeCatalog(): void
+  /** Clear the installed live Session catalog and abort any active refresh
+   *  when the surface enters the sessionless empty state (pure local work). */
+  clearSessionlessCatalog(): void
   /** Bind the semantic command runtime AND build the facade: the composition
    *  root's single command-wiring step (plan §A5b-3, "Move together"). */
   attachRuntime(): void
@@ -675,6 +671,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   
   let refreshCommandCompletions: (() => void) | undefined
 
+  /** The installed local catalog clear for the live→none archive path. */
+  let clearCatalogForSessionless: (() => void) | undefined
+
   /** The delivery binding installed by registerTuiCommands: bind one
    * submission's resolved queue/steer mode for the synchronous window that
    * launches a command execution (the TUI skill handlers consume it).
@@ -749,24 +748,14 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
 
   const skillsChangeGate = new CoalescingRefreshGate(() => {
     runOwned('skills/change refresh', async () => {
-      if (deps.ownership.currentSessionId() === undefined) {
-        if (catalogRefreshRequest === undefined) return undefined
-        await deps.session.awaitWorkspacePreflight?.()
-      }
       const refresh = catalogRefreshRequest
       if (refresh === undefined) return undefined
       const sessionId = deps.ownership.currentSessionId()
-      if (sessionId !== undefined) {
-        return refresh({
-          source: 'invalidation',
-          target: { kind: 'agent', key: deps.ownership.generation() },
-          agent: remoteCatalogTargetOf(sessionId),
-        })
-      }
-      if (confirmedHostWorkspaceId() === undefined) return undefined
+      if (sessionId === undefined) return undefined
       return refresh({
         source: 'invalidation',
-        target: standingTargetOf(deps.presets.pending() ?? deps.presets.launch),
+        target: { kind: 'agent', key: deps.ownership.generation() },
+        agent: remoteCatalogTargetOf(sessionId),
       })
     }, {
       diag: deps.diag,
@@ -816,28 +805,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   const remoteSessionIdOfCatalogTarget = (target: object): string | undefined => {
     const record = target as { [REMOTE_CATALOG_TARGET]?: string }
     return typeof record[REMOTE_CATALOG_TARGET] === 'string' ? record[REMOTE_CATALOG_TARGET] : undefined
-  }
-  /**
-   * The confirmed Host Workspace identity of this Remote surface, or undefined
-   * when the create intent is not a Host-issued `workspace-id`. `intent` is the
-   * identity authority (never `status` or `displayPath`): the standing read must
-   * not fabricate a Workspace from the Client cwd or a display label.
-   */
-  const confirmedHostWorkspaceId = (): string | undefined => {
-    const intent = deps.session.workspaceNextIntent?.snapshot().intent
-    // The create intent is the owner: `intent` is the IDENTITY authority, so
-    // the still-confirmed target stays usable while a DIFFERENT Add verifies
-    // or is refused (`status` is transient, review P1). An UNSELECTED surface
-    // has no Host workspace: the standing read must not fabricate one.
-    return intent?.kind === 'workspace-id' ? intent.workspaceId : undefined
-  }
-  const standingTargetOf = (presetId: string | undefined): CatalogRefreshRequest['target'] => {
-    const workspaceId = confirmedHostWorkspaceId()
-    return {
-      kind: 'preset',
-      presetId,
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-    }
   }
   /**
    * The Remote live-catalog read: the command source's generation-fenced
@@ -1198,6 +1165,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       hostCatalogResolves = installed.hostCatalogResolves
       isSkillWrapperName = installed.isSkillWrapper
       refreshCommandCompletions = installed.refreshCommandCompletions
+      clearCatalogForSessionless = installed.clearCatalogForSessionless
       withCommandDelivery = installed.withDelivery
       // PR-C (TSP-7): the `/model` UI entry exists only where the registration
       // really installed one. `registerTuiCommands` registers `/model` at its
@@ -1233,29 +1201,14 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           }
           return readRemoteSurfaceCatalog(remoteSessionId, readSignal)
         },
-        readStanding: (presetId, workspaceId, readSignal): Promise<StandingSkillRead> => {
-          if (workspaceId === undefined) {
-            return Promise.resolve({
-              catalog: { skills: [], complete: false },
-              notice: 'Select a Host workspace to load skills.',
-            })
-          }
-          const location: StandingSkillLocation = { kind: 'host-workspace', workspaceId }
-          return deps.catalog.skills.standing(presetId, location, readSignal)
-        },
         // §2.2/§16 final-install fence: the target's admission identity is
         // captured ONCE at refresh admission and only ever COMPARED before
         // installSnapshot. A live Session target is fenced by its transport
-        // token; a sessionless (standing) target is fenced by the exact none
-        // scope + generation, so a late standing read can never install under
-        // a Session published while it was in flight. The Direct agent-scoped
-        // target has no transport identity here — its reader owns the checks.
+        // token. No live Session means no catalog target to capture.
         ...(deps.remoteCommandSource === undefined ? {} : {
           captureTargetIdentity: () => {
             const sessionId = deps.ownership.currentSessionId()
-            if (sessionId === undefined) {
-              return { kind: 'sessionless', generation: deps.ownership.generation() }
-            }
+            if (sessionId === undefined) return undefined
             const connectionGeneration = deps.remoteCommandSource!.connectionGeneration()
             if (connectionGeneration === undefined) return undefined
             return {
@@ -1266,22 +1219,16 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           },
           isTargetCurrent: (identity: unknown) => {
             const captured = identity as {
-              readonly kind?: 'session' | 'sessionless'
-              readonly generation?: number
+              readonly kind?: 'session'
               readonly transportToken?: unknown
               readonly connectionGeneration?: unknown
             } | undefined
-            if (captured?.kind === 'sessionless') {
-              return deps.ownership.currentSessionId() === undefined
-                && deps.ownership.generation() === captured.generation
-            }
             const sessionId = deps.ownership.currentSessionId()
             if (sessionId === undefined || captured?.connectionGeneration === undefined) return false
             return Object.is(deps.remoteCommandSource!.connectionGeneration(), captured.connectionGeneration)
               && deps.remoteCommandSource!.isTransportTokenCurrent(sessionId, captured.transportToken)
           },
           onCommitted: (target, identity) => {
-            if (target.kind !== 'agent') return
             const captured = identity as { readonly connectionGeneration?: unknown } | undefined
             if (captured?.connectionGeneration === undefined) return
             deps.session.onLiveCatalogApplied?.(target.key, captured.connectionGeneration)
@@ -1325,33 +1272,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
             // Host claims; NO catalog RPC, no Session retain, no UI clear.
             if (next === undefined) return
             const sessionId = deps.ownership.currentSessionId()
-            if (sessionId === undefined) {
-              runOwned(
-                'remote reconnect standing refresh',
-                async () => {
-                  // The reconnect subscription does not replace the launch
-                  // Workspace preflight. Wait for that EXISTING single-flight
-                  // completion, then re-read the owner and the confirmed
-                  // Host WorkspaceId at execution time.
-                  if (catalogRefreshRequest === undefined) return undefined
-                  await deps.session.awaitWorkspacePreflight?.()
-                  // The surface may have retired while waiting: the retired
-                  // refresh slot owns no continuation and must not error.
-                  if (catalogRefreshRequest === undefined) return undefined
-                  const currentSessionId = deps.ownership.currentSessionId()
-                  if (currentSessionId !== undefined) {
-                    return refreshLiveCatalogById(currentSessionId, 'invalidation')
-                  }
-                  if (confirmedHostWorkspaceId() === undefined) return undefined
-                  return requestCatalogRefresh({
-                    source: 'invalidation',
-                    target: standingTargetOf(deps.presets.pending() ?? deps.presets.launch),
-                  })
-                },
-                { diag: deps.diag, sessionId: () => deps.ownership.currentSessionId() },
-              )
-              return
-            }
+            if (sessionId === undefined) return
             runOwned(
               'remote reconnect catalog refresh',
               () => refreshLiveCatalogById(sessionId, 'invalidation'),
@@ -1419,12 +1340,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
             agent: remoteCatalogTargetOf(sessionId),
           })
         },
-        refreshStandingCatalog: (presetId, source) => {
-          if (!catalogRefreshAvailable()) {
-            return Promise.resolve({ kind: 'failed', error: 'catalog refresh unavailable' })
-          }
-          return requestCatalogRefresh({ source, target: standingTargetOf(presetId) })
-        },
         promptAdmission: (_sessionId, _line, task) => Promise.resolve(task()) as never,
       },
     })
@@ -1472,21 +1387,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         ? undefined
         : () => deps.session.validateAutoWorkspace!(),
       get selected() { return deps.model.selected },
-      // Legacy/display facade: the newest SESSIONLESS `/model` intent (pending
-      // or unresolved) falling back to the persisted global default. A fresh
-      // create never seeds from it — the Direct adapter captures the persisted
-      // Host default at admission.
-      defaultSelection: () => deps.model.defaultIntent.intent ?? deps.model.currentDefault(),
-      get defaultIntent() { return deps.model.defaultIntent.intent },
-      get defaultIntentRecord() { return deps.model.defaultIntent.record },
-      get defaultIntentOutcome() { return deps.model.defaultIntent.outcome },
-      awaitPendingDefaultWrite: (signal) => deps.model.awaitPendingDefaultWrite(signal),
-      modelDefaultWritePending: () => deps.model.defaultWritePending(),
-      trackDefaultWrite: (write) => deps.model.trackDefaultWrite(write),
       setModelSelectionPending: (selection, token, status) => deps.model.setPending(selection, token, status),
-      reconcileDefaultIntent: (persisted) => deps.model.reconcileDefaultIntent(persisted),
-      setDefaultIntent: (next) => deps.model.setDefaultIntent(next),
-      settleIntent: (id, outcome) => deps.model.settleIntent(id, outcome),
       get tuiSettings() { return deps.tuiSettings },
       // /new and /fork create through the session lifecycle port (semantic
       // requests — the Direct adapter resolves the preset composition).
@@ -1601,13 +1502,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       displayPreset: () => deps.displayState.preset,
       setDisplayPreset: (preset) => deps.settings.setDisplayPreset(preset),
       onDisplayPresetMutated: () => deps.settings.onDisplayPresetMutated?.(),
-      get pendingPreset() { return deps.presets.pending() },
-      set pendingPreset(id: string | undefined) { deps.presets.setPending(id) },
-      /** The effective preset id for COLD (sessionless) reads: the run-local
-       * pending override ahead of the launch-time --preset (the SAME
-       * precedence ensureSession uses); undefined = the saved/default
-       * preset applies. */
-      get effectivePresetId() { return deps.presets.pending() ?? deps.presets.launch },
+      /** The launch-time preset id the first Session composes on. */
+      get effectivePresetId() { return deps.presets.launch },
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
         // A stale scope BEFORE the dispatch proves nothing ran: report `refused`
         // with the REAL stale reason.
@@ -1763,14 +1659,6 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   const catalogRefreshAvailable = (): boolean => catalogRefreshRequest !== undefined
   const requestCatalogRefresh = (request: CatalogRefreshRequest): Promise<CatalogRefreshOutcome> => {
     if (catalogRefreshRequest === undefined) return Promise.reject(new Error('the command catalog is not registered'))
-    // OWNER ADMISSION: a live Session owns the official catalog
-    // (`skills.list` + commands). A sessionless standing refresh is admitted
-    // only while the surface owns no Session — `Add directory` stays reachable
-    // from a live Session Workspace and a startup preflight may race the first
-    // Session commit, so EVERY preset/workspace request passes this fence.
-    if (request.target.kind === 'preset' && deps.ownership.currentSessionId() !== undefined) {
-      return Promise.resolve({ kind: 'superseded' })
-    }
     // An explicit owner refresh is the ONLY place a failed private
     // invalidation stream is re-established (never a hidden retry loop).
     deps.catalog.skills.rearmSkillsChange?.()
@@ -1839,6 +1727,10 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     agentForLiveScope,
     attachmentForSession,
     disposeCatalog,
+    clearSessionlessCatalog: () => {
+      catalogCoordinator?.reset()
+      clearCatalogForSessionless?.()
+    },
     buildRunner,
     runner,
   }

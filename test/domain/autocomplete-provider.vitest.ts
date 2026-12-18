@@ -50,7 +50,6 @@ function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
   return new RemoteHostFilePort(
     {
       list: async (sessionId, query, signal) => ({ ok: true, value: await runtime.list(sessionId, query, signal ?? new AbortController().signal) }),
-      listWorkspace: async (workspaceId, query, signal) => ({ ok: true, value: await runtime.listWorkspace(workspaceId, query, signal ?? new AbortController().signal) }),
     },
     { getSnapshot: () => generation, subscribe: () => () => {} },
   )
@@ -76,19 +75,11 @@ function officialSeam(root: string, queries?: string[]): HostFilePort {
   })
 }
 
-/** A sessionless WORKSPACE seam over one fixture root: the Host adapter's
- * official workspace discovery resolved through a fixture registry. */
-const FALLBACK_WORKSPACE_ID = 'workspace-fallback'
-
+/** A live SESSION seam over one fixture root, backed by the official search. */
 function fallbackSeam(root: string): { readonly port: HostFilePort; readonly scope: import('../../src/runtime/host-file-port.ts').HostFileScope } {
   return {
-    port: hostFilePort({
-      agentFor: () => undefined,
-      official: () => undefined,
-      fdPath: null,
-      workspaces: () => ({ get: (id: string) => id === FALLBACK_WORKSPACE_ID ? { path: root } : undefined }),
-    }),
-    scope: { kind: 'workspace', workspaceId: FALLBACK_WORKSPACE_ID, selectionRevision: 1 },
+    port: officialSeam(root),
+    scope: { kind: 'session', sessionId: 'session-live' },
   }
 }
 

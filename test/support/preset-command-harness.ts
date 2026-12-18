@@ -141,7 +141,7 @@ function presetService(
   }
 }
 
-/** A stub runner with a MUTABLE pending preset and a scripted Host blank read.
+/** A stub runner with a scripted Host blank read.
  * `refreshCatalog` records every request and resolves a scripted outcome
  * (a failed outcome by default, so a test that does not care about the
  * refresh still sees the preset change succeed). */
@@ -176,8 +176,7 @@ function stubRunner(options: {
   /** SB-3: a holdable session-transition gate (the production gate can wait
    *  behind a transition while the archive fact changes). */
   transitionGate?: <T>(task: () => T | Promise<T>) => Promise<T>
-}): { runner: TuiCommandRunner; pending: { value: string | undefined }; refreshes: CatalogRefreshRequest[] } {
-  const pending = { value: undefined as string | undefined }
+}): { runner: TuiCommandRunner; refreshes: CatalogRefreshRequest[] } {
   const refreshes: CatalogRefreshRequest[] = []
   const presetServiceRef = () => options.ctx.get('agentPresets') as {
     readonly defaultId?: string
@@ -247,16 +246,7 @@ function stubRunner(options: {
     get currentSessionId() { return (options.state !== undefined ? options.state.agent : options.agent)?.session.id },
     ensureSession: async () => { options.ensureCalls?.push('ensureSession') },
     get selected() { return { current: undefined, assembled: undefined, saveSelection: async () => {} } },
-    defaultSelection: () => undefined,
-    defaultIntent: undefined,
-    setDefaultIntent: () => {},
-    defaultIntentRecord: undefined,
-    settleIntent: () => {},
-    awaitPendingDefaultWrite: async () => {},
-    trackDefaultWrite: () => {},
-    get defaultIntentOutcome() { return undefined },
     setModelSelectionPending: () => {},
-    reconcileDefaultIntent: () => {},
     sessionBlank: () => options.sessionBlank,
     tuiSettings: options.tuiSettings,
     applyFooterSettings: () => {},
@@ -344,11 +334,10 @@ function stubRunner(options: {
       return { ok: true, next: await steps.create() }
     },
     currentPreset: () => options.currentPreset?.(),
-    get pendingPreset() { return pending.value },
-    set pendingPreset(id: string | undefined) { pending.value = id },
-    get effectivePresetId() { return pending.value ?? options.effectivePresetId },
+    get effectivePresetId() { return options.effectivePresetId },
     refreshSessionCatalog: async (_scope, source) => {
       const agent = options.state !== undefined ? options.state.agent : options.agent
+      assert.ok(agent !== undefined, 'refreshSessionCatalog requires a live Session')
       const request: CatalogRefreshRequest = {
         source,
         target: { kind: 'agent', key: options.state?.generation ?? 0 },
@@ -358,12 +347,7 @@ function stubRunner(options: {
       // The mounted Session refresh is normally a successful no-op here; a
       // scripted failure must be explicit so a committed switch's catalog
       // refresh is not silently reported as broken in every unrelated test.
-      return options.refreshCatalog?.(request) ?? { kind: 'applied', snapshot: {} as never }
-    },
-    refreshStandingCatalog: async (presetId, source) => {
-      const request: CatalogRefreshRequest = { source, target: { kind: 'preset', presetId } }
-      refreshes.push(request)
-      return options.refreshCatalog?.(request) ?? { kind: 'failed', error: 'not wired in tests' }
+      return options.refreshCatalog?.(request) ?? { kind: 'applied', snapshot: { commands: [], scopedCommands: [], skills: [], issues: [] } }
     },
     refreshStatus: () => {},
     displayPreset: () => 'full' as const, setDisplayPreset: () => ({ kind: 'unchanged' as const, preset: 'full' as const }),
@@ -398,7 +382,7 @@ function stubRunner(options: {
     clearExtensionError: options.clearExtensionError,
     exit: () => {},
   }
-  return { runner, pending, refreshes }
+  return { runner, refreshes }
 }
 
 function invoke(rawInput: string): CommandInvocation {
@@ -478,10 +462,10 @@ export function setup(options: {
       }
   ctx.provide('settings', settingsService as never)
   const ensureCalls: string[] = []
-  const { runner, pending, refreshes } = stubRunner({
+  const { runner, refreshes } = stubRunner({
     ctx,
     app,
-    agent: options.agent,
+    agent: options.agent ?? (options.state === undefined ? fakeAgent('session-live') : undefined),
     state: options.state,
     sessionBlank: options.sessionBlank,
     refreshCatalog: options.refreshCatalog,
@@ -533,5 +517,5 @@ export function setup(options: {
     await vt.waitForRender()
     return vt.getViewport().join('\n')
   }
-  return { vt, app, run, runCommand, invokeCommand, view, pending, presets, ensureCalls, refreshes, surface }
+  return { vt, app, run, runCommand, invokeCommand, view, presets, ensureCalls, refreshes, surface }
 }

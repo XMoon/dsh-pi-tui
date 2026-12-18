@@ -449,7 +449,6 @@ async function mountStatuslineHarness(options: {
     model: {
       selection: () => undefined,
       currentOf: () => undefined,
-      defaultSelection: () => undefined,
       marker: () => undefined,
       preset: () => undefined,
     },

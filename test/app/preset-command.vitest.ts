@@ -76,6 +76,18 @@ test('/preset is in the sessionless dispatch gate', () => {
   assert.ok(SESSIONLESS_COMMANDS.has('preset'), 'SESSIONLESS_COMMANDS must keep /preset sessionless')
 })
 
+test('/model and /preset both refuse clearly in the sessionless empty state', async () => {
+  const t = setup({ state: { agent: undefined, generation: 1 } })
+  for (const invoke of [() => t.run(''), () => t.run('minimal'), () => t.runCommand('model')]) {
+    assert.deepEqual(await invoke(), { kind: 'error', text: 'Select a workspace or session first (/sessions)' })
+  }
+  assert.deepEqual(t.ensureCalls, [], 'no Session is created by a refused session command')
+  assert.deepEqual(t.presets.selected, [], 'no preset write is attempted')
+  assert.deepEqual(t.refreshes, [], 'no live catalog refresh is started')
+  assert.ok(!(await t.view()).includes('Agent presets'), 'no sessionless preset panel is painted')
+  t.app.stop()
+})
+
 test('/keybindings opens sessionless without creating a session', async () => {
   const tuiSettings: TuiSettingsLike = {
     get: () => ({
@@ -103,40 +115,6 @@ test('/keybindings opens sessionless without creating a session', async () => {
   } finally {
     t.app.stop()
   }
-})
-
-test('/preset with no session opens the Catalog and creates nothing', async () => {
-  const t = setup({ rows: [SHIPPED_ROWS[0]!, { id: 'chat' }, ...SHIPPED_ROWS.slice(1), { id: 'reviewer', name: 'My reviewer', description: 'Reviews diffs before merge.' }] })
-  const result = await t.run('')
-  assert.deepEqual(result, { kind: 'success' })
-  assert.deepEqual(t.ensureCalls, [], '/preset must not create a session')
-  const view = await t.view()
-  // The OWNER-frozen Catalog: identity, Built-in -> Custom groups, complete
-  // `name (id)` labels, the selected row's short detail and the ONE action bar.
-  assert.ok(view.includes('Agent presets'), `Catalog identity missing:\n${view}`)
-  assert.ok(view.includes('Built-in · 5'), `Built-in group missing:\n${view}`)
-  assert.ok(view.includes('Custom · 1'), `Custom group missing:\n${view}`)
-  assert.ok(view.includes('Standard mode (standard)'), `roster row missing:\n${view}`)
-  assert.ok(view.includes('Chat mode (chat)') && view.includes('PTC mode (ptc)') && view.includes('Minimal mode (minimal)')
-    && view.includes('Creator mode (cordis)'), `roster rows missing:\n${view}`)
-  assert.ok(view.includes('My reviewer (reviewer)'), `custom roster row missing:\n${view}`)
-  assert.ok(!view.includes('标准模式') && !view.includes('PTC 模式'), `Chinese preset name leaked:\n${view}`)
-  assert.ok(view.includes('Work with code, files, and information'), `selected row detail missing:\n${view}`)
-  assert.ok(view.includes('[default]'), `the committed default chip missing:\n${view}`)
-  assert.ok(view.includes('Use next') && view.includes('Set default') && view.includes('Close [Esc]'),
-    `the ONE action bar missing:\n${view}`)
-  assert.deepEqual(t.presets.selected, [], 'opening the Catalog never writes')
-  t.app.stop()
-})
-
-test('/preset <id> with no session rejects an unknown id', async () => {
-  const t = setup({})
-  const result = await t.run('nope') as { kind: string; text: string }
-  assert.equal(result.kind, 'error')
-  assert.match(result.text, /not found/)
-  assert.equal(t.pending.value, undefined)
-  assert.deepEqual(t.ensureCalls, [])
-  t.app.stop()
 })
 
 test('/preset with an EMPTY roster paints the readable Catalog empty state', async () => {
@@ -168,48 +146,6 @@ test('/preset roster failure paints the in-panel Error + Retry instead of a thro
   t.app.stop()
 })
 
-test('a standing-catalog notice never lands on a newer /preset surface', async () => {
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
-  let held = false
-  const entered = Promise.withResolvers<void>()
-  const t = setup({
-    refreshCatalog: async () => {
-      if (held) {
-        entered.resolve()
-        await gate
-        return standingOutcome(['glab'], 'stale standing notice')
-      }
-      return standingOutcome(['glab'], 'owned standing notice')
-    },
-  })
-  try {
-    // POSITIVE CONTROL: while the operation still owns the surface, its notice
-    // is visible — the fence cannot be a blanket silence.
-    const owned = await t.run('minimal') as { kind: string; text?: string }
-    assert.equal(owned.kind, 'success')
-    assert.ok((await t.view()).includes('owned standing notice'),
-      'the owned standing notice must be visible')
-
-    // STALE CASE: the operation holds its standing refresh while a newer bare
-    // `/preset` takes the surface; the older notice must not describe it.
-    held = true
-    const older = t.run('standard')
-    await entered.promise
-    const newer = await t.run('') as { kind: string; text?: string }
-    assert.equal(newer.kind, 'success', 'the newer invocation still settles')
-    release()
-    await older
-    await t.view()
-    const view = await t.view()
-    assert.ok(!view.includes('stale standing notice'),
-      `a replaced surface must not receive the older notice:\n${view}`)
-  } finally {
-    release()
-    t.app.stop()
-  }
-})
-
 test('/preset default refuses a declared-but-broken preset without writing', async () => {
   const writes: unknown[] = []
   const t = setup({
@@ -232,36 +168,19 @@ test('/preset default refuses a declared-but-broken preset without writing', asy
   t.app.stop()
 })
 
-test('/preset <broken> sessionless never stages the broken preset', async () => {
-  const t = setup({
-    rows: [{ id: 'broken-one' }],
-    roster: async () => ({
-      presets: [{ id: 'broken-one', broken: 'preset failed to mount: missing plugin', isDefault: false }],
-    }),
-    resolve: async () => ({ id: 'broken-one', broken: 'preset failed to mount: missing plugin' }),
-  })
-  const result = await t.run('broken-one') as { kind: string; text: string }
-  assert.equal(result.kind, 'error')
-  assert.match(result.text, /preset failed to mount/u)
-  assert.equal(t.pending.value, undefined, 'a broken preset is never staged as the pending preset')
-  t.app.stop()
-})
-
 test('/preset reports an unknown id verbatim — no legacy alias hint', async () => {
   const t = setup({})
   const result = await t.run('code') as { kind: string; text: string }
   assert.equal(result.kind, 'error')
   assert.match(result.text, /preset "code" not found/)
   assert.doesNotMatch(result.text, /use preset "ptc"/, 'the retired code→ptc alias must not surface as a hint')
-  assert.equal(t.pending.value, undefined)
   t.app.stop()
 })
 
 test('/preset code selects a legal custom code roster entry', async () => {
   const t = setup({ rows: [...SHIPPED_ROWS, { id: 'code', name: 'Custom code', trust: 'user' }] })
   const result = await t.run('code')
-  assert.deepEqual(result, { kind: 'success', text: 'new sessions will start on preset code' })
-  assert.equal(t.pending.value, 'code')
+  assert.deepEqual(result, { kind: 'success', text: 'session preset switched to code' })
   t.app.stop()
 })
 
@@ -340,7 +259,6 @@ test('/preset picker: Enter opens read-only Details; the explicit Use next actio
   await t.view()
   assert.ok(t.vt.getViewport().join('\n').includes('Preset details · Standard mode'),
     `Enter must open Details:\n${t.vt.getViewport().join('\n')}`)
-  assert.equal(t.pending.value, undefined, 'reading Details never stages a preset')
   // Back to the Catalog, then the explicit bottom action commits.
   t.vt.sendInput('\x1b')
   await t.view()
@@ -348,9 +266,9 @@ test('/preset picker: Enter opens read-only Details; the explicit Use next actio
   await t.view()
   t.vt.sendInput('\r')
   await t.view()
-  assert.equal(t.pending.value, 'standard')
   const view = t.vt.getViewport().join('\n')
-  assert.ok(view.includes('new sessions will start on preset standard'), `notify missing:\n${view}`)
+  assert.deepEqual(t.presets.selected, ['standard'], 'the explicit Use session action switches the blank Session')
+  assert.ok(view.includes('session preset switched to standard'), `notify missing:\n${view}`)
   assert.ok(!view.includes('Standard mode (standard)'), `the panel closes after the committed action:\n${view}`)
   t.app.stop()
 })
@@ -370,7 +288,6 @@ test('/preset picker: Enter reads Details, the explicit Use session action switc
   t.vt.sendInput('\r')
   await t.view()
   assert.deepEqual(t.presets.selected, ['standard'], 'the explicit Use session action switches once')
-  assert.equal(t.pending.value, undefined)
   const view = t.vt.getViewport().join('\n')
   assert.ok(view.includes('session preset switched to standard'), `notify missing:\n${view}`)
   assert.ok(!view.includes('Standard mode (standard)'), `the panel closes after the committed action:\n${view}`)
@@ -512,31 +429,6 @@ function standingOutcome(skills: string[], notice?: string): CatalogRefreshOutco
   }
 }
 
-test('/preset <id> with no session requests a STANDING refresh of the new preset, creating nothing', async () => {
-  const t = setup({ refreshCatalog: async () => standingOutcome(['glab']) })
-  const result = await t.run('ptc')
-  assert.equal(t.pending.value, 'ptc')
-  assert.equal(t.refreshes.length, 1, 'the preset choice must request one standing refresh')
-  assert.equal(t.refreshes[0]?.source, 'preset')
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'ptc' })
-  assert.deepEqual(t.ensureCalls, [], '/preset must not create a session')
-  t.app.stop()
-})
-
-test('/preset <id> with no session surfaces the standing degradation notice', async () => {
-  const t = setup({
-    refreshCatalog: async () => standingOutcome(['global-skill'], 'skill catalog unavailable for preset "ptc": preset exploded'),
-  })
-  const result = await t.run('ptc') as { kind: string; text: string }
-  assert.equal(result.kind, 'success')
-  assert.equal(result.text, 'new sessions will start on preset ptc')
-  assert.equal(t.pending.value, 'ptc')
-  await t.view()
-  const view = t.vt.getViewport().join('\n')
-  assert.match(view.replace(/\s+/gu, ' '), /new sessions will start on preset ptc; .*preset exploded/u, 'confirmation and degradation must both survive in the painted notice')
-  t.app.stop()
-})
-
 test('/preset default reports an unknown id verbatim — no legacy alias hint', async () => {
   const writes: unknown[] = []
   const t = setup({
@@ -568,7 +460,6 @@ test('/preset default code writes a legal custom roster entry', async () => {
   const result = await t.run('default code') as { kind: string; text: string }
   assert.deepEqual(result, { kind: 'success', text: 'default preset set: code' })
   assert.deepEqual(writes, [[{ op: 'set', path: ['selectedDefault'], value: 'code' }]])
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'code' })
   t.app.stop()
 })
 
@@ -604,26 +495,9 @@ test('/preset default <id> validates then persists without reading a chooser-pol
   assert.equal(rosterReads, 0, 'the retired policy roster read must be gone')
   assert.deepEqual(t.presets.resolved, ['ptc'], 'the id is validated through the official registry')
   assert.deepEqual(writes, [[{ op: 'set', path: ['selectedDefault'], value: 'ptc' }]])
-  assert.equal(t.refreshes.length, 1, 'the standing catalog follows the new default')
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'ptc' })
   // Read-only queries stay available.
   assert.equal((await t.run('status') as { kind: string }).kind, 'success')
   assert.equal((await t.run('default') as { kind: string }).kind, 'success')
-  t.app.stop()
-})
-
-test('/reload with no session refreshes the STANDING catalog and reports the skill count', async () => {
-  const t = setup({ refreshCatalog: async () => standingOutcome(['glab', 'find-skills']) })
-  const result = await t.runCommand('reload') as { kind: string; text: string }
-  assert.ok(result.kind === 'success')
-  await t.view()
-  const view = t.vt.getViewport().join('\n')
-  assert.ok(view.includes('reloaded'), `reload notify missing:\n${view}`)
-  assert.ok(view.includes('2 human skills'), `skill count missing:\n${view}`)
-  assert.equal(t.refreshes.length, 1)
-  assert.equal(t.refreshes[0]?.source, 'reload')
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: undefined },
-    'the effective preset id (none pending) resolves to the deployment default')
   t.app.stop()
 })
 
@@ -761,20 +635,6 @@ test('/reload unknown theme does not create plugin health', async () => {
   const result = await t.runCommand('reload') as { kind: string }
   assert.equal(result.kind, 'success')
   assert.deepEqual(recorded, [], 'unknown host theme must not create plugin health')
-  t.app.stop()
-})
-
-test('/reload with a pending preset reports the standing degradation notice', async () => {
-  const t = setup({
-    refreshCatalog: async () => standingOutcome([], 'skill catalog unavailable for preset "ptc": preset exploded'),
-  })
-  t.pending.value = 'ptc'
-  await t.runCommand('reload')
-  await t.view()
-  const view = t.vt.getViewport().join('\n')
-  assert.ok(view.includes('0 human skills'), `skill count missing:\n${view}`)
-  assert.ok(view.includes('preset exploded'), `degradation notice missing:\n${view}`)
-  assert.deepEqual(t.refreshes[0]?.target, { kind: 'preset', presetId: 'ptc' })
   t.app.stop()
 })
 
@@ -1117,8 +977,6 @@ async function settlePresetThroughOuterOwner(
   readonly selects: number
   readonly statusText: string
   readonly view: string
-  /** The runner's run-local pending preset AFTER the settlement. */
-  readonly pendingPreset: string | undefined
 }> {
   const commandId = 'cmd-preset-exec'
   const selects: unknown[] = []
@@ -1232,7 +1090,6 @@ async function settlePresetThroughOuterOwner(
     selects: selects.length,
     statusText: status.text ?? '',
     view,
-    pendingPreset: t.pending.value,
   }
 }
 
@@ -1254,8 +1111,6 @@ test('a TRUE indeterminate /preset <id> does not restore the typed command at th
     'an indeterminate switch must leave the handler-reported current preset unchanged')
   assert.ok(!result.statusText.includes('alternate'),
     'the requested alternate preset must never become the reported current preset')
-  assert.equal(result.pendingPreset, undefined,
-    'an indeterminate switch must not stage a run-local pending preset')
 })
 
 test('a KNOWN writer-held /preset <id> rejection restores the typed command at the outer settlement owner', async () => {
@@ -1274,8 +1129,6 @@ test('a KNOWN writer-held /preset <id> rejection restores the typed command at t
     'a refused switch must leave the handler-reported current preset unchanged')
   assert.ok(!result.statusText.includes('alternate'),
     'the requested alternate preset must never become the reported current preset')
-  assert.equal(result.pendingPreset, undefined,
-    'a refused switch must not stage a run-local pending preset')
 })
 
 test('/preset commits a Host-blank selection even when the transcript has a turn', async () => {
@@ -1358,54 +1211,6 @@ test('a newer preset pick supersedes an older pick on the same Session generatio
   t.app.stop()
 })
 
-test('a newer sessionless preset pick supersedes an older one', async () => {
-  let secondStarted = false
-  const holder: { run?: (rawInput: string) => Promise<unknown> } = {}
-  const t = setup({
-    refreshCatalog: async () => {
-      if (!secondStarted) {
-        secondStarted = true
-        // A newer sessionless pick starts while the older refresh is in flight.
-        await holder.run!('minimal')
-      }
-      return { kind: 'applied', snapshot: {} as never }
-    },
-  })
-  holder.run = t.run
-  const first = await t.run('standard') as { kind: string; text?: string }
-  assert.equal(first.kind, 'success')
-  assert.equal(first.text, undefined, 'a superseded sessionless pick is silent')
-  assert.equal(t.pending.value, 'minimal', 'the newest sessionless pick is the effective pending preset')
-  t.app.stop()
-})
-
-test('an older /preset superseded during its registry resolve is silent', async () => {
-  let calls = 0
-  const entered = Promise.withResolvers<void>()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => { release = resolve })
-  const t = setup({
-    resolve: async (id?: string) => {
-      calls += 1
-      if (calls === 1) { entered.resolve(); await gate }
-      return { id: id ?? 'standard' }
-    },
-  })
-  const first = t.run('minimal') as Promise<{ kind: string; text?: string }>
-  await entered.promise
-  const second = t.run('standard') as Promise<{ kind: string; text?: string }>
-  const newer = await second
-  release()
-  const older = await first
-  // The older op lost ownership while its resolve was in flight: it must be
-  // UI-silent and must not stage its preset (§0.2.5/§0.3.3).
-  assert.equal(older.kind, 'success')
-  assert.equal(older.text, undefined, 'a superseded op must not emit a stale notice')
-  assert.equal(newer.kind, 'success')
-  assert.equal(t.pending.value, 'standard', 'only the newest op stages its preset')
-  t.app.stop()
-})
-
 test('a superseded picker roster read keeps the picker silent while the typed verb never reads the roster', async () => {
   const { SupersededReadError } = await import('../../src/runtime/read-error.ts')
   let rosterReads = 0
@@ -1413,33 +1218,13 @@ test('a superseded picker roster read keeps the picker silent while the typed ve
   // rc.2: the typed verb resolves through the official registry, never the
   // chooser roster, so a superseded roster cannot affect it.
   const verbResult = await t.run('minimal') as { kind: string; text?: string }
-  assert.deepEqual(verbResult, { kind: 'success', text: 'new sessions will start on preset minimal' })
+  assert.deepEqual(verbResult, { kind: 'success', text: 'session preset switched to minimal' })
   assert.equal(rosterReads, 0, 'the typed verb path must not read the policy roster')
   // The picker does read the roster; a superseded read must stay silent.
   const pickerResult = await t.run('') as { kind: string; text?: string }
   assert.equal(pickerResult.kind, 'success')
   const view = await t.view()
   assert.ok(!view.includes('connection changed'), `no stale roster notice:\n${view}`)
-  t.app.stop()
-})
-
-test('an older /preset whose Session generation moved during its resolve is silent', async () => {
-  const state = { agent: undefined as ReturnType<typeof fakeAgent> | undefined, generation: 1 }
-  const t = setup({
-    state,
-    resolve: async (id?: string) => {
-      // A /new/switch lands while the registry resolve is in flight, and a new
-      // blank Agent appears: the old sessionless operation must NOT apply to it.
-      state.generation = 2
-      state.agent = fakeAgent('s2', [])
-      return { id: id ?? 'standard' }
-    },
-  })
-  const result = await t.run('minimal') as { kind: string; text?: string }
-  assert.equal(result.kind, 'success')
-  assert.equal(result.text, undefined, 'a generation-moved op is silent')
-  assert.deepEqual(t.presets.selected, [], 'the stale op must not apply its preset to the new Session')
-  assert.equal(t.pending.value, undefined, 'no sessionless intent is staged onto the moved surface')
   t.app.stop()
 })
 
@@ -1461,40 +1246,6 @@ test('a /preset picker opened on S1 cannot switch S2 after a session switch (sub
   assert.deepEqual(t.presets.selected, [], 'a stale preset picker must not switch the new Session')
   assert.ok(!t.vt.getViewport().join('\n').includes('Standard mode (standard)'),
     `the superseded panel must retire:\n${t.vt.getViewport().join('\n')}`)
-  t.app.stop()
-})
-
-test('a sessionless /preset picker cannot switch a Session that appeared in the same generation', async () => {
-  const state = { agent: undefined as ReturnType<typeof fakeAgent> | undefined, generation: 1 }
-  const t = setup({ state })
-  await t.run('') // sessionless picker (owner sessionId === undefined)
-  await t.vt.waitForRender()
-  assert.match(t.vt.getViewport().join('\n'), /standard/i, 'the sessionless preset picker must open before the create')
-  // A first create publishes a live Agent BEFORE the generation bump.
-  state.agent = fakeAgent('s1', [])
-  t.vt.sendInput('\t')
-  t.vt.sendInput('\r')
-  await t.vt.waitForRender()
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.deepEqual(t.presets.selected, [], 'a stale sessionless picker must not switch the new live Session')
-  t.app.stop()
-})
-
-test('typed /preset whose subject drifts during resolve() is superseded', async () => {
-  const state = { agent: undefined as ReturnType<typeof fakeAgent> | undefined, generation: 1 }
-  const t = setup({
-    state,
-    resolve: async (id?: string) => {
-      state.agent = fakeAgent('s2', [])
-      return { id: id ?? 'standard', trust: 'system', path: `/presets/${id ?? 'standard'}` }
-    },
-  })
-  const result = await t.run('minimal') as { kind: string; text?: string }
-  assert.equal(result.kind, 'success')
-  assert.equal(result.text, undefined)
-  assert.deepEqual(t.presets.selected, [], 'a subject that drifts during resolve must not stage or switch')
-  assert.equal(t.pending.value, undefined)
   t.app.stop()
 })
 
@@ -1589,16 +1340,6 @@ test('a rosterless deployment keeps /preset visible and refuses at execution', a
   const result = await t.run('minimal') as { kind: string; text?: string }
   assert.equal(result.kind, 'error')
   assert.match(result.text ?? '', /agent presets unavailable/)
-  t.app.stop()
-})
-
-test('a sessionless /preset stages the next preset without reading a policy roster', async () => {
-  let rosterReads = 0
-  const t = setup({ roster: async () => { rosterReads += 1; throw new Error('no policy roster read') } })
-  const result = await t.run('minimal') as { kind: string; text?: string }
-  assert.deepEqual(result, { kind: 'success', text: 'new sessions will start on preset minimal' })
-  assert.equal(t.pending.value, 'minimal')
-  assert.equal(rosterReads, 0, 'the sessionless selection must not read a chooser-policy roster')
   t.app.stop()
 })
 
@@ -1765,7 +1506,6 @@ test('typed /preset default saves Config and switches the captured blank session
   assert.deepEqual(t.presets.selected, ['minimal'], 'the exact captured blank session switched once')
   assert.equal(result.kind, 'success')
   assert.equal(result.text, 'default preset set: minimal; current blank session switched to minimal')
-  assert.equal(t.pending.value, undefined, 'a live session default never stages the sessionless pending')
   t.app.dispose()
 })
 
@@ -1786,28 +1526,6 @@ test('typed /preset default never claims a host-thrown blank-session sync did no
   assert.equal(result.kind, 'success', 'the Config save remains confirmed')
   assert.match(result.text, /the current blank session switch is uncertain \(it may have committed\): host refused the blank-session sync — do not retry/u)
   assert.ok(!/was not switched/iu.test(result.text), 'an ambiguous Host failure must not be reported as proven no-switch')
-  t.app.dispose()
-})
-
-test('sessionless Set default keeps the run-local pending override and never creates a Session', async () => {
-  const mutated: { ns: string; patch: unknown[] }[] = []
-  const t = setup({
-    refreshCatalog: async () => standingOutcome(['glab']),
-    settings: {
-      get: () => undefined,
-      mutate: async (ns, patch) => { mutated.push({ ns, patch }) },
-    },
-  })
-  await t.run('ptc')
-  assert.equal(t.pending.value, 'ptc')
-  const refreshCount = t.refreshes.length
-  const result = await t.runCommand('preset', 'default minimal') as { kind: string; text: string }
-  assert.equal(t.pending.value, 'ptc', 'the default save never rewrites the run-local pending preset')
-  assert.deepEqual(t.presets.selected, [], 'sessionless default sync writes no Host session')
-  assert.deepEqual(t.ensureCalls, [], 'no Session is created for the sync')
-  assert.deepEqual(mutated[0]?.patch, [{ op: 'set', path: ['selectedDefault'], value: 'minimal' }])
-  assert.equal(result.text, 'default preset set: minimal')
-  assert.equal(t.refreshes.length, refreshCount, 'the pending override masks the default catalog refresh')
   t.app.dispose()
 })
 
@@ -1940,29 +1658,6 @@ test('a newer explicit Use wins over a Set default sync that settles later', asy
   const result = await defaultRun
   assert.deepEqual(t.presets.selected, ['ptc'], 'the older default sync never overwrites the newer Use')
   assert.match(result.text, /default preset set: minimal; current session was not switched/u)
-  t.app.dispose()
-})
-
-test('a confirmed default stays saved when the optional standing refresh throws', async () => {
-  const mutated: { ns: string; patch: unknown[] }[] = []
-  const t = setup({
-    agent: fakeAgent('s1', []),
-    sessionBlank: true,
-    settings: {
-      get: () => undefined,
-      mutate: async (ns, patch) => { mutated.push({ ns, patch }) },
-    },
-    refreshCatalog: async (request) => {
-      if (request.target.kind === 'preset') throw new Error('standing refresh exploded')
-      return { kind: 'applied', snapshot: {} as never }
-    },
-  })
-  const result = await t.runCommand('preset', 'default minimal') as { kind: string; text: string }
-  assert.deepEqual(mutated[0]?.patch, [{ op: 'set', path: ['selectedDefault'], value: 'minimal' }])
-  assert.deepEqual(t.presets.selected, ['minimal'], 'the blank session sync still ran')
-  assert.equal(result.kind, 'success', 'the Config save is not reclassified as unconfirmed')
-  assert.match(result.text, /default preset set: minimal; current blank session switched to minimal/u)
-  assert.ok(!/unconfirmed|rolled back/iu.test(result.text))
   t.app.dispose()
 })
 

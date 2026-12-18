@@ -57,8 +57,8 @@ function makeHarness(options: {
   remote?: boolean
   /** A TRUE sessionless surface (no current Session id). */
   sessionless?: boolean
-  /** The confirmed-save-with-unreadable-directory fact for the P2 status. */
-  defaultUnavailable?: boolean
+  /** The read-only persisted default the status fallback may paint. */
+  defaultSelection?: () => { provider: string; model: string } | undefined
   /** M6-1 F8: the ONE session-policy observation the access derivation reads. */
   policyObservation?: { readSnapshot(sessionId: string): import('../../src/app/command/policy-observation-state.ts').PolicyObservationState; subscribe(listener: () => void): () => void }
   /** R10: a REAL Direct live Agent (session.id/header.cwd + options); absent = the Agent-less path. */
@@ -125,8 +125,7 @@ function makeHarness(options: {
       currentOf: () => undefined,
       ...options.effectiveSelection === undefined ? {} : { effectiveSelection: options.effectiveSelection },
       ...options.displayEffort === undefined ? {} : { displayEffort: options.displayEffort },
-      defaultSelection: () => undefined,
-      defaultUnavailable: () => options.defaultUnavailable === true,
+      defaultSelection: options.defaultSelection ?? (() => undefined),
       marker: () => undefined,
       preset: () => undefined,
     },
@@ -281,15 +280,18 @@ test('the main subject keeps the main view with the live session sections', () =
   assert.equal(commit.presentation, undefined, 'no display-subject projection on the main subject')
 })
 
-test('a sessionless Remote surface shows UNKNOWN (not no model) for a confirmed save whose directory is unreadable', () => {
-  const unknown = makeHarness({ remote: true, sessionless: true, defaultUnavailable: true })
-  unknown.runtime.refresh()
-  assert.equal(unknown.commits.at(-1)!.legacy?.model, 'model unknown',
-    'a confirmed default whose Host directory cannot be read is UNKNOWN, never fabricated')
-  const absent = makeHarness({ remote: true, sessionless: true, defaultUnavailable: false })
+test('a sessionless Remote surface paints only a read-only default, never a fabricated model', () => {
+  const absent = makeHarness({ remote: true, sessionless: true })
   absent.runtime.refresh()
   assert.equal(absent.commits.at(-1)!.legacy?.model, 'no model',
     'a genuinely absent default stays no model')
+  const known = makeHarness({
+    remote: true,
+    sessionless: true,
+    defaultSelection: () => ({ provider: 'p', model: 'm' }),
+  })
+  known.runtime.refresh()
+  assert.equal(known.commits.at(-1)!.legacy?.model, 'p/m')
 })
 
 test('every child Session-owned section comes from SessionStatus(childId)', () => {

@@ -276,7 +276,6 @@ class FakeTeam implements ModelPickerTeamControl {
 interface HarnessOptions {
   directory?: ModelDirectoryDto
   current?: ModelPickerCurrent
-  sessionless?: boolean
   /** Mount WITHOUT hydrating (the loading state). */
   loading?: boolean
   /** Mount the picker on the fullscreen (alt) screen — the only screen that
@@ -319,7 +318,6 @@ async function openPicker(options: HarnessOptions): Promise<Harness> {
     : options.team ?? new FakeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
   let closeCount = 0
   const picker = new ModelPicker({
-    subject: { sessionless: options.sessionless ?? false },
     apply: (selection) => {
       applied.push(selection)
       return options.apply === undefined ? options.outcome ?? 'committed' : options.apply(selection)
@@ -577,25 +575,6 @@ test('the effort strip seeds from the configured/current explicit effort', async
   })
   assert.equal(effortDraft(h.vt), '[High]', `the strip must seed the configured effort:\n${viewOf(h.vt)}`)
   assert.match(effortStripLine(h.vt)!, /Low\s+Medium\s+\[High\]\s+XHigh/u)
-  h.app.stop()
-})
-
-test('a sessionless effort strip seeds from the global default, with no current badge', async () => {
-  const directory = makeDirectory({
-    groups: [{ id: 'p1', name: 'P1', models: [model('sol', { name: 'Sol', efforts: [
-      { id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' },
-    ], defaultEffort: 'medium' })] }],
-    default: { provider: 'p1', model: 'sol', reasoningEffort: 'high' },
-  })
-  const h = await openPicker({
-    directory,
-    current: { provider: 'p1', model: 'sol', reasoningEffort: 'high' },
-    sessionless: true,
-  })
-  const sol = rowLine(h.vt, 'Sol')!
-  assert.ok(!sol.includes('[current]'), `sessionless must not show a current chip: ${sol}`)
-  assert.ok(sol.includes('[default]'), 'the configured global default remains marked')
-  assert.equal(effortDraft(h.vt), '[High]', `the global default effort must seed the strip: ${effortStripLine(h.vt)}`)
   h.app.stop()
 })
 
@@ -877,37 +856,6 @@ test('a mouse click submits a model with no effort in one action', async () => {
   h.app.stop()
 })
 
-test('a sessionless pending default save closes from its painted Close span only', async () => {
-  const pending = deferred<ModelApplyOutcome>()
-  const h = await openPicker({
-    directory: EFFORT_DIRECTORY,
-    current: { provider: 'p1', model: 'plain' },
-    sessionless: true,
-    fullscreen: true,
-    columns: 44,
-    rows: 20,
-    apply: () => pending.promise,
-  })
-  h.vt.sendInput(ENTER)
-  await h.vt.waitForRender()
-  assert.ok(viewOf(h.vt).includes('Selecting'), viewOf(h.vt))
-  assert.ok(viewOf(h.vt).includes('Close [Esc]'), viewOf(h.vt))
-  // Only the complete Close span is a target: the Selecting body is inert.
-  const bodyRow = rowOf(h.vt, 'Selecting')
-  sgrPress(h.vt, 5, bodyRow)
-  sgrRelease(h.vt, 5, bodyRow)
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 0, 'a body press during the pending save is inert')
-  clickVisibleText(h, 'Close [Esc]')
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'the painted Close span closes the pending presentation')
-  assert.equal(h.applied.length, 1, 'closing never dispatches another save')
-  pending.resolve('rejected')
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'a late settlement cannot reopen or close again')
-  h.app.stop()
-})
-
 function modelMountStub(body: string, onFirstFocus?: () => void): {
   readonly body: string
   focused: boolean
@@ -1023,7 +971,6 @@ test('a stale closer from a replaced panel never closes its successor', async ()
   const h = await openPicker({ directory: EFFORT_DIRECTORY, current: { provider: 'p1', model: 'plain' } })
   const staleClose = h.close
   const next = new ModelPicker({
-    subject: { sessionless: false },
     apply: () => 'committed',
     requestRender: () => h.app.requestRender(),
     isCurrent: () => true,
@@ -1282,7 +1229,6 @@ test('a query typed while loading survives a fullscreen migration and hydration'
 test('mounting a new picker supersedes the previous one (no lingering overlay)', async () => {
   const h = await openPicker({ loading: true })
   const second = new ModelPicker({
-    subject: { sessionless: false },
     apply: () => 'committed',
     requestRender: () => h.app.requestRender(),
     close: () => {},
@@ -1500,7 +1446,7 @@ test('a provider model badge renders without brackets and keeps the model identi
     groups: [{ id: 'p1', name: 'P1', models: [model('deepseek-reasoner', { name: 'DeepSeek Reasoner', badge })] }],
     default: { provider: 'p1', model: 'deepseek-reasoner' },
   })
-  const projection = projectModelDirectory(directory, { provider: 'p1', model: 'deepseek-reasoner' }, false)
+  const projection = projectModelDirectory(directory, { provider: 'p1', model: 'deepseek-reasoner' })
   assert.deepEqual(projection.models[0]?.badge, badge)
 
   for (const [columns, rows] of [[200, 50], [120, 40], [80, 24], [44, 20]] as const) {
@@ -2270,36 +2216,6 @@ test('an active effort-mode superseded commit retires its own panel', async () =
   await h.vt.waitForRender()
   assert.equal(h.closeCount(), 1)
   assert.ok(!viewOf(h.vt).includes('Selecting'), `a superseded op must not repaint:\n${viewOf(h.vt)}`)
-  h.app.stop()
-})
-
-test('a sessionless pending default save keeps ONE real Close exit (keyboard)', async () => {
-  const pending = deferred<ModelApplyOutcome>()
-  const h = await openPicker({
-    directory: EFFORT_DIRECTORY,
-    current: { provider: 'p1', model: 'plain' },
-    sessionless: true,
-    apply: () => pending.promise,
-  })
-  h.vt.sendInput(ENTER) // the explicit Save-default route
-  await h.vt.waitForRender()
-  const view = viewOf(h.vt)
-  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }], 'one dispatch only')
-  assert.ok(view.includes('Selecting'), `the pending save stays visible:\n${view}`)
-  assert.ok(view.includes('Close [Esc]'), `the sessionless pending save offers the existing Close action:\n${view}`)
-  // Every other pending selection/commit key stays inert.
-  h.vt.sendInput(ENTER)
-  h.vt.sendInput('\t')
-  h.vt.sendInput(RIGHT)
-  await h.vt.waitForRender()
-  assert.deepEqual(h.applied, [{ provider: 'p1', model: 'plain' }], 'no second commit from the pending frame')
-  h.vt.sendInput('\x1b')
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'one Esc closes the pending presentation')
-  // Closing is presentation dismissal, never a cancellation/retry.
-  pending.resolve('rejected')
-  await h.vt.waitForRender()
-  assert.equal(h.closeCount(), 1, 'a late settlement never reopens or closes anything')
   h.app.stop()
 })
 

@@ -24,12 +24,8 @@ export interface ModelPickerModelRow {
   readonly isDefault: boolean
   /** The explicit effort of the CURRENT Session selection (fact badge only). */
   readonly currentEffort?: string
-  /**
-   * The explicit effort of the picker's CONFIGURED selection (the live Session
-   * selection, or — sessionless — the directory default). Seeds the inline
-   * effort value WITHOUT implying a `current` badge, so a sessionless global
-   * default of high never silently downgrades to the model default.
-   */
+  /** The explicit effort of the picker's CONFIGURED Session selection. Seeds
+   *  the inline effort value without implying a `current` badge. */
   readonly configuredEffort?: string
 }
 
@@ -61,7 +57,6 @@ export function modelIdentity(providerId: string, modelId: string): string {
 export function projectModelDirectory(
   directory: ModelDirectoryDto,
   current: ModelPickerCurrent | undefined,
-  sessionless: boolean,
 ): ModelPickerProjection {
   const models: ModelPickerModelRow[] = []
   for (const group of directory.groups) {
@@ -70,7 +65,7 @@ export function projectModelDirectory(
       // provider must never be marked current/default.
       const matchesConfigured =
         current !== undefined && current.provider === group.id && current.model === model.id
-      const isCurrentModel = !sessionless && matchesConfigured
+      const isCurrentModel = matchesConfigured
       const isDefault =
         directory.default.provider === group.id && directory.default.model === model.id
       models.push({
@@ -90,9 +85,7 @@ export function projectModelDirectory(
         ...(isCurrentModel && current?.reasoningEffort !== undefined
           ? { currentEffort: current.reasoningEffort }
           : {}),
-        // The configured selection's effort is independent of the `current`
-        // badge: sessionless has no current model, yet its global default's
-        // effort must still seed the inline effort value.
+        // The configured selection's effort seeds the inline effort value.
         ...(matchesConfigured && current?.reasoningEffort !== undefined
           ? { configuredEffort: current.reasoningEffort }
           : {}),

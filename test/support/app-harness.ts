@@ -13,6 +13,7 @@ import WorkspaceFiles from '@deepseek-ai/dsh-api-workspace-files'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from './virtual-terminal.ts'
+import LocalFileReferenceService from '@deepseek-ai/dsh-file-reference-local'
 import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi-tui-file-reference-host-bridge.ts'
 import { suggestPathArgument } from '../../src/tui/file-completion/path-argument.ts'
 import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
@@ -38,31 +39,37 @@ export function workspaceFileFixture(): Pick<WorkspaceFiles, 'list' | 'search'> 
   }
 }
 
-/** The fixture's ONE confirmed Host Workspace identity (the scope a
- *  sessionless surface uses after the Host signed the Workspace). */
-const HARNESS_WORKSPACE_ID = 'workspace-harness'
+/** The fixture's live Session identity for completion. */
+const HARNESS_SESSION_ID = 'harness-live'
 
 /** A Host-file port over the shared Host file-reference runtime (fd forced
  *  absent so the bounded scan is what explicit-path completion exercises). */
 function hostPort(cwd: string): HostFilePort {
   const workspaceFiles = workspaceFileFixture()
+  const ctx = new Context()
+  onTestFinished(async () => { await ctx.fiber.dispose() })
+  ctx.provide('agents', { list: () => [], get: () => undefined } as never)
+  ctx.provide('workingDirectory', { ensure: async () => cwd } as never)
+  const officialSearch = new LocalFileReferenceService(ctx)
+  const agent = { session: { header: { cwd } } }
+  const official = {
+    list: (_agent: unknown, query: string, signal: AbortSignal) => officialSearch.list(agent as never, query, signal) as Promise<readonly { path: string; kind: 'file' | 'directory' }[]>,
+  }
   const runtime = createPiTuiHostFileReferenceRuntime({
     workspaceFiles: () => workspaceFiles,
-    agentFor: () => undefined,
-    official: () => undefined,
+    agentFor: (sessionId) => sessionId === HARNESS_SESSION_ID ? agent : undefined,
+    official: () => official,
     fdPath: null,
-    workspaces: () => ({
-      get: (id: string) => id === HARNESS_WORKSPACE_ID ? { path: cwd } : undefined,
-    }),
+    workspaces: () => undefined,
   })
   return {
     listReferences(scope, query, options) {
       const signal = options?.signal ?? new AbortController().signal
       signal.throwIfAborted()
-      if (scope.kind === 'workspace' && scope.workspaceId !== undefined) {
-        return runtime.listWorkspace(scope.workspaceId, query, signal)
+      if (scope.kind === 'session' && scope.sessionId === HARNESS_SESSION_ID) {
+        return runtime.list(scope.sessionId, query, signal)
       }
-      return Promise.resolve({ kind: 'unavailable', reason: 'no workspace' })
+      return Promise.resolve({ kind: 'unavailable', reason: 'no live session' })
     },
     resolveReference: async (_scope, _path, options) => {
       options?.signal?.throwIfAborted()
@@ -73,7 +80,7 @@ function hostPort(cwd: string): HostFilePort {
 }
 
 function hostScope(): HostFileScope {
-  return { kind: 'workspace', workspaceId: HARNESS_WORKSPACE_ID, selectionRevision: 1 }
+  return { kind: 'session', sessionId: HARNESS_SESSION_ID }
 }
 
 export function startApp(cwd: string): { vt: VirtualTerminal; app: TuiApp } {

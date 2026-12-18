@@ -362,7 +362,6 @@ test('permission menu and the model quick menu are never both expanded', async (
   const presentation = m.renderer.modelPresentation
   assert.ok(presentation?.openQuick, 'the pane negotiated the quick presentation')
   presentation!.openQuick!({
-    subject: { sessionless: false },
     entry: 'models',
     isCurrent: () => true,
     retry() {},

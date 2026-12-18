@@ -239,14 +239,8 @@ async function mountChain(): Promise<Chain> {
     settings: { applyFooterSettings: () => {}, setDisplayPreset: () => ({ applied: true }) as never },
     model: {
       selected: undefined,
-      defaultIntent: { intent: undefined, record: undefined, outcome: undefined },
       currentDefault: () => undefined,
       setPending: () => {},
-      reconcileDefaultIntent: () => {},
-      setDefaultIntent: () => {},
-      settleIntent: () => {},
-      awaitPendingDefaultWrite: async () => {},
-      trackDefaultWrite: () => {},
     } as never,
     viewer: { enterView: async () => {} },
     drafts: {

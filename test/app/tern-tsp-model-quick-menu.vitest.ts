@@ -50,7 +50,6 @@ import { launchProof, mountRemotePresentationHost, mountRemoteRunner } from '../
 
 const STACK_ID = 'dock.quiet-composer.composer-controls.composer-right.composer-model-stack'
 const MENU_PREFIX = `${STACK_ID}.composer-quick-menu-`
-const LIVE_SUBJECT = { sessionless: false }
 const SILENT_DIAG = { debug() {}, warn() {}, error() {} } as never
 
 /* ------------------------------------------------------------------ wire reads */
@@ -281,7 +280,6 @@ async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, opti
   // the test settles with a real outcome kind, exactly as the command resolves a
   // semantic settlement for the presenter.
   const buildRequest = (): ModelPickerRequest => ({
-    subject: LIVE_SUBJECT,
     entry: 'models',
     isCurrent: () => true,
     retry: () => { counts.retries += 1 },
@@ -705,7 +703,6 @@ test('a stale read settle cannot paint the current panel', async (t) => {
   const first = m.panelSerial()
   // A newer open takes the seat, then the OLDER read settles.
   m.renderer.modelPresentation!.openQuick!({
-    subject: LIVE_SUBJECT,
     entry: 'models',
     isCurrent: () => true,
     retry: () => {},
@@ -1072,7 +1069,6 @@ interface OwnerProbe {
 /** The registered `/model` command over the narrow boundary it actually uses:
  *  one catalog, one writer, one pending marker. */
 function commandOwner(options: {
-  readonly sessionless: boolean
   readonly presentation: ModelPresentation
   /** Stage the port write so the test can move the subject while it is in flight. */
   readonly holdWrite?: boolean
@@ -1101,7 +1097,7 @@ function commandOwner(options: {
   const opened: Array<'full' | 'quick'> = []
   // The subject the command captured, and the live Session the port write was
   // dispatched against: both are mutable so a real A→B move can be staged.
-  let sessionId = options.sessionless ? undefined : 'session-a'
+  let sessionId: string | undefined = 'session-a'
   let scopeCurrent = true
   let written: string | undefined
   let holdWrite = options.holdWrite === true
@@ -1122,7 +1118,6 @@ function commandOwner(options: {
       if (holdWrite) await new Promise<void>(resolve => { release = resolve })
       return { ownership: 'current', outcome: { kind: 'committed', value: selection } }
     },
-    saveDefaultSelection: async () => ({ kind: 'committed', value: undefined }),
   }
   const runner = {
     catalog: { models },
@@ -1140,14 +1135,8 @@ function commandOwner(options: {
     setModelSelectionPending: (marker: unknown) => { calls.pending.push(marker) },
     refreshStatus() {},
     updateWelcomeCard() {},
-    reconcileDefaultIntent() {},
-    setDefaultIntent() {},
-    defaultIntentRecord: undefined,
-    trackDefaultWrite() {},
-    settleIntent() {},
     ...(options.activationPending === undefined ? {} : { isFirstActivationPending: options.activationPending }),
     sessionNavigationPending: () => options.transitionPending?.() === true,
-    modelDefaultWritePending: () => options.defaultWritePending?.() === true,
   }
   const presentation: ModelPresentation = {
     open: (request) => { opened.push('full'); return options.presentation.open(request) },
@@ -1189,7 +1178,7 @@ function commandOwner(options: {
 /** Exactly the port members the `/model` command body consumes. */
 type QuickPort = Pick<
   ModelCatalog,
-  'available' | 'loadDirectory' | 'sessionSelection' | 'selectSessionModel' | 'saveDefaultSelection'
+  'available' | 'loadDirectory' | 'sessionSelection' | 'selectSessionModel'
 >
 
 /**
@@ -1217,10 +1206,6 @@ function remoteShapedPort(notes: { port: string[]; selections: unknown[] }): Qui
       notes.selections.push(selection)
       return { ownership: 'current' as const, outcome: { kind: 'committed' as const, value: selection } }
     },
-    saveDefaultSelection: async () => {
-      notes.port.push(`saveDefaultSelection`)
-      return { kind: 'unsupported' as const, reason: 'the Remote backend has no TUI global-default write' }
-    },
   }
 }
 /** A presenter that records the request the command handed it. */
@@ -1243,14 +1228,13 @@ function recordingPresenter(): { readonly presentation: ModelPresentation; lastR
 
 test('one command owner: the quick presentation shares the read, the writer and the request', async () => {
   const recorder = recordingPresenter()
-  const probe = commandOwner({ sessionless: false, presentation: recorder.presentation })
+  const probe = commandOwner({ presentation: recorder.presentation })
   const result = await probe.commands.openModelQuick()
   assert.deepEqual(result, { kind: 'success' })
   assert.deepEqual(probe.opened, ['quick'], 'a live subject gets the quick presentation')
   const request = recorder.lastRequest()
   assert.ok(request, 'the presenter received the command own request')
   assert.equal(request!.entry, 'models', 'the quick variant invents no second entry kind')
-  assert.deepEqual(request!.subject, { sessionless: false })
   assert.equal(probe.calls.loads, 1, 'ONE directory read for the open')
   // The presenter writes through the command own apply: the same writer, the
   // same branded effort id path, and the same footer pending marker — set, then
@@ -1267,7 +1251,7 @@ test('a renderer without a quick presentation is refused, never silently substit
     open: () => ({ setLoading: () => {}, setDirectory: () => {}, setLoadError: () => {}, isDisposed: () => false, close: () => {} }),
     notify: () => {},
   }
-  const probe = commandOwner({ sessionless: false, presentation: fullOnly })
+  const probe = commandOwner({ presentation: fullOnly })
   const result = await probe.commands.openModelQuick()
   assert.equal(result.kind, 'error', 'the registered command states the missing capability')
   assert.deepEqual(probe.opened, [], 'no silent fallback open, no accepted write')
@@ -1280,7 +1264,7 @@ test('a renderer without a quick presentation is refused, never silently substit
 // marker clear, no notice, no repaint, and never a write against the new owner.
 test('the command refuses a late quick write after the subject moved to another Session', async () => {
   const recorder = recordingPresenter()
-  const probe = commandOwner({ sessionless: false, presentation: recorder.presentation, holdWrite: true })
+  const probe = commandOwner({ presentation: recorder.presentation, holdWrite: true })
   await probe.commands.openModelQuick()
   const request = recorder.lastRequest()
   assert.ok(request)
@@ -1300,7 +1284,6 @@ test('quick and full entries preserve the selection identity and use the same ca
   const quickNotes = { port: [] as string[], selections: [] as unknown[] }
   const quickRecorder = recordingPresenter()
   const quickProbe = commandOwner({
-    sessionless: false,
     presentation: quickRecorder.presentation,
     port: remoteShapedPort(quickNotes),
   })
@@ -1312,7 +1295,6 @@ test('quick and full entries preserve the selection identity and use the same ca
   const fullNotes = { port: [] as string[], selections: [] as unknown[] }
   const fullRecorder = recordingPresenter()
   const fullProbe = commandOwner({
-    sessionless: false,
     presentation: fullRecorder.presentation,
     port: remoteShapedPort(fullNotes),
   })
@@ -1327,243 +1309,15 @@ test('quick and full entries preserve the selection identity and use the same ca
     'the port received the exact DTO identity, not a display label')
   assert.equal(quickNotes.port.includes('saveDefaultSelection'), false,
     'a live quick selection never touches the global-default writer')
-
-  // Sessionless: the command routes the quick request to the FULL panel, whose
-  // explicit 'Save default' is the only path to the (Remote-unsupported) default
-  // writer. Nothing writes a default implicitly.
-  const offNotes = { port: [] as string[], selections: [] as unknown[] }
-  const offRecorder = recordingPresenter()
-  const offProbe = commandOwner({
-    sessionless: true,
-    presentation: offRecorder.presentation,
-    port: remoteShapedPort(offNotes),
-  })
-  await offProbe.commands.openModelQuick()
-  assert.deepEqual(offProbe.opened, ['full'],
-    'no quick selector exists before a Session')
-  assert.equal(offNotes.port.includes('saveDefaultSelection'), false,
-    'and opening it wrote no global default')
 })
 
 test('the typed /model route never takes the quick presentation', async () => {
   const recorder = recordingPresenter()
-  const probe = commandOwner({ sessionless: false, presentation: recorder.presentation })
+  const probe = commandOwner({ presentation: recorder.presentation })
   await probe.commands.openModel('models')
   assert.deepEqual(probe.opened, ['full'], '/model keeps the original Catalogue + Details contract')
 })
 
 /* ===================== shared admission / duplicate default write ===================== */
 
-test('the shared /model admission refuses every entry while the Remote activation is pending', async () => {
-  const recorder = recordingPresenter()
-  const probe = commandOwner({
-    sessionless: true,
-    presentation: recorder.presentation,
-    activationPending: () => true,
-  })
-  // Both the registered/typed body and the TSP combined quick/full entry run
-  // THIS one handler: neither may mount a loading panel, read the directory or
-  // arm an intent while the activation is unsettled.
-  assert.deepEqual(await probe.commands.openModel('models'), { kind: 'success' })
-  assert.deepEqual(await probe.commands.openModelQuick(), { kind: 'success' })
-  assert.deepEqual(probe.opened, [], 'no presentation was opened')
-  assert.equal(probe.calls.loads, 0, 'no model-directory read was started')
-  assert.equal(probe.calls.notices.length, 2, 'exactly one notice per gesture, never a command-result duplicate')
-  assert.ok(probe.calls.notices.every(message => message.includes('Preparing session')), probe.calls.notices.join('\n'))
-})
-
-test('a sessionless transition refuses the opener while a live picker keeps its writer fence', async () => {
-  const blockedRecorder = recordingPresenter()
-  const blocked = commandOwner({
-    sessionless: true,
-    presentation: blockedRecorder.presentation,
-    transitionPending: () => true,
-  })
-  await blocked.commands.openModel('models')
-  assert.deepEqual(blocked.opened, [], 'no picker opens on a sessionless surface while a transition is in progress')
-  assert.equal(blocked.calls.loads, 0)
-
-  const liveRecorder = recordingPresenter()
-  const live = commandOwner({
-    sessionless: false,
-    presentation: liveRecorder.presentation,
-    transitionPending: () => true,
-  })
-  await live.commands.openModel('models')
-  assert.deepEqual(live.opened, ['full'],
-    'a live picker still opens: its model write is admitted (or refused) by the writer barrier')
-})
-
-test('a sessionless apply is refused before dispatch when a transition starts after the panel opened', async () => {
-  let transitionPending = false
-  let saves = 0
-  const port: QuickPort = {
-    available: () => true,
-    loadDirectory: async () => ({
-      default: { provider: 'p', model: 'one' },
-      routableProviders: ['p'],
-      groups: [],
-      failures: [],
-    }),
-    sessionSelection: () => undefined,
-    selectSessionModel: async () => { throw new Error('a sessionless apply must not select a Session model') },
-    saveDefaultSelection: async () => {
-      saves += 1
-      return { kind: 'committed', value: undefined }
-    },
-  }
-  const recorder = recordingPresenter()
-  const probe = commandOwner({
-    sessionless: true,
-    presentation: recorder.presentation,
-    port,
-    transitionPending: () => transitionPending,
-  })
-  await probe.commands.openModel('models')
-  const request = recorder.lastRequest()
-  assert.ok(request)
-  // The panel was legally opened while sessionless; a transition now replaces
-  // that surface (still unpublished). The apply must refuse BEFORE the write.
-  transitionPending = true
-  assert.equal(await request!.apply({ provider: 'p', model: 'one' }), 'cancelled')
-  assert.equal(saves, 0, 'no default write was dispatched')
-  assert.equal(probe.calls.notices.length, 1)
-  assert.ok(probe.calls.notices[0]!.includes('Preparing session'), probe.calls.notices.join('\n'))
-})
-
 /* ================= native capable entry → shared activation admission */
-
-test('the capable native TSP model control refuses the held pre-C activation, then opens the live quick menu', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const presetId = 'rbs-3-tsp-pre-c-admission'
-  const host = await mountRemotePresentationHost(life, presetId)
-  const before = new Set(host.ctx.sessions.list().map(session => String(session.id)))
-  let entered = false
-  let releaseWorkspace!: () => void
-  const workspaceHeld = new Promise<void>((resolve) => { releaseWorkspace = resolve })
-  let creates = 0
-  let directoryReads = 0
-  let defaultSaves = 0
-  try {
-    const fixture = await mountRemoteRunner(life, {
-      presetId,
-      host,
-      renderer: 'tsp',
-      modelControls: true,
-      productionSerializer: true,
-      startupSettlement: { surfaceReady: () => {}, surfaceFailed: () => {}, normalPublicLaunch: true },
-      launchWorkspace: launchProof(host.anchorDir),
-      beforeRunnerMount: (_presentation, aggregate) => {
-        const lifecycle = aggregate.selected.backend.sessionLifecycle as unknown as {
-          resolveWorkspace(intent: unknown, signal?: AbortSignal): Promise<unknown>
-        }
-        const origResolve = lifecycle.resolveWorkspace
-        lifecycle.resolveWorkspace = async function patchedResolve(this: unknown, ...args: [unknown, AbortSignal?]) {
-          entered = true
-          await workspaceHeld
-          return origResolve.apply(this, args)
-        }
-        life.defer(() => { lifecycle.resolveWorkspace = origResolve })
-
-        // RBS blank allocation: observe the ONE official Host create the
-        // allocation service delegates, not the removed Client create.
-        const controller = host.ctx.get('sessionController') as unknown as {
-          create(request: unknown): Promise<{ readonly sessionId: string }>
-        }
-        const origHostCreate = controller.create
-        controller.create = async function patchedHostCreate(this: unknown, request: unknown) {
-          creates += 1
-          return await origHostCreate.call(this, request)
-        }
-        life.defer(() => { controller.create = origHostCreate })
-
-        const models = aggregate.selected.backend.catalog.models
-        const origLoad = models.loadDirectory
-        models.loadDirectory = async function patchedLoad(this: unknown, signal?: AbortSignal) {
-          directoryReads += 1
-          return origLoad.call(this, signal)
-        }
-        life.defer(() => { models.loadDirectory = origLoad })
-
-        const origSave = models.saveDefaultSelection
-        models.saveDefaultSelection = async function patchedSave(this: unknown, selection: never) {
-          defaultSaves += 1
-          return origSave.call(this, selection)
-        }
-        life.defer(() => { models.saveDefaultSelection = origSave })
-      },
-    })
-    const pane = fixture.pane
-    assert.ok(pane, 'the TSP renderer is mounted')
-    const trigger = (): WireNode | undefined => wireNodes(pane!).find(node => nodeKey(node).startsWith('composer-model-quick'))
-    await waitUntil('the capable native composer mounted', () =>
-      wireNodes(pane!).some(node => node.id === 'dock.quiet-composer'), 20_000)
-    await waitUntil('the native model trigger painted', () => trigger() !== undefined, 20_000)
-    await waitUntil('the activation is held at workspace resolution', () => entered, 20_000)
-    const readsBefore = directoryReads
-    clickTrigger(pane!)
-    await waitUntil('the gesture-specific preparing refusal is visible', () =>
-      pane!.output.text().includes('open model selection again when ready'), 20_000)
-    assert.equal(menuMounted(pane!), false, 'no quick menu mounts during the held pre-C activation')
-    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
-      'no full model pane mounts during the held pre-C activation')
-    assert.equal(directoryReads, readsBefore, 'the refused native entry starts no model-directory read')
-    assert.equal(defaultSaves, 0, 'the refused native entry writes no default')
-    assert.equal(creates, 0, 'the held activation dispatched no create')
-
-    releaseWorkspace()
-    await waitFor('the activation publishes one Session', () =>
-      host.ctx.sessions.list().some(session => !before.has(String(session.id))), 25_000)
-    await waitUntil('the live model projection paints on the trigger', () => {
-      const node = trigger()
-      return node !== undefined && /smoke/iu.test(text(pane!, node))
-    }, 20_000)
-    // The real typed /model route joins the exact activation settlement.
-    // Its admitted live full picker is a positive readiness boundary before
-    // the single native quick gesture; never poll by repeatedly clicking it.
-    pane!.key('/model\r')
-    await waitUntil('the live full model picker is ready', () =>
-      wireNodes(pane!).some(node => node.k === 'picker' && node.p.state === 'ready'), 20_000)
-    pane!.key('\u001b')
-    await waitUntil('the full picker closed', () => !wireNodes(pane!).some(node => node.k === 'picker'), 20_000)
-    const readsReady = directoryReads
-    clickTrigger(pane!)
-    await waitUntil('the native quick menu hydrates on the live Session', () =>
-      menuMounted(pane!) && text(pane!, menuNode(pane!, 'notice')) !== 'Loading models…'
-      && menuBodyRows(pane!).length >= 1, 20_000)
-    assert.equal(directoryReads, readsReady + 1, 'the ready native entry reads the directory once')
-    assert.equal(wireNodes(pane!).filter(node => node.k === 'picker').length, 0,
-      'a live Session uses the quick menu, never the full pane')
-    assert.equal(creates, 1, 'exactly one create across the held activation')
-    const created = host.ctx.sessions.list().find(session => !before.has(String(session.id)))
-    assert.ok(created)
-    const events = () => created.snapshotEvents()
-    const selectionsBefore = events().filter(event => event.type === 'model/selection').length
-    const promptsBefore = events().filter(event => event.type === 'user/message').length
-    click(pane!, menuAction(pane!, 'o0'))
-    await waitUntil('the real directory model page paints', () =>
-      bodyLabels(pane!).some(label => label === 'Alt Model'), 20_000)
-    const alternate = menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model')
-    assert.ok(alternate)
-    click(pane!, alternate)
-    await waitFor('native selection reaches the official Session projection', () =>
-      fixture.aggregate.presentation.sessionFacts.sessionStatus(String(created.id))?.model?.model === 'smoke-alt', 20_000)
-    await waitUntil('the native model trigger reflects the selected model', () =>
-      /smoke-alt|Alt Model/u.test(text(pane!, trigger())), 20_000)
-    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
-    assert.equal(events().filter(event => event.type === 'user/message').length, promptsBefore)
-    assert.equal(defaultSaves, 0, 'live model selection never writes the Host default')
-    assert.equal(creates, 1)
-    await waitUntil('the successful selection closes the quick menu', () => !menuMounted(pane!), 20_000)
-    clickTrigger(pane!)
-    await waitUntil('the reopened quick root reflects the committed selection', () =>
-      bodyLabels(pane!).some(label => label.startsWith('Model Alt Model')), 20_000)
-    click(pane!, menuAction(pane!, 'o0'))
-    await waitUntil('the reopened model page marks the new selection', () =>
-      bodyLabels(pane!).includes('Alt Model ✓'), 20_000)
-    assert.equal(attrOf(menuBodyRows(pane!).find(node => text(pane!, node) === 'Alt Model ✓'), 'data-selected'), 'true')
-    assert.equal(events().filter(event => event.type === 'model/selection').length, selectionsBefore + 1)
-  } finally {
-    releaseWorkspace()
-  }
-})
