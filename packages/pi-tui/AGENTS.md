@@ -117,6 +117,6 @@ upstream file.
 ## Testing
 
 - This package's tests run with `node --test` (`pnpm --dir packages/pi-tui
-  test`). The repo has no vitest anywhere.
+  test`). This package has no vitest (the root `dsh-pi-tui` repo uses vitest).
 - Prefer adding new narrow-width tests to the existing test file of the
   corresponding component.
