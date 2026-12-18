@@ -23300,8 +23300,8 @@ export class TuiApp {
   private terminalsOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
     const columns = Math.max(1, Math.floor(this.terminal.columns))
     const rows = Math.max(1, Math.floor(this.terminal.rows))
-    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
-    const maxHeight = Math.min(24, Math.max(1, rows - 2))
+    const width = columns >= 88 ? 88 : columns >= 72 ? 72 : columns >= 64 ? 64 : columns
+    const maxHeight = Math.min(28, Math.max(1, rows - 2))
     return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
   }
 

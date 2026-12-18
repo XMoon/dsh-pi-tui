@@ -223,6 +223,10 @@ export const SCOPED_STRING_ALLOWLIST: ReadonlyArray<{ readonly file: string; rea
   // bar owns n/Shift+N/Enter locally (no Host keymap action, no remap), so
   // `JOB_SEARCH_LOCAL_KEYS` in the key-label authority owns its KeyId.
   { file: 'src/tui/keybindings/hints.ts', line: "prev: 'shift+n'," },
+  // (15) The fullscreen terminal attach raw-TTY detach chord (Phase 3B PR3b):
+  // attach bypasses the Host keymap, so the fixed chord id lives in the
+  // key-label authority and all user-facing labels derive from it.
+  { file: 'src/tui/keybindings/hints.ts', line: "export const TERMINAL_ATTACH_DETACH_KEY: KeyId = 'ctrl+]'" },
 ]
 
 /** One detected violation (a host chord or a hard-coded label). */
