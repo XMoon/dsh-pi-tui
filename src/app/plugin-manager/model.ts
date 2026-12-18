@@ -166,8 +166,8 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     limit: 'Desktop owns the native frame transport and workspace authorization still applies.',
   },
   '@deepseek-ai/dsh-session-auto-resume': {
-    surface: 'Host continuation of interrupted ordinary Sessions; the recovery decision card is Web-only.',
-    limit: 'Can resume interrupted work after restart and incur model cost. PiTui has no dedicated crash-loop recovery card.',
+    surface: 'Host continuation of interrupted ordinary Sessions; use /auto-resume to review, resume or dismiss candidates.',
+    limit: 'Can resume interrupted work after restart and incur model cost.',
     risk: true,
   },
   '@deepseek-ai/dsh-client-ui-connectors': {

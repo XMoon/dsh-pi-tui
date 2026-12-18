@@ -227,7 +227,9 @@ import {
   type ActionCardOverlayEntry,
   type ActionCardOverlayInitial,
 } from './tui/commands/action-cards.ts'
+import { SessionAutoResumeOverlay } from './tui/auto-resume/overlay.ts'
 import type { ActionCardsPort } from './runtime/action-cards-port.ts'
+import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type {
   ActionCardId,
   ActionCardProposal,
@@ -4754,6 +4756,12 @@ export class TuiApp {
   private actionCardOverlayGeometryKey: string | undefined
   private actionCardPluginOpener: (() => { readonly kind: string; readonly text?: string } | void) | undefined
   private actionCardCommandFence = false
+  /** The ONE Session auto-resume decision overlay lease. */
+  private autoResumeOverlay: OverlayHandle | undefined
+  private autoResumeOverlayFrame: ResponsiveOverlayFrame | undefined
+  private autoResumeOverlayComponent: SessionAutoResumeOverlay | undefined
+  private autoResumeOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
+  private autoResumeOverlayGeometryKey: string | undefined
   /** The Host preview read capability resolver (PR2), if any. */
   private readonly deliveredFilePreview:
     | ((snapshot: DeliveredFilesSnapshot) => DeliveredFilePreviewCapability | undefined)
@@ -5659,6 +5667,7 @@ export class TuiApp {
         // here even though the reveal only requested a fork frame repaint.
         this.syncDeliveredFilesOverlayGeometry()
         this.syncActionCardOverlayGeometry()
+        this.syncAutoResumeOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -7016,6 +7025,7 @@ export class TuiApp {
       // into a dying surface.
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
+      () => this.closeAutoResumeOverlay(),
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
       // released FIRST — through the SAME close path Esc uses, so its owner
       // notification still runs exactly once, its temporary alt screen never
@@ -23112,6 +23122,135 @@ export class TuiApp {
     component?.dispose()
   }
 
+  // ── Session auto-resume overlay (Phase 3B PR2) ──────────────────────────
+
+  isAutoResumeOverlayOpen(): boolean {
+    return this.autoResumeOverlayComponent !== undefined
+  }
+
+  private autoResumeOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
+    const columns = Math.max(1, Math.floor(this.terminal.columns))
+    const rows = Math.max(1, Math.floor(this.terminal.rows))
+    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
+    const maxHeight = Math.min(24, Math.max(1, rows - 2))
+    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
+  }
+
+  private createAutoResumeFrame(component: SessionAutoResumeOverlay): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      component,
+      () => {
+        const geometry = this.autoResumeOverlayGeometry()
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  private syncAutoResumeOverlayGeometry(): void {
+    const component = this.autoResumeOverlayComponent
+    const handle = this.autoResumeOverlay
+    const screen = this.autoResumeOverlayScreen
+    if (component === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = this.autoResumeOverlayGeometry()
+    if (geometry.key === this.autoResumeOverlayGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.autoResumeOverlayGeometryKey = geometry.key
+    const frame = this.createAutoResumeFrame(component)
+    this.autoResumeOverlayFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
+  openAutoResumeOverlay(options: {
+    readonly port: SessionAutoResumePort
+    readonly openSession: (sessionId: string) => void
+  }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
+    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
+    const runOwned = this.events.runOwned
+    if (runOwned === undefined) {
+      return { kind: 'error', text: 'Session auto-resume is unavailable: the owned-task runner is not wired.' }
+    }
+    if (this.autoResumeOverlayComponent !== undefined) this.closeAutoResumeOverlay()
+    const component = new SessionAutoResumeOverlay({
+      port: options.port,
+      openSession: options.openSession,
+      close: () => { this.closeAutoResumeOverlay() },
+      requestRender: () => { this.requestRender() },
+      runOwned,
+    })
+    const frame = this.createAutoResumeFrame(component)
+    const geometry = this.autoResumeOverlayGeometry()
+    this.autoResumeOverlayComponent = component
+    this.autoResumeOverlayFrame = frame
+    this.autoResumeOverlayScreen = this.activeScreen
+    this.autoResumeOverlayGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.autoResumeOverlayComponent !== component) return
+            const nextFrame = this.createAutoResumeFrame(component)
+            this.autoResumeOverlayFrame = nextFrame
+            this.autoResumeOverlayScreen = this.activeScreen
+            const live = this.autoResumeOverlayGeometry()
+            this.autoResumeOverlayGeometryKey = live.key
+            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.autoResumeOverlayComponent === component) {
+        this.autoResumeOverlay = undefined
+        this.autoResumeOverlayFrame = undefined
+        this.autoResumeOverlayComponent = undefined
+        this.autoResumeOverlayScreen = undefined
+        this.autoResumeOverlayGeometryKey = undefined
+      }
+      component.dispose()
+      return { kind: 'error', text: `Could not open Session auto-resume: ${safeErrorMessage(error)}` }
+    }
+    if (this.autoResumeOverlayComponent !== component) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return { kind: 'success' }
+    }
+    this.autoResumeOverlay = handle
+    this.requestRender()
+    return { kind: 'success' }
+  }
+
+  closeAutoResumeOverlay(): void {
+    const overlay = this.autoResumeOverlay
+    const component = this.autoResumeOverlayComponent
+    const screen = this.autoResumeOverlayScreen
+    if (screen !== undefined && screen === this.activeScreen) {
+      this.fullscreen?.resetTextSelection()
+    }
+    this.autoResumeOverlay = undefined
+    this.autoResumeOverlayFrame = undefined
+    this.autoResumeOverlayComponent = undefined
+    this.autoResumeOverlayScreen = undefined
+    this.autoResumeOverlayGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    component?.dispose()
+  }
+
   private resolveActionCardCommandTarget(cardId?: string): {
     readonly entries: readonly ActionCardOverlayEntry[]
     readonly entry?: ActionCardOverlayEntry
@@ -25583,6 +25722,7 @@ export class TuiApp {
       }
       this.syncDeliveredFilesOverlayGeometry()
       this.syncActionCardOverlayGeometry()
+      this.syncAutoResumeOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }

@@ -33,6 +33,7 @@ import type { AcpAccessPort } from './acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from './session-workspace-facts-port.ts'
 import type { SessionArchiveMutationPort } from './session-archive-mutation-port.ts'
 import type { SchedulePort } from './schedule-port.ts'
+import type { SessionAutoResumePort } from './session-auto-resume-port.ts'
 import type { HostDirectoryBrowsePort } from './host-directory-browse-port.ts'
 import type { SessionPolicyPort } from './session-policy-port.ts'
 import type { TeamModePort } from './team-mode-port.ts'
@@ -113,6 +114,9 @@ export interface Backend {
    *  in-process service, Remote to the authenticated generated namespace; the
    *  Host stays the only task store and the only timer. */
   readonly schedule: SchedulePort
+  /** The optional Host Session auto-resume port: generation-fenced whole-view
+   *  watch state or the truthful unavailable state. */
+  readonly sessionAutoResume: SessionAutoResumePort
   /** The Host directory-browse READ port (Session Workspace PR1): one official
    *  `directoryPicker/list` level over the SAME Host the other ports reach.
    *  Read-only; it never registers a Workspace or creates a Session. */

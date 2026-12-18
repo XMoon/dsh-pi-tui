@@ -426,6 +426,59 @@ export const REMOTE_CONTRIBUTION_SPECIFIERS = [
   '@deepseek-ai/dsh-plugin-recommendations/remote',
 ] as const
 
+/**
+ * Optional generated `/remote` contributions that may be absent from an
+ * installed Harness (rc.2) or not shipped by a particular build. They are
+ * resolved best-effort and mounted after the required table, before the
+ * private pi-tui contribution; the frozen one-to-one table above stays
+ * unchanged.
+ */
+export const OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS = [
+  '@deepseek-ai/dsh-session-auto-resume/remote',
+] as const
+
+/** Validate one generated Remote contribution module namespace. */
+function requireRemoteContribution(specifier: string, contribution: unknown): TypertRemoteContribution {
+  if (
+    typeof contribution !== 'object'
+    || contribution === null
+    || !Array.isArray((contribution as { readonly descriptors?: unknown }).descriptors)
+  ) {
+    throw new Error(`remote client domains: installed ${specifier} is not a generated Remote contribution`)
+  }
+  return contribution as TypertRemoteContribution
+}
+
+/** Only an absent package or an absent subpath export is an optional skip. */
+function isOptionalContributionSkipError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  const code = (error as { readonly code?: unknown }).code
+  return code === 'MODULE_NOT_FOUND' || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'
+}
+
+/**
+ * Resolve optional generated `/remote` contributions from one installation
+ * resolver. A genuinely absent optional package is skipped; a malformed
+ * contribution or any other resolution error propagates fail-fast.
+ */
+export async function resolveOptionalRemoteContributions(
+  requireFrom: NodeJS.Require,
+): Promise<TypertRemoteContribution[]> {
+  const contributions: TypertRemoteContribution[] = []
+  for (const specifier of OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS) {
+    let resolved: string
+    try {
+      resolved = requireFrom.resolve(specifier)
+    } catch (error) {
+      if (isOptionalContributionSkipError(error)) continue
+      throw error
+    }
+    const namespace = await import(pathToFileURL(resolved).href) as { readonly default?: unknown }
+    contributions.push(requireRemoteContribution(specifier, namespace.default))
+  }
+  return contributions
+}
+
 /** The official Client-side modules and generated `/remote` contributions one
  *  mount consumes, captured from ONE source (this process's modules for M3, or
  *  the installed DSH anchor for the real split Client). */
@@ -477,16 +530,9 @@ async function captureInstalledClientDomainModules(anchor: string): Promise<Inst
   const contributions: TypertRemoteContribution[] = []
   for (const specifier of REMOTE_CONTRIBUTION_SPECIFIERS) {
     const namespace = await import(pathToFileURL(requireFromAnchor.resolve(specifier)).href) as { readonly default?: unknown }
-    const contribution = namespace.default
-    if (
-      typeof contribution !== 'object'
-      || contribution === null
-      || !Array.isArray((contribution as { readonly descriptors?: unknown }).descriptors)
-    ) {
-      throw new Error(`remote client domains: installed ${specifier} is not a generated Remote contribution`)
-    }
-    contributions.push(contribution as TypertRemoteContribution)
+    contributions.push(requireRemoteContribution(specifier, namespace.default))
   }
+  contributions.push(...await resolveOptionalRemoteContributions(requireFromAnchor))
   return { modules, contributions }
 }
 
@@ -663,8 +709,14 @@ export async function mountRemoteClientDomainPrerequisites(
     throw new Error('remote client domains: the caller must install typert, the authenticated connection and the API gateway first')
   }
 
-  const source = options.dshAnchor === undefined
-    ? { modules: await loadOfficialClientModulesOnce(), contributions: REMOTE_CONTRIBUTIONS as readonly TypertRemoteContribution[] }
+  const source: InstalledClientDomainModules = options.dshAnchor === undefined
+    ? {
+        modules: await loadOfficialClientModulesOnce(),
+        contributions: [
+          ...REMOTE_CONTRIBUTIONS,
+          ...await resolveOptionalRemoteContributions(createRequire(import.meta.url)),
+        ] as TypertRemoteContribution[],
+      }
     : await loadInstalledClientDomainModules(options.dshAnchor)
 
   const state: RemoteClientDomainState = {

@@ -83,7 +83,12 @@ import type { PluginManagerPort } from '../../runtime/plugin-manager-port.ts'
 import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
 import type { DeliveredFileReadPort } from '../../runtime/deliverables-port.ts'
 import type { SchedulePort } from '../../runtime/schedule-port.ts'
+import type { SessionAutoResumePort } from '../../runtime/session-auto-resume-port.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
+import {
+  RemoteSessionAutoResumePort,
+  type RemoteSessionAutoResumeNamespace,
+} from '../../runtime/remote/session-auto-resume-remote.ts'
 import { RemoteHostDirectoryBrowsePort } from '../../runtime/remote/host-directory-browse-remote.ts'
 import type { RemoteTeamModeNamespace } from '../../runtime/remote/team-mode-remote.ts'
 import type { RemoteMcpServerRuntimeSource } from '../../runtime/remote/mcp-server-remote.ts'
@@ -133,6 +138,9 @@ export interface RemoteM3ASemantics {
   /** The Host Schedule management port (S5-PR4): the official generated
    *  `schedule` namespace over the SAME authenticated Connection. */
   readonly schedule: SchedulePort
+  /** The optional official Session auto-resume port: the current generation's
+   *  whole-view watch snapshot, or the truthful unavailable state. */
+  readonly sessionAutoResume: SessionAutoResumePort
   /** The Host directory-browse read port (Session Workspace PR1): the SAME
    *  generated `directoryPicker` namespace, generation-fenced. Read-only. */
   readonly hostDirectoryBrowse: HostDirectoryBrowsePort
@@ -271,6 +279,9 @@ export interface RemoteM3ARuntimeSource {
      *  domain's management face. Absent until the installed contribution is
      *  mounted, so the port answers the ONE truthful unavailable error. */
     readonly schedule: RemoteScheduleNamespace | undefined
+    /** The optional generated `sessionAutoResume` namespace: absent on rc.2
+     *  or when the experimental package is not installed/mounted. */
+    readonly sessionAutoResume?: RemoteSessionAutoResumeNamespace
     /** The official generated `agentTeams` namespace (FR1): the Root-only Team
      *  mode write. Absent until the installed contribution is mounted, so the
      *  Team port fails closed instead of fabricating a Direct path. */
@@ -383,6 +394,7 @@ export function createRemoteM3ASemantics(
     initialGeneration: runtime.initialGeneration,
     ...(options.sessionBrowserStatus === undefined ? {} : { statusView: options.sessionBrowserStatus }),
   })
+  const sessionAutoResume = new RemoteSessionAutoResumePort(remote.sessionAutoResume, generation)
   let disposed = false
   return {
     sessionReader: new RemoteSessionReader(sessions, generation),
@@ -439,6 +451,7 @@ export function createRemoteM3ASemantics(
       forwardedEvents as unknown as RemoteScheduleEvents,
       generation,
     ),
+    sessionAutoResume,
     // Session Workspace PR1: the SAME generated namespace the official Web
     // Workspace UI reads (`UiWorkspace.listDirectory`), over the SAME
     // Connection generation. No second Remote, no private RPC.
@@ -451,6 +464,7 @@ export function createRemoteM3ASemantics(
       modelCatalog.disposeCache()
       presetCatalog.disposeCache()
       interaction.dispose()
+      sessionAutoResume.dispose()
     },
   }
 }
