@@ -100,6 +100,7 @@ import {
   type HistorySearchProfileContextLike,
   type HistorySearchQueryLike,
   type HistorySearchSessionsLike,
+  type HistorySearchWorkspaceRegistryLike,
   type HistoryTurnBoundaryLike,
 } from './features/history-search.ts'
 import { captureHistoryRevisionAuthority } from './features/history-search-revision-authority.ts'
@@ -359,6 +360,7 @@ export async function apply(ctx: Context): Promise<void> {
         sessionPersistence: () => ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
         sessionQuery: () => ctx.reflect.get('sessionQuery') as HistorySearchQueryLike | undefined,
         sessions: () => ctx.reflect.get('sessions') as HistorySearchSessionsLike | undefined,
+        workspaceRegistry: () => ctx.reflect.get('workspaceRegistry') as HistorySearchWorkspaceRegistryLike | undefined,
         turnBoundaryOf: (session: HistorySearchLiveSessionLike) => {
           const agents = ctx.reflect.get('agents') as AgentRegistryLike | undefined
           const agent = agents?.get(String(session.id)) as { readonly session?: unknown } | undefined

@@ -241,6 +241,7 @@ export interface HistoryIndexSearchRequest {
   readonly query: string
   readonly limit: number
   readonly after?: HistorySearchAfter
+  readonly excludedSessionIds?: readonly string[]
 }
 
 /** SHA-256 of one stored text. */
@@ -995,6 +996,7 @@ export class HistorySearchIndex {
     readonly sessionId?: string
     readonly cwd?: string
     readonly query: string
+    readonly excludedSessionIds?: readonly string[]
   }, tableAlias = ''): { readonly conditions: string[]; readonly parameters: Array<string | number> } {
     const column = (name: string): string => tableAlias === '' ? name : `${tableAlias}.${name}`
     const conditions: string[] = []
@@ -1010,6 +1012,10 @@ export class HistorySearchIndex {
     } else if (request.scope === 'directory') {
       conditions.push(`${column('effective_cwd')} = ?`)
       parameters.push(request.cwd as string)
+    }
+    if (request.excludedSessionIds !== undefined && request.excludedSessionIds.length > 0) {
+      conditions.push(`${column('session_id')} NOT IN (SELECT value FROM json_each(?))`)
+      parameters.push(JSON.stringify(request.excludedSessionIds))
     }
     return { conditions, parameters }
   }
@@ -1027,6 +1033,7 @@ export class HistorySearchIndex {
       readonly sessionId?: string
       readonly cwd?: string
       readonly query: string
+      readonly excludedSessionIds?: readonly string[]
     },
   ): HistorySearchAfter | undefined {
     this.assertOpen()
@@ -1200,16 +1207,24 @@ export class HistorySearchIndex {
     cwd: string,
     limit: number,
     maxContentChars: number,
+    excludedSessionIds?: readonly string[],
   ): HistoryOccurrenceRow[] {
     this.assertOpen()
+    const excluded = excludedSessionIds !== undefined && excludedSessionIds.length > 0
     const rows = this.db.prepare(
       `SELECT session_id, message_id, rpc_id, first_seq, accepted_ms, effective_cwd,
               content, preview, content_length, content_sha256, has_non_text
        FROM history_occurrences
        WHERE effective_cwd = ? AND has_non_text = 0 AND content_length <= ?
+       ${excluded ? 'AND session_id NOT IN (SELECT value FROM json_each(?))' : ''}
        ORDER BY accepted_ms DESC, session_id ASC, first_seq DESC, message_id ASC
        LIMIT ?`,
-    ).all(cwd, maxContentChars, limit) as unknown as RawOccurrenceRow[]
+    ).all(
+      cwd,
+      maxContentChars,
+      ...(excluded ? [JSON.stringify(excludedSessionIds)] : []),
+      limit,
+    ) as unknown as RawOccurrenceRow[]
     return rows.map(occurrenceOfRaw)
   }
 

@@ -305,6 +305,7 @@ test('a fresh search service reuses the official durable proof, but a live provi
           profileContext: () => ({ dir: profile.dir }) as never,
           sessionPersistence: () => fixture.ctx.reflect.get('sessionPersistence') as HistorySearchPersistenceLike | undefined,
           sessions: () => sessions,
+          workspaceRegistry: () => ({ archivedSessionIds: [] }),
           sessionQuery: () => query,
           revisionAuthority: (current, signal) => captureHistoryRevisionAuthority(fixture.ctx, current, signal),
         })
