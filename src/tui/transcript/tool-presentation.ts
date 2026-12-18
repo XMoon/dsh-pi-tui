@@ -125,8 +125,9 @@ const TOOL_TITLES: Record<string, string> = {
   team_task_get: 'View team task',
   team_task_update: 'Update team task',
   wait_agent: 'Wait for input',
-  // The rc.3 terminal tool family carries no tool-authored `presentCall`, so
-  // these fixed names keep the folded card identity on replay/Remote rows.
+  // The rc.3 terminal tool family: a live tool-authored `presentCall` still
+  // wins; these fixed names keep the folded card identity on replay/Remote
+  // rows without a live registration.
   terminal_open: 'Open terminal',
   terminal_close: 'Close terminal',
   terminal_list: 'List terminals',

@@ -1208,7 +1208,9 @@ test('an update blocked on pending build scripts requires an explicit approval r
     assert.equal(harness.controller.updateView()?.readback, 'ready')
   })
   await harness.waitForFrame()
-  assert.match(harness.view(), /Pending builds\s+pkg-a/)
+  assert.match(harness.view(), /Build scripts blocked for:/)
+  assert.match(harness.view(), /-\s+pkg-a/)
+  assert.match(harness.view(), /These packages execute scripts with your user privileges/)
   assert.match(harness.view(), /Approve build scripts & retry update/)
   assert.equal(harness.updateCalls.length, 1)
   assert.equal(harness.updateCalls[0]!.approvedBuilds, undefined)
@@ -1236,6 +1238,66 @@ test('an update blocked on pending build scripts requires an explicit approval r
   assert.match(harness.view(), /Observed installed version\s+1\.1\.0/)
   assert.doesNotMatch(harness.view(), /Approve build scripts & retry update/,
     'a settled retry no longer offers build-script approval')
+})
+
+test('an update build-script approval is withheld until its full risk disclosure is visible', async () => {
+  const harness = await open({
+    columns: 120,
+    rows: 40,
+    bundles: UPDATABLE_BUNDLES(),
+    plugins: [],
+    updateImpl: async (name, version) => ({
+      from: '1.0.0',
+      to: version,
+      step: 'install',
+      result: {
+        changed: false,
+        application: 'failed',
+        stage: 'install',
+        target: `${name}@${version}`,
+        pendingBuilds: ['pkg-a', 'evil-pkg'],
+      },
+    }),
+  })
+  await openCheckUpdates(harness)
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  harness.vt.sendInput('\x1b[A')
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await vi.waitFor(() => {
+    assert.equal(harness.controller.updateView()?.phase, 'done')
+    assert.equal(harness.controller.updateView()?.readback, 'ready')
+  })
+  await harness.waitForFrame()
+  assert.match(harness.view(), /Build scripts blocked for:/)
+  assert.match(harness.view(), /-\s+pkg-a/)
+  assert.match(harness.view(), /-\s+evil-pkg/)
+  assert.match(harness.view(), /These packages execute scripts with your user privileges/)
+  assert.match(harness.view(), /Approve build scripts & retry update/)
+  assert.equal(harness.updateCalls.length, 1)
+
+  // The short frame cannot show the whole disclosure: approval and its target vanish.
+  harness.vt.resize(80, 10)
+  await harness.waitForFrame()
+  assert.doesNotMatch(harness.view(), /Approve build scripts & retry update/)
+
+  // Restoring the tall frame keeps the cursor on a safe action (never
+  // Approve) until the user explicitly moves onto it.
+  harness.vt.resize(120, 40)
+  await harness.waitForFrame()
+  assert.match(harness.view(), /Approve build scripts & retry update/)
+  assert.match(harness.view(), /^> (?:Copy details|Back)\s*$/mu)
+  assert.doesNotMatch(harness.view(), /^> Approve build scripts & retry update\s*$/mu)
+
+  // On the short frame, Enter on the safe action never approves.
+  harness.vt.resize(80, 10)
+  await harness.waitForFrame()
+  assert.doesNotMatch(harness.view(), /Approve build scripts & retry update/)
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  assert.equal(harness.updateCalls.length, 1, 'a short frame cannot authorize hidden package scripts')
+  assert.equal(harness.controller.updateView()?.phase, 'done')
 })
 
 test('uppercase U runs a read-only serial batch check with progress, markers and a failed-bundle summary', async () => {

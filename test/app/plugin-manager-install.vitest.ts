@@ -44,6 +44,24 @@ function change(overrides: Partial<PluginChangeFact> = {}): PluginChangeFact {
   return { changed: true, application: 'applied', stage: 'install', target: 'pkg', ...overrides }
 }
 
+function batchBundle(name: string, version: string, overrides: Partial<PluginBundleFact> = {}): PluginBundleFact {
+  return {
+    name,
+    official: false,
+    availability: 'profile',
+    source: `https://registry.example/${name}`,
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    update: 'registry',
+    version,
+    rows: [],
+    overrides: [],
+    ...overrides,
+  }
+}
+
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(res => { resolve = res })
@@ -967,21 +985,6 @@ test('the controller renders the real Host too-late response and the one install
 })
 
 test('a superseding batch check aborts the previous read and authoritative reads prune stale outcomes', async () => {
-  const batchBundle = (name: string, version: string, overrides: Partial<PluginBundleFact> = {}): PluginBundleFact => ({
-    name,
-    official: false,
-    availability: 'profile',
-    source: `https://registry.example/${name}`,
-    enabled: false,
-    installed: true,
-    optional: false,
-    removable: true,
-    update: 'registry',
-    version,
-    rows: [],
-    overrides: [],
-    ...overrides,
-  })
   let bundles: PluginBundleFact[] = [
     batchBundle('alpha', '1.0.0'),
     batchBundle('beta', '2.0.0'),
@@ -1064,6 +1067,7 @@ test('a superseding batch check aborts the previous read and authoritative reads
   assert.deepEqual([...controller.batchUpdateCheckView()!.outcomes], [
     ['beta', { kind: 'up-to-date' }],
   ])
+  assert.equal(controller.notice(), 'Checked 2 bundles · 1 stale, recheck')
   bundles = bundles.map(bundle => bundle.update === 'registry' ? { ...bundle, update: 'git' as const } : bundle)
   controller.refresh()
   await vi.waitFor(() => {
@@ -1071,6 +1075,7 @@ test('a superseding batch check aborts the previous read and authoritative reads
     assert.equal(controller.card('bundle:beta')?.updatable, false)
   })
   assert.equal(controller.batchUpdateCheckView()!.outcomes.size, 0)
+  assert.equal(controller.notice(), 'Checked 2 bundles · 2 stale, recheck')
 
   // With no registry-updatable bundle, U starts no read and states why.
   const callsBeforeEmpty = calls.length
@@ -1139,4 +1144,106 @@ test('a superseding batch check aborts the previous read and authoritative reads
   })
   await flushInstallEvents()
   assert.equal(controller.batchUpdateCheckView(), undefined, 'a late result cannot resurrect a disposed check')
+})
+
+test('a batch check invalidated mid-run never reports all up to date', async () => {
+  let bundles: PluginBundleFact[] = [
+    batchBundle('alpha', '1.0.0'),
+    batchBundle('beta', '2.0.0'),
+  ]
+  const calls: string[] = []
+  const pending = new Map<string, ReturnType<typeof deferred<PluginVersionListFact>>>()
+  const port: PluginManagerPort = {
+    snapshot: async () => ({
+      bundles,
+      plugins: [],
+      registries: { registry: null, fallbackRegistries: [], resolved: null },
+      exemptions: [],
+      exemptionWarnings: [],
+    }),
+    inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'not used by this fixture', attempts: [] }),
+    setBundleEnabled: async () => change({ stage: 'enable' }),
+    setPluginEnabled: async () => change({ stage: 'enable' }),
+    removeBundle: async () => change({ stage: 'remove' }),
+    startInstall: async () => change(),
+    waitForInstall: async () => null,
+    cancelInstall: async () => ({ status: 'not-running' }),
+    subscribeInstall: () => () => {},
+    listVersions: (name) => {
+      calls.push(name)
+      const gate = deferred<PluginVersionListFact>()
+      pending.set(name, gate)
+      return gate.promise
+    },
+    updateBundle: async () => { throw new Error('updateBundle is not used by this fixture') },
+    subscribeUpdate: () => () => {},
+    subscribeInvalidation: () => () => {},
+  }
+  const controller = new PluginManagerController(port, {
+    requestRender: () => {},
+    notify: () => {},
+    isOpen: () => true,
+    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+  }, { observations: () => [] })
+  onTestFinished(() => controller.dispose())
+
+  controller.open()
+  await vi.waitFor(() => assert.equal(controller.status().state, 'ready'))
+  controller.startBatchUpdateCheck()
+  await vi.waitFor(() => assert.deepEqual(calls, ['alpha']))
+  pending.get('alpha')!.resolve({
+    status: 'listed',
+    installed: '1.0.0',
+    registry: null,
+    attempts: [],
+    versions: [],
+    omitted: 0,
+  })
+  await vi.waitFor(() => assert.deepEqual(calls, ['alpha', 'beta']))
+  pending.get('beta')!.resolve({
+    status: 'listed',
+    installed: '2.0.0',
+    registry: null,
+    attempts: [],
+    versions: [],
+    omitted: 0,
+  })
+  await vi.waitFor(() => assert.equal(controller.batchUpdateCheckView()?.running, false))
+  assert.equal(controller.notice(), 'Checked 2 bundles · all up to date')
+
+  pending.clear()
+  calls.length = 0
+  controller.startBatchUpdateCheck()
+  await vi.waitFor(() => assert.deepEqual(calls, ['alpha']))
+  pending.get('alpha')!.resolve({
+    status: 'listed',
+    installed: '1.0.0',
+    registry: null,
+    attempts: [],
+    versions: [{ version: '1.1.0', tags: ['latest'], prerelease: false, bundle: true }],
+    omitted: 0,
+  })
+  await vi.waitFor(() => assert.deepEqual(calls, ['alpha', 'beta']))
+  assert.equal(controller.batchUpdateCheckView()?.outcomes.size, 1)
+  bundles = bundles.map(bundle => bundle.name === 'alpha' ? { ...bundle, version: '1.1.0' } : bundle)
+  controller.refresh()
+  await vi.waitFor(() => {
+    assert.equal(controller.status().state, 'ready')
+    assert.equal(controller.card('bundle:alpha')?.version, '1.1.0')
+  })
+  assert.equal(controller.batchUpdateCheckView()?.outcomes.size, 0)
+  pending.get('beta')!.resolve({
+    status: 'listed',
+    installed: '2.0.0',
+    registry: null,
+    attempts: [],
+    versions: [],
+    omitted: 0,
+  })
+  await vi.waitFor(() => assert.equal(controller.batchUpdateCheckView()?.running, false))
+  const view = controller.batchUpdateCheckView()!
+  assert.equal(view.checked, 2)
+  assert.deepEqual([...view.outcomes], [['beta', { kind: 'up-to-date' }]])
+  assert.doesNotMatch(controller.notice() ?? '', /all up to date/)
+  assert.equal(controller.notice(), 'Checked 2 bundles · 1 stale, recheck')
 })

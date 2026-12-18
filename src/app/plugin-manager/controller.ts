@@ -228,6 +228,7 @@ interface BatchUpdateCheckState {
   checked: number
   total: number
   currentName?: string
+  summary?: string
   outcomes: Map<string, { readonly version: string | undefined; readonly outcome: PluginBatchUpdateOutcome }>
 }
 
@@ -1392,6 +1393,13 @@ export class PluginManagerController {
     if (this.disposed || epoch !== this.batchCheckEpoch) return
     batch.running = false
     batch.currentName = undefined
+    batch.summary = this.batchCheckSummary(batch)
+    this.message = batch.summary
+    this.batchCheckAbort = undefined
+    this.notifyChanged()
+  }
+
+  private batchCheckSummary(batch: BatchUpdateCheckState): string {
     let updatesCount = 0
     let errorCount = 0
     for (const entry of batch.outcomes.values()) {
@@ -1399,12 +1407,13 @@ export class PluginManagerController {
       else if (entry.outcome.kind === 'error') errorCount += 1
     }
     const checked = `${batch.checked} ${batch.checked === 1 ? 'bundle' : 'bundles'}`
-    const summary = updatesCount > 0
-      ? `Checked ${checked} · ${updatesCount} with updates`
-      : `Checked ${checked} · all up to date`
-    this.message = errorCount > 0 ? `${summary} · ${errorCount} failed` : summary
-    this.batchCheckAbort = undefined
-    this.notifyChanged()
+    const invalidated = Math.max(0, batch.checked - batch.outcomes.size)
+    const parts = [`Checked ${checked}`]
+    if (updatesCount > 0) parts.push(`${updatesCount} with updates`)
+    if (invalidated > 0) parts.push(`${invalidated} stale, recheck`)
+    else if (updatesCount === 0 && errorCount === 0) parts.push('all up to date')
+    if (errorCount > 0) parts.push(`${errorCount} failed`)
+    return parts.join(' · ')
   }
 
   /** Stop ONLY the target installation, in the official window. The update
@@ -1941,8 +1950,17 @@ export class PluginManagerController {
   private pruneBatchCheckOutcomes(): void {
     const batch = this.batchCheck
     if (batch === undefined || batch.outcomes.size === 0) return
+    let removed = false
     for (const [name, entry] of [...batch.outcomes]) {
-      if (!this.batchCardCurrent(name, entry.version)) batch.outcomes.delete(name)
+      if (!this.batchCardCurrent(name, entry.version)) {
+        batch.outcomes.delete(name)
+        removed = true
+      }
+    }
+    if (removed && !batch.running && batch.summary !== undefined) {
+      const next = this.batchCheckSummary(batch)
+      if (this.message === batch.summary) this.message = next
+      batch.summary = next
     }
   }
 

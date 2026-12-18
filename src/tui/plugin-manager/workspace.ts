@@ -3561,11 +3561,21 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const actionRowsFor = (count: number): number => Math.min(count, afterHeader)
     let built = this.updateLayout(update, plan.width, actions, false)
     const fullContentViewport = Math.max(0, afterHeader - actionRowsFor(actions.length))
+    const currentOffset = update.phase === 'confirm' ? this.updateConfirmOffset : this.updateOffset
     const riskVisible = built.riskStart < 0
-      || (fullContentViewport > 0 && built.riskStart >= this.updateConfirmOffset && built.riskEnd < this.updateConfirmOffset + fullContentViewport)
-    if (update.phase === 'confirm' && !riskVisible && actions.some(action => action.value === UPDATE_ACTION.execute)) {
-      // The confirmation's consequence is inseparable from its primary action.
-      actions = actions.filter(action => action.value !== UPDATE_ACTION.execute)
+      || (fullContentViewport > 0 && built.riskStart >= currentOffset && built.riskEnd < currentOffset + fullContentViewport)
+    const requiredPrimary = update.phase === 'confirm'
+      ? UPDATE_ACTION.execute
+      : update.phase === 'done'
+        && !update.settling
+        && (update.result?.result.pendingBuilds?.length ?? 0) > 0
+        ? UPDATE_ACTION.approveBuilds
+        : undefined
+    let withheldApproval = false
+    if (requiredPrimary !== undefined && !riskVisible && actions.some(action => action.value === requiredPrimary)) {
+      // The confirmation/approval consequence is inseparable from its primary action.
+      actions = actions.filter(action => action.value !== requiredPrimary)
+      withheldApproval = requiredPrimary === UPDATE_ACTION.approveBuilds
       built = this.updateLayout(update, plan.width, actions, true)
     }
     this.currentUpdateActions = actions
@@ -3601,7 +3611,9 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const safeDefault = update.phase === 'confirm'
       ? Math.max(0, cancelIndex)
       : Math.min(this.updateActionSelection, Math.max(0, visibleList.length - 1))
-    const selection = previousIndex >= 0 ? previousIndex : safeDefault
+    const selection = withheldApproval
+      ? Math.max(0, visibleList.length - 1)
+      : previousIndex >= 0 ? previousIndex : safeDefault
     this.updateActionSelection = Math.min(selection, Math.max(0, visibleList.length - 1))
     // In `selecting` the keyboard really owns the VERSION list: the pinned
     // actions are pointer-only labels, so they never paint a second cursor.
@@ -3731,9 +3743,30 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         }
       }
     } else if (update.phase === 'done') {
+      const pendingBuilds = update.result?.result.pendingBuilds
+      const showPendingApproval = pendingBuilds !== undefined && pendingBuilds.length > 0 && !update.settling
+      if (showPendingApproval) {
+        if (withheldPrimary) {
+          pushWrapped(
+            'The approval disclosure does not fit this frame. Enlarge the terminal to read it; build-script approval is withheld until the whole disclosure is visible.',
+            color.warning,
+          )
+        }
+        riskStart = content.length
+        content.push(color.warning('Build scripts blocked for:'))
+        for (const name of pendingBuilds) {
+          content.push(...wrapTextWithAnsi(`- ${sanitizedPhysicalLine(name)}`, width).map(line => color.warning(line)))
+        }
+        pushWrapped(
+          'These packages execute scripts with your user privileges. Approve only when you trust them.',
+          color.warning,
+        )
+        riskEnd = content.length - 1
+        content.push('')
+      }
       content.push(color.textStrong('Target result'))
       if (update.result !== undefined) {
-        content.push(...updateChangeFacts(update.result.result, width))
+        content.push(...updateChangeFacts(update.result.result, width, !showPendingApproval))
       } else {
         content.push(color.warning('No official update result was received.'))
       }
@@ -4367,7 +4400,7 @@ function factLines(label: string, value: string, tone: 'normal' | 'dim' | 'succe
 }
 
 /** The independent facts of ONE official change result (target or restore). */
-function updateChangeFacts(change: PluginChangeFact, width: number): string[] {
+function updateChangeFacts(change: PluginChangeFact, width: number, includePendingBuilds = true): string[] {
   const lines: string[] = []
   lines.push(...factLines(
     'Outcome',
@@ -4393,7 +4426,7 @@ function updateChangeFacts(change: PluginChangeFact, width: number): string[] {
     if (result.logPath !== undefined) lines.push(...factLines('Full log', result.logPath, 'dim', width))
   }
   if (change.error !== undefined) lines.push(...factLines('Error', errorText(change.error), 'error', width))
-  if (change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
+  if (includePendingBuilds && change.pendingBuilds !== undefined && change.pendingBuilds.length > 0) {
     lines.push(...factLines('Pending builds', change.pendingBuilds.join(', '), 'warning', width))
   }
   for (const warning of change.warnings ?? []) lines.push(...factLines('Warning', warning, 'warning', width))
