@@ -13,7 +13,7 @@
 | Investigation, design, executable planning, handoff, plan drift | [docs/guides/planning-and-review.md](docs/guides/planning-and-review.md) |
 | Formal Code Review, re-review, finding triage, Stage Closure | [docs/guides/planning-and-review.md](docs/guides/planning-and-review.md) (reopen `REVIEW_ROUND_GATE` every round) + [docs/guides/testing.md](docs/guides/testing.md) when tests/evidence are affected |
 | Adding, editing, migrating, retiring tests, or adjudicating evidence | [docs/guides/testing.md](docs/guides/testing.md) |
-| Deleting, refactoring, or reclaiming code/docs/tests/config | Never delete on static grep alone: prove consumers, dynamic/public/compat paths, history, ownership, and decisive check; removing a public export or reachable capability is a product/compat decision requiring explicit authorization (also read `~/.dsh/docs/Reclaim-Code-Entropy.txt` if present) |
+| Deleting, refactoring, or reclaiming code/docs/tests/config | Never delete on static grep alone: prove consumers, dynamic/public/compat paths, history, ownership, and decisive check; removing a public export or reachable capability is a product/compat decision requiring explicit authorization |
 | TSP / Tern SDK / native UI design or real-client acceptance | [docs/guides/tsp-design.md](docs/guides/tsp-design.md) + [docs/tsp/foundation.md](docs/tsp/foundation.md) + [docs/guides/planning-and-review.md](docs/guides/planning-and-review.md) |
 | Touching `docs/` policy or subsystem boundaries | [docs/README.md](docs/README.md) + the single owning doc for the touched subsystem |
 

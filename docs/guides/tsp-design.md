@@ -27,7 +27,7 @@ For any new or refactored visible TSP UI, navigation, or user operation:
 
 ## 2. Exact TSP baseline and three-axis capability truth
 
-In addition to [./planning-and-review.md#planning-entry-baseline-and-deliverable](./planning-and-review.md#planning-entry-baseline-and-deliverable), non-trivial TSP plans MUST record:
+In addition to [./planning-and-review.md#1-planning-entry-baseline-and-deliverable](./planning-and-review.md#1-planning-entry-baseline-and-deliverable), non-trivial TSP plans MUST record:
 - Exact repo/branch/SHA, DSH release/Source mode + profile, installed `@stencil-hq/tern` version and lockfile resolution, real Tern client build/platform/pane topology, renderer opt-in/default state, active design/Owner acceptance references, production call chains, and verified vs unverified GUI scope.
 - Only the **actually loaded** client build earns qualification — version strings never prove execution.
 
@@ -114,7 +114,7 @@ Track `DESIGN_STATUS: PROPOSED | ACCEPTED | DESIGN_NOT_READY` directly in the ac
 
 ## 6. Real-client spikes and deterministic `ENTRY_GATE`
 
-In addition to [./planning-and-review.md#spikes-and-deterministic-implementation-entry](./planning-and-review.md#spikes-and-deterministic-implementation-entry) and [./testing.md](./testing.md):
+In addition to [./planning-and-review.md#4-spikes-and-deterministic-implementation-entry](./planning-and-review.md#4-spikes-and-deterministic-implementation-entry) and [./testing.md](./testing.md):
 
 - **Production-equivalent comparison**: same user task, same real content (long text, dangerous commands, options, actions), same production host shape (`region/layer/sheet/dock/reader/scroll`), same pane/theme/font/scale, and same client build (record actual dimensions and clamps). Standalone control probes MUST be labeled `ISOLATED_CONTROL_SPIKE` and cannot adjudicate full production navigation/layout.
 - **Hit verification**: confirm node ID, ancestor-clip intersection, uncovered visible point, and actual received event shape via tree/layout/pick. Wrong ID, parent misclick, unexecuted ctl, or empty tree can never be negative-control `PASS`.

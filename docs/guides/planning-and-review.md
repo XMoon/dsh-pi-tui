@@ -109,7 +109,7 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
 
 ### Review entry and full-change coverage
 
-1. Pass the `AGENTS.md` read gate and execute [§7 `REVIEW_ROUND_GATE`](#review-round-gate) on **every** round (first, incremental, evidence-only, and final).
+1. Pass the `AGENTS.md` read gate and execute [§7 `REVIEW_ROUND_GATE`](#7-review_round_gate-every-review-round) on **every** round (first, incremental, evidence-only, and final).
 2. Identify exact base and current `HEAD`. Read every changed hunk, surrounding code, real callers/callees, tests, and owning contracts. For incremental rounds compare last actually reviewed state → current `HEAD` (never an invented delta).
 3. Judge **necessity and accepted design first** (reopening plan/amendments and verifying proof feasibility), then correctness, system contracts, and acceptance. Reviewers own the facts and cost of requested changes — withdraw invalid demands rather than enforcing them.
 4. Before final approval, perform a **whole-PR independent issue-class second pass** beyond already-found roots (without expanding into unrelated subsystem audits).
