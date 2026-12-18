@@ -191,7 +191,18 @@ function windowTitle(title: string): string {
 }
 
 const STATUS_BAR_RIGHT = `${TERMINAL_ATTACH_DETACH_LABEL} detach`
-const STATUS_BAR_RESET_RE = /\x1b\[(?:[0-9;]*r|[0-3]?J)/u
+const SCROLL_REGION_RESET_PARAMS = /^[0-9;]*$/u
+const VIEWPORT_CLEAR_PARAMS = /^[0-3]?$/u
+
+type OutputScanMode =
+  | 'ground'
+  | 'escape'
+  | 'escape-intermediate'
+  | 'csi'
+  | 'osc'
+  | 'osc-escape'
+  | 'control-string'
+  | 'control-string-escape'
 
 interface RawDimensions {
   readonly rawCols: number
@@ -282,6 +293,10 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   let viewportRawCols = 0
   let viewportRawRows = 0
   let pendingReply = ''
+  let outputScanMode: OutputScanMode = 'ground'
+  let csiParams = ''
+  let csiInvalid = false
+  let deferredStatusRedraw = false
 
   const stop = (reason: Exclude<TerminalAttachReason, 'not-tty'>, error?: string): void => {
     if (outcomeReason === undefined) outcomeReason = reason
@@ -304,9 +319,157 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     }
   }
 
-  const renderStatusBar = (dims: AttachDimensions): void => {
+  /**
+   * Bounded incremental control-boundary scanner, not a terminal emulator.
+   * It never buffers or rewrites remote bytes: it only records whether the
+   * remote stream ends inside an unfinished escape/control sequence and
+   * whether one complete scroll-region or viewport-clear reset was seen.
+   */
+  const scanOutput = (data: string): boolean => {
+    let resetSeen = false
+    let index = 0
+    while (index < data.length) {
+      if (outputScanMode === 'ground') {
+        const next = data.indexOf('\x1b', index)
+        if (next < 0) break
+        index = next + 1
+        outputScanMode = 'escape'
+        continue
+      }
+      const ch = data[index]!
+      const code = data.charCodeAt(index)
+      index += 1
+      switch (outputScanMode) {
+        case 'escape':
+          if (ch === '[') {
+            outputScanMode = 'csi'
+            csiParams = ''
+            csiInvalid = false
+            continue
+          }
+          if (ch === ']') {
+            outputScanMode = 'osc'
+            continue
+          }
+          if (ch === 'P' || ch === '_' || ch === '^' || ch === 'X') {
+            outputScanMode = 'control-string'
+            continue
+          }
+          if (ch === '\x1b') {
+            outputScanMode = 'escape'
+            continue
+          }
+          if (code >= 0x20 && code <= 0x2f) {
+            outputScanMode = 'escape-intermediate'
+            continue
+          }
+          if (code >= 0x30 && code <= 0x7e) {
+            outputScanMode = 'ground'
+            continue
+          }
+          if (code === 0x18 || code === 0x1a) {
+            outputScanMode = 'ground'
+            continue
+          }
+          if (code < 0x20) continue
+          outputScanMode = 'ground'
+          continue
+        case 'escape-intermediate':
+          if (code >= 0x20 && code <= 0x2f) continue
+          if (ch === '\x1b') {
+            outputScanMode = 'escape'
+            continue
+          }
+          if ((code >= 0x30 && code <= 0x7e) || code === 0x18 || code === 0x1a) {
+            outputScanMode = 'ground'
+            continue
+          }
+          if (code < 0x20) continue
+          outputScanMode = 'ground'
+          continue
+        case 'csi':
+          if (code >= 0x30 && code <= 0x3f) {
+            if (csiParams.length < 32) csiParams += ch
+            else csiInvalid = true
+            continue
+          }
+          if (code >= 0x20 && code <= 0x2f) {
+            csiInvalid = true
+            continue
+          }
+          if (code >= 0x40 && code <= 0x7e) {
+            if (!csiInvalid
+              && ((ch === 'r' && SCROLL_REGION_RESET_PARAMS.test(csiParams))
+                || (ch === 'J' && VIEWPORT_CLEAR_PARAMS.test(csiParams)))) {
+              resetSeen = true
+            }
+            outputScanMode = 'ground'
+            csiParams = ''
+            csiInvalid = false
+            continue
+          }
+          if (ch === '\x1b') {
+            outputScanMode = 'escape'
+            csiParams = ''
+            csiInvalid = false
+            continue
+          }
+          if (code === 0x18 || code === 0x1a) {
+            outputScanMode = 'ground'
+            csiParams = ''
+            csiInvalid = false
+            continue
+          }
+          if (code < 0x20) continue
+          outputScanMode = 'ground'
+          csiParams = ''
+          csiInvalid = false
+          continue
+        case 'osc':
+          if (ch === '\x07' || ch === '\x9c') outputScanMode = 'ground'
+          else if (ch === '\x1b') outputScanMode = 'osc-escape'
+          continue
+        case 'osc-escape':
+          if (ch === '\\' || ch === '\x07' || ch === '\x9c') outputScanMode = 'ground'
+          else if (ch !== '\x1b') outputScanMode = 'osc'
+          continue
+        case 'control-string':
+          if (ch === '\x9c') outputScanMode = 'ground'
+          else if (ch === '\x1b') outputScanMode = 'control-string-escape'
+          continue
+        case 'control-string-escape':
+          if (ch === '\\' || ch === '\x9c') outputScanMode = 'ground'
+          else if (ch !== '\x1b') outputScanMode = 'control-string'
+          continue
+      }
+    }
+    return resetSeen
+  }
+
+  const resetOutputScan = (): void => {
+    outputScanMode = 'ground'
+    csiParams = ''
+    csiInvalid = false
+    deferredStatusRedraw = false
+  }
+
+  const drawStatusBar = (dims: AttachDimensions): void => {
+    deferredStatusRedraw = false
     if (!dims.statusBarEnabled) return
     stdout.write(statusBarSequence(dims.rawRows, dims.rawCols, lastInfo, options.terminalId))
+  }
+
+  const requestStatusRedraw = (): void => {
+    const dims = currentDimensions()
+    if (!dims.statusBarEnabled) {
+      deferredStatusRedraw = false
+      return
+    }
+    if (outputScanMode !== 'ground') {
+      deferredStatusRedraw = true
+      return
+    }
+    drawStatusBar(dims)
   }
 
   const flushInput = (): void => {
@@ -390,7 +553,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     if (rawChanged) {
       viewportRawCols = next.rawCols
       viewportRawRows = next.rawRows
-      renderStatusBar(next)
+      requestStatusRedraw()
     }
     if (ptyChanged) {
       viewportCols = next.cols
@@ -402,7 +565,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   stdout.write('\x1b[?1049h\x1b[2J\x1b[H')
   const initialDimensions = currentDimensions()
   if (initialDimensions.statusBarEnabled) {
-    renderStatusBar(initialDimensions)
+    drawStatusBar(initialDimensions)
     stdout.write('\x1b[H')
   }
   viewportRawCols = initialDimensions.rawCols
@@ -432,7 +595,8 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
                 const dims = currentDimensions()
                 stdout.write(frame.screen)
                 stdout.write(windowTitle(frame.info.title))
-                renderStatusBar(dims)
+                resetOutputScan()
+                drawStatusBar(dims)
                 viewportRawCols = dims.rawCols
                 viewportRawRows = dims.rawRows
                 viewportCols = dims.cols
@@ -449,14 +613,18 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
               }
               case 'output': {
                 stdout.write(frame.data)
-                const dims = currentDimensions()
-                if (dims.statusBarEnabled && STATUS_BAR_RESET_RE.test(frame.data)) renderStatusBar(dims)
+                const resetSeen = scanOutput(frame.data)
+                if (outputScanMode === 'ground') {
+                  if (resetSeen || deferredStatusRedraw) drawStatusBar(currentDimensions())
+                } else if (resetSeen) {
+                  deferredStatusRedraw = true
+                }
                 break
               }
               case 'state': {
                 lastInfo = frame.info
                 writable = frame.info.state === 'running' && frame.writable
-                renderStatusBar(currentDimensions())
+                requestStatusRedraw()
                 if (frame.info.state !== 'running') {
                   pendingReply = ''
                   stop('exited', frame.info.state === 'failed' ? frame.info.error : undefined)

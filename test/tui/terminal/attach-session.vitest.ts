@@ -402,6 +402,125 @@ test('the status bar redraws after reset output and state changes while ordinary
   assert.equal((await fixture.result).reason, 'detached')
 })
 
+test('split reset control sequences redraw the bar only after the remote sequence completes', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(statusBars(fixture).length, 2)
+
+  stream.push({ type: 'output', sequence: 2, data: 'A\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('A\x1b['))
+  })
+  assert.equal(statusBars(fixture).length, 2, 'an incomplete CSI never triggers a bar injection')
+  stream.push({ type: 'state', info: { ...info, title: 'Mid' }, writable: true })
+  stream.push({ type: 'output', sequence: 3, data: '2JB' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('A\x1b[2JB'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 3)
+  })
+  assert.ok(fixture.stdout.text().includes('A\x1b[2JB\x1b7'),
+    'the state redraw waits until the split CSI has completed')
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Mid · running'))
+
+  stream.push({ type: 'output', sequence: 4, data: 'C\x1b' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('C\x1b'))
+  })
+  assert.equal(statusBars(fixture).length, 3)
+  stream.push({ type: 'output', sequence: 5, data: '[1;22rD' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('C\x1b[1;22rD'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 4)
+  })
+  assert.ok(fixture.stdout.text().includes('C\x1b[1;22rD\x1b7'))
+
+  stream.push({ type: 'output', sequence: 6, data: 'E\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('E\x1b['))
+  })
+  const beforeResize = statusBars(fixture).length
+  fixture.stdout.emitResize(40, 10)
+  assert.equal(statusBars(fixture).length, beforeResize,
+    'a resize never injects the bar inside an unfinished CSI')
+  assert.ok(fixture.stdout.text().endsWith('E\x1b['))
+  stream.push({ type: 'output', sequence: 7, data: '2JF' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('E\x1b[2JF'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, beforeResize + 1)
+  })
+  assert.ok(fixture.stdout.text().includes('E\x1b[2JF\x1b7'))
+  assert.equal(visibleWidth(statusBars(fixture).at(-1)!), 40)
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('redraws stay outside unfinished escape, OSC and control-string sequences', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(statusBars(fixture).length, 2)
+
+  stream.push({ type: 'output', sequence: 2, data: 'G\x1b[2J\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('G\x1b[2J\x1b['))
+  })
+  assert.equal(statusBars(fixture).length, 2,
+    'a completed reset defers its bar while a trailing CSI is unfinished')
+  stream.push({ type: 'output', sequence: 3, data: '?25lH' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('G\x1b[2J\x1b[?25lH'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 3)
+  })
+  assert.ok(fixture.stdout.text().includes('G\x1b[2J\x1b[?25lH\x1b7'))
+
+  stream.push({ type: 'output', sequence: 4, data: 'O\x1b]0;hello' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('O\x1b]0;hello'))
+  })
+  stream.push({ type: 'state', info: { ...info, title: 'Osc title' }, writable: true })
+  stream.push({ type: 'output', sequence: 5, data: '\x07TAIL' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('O\x1b]0;hello\x07TAIL'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 4)
+  })
+  assert.ok(fixture.stdout.text().includes('O\x1b]0;hello\x07TAIL\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc title · running'))
+
+  stream.push({ type: 'output', sequence: 6, data: 'P\x1b]0;hi\x1b' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('P\x1b]0;hi\x1b'))
+  })
+  stream.push({ type: 'state', info: { ...info, title: 'Osc ST' }, writable: true })
+  stream.push({ type: 'output', sequence: 7, data: '\\Q' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('P\x1b]0;hi\x1b\\Q'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 5)
+  })
+  assert.ok(fixture.stdout.text().includes('P\x1b]0;hi\x1b\\Q\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc ST · running'))
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
 test('snapshot renders, output passes through and a clamped resize is sent for a size mismatch', async () => {
   const fixture = await started({ columns: 200, rows: 60, env: { maxCols: 120, maxRows: 40 } })
   const stream = fixture.getStream()!
