@@ -349,6 +349,61 @@ test('the three scopes return literal substring matches in the fixed order', (t)
   }
 })
 
+test('excluded session ids are filtered before keyset limits, anchor checks and directory recall quota', (t) => {
+  const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
+  try {
+    seed(index, 'keep-a', [
+      occurrence('keep-1', 'needle keep one', 5000, '/repo/excluded', 0),
+      occurrence('keep-2', 'needle keep two', 2000, '/repo/excluded', 1),
+    ])
+    seed(index, 'skip-a', [
+      occurrence('skip-1', 'needle skip one', 8000, '/repo/excluded', 0),
+      occurrence('skip-2', 'needle skip two', 7000, '/repo/excluded', 1),
+    ])
+    seed(index, 'keep-b', [occurrence('keep-3', 'needle keep three', 1000, '/repo/excluded', 0)])
+
+    const excluded = ['skip-a'] as const
+    const all = index.search({ scope: 'all', query: 'needle', limit: 10, excludedSessionIds: excluded })
+    assert.deepEqual(all.rows.map(row => row.messageId), ['keep-1', 'keep-2', 'keep-3'])
+    const directory = index.search({
+      scope: 'directory', cwd: '/repo/excluded', query: 'needle', limit: 10, excludedSessionIds: excluded,
+    })
+    assert.deepEqual(directory.rows.map(row => row.messageId), ['keep-1', 'keep-2', 'keep-3'])
+    const skippedSession = index.search({
+      scope: 'session', sessionId: 'skip-a', query: 'needle', limit: 10, excludedSessionIds: excluded,
+    })
+    assert.deepEqual(skippedSession.rows, [])
+    const keptSession = index.search({
+      scope: 'session', sessionId: 'keep-a', query: 'needle', limit: 10, excludedSessionIds: excluded,
+    })
+    assert.deepEqual(keptSession.rows.map(row => row.messageId), ['keep-1', 'keep-2'])
+
+    const firstPage = index.search({ scope: 'all', query: 'needle', limit: 1, excludedSessionIds: excluded })
+    assert.deepEqual(firstPage.rows.map(row => row.messageId), ['keep-1'])
+    assert.equal(firstPage.hasMore, true)
+    const skippedRow = index.search({ scope: 'all', query: 'needle', limit: 10 }).rows
+      .find(row => row.sessionId === 'skip-a')
+    assert.ok(skippedRow !== undefined)
+    assert.equal(index.resolveSearchAnchor(skippedRow.rowId, {
+      scope: 'all', query: 'needle', excludedSessionIds: excluded,
+    }), undefined)
+    assert.ok(index.resolveSearchAnchor(firstPage.rows[0]!.rowId, {
+      scope: 'all', query: 'needle', excludedSessionIds: excluded,
+    }) !== undefined)
+
+    assert.deepEqual(
+      index.directoryRecallRows('/repo/excluded', 2, 100, excluded).map(row => row.messageId),
+      ['keep-1', 'keep-2'],
+    )
+    assert.deepEqual(
+      index.directoryRecallRows('/repo/excluded', 2, 100).map(row => row.messageId),
+      ['skip-1', 'skip-2'],
+    )
+  } finally {
+    index.close()
+  }
+})
+
 test('keyset paging resolves actual anchors in each scope, preserves ties and refuses mismatched membership', (t) => {
   const index = HistorySearchIndex.open({ profileDir: profileDir(t) })
   try {

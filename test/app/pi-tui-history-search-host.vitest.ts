@@ -81,6 +81,7 @@ import {
   type HistorySearchProfileContextLike,
   type HistorySearchQueryLike,
   type HistorySearchSessionsLike,
+  type HistorySearchWorkspaceRegistryLike,
 } from '../../src/app/host/features/history-search.ts'
 import { normalizeHistoryCwd } from '../../src/domain/history/host-admission.ts'
 
@@ -443,6 +444,7 @@ test('a Host without the official history services answers explicit unavailable,
     sessionPersistence: () => undefined,
     sessionQuery: () => undefined,
     sessions: () => undefined,
+    workspaceRegistry: () => ({ archivedSessionIds: [] }),
   })
   try {
     const answer = await service.search({ scope: 'all', query: '', limit: 1 }, new AbortController().signal)
@@ -465,6 +467,7 @@ test('a Host without the official history services answers explicit unavailable,
       sessionPersistence: () => undefined,
       sessionQuery: () => undefined,
       sessions: () => undefined,
+      workspaceRegistry: () => ({ archivedSessionIds: [] }),
     })
     try {
       const secondAnswer = await second.search({ scope: 'all', query: '', limit: 1 }, new AbortController().signal)
@@ -505,6 +508,7 @@ test('an unreadable profile directory is an explicit index-unavailable, never ok
     sessionPersistence: () => persistence,
     sessionQuery: () => query,
     sessions: () => sessions,
+    workspaceRegistry: () => ({ archivedSessionIds: [] }),
   })
   try {
     const started = Date.now()
@@ -553,6 +557,7 @@ test('queries answered during the asynchronous bootstrap are a truthful loading'
     sessionPersistence: () => persistence,
     sessionQuery: () => query,
     sessions: () => sessions,
+    workspaceRegistry: () => ({ archivedSessionIds: [] }),
   })
   try {
     const loading = await service.search({ scope: 'all', query: '', limit: 1 }, new AbortController().signal)
@@ -1330,6 +1335,7 @@ const service = new PiTuiHistorySearchHostService(invocationCtx, {
   sessionPersistence: () => persistence,
   sessionQuery: () => query,
   sessions: () => sessions,
+  workspaceRegistry: () => ({ archivedSessionIds: [] }),
 })
 const deadline = Date.now() + 20_000
 for (;;) {
@@ -1643,6 +1649,7 @@ interface DirectHistoryDeps {
   sessionPersistence: () => HistorySearchPersistenceLike | undefined
   sessionQuery: () => HistorySearchQueryLike | undefined
   sessions: () => HistorySearchSessionsLike | undefined
+  workspaceRegistry?: () => HistorySearchWorkspaceRegistryLike | undefined
   revisionAuthority?: (persistence: HistorySearchPersistenceLike, signal: AbortSignal) => Promise<HistoryRevisionAuthority | undefined>
 }
 
@@ -1657,6 +1664,7 @@ function directService(ctx: Context, deps: DirectHistoryDeps, profileDir: string
   return new PiTuiHistorySearchHostService(invocationCtx, {
     ...deps,
     profileContext: () => ({ dir: profileDir }) as HistorySearchProfileContextLike,
+    workspaceRegistry: deps.workspaceRegistry ?? (() => ({ archivedSessionIds: [] })),
   })
 }
 
@@ -9498,6 +9506,337 @@ test('a Host without the official turn-boundary capability answers unavailable, 
     await waitDirectReady(service)
     assert.deepEqual(
       await service.readBlankDirectoryRecall({ sessionId: 'missing-boundary', cwd: '/repo/missing-boundary' }, new AbortController().signal),
+      { kind: 'unavailable', reason: 'service-missing' },
+    )
+  } finally {
+    await service.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('archiving hides and unarchiving restores search, exact text and session recall', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-archived-reads')
+  try {
+    const targetId = 'archive-filter-target'
+    const controlId = 'archive-filter-control'
+    await wire.host.harness.create(SessionId(targetId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, targetId, 'req-archive-filter-target', 'hsp-archive-filter target')
+    await wire.host.harness.create(SessionId(controlId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, controlId, 'req-archive-filter-control', 'hsp-archive-filter control')
+    await waitForReady(wire, 'archive filter corpus')
+
+    const before = await wire.search({ scope: 'all', query: 'hsp-archive-filter', limit: 25 })
+    assert.equal(before.kind, 'ready', JSON.stringify(before))
+    if (before.kind !== 'ready') throw new Error('expected ready')
+    const targetItem = before.items.find(item => item.sessionId === targetId)
+    assert.ok(targetItem !== undefined)
+    assert.deepEqual(new Set(before.items.map(item => item.sessionId)), new Set([targetId, controlId]))
+
+    await wire.host.ctx.workspaceRegistry.archiveSession(SessionId(targetId))
+    for (const request of [
+      { scope: 'all' as const, query: 'hsp-archive-filter', limit: 25 },
+      { scope: 'directory' as const, cwd: wire.host.anchorDir, query: 'hsp-archive-filter', limit: 25 },
+      { scope: 'session' as const, sessionId: targetId, query: 'hsp-archive-filter', limit: 25 },
+    ]) {
+      const archived = await wire.search(request)
+      assert.equal(archived.kind, 'ready', JSON.stringify(archived))
+      if (archived.kind !== 'ready') throw new Error('expected ready')
+      assert.ok(
+        archived.items.every(item => item.sessionId === controlId),
+        `${request.scope}: an archived session must contribute no search rows`,
+      )
+      if (request.scope === 'session') assert.deepEqual(archived.items, [])
+      else assert.deepEqual(archived.items.map(item => item.sessionId), [controlId])
+    }
+    const archivedRecall = await wire.readSessionRecall({ sessionId: targetId })
+    assert.deepEqual(archivedRecall, { kind: 'ready', sessionId: targetId, items: [] })
+    const archivedText = await wire.readText({
+      sessionId: targetItem.sessionId,
+      messageId: targetItem.messageId,
+      contentSha256: targetItem.contentSha256,
+      offset: 0,
+      limit: 100,
+    })
+    assert.deepEqual(archivedText, { kind: 'unavailable', reason: 'not-found' })
+
+    await wire.host.ctx.workspaceRegistry.unarchiveSession(SessionId(targetId))
+    const restoredAll = await wire.search({ scope: 'all', query: 'hsp-archive-filter', limit: 25 })
+    const restoredDirectory = await wire.search({
+      scope: 'directory', cwd: wire.host.anchorDir, query: 'hsp-archive-filter', limit: 25,
+    })
+    const restoredSession = await wire.search({
+      scope: 'session', sessionId: targetId, query: 'hsp-archive-filter', limit: 25,
+    })
+    for (const [label, restored] of [
+      ['all', restoredAll],
+      ['directory', restoredDirectory],
+      ['session', restoredSession],
+    ] as const) {
+      assert.equal(restored.kind, 'ready', `${label}: ${JSON.stringify(restored)}`)
+      if (restored.kind !== 'ready') throw new Error('expected ready')
+      assert.ok(restored.items.some(item => item.sessionId === targetId), `${label}: unarchiving must restore visibility`)
+    }
+    const restoredRecall = await wire.readSessionRecall({ sessionId: targetId })
+    assert.equal(restoredRecall.kind, 'ready', JSON.stringify(restoredRecall))
+    if (restoredRecall.kind !== 'ready') throw new Error('expected ready recall')
+    assert.deepEqual(restoredRecall.items.map(item => item.text), ['hsp-archive-filter target'])
+    const restoredText = await wire.readText({
+      sessionId: targetItem.sessionId,
+      messageId: targetItem.messageId,
+      contentSha256: targetItem.contentSha256,
+      offset: 0,
+      limit: 100,
+    })
+    assert.equal(restoredText.kind, 'ready', JSON.stringify(restoredText))
+    if (restoredText.kind !== 'ready') throw new Error('expected ready text')
+    assert.equal(restoredText.chunk, 'hsp-archive-filter target')
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('blank-directory recall omits archived sources and refuses an archived blank target', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-blank-directory-archived')
+  try {
+    const sourceA = 'directory-archive-source-a'
+    const sourceB = 'directory-archive-source-b'
+    const blankId = 'directory-archive-blank'
+    await wire.host.harness.create(SessionId(sourceA), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, sourceA, 'req-directory-archive-a', 'directory archived source a')
+    await wire.host.harness.create(SessionId(sourceB), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+    await prompt(wire, sourceB, 'req-directory-archive-b', 'directory retained source b')
+    const blank = await wire.host.harness.create(
+      SessionId(blankId),
+      { provider: 'smoke', model: 'smoke' },
+      { cwd: wire.host.anchorDir },
+    )
+    await wire.host.ctx.sessions.flush(blank.session)
+    await (wire.service() as unknown as { verifySources(): Promise<void> }).verifySources()
+    await waitForReady(wire, 'blank directory archive corpus')
+
+    const before = await wire.readBlankDirectoryRecall({ sessionId: blankId, cwd: wire.host.anchorDir })
+    assert.equal(before.kind, 'ready', JSON.stringify(before))
+    if (before.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(before.items.map(item => item.sessionId).sort(), [sourceA, sourceB])
+
+    await wire.host.ctx.workspaceRegistry.archiveSession(SessionId(sourceA))
+    const afterArchive = await wire.readBlankDirectoryRecall({ sessionId: blankId, cwd: wire.host.anchorDir })
+    assert.equal(afterArchive.kind, 'ready', JSON.stringify(afterArchive))
+    if (afterArchive.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(afterArchive.items.map(item => item.sessionId), [sourceB])
+    assert.deepEqual(afterArchive.items.map(item => item.text), ['directory retained source b'])
+
+    await wire.host.ctx.workspaceRegistry.unarchiveSession(SessionId(sourceA))
+    const restored = await wire.readBlankDirectoryRecall({ sessionId: blankId, cwd: wire.host.anchorDir })
+    assert.equal(restored.kind, 'ready', JSON.stringify(restored))
+    if (restored.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(restored.items.map(item => item.sessionId).sort(), [sourceA, sourceB])
+
+    await wire.host.ctx.workspaceRegistry.archiveSession(SessionId(blankId))
+    assert.deepEqual(
+      await wire.readBlankDirectoryRecall({ sessionId: blankId, cwd: wire.host.anchorDir }),
+      { kind: 'not-eligible' },
+    )
+    await wire.host.ctx.workspaceRegistry.unarchiveSession(SessionId(blankId))
+    const targetRestored = await wire.readBlankDirectoryRecall({ sessionId: blankId, cwd: wire.host.anchorDir })
+    assert.equal(targetRestored.kind, 'ready', JSON.stringify(targetRestored))
+    if (targetRestored.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(targetRestored.items.map(item => item.sessionId).sort(), [sourceA, sourceB])
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('archive-set changes invalidate an outstanding cursor and advance generation', { timeout: 60_000 }, async (t) => {
+  const wire = await historyHost(testLifecycle({ after: t.onTestFinished }), 'history-search-archive-cursor')
+  try {
+    const sessionIds = ['archive-cursor-a', 'archive-cursor-b', 'archive-cursor-c']
+    for (const [index, sessionId] of sessionIds.entries()) {
+      await wire.host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' }, { cwd: wire.host.anchorDir })
+      await prompt(wire, sessionId, `req-archive-cursor-${String(index)}`, `hsp-archive-cursor ${String(index)}`)
+    }
+    await waitForReady(wire, 'archive cursor corpus')
+
+    const first = await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1 })
+    const stable = await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1 })
+    assert.equal(first.kind, 'ready', JSON.stringify(first))
+    assert.equal(stable.kind, 'ready', JSON.stringify(stable))
+    if (first.kind !== 'ready' || stable.kind !== 'ready') throw new Error('expected ready')
+    assert.ok(first.nextCursor !== null)
+    assert.equal(stable.generation, first.generation, 'an unchanged archive set keeps the cursor generation stable')
+
+    await wire.host.ctx.workspaceRegistry.archiveSession(SessionId('archive-cursor-c'))
+    assert.deepEqual(
+      await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1, cursor: first.nextCursor }),
+      { kind: 'stale', reason: 'cursor-stale' },
+    )
+    const afterArchive = await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1 })
+    assert.equal(afterArchive.kind, 'ready', JSON.stringify(afterArchive))
+    if (afterArchive.kind !== 'ready') throw new Error('expected ready')
+    assert.notEqual(afterArchive.generation, first.generation)
+    assert.ok(afterArchive.nextCursor !== null)
+
+    await wire.host.ctx.workspaceRegistry.unarchiveSession(SessionId('archive-cursor-c'))
+    assert.deepEqual(
+      await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1, cursor: afterArchive.nextCursor }),
+      { kind: 'stale', reason: 'cursor-stale' },
+    )
+    const afterUnarchive = await wire.search({ scope: 'all', query: 'hsp-archive-cursor', limit: 1 })
+    assert.equal(afterUnarchive.kind, 'ready', JSON.stringify(afterUnarchive))
+    if (afterUnarchive.kind !== 'ready') throw new Error('expected ready')
+    assert.notEqual(afterUnarchive.generation, afterArchive.generation)
+    assert.ok(afterUnarchive.nextCursor !== null)
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('a cold partial page excludes an archived settled session and counts only unarchived expected IDs', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-history-archive-partial-root-')
+  const profileDir = life.tempDir('dsh-history-archive-partial-profile-')
+  const visibleSource = proofSource(root, {
+    header: testHeader('partial-visible', '/repo/partial', { createdAt: 1_721_232_000_020 }),
+    location: { kind: 'jsonl', path: join(root, 'sessions', 'partial-visible.jsonl.zstd') },
+  })
+  const archivedSource = proofSource(root, {
+    header: testHeader('partial-archived', '/repo/partial', { createdAt: 1_721_232_000_010 }),
+    location: { kind: 'jsonl', path: join(root, 'sessions', 'partial-archived.jsonl.zstd') },
+  })
+  const heldSource = proofSource(root, {
+    header: testHeader('partial-held', '/repo/partial', { createdAt: 1_721_232_000_000 }),
+    location: { kind: 'jsonl', path: join(root, 'sessions', 'partial-held.jsonl.zstd') },
+  })
+  const probe = proofAuthority(root)
+  const occurrence = (messageId: string, content: string): HistoryOccurrenceInput => ({
+    messageId,
+    firstEventSeq: 0,
+    acceptedAt: 1000,
+    effectiveCwd: '/repo/partial',
+    content,
+    hasNonText: false,
+  })
+  seedColdProof(profileDir, visibleSource, probe.authority, {
+    occurrences: [occurrence('partial-visible-msg', 'partial visible body')],
+  })
+  seedColdProof(profileDir, archivedSource, probe.authority, {
+    occurrences: [occurrence('partial-archived-msg', 'partial archived body')],
+  })
+  seedColdProof(profileDir, heldSource, probe.authority, {
+    mint: false,
+    occurrences: [occurrence('partial-held-msg', 'partial held body')],
+  })
+  const { deps } = mutableDeps(visibleSource, [archivedSource, heldSource])
+  const basePersistence = deps.sessionPersistence()!
+  let latched = false
+  let release = (): void => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const gated: HistorySearchPersistenceLike = {
+    identity: basePersistence.identity,
+    list: options => basePersistence.list(options),
+    stat: (id, options) => basePersistence.stat(id, options),
+    open: async (id, access, options) => {
+      if (String(id) === 'partial-held') {
+        latched = true
+        await gate
+      }
+      return basePersistence.open(id, access, options)
+    },
+  }
+  const ctx = new Context()
+  const service = directService(ctx, {
+    ...deps,
+    sessionPersistence: () => gated,
+    workspaceRegistry: () => ({ archivedSessionIds: ['partial-archived'] }),
+    revisionAuthority: async () => probe.authority,
+  }, profileDir)
+  try {
+    const deadline = Date.now() + 15_000
+    while (!latched && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(latched, true, 'the held cold source must be reached after the two proof hits settle')
+    const partial = await service.search({ scope: 'all', query: 'partial', limit: 25 }, new AbortController().signal)
+    assert.equal(partial.kind, 'partial', JSON.stringify(partial))
+    if (partial.kind !== 'partial') throw new Error('expected partial')
+    assert.deepEqual(partial.items.map(item => item.preview), ['partial visible body'])
+    assert.deepEqual(partial.progress, { settled: 1, total: 2 })
+    assert.ok(partial.progress.settled <= partial.progress.total)
+    assert.deepEqual(await service.readText({
+      sessionId: 'partial-archived',
+      messageId: 'partial-archived-msg',
+      contentSha256: sha256('partial archived body'),
+      offset: 0,
+      limit: 200,
+    }, new AbortController().signal), { kind: 'loading' })
+    assert.deepEqual(
+      await service.readSessionRecall({ sessionId: 'partial-archived' }, new AbortController().signal),
+      { kind: 'loading' },
+    )
+    release()
+    await waitDirectReady(service)
+  } finally {
+    release()
+    await service.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
+test('missing workspace archive authority fails closed on all four history reads', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const source = mutableSource('/repo/archive-service-missing', 'mutable-session')
+  const { deps } = mutableDeps(source)
+  let registry: HistorySearchWorkspaceRegistryLike | undefined = { archivedSessionIds: [] }
+  const ctx = new Context()
+  const service = directService(ctx, {
+    ...deps,
+    workspaceRegistry: () => registry,
+  }, life.tempDir('dsh-history-archive-missing-authority-'))
+  const contentSha = sha256('mutable first')
+  try {
+    await waitDirectReady(service)
+    const before = await service.search({ scope: 'all', query: 'mutable first', limit: 10 }, new AbortController().signal)
+    assert.equal(before.kind, 'ready', JSON.stringify(before))
+    if (before.kind !== 'ready') throw new Error('expected ready')
+    assert.equal(before.items.length, 1)
+
+    registry = { archivedSessionIds: ['mutable-session'] }
+    const archivedSearch = await service.search({ scope: 'all', query: 'mutable first', limit: 10 }, new AbortController().signal)
+    assert.equal(archivedSearch.kind, 'ready', JSON.stringify(archivedSearch))
+    if (archivedSearch.kind !== 'ready') throw new Error('expected ready')
+    assert.deepEqual(archivedSearch.items, [])
+    assert.deepEqual(await service.readText({
+      sessionId: 'mutable-session',
+      messageId: 'msg-1',
+      contentSha256: contentSha,
+      offset: 0,
+      limit: 100,
+    }, new AbortController().signal), { kind: 'unavailable', reason: 'not-found' })
+    assert.deepEqual(
+      await service.readSessionRecall({ sessionId: 'mutable-session' }, new AbortController().signal),
+      { kind: 'ready', sessionId: 'mutable-session', items: [] },
+    )
+    assert.deepEqual(
+      await service.readBlankDirectoryRecall({ sessionId: 'mutable-session', cwd: '/repo/archive-service-missing' }, new AbortController().signal),
+      { kind: 'not-eligible' },
+    )
+
+    registry = undefined
+    assert.deepEqual(
+      await service.search({ scope: 'all', query: 'mutable first', limit: 10 }, new AbortController().signal),
+      { kind: 'unavailable', reason: 'service-missing' },
+    )
+    assert.deepEqual(await service.readText({
+      sessionId: 'mutable-session',
+      messageId: 'msg-1',
+      contentSha256: contentSha,
+      offset: 0,
+      limit: 100,
+    }, new AbortController().signal), { kind: 'unavailable', reason: 'service-missing' })
+    assert.deepEqual(
+      await service.readSessionRecall({ sessionId: 'mutable-session' }, new AbortController().signal),
+      { kind: 'unavailable', reason: 'service-missing' },
+    )
+    assert.deepEqual(
+      await service.readBlankDirectoryRecall({ sessionId: 'mutable-session', cwd: '/repo/archive-service-missing' }, new AbortController().signal),
       { kind: 'unavailable', reason: 'service-missing' },
     )
   } finally {

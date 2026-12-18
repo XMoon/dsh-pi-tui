@@ -222,6 +222,11 @@ export interface HistorySearchProfileContextLike {
   readonly dir: string
 }
 
+/** The narrow official `workspaceRegistry` archive face this service consumes. */
+export interface HistorySearchWorkspaceRegistryLike {
+  readonly archivedSessionIds: readonly unknown[]
+}
+
 export type PiTuiHistorySearchHostDeps = {
   /** Resolved per pass: a Host without the official services stays Ready and reports `unavailable`. */
   profileContext(): HistorySearchProfileContextLike | undefined
@@ -229,6 +234,8 @@ export type PiTuiHistorySearchHostDeps = {
   sessionQuery(): HistorySearchQueryLike | undefined
   /** The existing Host `sessions` registry; the live half of the official corpus. */
   sessions(): HistorySearchSessionsLike | undefined
+  /** The official Host archive authority; absent means fail-closed reads. */
+  workspaceRegistry(): HistorySearchWorkspaceRegistryLike | undefined
   /**
    * Optional official blank-boundary read. The composition resolves the exact
    * live Agent and proves `agent.session === session` before calling the registry.
@@ -650,6 +657,8 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
    * therefore stops partial publication until the round really completes.
    */
   private bootFaultReason: HistorySearchIncompleteReason | undefined
+  private lastArchivedFingerprint: string | undefined
+  private archiveRevision = 0
   private pendingEventCount = 0
   private pendingBytes = 0
   private verificationTimer: ReturnType<typeof setTimeout> | undefined
@@ -739,6 +748,8 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     // that landed while this read waited must downgrade the visible epoch, never
     // let this read answer from the previous source generation.
     this.observeCoverageBasis()
+    const archived = this.readArchivedSnapshot()
+    if (archived === undefined) return { kind: 'unavailable', reason: 'service-missing' }
     const scopeId = exact.scope === 'session'
       ? exact.sessionId
       : exact.scope === 'directory'
@@ -750,7 +761,7 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
       // A HEALthy first cold round may answer a partial first page. A cursor
       // has no partial chain, so a cold partial request carrying one is stale;
       // the ordinary loading answer stays loading.
-      const partial = this.partialAnswer(exact, scopeId)
+      const partial = this.partialAnswer(exact, scopeId, archived)
       if (partial === undefined) return stateAnswer
       if (exact.cursor !== undefined) return { kind: 'stale', reason: 'cursor-stale' }
       runSignal.throwIfAborted()
@@ -779,6 +790,7 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
         ...(exact.scope === 'session' ? { sessionId: exact.sessionId } : {}),
         ...(exact.scope === 'directory' ? { cwd: scopeId as string } : {}),
         query: exact.query,
+        excludedSessionIds: archived.ids,
       })
       // The anchor row was deleted, rebuilt, or no longer matches this exact
       // scope/query: the cursor position cannot be resumed. This is stale, not
@@ -792,6 +804,7 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
       query: exact.query,
       limit: exact.limit,
       ...(after === undefined ? {} : { after }),
+      excludedSessionIds: archived.ids,
     })
     runSignal.throwIfAborted()
     this.assertSameLiveInvocation(invocation)
@@ -837,13 +850,18 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     // that landed while this read waited must downgrade the visible epoch, never
     // let this read answer from the previous source generation.
     this.observeCoverageBasis()
+    const archived = this.readArchivedSnapshot()
+    if (archived === undefined) return { kind: 'unavailable', reason: 'service-missing' }
     const stateAnswer = this.stateAnswer()
     if (stateAnswer !== undefined) {
       // During a healthy first cold round an exact ID that satisfies the same
       // partial permit may serve its original text. Any other ID keeps the
       // truthful loading answer instead of probing an unproven old row.
-      if (stateAnswer.kind !== 'loading' || !this.partialIdQueryable(exact.sessionId)) return stateAnswer
+      if (stateAnswer.kind !== 'loading' || archived.set.has(exact.sessionId) || !this.partialIdQueryable(exact.sessionId)) {
+        return stateAnswer
+      }
     }
+    if (archived.set.has(exact.sessionId)) return { kind: 'unavailable', reason: 'not-found' }
     const index = this.requireIndex()
     const row = index.occurrence(exact.sessionId, exact.messageId)
     if (row === undefined) return { kind: 'unavailable', reason: 'not-found' }
@@ -874,12 +892,19 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     // Revalidate the actual source binding AFTER the writer wait (the same rule
     // every Owner read follows).
     this.observeCoverageBasis()
+    const archived = this.readArchivedSnapshot()
+    if (archived === undefined) return { kind: 'unavailable', reason: 'service-missing' }
     const stateAnswer = this.stateAnswer()
     if (stateAnswer !== undefined) {
       // A verified ID may serve its exact recall rows during the healthy first
       // cold round; every other ID keeps the truthful loading/incomplete state
       // instead of probing an unproven old row.
-      if (stateAnswer.kind !== 'loading' || !this.partialIdQueryable(exact.sessionId)) return stateAnswer
+      if (stateAnswer.kind !== 'loading' || archived.set.has(exact.sessionId) || !this.partialIdQueryable(exact.sessionId)) {
+        return stateAnswer
+      }
+    }
+    if (archived.set.has(exact.sessionId)) {
+      return { kind: 'ready', sessionId: exact.sessionId, items: [] }
     }
     const index = this.requireIndex()
     const checkpoint = index.checkpointOf(exact.sessionId)
@@ -942,8 +967,11 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     runSignal.throwIfAborted()
     this.assertSameLiveInvocation(invocation)
     this.observeCoverageBasis()
+    const archived = this.readArchivedSnapshot()
+    if (archived === undefined) return { kind: 'unavailable', reason: 'service-missing' }
     const stateAnswer = this.stateAnswer()
     if (stateAnswer !== undefined) return stateAnswer
+    if (archived.set.has(exact.sessionId)) return { kind: 'not-eligible' }
 
     const cwd = normalizeHistoryCwd(exact.cwd)
     if (cwd === null) return { kind: 'unavailable', reason: 'index-unavailable' }
@@ -1002,6 +1030,7 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
       cwd,
       HISTORY_SESSION_RECALL_LIMIT,
       HISTORY_SESSION_RECALL_MAX_TEXT_CHARS,
+      archived.ids,
     )
     const items: HistoryBlankDirectoryRecallItem[] = []
     for (const row of rows) {
@@ -1095,9 +1124,26 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
     }
   }
 
-  /** Cursor generation: exactly the index's committed content revision. */
+  /** Read the official archive set and advance the cursor generation on set changes. */
+  private readArchivedSnapshot():
+    | { readonly ids: readonly string[]; readonly set: ReadonlySet<string> }
+    | undefined {
+    const registry = this.deps.workspaceRegistry()
+    if (registry === undefined) return undefined
+    const ids = [...new Set(registry.archivedSessionIds.map(id => String(id)))].sort()
+    const fingerprint = ids.join('\0')
+    if (this.lastArchivedFingerprint === undefined) {
+      this.lastArchivedFingerprint = fingerprint
+    } else if (fingerprint !== this.lastArchivedFingerprint) {
+      this.lastArchivedFingerprint = fingerprint
+      this.archiveRevision += 1
+    }
+    return { ids, set: new Set(ids) }
+  }
+
+  /** Cursor generation: committed index content plus archive-set changes. */
   private get revision(): number {
-    return this.index?.revision ?? 0
+    return (this.index?.revision ?? 0) + this.archiveRevision
   }
 
   // ── candidate witness (source/identity/checkpoint fence) ────────────────
@@ -2884,6 +2930,8 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
       signal.throwIfAborted()
       const union = new Map<string, OfficialSession>()
       for (const snapshot of snapshots) {
+        // TODO: Official ApiSessionList excludes persisted sessions with header.cwd === undefined.
+        // Retained here for pre-workspace legacy compatibility; revisit once legacy cwd-less sessions are retired.
         const sessionId = String(snapshot.header.id)
         union.set(sessionId, {
           // Detached read-only view: the official list result is not retained.
@@ -4418,11 +4466,15 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
   }
 
   /** Every currently queryable expected ID; the read permit set is never persisted. */
-  private partialEligibleIds(round: HistoryCoverageRound): string[] {
+  private partialEligibleIds(
+    round: HistoryCoverageRound,
+    excludedSessionIds: ReadonlySet<string>,
+  ): string[] {
     const sessions = this.deps.sessions()
     if (sessions === undefined) return []
     const ids: string[] = []
     for (const [sessionId, settlement] of round.settled) {
+      if (excludedSessionIds.has(sessionId)) continue
       if (this.partialSettlementQueryable(sessionId, settlement, round, sessions)) ids.push(sessionId)
     }
     return ids
@@ -4449,12 +4501,14 @@ export class PiTuiHistorySearchHostService extends TypertRemoteService {
   private partialAnswer(
     exact: HistorySearchRequest,
     scopeId: string | null,
+    archived: { readonly ids: readonly string[]; readonly set: ReadonlySet<string> },
   ): Extract<HistorySearchResponse, { kind: 'partial' }> | undefined {
     const round = this.partialRound()
     if (round === undefined) return undefined
-    const total = round.expected?.size
-    if (total === undefined) return undefined
-    const sessionIds = this.partialEligibleIds(round)
+    if (round.expected === undefined) return undefined
+    const total = [...round.expected].filter(sessionId => !archived.set.has(sessionId)).length
+    if (total < 1) return undefined
+    const sessionIds = this.partialEligibleIds(round, archived.set)
     if (sessionIds.length === 0) return undefined
     const page = this.requireIndex().partialSearch({
       scope: exact.scope,
