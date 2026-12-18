@@ -6862,10 +6862,12 @@ export class SettingsWorkspacePanel implements Component {
         line(status, phase.kind === 'read-error' && index === 0 ? color.error : color.text)
       }
       for (const notice of phase.view.noticeLines) line(notice, color.textDim)
-      // At the 44-column hard floor the two long risk sentences wrap enough to
-      // push every option off a 16-row viewport; use the compact reminder there
-      // so the selected option and its confirmation stay directly reachable.
-      if (viewport < 10 || width <= 44) {
+      // At the 44-column terminal floor the two long risk sentences wrap enough
+      // to push every option off a 16-row viewport; use the compact reminder
+      // there so the selected option and its confirmation stay directly
+      // reachable. Wider terminals keep the regular two-sentence copy even when
+      // their Detail pane itself is narrower than 44 cells.
+      if (viewport < 10 || this.intents.columns() <= 44) {
         line('Optional OS service only; setup never starts, stops or restarts the current Host.', color.textDim)
       } else {
         const platform = capable!.platform
