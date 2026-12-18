@@ -304,7 +304,6 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_CLIENT_SETTINGS_FAULTS = new Set(['model-default-ack-loss'])
 const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
@@ -10558,7 +10557,6 @@ async function handleStartProcessClient(message) {
   }
   const hmr = message.hmr
   const dropPromptAck = message.dropPromptAck === true
-  const settingsFault = message.settingsFault
   const terminalMode = message.terminal ?? 'normal'
   const startupStop = message.startupStop
   const expectedFailure = message.expectedFailure
@@ -10588,16 +10586,6 @@ async function handleStartProcessClient(message) {
       || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT extensionFixture requires the ordinary mounted terminal path (loader may opt into replace HMR)')
     }
-  }
-  if (settingsFault !== undefined && !PROCESS_CLIENT_SETTINGS_FAULTS.has(settingsFault)) {
-    throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown settingsFault ${JSON.stringify(settingsFault)}`)
-  }
-  if (settingsFault !== undefined
-    && (hmr !== undefined || dropPromptAck || terminalMode !== 'normal'
-      || startupStop !== undefined || expectedFailure !== undefined
-      || privateRpcProof || readAuthorityProof || holdSerialize || invalidWorkspacePath
-      || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined)) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT settingsFault requires the ordinary mounted terminal path')
   }
   if (startupStop !== undefined && !PROCESS_STARTUP_STOP_STAGES.has(startupStop)) {
     throw new Error(`INPUT_UNQUALIFIED: START_PROCESS_CLIENT unknown startup-stop stage ${JSON.stringify(startupStop)}`)
@@ -10762,12 +10750,6 @@ async function handleStartProcessClient(message) {
     if (terminalMode === 'host-replacement-refusal' && host.crashSignal !== 'SIGKILL') {
       throw new Error('START_PROCESS_CLIENT: host-replacement-refusal requires a declared SIGKILL predecessor')
     }
-    if (settingsFault === 'model-default-ack-loss' && (host.scenario !== 'model-defaults' || message.sessionId !== undefined)) {
-      throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT model-default-ack-loss requires a sessionless Client on the model-defaults Host')
-    }
-  }
-  if (settingsFault !== undefined && (fallbackProbe || recovery || attach)) {
-    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT settingsFault requires an active Scene Host')
   }
   if (message.herdr !== undefined && message.herdr !== true) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr may only be true when set')
@@ -10776,7 +10758,7 @@ async function handleStartProcessClient(message) {
     if (fallbackProbe || recovery || attach) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires an active Scene Host')
     }
-    if (hmr !== undefined || dropPromptAck || settingsFault !== undefined || startupStop !== undefined
+    if (hmr !== undefined || dropPromptAck || startupStop !== undefined
       || expectedFailure !== undefined || privateRpcProof || readAuthorityProof || holdSerialize
       || invalidWorkspacePath) {
       throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT herdr requires the ordinary ready terminal path')
@@ -10838,7 +10820,6 @@ async function handleStartProcessClient(message) {
     && terminalMode === 'normal'
     && hmr === undefined
     && !dropPromptAck
-    && settingsFault === undefined
     && !recovery
     && !attach
     && !fallbackProbe
@@ -10877,7 +10858,6 @@ async function handleStartProcessClient(message) {
     expectedBuildId: facts.buildId,
     hmr,
     dropPromptAck,
-    settingsFault,
     terminalMode,
     startupStop,
     startupBarrier,
@@ -11003,7 +10983,6 @@ async function handleStartProcessClient(message) {
     ...(hmr === 'mount-failure' ? { SPLIT_PROCESS_CLIENT_HMR_FAIL: '1' } : {}),
     ...(hmr === 'hold' ? { SPLIT_PROCESS_CLIENT_HMR_HOLD: `surface@${String(holdBarrier)}` } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
-    ...(settingsFault === 'model-default-ack-loss' ? { SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK: '1' } : {}),
     ...(startupStop === 'domain' || startupStop === 'surface'
       ? { SPLIT_PROCESS_CLIENT_HOLD_ASSEMBLY: `${startupStop}@${String(startupBarrier)}` }
       : {}),
@@ -11040,7 +11019,6 @@ async function handleStartProcessClient(message) {
     ...(catalogLogPath === undefined ? {} : { DSH_PI_TUI_LOG: catalogLogPath, DSH_PI_TUI_LOG_LEVEL: 'info' }),
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
-  if (settingsFault !== 'model-default-ack-loss') delete env.SPLIT_PROCESS_CLIENT_DROP_MODEL_ACK
   let opened
   try {
     if (handle.owner !== undefined) {
@@ -11332,7 +11310,6 @@ async function handleStartProcessClient(message) {
     businessPids: handle.businessPids,
     hmr: handle.hmr ?? null,
     dropPromptAck: handle.dropPromptAck === true,
-    settingsFault: handle.settingsFault ?? null,
     terminal: handle.terminalMode,
     startupStop: handle.startupStop ?? null,
     expectedFailure: handle.expectedFailure ?? null,
