@@ -1300,6 +1300,64 @@ test('an update build-script approval is withheld until its full risk disclosure
   assert.equal(harness.controller.updateView()?.phase, 'done')
 })
 
+test('a pending-build update reached from a scrolled version list is offered with its full disclosure', async () => {
+  const versions = Array.from({ length: 60 }, (_, index) => ({
+    version: `1.${index + 1}.0`,
+    tags: index === 0 ? ['latest'] : [],
+    prerelease: false,
+    bundle: true,
+  }))
+  const harness = await open({
+    columns: 120,
+    rows: 24,
+    bundles: UPDATABLE_BUNDLES(),
+    plugins: [],
+    versionsImpl: async () => ({
+      status: 'listed',
+      installed: '1.0.0',
+      registry: 'https://registry.example/',
+      attempts: [{ registry: 'https://registry.example/' }],
+      versions,
+      omitted: 0,
+    }),
+    updateImpl: async (name, version) => ({
+      from: '1.0.0',
+      to: version,
+      step: 'install',
+      result: {
+        changed: false,
+        application: 'failed',
+        stage: 'install',
+        target: `${name}@${version}`,
+        pendingBuilds: ['pkg-a'],
+      },
+    }),
+  })
+  await openCheckUpdates(harness)
+  for (let step = 0; step < 30; step += 1) harness.vt.sendInput('\x1b[B')
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  assert.equal(harness.controller.updateView()?.phase, 'confirm')
+  assert.equal(harness.controller.updateView()?.selectedExactVersion, '1.31.0')
+  harness.vt.sendInput('\x1b[A') // Cancel -> Confirm update
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await vi.waitFor(() => {
+    assert.equal(harness.controller.updateView()?.phase, 'done')
+    assert.equal(harness.controller.updateView()?.readback, 'ready')
+  })
+  await harness.waitForFrame()
+  assert.match(harness.view(), /Build scripts blocked for:/)
+  assert.match(harness.view(), /-\s+pkg-a/)
+  assert.match(harness.view(), /These packages execute scripts with your user privileges/)
+  assert.match(harness.view(), /Approve build scripts & retry update/)
+  assert.doesNotMatch(harness.view(), /build-script approval is withheld/)
+  assert.match(harness.view(), /^> (?:Copy details|Back)\s*$/mu)
+  assert.doesNotMatch(harness.view(), /^> Approve build scripts & retry update\s*$/mu)
+  assert.equal(harness.updateCalls.length, 1)
+})
+
 test('uppercase U runs a read-only serial batch check with progress, markers and a failed-bundle summary', async () => {
   const gates = new Map<string, ReturnType<typeof deferred<PluginVersionListFact>>>()
   const harness = await open({

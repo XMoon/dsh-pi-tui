@@ -2468,13 +2468,13 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       this.updateConfirmSelection = 1
       this.updateConfirmOffset = 0
       this.updateActionSelection = 0
+      this.updateOffset = 0
       if (update?.phase === 'selecting') {
         const list = update.versions
         const index = list?.status === 'listed' && update.selectedExactVersion !== undefined
           ? list.versions.findIndex(version => version.version === update.selectedExactVersion)
           : -1
         this.updateSelection = index >= 0 ? index : 0
-        this.updateOffset = 0
       }
       changed = true
     }
@@ -3208,6 +3208,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     this.updateConfirmSelection = 1
     this.updateConfirmOffset = 0
     this.updateActionSelection = 0
+    this.paintedUpdateActionValues = []
     this.updateOffset = 0
     const list = update.versions
     const index = list !== undefined && list.status === 'listed' && update.selectedExactVersion !== undefined
@@ -3562,15 +3563,18 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     let built = this.updateLayout(update, plan.width, actions, false)
     const fullContentViewport = Math.max(0, afterHeader - actionRowsFor(actions.length))
     const currentOffset = update.phase === 'confirm' ? this.updateConfirmOffset : this.updateOffset
+    const visibleOffset = Math.min(
+      Math.max(0, currentOffset),
+      Math.max(0, built.contentLength - fullContentViewport),
+    )
     const riskVisible = built.riskStart < 0
-      || (fullContentViewport > 0 && built.riskStart >= currentOffset && built.riskEnd < currentOffset + fullContentViewport)
+      || (fullContentViewport > 0 && built.riskStart >= visibleOffset && built.riskEnd < visibleOffset + fullContentViewport)
+    const hasPendingApproval = update.phase === 'done'
+      && !update.settling
+      && (update.result?.result.pendingBuilds?.length ?? 0) > 0
     const requiredPrimary = update.phase === 'confirm'
       ? UPDATE_ACTION.execute
-      : update.phase === 'done'
-        && !update.settling
-        && (update.result?.result.pendingBuilds?.length ?? 0) > 0
-        ? UPDATE_ACTION.approveBuilds
-        : undefined
+      : hasPendingApproval ? UPDATE_ACTION.approveBuilds : undefined
     let withheldApproval = false
     if (requiredPrimary !== undefined && !riskVisible && actions.some(action => action.value === requiredPrimary)) {
       // The confirmation/approval consequence is inseparable from its primary action.
@@ -3610,7 +3614,9 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const cancelIndex = visibleList.findIndex(action => action.value === UPDATE_ACTION.cancel)
     const safeDefault = update.phase === 'confirm'
       ? Math.max(0, cancelIndex)
-      : Math.min(this.updateActionSelection, Math.max(0, visibleList.length - 1))
+      : hasPendingApproval
+        ? Math.max(0, visibleList.length - 1)
+        : Math.min(this.updateActionSelection, Math.max(0, visibleList.length - 1))
     const selection = withheldApproval
       ? Math.max(0, visibleList.length - 1)
       : previousIndex >= 0 ? previousIndex : safeDefault
