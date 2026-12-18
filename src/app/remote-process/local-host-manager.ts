@@ -1028,6 +1028,48 @@ export async function setOwnedProfileUnitEnablement(
 }
 
 /**
+ * Reset a failed unit that the manager already proved has no active process
+ * and no usable unit source, then verify the manager actually cleared it.
+ */
+async function resetFailedResidualUnit(
+  unitName: string,
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
+  requireNotFound: boolean,
+): Promise<void> {
+  const result = await systemctl(
+    ['--user', '--no-pager', '--no-ask-password', 'reset-failed', unitName],
+    runtimeDir,
+  )
+  if (result.kind !== 'exited' || result.code !== 0) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'managed Host: systemctl could not reset the failed residual unit state')
+  }
+  const after = await showUnit(unitName, runtimeDir, systemctl)
+  const afterPid = Number(after.mainPid)
+  if (after.activeState !== 'inactive' || !Number.isFinite(afterPid) || afterPid !== 0
+    || (requireNotFound && after.loadState !== 'not-found')) {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'managed Host: the failed residual unit state did not clear after reset-failed')
+  }
+}
+
+/**
+ * Clear a failed systemd residual only when the manager reports no loaded
+ * definition and no active main process. Normal unit states are a no-op.
+ */
+export async function clearFailedResidualUnitIfPresent(
+  unitName: string,
+  runtimeDir: string | undefined,
+  systemctl: SystemctlRunner,
+): Promise<void> {
+  const state = await showUnit(unitName, runtimeDir, systemctl)
+  const mainPid = Number(state.mainPid)
+  if (state.loadState === 'not-found' && state.activeState === 'failed'
+    && Number.isFinite(mainPid) && mainPid === 0) {
+    await resetFailedResidualUnit(unitName, runtimeDir, systemctl, true)
+  }
+}
+
+/**
  * Prove the manager does not already run THIS unit name from another source
  * before a fresh high-priority unit file may shadow it. A loaded definition
  * with a different FragmentPath is either a foreign service (must be refused,
@@ -1045,7 +1087,9 @@ async function assertFreshUnitNameIsNotShadowed(
   const finalPath = join(unitDir, unitName)
   const state = await showUnit(unitName, runtimeDir, systemctl)
   const mainPid = Number(state.mainPid)
-  const definitelyInactive = state.activeState === 'inactive' && Number.isFinite(mainPid) && mainPid === 0
+  const zeroPid = Number.isFinite(mainPid) && mainPid === 0
+  const definitelyInactive = state.activeState === 'inactive' && zeroPid
+  const failedResidual = state.activeState === 'failed' && zeroPid
   if (state.loadState === '') {
     // An unreadable/unknown load state is not proof that the name is unused.
     throw new LocalScopeError(
@@ -1057,6 +1101,10 @@ async function assertFreshUnitNameIsNotShadowed(
     // `LoadState` and `ActiveState` are independent: a name that is
     // not-found but still active/transitioning must not be treated as unused.
     if (definitelyInactive) return
+    if (failedResidual) {
+      await resetFailedResidualUnit(unitName, runtimeDir, systemctl, true)
+      return
+    }
     throw new LocalScopeError(
       'HOST_MANAGER_UNIT_CONFLICT',
       `managed Host: the manager reports this unit name as ${state.activeState === '' ? 'unknown' : state.activeState} while it is not loaded; refusing to shadow a possibly live unit`,
@@ -1086,6 +1134,10 @@ async function assertFreshUnitNameIsNotShadowed(
   }
   if (fragmentReal === undefined) {
     if (definitelyInactive) return
+    if (failedResidual) {
+      await resetFailedResidualUnit(unitName, runtimeDir, systemctl, false)
+      return
+    }
     throw new LocalScopeError(
       'HOST_MANAGER_UNIT_CONFLICT',
       `managed Host: the loaded source is gone but the unit is ${state.activeState === '' ? 'in unknown state' : state.activeState}; refusing to shadow a possibly running foreign service`,

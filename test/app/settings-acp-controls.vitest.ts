@@ -27,7 +27,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createProfileDaemonAdmin, resolveDirectDaemonAdminProfile } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
+import { createProfileDaemonAdmin } from '../../src/app/remote-process/local-profile-daemon-admin.ts'
 import { inspectInstalledProfileScope } from '../../src/app/remote-process/local-scope.ts'
 import { buildUnitName, inspectOwnedProfileUnit, type SystemctlResult } from '../../src/app/remote-process/local-host-manager.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -35,7 +35,7 @@ import { test, afterEach, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import type { ProfileDaemonAdminPort, ProfileDaemonAdminIntent } from '../../src/app/application-runtime.ts'
-import type { DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
+import type { DaemonControlProfile, DaemonControlResult } from '../../src/app/remote-process/local-daemon-control.ts'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { TuiApp, type OwnedRunner, type TuiAppEvents } from '../../src/tui-app.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
@@ -1580,9 +1580,14 @@ test('manual Linux Setup installs and enables the bound profile without a backen
   writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
   writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.2-rc.5' }))
   symlinkSync(packageRoot, join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui'), 'dir')
-  const profile = resolveDirectDaemonAdminProfile({
-    name: 'profile-a', dir: profileDir, home: root, installAnchor: join(anchorDir, 'package.json'),
-  })!
+  const profile: DaemonControlProfile = {
+    name: 'profile-a',
+    dir: profileDir,
+    home: root,
+    installAnchor: join(anchorDir, 'package.json'),
+    packageRoot,
+    dshVersion: '0.2.2-rc.5',
+  }
   const scope = inspectInstalledProfileScope({
     dshHome: profile.home, profileDir: profile.dir, packageRoot: profile.packageRoot, dshVersion: profile.dshVersion,
   })
