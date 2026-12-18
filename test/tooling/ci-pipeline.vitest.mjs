@@ -848,6 +848,26 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     'manual core dispatch must route directly to the core lane with full 0-skipped enforcement')
   assert.match(matrixExpr, /"lane":"core","os":"ubuntu-latest"/u,
     'Release matrix must include the split-process-core lane')
+  assert.match(matrixExpr, /\{"lane":"systemd","os":"ubuntu-latest"\}/u,
+    'Linux systemd lane must not request upgrade inputs')
+  assert.match(matrixExpr, /\{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true\}/u,
+    'Linux upgrade-systemd must run in its own parallel job with compatible OLD')
+  assert.match(matrixExpr, /\{"lane":"upgrade-reload","os":"ubuntu-latest","compatible":true,"mixed":true\}/u,
+    'Linux upgrade-reload must run in its own parallel job with compatible and mixed OLD')
+  assert.match(matrixExpr, /\{"lane":"upgrade-compat","os":"ubuntu-latest","compatible":true\}/u,
+    'Linux upgrade-compat must run in its own parallel job with compatible OLD')
+  assert.match(matrixExpr, /\{"lane":"launchd","os":"macos-latest","compatible":true\}/u,
+    'macOS Release matrix must keep launchd with compatible OLD')
+  assert.match(matrixExpr, /\{"lane":"darwin-native","os":"macos-latest"\}/u,
+    'macOS Release matrix must consolidate exclusive OS boundaries into darwin-native without compatible OLD')
+  for (const retired of ['darwin-business', 'darwin-optional', 'darwin-browser', 'darwin-cross']) {
+    assert.equal(matrixExpr.includes(`"lane":"${retired}"`), false,
+      `retired macOS lane ${retired} must not remain in the Release matrix`)
+  }
+  const playwrightStep = split.steps.find(step => step.name === 'Install isolated Playwright Chromium qualification tools')
+  assert.ok(playwrightStep, 'Playwright install step must exist on split-process')
+  assert.equal(String(playwrightStep.if).includes('darwin-browser'), false,
+    'Playwright install condition must no longer reference retired darwin-browser')
 
   const manual = (graph.on ?? graph['on'])?.workflow_dispatch
   assert.equal(manual?.inputs?.run_split_process?.type, 'boolean')
