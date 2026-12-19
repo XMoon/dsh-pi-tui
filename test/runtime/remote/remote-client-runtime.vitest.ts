@@ -1514,6 +1514,42 @@ function createProfileOptionalRemoteFixture(profileDir: string, remoteSource?: s
   )
 }
 
+function createInstalledAnchorFixture(anchorRoot: string): string {
+  const packageExports = new Map<string, Record<string, string>>()
+  const addExport = (specifier: string, subpath: './client' | './remote'): void => {
+    const packageName = specifier.slice(0, -subpath.length)
+    const exports = packageExports.get(packageName) ?? {}
+    exports[subpath] = subpath === './client' ? './client.mjs' : './remote.mjs'
+    packageExports.set(packageName, exports)
+  }
+  for (const bundle of OFFICIAL_CLIENT_BUNDLES) addExport(bundle.specifier, './client')
+  for (const specifier of [...REMOTE_CONTRIBUTION_SPECIFIERS, ...OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS]) {
+    addExport(specifier, './remote')
+  }
+  writeFileSync(join(anchorRoot, 'package.json'), JSON.stringify({ name: 'fixture-dsh', private: true }))
+  for (const [packageName, exports] of packageExports) {
+    const packageDir = join(anchorRoot, 'node_modules', ...packageName.split('/'))
+    mkdirSync(packageDir, { recursive: true })
+    writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+      name: packageName,
+      version: '0.0.0',
+      type: 'module',
+      exports,
+    }))
+    if (exports['./client'] !== undefined) {
+      writeFileSync(join(packageDir, 'client.mjs'), `export const fixture = ${JSON.stringify(packageName)}\n`)
+    }
+    if (exports['./remote'] !== undefined) {
+      const specifier = `${packageName}/remote`
+      writeFileSync(
+        join(packageDir, 'remote.mjs'),
+        `export default { descriptors: [{ id: ${JSON.stringify(`${specifier}#fixture`)} }] }\n`,
+      )
+    }
+  }
+  return join(anchorRoot, 'package.json')
+}
+
 function createDomainMountProbe() {
   const mounted: TypertRemoteContribution[] = []
   const disposed: TypertRemoteContribution[] = []
@@ -1612,26 +1648,41 @@ test('the client domain mount resolves the current profile contribution in order
   const profileA = join(root, 'profile-a')
   const profileB = join(root, 'profile-b')
   const profileInvalid = join(root, 'profile-invalid')
+  const anchorRoot = join(root, 'anchor')
+  mkdirSync(anchorRoot, { recursive: true })
+  const dshAnchor = createInstalledAnchorFixture(anchorRoot)
   mkdirSync(profileB, { recursive: true })
   writeFileSync(join(profileB, 'package.json'), JSON.stringify({ name: 'profile-b', private: true }))
   createProfileOptionalRemoteFixture(profileA)
   createProfileOptionalRemoteFixture(profileInvalid, 'export default { descriptors: "not-an-array" }\n')
 
   const probeA = createDomainMountProbe()
-  const prerequisitesA = await mountRemoteClientDomainPrerequisites({ context: probeA.context, profileDir: profileA })
+  const prerequisitesA = await mountRemoteClientDomainPrerequisites({
+    context: probeA.context,
+    dshAnchor,
+    profileDir: profileA,
+  })
+  const sourceCount = REMOTE_CONTRIBUTION_SPECIFIERS.length + OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS.length
   const fixtureIndex = probeA.mounted.findIndex(contribution =>
     contribution.descriptors.some(descriptor => descriptor.id === 'fixture#sidechat'))
   const piTuiIndex = probeA.mounted.findIndex(contribution => Object.is(contribution, PI_TUI_CLIENT_CONTRIBUTION))
-  assert.ok(fixtureIndex >= REMOTE_CONTRIBUTIONS.length,
-    'the profile contribution mounts after the installed source contributions')
+  assert.equal(fixtureIndex, sourceCount,
+    'the profile contribution mounts after every contribution cached from the installed dshAnchor')
   assert.equal(fixtureIndex, piTuiIndex - 1,
     'the profile contribution mounts before the private pi-tui contribution')
+  assert.equal(probeA.mounted.length, sourceCount + 2)
   await prerequisitesA.dispose()
   assert.deepEqual(probeA.disposed, [...probeA.mounted].reverse(),
     'every mounted contribution is disposed in reverse order')
 
   const probeB = createDomainMountProbe()
-  const prerequisitesB = await mountRemoteClientDomainPrerequisites({ context: probeB.context, profileDir: profileB })
+  const prerequisitesB = await mountRemoteClientDomainPrerequisites({
+    context: probeB.context,
+    dshAnchor,
+    profileDir: profileB,
+  })
+  assert.deepEqual(probeB.mounted.slice(0, sourceCount), probeA.mounted.slice(0, sourceCount),
+    'both profiles reuse the same cached installed-anchor contributions')
   assert.equal(
     probeB.mounted.some(contribution =>
       contribution.descriptors.some(descriptor => descriptor.id === 'fixture#sidechat')),
@@ -1639,11 +1690,16 @@ test('the client domain mount resolves the current profile contribution in order
     'a profile without the plugin mounts no sidechat contribution after profileA was resolved',
   )
   assert.ok(probeB.mounted.some(contribution => Object.is(contribution, PI_TUI_CLIENT_CONTRIBUTION)))
+  assert.equal(probeB.mounted.length, sourceCount + 1)
   await prerequisitesB.dispose()
 
   const probeInvalid = createDomainMountProbe()
   await assert.rejects(
-    mountRemoteClientDomainPrerequisites({ context: probeInvalid.context, profileDir: profileInvalid }),
+    mountRemoteClientDomainPrerequisites({
+      context: probeInvalid.context,
+      dshAnchor,
+      profileDir: profileInvalid,
+    }),
     /installed @deepseek-ai\/dsh-client-ui-sidechat\/remote is not a generated Remote contribution/u,
   )
   assert.equal(probeInvalid.mounted.length, 0, 'a malformed profile contribution fails before mounting anything')
