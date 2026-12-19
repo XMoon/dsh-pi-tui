@@ -71,6 +71,9 @@ export const SPLIT_PROCESS_CORE_PHASE = 'split-process-core'
 /** The npm-only Split Release/manual gate whose expectation depends on the actual GitHub ref. */
 export const SPLIT_PROCESS_PHASE = 'split-process'
 
+/** The npm-only Split Upgrade Release gate (requires upgrade OLD inputs; skipped on focused manual selectors). */
+export const SPLIT_PROCESS_UPGRADE_PHASE = 'split-process-upgrade'
+
 /**
  * The npm-only Fresh Profile proof. It runs on EVERY npm-mode run (PR, branch,
  * dispatch, tag) and is a hard requirement before qualification because the
@@ -165,6 +168,24 @@ export function expectedSplitProcessCoreStatus(mode, ref, { eventName = '', runS
     : 'skipped'
 }
 
+/**
+ * The expectation for the `split-process-upgrade` phase.
+ *
+ * - npm release-tag pushes: MUST be `success` (full upgrade matrix required);
+ * - npm manual branch dispatch with `runSplitProcess` and empty selector: MUST be `success`;
+ * - focused manual branch dispatch (`splitProcessTestFile` non-empty): `skipped` (no upgrade inputs built);
+ * - ordinary npm runs / Source Mode: `skipped`.
+ */
+export function expectedSplitProcessUpgradeStatus(
+  mode,
+  ref,
+  { eventName = '', runSplitProcess = false, splitProcessTestFile = '' } = {},
+) {
+  if (expectedSplitProcessStatus(mode, ref, { eventName, runSplitProcess }) !== 'success') return 'skipped'
+  if (eventName === 'workflow_dispatch' && splitProcessTestFile !== '') return 'skipped'
+  return 'success'
+}
+
 function fail(message) {
   throw new Error(message)
 }
@@ -172,10 +193,20 @@ function fail(message) {
 /**
  * Decide whether this run qualifies.
  *
- * @param {{role: 'qualify'|'summary', mode: string, ref: string, phases: Array<{name: string, result: string}>, eventName?: string, runSplitProcess?: boolean, release?: boolean, started?: string}} options
+ * @param {{role: 'qualify'|'summary', mode: string, ref: string, phases: Array<{name: string, result: string}>, eventName?: string, runSplitProcess?: boolean, splitProcessTestFile?: string, release?: boolean, started?: string}} options
  * @returns {{ok: boolean, failures: string[], lines: string[], elapsedSeconds: number|null}} the verdict.
  */
-export function verdict({ role, mode, ref, phases, eventName = '', runSplitProcess = false, release = false, started }) {
+export function verdict({
+  role,
+  mode,
+  ref,
+  phases,
+  eventName = '',
+  runSplitProcess = false,
+  splitProcessTestFile = '',
+  release = false,
+  started,
+}) {
   const failures = []
   const byName = new Map()
   for (const phase of phases) byName.set(phase.name, phase.result)
@@ -227,6 +258,9 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
     && /^refs\/heads\//u.test(ref) && mode === 'npm')) {
     failures.push('a manual split-process request is allowed only for npm workflow_dispatch on a refs/heads/... branch')
   }
+  if (splitProcessTestFile !== '' && !runSplitProcess) {
+    failures.push('a manual split-process test-file selector requires --run-split-process')
+  }
   if (refOk && expected !== undefined) {
     const wantedCore = expectedSplitProcessCoreStatus(mode, ref, { eventName, runSplitProcess })
     const actualCore = byName.get(SPLIT_PROCESS_CORE_PHASE)
@@ -237,6 +271,11 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
     const actual = byName.get(SPLIT_PROCESS_PHASE)
     if (actual !== wanted) {
       failures.push(`the phase '${SPLIT_PROCESS_PHASE}' is '${actual ?? '(absent)'}', but mode '${mode}' on '${ref}' requires '${wanted}'`)
+    }
+    const wantedUpgrade = expectedSplitProcessUpgradeStatus(mode, ref, { eventName, runSplitProcess, splitProcessTestFile })
+    const actualUpgrade = byName.get(SPLIT_PROCESS_UPGRADE_PHASE)
+    if (actualUpgrade !== wantedUpgrade) {
+      failures.push(`the phase '${SPLIT_PROCESS_UPGRADE_PHASE}' is '${actualUpgrade ?? '(absent)'}', but mode '${mode}' on '${ref}' requires '${wantedUpgrade}'`)
     }
   }
 
@@ -255,7 +294,7 @@ export function verdict({ role, mode, ref, phases, eventName = '', runSplitProce
 
   const lines = ['phase                         result']
   const modePhases = Object.hasOwn(MODE_STATUS, mode)
-    ? [...Object.keys(MODE_STATUS[mode]), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE]
+    ? [...Object.keys(MODE_STATUS[mode]), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE, SPLIT_PROCESS_UPGRADE_PHASE]
     : []
   const shown = [...required, ...modePhases, ...phases.map(phase => phase.name)]
   const seen = new Set()
@@ -319,6 +358,7 @@ function main() {
     ref,
     eventName: valueOf('--event') ?? process.env.GITHUB_EVENT_NAME ?? '',
     runSplitProcess: args.includes('--run-split-process'),
+    splitProcessTestFile: valueOf('--split-process-test-file') ?? '',
     phases,
     release: args.includes('--release'),
     started: valueOf('--started'),

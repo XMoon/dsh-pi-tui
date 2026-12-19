@@ -47,7 +47,7 @@ export function requireSplitResults(report, { project, file, titles = [], platfo
       && test.file === 'test/integration/split-process/core/host-seat.vitest.ts'
       && test.fullName === 'treats a same-birth Linux zombie as dead and never as a signal target'
     const optionalDefaultPort = platform === 'linux' && project === 'split-process-optional'
-      && test.file === 'test/integration/split-process/optional/independent-daemon-control.vitest.ts'
+      && test.file === 'test/integration/split-process/optional/independent-daemon-port.vitest.ts'
       && test.fullName === 'default Host port prefers 3081, falls back while a real blocker holds it, and retries after release'
     if (test.status !== 'skipped' || !(linuxPublicControl || darwinSeat || optionalDefaultPort)) {
       throw new Error(`Unqualified Split case (${test.status}): ${test.file}: ${test.fullName}`)

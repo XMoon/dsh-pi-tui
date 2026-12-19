@@ -1063,9 +1063,7 @@ jobs:
           inputs="$(mktemp -d "$RUNNER_TEMP/split-upgrade-inputs.XXXXXXXX")"
           echo "SPLIT_UPGRADE_INPUTS=$inputs" >> "$GITHUB_ENV"
           build_old() {
-            local role="$1" ref="$2"
-            local tree="$inputs/worktree-$role"
-            git worktree add --detach "$tree" "$ref"
+            local role="$1" tree="$2"
             (
               cd "$tree"
               node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
@@ -1109,16 +1107,32 @@ jobs:
               test "${#tarballs[@]}" = 1
               mv "${tarballs[0]}" "$inputs/$role.tgz"
             )
-            git worktree remove --force "$tree"
             chmod 0444 "$inputs/$role.tgz"
-            digest="$(sha256sum "$inputs/$role.tgz" | cut -d' ' -f1)"
-            echo "$role $ref $digest"
-            echo "$role=$digest" >> "$GITHUB_OUTPUT"
+            sha256sum "$inputs/$role.tgz" | cut -d' ' -f1 > "$inputs/$role.sha256"
           }
           ref="$(git rev-parse HEAD)"
-          build_old compatible "$ref"
-          build_old mixed "$ref"
-          build_old active "$ref"
+          roles=(compatible mixed active)
+          for role in "${roles[@]}"; do
+            git worktree add --detach "$inputs/worktree-$role" "$ref"
+          done
+          pids=()
+          for role in "${roles[@]}"; do
+            build_old "$role" "$inputs/worktree-$role" &
+            pids+=("$!")
+          done
+          build_status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || build_status=1
+          done
+          for role in "${roles[@]}"; do
+            git worktree remove --force "$inputs/worktree-$role"
+          done
+          test "$build_status" = 0
+          for role in "${roles[@]}"; do
+            digest="$(cat "$inputs/$role.sha256")"
+            echo "$role $ref $digest"
+            echo "$role=$digest" >> "$GITHUB_OUTPUT"
+          done
           python3 - "$inputs/active.tgz" "$NEW" <<'PY'
           import sys, tarfile
           with tarfile.open(sys.argv[1]) as old, tarfile.open(sys.argv[2]) as new:
@@ -1244,18 +1258,20 @@ jobs:
           EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
         run: echo "$EXPECTED_SHA256  $SPLIT_VITEST_CANDIDATE_TGZ" | shasum -a 256 -c -
 
-  # The required Release gate uses native project discovery and sharding;
-  # a manual nonempty selector proves only its one discovered file.
+  # The required Release gate uses native project discovery and sharding.
+  # Non-upgrade runtime lanes depend directly on `candidate` (never waiting on
+  # `split-upgrade-inputs`); upgrade lanes run in parallel via
+  # `split-process-upgrade` below once the distinct OLD inputs are ready.
+  # A manual nonempty selector proves only its selected project/file.
   split-process:
     name: Host/Client packed Split (${{ matrix.lane }})
     needs:
       - dsh-context
       - candidate
-      - split-upgrade-inputs
-    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) && ((github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && needs['split-upgrade-inputs'].result == 'skipped') || ((github.event_name != 'workflow_dispatch' || inputs.split_process_test_file == '') && needs['split-upgrade-inputs'].result == 'success')) }}
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process)) }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file == 'core' && '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"}]}' || github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd","os":"ubuntu-latest"},{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true},{"lane":"upgrade-reload","os":"ubuntu-latest","compatible":true,"mixed":true},{"lane":"upgrade-compat","os":"ubuntu-latest","compatible":true},{"lane":"active-upgrade","os":"ubuntu-latest","active":true},{"lane":"launchd","os":"macos-latest","compatible":true},{"lane":"darwin-native","os":"macos-latest"}]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.split_process_test_file == 'core' && '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"}]}' || github.event_name == 'workflow_dispatch' && inputs.split_process_test_file != '' && '{"include":[{"lane":"selected","os":"ubuntu-latest"}]}' || '{"include":[{"lane":"core-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"core-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"core-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"business-1","os":"ubuntu-latest","shard":"1/3"},{"lane":"business-2","os":"ubuntu-latest","shard":"2/3"},{"lane":"business-3","os":"ubuntu-latest","shard":"3/3"},{"lane":"optional","os":"ubuntu-latest"},{"lane":"browser","os":"ubuntu-latest"},{"lane":"systemd-1","os":"ubuntu-latest","shard":"1/2"},{"lane":"systemd-2","os":"ubuntu-latest","shard":"2/2"},{"lane":"darwin-native","os":"macos-latest"}]}') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -1293,7 +1309,7 @@ jobs:
           set -euo pipefail
           command -v lsof
           if ! command -v tmux; then
-            if [[ "$RUNNER_OS" == macOS ]]; then brew install tmux
+            if [[ "$RUNNER_OS" == macOS ]]; then HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux
             else sudo apt-get update && sudo apt-get install -y tmux; fi
           fi
           tmux -V
@@ -1326,6 +1342,124 @@ jobs:
             echo "SPLIT_PROCESS_PLAYWRIGHT_ROOT=$tools"
             echo "SPLIT_PROCESS_PLAYWRIGHT_BROWSERS=$tools/browsers"
           } >> "$GITHUB_ENV"
+      - name: Download the candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: dsh-pi-tui-candidate
+          path: ${{ env.SPLIT_ROOT }}/inputs/new
+      - name: Prove immutable qualification inputs
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+          EXPECTED_TARBALL: ${{ needs.candidate.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=("$SPLIT_ROOT/inputs/new/"xmoon76-dsh-pi-tui-*.tgz)
+          test "${#tarballs[@]}" = 1
+          test "$(basename "${tarballs[0]}")" = "$EXPECTED_TARBALL"
+          echo "$EXPECTED_SHA256  ${tarballs[0]}" | shasum -a 256 -c -
+          chmod 0444 "${tarballs[0]}"
+          echo "SPLIT_VITEST_CANDIDATE_TGZ=${tarballs[0]}" >> "$GITHUB_ENV"
+      - name: Run packed Split qualification
+        run: bash scripts/ci-split-qualification.sh
+      - name: Upload the Split qualification failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: split-process-failure-${{ matrix.lane }}
+          path: ${{ env.SPLIT_ROOT }}/reports/*.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: Re-prove the candidate was not replaced during qualification
+        env:
+          EXPECTED_SHA256: ${{ needs.candidate.outputs.sha256 }}
+        run: echo "$EXPECTED_SHA256  $SPLIT_VITEST_CANDIDATE_TGZ" | shasum -a 256 -c -
+
+  # The upgrade-input consumers of the Release Split gate. Separated from
+  # `split-process` so the 11 non-upgrade lanes start directly after `candidate`
+  # instead of waiting on `split-upgrade-inputs`.
+  split-process-upgrade:
+    name: Host/Client packed Split (${{ matrix.lane }})
+    needs:
+      - dsh-context
+      - candidate
+      - split-upgrade-inputs
+    if: ${{ always() && needs.dsh-context.result == 'success' && needs.candidate.result == 'success' && needs['split-upgrade-inputs'].result == 'success' && needs.dsh-context.outputs.mode == 'npm' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && inputs.run_split_process && inputs.split_process_test_file == '')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: upgrade-systemd
+            os: ubuntu-latest
+            compatible: true
+          - lane: upgrade-reload
+            os: ubuntu-latest
+            compatible: true
+            mixed: true
+          - lane: upgrade-compat
+            os: ubuntu-latest
+            compatible: true
+          - lane: active-upgrade
+            os: ubuntu-latest
+            active: true
+          - lane: launchd
+            os: macos-latest
+            compatible: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
+      SPLIT_LANE: ${{ matrix.lane }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup pnpm and Node.js
+        uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+      - name: Prepare DSH dependency environment
+        run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Allocate private qualification directories
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          root="$(mktemp -d "$HOME/.split.XXXXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root"/{inputs,scenes,cache,reports,tools}
+          {
+            echo "SPLIT_ROOT=$root"
+            echo "SPLIT_VITEST_PNPM_CACHE_ROOT=$root/cache"
+          } >> "$GITHUB_ENV"
+      - name: Install real terminal prerequisites
+        run: |
+          set -euo pipefail
+          command -v lsof
+          if ! command -v tmux; then
+            if [[ "$RUNNER_OS" == macOS ]]; then HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux
+            else sudo apt-get update && sudo apt-get install -y tmux; fi
+          fi
+          tmux -V
+      - name: Resolve the real Darwin DSH anchor
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          pin="$(node -p "require('./package.json').devDependencies['@deepseek-ai/dsh-agent']")"
+          npm install --prefix "$SPLIT_ROOT/tools/dsh" --no-audit --no-fund --loglevel=error "@deepseek-ai/dsh@$pin"
+          anchor="$(node -p "require('node:fs').realpathSync(process.argv[1])" "$SPLIT_ROOT/tools/dsh/node_modules/@deepseek-ai/dsh/package.json")"
+          test "$(node -p 'require(process.argv[1]).version' "$anchor")" = "$pin"
+          export SPLIT_PROCESS_DSH_ANCHOR="$anchor"
+          node --input-type=module -e '
+            import { resolveDshKoffi } from "./src/runtime/native-process/installed-dsh.ts";
+            import { readKernelProcess } from "./src/runtime/native-process/identity.ts";
+            resolveDshKoffi(process.env.SPLIT_PROCESS_DSH_ANCHOR);
+            if (readKernelProcess(process.pid).kind !== "alive") throw Error("NOT_VERIFIED_DARWIN_KERNEL");
+          '
+          echo "SPLIT_PROCESS_DSH_ANCHOR=$anchor" >> "$GITHUB_ENV"
       - name: Download the candidate
         uses: actions/download-artifact@v8
         with:
@@ -1420,6 +1554,7 @@ jobs:
       - fresh-profile
       - split-process-core
       - split-process
+      - split-process-upgrade
       - source-checks
       - client-family-compat
       - compat-smoke
@@ -1460,10 +1595,12 @@ jobs:
         env:
           DSH_MODE: ${{ needs.dsh-context.outputs.mode }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
+          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
+          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-test-file "$SPLIT_PROCESS_TEST_FILE"); fi
           node scripts/ci-verdict.mjs qualify \
             --mode "$DSH_MODE" \
             --ref "$GITHUB_REF" \
@@ -1481,6 +1618,7 @@ jobs:
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
             --phase "split-process-core=${{ needs['split-process-core'].result }}" \
             --phase "split-process=${{ needs['split-process'].result }}" \
+            --phase "split-process-upgrade=${{ needs['split-process-upgrade'].result }}" \
             --phase "source-checks=${{ needs['source-checks'].result }}" \
             --phase "compat-smoke=${{ needs['compat-smoke'].result }}" \
             --phase "official-preset-assembly=${{ needs['official-preset-assembly'].result }}" \
@@ -1546,6 +1684,7 @@ jobs:
       - fresh-profile
       - split-process-core
       - split-process
+      - split-process-upgrade
       - qualified
       - source-checks
       - client-family-compat
@@ -1580,12 +1719,14 @@ jobs:
           STARTED: ${{ needs.dsh-context.outputs.started_epoch }}
           IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
           RUN_SPLIT_PROCESS: ${{ inputs.run_split_process }}
+          SPLIT_PROCESS_TEST_FILE: ${{ inputs.split_process_test_file }}
         run: |
           set -euo pipefail
           RELEASE_ARG=""
           if [ "$IS_RELEASE" = "true" ]; then RELEASE_ARG="--release"; fi
           SPLIT_PROCESS_ARGS=()
           if [ "${RUN_SPLIT_PROCESS:-false}" = "true" ]; then SPLIT_PROCESS_ARGS+=(--run-split-process); fi
+          if [ -n "${SPLIT_PROCESS_TEST_FILE:-}" ]; then SPLIT_PROCESS_ARGS+=(--split-process-test-file "$SPLIT_PROCESS_TEST_FILE"); fi
           echo "effective configuration: ${EFFECTIVE_CONFIG:-<unresolved>}"
           node scripts/ci-verdict.mjs summary \
             --mode "$DSH_MODE" \
@@ -1606,6 +1747,7 @@ jobs:
             --phase "fresh-profile=${{ needs['fresh-profile'].result }}" \
             --phase "split-process-core=${{ needs['split-process-core'].result }}" \
             --phase "split-process=${{ needs['split-process'].result }}" \
+            --phase "split-process-upgrade=${{ needs['split-process-upgrade'].result }}" \
             --phase "source-checks=${{ needs['source-checks'].result }}" \
             --phase "compat-smoke=${{ needs['compat-smoke'].result }}" \
             --phase "official-preset-assembly=${{ needs['official-preset-assembly'].result }}" \

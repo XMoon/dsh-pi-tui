@@ -39,6 +39,14 @@ run_selected() {
   node scripts/ci-split-results.mjs "$SPLIT_ROOT/reports/$label.json" "$project" "$file" "$@"
 }
 
+run_parallel() {
+  local status=0 pid
+  for pid in "$@"; do
+    wait "$pid" || status=1
+  done
+  return "$status"
+}
+
 pair() {
   export SPLIT_VITEST_UPGRADE_OLD_TGZ="$1"
   export SPLIT_VITEST_UPGRADE_NEW_TGZ="$2"
@@ -56,12 +64,12 @@ case "$SPLIT_LANE" in
     ;;
   optional) run_full optional split-process-optional --maxWorkers=2 ;;
   browser) run_full browser split-process-browser ;;
-  systemd)
+  systemd-*)
     # The default-PATH case owns a synthetic HOME, not setup's explicit PNPM_HOME.
     unset PNPM_HOME
     systemctl --user show-environment >/dev/null
     export SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1
-    run_full systemd split-process-systemd
+    run_full "$SPLIT_LANE" split-process-systemd --shard="${SPLIT_SHARD:?}"
     ;;
   upgrade-systemd)
     unset PNPM_HOME
@@ -92,20 +100,30 @@ case "$SPLIT_LANE" in
     run_full active-upgrade split-upgrade "$U/active-profile-host-upgrade.vitest.ts"
     ;;
   darwin-native)
-    run_full darwin-seat-acp split-process-core \
-      "$C/host-seat.vitest.ts" "$C/acp-listener-lifecycle.vitest.ts" "$C/acp-profile-isolation.vitest.ts"
-    run_selected darwin-auth split-process-core "$C/transport-authentication.vitest.ts" \
-      'refuses unsafe or forged Host discovery facts without killing or replacing the live owner'
-    run_selected darwin-native split-process-core "$C/native-client.vitest.ts" \
-      'qualifies the installed Native Client attachment and realm lifecycle'
-    run_full darwin-concurrency split-process-optional "$O/independent-daemon-concurrency.vitest.ts"
+    run_full darwin-seat-acp split-process-core --maxWorkers=2 \
+      "$C/host-seat.vitest.ts" "$C/acp-listener-lifecycle.vitest.ts" "$C/acp-profile-isolation.vitest.ts" &
+    pid_seat=$!
+    (
+      run_selected darwin-auth split-process-core "$C/transport-authentication.vitest.ts" \
+        'refuses unsafe or forged Host discovery facts without killing or replacing the live owner'
+      run_selected darwin-native split-process-core "$C/native-client.vitest.ts" \
+        'qualifies the installed Native Client attachment and realm lifecycle'
+      run_full darwin-concurrency split-process-optional "$O/independent-daemon-concurrency.vitest.ts"
+    ) &
+    pid_aux=$!
+    run_parallel "$pid_seat" "$pid_aux"
     ;;
   launchd)
     launchctl print "gui/$(id -u)" >/dev/null
     export SPLIT_VITEST_LAUNCHD_ISOLATED=1
-    run_full launchd split-process-launchd
-    pair "$COMPATIBLE" "$NEW" default
-    run_full upgrade-launchd split-upgrade-launchd
+    run_full launchd split-process-launchd --maxWorkers=2 --fileParallelism=true &
+    pid_launchd=$!
+    (
+      pair "$COMPATIBLE" "$NEW" default
+      run_full upgrade-launchd split-upgrade-launchd
+    ) &
+    pid_upgrade=$!
+    run_parallel "$pid_launchd" "$pid_upgrade"
     ;;
   selected)
     file="${SPLIT_PROCESS_TEST_FILE:?}"

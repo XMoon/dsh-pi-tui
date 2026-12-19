@@ -33,9 +33,11 @@ import {
   REQUIRED_PHASES,
   SPLIT_PROCESS_CORE_PHASE,
   SPLIT_PROCESS_PHASE,
+  SPLIT_PROCESS_UPGRADE_PHASE,
   SUMMARY_EXTRA_PHASES,
   expectedSplitProcessCoreStatus,
   expectedSplitProcessStatus,
+  expectedSplitProcessUpgradeStatus,
   parsePhases,
   verdict,
 } from '../../scripts/ci-verdict.mjs'
@@ -46,7 +48,7 @@ const PR_REF = 'refs/pull/464/merge'
 const RELEASE_REF = 'refs/tags/v0.5.5'
 
 /** Every required phase at one result, plus the mode-dependent phases. */
-function phasesAt(result, { mode = 'npm', ref = PR_REF, eventName = '', runSplitProcess = false, extra = {} } = {}) {
+function phasesAt(result, { mode = 'npm', ref = PR_REF, eventName = '', runSplitProcess = false, splitProcessTestFile = '', extra = {} } = {}) {
   return [
     ...REQUIRED_PHASES.map(name => ({ name, result })),
     ...(mode === 'npm'
@@ -62,6 +64,7 @@ function phasesAt(result, { mode = 'npm', ref = PR_REF, eventName = '', runSplit
         ]),
     { name: SPLIT_PROCESS_CORE_PHASE, result: expectedSplitProcessCoreStatus(mode, ref, { eventName, runSplitProcess }) },
     { name: SPLIT_PROCESS_PHASE, result: expectedSplitProcessStatus(mode, ref, { eventName, runSplitProcess }) },
+    { name: SPLIT_PROCESS_UPGRADE_PHASE, result: expectedSplitProcessUpgradeStatus(mode, ref, { eventName, runSplitProcess, splitProcessTestFile }) },
     ...Object.entries(extra).map(([name, value]) => ({ name, result: value })),
   ]
 }
@@ -80,6 +83,11 @@ function withSplitProcess(phases, result) {
 /** Set the split-process-core result, or remove it when `result` is `absent`. */
 function withSplitProcessCore(phases, result) {
   return withPhase(phases, SPLIT_PROCESS_CORE_PHASE, result)
+}
+
+/** Set the split-process-upgrade result, or remove it when `result` is `absent`. */
+function withSplitProcessUpgrade(phases, result) {
+  return withPhase(phases, SPLIT_PROCESS_UPGRADE_PHASE, result)
 }
 
 /** Run the verdict CLI. */
@@ -124,7 +132,7 @@ test('Split native results require real selected success and reject unapproved f
   assert.throws(() => requireSplitResults(result([control]), full), /No actual Split test passed/u)
   // The optional lane intentionally skips its shared-port default qualification.
   const optionalProject = 'split-process-optional'
-  const optionalFile = 'test/integration/split-process/optional/independent-daemon-control.vitest.ts'
+  const optionalFile = 'test/integration/split-process/optional/independent-daemon-port.vitest.ts'
   const optionalDefaultPort = ['default Host port prefers 3081, falls back while a real blocker holds it, and retries after release', 'skipped']
   assert.doesNotThrow(() => requireSplitResults(result([passed, optionalDefaultPort], optionalFile), {
     project: optionalProject, platform: 'linux',
@@ -232,6 +240,41 @@ test('workflow_dispatch runs split-process on the selected npm branch only when 
   })
   assert.equal(duplicateCore.ok, false, 'split-process-core and split-process must be mutually exclusive')
   assert.match(duplicateCore.failures.join('\n'), /'split-process-core' is 'success'.*requires 'skipped'/u)
+
+  const missingUpgrade = verdict({
+    role: 'qualify',
+    mode: 'npm',
+    ref: featureRef,
+    eventName: 'workflow_dispatch',
+    runSplitProcess: true,
+    phases: withSplitProcessUpgrade(passingPhases, 'skipped'),
+  })
+  assert.equal(missingUpgrade.ok, false, 'full manual split dispatch must require split-process-upgrade')
+  assert.match(missingUpgrade.failures.join('\n'), /'split-process-upgrade' is 'skipped'.*requires 'success'/u)
+
+  const focusedPhases = phasesAt('success', {
+    ref: featureRef,
+    eventName: 'workflow_dispatch',
+    runSplitProcess: true,
+    splitProcessTestFile: 'core',
+  })
+  const focusedPass = cli([
+    'qualify', '--mode', 'npm', '--ref', featureRef, '--event', 'workflow_dispatch',
+    '--run-split-process', '--split-process-test-file', 'core',
+    ...cliPhases(focusedPhases),
+  ])
+  assert.equal(focusedPass.status, 0, focusedPass.stderr)
+
+  const straySelector = verdict({
+    role: 'qualify',
+    mode: 'npm',
+    ref: featureRef,
+    eventName: 'workflow_dispatch',
+    splitProcessTestFile: 'core',
+    phases: phasesAt('success', { ref: featureRef, eventName: 'workflow_dispatch' }),
+  })
+  assert.equal(straySelector.ok, false, 'a selector without --run-split-process must fail closed')
+  assert.match(straySelector.failures.join('\n'), /requires --run-split-process/u)
 
   const forged = verdict({
     role: 'qualify',
@@ -378,6 +421,17 @@ test('the split-process and split-process-core truth table is mutually exclusive
       phases,
     })
     assert.equal(decision.ok, entry.ok, `${entry.name}: ${decision.failures.join('; ')}`)
+  }
+  // Release tags must require split-process-upgrade as well; skipping or dropping it fails closed.
+  for (const badUpgrade of ['skipped', 'failure', 'cancelled', 'absent']) {
+    const decision = verdict({
+      role: 'qualify',
+      mode: 'npm',
+      ref: RELEASE_REF,
+      phases: withSplitProcessUpgrade(phasesAt('success', { mode: 'npm', ref: RELEASE_REF }), badUpgrade),
+    })
+    assert.equal(decision.ok, false, `release tag upgrade=${badUpgrade} must fail`)
+    assert.match(decision.failures.join('\n'), /split-process-upgrade/u)
   }
 })
 
@@ -604,7 +658,7 @@ function needsOf(job) {
 
 test('the accelerated jobs have exactly one current build and candidate producer', () => {
   const jobs = workflow().jobs
-  for (const name of ['build', 'typecheck', 'product-shard', 'candidate', 'qualify', 'split-process-core', 'split-process', 'qualified']) {
+  for (const name of ['build', 'typecheck', 'product-shard', 'candidate', 'qualify', 'split-process-core', 'split-process', 'split-process-upgrade', 'qualified']) {
     assert.ok(name in jobs, `the accelerated DAG is missing '${name}'`)
   }
   // The distinct OLD inputs are built in their own worktrees and have no
@@ -624,7 +678,7 @@ test('the accelerated jobs have exactly one current build and candidate producer
     assert.match(upload.with.name, /^split-.*-old$/u)
     const consumers = Object.entries(jobs).filter(([, job]) =>
       job.steps.some(step => step.uses === 'actions/download-artifact@v8' && step.with?.name === upload.with.name))
-    assert.deepEqual(consumers.map(([name]) => name), ['split-process'])
+    assert.deepEqual(consumers.map(([name]) => name), ['split-process-upgrade'])
   }
 })
 
@@ -765,7 +819,7 @@ test('every job that can be SKIPPED by mode states the mode it needs', () => {
 
 test('both workflow verdicts receive each required phase from its own job result', () => {
   const jobs = workflow().jobs
-  const core = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE]
+  const core = [...REQUIRED_PHASES, ...Object.keys(MODE_STATUS.npm), SPLIT_PROCESS_CORE_PHASE, SPLIT_PROCESS_PHASE, SPLIT_PROCESS_UPGRADE_PHASE]
   for (const [role, expected] of [
     ['qualify', core],
     ['summary', [...core, ...SUMMARY_EXTRA_PHASES, ...RELEASE_PHASES]],
@@ -874,19 +928,29 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
   assert.match(split.if, /outputs\.mode == 'npm'/u, 'the Split proof is npm-only')
   assert.match(split.if, /always\(\)/u, 'always() must survive the skipped source-pack dependency')
   const inputs = jobs['split-upgrade-inputs']
-  assert.ok(needsOf(split).includes('split-upgrade-inputs'))
+  const splitUpgrade = jobs['split-process-upgrade']
+  assert.ok(splitUpgrade, 'the Release upgrade Split job must exist')
+  assert.deepEqual(needsOf(split), ['dsh-context', 'candidate'],
+    'non-upgrade split-process lanes must start directly after candidate without waiting on split-upgrade-inputs')
+  assert.deepEqual(needsOf(splitUpgrade), ['dsh-context', 'candidate', 'split-upgrade-inputs'],
+    'split-process-upgrade must wait on candidate and split-upgrade-inputs')
   assert.ok(needsOf(inputs).includes('candidate'))
   assert.match(inputs.if, /inputs\.split_process_test_file == ''/u,
     'focused manual qualification must not build historical or stimulus artifacts')
-  assert.match(split.if, /inputs\.split_process_test_file != '' && needs\['split-upgrade-inputs'\]\.result == 'skipped'/u)
-  assert.match(split.if, /inputs\.split_process_test_file == ''\) && needs\['split-upgrade-inputs'\]\.result == 'success'/u,
-    'full qualification must not start if the required pair producer did not succeed')
+  assert.match(splitUpgrade.if, /needs\['split-upgrade-inputs'\]\.result == 'success'/u,
+    'upgrade qualification must not start if the required pair producer did not succeed')
+  assert.match(splitUpgrade.if, /inputs\.split_process_test_file == ''/u,
+    'focused manual selectors must skip split-process-upgrade')
   assert.ok(needsOf(jobs.qualified).includes('split-process-core'))
   assert.ok(needsOf(jobs.summary).includes('split-process-core'))
   assert.ok(needsOf(jobs.qualified).includes('split-process'))
   assert.ok(needsOf(jobs.summary).includes('split-process'))
+  assert.ok(needsOf(jobs.qualified).includes('split-process-upgrade'))
+  assert.ok(needsOf(jobs.summary).includes('split-process-upgrade'))
   assert.equal(split.strategy['fail-fast'], false)
   assert.notEqual(split['continue-on-error'], true)
+  assert.equal(splitUpgrade.strategy['fail-fast'], false)
+  assert.notEqual(splitUpgrade['continue-on-error'], true)
 
   const splitCore = jobs['split-process-core']
   assert.ok(splitCore, 'ordinary npm Split Core job must exist')
@@ -920,21 +984,27 @@ test('the accelerated DAG keeps Split tag-required and offers an explicit branch
     assert.match(matrixExpr, new RegExp(`\\{"lane":"${lane}","os":"ubuntu-latest","shard":"${shard.replace('/', '\\/')}"\\}`, 'u'),
       `Release matrix must include ${lane}`)
   }
-  assert.match(matrixExpr, /\{"lane":"systemd","os":"ubuntu-latest"\}/u,
-    'Linux systemd lane must not request upgrade inputs')
-  assert.match(matrixExpr, /\{"lane":"upgrade-systemd","os":"ubuntu-latest","compatible":true\}/u,
-    'Linux upgrade-systemd must run in its own parallel job with compatible OLD')
-  assert.match(matrixExpr, /\{"lane":"upgrade-reload","os":"ubuntu-latest","compatible":true,"mixed":true\}/u,
-    'Linux upgrade-reload must run in its own parallel job with compatible and mixed OLD')
-  assert.match(matrixExpr, /\{"lane":"upgrade-compat","os":"ubuntu-latest","compatible":true\}/u,
-    'Linux upgrade-compat must run in its own parallel job with compatible OLD')
-  assert.match(matrixExpr, /\{"lane":"launchd","os":"macos-latest","compatible":true\}/u,
-    'macOS Release matrix must keep launchd with compatible OLD')
+  for (const [lane, shard] of [['systemd-1', '1/2'], ['systemd-2', '2/2']]) {
+    assert.match(matrixExpr, new RegExp(`\\{"lane":"${lane}","os":"ubuntu-latest","shard":"${shard.replace('/', '\\/')}"\\}`, 'u'),
+      `Linux systemd must run across 2 parallel shards (${lane}) without upgrade inputs`)
+  }
   assert.match(matrixExpr, /\{"lane":"darwin-native","os":"macos-latest"\}/u,
     'macOS Release matrix must consolidate exclusive OS boundaries into darwin-native without compatible OLD')
   for (const retired of ['darwin-business', 'darwin-optional', 'darwin-browser', 'darwin-cross']) {
     assert.equal(matrixExpr.includes(`"lane":"${retired}"`), false,
       `retired macOS lane ${retired} must not remain in the Release matrix`)
+  }
+  assert.deepEqual(splitUpgrade.strategy.matrix.include, [
+    { lane: 'upgrade-systemd', os: 'ubuntu-latest', compatible: true },
+    { lane: 'upgrade-reload', os: 'ubuntu-latest', compatible: true, mixed: true },
+    { lane: 'upgrade-compat', os: 'ubuntu-latest', compatible: true },
+    { lane: 'active-upgrade', os: 'ubuntu-latest', active: true },
+    { lane: 'launchd', os: 'macos-latest', compatible: true },
+  ], 'split-process-upgrade must own exactly the 5 upgrade-input Release lanes')
+  for (const [jobName, job] of [['split-process', split], ['split-process-upgrade', splitUpgrade]]) {
+    const tmuxStep = job.steps.find(step => step.name === 'Install real terminal prerequisites')
+    assert.match(String(tmuxStep?.run), /HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux/u,
+      `${jobName} must suppress Homebrew auto-update and cleanup during macOS tmux install`)
   }
   const playwrightStep = split.steps.find(step => step.name === 'Install isolated Playwright Chromium qualification tools')
   assert.ok(playwrightStep, 'Playwright install step must exist on split-process')

@@ -269,11 +269,11 @@ install in a fresh isolated Profile must prove the public Daemon surface.
 The `pi2dsh` ecosystem check is nonblocking, not a release-qualification
 substitute. Ordinary npm-mode runs (including pull requests and branch pushes)
 run the 3-shard `split-process-core` gate on Ubuntu against the exact candidate
-without building upgrade pairs. The full packed Split qualification (the
-`split-process` matrix's applicable native Vitest projects, parallel Linux
-systemd/upgrade lanes, and the streamlined macOS `launchd` + `darwin-native`
-lanes) is required for tag publication and is mutually exclusive with
-`split-process-core`. To exercise that exact Release gate against a branch's
+without building upgrade pairs. The full packed Split qualification (`split-process`
+for candidate-only runtime lanes plus `split-process-upgrade` for upgrade-pair
+lanes, spanning parallel Linux systemd/upgrade shards and the streamlined macOS
+`launchd` + `darwin-native` lanes) is required for tag publication and is mutually
+exclusive with `split-process-core`. To exercise that exact Release gate against a branch's
 current candidate before tagging, use GitHub Actions **Run workflow** on an
 npm-mode remote branch and enable **Run packed Host/Client Split qualification
 on this npm-mode branch**, leaving `split_process_test_file` empty. Setting
