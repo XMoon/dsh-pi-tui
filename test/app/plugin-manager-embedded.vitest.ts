@@ -1915,6 +1915,10 @@ test('the rail preview on the PRODUCTION page: Enter, Right and Tab only transfe
       assert.equal(harness.snapshotCalls(), 1, `${columns}: the preview reads the inventory once`)
       assert.equal(bar(harness).includes('Enter details'), false,
         `${columns}: the rail owns the bar, not the plugin list`)
+      await harness.waitForViewport(
+        frame => /@vendor\/foo|TUI & Extensions/u.test(frame),
+        { message: `${columns}: the preview list did not settle` },
+      )
       assert.match(harness.view(), /@vendor\/foo|TUI & Extensions/u, `${columns}: the real list is painted`)
       const readsBeforeKey = harness.snapshotCalls()
 
