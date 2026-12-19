@@ -421,6 +421,9 @@ export interface TuiCommandRunner {  ctx: Context
    * the title batches, the context measurement and the export read go
    * through the port, never ctx directly. */
   readonly sessionReader: SessionReader
+  /** The optional Host Schedule port used by the Session list's idle-row
+   *  schedule mark. Absent keeps the mark empty without a fallback store. */
+  readonly schedule?: import('./runtime/schedule-port.ts').SchedulePort
   /**
    * The official committed-Session Markdown READ port (Session Workspace PR2).
    * The PiTUI Session Workspace Reader is its second read-only consumer; the

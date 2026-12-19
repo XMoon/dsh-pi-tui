@@ -284,6 +284,7 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly backend: {
     readonly kind: BackendKind
     readonly sessionReader: TuiCommandRunner['sessionReader']
+    readonly schedule?: TuiCommandRunner['schedule']
     /** Session Workspace PR2: the SAME official committed-Markdown read port
      *  `/transcript` uses, forwarded unchanged for the read-only Reader. */
     readonly sessionMarkdown: TuiCommandRunner['sessionMarkdown']
@@ -1409,6 +1410,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // the title batches, the context measurement and the export read go
       // through the port, never ctx directly.
       sessionReader: deps.backend.sessionReader,
+      ...(deps.backend.schedule === undefined ? {} : { schedule: deps.backend.schedule }),
       sessionMarkdown: deps.backend.sessionMarkdown,
       sessionWorkspaceFacts: deps.backend.sessionWorkspaceFacts,
       ...(deps.backend.sessionBrowserStatus === undefined

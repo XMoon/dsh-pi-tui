@@ -15,6 +15,7 @@
 
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { SessionScope } from '../session/scope.ts'
+import type { SubmissionComposerPort } from '../submission/composer-port.ts'
 import type { SessionSwitchOutcome } from '../session/runtime.ts'
 import type { SchedulePort } from '../../runtime/schedule-port.ts'
 import type { SessionReader } from '../../runtime/session-reader-port.ts'
@@ -32,6 +33,8 @@ export interface ScheduleWorkspaceOpenDeps {
   readonly runOwned: ScheduleOwnedRunner
   /** Capture the current Session scope synchronously before any roster read. */
   readonly captureSessionSwitch: () => (sessionId: string) => Promise<SessionSwitchOutcome>
+  /** Prefill the live main composer AFTER the `/schedule` lease is released. */
+  readonly prefillComposer?: (prompt: string) => void
 }
 
 /** The one captured-scope switch closure used by the Schedule composition. */
@@ -57,6 +60,7 @@ export function openScheduleWorkspace(deps: ScheduleWorkspaceOpenDeps): CommandR
   const app = deps.app()
   if (app === undefined) return { kind: 'error', text: RENDERER_UNAVAILABLE }
   let handle: ReturnType<TuiApp['openScheduleWorkspace']> | undefined
+  let closed = false
   const controller = new ScheduleWorkspaceController({
     port: deps.port,
     sessionReader: deps.sessionReader,
@@ -71,7 +75,16 @@ export function openScheduleWorkspace(deps: ScheduleWorkspaceOpenDeps): CommandR
       // The lease is gone for ANY reason (user Esc, blocking owner, session
       // switch, app teardown): the controller stops publishing and drops its
       // subscriptions. A dispatched Host write is never cancelled here.
-      onClose: () => { controller.dispose() },
+      onClose: () => {
+        closed = true
+        controller.dispose()
+      },
+      onUseRecommendation: (prompt) => {
+        if (closed || handle === undefined) return
+        handle.close()
+        if (!closed) return
+        deps.prefillComposer?.(prompt)
+      },
     })
     handle = openedHandle
     // The subscription is owned by this open; `controller.dispose()` (from the
@@ -87,4 +100,14 @@ export function openScheduleWorkspace(deps: ScheduleWorkspaceOpenDeps): CommandR
   // read starts only now.
   controller.open()
   return { kind: 'success' }
+}
+
+/** Append a recommendation prompt to the live main composer draft without
+ *  silently overwriting text the user has not sent yet. */
+export function prefillScheduleComposer(
+  composer: Pick<SubmissionComposerPort, 'getDraft' | 'setEditorText' | 'mainDraft'>,
+  prompt: string,
+): void {
+  const existing = composer.mainDraft?.() ?? composer.getDraft()
+  composer.setEditorText(existing.trim() === '' ? prompt : `${existing}\n\n${prompt}`)
 }

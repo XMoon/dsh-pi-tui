@@ -55,7 +55,7 @@ import { type PiTuiExtensionService } from '../extensions.ts'
 import { type TuiCommandRunner } from '../commands.ts'
 import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
 import { runDetached, runOwned } from '../runtime/process/tasks.ts'
-import { captureScheduleSessionSwitch, openScheduleWorkspace } from './schedule/runtime.ts'
+import { captureScheduleSessionSwitch, openScheduleWorkspace, prefillScheduleComposer } from './schedule/runtime.ts'
 import { observeAutoResumeNotices } from './auto-resume-notice.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter, type ProgramResumeReporter } from '../client/program-resume/reporter.ts'
@@ -2513,6 +2513,7 @@ export function applyRunnerWithRuntime(
             () => sessionScope.capture(),
             (sessionId, scope) => sessionRuntime.switchSessionOutcome(sessionId, scope),
           ),
+          prefillComposer: (prompt) => { prefillScheduleComposer(surface.composer, prompt) },
         }),
         // Image UX PR3-B: the LIVE composer of the mounted renderer. Command
         // registration runs AFTER the mount, so this getter (never an eagerly
@@ -2560,6 +2561,7 @@ export function applyRunnerWithRuntime(
       backend: {
         kind: selectedRuntime.kind,
         sessionReader: backend.sessionReader,
+        schedule: backend.schedule,
         // Session Workspace PR2: the SAME selected backend's official
         // committed-Markdown read port `/transcript` already consumes. The
         // read-only Reader never wraps, caches or re-formats it here.

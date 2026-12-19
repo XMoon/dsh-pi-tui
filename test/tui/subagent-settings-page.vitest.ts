@@ -29,7 +29,9 @@ const LEFT = '\x1b[D'
 const HOME = '\x1b[H'
 const END = '\x1b[F'
 const DOWN = '\x1b[B'
-const strip = (text: string): string => text.replace(/\x1b\[[0-9;]*m/gu, '')
+const strip = (text: string): string => text
+  .replace(/\x1b_pi:[a-z/]*\x07/gu, '')
+  .replace(/\x1b\[[0-9;]*m/gu, '')
 
 function directory(): ModelDirectoryDto {
   return {
@@ -197,6 +199,9 @@ function rig(options: RigOptions = {}) {
 
 function mouse(type: 'press' | 'click', x: number, y: number, width: number, height: number): TuiMouseEvent {
   return { type, button: 'left', x, y, screenX: x, screenY: y, width, height, shift: false, alt: false, ctrl: false }
+}
+function wheel(x: number, y: number, width: number, height: number, delta: number): TuiMouseEvent {
+  return { type: 'wheel', button: 'none', x, y, screenX: x, screenY: y, width, height, shift: false, alt: false, ctrl: false, wheelDelta: delta }
 }
 
 function rowIndex(frame: readonly string[], predicate: (line: string) => boolean): number {
@@ -421,7 +426,7 @@ test('an explicit Toggle stages Enabled while a row click never toggles; an On+e
   assert.equal(h.writes.length, 0)
 })
 
-test('the directory keeps exact provider+model identity and toggles only through its explicit action', async () => {
+test('the directory keeps exact provider+model identity and toggles with Enter, Space and the selected row', async () => {
   const h = await started({
     directoryValue: {
       default: { provider: 'p1', model: 'm1' },
@@ -440,32 +445,46 @@ test('the directory keeps exact provider+model identity and toggles only through
   await h.drainTasks()
   let frame = page.render(80)
   let plain = strip(frame.join('\n'))
+  assert.match(plain, /Search: Filter models…/u)
   assert.match(plain, /Provider One/u)
   assert.match(plain, /Provider Two/u)
-  assert.match(plain, /> Model One/u, 'the first allowed/available route is selected')
-  assert.match(barLine(frame), /Add route \[Enter\]/u)
+  assert.match(plain, /> \[ \] Model One/u, 'the first available route is selected')
+  assert.match(plain, /0 allowed/u)
+  assert.match(barLine(frame), /Toggle \[Enter\]/u)
   assert.ok(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'))
 
-  // A row click only selects: the same model id under another provider keeps
-  // its own full identity and does not inherit the other row's state.
+  // First click on an unselected row only highlights it; the same model id
+  // under another provider keeps its own full identity.
   const sharedRow = rowIndex(frame, line => line.includes('Shared Model'))
   assert.notEqual(sharedRow, -1)
   clickRow(page, frame, sharedRow, 80, 'Shared Model')
   frame = page.render(80)
   plain = strip(frame.join('\n'))
-  assert.match(plain, /> Shared Model/u)
-  assert.match(plain, /p2 \/ m1/u)
-  assert.match(plain, /Add route \[Enter\]/u)
-  assert.deepEqual(controller.snapshot().allowedModels, [], 'a row click never toggles the route')
+  assert.match(plain, /> \[ \] Shared Model/u)
+  assert.match(plain, /p2 \/ m1\s+·\s+0 allowed/u)
+  assert.match(barLine(frame), /Toggle \[Enter\]/u)
+  assert.deepEqual(controller.snapshot().allowedModels, [], 'an unselected row click only highlights')
 
-  activateBar(page, 'bar:route-toggle')
+  // Clicking the already-highlighted row toggles its checkbox.
+  clickRow(page, frame, sharedRow, 80, 'Shared Model')
   frame = page.render(80)
   assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p2', model: 'm1' }])
-  assert.equal(writes.length, 0, 'Add route stages only')
-  assert.match(strip(frame.join('\n')), /\[allowed\]/u)
+  assert.equal(writes.length, 0, 'Toggling stages only')
+  assert.match(strip(frame.join('\n')), /> \[x\] Shared Model/u)
+  assert.match(strip(frame.join('\n')), /1 allowed/u, 'the detail bar reports the staged count')
 
-  // Last route + candidate Enabled On refuses the remove action in the page;
-  // the controller remains the final validator.
+  // Empty-query Space and Enter both toggle the highlighted row in place.
+  page.handleInput(' ')
+  frame = page.render(80)
+  assert.deepEqual(controller.snapshot().allowedModels, [])
+  assert.match(strip(frame.join('\n')), /> \[ \] Shared Model/u)
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p2', model: 'm1' }])
+  assert.match(strip(frame.join('\n')), /> \[x\] Shared Model/u)
+
+  // Last route + staged Enabled On refuses removal in the page and explains
+  // why in the fixed detail bar; the controller remains the final validator.
   page.handleInput(ESC)
   selectField(page, 'Enabled')
   page.handleInput(ENTER)
@@ -475,10 +494,9 @@ test('the directory keeps exact provider+model identity and toggles only through
   await h.drainTasks()
   frame = page.render(80)
   plain = strip(frame.join('\n'))
-  assert.match(plain, /> Shared Model/u)
+  assert.match(plain, /> \[x\] Shared Model/u)
   assert.match(plain, /Disable model selection before removing the last route\./u)
-  assert.doesNotMatch(barLine(frame), /route \[Enter\]/u)
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'), false)
+  assert.match(barLine(frame), /Toggle \[Enter\]/u)
   page.handleInput(ENTER)
   assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p2', model: 'm1' }], 'a blocked remove stages nothing')
 
@@ -491,15 +509,17 @@ test('the directory keeps exact provider+model identity and toggles only through
   page.handleInput(ENTER)
   await h.drainTasks()
   frame = page.render(80)
-  assert.match(barLine(frame), /Remove route \[Enter\]/u)
+  assert.match(strip(frame.join('\n')), /> \[x\] Shared Model/u)
   activateBar(page, 'bar:route-toggle')
   frame = page.render(80)
   assert.deepEqual(controller.snapshot().allowedModels, [])
+  assert.match(strip(frame.join('\n')), /> \[ \] Shared Model/u)
+  assert.match(strip(frame.join('\n')), /0 allowed/u)
   assert.equal(controller.snapshot().issues.allowedModels, undefined, 'Off + empty routes is a legal draft')
   assert.equal(writes.length, 0)
 })
 
-test('directory search, no-match and return preserve the query and the selected route', async () => {
+test('immediate directory search filters live, Esc clears then returns, and re-entry starts fresh', async () => {
   const h = await started({
     directoryValue: {
       default: { provider: 'p', model: 'm' },
@@ -514,23 +534,32 @@ test('directory search, no-match and return preserve the query and the selected 
   page.handleInput(ENTER)
   await h.drainTasks()
   page.render(80)
-  page.handleInput('/')
   page.handleInput('other')
   let frame = page.render(80)
   assert.match(strip(frame.join('\n')), /Search: other/u)
   assert.match(strip(frame.join('\n')), /Other N/u)
   assert.doesNotMatch(strip(frame.join('\n')), /Model M/u)
+  assert.match(barLine(frame), /Clear \[Esc\]/u)
+  // Arrow and Tab navigation keep working while the search input is focused.
   page.handleInput(TAB)
   frame = page.render(80)
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+other/u, 'Done/Tab keeps the query in the directory')
+  assert.match(strip(frame.join('\n')), /Search: other/u, 'Tab moves the list without leaving search')
+  assert.match(strip(frame.join('\n')), /> \[ \] Other N/u)
+  // First Esc clears a non-empty query and stays in the directory.
+  page.handleInput(ESC)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u)
+  assert.match(strip(frame.join('\n')), /Model M/u)
+  assert.match(strip(frame.join('\n')), /Other N/u)
+  assert.match(barLine(frame), /Back \[Esc\]/u)
+  // Second Esc returns to browse with the selected field.
   page.handleInput(ESC)
   frame = page.render(80)
   assert.match(strip(frame.join('\n')), /> Allowed models/u, 'Back returns to the selected group field')
   page.handleInput(ENTER)
   await h.drainTasks()
   frame = page.render(80)
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+other/u, 're-entering the directory keeps the query')
-  page.handleInput('/')
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u, 're-entering the directory resets the query')
   page.handleInput('\x15')
   page.handleInput('zzz')
   frame = page.render(80)
@@ -558,7 +587,6 @@ test('directory search uses official fuzzy identity keys and rejects non-word-st
   page.handleInput(ENTER)
   await h.drainTasks()
   const reads = h.directoryReadCount()
-  page.handleInput('/')
   page.handleInput('mdl')
   let frame = page.render(80)
   let plain = strip(frame.join('\n'))
@@ -579,6 +607,83 @@ test('directory search uses official fuzzy identity keys and rejects non-word-st
   frame = page.render(80)
   assert.match(strip(frame.join('\n')), /Model M/u, 'clearing restores the original directory order')
   assert.equal(h.directoryReadCount(), reads, 'searching never re-reads the Host directory')
+})
+
+test('directory search supports cursor, word-delete and line-delete editing keys', async () => {
+  const h = await started({
+    directoryValue: {
+      default: { provider: 'p', model: 'm' },
+      routableProviders: ['p'],
+      groups: [{ id: 'p', name: 'Provider P', models: [
+        { id: 'm', name: 'Model M' },
+        { id: 'n', name: 'Other N' },
+      ] }],
+      failures: [],
+    },
+  })
+  const { page } = h
+  page.focused = true
+  selectField(page, 'Allowed models')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  page.render(80)
+  page.handleInput('other')
+  page.handleInput('\x01') // Ctrl+A moves to the start of the query.
+  page.handleInput('x')
+  let frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: xother/u)
+  page.handleInput('\x05') // Ctrl+E moves back to the end.
+  page.handleInput('y')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: xothery/u)
+  page.handleInput('\x17') // Ctrl+W deletes the previous word.
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u)
+  page.handleInput('abc')
+  page.handleInput(LEFT)
+  page.handleInput('\x7f')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: ac/u)
+  page.handleInput('\x1b[3~')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: a/u)
+  page.handleInput('\x15') // Ctrl+U deletes to the start of the line.
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u)
+  assert.equal(h.directoryReadCount(), 1, 'search editing never re-reads the catalog')
+})
+
+test('directory pointer journey highlights an unselected row then activates the highlighted one', async () => {
+  const h = await started({
+    inheritedDefaultModel: { provider: 'base', model: 'base-model' },
+    directoryValue: {
+      default: { provider: 'base', model: 'base-model' },
+      routableProviders: ['p'],
+      groups: [{ id: 'p', name: 'Provider P', models: [
+        { id: 'm1', name: 'Model One' },
+        { id: 'm2', name: 'Model Two' },
+      ] }],
+      failures: [],
+    },
+  })
+  const { page, controller } = h
+  page.focused = true
+  selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  let frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Same as parent agent/u)
+  const second = rowIndex(frame, line => line.includes('Model Two'))
+  assert.notEqual(second, -1)
+  clickRow(page, frame, second, 80, 'Model Two')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Model Two/u)
+  assert.doesNotMatch(strip(frame.join('\n')), /> Model Two \[selected\]/u)
+  assert.equal(controller.snapshot().defaultModel, undefined, 'the first click only moves the highlight')
+  clickRow(page, frame, second, 80, 'Model Two')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Default model\s+p \/ m2/u)
+  assert.deepEqual(controller.snapshot().defaultModel, { provider: 'p', model: 'm2' })
 })
 
 test('directory search keeps provider/saved group headers unique and ranks within each group', async () => {
@@ -607,7 +712,6 @@ test('directory search keeps provider/saved group headers unique and ranks withi
   page.handleInput(ENTER)
   await h.drainTasks()
   const reads = h.directoryReadCount()
-  page.handleInput('/')
   page.handleInput('comp')
   const lines = strip(page.render(80).join('\n')).split('\n')
   const indexOf = (needle: string): number => lines.findIndex(line => line.includes(needle))
@@ -646,10 +750,12 @@ test('a failed directory keeps saved routes visible and removable and never clai
   assert.match(plain, /Saved route; the model directory is unavailable\./u)
   assert.match(plain, /Unavailable: Model directory: directory offline/u)
   assert.doesNotMatch(plain, /not listed in the current directory/u, 'a failed catalog never claims absence')
-  assert.match(barLine(frame), /Remove route \[Enter\]/u)
+  assert.match(plain, /> \[x\] saved-model/u)
+  assert.match(barLine(frame), /Toggle \[Enter\]/u)
   activateBar(page, 'bar:route-toggle')
   frame = page.render(80)
   assert.deepEqual(controller.snapshot().allowedModels, [])
+  assert.doesNotMatch(strip(frame.join('\n')), /saved-model/u)
   assert.equal(h.writes.length, 0)
 })
 
@@ -810,7 +916,7 @@ test('a pointer press released on another target or a newer authority dispatches
   assert.equal(controller.snapshot().dirty, false)
 })
 
-test('CJK directory rows stay cell-accurate and toggle only by their painted route identity', async () => {
+test('CJK directory rows stay cell-accurate and toggle their painted route identity', async () => {
   const h = await started({
     directoryValue: {
       default: { provider: '提供者', model: '模型甲' },
@@ -834,9 +940,11 @@ test('CJK directory rows stay cell-accurate and toggle only by their painted rou
   assert.notEqual(routeRow, -1)
   clickRow(page, frame, routeRow, 44, '模型甲')
   frame = page.render(44)
-  assert.deepEqual(controller.snapshot().allowedModels, [], 'a row click never toggles')
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: '提供者', model: '模型甲' }],
+    'a click on the highlighted row toggles it')
+  assert.match(strip(frame.join('\n')), /> \[x\] 模型甲/u)
   activateBar(page, 'bar:route-toggle')
-  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: '提供者', model: '模型甲' }])
+  assert.deepEqual(controller.snapshot().allowedModels, [])
 })
 
 
@@ -950,14 +1058,21 @@ test('a width-only repaint revokes a press even at identical cells, and a fresh 
   assert.match(strip(page.render(100).join('\n')), /> Parallelism/u)
 })
 
-test('a directory action is withheld until the complete selected route identity is readable', async () => {
+test('directory rows use full width, keep stable single-line geometry and never swallow Enter at short heights', async () => {
   const provider = 'provider-with-a-very-long-identity'
-  const model = 'model-with-a-very-long-identity'
+  const longName = 'Very long model display name that deliberately exceeds sixty four columns for full width layout'
+  const models = [
+    { id: 'm1', name: longName },
+    { id: 'm2', name: 'Model Two' },
+    { id: 'm3', name: 'Model Three' },
+    { id: 'm4', name: 'Model Four' },
+    { id: 'm5', name: 'Model Five' },
+  ]
   const h = await started({
     directoryValue: {
-      default: { provider, model },
+      default: { provider, model: 'm1' },
       routableProviders: [provider],
-      groups: [{ id: provider, name: 'Long Provider', models: [{ id: model, name: 'Long Model' }] }],
+      groups: [{ id: provider, name: 'Long Provider', models }],
       failures: [],
     },
   })
@@ -966,19 +1081,59 @@ test('a directory action is withheld until the complete selected route identity 
   selectField(page, 'Allowed models')
   page.handleInput(ENTER)
   await h.drainTasks()
-  page.setMaxRows(4) // 3 body rows: the complete route detail cannot fit
-  let frame = page.render(44)
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'), false)
-  assert.doesNotMatch(strip(frame.join('\n')), /Add route \[Enter\]/u, 'the unreadable action text is withdrawn too')
-  page.handleInput(ENTER)
-  assert.deepEqual(controller.snapshot().allowedModels, [], 'Enter cannot toggle an unreadable route')
+  page.setMaxRows(12)
+  const before = page.render(120)
+  const beforePlain = strip(before.join('\n'))
+  assert.match(beforePlain, new RegExp(`> \\[ \\] ${longName}`, 'u'), '120 columns are not clamped to 64')
+  const rowLines = (frame: readonly string[]): readonly number[] =>
+    ['Model Two', 'Model Three', 'Model Four'].map(name => frame.findIndex(line => strip(line).includes(name)))
+  const anchored = rowLines(before)
+  assert.ok(anchored.every(index => index > 0))
+  page.handleInput(DOWN)
+  const after = page.render(120)
+  assert.equal(after.length, before.length, 'moving the highlight never changes row count')
+  assert.deepEqual(rowLines(after), anchored, 'moving the highlight never reflows the fixed single-line rows')
+  assert.match(strip(after[anchored[0]!]!), /> \[ \] Model Two/u)
+  assert.match(strip(after.join('\n')), new RegExp(`${provider} / m2\\s+·\\s+0 allowed`, 'u'),
+    'the fixed detail bar follows the highlight')
+  assert.equal(strip(after.at(-2) ?? '').trim(), 'Space/Enter toggle')
 
-  page.setMaxRows(6) // 5 body rows: the complete selected detail fits
+  page.setMaxRows(8)
+  let frame = page.render(44)
+  assert.equal(frame.length, 8)
+  assert.ok(frame.every(line => visibleWidth(line) <= 44), 'the short 8-row grant stays within 44 columns')
+  assert.match(strip(frame.join('\n')), /Search:/u)
+  assert.match(strip(frame.at(-2) ?? '').trim(), /^Space\/Enter toggle$/u)
+
+  // bodyRows 5 compresses the detail to one line; bodyRows 3 hides it.
+  page.setMaxRows(6)
   frame = page.render(44)
-  assert.match(strip(frame.join('\n')), new RegExp(`${provider} /\\s+${model}`, 'u'))
-  assert.ok(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'), 'the complete identity admits the action')
-  activateBar(page, 'bar:route-toggle')
-  assert.deepEqual(controller.snapshot().allowedModels, [{ provider, model }])
+  assert.ok(frame.every(line => visibleWidth(line) <= 44))
+  assert.match(strip(frame.at(-2) ?? ''), new RegExp(`${provider} / m2`, 'u'))
+  assert.doesNotMatch(strip(frame.join('\n')), /Space\/Enter toggle/u)
+  page.setMaxRows(4)
+  frame = page.render(44)
+  assert.ok(frame.every(line => visibleWidth(line) <= 44))
+  assert.doesNotMatch(strip(frame.join('\n')), new RegExp(`${provider} / m2`, 'u'))
+  assert.match(strip(frame.at(-1) ?? ''), /Toggle \[Enter\]/u)
+  page.handleInput(ENTER)
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider, model: 'm2' }],
+    'Enter toggles the highlighted row even when the detail bar is hidden')
+
+  // bodyRows 2 hides the search row too, but the list and its actions remain usable.
+  page.setMaxRows(3)
+  frame = page.render(44)
+  assert.ok(frame.every(line => visibleWidth(line) <= 44))
+  assert.doesNotMatch(strip(frame.join('\n')), /Search:|Search: /u)
+  assert.match(strip(frame.at(-1) ?? ''), /Toggle \[Enter\]/u)
+  page.handleInput(END)
+  frame = page.render(44)
+  assert.match(strip(frame.join('\n')), /> \[ \] Model Five/u)
+  page.handleInput(ENTER)
+  assert.deepEqual(controller.snapshot().allowedModels, [
+    { provider, model: 'm2' },
+    { provider, model: 'm5' },
+  ])
   assert.equal(writes.length, 0)
 })
 
@@ -2978,7 +3133,7 @@ test('a stale formerly Saved section paints Last-known, never a current Saved', 
   h.page.dispose()
 })
 
-test('directory search suppresses route targets/actions and Done republishes them', async () => {
+test('immediate directory search filters live while Enter still toggles the highlighted route', async () => {
   const h = await started({
     directoryValue: {
       default: { provider: 'p', model: 'm' },
@@ -2993,23 +3148,31 @@ test('directory search suppresses route targets/actions and Done republishes the
   page.handleInput(ENTER)
   await h.drainTasks()
   page.render(80)
-  page.handleInput('/')
   page.handleInput('other')
   let frame = page.render(80)
   assert.match(strip(frame.join('\n')), /Search: other/u)
-  assert.equal(barLine(frame).replace(/\s+$/u, ''), 'Done [Enter] · Back [Esc]')
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'), false)
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:refresh'), false)
-  assert.doesNotMatch(strip(frame.join('\n')), /Add route \[Enter\]|Remove route \[Enter\]/u)
-  const otherRow = rowIndex(frame, line => line.includes('Other N'))
-  assert.ok(otherRow >= 0)
-  assert.notEqual(page.handleMouse(mouse('press', 2, otherRow, 80, frame.length))?.handled, true,
-    'a filtered search row is not a route hit target')
-  assert.equal(controller.snapshot().allowedModels.length, 0)
+  assert.match(strip(frame.join('\n')), /> \[ \] Other N/u)
+  assert.doesNotMatch(strip(frame.join('\n')), /Model M/u)
+  assert.match(barLine(frame), /Toggle \[Enter\].*Clear \[Esc\]/u)
+  assert.ok(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'))
   page.handleInput(ENTER)
   frame = page.render(80)
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+other/u)
-  assert.match(barLine(frame), /Add route \[Enter\]/u, 'Done republishes the route action on a fresh frame')
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p', model: 'n' }],
+    'Enter toggles the highlighted filtered route')
+  assert.match(strip(frame.join('\n')), /> \[x\] Other N/u)
+  // With a non-empty query, Space edits the search rather than toggling.
+  page.handleInput(' ')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: other\s/u)
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p', model: 'n' }])
+  // Esc clears the query and leaves the still-filtered route operable.
+  page.handleInput(ESC)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u)
+  assert.match(barLine(frame), /Back \[Esc\]/u)
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.deepEqual(controller.snapshot().allowedModels, [])
   assert.equal(controller.snapshot().allowedModels.length, 0)
   h.page.dispose()
 })
@@ -3030,8 +3193,14 @@ test('a clean directory refresh invalidates the old read and never publishes its
   page.handleInput(ENTER)
   await h.directoryStarted()
   page.render(80)
-  assert.match(barLine(page.render(80)), /Refresh/u)
+  assert.match(barLine(page.render(80)), /Refresh \[Ctrl\+R\]/u)
+  // Plain `r` belongs to the live search and never refreshes the directory.
   page.handleInput('r')
+  assert.match(strip(page.render(80).join('\n')), /Search: r/u)
+  assert.equal(h.directoryReadCount(), 1, 'typing r does not re-read the directory')
+  page.handleInput('\x15')
+  page.render(80)
+  page.handleInput('\x12')
   await h.releaseDirectory() // release the aborted first read; it must never publish
   await h.drainTasks()
   page.render(80) // start the post-refresh current request (held)
@@ -3047,7 +3216,7 @@ test('a clean directory refresh invalidates the old read and never publishes its
   h.page.dispose()
 })
 
-test('a dirty directory refresh keeps its state on Keep and re-reads once on the accepted path', async () => {
+test('a dirty directory refresh keeps state on Keep, discards once on Ctrl+R accept, and resets on leaving', async () => {
   const models = Array.from({ length: 18 }, (_, index) => ({ id: `m${index + 1}`, name: `Model ${index + 1}` }))
   const h = await started({
     directoryValue: {
@@ -3066,74 +3235,70 @@ test('a dirty directory refresh keeps its state on Keep and re-reads once on the
   page.handleInput(ENTER)
   await h.drainTasks()
   page.render(80)
-  page.handleInput('/')
   page.handleInput('model')
-  page.handleInput(ENTER)
-  let frame = page.render(34)
+  let frame = page.render(44)
   const plain = strip(frame.join('\n'))
-  assert.match(plain, /Search \[\/\]\s+model/u)
-  // A real 34-cell Detail bar keeps the complete Refresh receipt and drops the
-  // longer route span; the route action remains a complete body target.
-  assert.match(barLine(frame), /Refresh/u)
-  assert.equal(page.paintedBarSpans().some(span => span.id === 'bar:route-toggle'), false,
-    'the 34-cell bar drops the route action')
-  const addRow = rowIndex(frame, line => line.includes('Add route [Enter]'))
-  assert.ok(addRow >= 0, `the complete body Add remains:\n${frame.join('\n')}`)
-  clickRow(page, frame, addRow, 34, 'Add route [Enter]')
+  assert.match(plain, /Search: model/u)
+  assert.match(barLine(frame), /Toggle \[Enter\].*Refresh.*Clear \[Esc\]/u)
+  assert.ok(frame.every(line => visibleWidth(line) <= 44))
+  page.handleInput(ENTER)
   await h.drainTasks()
   assert.equal(controller.snapshot().selection.patch.allowedModels?.kind, 'set')
-  frame = page.render(34)
-  assert.match(strip(frame.join('\n')), /Remove route \[Enter\]/u,
-    'the body action flips to Remove without a bar span')
+  frame = page.render(44)
+  assert.match(strip(frame.join('\n')), /> \[x\] Model 1/u)
+  assert.match(strip(frame.join('\n')), /1 allowed/u)
   const reads = h.directoryReadCount()
-  // Manually scroll away from the selected first route (nonzero actual offset).
-  page.handleInput('\x1b[6~')
-  frame = page.render(34)
+  const searchLine = strip(frame[0] ?? '')
+  const detailLine = strip(frame.at(-2) ?? '')
+  // Wheel-scroll manually away from the selected first route; the fixed search
+  // and detail bars must not move.
+  for (let step = 0; step < 6; step += 1) {
+    assert.equal(page.handleMouse(wheel(2, 2, 44, frame.length, 1))?.handled, true)
+    frame = page.render(44)
+  }
+  assert.ok(frame.every(line => visibleWidth(line) <= 44))
+  assert.equal(strip(frame[0] ?? ''), searchLine, 'the search row stays fixed while the list scrolls')
+  assert.equal(strip(frame.at(-2) ?? ''), detailLine, 'the detail bar stays fixed while the list scrolls')
   const anchor = firstModel(frame)
   assert.ok(anchor !== undefined, 'the scrolled directory paints a model anchor')
   assert.doesNotMatch(strip(frame.join('\n')), /> Model 1/u, 'the selected route is offscreen')
-  // r opens the dirty refresh question; Keep preserves the query/key/actual
+  // Ctrl+R opens the dirty refresh question; Keep preserves the query/key/actual
   // manually scrolled offset and starts no read.
-  page.handleInput('r')
-  frame = page.render(34)
+  page.handleInput('\x12')
+  frame = page.render(44)
   assert.match(strip(frame.join('\n')), /Refresh discards unsaved edits\./u)
   page.handleInput(ESC)
-  frame = page.render(34)
+  frame = page.render(44)
   assert.equal(h.directoryReadCount(), reads, 'Keep starts no new read')
   assert.equal(firstModel(frame), anchor, 'Keep preserves the manually scrolled anchor')
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+model/u, 'Keep preserves the query')
+  assert.match(strip(frame.join('\n')), /Search: model/u, 'Keep preserves the query')
   assert.doesNotMatch(strip(frame.join('\n')), /> Model 1/u, 'Keep does not re-anchor the selected route')
-  // Same-authority Back -> Manage reuses the same projection and offset.
-  page.handleInput(ESC)
-  page.render(34)
-  // At the narrow dirty group the bar keeps Save+Back, so the field's complete
-  // body Manage is the explicit pointer action; use it for the same-authority
-  // re-entry.
-  page.handleInput(END)
-  frame = page.render(34)
-  const manageRow = rowIndex(frame, line => line.includes('Manage [Enter]'))
-  assert.ok(manageRow >= 0, `the complete body Manage remains:\n${frame.join('\n')}`)
-  clickRow(page, frame, manageRow, 34, 'Manage [Enter]')
-  await h.drainTasks()
-  frame = page.render(34)
-  assert.equal(h.directoryReadCount(), reads, 'same-authority reuse starts no read')
-  assert.equal(firstModel(frame), anchor, 'same-authority reuse preserves the anchor')
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+model/u)
-  // The selected key survives; Home reveals it without a new read.
-  page.handleInput(HOME)
-  frame = page.render(34)
-  assert.match(strip(frame.join('\n')), /> Model 1/u, 'the same selected key survives')
-  // The accepted dirty refresh discards the draft, aborts the old projection
-  // and reloads exactly once.
-  page.handleInput('r')
-  frame = page.render(34)
+  // The accepted dirty refresh discards the staged patch, aborts the old
+  // projection and reloads exactly once.
+  page.handleInput('\x12')
+  frame = page.render(44)
   assert.match(strip(frame.join('\n')), /Refresh discards unsaved edits\./u)
   page.handleInput('r')
   await h.drainTasks()
-  page.render(34)
+  page.render(44)
   await h.drainTasks()
-  page.render(34)
+  frame = page.render(44)
   assert.equal(h.directoryReadCount(), reads + 1, 'the accepted refresh reads the current authority once')
+  assert.deepEqual(controller.snapshot().allowedModels, [], 'the accepted refresh discards unsaved staged routes')
+  const refreshedReads = h.directoryReadCount()
+  // Leaving resets query and scrollOffset; re-entry reuses the authority but
+  // starts fresh at the selected route.
+  page.handleInput(ESC)
+  page.render(44)
+  page.handleInput(ESC)
+  frame = page.render(44)
+  assert.match(strip(frame.join('\n')), /> Allowed models/u)
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  frame = page.render(44)
+  assert.equal(h.directoryReadCount(), refreshedReads, 'same-authority reuse starts no read')
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u, 're-entry starts with an empty query')
+  assert.match(strip(frame.join('\n')), /> \[ \] Model 1/u, 're-entry reveals the selected route from offset zero')
   h.page.dispose()
 })
 
@@ -3210,7 +3375,7 @@ test('default model directory searches, selects via keyboard and pointer, and re
   frame = page.render(80)
   let plain = strip(frame.join('\n'))
   assert.match(plain, /Inherited/u)
-  assert.match(plain, /Reset to inherited \(base \/ base-model\)/u)
+  assert.match(plain, /Same as parent agent\s+\(p \/ m2\)/u, 'the reset row names the current override')
   assert.match(plain, /Provider P/u)
   assert.match(plain, /> Model Two/u, 'the current default route is the initial selection')
 
@@ -3231,7 +3396,6 @@ test('default model directory searches, selects via keyboard and pointer, and re
   page.handleInput(ENTER)
   await h.drainTasks()
   page.render(80)
-  page.handleInput('/')
   page.handleInput('two')
   frame = page.render(80)
   plain = strip(frame.join('\n'))
@@ -3240,18 +3404,19 @@ test('default model directory searches, selects via keyboard and pointer, and re
   assert.doesNotMatch(plain, /Model One|Provider Q/u)
   assert.match(plain, /Search: two/u)
   page.handleInput('\x15')
-  page.handleInput(ENTER)
   frame = page.render(80)
-  assert.match(strip(frame.join('\n')), /Search \[\/\]/u)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u)
 
-  // Pointer: click Model X then its explicit Select action.
+  // Pointer: click Model X to highlight it, then click the Select action.
   const xRow = rowIndex(frame, line => line.includes('Model X'))
   assert.notEqual(xRow, -1)
   clickRow(page, frame, xRow, 80, 'Model X')
   frame = page.render(80)
-  const selectRow = rowIndex(frame, line => line.includes('Select [Enter]'))
-  assert.notEqual(selectRow, -1)
-  clickRow(page, frame, selectRow, 80, 'Select [Enter]')
+  assert.match(strip(frame.join('\n')), /> Model X/u)
+  assert.match(strip(frame.join('\n')), /q \/ x\s+·\s+Current: not default/u)
+  assert.deepEqual(controller.snapshot().defaultModel, { provider: 'p', model: 'm1' },
+    'highlighting a Row does not commit it')
+  activateBar(page, 'bar:route-toggle')
   frame = page.render(80)
   assert.match(strip(frame.join('\n')), /Default model\s+q \/ x/u)
   assert.deepEqual(controller.snapshot().defaultModel, { provider: 'q', model: 'x' })
@@ -3393,19 +3558,21 @@ test('switching directory modes resets search/selection and a stale cross-mode p
   page.handleInput(ENTER)
   await h.drainTasks()
   page.render(80)
-  page.handleInput('/')
   page.handleInput('two')
-  page.handleInput(TAB)
   let frame = page.render(80)
-  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+two/u)
+  assert.match(strip(frame.join('\n')), /Search: two/u)
   assert.match(strip(frame.join('\n')), /Model Two/u)
-  // Press the route action in the default-mode directory, then leave without releasing.
-  const actionRow = rowIndex(frame, line => line.includes('Select [Enter]'))
+  // Press the highlighted filtered row in the default-mode directory, then
+  // leave without releasing.
+  const actionRow = rowIndex(frame, line => line.includes('Model Two'))
   assert.notEqual(actionRow, -1)
   const line = strip(frame[actionRow] ?? '')
-  const start = line.indexOf('Select [Enter]')
+  const start = line.indexOf('Model Two')
   const x = visibleWidth(line.slice(0, start))
   assert.equal(page.handleMouse(mouse('press', x, actionRow, 80, frame.length))?.handled, true)
+  page.handleInput(ESC)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search: Filter models…/u, 'the first Esc clears the query')
   page.handleInput(ESC)
   frame = page.render(80)
   assert.match(strip(frame.join('\n')), /> Default model/u, 'Back returns to browse with the selected field')
@@ -3416,8 +3583,8 @@ test('switching directory modes resets search/selection and a stale cross-mode p
   frame = page.render(80)
   const plain = strip(frame.join('\n'))
   assert.doesNotMatch(plain, /two/u, 'the previous mode query is cleared')
-  assert.match(plain, /Search \[\/\]\s*$/mu)
-  assert.match(plain, /> Model One/u, 'allowed mode selects its own allowlisted route')
+  assert.match(plain, /Search: Filter models…/u)
+  assert.match(plain, /> \[x\] Model One/u, 'allowed mode selects its own allowlisted route')
   assert.equal(controller.snapshot().dirty, false)
   // The release at the old default-mode coordinates must not toggle anything.
   const stale = page.handleMouse(mouse('click', x, actionRow, 80, frame.length))

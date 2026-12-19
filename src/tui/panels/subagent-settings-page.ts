@@ -1,7 +1,7 @@
 /** Subagent settings presentation inside the existing Settings Detail lease.
  * The controller owns every semantic draft, validation and Host write; this
  * page is the ONE grouped Detail TENANT for the two official sections. */
-import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
+import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import type { SubagentSettingsController, SubagentSettingsField, SubagentSettingsSnapshot, SubagentSectionSnapshot } from '../../app/command/subagent-settings.ts'
 import type { ModelDirectoryDto } from '../../runtime/catalog-port.ts'
@@ -20,6 +20,7 @@ import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from 
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
+import { formatKeyId } from '../keybindings/hints.ts'
 import type { EmbeddedSpecialistPage, SpecialistParentLeaveTarget } from './settings-workspace-panel.ts'
 
 export interface SubagentSettingsPageIntents {
@@ -38,7 +39,7 @@ type BodyAction =
   | { readonly kind: 'route'; readonly key: string }
 type BarAction =
   | 'save' | 'refresh' | 'discard' | 'keep' | 'edit' | 'toggle' | 'manage' | 'details'
-  | 'reset' | 'apply' | 'search' | 'search-done' | 'route-toggle' | 'leave' | 'refresh-confirm'
+  | 'reset' | 'apply' | 'route-toggle' | 'leave' | 'refresh-confirm'
 type BarSegment = ActionBarSegment & { readonly action?: BarAction; readonly escape?: boolean }
 interface Target {
   readonly id: string
@@ -97,7 +98,7 @@ const SELECTION_EFFECT = 'Model selection applies to later delegations in all Se
 const SAVE_NOTE = 'Edit values, then Save to apply.'
 const SCOPE = 'DSH Host profile · official settings'
 // These local, deliberately non-rebindable keys supply both handlers and badges.
-const KEYS = { save: 's', refresh: 'r', reset: 'x', discard: 'd', search: '/' } as const
+const KEYS = { save: 's', refresh: 'r', reset: 'x', discard: 'd' } as const
 const DETAILS_KEY = '?'
 const GROUP_DISCARD = ['Discard unsaved changes?', 'Staged values are lost; nothing is written.'] as const
 const GROUP_REFRESH = ['Refresh discards unsaved edits.', 'The staged values are lost.'] as const
@@ -165,8 +166,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   private directoryOffset = 0
   private revealSelection = true
   private selectedRoute: string | undefined
-  private searching = false
-  private readonly searchInput = new Input({ prompt: 'Search: ', placeholder: 'provider or model', placeholderStyle: color.textDim })
+  private readonly searchInput = new Input({ prompt: 'Search: ', placeholder: 'Filter models…', placeholderStyle: color.textDim })
   private numberInput: { readonly field: NumberField; readonly input: Input } | undefined
   private advanced = false
   private fieldError: string | undefined
@@ -210,7 +210,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       this._focused = value
       this.revoke()
     }
-    this.searchInput.focused = value && this.searching
+    this.searchInput.focused = value && this.view === 'directory'
     if (this.numberInput !== undefined) this.numberInput.input.focused = value
   }
 
@@ -247,7 +247,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     const snapshot = this.controller.snapshot()
     if (snapshot.loading || snapshot.saving || this.handoff !== 0) return 'refuse'
     if (this.numberInput !== undefined || this.advanced || this.question !== undefined
-      || this.view === 'directory' || this.searching) return 'refuse'
+      || this.view === 'directory') return 'refuse'
     if (snapshot.dirty) {
       this.openQuestion('parent-leave', leave)
       return 'refuse'
@@ -273,7 +273,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     return `${this.revision}|${snapshot.revision}|${this.authorityIdentity(snapshot)}|${snapshot.loading}|${snapshot.saving}`
       + `|${this._focused}|${this.view}|${this.advanced ? 'adv' : ''}|${this.numberInput === undefined ? '' : 'input'}`
       + `|${this.question === undefined ? '' : `${this.question.kind}:${this.question.instance}`}`
-      + `|${this.fieldIndex}|${this.directoryMode}|${this.selectedRoute ?? ''}|${this.searching ? 'search' : ''}`
+      + `|${this.fieldIndex}|${this.directoryMode}|${this.selectedRoute ?? ''}`
       + `|${this.catalogAuthority ?? ''}|${this.handoff === 0 ? '' : 'handoff'}|${this.feedback ?? ''}`
   }
   private questionIdentity(): string | undefined {
@@ -449,14 +449,19 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       return
     }
     if (this.view === 'directory') {
-      if (this.searching) {
-        this.searching = false
-        this.searchInput.focused = false
+      if (this.searchInput.getValue() !== '') {
+        this.searchInput.setValue('')
+        this.directoryOffset = 0
+        this.routeNotice = undefined
+        this.revealSelection = true
       } else {
         this.view = 'browse'
+        this.searchInput.setValue('')
+        this.searchInput.focused = false
+        this.directoryOffset = 0
         this.routeNotice = undefined
+        this.revealSelection = true
       }
-      this.revealSelection = true
       this.changed()
       return
     }
@@ -516,35 +521,22 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     if (!this.editable(mode === 'default' ? 'defaultModel' : 'allowedModels', snapshot)) return
     if (this.lastDirectoryMode !== mode) {
       this.searchInput.setValue('')
-      this.searching = false
-      this.searchInput.focused = false
       this.selectedRoute = undefined
       this.directoryOffset = 0
       this.routeNotice = undefined
     }
     this.directoryMode = mode
     this.lastDirectoryMode = mode
-    // First/new-authority entry reveals the selected route. Re-entering the
-    // same live directory (Back -> Manage) preserves its manually scrolled
-    // offset/query/key; it is the same projection, not a fresh disclosure.
+    // Entry reveals the selected route. Returning to browse resets query and
+    // scrollOffset; the same-authority catalog result is still reused.
     const sameAuthority = this.catalogAuthority === this.authorityIdentity(snapshot)
     this.view = 'directory'
-    this.revealSelection = !sameAuthority
+    this.searchInput.focused = this._focused
+    this.revealSelection = true
     if (!sameAuthority) this.directoryOffset = 0
     this.routeNotice = undefined
+    this.selectPreferredRoute(snapshot)
     this.loadDirectory(false)
-    this.changed()
-  }
-  private enterSearch(): void {
-    if (this.view !== 'directory' || this.searching) return
-    this.searching = true
-    this.searchInput.focused = this._focused
-    this.changed()
-  }
-  private completeSearch(): void {
-    if (!this.searching) return
-    this.searching = false
-    this.searchInput.focused = false
     this.changed()
   }
   private selectField(field: SubagentSettingsField): void {
@@ -609,8 +601,9 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       })).search(query),
     )
   }
-  private ensureRouteSelection(snapshot: SubagentSettingsSnapshot, rows: readonly DirectoryRow[]): void {
-    if (rows.some(row => row.key === this.selectedRoute)) return
+  private selectPreferredRoute(snapshot: SubagentSettingsSnapshot): void {
+    const rows = this.directoryRows(snapshot)
+    if (this.selectedRoute !== undefined && rows.some(row => row.key === this.selectedRoute)) return
     let preferred: string | undefined
     if (this.directoryMode === 'default') {
       const route = snapshot.defaultModel
@@ -620,12 +613,26 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     }
     this.selectedRoute = rows.find(row => row.key === preferred)?.key ?? rows[0]?.key
   }
+  private ensureRouteSelection(rows: readonly DirectoryRow[]): void {
+    if (this.selectedRoute !== undefined && rows.some(row => row.key === this.selectedRoute)) return
+    this.selectedRoute = rows[0]?.key
+  }
   private moveRoute(delta: number): void {
     const snapshot = this.controller.snapshot()
     const rows = this.directoryRows(snapshot)
-    this.ensureRouteSelection(snapshot, rows)
-    const index = rows.findIndex(row => row.key === this.selectedRoute)
-    const next = rows[Math.max(0, Math.min(rows.length - 1, index + delta))]
+    this.ensureRouteSelection(rows)
+    const current = rows.findIndex(row => row.key === this.selectedRoute)
+    const index = Math.max(0, Math.min(rows.length - 1, (current < 0 ? 0 : current) + delta))
+    const next = rows[index]
+    this.selectedRoute = next?.key
+    this.revealSelection = true
+    this.routeNotice = undefined
+    this.changed()
+  }
+  private moveRouteToEdge(end: boolean): void {
+    const rows = this.directoryRows(this.controller.snapshot())
+    this.ensureRouteSelection(rows)
+    const next = end ? rows[rows.length - 1] : rows[0]
     this.selectedRoute = next?.key
     this.revealSelection = true
     this.routeNotice = undefined
@@ -633,7 +640,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   }
   private selectedDirectoryRow(snapshot: SubagentSettingsSnapshot): DirectoryRow | undefined {
     const rows = this.directoryRows(snapshot)
-    this.ensureRouteSelection(snapshot, rows)
+    this.ensureRouteSelection(rows)
     return rows.find(row => row.key === this.selectedRoute)
   }
   private selectedModel(snapshot: SubagentSettingsSnapshot): SubagentAllowlistModelRow | undefined {
@@ -647,23 +654,6 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     }
     return undefined
   }
-  private routeActionLabel(snapshot: SubagentSettingsSnapshot, row: DirectoryRow): string | undefined {
-    if (this.directoryMode === 'default') {
-      return this.editable('defaultModel', snapshot) ? 'Select [Enter]' : undefined
-    }
-    if (row.kind !== 'model') return undefined
-    if (!this.editable('allowedModels', snapshot)) return undefined
-    if (this.routeBlockReason(snapshot, row.model) !== undefined) return undefined
-    return row.model.allowed ? 'Remove route [Enter]' : 'Add route [Enter]'
-  }
-  private directoryActionWord(snapshot: SubagentSettingsSnapshot): string | undefined {
-    const row = this.selectedDirectoryRow(snapshot)
-    if (row === undefined) return undefined
-    if (this.directoryMode === 'default') return this.routeActionLabel(snapshot, row)
-    if (row.kind !== 'model' || this.routeActionLabel(snapshot, row) === undefined) return undefined
-    return row.model.allowed ? 'Remove route [Enter]' : 'Add route [Enter]'
-  }
-
   // ── local commits (callbacks may re-enter synchronously) ──────────────────
 
   private beginLocal(): number {
@@ -768,11 +758,10 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     }
   }
   private stageRouteToggle(): void {
-    if (this.disposed || this.handoff !== 0 || this.searching || this.view !== 'directory') return
+    if (this.disposed || this.handoff !== 0 || this.view !== 'directory') return
     const snapshot = this.controller.snapshot()
     if (this.directoryMode === 'default') {
       if (!this.editable('defaultModel', snapshot)) return
-      if (!this.paintedActions.has('route-toggle')) return
       const row = this.selectedDirectoryRow(snapshot)
       if (row === undefined) return
       const captured = snapshot.selection.source
@@ -811,10 +800,11 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
           this.changed()
           return
         }
-        this.searching = false
+        this.searchInput.setValue('')
         this.searchInput.focused = false
         this.routeNotice = undefined
         this.view = 'browse'
+        this.directoryOffset = 0
         this.fieldIndex = FIELDS.indexOf('defaultModel')
         this.revealSelection = true
         this.browseOffset = 0
@@ -825,7 +815,6 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       return
     }
     if (!this.editable('allowedModels', snapshot)) return
-    if (!this.paintedActions.has('route-toggle')) return
     const model = this.selectedModel(snapshot)
     if (model === undefined) return
     const blocked = this.routeBlockReason(snapshot, model)
@@ -1011,31 +1000,44 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   }
 
   private handleDirectoryInput(data: string, snapshot: SubagentSettingsSnapshot, frameCurrent: boolean): void {
-    if (this.searching) {
-      if (matchesKey(data, 'enter') || matchesKey(data, 'tab')) { this.completeSearch(); return }
-      this.searchInput.handleInput(data)
-      this.revealSelection = true
-      this.routeNotice = undefined
-      this.changed()
-      return
-    }
     if (matchesKey(data, 'up')) { this.moveRoute(-1); return }
-    if (matchesKey(data, 'down')) { this.moveRoute(1); return }
-    if (matchesKey(data, 'tab')) { this.moveRoute(1); return }
+    if (matchesKey(data, 'down') || matchesKey(data, 'tab')) { this.moveRoute(1); return }
     if (matchesKey(data, 'shift+tab')) { this.moveRoute(-1); return }
-    if (this.scrollKey(data)) { this.scroll(data); return }
-    if (matchesKey(data, KEYS.search)) { this.enterSearch(); return }
-    if (matchesKey(data, 'enter') || matchesKey(data, 'right')) {
+    if (matchesKey(data, 'pageUp')) { this.moveRoute(-this.directoryPageSize()); return }
+    if (matchesKey(data, 'pageDown')) { this.moveRoute(this.directoryPageSize()); return }
+    if (matchesKey(data, 'home')) { this.moveRouteToEdge(false); return }
+    if (matchesKey(data, 'end')) { this.moveRouteToEdge(true); return }
+    if (matchesKey(data, 'enter')) {
       if (!frameCurrent) { this.changed(); return }
       this.stageRouteToggle()
       return
     }
-    if (matchesKey(data, KEYS.refresh) && this.paintedActions.has('refresh')) {
+    if (this.directoryMode === 'allowed' && matchesKey(data, 'space')
+      && this.searchInput.getValue().length === 0) {
+      if (!frameCurrent) { this.changed(); return }
+      this.stageRouteToggle()
+      return
+    }
+    if (matchesKey(data, 'ctrl+r')) {
       if (!frameCurrent) { this.changed(); return }
       this.refresh()
       return
     }
-    if (matchesKey(data, 'left')) { this.back(); return }
+    const before = this.searchInput.getValue()
+    this.searchInput.handleInput(data)
+    const after = this.searchInput.getValue()
+    if (after !== before) {
+      this.directoryOffset = 0
+      this.revealSelection = true
+      this.routeNotice = undefined
+      this.ensureRouteSelection(this.directoryRows(snapshot))
+    }
+    this.changed()
+  }
+  private directoryPageSize(): number {
+    const paint = this.paint
+    if (paint !== undefined) return Math.max(1, paint.scrollEnd - paint.scrollStart)
+    return Math.max(1, this.rowGrant - 1)
   }
 
   private handleBrowseInput(data: string, snapshot: SubagentSettingsSnapshot, frameCurrent: boolean): void {
@@ -1123,8 +1125,6 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       case 'details': this.openAdvanced(); break
       case 'reset': this.stageAdvancedReset(); break
       case 'apply': this.stageInput(); break
-      case 'search': this.enterSearch(); break
-      case 'search-done': this.completeSearch(); break
       case 'route-toggle': this.stageRouteToggle(); break
       case 'leave': this.acceptQuestion(); break
       case 'refresh-confirm': this.acceptQuestion(); break
@@ -1183,12 +1183,19 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       case 'manage': if (this.numberInput === undefined) this.activateFieldAction(snapshot); break
       case 'details': this.openAdvanced(); break
       case 'reset': if (this.numberInput === undefined) this.stageAdvancedReset(); break
-      case 'route': if (this.searching) break; if (this.view === 'directory') { this.selectedRoute = target.action.key; this.revealSelection = true; this.routeNotice = undefined; this.changed() }; break
-      case 'route-toggle': this.stageRouteToggle(); break
-      case 'search':
-        if (!this.searching) this.enterSearch()
-        else { this.searchInput.handleMouse({ ...event, type: 'press', y: 0, height: 1 }); this.changed() }
+      case 'route':
+        if (this.view !== 'directory') break
+        if (target.action.key !== this.selectedRoute) {
+          this.selectedRoute = target.action.key
+          this.revealSelection = true
+          this.routeNotice = undefined
+          this.changed()
+        } else {
+          this.stageRouteToggle()
+        }
         break
+      case 'route-toggle': this.stageRouteToggle(); break
+      case 'search': this.searchInput.handleMouse({ ...event, type: 'press', y: 0, height: 1 }); this.changed(); break
       case 'input': this.numberInput?.input.handleMouse({ ...event, type: 'press', y: 0, height: 1 }); this.changed(); break
       case 'discard': if (snapshot.dirty && !this.ambiguous(snapshot) && this.paintedActions.has('discard')) this.openQuestion('discard'); break
       case 'refresh': this.refresh(); break
@@ -1230,8 +1237,8 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     let advancedAction: ContentLine | undefined
     let advancedFacts: readonly number[] = []
     let fixedRows = 0
-    let scrollStart = 0
-    let scrollEnd = bodyRows
+    let directorySearch: ContentLine | undefined
+    let directoryDetails: readonly ContentLine[] = []
     let maxOffset = 0
     let offset = 0
     if (this.question !== undefined) {
@@ -1250,19 +1257,19 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       advancedFacts = built.facts
       advancedAction = built.action
     } else if (this.view === 'directory') {
-      const built = this.directoryLines(width, snapshot)
-      const search = this.searchRow(width)
-      if (search !== undefined && bodyRows > 0 && (this.searching || bodyRows >= 3)) {
+      content = this.directoryLines(width, snapshot)
+      if (bodyRows >= 3) {
         fixedRows = 1
-        scrollStart = 1
+        this.searchInput.focused = this._focused
+        directorySearch = this.searchRow(width)
       }
-      content = built
+      directoryDetails = this.directoryDetailLines(width, snapshot, bodyRows)
     } else {
       const built = this.browseLines(width, snapshot)
       content = built.lines
       saveFacts = built.saveFacts
     }
-    const viewport = Math.max(0, bodyRows - fixedRows)
+    const viewport = Math.max(0, bodyRows - fixedRows - directoryDetails.length)
     const baseMaxOffset = Math.max(0, content.length - viewport)
     // A question/Input/Advanced owns the existing browse scroll coordinate. A
     // directory question must not consume or re-anchor the directory offset.
@@ -1310,26 +1317,17 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     maxOffset = maxAfterAction
     if (directoryScroll) this.directoryOffset = offset
     else this.browseOffset = offset
-    if (this.view === 'directory' && fixedRows === 1) {
-      const search = this.searchRow(width)!
-      lines.push(fit(search.text, width))
-      for (const target of search.targets ?? []) targets.push({ ...target, row: 0 })
+    if (this.view === 'directory' && fixedRows === 1 && directorySearch !== undefined) {
+      lines.push(fit(directorySearch.text, width))
+      for (const target of directorySearch.targets ?? []) targets.push({ ...target, row: 0 })
     }
     const visible = new Set<number>()
     let acceptPainted = false
-    const routeDetailLines = this.view === 'directory' && this.selectedRoute !== undefined
-      ? content.flatMap((line, index) => line.routeKey === this.selectedRoute ? [index] : [])
-      : []
-    const routeActionRead = routeDetailLines.length > 0
-      && routeDetailLines.every(lineIndex => lineIndex >= offset && lineIndex < offset + viewport)
     const questionFrameComplete = this.question !== undefined
       && mustSee.every(lineIndex => lineIndex >= offset && lineIndex < offset + viewport)
     for (let index = 0; index < viewport; index += 1) {
       const line = content[offset + index]
-      const hiddenRouteAction = !routeActionRead
-        && (line?.targets?.some(target => target.action.kind === 'route-toggle') ?? false)
-      const suppressed = hiddenRouteAction
-        || this.question !== undefined && questionFrameComplete === false
+      const suppressed = this.question !== undefined && questionFrameComplete === false
         && acceptLine !== undefined && offset + index === acceptLine
       lines.push(fit(suppressed ? '' : line?.text ?? '', width))
       visible.add(offset + index)
@@ -1353,12 +1351,14 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     this.paintedSaveFacts = (saveFacts.count !== undefined && saveFacts.count.every(lineIndex => visible.has(lineIndex)))
       || saveFacts.dirty.some(block => block.complete && block.lines.length > 0
         && block.lines.every(lineIndex => visible.has(lineIndex)))
+    while (lines.length < bodyRows - directoryDetails.length) lines.push(fit('', width))
+    for (const detail of directoryDetails) lines.push(fit(detail.text, width))
     while (lines.length < bodyRows) lines.push(fit('', width))
-    lines.push(this.renderBar(snapshot, width, questionRead, frameComplete, maxOffset > 0, resetReady, routeActionRead))
+    lines.push(this.renderBar(snapshot, width, questionRead, frameComplete, maxOffset > 0, resetReady))
     this.awaitingPaint = false
     this.paint = {
       width, rows: this.rowGrant, identity: this.gestureIdentity(), targets, maxOffset,
-      scrollStart: fixedRows, scrollEnd: Math.max(fixedRows, bodyRows),
+      scrollStart: fixedRows, scrollEnd: Math.max(fixedRows, bodyRows - directoryDetails.length),
     }
     return lines
   }
@@ -1719,107 +1719,142 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       : undefined
     return { lines, facts, action }
   }
-  private searchRow(width: number): ContentLine | undefined {
-    if (this.view !== 'directory') return undefined
-    if (this.searching) {
-      const text = this.searchInput.render(width)[0] ?? ''
-      return { text, targets: [{ id: 'search', action: { kind: 'search' }, startCol: 0, endCol: width }] }
-    }
-    const word = `Search [${KEYS.search}]`
-    if (visibleWidth(word) > width) return undefined
-    const text = color.primary(word) + color.textDim(`  ${sanitizedPhysicalLine(this.searchInput.getValue())}`)
-    return { text, targets: [{ id: 'search', action: { kind: 'search' }, startCol: 0, endCol: visibleWidth(word) }] }
+  private searchRow(width: number): ContentLine {
+    const text = this.searchInput.render(width)[0] ?? ''
+    return { text, targets: [{ id: 'search', action: { kind: 'search' }, startCol: 0, endCol: width }] }
+  }
+  private isInheritDefaultSelected(snapshot: SubagentSettingsSnapshot): boolean {
+    if (snapshot.defaultModel === undefined) return true
+    const source = snapshot.selection.source
+    if (source.kind !== 'ready') return false
+    const inherited = (source.inherited as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
+    return inherited !== undefined
+      && inherited.provider === snapshot.defaultModel.provider
+      && inherited.model === snapshot.defaultModel.model
+  }
+  private inheritOverrideHint(snapshot: SubagentSettingsSnapshot): string | undefined {
+    const source = snapshot.selection.source
+    if (source.kind !== 'ready') return undefined
+    const overridden = (source as Extract<typeof source, { kind: 'ready' }>).overridden as Record<string, boolean>
+    if (overridden.defaultModel !== true) return undefined
+    const effective = (source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
+    return effective === undefined ? undefined : `${effective.provider} / ${effective.model}`
+  }
+  private savedRouteNote(model: SubagentAllowlistModelRow): string | undefined {
+    if (model.savedRoute === undefined) return undefined
+    return model.savedRoute === 'absent' ? 'Saved route not listed in the current directory.'
+      : model.savedRoute === 'catalog-loading' ? 'Saved route; the model directory is still loading.'
+        : model.savedRoute === 'provider-unavailable' ? "Saved route; this provider's directory is unavailable."
+          : 'Saved route; the model directory is unavailable.'
   }
   private directoryLines(width: number, snapshot: SubagentSettingsSnapshot): ContentLine[] {
     const lines: ContentLine[] = []
-    const rowWidth = Math.min(width, 64)
-    const copyWidth = Math.min(width, 72)
     const rows = this.directoryRows(snapshot)
-    this.ensureRouteSelection(snapshot, rows)
+    this.ensureRouteSelection(rows)
+    const inheritSelected = this.directoryMode === 'default' && this.isInheritDefaultSelected(snapshot)
     let group: string | undefined
     for (const row of rows) {
-      const key = row.key
       if (row.group !== group) {
         group = row.group
         const header = row.kind === 'inherit'
           ? 'Inherited'
           : row.model.savedRoute === undefined ? row.model.providerName : 'Saved routes'
-        lines.push({ text: color.textDim(sanitizedPhysicalLine(header)) })
+        lines.push({ text: color.textDim(truncateToWidth(sanitizedPhysicalLine(header), width, '…', false)) })
       }
-      const selected = key === this.selectedRoute
-      const active = selected && this.focused && !this.searching
+      const selected = row.key === this.selectedRoute
+      const active = selected && this.focused
       const marker = active ? color.primary('> ') : '  '
-      let chip = ''
+      let text: string
       if (row.kind === 'inherit') {
-        if (snapshot.defaultModel === undefined) chip = ' [selected]'
+        const hint = this.inheritOverrideHint(snapshot)
+        const label = `Same as parent agent${hint === undefined ? '' : `  (${hint})`}`
+        const chip = inheritSelected ? ' [selected]' : ''
+        const room = Math.max(1, width - 2 - visibleWidth(chip))
+        const name = truncateToWidth(sanitizedPhysicalLine(label), room, '…', false)
+        text = `${marker}${selected ? color.textStrong(name) : color.text(name)}${chip === '' ? '' : color.textMuted(chip)}`
       } else if (this.directoryMode === 'allowed') {
-        if (row.model.allowed) chip = ' [allowed]'
-      } else if (snapshot.defaultModel !== undefined
-        && snapshot.defaultModel.provider === row.model.providerId
-        && snapshot.defaultModel.model === row.model.modelId) {
-        chip = ' [selected]'
+        const checkbox = row.model.allowed ? color.primary('[x]') : color.textDim('[ ]')
+        const room = Math.max(1, width - 2 - 3 - 1)
+        const name = truncateToWidth(sanitizedPhysicalLine(row.model.modelName ?? row.model.modelId), room, '…', false)
+        text = `${marker}${checkbox} ${selected ? color.textStrong(name) : color.text(name)}`
+      } else {
+        const selectedModel = !inheritSelected && snapshot.defaultModel !== undefined
+          && snapshot.defaultModel.provider === row.model.providerId
+          && snapshot.defaultModel.model === row.model.modelId
+        const chip = selectedModel ? ' [selected]' : ''
+        const room = Math.max(1, width - 2 - visibleWidth(chip))
+        const name = truncateToWidth(sanitizedPhysicalLine(row.model.modelName ?? row.model.modelId), room, '…', false)
+        text = `${marker}${selected ? color.textStrong(name) : color.text(name)}${chip === '' ? '' : color.textMuted(chip)}`
       }
-      const label = row.kind === 'inherit'
-        ? sanitizedPhysicalLine(row.label)
-        : sanitizedPhysicalLine(row.model.modelName ?? row.model.modelId)
-      const room = Math.max(1, rowWidth - 2 - (chip === '' ? 0 : visibleWidth(chip)))
-      const name = truncateToWidth(label, room, '…', false)
-      const text = `${marker}${selected ? color.textStrong(name) : color.text(name)}${chip === '' ? '' : color.textMuted(chip)}`
-      const searching = this.searching
-      lines.push(searching ? { text } : {
+      lines.push({
         text,
-        routeKey: key,
-        targets: [{ id: `route:${key}`, action: { kind: 'route', key }, startCol: 0, endCol: Math.min(rowWidth, visibleWidth(text)) }],
+        routeKey: row.key,
+        targets: [{ id: `route:${row.key}`, action: { kind: 'route', key: row.key }, startCol: 0, endCol: width }],
       })
-      if (!selected || searching) continue
-      const detail = (line: ContentLine): ContentLine => ({ ...line, routeKey: key })
-      if (row.kind === 'model') {
-        const model = row.model
-        for (const line of this.note(`${model.providerId} / ${model.modelId}`, copyWidth)) lines.push(detail(line))
-        const section = snapshot.selection
-        if (section.source.kind === 'ready' && section.dirty) {
-          if (this.directoryMode === 'default') {
-            const effectiveDefault = (section.source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
-            const effectiveMember = effectiveDefault !== undefined
-              && effectiveDefault.provider === model.providerId
-              && effectiveDefault.model === model.modelId
-            for (const line of this.note(`Current: ${effectiveMember ? 'default' : 'not default'}`, copyWidth)) lines.push(detail(line))
-          } else {
-            const effectiveMember = (section.source.effective as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels
-              .some(route => route.provider === model.providerId && route.model === model.modelId)
-            for (const line of this.note(`Current: ${effectiveMember ? 'allowed' : 'not allowed'}`, copyWidth)) lines.push(detail(line))
-          }
-        }
-        if (model.savedRoute !== undefined) {
-          const note = model.savedRoute === 'absent' ? 'Saved route not listed in the current directory.'
-            : model.savedRoute === 'catalog-loading' ? 'Saved route; the model directory is still loading.'
-              : model.savedRoute === 'provider-unavailable' ? "Saved route; this provider's directory is unavailable."
-                : 'Saved route; the model directory is unavailable.'
-          for (const line of this.note(note, copyWidth)) lines.push(detail(line))
-        }
-      }
-      const actionLabel = this.routeActionLabel(snapshot, row)
-      const blocked = row.kind === 'model' && this.directoryMode === 'allowed'
-        ? this.routeBlockReason(snapshot, row.model)
-        : undefined
-      if (actionLabel !== undefined && visibleWidth(actionLabel) <= rowWidth) {
-        lines.push(detail({
-          text: color.primary(actionLabel),
-          targets: [{ id: 'route-toggle', action: { kind: 'route-toggle' }, startCol: 0, endCol: visibleWidth(actionLabel) }],
-        }))
-      } else if (blocked !== undefined) for (const line of this.note(blocked, copyWidth, color.warning)) lines.push(detail(line))
     }
     const projection = this.directoryProjection(snapshot)
     for (const failure of projection.failures) {
-      lines.push(...this.note(`Unavailable: ${failure.providerName}: ${failure.message}`, copyWidth, color.error))
+      lines.push({
+        text: color.error(truncateToWidth(
+          sanitizedPhysicalLine(`Unavailable: ${failure.providerName}: ${failure.message}`), width, '…', false)),
+      })
     }
     if (rows.length === 0) {
-      lines.push(...this.note(this.catalog.state === 'loading' ? 'Loading models…'
-        : this.catalog.state === 'ready' ? 'No matching models' : 'Model directory unavailable', copyWidth))
+      const message = this.catalog.state === 'loading' ? 'Loading models…'
+        : this.catalog.state === 'ready' ? 'No matching models' : 'Model directory unavailable'
+      lines.push({ text: color.textDim(truncateToWidth(sanitizedPhysicalLine(message), width, '…', false)) })
     } else if (this.catalog.state === 'loading') {
-      lines.push(...this.note('Loading models…', copyWidth))
+      lines.push({ text: color.textDim(truncateToWidth('Loading models…', width, '…', false)) })
     }
-    if (this.routeNotice !== undefined) lines.push(...this.note(this.routeNotice, copyWidth, color.warning))
+    return lines
+  }
+  private directoryIdentity(snapshot: SubagentSettingsSnapshot, row: DirectoryRow | undefined): string | undefined {
+    if (row === undefined) return undefined
+    if (row.kind === 'inherit') {
+      const source = snapshot.selection.source
+      if (source.kind !== 'ready') return 'Same as parent agent'
+      const effective = (source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
+      return effective === undefined
+        ? 'Same as parent agent  ·  Current: parent agent'
+        : `Same as parent agent  ·  Current: ${effective.provider} / ${effective.model}`
+    }
+    const base = `${row.model.providerId} / ${row.model.modelId}`
+    if (this.directoryMode === 'allowed') return `${base}  ·  ${snapshot.allowedModels.length} allowed`
+    const source = snapshot.selection.source
+    if (source.kind !== 'ready') return `${base}  ·  Current: unknown`
+    const effective = (source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
+    const current = effective !== undefined
+      && effective.provider === row.model.providerId
+      && effective.model === row.model.modelId
+    return `${base}  ·  Current: ${current ? 'default' : 'not default'}`
+  }
+  private directoryDetailLines(width: number, snapshot: SubagentSettingsSnapshot, bodyRows: number): ContentLine[] {
+    if (bodyRows <= 3) return []
+    const rows = this.directoryRows(snapshot)
+    this.ensureRouteSelection(rows)
+    const row = rows.find(candidate => candidate.key === this.selectedRoute)
+    const identity = this.directoryIdentity(snapshot, row)
+    const blocked = row?.kind === 'model' && this.directoryMode === 'allowed'
+      ? this.routeBlockReason(snapshot, row.model)
+      : undefined
+    const saved = row?.kind === 'model' ? this.savedRouteNote(row.model) : undefined
+    const fallback = this.directoryMode === 'allowed' ? 'Space/Enter toggle' : 'Enter to select'
+    const formatted = (text: string, ink: (text: string) => string): ContentLine => ({
+      text: ink(truncateToWidth(sanitizedPhysicalLine(text), width, '…', false)),
+    })
+    if (bodyRows <= 5) {
+      if (this.routeNotice !== undefined) return [formatted(this.routeNotice, color.warning)]
+      if (blocked !== undefined) return [formatted(blocked, color.warning)]
+      if (identity !== undefined) return [formatted(identity, color.text)]
+      return [formatted(fallback, color.textMuted)]
+    }
+    const lines: ContentLine[] = [
+      identity === undefined ? { text: '' } : formatted(identity, color.text),
+    ]
+    if (this.routeNotice !== undefined) lines.push(formatted(this.routeNotice, color.warning))
+    else if (blocked !== undefined) lines.push(formatted(blocked, color.warning))
+    else if (saved !== undefined) lines.push(formatted(saved, color.textDim))
+    else lines.push(formatted(fallback, color.textMuted))
     return lines
   }
 
@@ -1904,7 +1939,6 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     inputComplete: boolean,
     scrollable: boolean,
     resetReady: boolean,
-    routeActionRead: boolean,
   ): string {
     const bodyRows = Math.max(0, this.rowGrant - 1)
     const painted = this.paintedQuestion !== undefined && this.paintedQuestion === this.questionIdentity()
@@ -1959,26 +1993,20 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       // are not a current action basis.
       segments = [{ text: 'Back [Esc]', priority: 1000, escape: true }]
     } else if (this.view === 'directory') {
-      if (this.searching) {
-        // Search focus is a distinct typing state: Enter is Done, Escape is the
-        // REAL Back. No route action or Refresh is advertised while typing.
-        segments = [
-          { text: 'Done [Enter]', priority: 400, action: 'search-done' as const },
-          { text: 'Back [Esc]', priority: 1000, escape: true },
-        ]
-      } else {
-        const actionWord = routeActionRead ? this.directoryActionWord(snapshot) : undefined
-        segments = [
-          ...(actionWord === undefined ? [] : [{ text: actionWord, priority: 850, action: 'route-toggle' as const }]),
-          { text: `Search [${KEYS.search}]`, priority: 400, action: 'search' as const },
-          // A real medium Detail width drops the route span before Refresh.
-          // The route action still has its complete body target, so Refresh
-          // must keep the higher-priority bar receipt rather than becoming a
-          // dead `r` key at exactly the width where it is needed.
-          { text: `Refresh [${KEYS.refresh.toUpperCase()}]`, short: 'Refresh', priority: 900, action: 'refresh' as const },
-          { text: 'Back [Esc]', priority: 1000, escape: true },
-        ]
-      }
+      const row = this.selectedDirectoryRow(snapshot)
+      const editable = this.editable(this.directoryMode === 'default' ? 'defaultModel' : 'allowedModels', snapshot)
+      const actionWord = row === undefined || !editable
+        ? undefined
+        : this.directoryMode === 'default' ? 'Select [Enter]' : 'Toggle [Enter]'
+      segments = [
+        ...(actionWord === undefined ? [] : [{ text: actionWord, priority: 850, action: 'route-toggle' as const }]),
+        { text: `Refresh [${formatKeyId(Key.ctrl('r'))}]`, short: 'Refresh', priority: 600, action: 'refresh' as const },
+        {
+          text: this.searchInput.getValue() === '' ? 'Back [Esc]' : 'Clear [Esc]',
+          priority: 1000,
+          escape: true,
+        },
+      ]
     } else if (snapshot.dirty && !this.ambiguous(snapshot)) {
       // A real dirty group keeps its local Discard even while an invalid draft
       // makes Save inadmissible; Save itself stays gated by its own facts.
@@ -2053,7 +2081,11 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     this.revoke()
     this.paint = undefined
     this.numberInput = undefined
+    this.searchInput.setValue('')
     this.searchInput.focused = false
+    this.directoryOffset = 0
+    this.selectedRoute = undefined
+    this.routeNotice = undefined
     this.controller.dispose()
   }
 }

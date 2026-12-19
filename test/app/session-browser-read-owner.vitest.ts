@@ -22,6 +22,11 @@ import { inertActivityObservation } from '../support/session-workspace-facts-fak
 import { SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
+import {
+  ScheduleUnavailableError,
+  type ScheduleCatalogEntry,
+  type SchedulePort,
+} from '../../src/runtime/schedule-port.ts'
 
 const DIAG = () => createDiag({ stderrLevel: 'off' })
 const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
@@ -99,6 +104,7 @@ function ownerFor(
     readonly onRenameSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameSession']
     readonly onRenameAdmission?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameAdmission']
     readonly onForkSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onForkSession']
+    readonly schedule?: SchedulePort
   } = {},
 ) {
   const diag = DIAG()
@@ -113,6 +119,7 @@ function ownerFor(
     ...(options.onRenameSession === undefined ? {} : { onRenameSession: options.onRenameSession }),
     ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
     ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
+    ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
   })
   return { owner, diag }
 }
@@ -1837,4 +1844,150 @@ test('a retired Fork page receives no trailing roster refresh from a late publis
   assert.equal((await pending).kind, 'forked', 'the published business result is preserved')
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(listCalls, 1, 'a retired panel starts no trailing refresh and revives no surface')
+})
+
+function scheduleProbe(initial: readonly ScheduleCatalogEntry[] = []) {
+  const listeners = new Set<() => void>()
+  const signals: Array<AbortSignal | undefined> = []
+  let read: (signal?: AbortSignal) => Promise<readonly ScheduleCatalogEntry[]> = async () => initial
+  const schedule = {
+    // The read owner consumes only catalog() and onChanged(); the remaining
+    // write members are deliberately absent from this read-only double.
+    catalog: (signal?: AbortSignal) => {
+      signals.push(signal)
+      return read(signal)
+    },
+    onChanged: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  } as unknown as SchedulePort
+  return {
+    schedule,
+    listeners,
+    signals,
+    setRead(next: (signal?: AbortSignal) => Promise<readonly ScheduleCatalogEntry[]>): void { read = next },
+    emit(): void { for (const listener of [...listeners]) listener() },
+  }
+}
+
+function scheduleEntry(
+  id: string,
+  status: ScheduleCatalogEntry['status'],
+  target: ScheduleCatalogEntry['target'],
+): ScheduleCatalogEntry {
+  return {
+    id,
+    kind: 'daily',
+    title: id,
+    prompt: `Prompt ${id}`,
+    time: '09:00:00',
+    timeZone: 'UTC',
+    scheduledAt: '2026-01-01T09:00:00.000Z',
+    target,
+    involvedSessionIds: [],
+    status,
+  } as unknown as ScheduleCatalogEntry
+}
+
+test('settled active fixed-session schedules expose target ids through refresh and fail soft', async (t) => {
+  const probe = new PresentationProbe()
+  const gate = deferred<readonly ScheduleCatalogEntry[]>()
+  const sched = scheduleProbe()
+  let reads = 0
+  sched.setRead(() => {
+    reads += 1
+    return reads === 1 ? gate.promise : Promise.resolve([])
+  })
+  const { owner, diag } = ownerFor(probe, reader({
+    list: async () => [row('session-current'), row('session-other')],
+  }), { schedule: sched.schedule })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is ready while the schedule read is still pending',
+    () => probe.latest()?.listState === 'ready')
+  assert.equal(sched.listeners.size, 1, 'one schedule subscription is installed for the open')
+  assert.equal(probe.latest()?.scheduledSessionIds?.size, 0, 'an unsettled schedule read exposes the empty set')
+  gate.resolve([
+    scheduleEntry('active-session', 'active', { kind: 'session', sessionId: 'session-target' as never }),
+    scheduleEntry('active-new-once', 'active', { kind: 'new_once', sessionId: 'session-once' as never, create: {} }),
+    scheduleEntry('active-session-2', 'active', { kind: 'session', sessionId: 'session-other' as never }),
+    scheduleEntry('paused-session', 'paused', { kind: 'session', sessionId: 'session-paused' as never }),
+    scheduleEntry('ended-session', 'ended', { kind: 'session', sessionId: 'session-ended' as never }),
+    scheduleEntry('active-new', 'active', { kind: 'new', create: {} }),
+  ])
+  await waitUntil('the active fixed-session targets settle', () =>
+    probe.latest()?.scheduledSessionIds?.has('session-target') === true)
+  assert.deepEqual([...(probe.latest()?.scheduledSessionIds ?? [])].sort(), [
+    'session-once', 'session-other', 'session-target',
+  ], 'only active fixed-session targets are included')
+
+  // A change-triggered refresh retains the last successful set while pending.
+  const second = deferred<readonly ScheduleCatalogEntry[]>()
+  sched.setRead((signal) => second.promise.then((value) => {
+    signal?.throwIfAborted()
+    return value
+  }))
+  sched.emit()
+  assert.equal(sched.signals.length, 2, 'onChanged starts one catalog read')
+  assert.equal(probe.latest()?.scheduledSessionIds?.has('session-target'), true,
+    'the last successful set stays visible during a refresh')
+  // A newer change supersedes the pending read; its late answer is dropped.
+  const third = deferred<readonly ScheduleCatalogEntry[]>()
+  sched.setRead((signal) => third.promise.then((value) => {
+    signal?.throwIfAborted()
+    return value
+  }))
+  sched.emit()
+  assert.equal(sched.signals.length, 3)
+  assert.equal(sched.signals[1]?.aborted, true, 'the superseded read signal is aborted')
+  second.resolve([scheduleEntry('stale', 'active', { kind: 'session', sessionId: 'session-stale' as never })])
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(probe.latest()?.scheduledSessionIds?.has('session-stale'), false)
+  third.resolve([scheduleEntry('next', 'active', { kind: 'session', sessionId: 'session-next' as never })])
+  await waitUntil('the newest read replaces the set', () =>
+    probe.latest()?.scheduledSessionIds?.has('session-next') === true)
+  assert.equal(probe.latest()?.scheduledSessionIds?.size, 1)
+
+  // An unavailable or failed read is fail-soft: empty set, no notification,
+  // and the session list stays ready.
+  sched.setRead(async () => { throw new ScheduleUnavailableError('schedule unavailable') })
+  sched.emit()
+  await waitUntil('ScheduleUnavailableError clears the set', () =>
+    probe.latest()?.scheduledSessionIds?.size === 0)
+  assert.equal(probe.latest()?.listState, 'ready')
+  assert.equal(probe.latest()?.listError, undefined)
+  assert.deepEqual(probe.notifications, [])
+  sched.setRead(async () => [scheduleEntry('recovered', 'active', { kind: 'session', sessionId: 'session-recovered' as never })])
+  sched.emit()
+  await waitUntil('a later success recovers the mark', () =>
+    probe.latest()?.scheduledSessionIds?.has('session-recovered') === true)
+  sched.setRead(async () => { throw new Error('catalog transport failed') })
+  sched.emit()
+  await waitUntil('a generic read failure also fails soft', () =>
+    probe.latest()?.scheduledSessionIds?.size === 0)
+  assert.equal(probe.latest()?.listState, 'ready')
+  assert.deepEqual(probe.notifications, [])
+})
+
+test('disposing the read owner aborts the schedule read and unsubscribes its listener', async (t) => {
+  const probe = new PresentationProbe()
+  const gate = deferred<readonly ScheduleCatalogEntry[]>()
+  const sched = scheduleProbe()
+  sched.setRead(() => gate.promise)
+  const { owner, diag } = ownerFor(probe, reader({
+    list: async () => [row('session-current'), row('session-other')],
+  }), { schedule: sched.schedule })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('the roster is accepted', () => probe.latest()?.listState === 'ready')
+  await waitUntil('the schedule read is in flight', () => sched.signals.length === 1)
+  const signal = sched.signals[0]!
+  const snapshotCount = probe.snapshots[0]!.length
+  owner.dispose()
+  assert.equal(signal.aborted, true, 'the in-flight schedule read is aborted')
+  assert.equal(sched.listeners.size, 0, 'the onChanged listener is unsubscribed')
+  gate.resolve([scheduleEntry('late', 'active', { kind: 'session', sessionId: 'session-late' as never })])
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(probe.snapshots[0]!.length, snapshotCount, 'a late catalog answer never publishes after dispose')
 })

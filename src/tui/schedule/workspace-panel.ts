@@ -82,6 +82,7 @@ import {
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { formatKeyId } from '../keybindings/hints.ts'
+import { SCHEDULE_RECOMMENDATIONS } from './recommendations.ts'
 
 type ScheduleHistoryMessageId = NonNullable<ScheduleWorkspaceSnapshot['history']>['records'][number]['messageId']
 
@@ -134,12 +135,15 @@ export interface ScheduleWorkspacePanelDeps {
   readonly columns: () => number
   /** Close the workspace (only the list root's Esc does this). */
   readonly close: () => void
+  /** Use one recommendation's prompt; the app closes the lease and prefills. */
+  readonly onUseRecommendation?: (prompt: string) => void
 }
 
 /** A semantic action painted somewhere in the frame. */
 type ScheduleAction =
   | 'new'
   | 'refresh'
+  | 'use-template'
   | 'clear-ended'
   | 'help'
   | 'search'
@@ -171,6 +175,7 @@ type ScheduleHit =
   | { readonly kind: 'search' }
   | { readonly kind: 'action'; readonly action: ScheduleAction }
   | { readonly kind: 'field'; readonly id: string }
+  | { readonly kind: 'recommendation'; readonly index: number }
 
 /** One painted pointer region of the last frame. */
 interface PaintedRegion {
@@ -233,6 +238,8 @@ interface BodyLine {
   /** The open editor chooser's heading, and the selected option's index. */
   readonly chooserTitle?: boolean
   readonly chooserIndex?: number
+  /** Recommendation rows carry their stable index for selection and hit maps. */
+  readonly recommendationIndex?: number
 }
 
 /** The panel-local chooser one editor field opens. */
@@ -281,6 +288,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
   private readonly historyExpandedMessageIds = new Set<ScheduleHistoryMessageId>()
   private editorScroll = 0
   private helpScroll = 0
+  private selectedRecommendationIndex = 0
   private frame: PaintedFrame | undefined
   private paintedConfirm: PaintedConfirm | undefined
   /** One in-flight press: the hit key AND the painted identity it started on. */
@@ -368,6 +376,16 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
       // The selection/filter/search changed: the controller's cursor wins
       // again over a wheel gesture that pinned the viewport.
       this.listScrollPinned = false
+    }
+    const wasRecommendations = this.emptyRecommendationsActive(previous)
+    const recommendations = this.emptyRecommendationsActive(snapshot)
+    if (wasRecommendations !== recommendations) {
+      this.pressed = undefined
+      this.listScroll = 0
+      this.listScrollPinned = false
+      this.selectedRecommendationIndex = 0
+    } else if (recommendations) {
+      this.selectedRecommendationIndex = this.currentRecommendationIndex()
     }
     const editorInstanceChanged = snapshot.editorEpoch !== previous.editorEpoch
       || snapshot.editor?.id !== previous.editor?.id
@@ -486,6 +504,15 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
       this.deps.close()
       return
     }
+    if (this.emptyRecommendationsActive()) {
+      if (matchesKey(data, 'up') || this.matchesLetter(data, 'k')) { this.moveRecommendation(-1); return }
+      if (matchesKey(data, 'down') || this.matchesLetter(data, 'j')) { this.moveRecommendation(1); return }
+      if (matchesKey(data, 'pageUp')) { this.moveRecommendation(-this.recommendationPageSize()); return }
+      if (matchesKey(data, 'pageDown')) { this.moveRecommendation(this.recommendationPageSize()); return }
+      if (matchesKey(data, 'home')) { this.moveRecommendationToEdge(false); return }
+      if (matchesKey(data, 'end')) { this.moveRecommendationToEdge(true); return }
+      if (matchesKey(data, 'enter')) { this.useRecommendation(); return }
+    }
     if (matchesKey(data, 'up') || this.matchesLetter(data, 'k')) {
       this.deps.dispatch({ kind: 'move', delta: -1 })
       return
@@ -538,6 +565,42 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     if (matchesKey(data, '?')) {
       this.deps.dispatch({ kind: 'open-help' })
     }
+  }
+
+  private emptyRecommendationsActive(snapshot: ScheduleWorkspaceSnapshot = this.snapshot): boolean {
+    return snapshot.mode === 'list' && snapshot.confirm === undefined
+      && snapshot.status === 'ready' && snapshot.total === 0
+  }
+  private effectiveLayout(columns: number, rows: number): ScheduleWorkspaceLayout {
+    return this.emptyRecommendationsActive() ? 'single' : scheduleWorkspaceLayout(columns, rows)
+  }
+  private currentRecommendationIndex(): number {
+    return Math.max(0, Math.min(SCHEDULE_RECOMMENDATIONS.length - 1, this.selectedRecommendationIndex))
+  }
+  private recommendationPageSize(): number {
+    return Math.max(1, Math.floor(this.deps.rows()) - 4)
+  }
+  private moveRecommendation(delta: number): void {
+    const next = Math.max(0, Math.min(SCHEDULE_RECOMMENDATIONS.length - 1, this.currentRecommendationIndex() + delta))
+    if (next === this.currentRecommendationIndex()) return
+    this.selectedRecommendationIndex = next
+    this.listScrollPinned = false
+    this.pressed = undefined
+    this.deps.requestRender()
+  }
+  private moveRecommendationToEdge(end: boolean): void {
+    const next = end ? SCHEDULE_RECOMMENDATIONS.length - 1 : 0
+    if (next === this.currentRecommendationIndex()) return
+    this.selectedRecommendationIndex = next
+    this.listScrollPinned = false
+    this.pressed = undefined
+    this.deps.requestRender()
+  }
+  private useRecommendation(): void {
+    if (!this.emptyRecommendationsActive()) return
+    const recommendation = SCHEDULE_RECOMMENDATIONS[this.currentRecommendationIndex()]
+    if (recommendation === undefined) return
+    this.deps.onUseRecommendation?.(recommendation.prompt)
   }
 
   private handleDetailInput(data: string): void {
@@ -976,7 +1039,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     const page = Math.max(1, Math.floor(this.deps.rows()) - 4)
     const frame = this.frame
     if (frame === undefined) return
-    const layout = scheduleWorkspaceLayout(Math.min(frame.width, Math.max(1, Math.floor(this.deps.columns()))), frame.height)
+    const layout = this.effectiveLayout(Math.min(frame.width, Math.max(1, Math.floor(this.deps.columns()))), frame.height)
     if (this.snapshot.mode === 'detail') {
       this.detailScroll = Math.max(0, this.detailScroll + direction * page)
       this.retirePressedOnPendingViewport(frame, layout, 'detail')
@@ -1042,7 +1105,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     const paintedWidth = Math.max(1, Math.floor(width))
     const rows = Math.max(1, Math.floor(this.deps.rows()))
     const columns = Math.max(1, Math.floor(this.deps.columns()))
-    const layout = scheduleWorkspaceLayout(Math.min(paintedWidth, columns), rows)
+    const layout = this.effectiveLayout(Math.min(paintedWidth, columns), rows)
     this.syncSearchInput()
     this.syncEditorInput()
     const snapshot = this.snapshot
@@ -1288,6 +1351,15 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     width: number,
     bodyHeight: number,
   ): void {
+    if (this.emptyRecommendationsActive()) {
+      const preview = this.recommendationPreview(width, bodyHeight)
+      const listHeight = Math.max(0, bodyHeight - preview.length)
+      const content = this.listBody(width)
+      this.listScroll = this.recommendationViewport(content, listHeight)
+      this.paintedViewport.list = this.paintSingleBody(lines, regions, width, listHeight, content, this.listScroll)
+      for (const line of preview) this.pushBodyLine(lines, regions, width, line)
+      return
+    }
     const content = this.listBody(width)
     this.listScroll = this.listViewport(content, bodyHeight)
     this.paintedViewport.list = this.paintSingleBody(lines, regions, width, bodyHeight, content, this.listScroll)
@@ -1357,6 +1429,10 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     const snapshot = this.snapshot
     const content: BodyLine[] = []
     if (snapshot.notice !== undefined) content.push(this.noticeLine(snapshot.notice))
+    if (this.emptyRecommendationsActive()) {
+      content.push(...this.recommendationListBody(width))
+      return content
+    }
     if (snapshot.rows.length === 0) {
       const empty = snapshot.total > 0
         ? 'No tasks match the current filter or search.'
@@ -1376,6 +1452,63 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
       })
     }
     return content
+  }
+
+  private recommendationListBody(width: number): readonly BodyLine[] {
+    const selectedIndex = this.currentRecommendationIndex()
+    const content: BodyLine[] = [
+      {
+        segments: [{
+          plain: truncateToWidth('No scheduled tasks yet. Pick a template to draft one:', Math.max(1, width), '…', false),
+          paint: color.textMuted,
+        }],
+      },
+    ]
+    for (const [index, recommendation] of SCHEDULE_RECOMMENDATIONS.entries()) {
+      const selected = index === selectedIndex
+      content.push({
+        recommendationIndex: index,
+        segments: [
+          { plain: selected ? '> ' : '  ', paint: selected ? color.primary : undefined },
+          {
+            plain: sanitizedPhysicalLine(recommendation.title),
+            paint: selected ? color.textStrong : color.text,
+          },
+          { plain: ' · ', paint: color.textMuted },
+          { plain: sanitizedPhysicalLine(recommendation.cadence), paint: color.textDim },
+        ],
+      })
+    }
+    return content
+  }
+
+  private recommendationPreview(width: number, bodyHeight: number): readonly BodyLine[] {
+    if (bodyHeight <= 2) return []
+    const recommendation = SCHEDULE_RECOMMENDATIONS[this.currentRecommendationIndex()]
+    if (recommendation === undefined) return []
+    const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(recommendation.prompt), Math.max(1, width))
+    const count = bodyHeight === 3 ? 1 : 2
+    const shown = [...wrapped.slice(0, count)]
+    if (wrapped.length > count && shown.length > 0) {
+      shown[shown.length - 1] = truncateToWidth(
+        [shown[shown.length - 1], ...wrapped.slice(count)].join(' '),
+        Math.max(1, width),
+        '…',
+        false,
+      )
+    }
+    while (shown.length < count) shown.push('')
+    return shown.map(line => ({ segments: [{ plain: line, paint: color.textDim }] }))
+  }
+
+  private recommendationViewport(content: readonly BodyLine[], bodyHeight: number): number {
+    if (bodyHeight <= 0 || this.listScrollPinned) return this.scrolled(this.listScroll, content.length, bodyHeight)
+    const selected = content.findIndex(line => line.recommendationIndex === this.currentRecommendationIndex())
+    if (selected < 0) return this.scrolled(this.listScroll, content.length, bodyHeight)
+    let next = this.listScroll
+    if (selected < next) next = selected
+    else if (selected >= next + bodyHeight) next = selected - bodyHeight + 1
+    return this.scrolled(next, content.length, bodyHeight)
   }
 
   private listTitleSegments(entry: ScheduleCatalogEntry, selected: boolean): readonly CellSegment[] {
@@ -1979,6 +2112,9 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     if (bodyLine.fieldId !== undefined) {
       regions.push({ row, from: 0, to: width, hit: { kind: 'field', id: bodyLine.fieldId } })
     }
+    if (bodyLine.recommendationIndex !== undefined) {
+      regions.push({ row, from: 0, to: width, hit: { kind: 'recommendation', index: bodyLine.recommendationIndex } })
+    }
   }
 
   private pushWideRow(
@@ -2086,6 +2222,12 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     } else {
       switch (this.snapshot.mode) {
         case 'list':
+          if (this.emptyRecommendationsActive()) {
+            add('Use template [Enter]', 9, 'use-template')
+            add('Refresh [r]', 8, 'refresh', 'Refresh')
+            add('Close [Esc]', 10, 'close', 'Esc')
+            break
+          }
           add('Enter details', 9, 'enter-detail', 'Enter')
           add('n create', 8, 'new', 'n')
           add('/ search', 7, 'search', '/')
@@ -2260,6 +2402,12 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     if (pane === 'help') {
       return { pane, value: this.scrolled(this.helpScroll, this.helpBody(frame.width).length, bodyHeight) }
     }
+    if (pane === 'list' && this.emptyRecommendationsActive()) {
+      const width = layout === 'wide' ? this.wideLeftWidth(frame.width) : frame.width
+      const preview = this.recommendationPreview(width, bodyHeight)
+      const listHeight = Math.max(0, bodyHeight - preview.length)
+      return { pane, value: this.recommendationViewport(this.listBody(width), listHeight) }
+    }
     if (layout === 'wide') {
       const leftWidth = this.wideLeftWidth(frame.width)
       const rightWidth = Math.max(1, frame.width - 2 - leftWidth)
@@ -2325,7 +2473,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     if (delta === 0) return undefined
     const step = delta < 0 ? -1 : 1
     if (this.snapshot.confirm !== undefined) return undefined
-    const layout = scheduleWorkspaceLayout(Math.min(frame.width, Math.max(1, Math.floor(this.deps.columns()))), frame.height)
+    const layout = this.effectiveLayout(Math.min(frame.width, Math.max(1, Math.floor(this.deps.columns()))), frame.height)
     if (this.snapshot.mode === 'list') {
       if (layout === 'wide' && event.x >= this.wideLeftWidth(frame.width) + 2) {
         this.detailScroll = Math.max(0, this.detailScroll + step)
@@ -2411,6 +2559,18 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
         if (!this.snapshot.rows.some(row => row.id === hit.id)) return
         this.deps.dispatch({ kind: 'open-detail', id: hit.id })
         return
+      case 'recommendation': {
+        if (!this.emptyRecommendationsActive()) return
+        if (hit.index < 0 || hit.index >= SCHEDULE_RECOMMENDATIONS.length) return
+        if (hit.index !== this.currentRecommendationIndex()) {
+          this.selectedRecommendationIndex = hit.index
+          this.listScrollPinned = false
+          this.deps.requestRender()
+          return
+        }
+        this.useRecommendation()
+        return
+      }
       case 'filter':
         // The chips are list-page affordances; a stale hit from another page
         // must never change the filter.
@@ -2439,6 +2599,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
     switch (action) {
       case 'new': this.deps.dispatch({ kind: 'open-create' }); return
       case 'refresh': this.deps.dispatch({ kind: 'refresh' }); return
+      case 'use-template': this.useRecommendation(); return
       case 'clear-ended': this.deps.dispatch({ kind: 'ask-clear-ended' }); return
       case 'help': this.deps.dispatch({ kind: 'open-help' }); return
       case 'search': this.focusSearch(); return
@@ -2671,6 +2832,7 @@ function hitKey(hit: ScheduleHit): string {
     case 'search': return 'search'
     case 'action': return `action:${hit.action}`
     case 'field': return `field:${hit.id}`
+    case 'recommendation': return `recommendation:${hit.index}`
   }
 }
 

@@ -37,6 +37,7 @@ import {
 } from '../support/tsp-picker-wire.ts'
 import { inertActivityObservation, unconfiguredSessionWorkspaceFacts } from '../support/session-workspace-facts-fake.ts'
 import type { ActivityObservation } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { ScheduleCatalogEntry, SchedulePort } from '../../src/runtime/schedule-port.ts'
 
 /** An observation that publishes the given facts for every roster commit. */
 function fixedActivityObservation(
@@ -251,6 +252,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
     | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
     | 'onForkSession' | 'archiveCurrentSupported'
+    | 'schedule'
     | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'onArchiveAllWorkspaceSessions' | 'workspaceMoveAnchor' | 'workspaceOrderPosition'
   > = {},
   currentSessionId: string | null = 'session-current',
@@ -425,6 +427,79 @@ test('raw query text and cursor survive a late projection while input continues'
   await waitUntil('typing continues after the retained separator', () => props(pane).query === 'hello world')
   assert.equal(props(pane).cursor, 11)
   assert.equal(m.fatals.length, 0)
+})
+
+test('TSP paints Scheduled only for idle rows targeted by an active schedule', async (t) => {
+  const activity = [
+    {
+      sessionId: 'session-current',
+      running: true,
+      pendingKinds: [] as const,
+      continuedQuestionCallIds: [] as const,
+      attention: 'none' as const,
+      attentionSourceState: 'known' as const,
+    },
+    {
+      sessionId: 'session-other',
+      running: false,
+      pendingKinds: [] as const,
+      continuedQuestionCallIds: [] as const,
+      attention: 'none' as const,
+      attentionSourceState: 'known' as const,
+    },
+  ]
+  const facts: SessionWorkspaceFactsPort = {
+    observeActivity: () => fixedActivityObservation(rows =>
+      activity.filter(fact => rows.some(row => row.id === fact.sessionId))),
+    readActivity: async () => { throw new Error('the Browser never takes a whole-roster sample') },
+    followWorkspaces: (signal) => ({
+      dispose() {},
+      isCurrent: () => true,
+      async *[Symbol.asyncIterator]() {
+        yield {
+          type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [] as const,
+          items: [{ workspaceId: 'ws', path: '/srv/ws', title: 'Workspace', sessionIds: ['session-current', 'session-other'] }],
+        }
+        if (signal?.aborted === true) return
+        await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }),
+  }
+  const listeners = new Set<() => void>()
+  let entries: readonly ScheduleCatalogEntry[] = [
+    {
+      id: 'sched-working', status: 'active', target: { kind: 'session', sessionId: 'session-current' },
+    },
+    {
+      id: 'sched-idle', status: 'active', target: { kind: 'session', sessionId: 'session-other' },
+    },
+    {
+      id: 'sched-paused', status: 'paused', target: { kind: 'session', sessionId: 'session-other' },
+    },
+  ] as unknown as readonly ScheduleCatalogEntry[]
+  const schedule = {
+    catalog: async () => entries,
+    onChanged: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  } as unknown as SchedulePort
+  const m = await mounted(t, reader({
+    list: async () => [row('session-current'), row('session-other', { updatedAt: 90 })],
+  }), false, 'ready', {}, { sessionBrowser: true }, facts, { schedule })
+  const { pane } = m
+  const badges = (id: string): Array<Record<string, unknown>> =>
+    (items(pane).find(item => item.id === `session:${id}`)?.badges ?? []) as Array<Record<string, unknown>>
+  await waitUntil('the idle scheduled badge is painted', () =>
+    badges('session-other').some(badge => badge.text === 'Scheduled' && badge.tone === 'muted'))
+  assert.equal(badges('session-current').some(badge => badge.text === 'Scheduled'), false,
+    'the working row keeps its primary Working status without a Scheduled badge')
+  assert.match(String(items(pane).find(item => item.id === 'session:session-current')?.detail ?? ''), /Working/u)
+  entries = []
+  for (const listener of [...listeners]) listener()
+  await waitUntil('a schedule change removes the badge', () =>
+    badges('session-other').some(badge => badge.text === 'Scheduled') === false)
+  assert.equal(listeners.size, 1, 'the subscription remains attached until close')
 })
 
 test('whitespace-only input while typed Resume loads suppresses the native direct switch', async (t) => {

@@ -458,7 +458,7 @@ export function createRemoteSemantics(
     // the narrow schedule face is a typed view of THIS one method.
     schedule: new RemoteSchedulePort(
       remote.schedule,
-      forwardedEvents as unknown as RemoteScheduleEvents,
+      { $on: forwardedEvents as unknown as RemoteScheduleEvents['$on'] },
       generation,
     ),
     sessionAutoResume,

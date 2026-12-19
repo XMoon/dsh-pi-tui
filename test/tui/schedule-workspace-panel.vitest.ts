@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
+import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@xmoon76/pi-tui'
 import {
   ScheduleWorkspacePanel,
 } from '../../src/tui/schedule/workspace-panel.ts'
@@ -24,6 +24,7 @@ import {
 } from '../../src/app/schedule/presentation.ts'
 import { editorFields } from '../../src/domain/schedule/form.ts'
 import type { ScheduleEditorDraft } from '../../src/domain/schedule/form.ts'
+import { SCHEDULE_RECOMMENDATIONS } from '../../src/tui/schedule/recommendations.ts'
 
 interface FrameSize {
   readonly columns: number
@@ -106,7 +107,11 @@ interface Harness {
   readonly resetDispatches: () => void
 }
 
-function harness(initial: ScheduleWorkspaceSnapshot, size: FrameSize): Harness {
+function harness(
+  initial: ScheduleWorkspaceSnapshot,
+  size: FrameSize,
+  hooks: { readonly onUseRecommendation?: (prompt: string) => void } = {},
+): Harness {
   let snapshot = initial
   let closed = 0
   const dispatches: ScheduleIntent[] = []
@@ -117,6 +122,7 @@ function harness(initial: ScheduleWorkspaceSnapshot, size: FrameSize): Harness {
     rows: () => size.rows,
     columns: () => size.columns,
     close: () => { closed += 1 },
+    ...(hooks.onUseRecommendation === undefined ? {} : { onUseRecommendation: hooks.onUseRecommendation }),
   })
   return {
     click: (x: number, y: number): void => {
@@ -1635,4 +1641,139 @@ test('cross-line caret movement preserves the VISUAL cell column in mixed CJK/La
     fieldId: 'prompt',
     value: '汉字\nabYcd',
   }])
+})
+
+test('an empty ready schedule paints the eight English templates with the guide and prompt preview', () => {
+  const view = harness(workspace(), { columns: 120, rows: 30 })
+  const lines = view.plain()
+  const text = lines.join('\n')
+  assert.match(text, /No scheduled tasks yet\. Pick a template to draft one:/u)
+  for (const recommendation of SCHEDULE_RECOMMENDATIONS) {
+    assert.match(text, new RegExp(`${recommendation.title} · ${recommendation.cadence.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'u'))
+  }
+  assert.equal(lines.filter(line => line.includes('Daily brief · Weekdays at 9:00')).length, 1,
+    'the template row appears once')
+  assert.ok(text.includes('Create an automation task named "Daily brief"'),
+    'the fixed preview shows the highlighted template prompt summary')
+  assert.doesNotMatch(text, /Details/u, 'the empty workspace stays one full-width column even at 120×30')
+  assert.equal(lines.at(-1)?.trimEnd(), 'Use template [Enter] · Refresh [r] · Close [Esc]')
+
+  const narrow = harness(workspace(), { columns: 44, rows: 8 })
+  const narrowLines = narrow.plain()
+  assert.equal(narrowLines.length, 8)
+  for (const line of narrowLines) assert.ok(visibleWidth(line) <= 44, `44-column line stays within bounds: ${line}`)
+  assert.match(narrowLines.join('\n'), /No scheduled tasks yet\. Pick a template to/u,
+    'the 44-column guide safely truncates on its fixed row')
+  assert.match(narrowLines.join('\n'), /> Daily brief · Weekdays at 9:00/u)
+  assert.ok((narrowLines.at(-1) ?? '').includes('Use template [Enter]'))
+  assert.ok((narrowLines.at(-1) ?? '').includes('Close [Esc]'))
+  narrow.panel.handleInput('\x1b[F')
+  const bottom = narrow.plain()
+  for (const line of bottom) assert.ok(visibleWidth(line) <= 44)
+  assert.match(bottom.join('\n'), /> Weekly workout plan · Sundays at 20:00/u, 'End reveals the last template')
+
+  const tiny = harness(workspace(), { columns: 44, rows: 5 })
+  const tinyLines = tiny.plain()
+  assert.equal(tinyLines.length, 5)
+  for (const line of tinyLines) assert.ok(visibleWidth(line) <= 44)
+  assert.doesNotMatch(tinyLines.join('\n'), /Create an automation task/u, 'a very short grant omits the preview')
+  assert.match(tinyLines.join('\n'), /> Daily brief/u, 'the template list still paints and stays reachable')
+})
+
+test('templates render only in ready empty list states and disappear when tasks appear', () => {
+  const notEmpty = [
+    workspace({ status: 'loading' }),
+    workspace({ status: 'error', statusMessage: 'offline' }),
+    workspace({ status: 'stale' }),
+    workspace({ mode: 'detail' }),
+    workspace({ rows: [task({ id: 't1', title: 'Existing task' })], total: 1, selectedId: 't1' }),
+    workspace({ rows: [], total: 2 }),
+  ]
+  for (const snapshot of notEmpty) {
+    const text = harness(snapshot, { columns: 120, rows: 30 }).plain().join('\n')
+    assert.doesNotMatch(text, /No scheduled tasks yet\. Pick a template to draft one:|Use template \[Enter\]/u)
+  }
+  const view = harness(workspace(), { columns: 100, rows: 30 })
+  assert.match(view.plain().join('\n'), /Use template \[Enter\]/u)
+  view.setSnapshot(workspace({
+    rows: [task({ id: 't1', title: 'Existing task' })],
+    total: 1,
+    selectedId: 't1',
+  }))
+  const lines = view.plain().join('\n')
+  assert.match(lines, /Existing task/u)
+  assert.match(lines, /Enter details/u)
+  assert.doesNotMatch(lines, /Use template \[Enter\]|Pick a template to draft one/u)
+})
+
+test('recommendation keyboard navigation clamps and updates the preview; Enter uses the highlight', () => {
+  const used: string[] = []
+  const view = harness(workspace(), { columns: 120, rows: 30 }, {
+    onUseRecommendation: prompt => { used.push(prompt) },
+  })
+  for (const key of ['\x1b[B', 'j']) view.panel.handleInput(key)
+  let preview = view.plain().join('\n')
+  assert.match(preview, /> Issue scan · Weekdays at 10:00/u)
+  assert.match(preview, /scan new issues/u)
+  view.panel.handleInput('k')
+  preview = view.plain().join('\n')
+  assert.match(preview, /> Weekly review · Fridays at 16:00/u)
+  assert.match(preview, /every Friday at 16:00/u)
+  view.panel.handleInput('\x1b[6~') // PageDown
+  view.panel.handleInput('\x1b[5~') // PageUp
+  view.panel.handleInput('\x1b[F') // End
+  view.panel.handleInput('\x1b[F')
+  assert.match(view.plain().join('\n'), /> Weekly workout plan · Sundays at 20:00/u)
+  view.panel.handleInput('\x1b[H') // Home
+  view.panel.handleInput('\x1b[H')
+  assert.match(view.plain().join('\n'), /> Daily brief · Weekdays at 9:00/u)
+  view.resetDispatches()
+  view.panel.handleInput('\r')
+  assert.deepEqual(used, [SCHEDULE_RECOMMENDATIONS[0]!.prompt], 'Enter uses the highlighted template prompt')
+  view.panel.handleInput('r')
+  assert.deepEqual(view.dispatches, [{ kind: 'refresh' }])
+  view.panel.handleInput('\x1b')
+  assert.equal(view.closeCount(), 1)
+})
+
+test('recommendation pointer selection, second-click use, wheel and action-bar clicks share the frame hitmap', () => {
+  const used: string[] = []
+  const view = harness(workspace(), { columns: 120, rows: 30 }, {
+    onUseRecommendation: prompt => { used.push(prompt) },
+  })
+  const lines = view.plain()
+  const weatherRow = lines.findIndex(line => line.includes('Weather and travel'))
+  assert.ok(weatherRow >= 0)
+  view.click(4, weatherRow)
+  const selected = view.plain()
+  assert.match(selected.join('\n'), /> Weather and travel · Daily at 7:30/u)
+  assert.equal(used.length, 0, 'the first click only highlights the template')
+  assert.match(selected.join('\n'), /weather in my city/u, 'the preview follows the highlighted template')
+  view.click(4, weatherRow)
+  assert.deepEqual<string[]>(used, [SCHEDULE_RECOMMENDATIONS[6]!.prompt])
+
+  const bar = harness(workspace(), { columns: 120, rows: 30 }, {
+    onUseRecommendation: prompt => { used.push(prompt) },
+  })
+  const barLine = bar.plain().at(-1) ?? ''
+  bar.click(barLine.indexOf('Use template [Enter]') + 1, bar.plain().length - 1)
+  assert.equal(used.at(-1), SCHEDULE_RECOMMENDATIONS[0]!.prompt, 'the action bar uses the highlighted template')
+  bar.resetDispatches()
+  bar.click(barLine.indexOf('Refresh [r]') + 1, bar.plain().length - 1)
+  assert.deepEqual(bar.dispatches, [{ kind: 'refresh' }])
+  bar.click(barLine.indexOf('Close [Esc]') + 1, bar.plain().length - 1)
+  assert.equal(bar.closeCount(), 1)
+
+  const wheelView = harness(workspace(), { columns: 44, rows: 8 })
+  const before = wheelView.plain().join('\n')
+  assert.match(before, /No scheduled tasks yet/u)
+  const wheelEvent = (delta: number): TuiMouseEvent => ({
+    type: 'wheel', button: 'none', x: 2, y: 3, screenX: 2, screenY: 3,
+    width: 44, height: 8, shift: false, alt: false, ctrl: false, wheelDelta: delta,
+  })
+  assert.equal(wheelView.panel.handleMouse(wheelEvent(1))?.handled, true)
+  const afterWheel = wheelView.plain().join('\n')
+  assert.doesNotMatch(afterWheel, /No scheduled tasks yet\. Pick a template/u, 'wheel scrolls the template list')
+  assert.match(afterWheel, /Daily brief/u)
+  assert.ok(afterWheel.split('\n').every(line => visibleWidth(line) <= 44))
 })
