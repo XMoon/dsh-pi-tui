@@ -164,6 +164,16 @@ export function formatKeyId(key: KeyId): string {
   return [...mods, baseLabel].join('+')
 }
 
+/**
+ * The fullscreen terminal attach raw-TTY detach chord (Phase 3B PR3b).
+ *
+ * Attach owns the raw terminal and bypasses the Host keymap, so the chord has
+ * no remap action; the key id and its derived label live here so the attach
+ * title, status bar and guide copy share one key-label authority.
+ */
+export const TERMINAL_ATTACH_DETACH_KEY: KeyId = 'ctrl+]'
+export const TERMINAL_ATTACH_DETACH_LABEL = formatKeyId(TERMINAL_ATTACH_DETACH_KEY)
+
 /** Format a `<leader>X` sequence label (`<leader>t` → `Leader T`). */
 export function formatLeaderSequence(completingKey: KeyId): string {
   return `Leader ${formatKeyId(completingKey)}`

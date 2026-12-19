@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
+import { visibleWidth } from '@xmoon76/pi-tui'
 import type { RemoteStreamHandle } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   TerminalEnvironment,
@@ -168,7 +169,7 @@ function terminalInfo(overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo
     shell: { path: '/bin/sh', args: [], name: 'sh' },
     cwd: '/workspace',
     cols: 80,
-    rows: 24,
+    rows: 23,
     state: 'running',
     exitCode: null,
     origin: 'agent',
@@ -268,6 +269,326 @@ function assertTerminalRestored(fixture: Awaited<ReturnType<typeof started>>): v
   assert.ok(output.includes('\x1b[?25h\x1b[0m\x1b[?1049l'),
     'cursor visibility, SGR and the main screen are restored')
 }
+
+function statusBars(fixture: Awaited<ReturnType<typeof started>>): string[] {
+  return [...fixture.stdout.text().matchAll(/\x1b\[0;7m([^\x1b]*)\x1b\[K\x1b\[0m\x1b8/gu)]
+    .map(match => match[1]!)
+}
+
+test('the status bar reserves the bottom row, reports rows-1 and redraws for info and resize', async () => {
+  const fixture = await started({ columns: 80, rows: 24, env: { maxCols: 120, maxRows: 40 } })
+  const stream = fixture.getStream()!
+  const initial = fixture.stdout.text()
+  assert.match(initial, /\x1b7\x1b\[1;23r\x1b\[24;1H\x1b\[0;7m/u)
+  assert.match(initial, /\x1b\[K\x1b\[0m\x1b8\x1b\[H/u)
+  assert.equal(statusBars(fixture).length, 1, 'the connecting bar is painted before the Host attach opens')
+  assert.equal(statusBars(fixture)[0]!.includes(`DSH Terminal · ${TERMINAL_ID} · connecting…`), true)
+  assert.equal(statusBars(fixture)[0]!.includes('Ctrl+] detach'), true)
+
+  const info = terminalInfo({ title: 'Agent term', origin: 'agent', control: 'user', rows: 24 })
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  await vi.waitFor(() => {
+    assert.deepEqual(stream.sent[0], { type: 'resize', sequence: 1, cols: 80, rows: 23 })
+  })
+  let bars = statusBars(fixture)
+  assert.equal(bars.length, 2, 'snapshot redraws the bar with the live terminal identity')
+  assert.ok(bars[1]!.includes('DSH Terminal · Agent term · agent (user control)'))
+  assert.equal(bars[1]!.includes('Ctrl+] detach'), true)
+
+  fixture.stdout.emitResize(40, 10)
+  await vi.waitFor(() => {
+    assert.deepEqual(stream.sent[1], { type: 'resize', sequence: 2, cols: 40, rows: 9 })
+  })
+  bars = statusBars(fixture)
+  assert.equal(bars.length, 3, 'a raw resize redraws the bar at the new width')
+  assert.equal(visibleWidth(bars[2]!), 40)
+  assert.ok(bars[2]!.startsWith(' '))
+  assert.ok(bars[2]!.endsWith('Ctrl+] detach '))
+  assert.ok(bars[2]!.includes('…'), 'the left side truncates before the fixed detach label')
+  assert.ok(fixture.stdout.text().includes('\x1b[1;9r\x1b[10;1H\x1b[0;7m'))
+
+  stream.push({
+    type: 'state',
+    info: { ...info, title: 'Build', origin: 'user', control: 'user', rows: 10 },
+    writable: true,
+  })
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build'))
+    assert.equal(statusBars(fixture).at(-1)!.includes('agent (user control)'), false)
+  })
+  assert.equal(stream.sent.length, 2, 'a state redraw does not send an extra resize')
+
+  fixture.stdout.emitResize(8, 6)
+  await vi.waitFor(() => {
+    assert.deepEqual(stream.sent[2], { type: 'resize', sequence: 3, cols: 8, rows: 5 })
+  })
+  bars = statusBars(fixture)
+  assert.equal(bars.length, 5)
+  assert.equal(visibleWidth(bars[4]!), 8)
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('short terminals disable the status bar and report the full row count', async () => {
+  const fixture = await started({ columns: 80, rows: 3 })
+  const stream = fixture.getStream()!
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false, 'no status bar is painted')
+  assert.equal(fixture.stdout.text().includes('Ctrl+] detach'), false)
+  const info = terminalInfo({ cols: 80, rows: 3 })
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(stream.sent.filter(item => item.type === 'resize').length, 0,
+    'a 3-row terminal reports rows=3 without DECSTBM')
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false)
+  stream.push({ type: 'output', sequence: 2, data: '\x1b[2JAFTER-RESET' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('AFTER-RESET'))
+  })
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false,
+    'reset output never paints a status bar when it is disabled')
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('the status bar redraws after reset output and state changes while ordinary output leaves it alone', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  assert.equal(statusBars(fixture).length, 1)
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(statusBars(fixture).length, 2)
+
+  stream.push({ type: 'output', sequence: 2, data: 'PLAIN-OUTPUT' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('PLAIN-OUTPUT'))
+  })
+  assert.equal(statusBars(fixture).length, 2, 'ordinary output does not repaint the bar')
+
+  stream.push({ type: 'output', sequence: 3, data: 'RESET-REGION\x1b[r' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('RESET-REGION'))
+  })
+  assert.equal(statusBars(fixture).length, 3, 'a scroll-region reset redraws the region and bar')
+  stream.push({ type: 'output', sequence: 4, data: '\x1b[2JCLEAR-2J' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('CLEAR-2J'))
+  })
+  assert.equal(statusBars(fixture).length, 4, 'CSI 2J redraws the bar')
+  stream.push({ type: 'output', sequence: 5, data: '\x1b[3JSCROLLBACK-3J' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('SCROLLBACK-3J'))
+  })
+  assert.equal(statusBars(fixture).length, 5, 'CSI 3J redraws the bar')
+  stream.push({ type: 'output', sequence: 6, data: '\x1b[JERASE-DEFAULT' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('ERASE-DEFAULT'))
+  })
+  assert.equal(statusBars(fixture).length, 6, 'default CSI J (erase below) redraws the bar')
+  stream.push({ type: 'output', sequence: 7, data: '\x1b[0JERASE-ZERO' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('ERASE-ZERO'))
+  })
+  assert.equal(statusBars(fixture).length, 7, 'explicit CSI 0J redraws the bar')
+
+  stream.push({ type: 'state', info: { ...info, title: 'Renamed' }, writable: true })
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Renamed · running'))
+  })
+  assert.equal(statusBars(fixture).length, 8, 'a running state frame redraws the bar')
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('split reset control sequences redraw the bar only after the remote sequence completes', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(statusBars(fixture).length, 2)
+
+  stream.push({ type: 'output', sequence: 2, data: 'A\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('A\x1b['))
+  })
+  assert.equal(statusBars(fixture).length, 2, 'an incomplete CSI never triggers a bar injection')
+  stream.push({ type: 'state', info: { ...info, title: 'Mid' }, writable: true })
+  stream.push({ type: 'output', sequence: 3, data: '2JB' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('A\x1b[2JB'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 3)
+  })
+  assert.ok(fixture.stdout.text().includes('A\x1b[2JB\x1b7'),
+    'the state redraw waits until the split CSI has completed')
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Mid · running'))
+
+  stream.push({ type: 'output', sequence: 4, data: 'C\x1b' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('C\x1b'))
+  })
+  assert.equal(statusBars(fixture).length, 3)
+  stream.push({ type: 'output', sequence: 5, data: '[1;22rD' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('C\x1b[1;22rD'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 4)
+  })
+  assert.ok(fixture.stdout.text().includes('C\x1b[1;22rD\x1b7'))
+
+  stream.push({ type: 'output', sequence: 6, data: 'E\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('E\x1b['))
+  })
+  const beforeResize = statusBars(fixture).length
+  fixture.stdout.emitResize(40, 10)
+  assert.equal(statusBars(fixture).length, beforeResize,
+    'a resize never injects the bar inside an unfinished CSI')
+  assert.ok(fixture.stdout.text().endsWith('E\x1b['))
+  stream.push({ type: 'output', sequence: 7, data: '2JF' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('E\x1b[2JF'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, beforeResize + 1)
+  })
+  assert.ok(fixture.stdout.text().includes('E\x1b[2JF\x1b7'))
+  assert.equal(visibleWidth(statusBars(fixture).at(-1)!), 40)
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('redraws stay outside unfinished escape, OSC and control-string sequences', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(statusBars(fixture).length, 2)
+
+  stream.push({ type: 'output', sequence: 2, data: 'G\x1b[2J\x1b[' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('G\x1b[2J\x1b['))
+  })
+  assert.equal(statusBars(fixture).length, 2,
+    'a completed reset defers its bar while a trailing CSI is unfinished')
+  stream.push({ type: 'output', sequence: 3, data: '?25lH' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('G\x1b[2J\x1b[?25lH'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 3)
+  })
+  assert.ok(fixture.stdout.text().includes('G\x1b[2J\x1b[?25lH\x1b7'))
+
+  stream.push({ type: 'output', sequence: 4, data: 'O\x1b]0;hello' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('O\x1b]0;hello'))
+  })
+  stream.push({ type: 'state', info: { ...info, title: 'Osc title' }, writable: true })
+  stream.push({ type: 'output', sequence: 5, data: '\x07TAIL' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('O\x1b]0;hello\x07TAIL'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 4)
+  })
+  assert.ok(fixture.stdout.text().includes('O\x1b]0;hello\x07TAIL\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc title · running'))
+
+  stream.push({ type: 'output', sequence: 6, data: 'P\x1b]0;hi\x1b' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('P\x1b]0;hi\x1b'))
+  })
+  stream.push({ type: 'state', info: { ...info, title: 'Osc ST' }, writable: true })
+  stream.push({ type: 'output', sequence: 7, data: '\\Q' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('P\x1b]0;hi\x1b\\Q'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, 5)
+  })
+  assert.ok(fixture.stdout.text().includes('P\x1b]0;hi\x1b\\Q\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc ST · running'))
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
+
+test('control strings abort on CAN, SUB or a new escape without stranding the bar', async () => {
+  const fixture = await started()
+  const stream = fixture.getStream()!
+  const info = terminalInfo()
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  let bars = 2
+  let outputSequence = 2
+
+  for (const [bytes, title] of [
+    ['X\x1b]0;x\x18', 'Osc CAN'],
+    ['Y\x1b]0;y\x1a', 'Osc SUB'],
+    ['D\x1bPq#0\x18', 'Dcs CAN'],
+    ['E\x1bPfoo\x1a', 'Dcs SUB'],
+    ['A\x1b_Gdata\x18', 'Apc CAN'],
+    ['F\x1b_bar\x1a', 'Apc SUB'],
+  ] as const) {
+    stream.push({ type: 'output', sequence: outputSequence++, data: bytes })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().endsWith(bytes))
+    })
+    assert.equal(statusBars(fixture).length, bars)
+    stream.push({ type: 'state', info: { ...info, title }, writable: true })
+    await vi.waitFor(() => {
+      assert.equal(statusBars(fixture).length, bars + 1)
+    })
+    assert.ok(statusBars(fixture).at(-1)!.includes(`DSH Terminal · ${title} · running`))
+    assert.ok(fixture.stdout.text().includes(`${bytes}\x1b7`))
+    bars += 1
+  }
+
+  for (const payload of ['O\x1b]0;x', 'D\x1bPq', 'A\x1b_Gdata'] as const) {
+    const first = `${payload}\x1b[`
+    stream.push({ type: 'output', sequence: outputSequence++, data: first })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().endsWith(first))
+    })
+    assert.equal(statusBars(fixture).length, bars)
+    stream.push({ type: 'output', sequence: outputSequence++, data: '2JZ' })
+    await vi.waitFor(() => {
+      assert.ok(fixture.stdout.text().includes(`${first}2JZ`))
+    })
+    await vi.waitFor(() => {
+      assert.equal(statusBars(fixture).length, bars + 1)
+    })
+    assert.ok(fixture.stdout.text().includes(`${first}2JZ\x1b7`))
+    bars += 1
+  }
+
+  stream.push({ type: 'output', sequence: outputSequence++, data: 'H\x1bPqopen' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().endsWith('H\x1bPqopen'))
+  })
+  assert.equal(statusBars(fixture).length, bars)
+  stream.push({ type: 'state', info: { ...info, title: 'Dcs pending' }, writable: true })
+  stream.push({ type: 'output', sequence: outputSequence++, data: '\x1b\\TAIL' })
+  await vi.waitFor(() => {
+    assert.ok(fixture.stdout.text().includes('H\x1bPqopen\x1b\\TAIL'))
+  })
+  await vi.waitFor(() => {
+    assert.equal(statusBars(fixture).length, bars + 1)
+  })
+  assert.ok(fixture.stdout.text().includes('H\x1bPqopen\x1b\\TAIL\x1b7'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Dcs pending · running'))
+
+  fixture.stdin.emitData('\x1d')
+  assert.equal((await fixture.result).reason, 'detached')
+})
 
 test('snapshot renders, output passes through and a clamped resize is sent for a size mismatch', async () => {
   const fixture = await started({ columns: 200, rows: 60, env: { maxCols: 120, maxRows: 40 } })

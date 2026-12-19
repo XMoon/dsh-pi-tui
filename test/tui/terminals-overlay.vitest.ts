@@ -19,6 +19,7 @@ import {
   type TerminalsCommandDeps,
 } from '../../src/tui/commands/terminals.ts'
 import { TerminalsOverlay } from '../../src/tui/components/terminals-overlay.ts'
+import { color } from '../../src/tui/theme/runtime.ts'
 import type { TerminalAttachResult } from '../../src/tui/terminal/attach-session.ts'
 import type { TuiCommandSpec } from '../../src/commands.ts'
 import {
@@ -58,6 +59,8 @@ class TestTerminalPort implements TerminalPort {
   environmentCalls = 0
   maxCols = 120
   maxRows = 40
+  private watchVersion = 0
+  private readonly watchWaiters = new Set<() => void>()
 
   async environment(): Promise<TerminalEnvironment> {
     this.environmentCalls += 1
@@ -82,7 +85,7 @@ class TestTerminalPort implements TerminalPort {
 
   async create(_sessionId: string, request: TerminalCreateRequest): Promise<WebTerminalInfo> {
     this.createCalls.push(request)
-    return {
+    const created: WebTerminalInfo = {
       id: request.id,
       title: 'New terminal',
       shell: { path: request.shellPath ?? '/bin/sh', args: [], name: 'shell' },
@@ -94,26 +97,34 @@ class TestTerminalPort implements TerminalPort {
       origin: 'user',
       control: 'user',
     }
+    this.publish([...this.terminals, created])
+    return created
   }
 
   watch(_sessionId: string, signal: AbortSignal): AsyncIterable<readonly WebTerminalInfo[]> {
     this.watchCalls += 1
     this.watchSignals.push(signal)
-    const initial = this.terminals
     const port = this
     return {
       [Symbol.asyncIterator]: async function* () {
+        let version = port.watchVersion
         try {
-          yield initial
-          await new Promise<void>((resolve) => {
-            if (signal.aborted) resolve()
-            else signal.addEventListener('abort', () => resolve(), { once: true })
-          })
+          while (!signal.aborted) {
+            yield port.terminals
+            await port.waitForWatchChange(version, signal)
+            version = port.watchVersion
+          }
         } finally {
           port.watchClosed += 1
         }
       },
     }
+  }
+
+  publish(terminals: WebTerminalInfo[]): void {
+    this.terminals = terminals
+    this.watchVersion += 1
+    for (const wake of [...this.watchWaiters]) wake()
   }
 
   attach(): never {
@@ -134,6 +145,19 @@ class TestTerminalPort implements TerminalPort {
   }
 
   dispose(): void {}
+
+  private waitForWatchChange(version: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.watchVersion !== version) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const wake = (): void => {
+        this.watchWaiters.delete(wake)
+        signal.removeEventListener('abort', wake)
+        resolve()
+      }
+      this.watchWaiters.add(wake)
+      signal.addEventListener('abort', wake, { once: true })
+    })
+  }
 }
 
 function terminalInfo(overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo {
@@ -212,6 +236,74 @@ function plainView(vt: VirtualTerminal): string {
   return plainLines(vt).join('\n')
 }
 
+function plainOverlay(rows: readonly string[]): string {
+  return rows.map(line => stripTerminalSequences(line)).join('\n')
+}
+
+function directOverlay(port: TestTerminalPort): { readonly overlay: TerminalsOverlay; readonly closed: () => number } {
+  let closeCalls = 0
+  const overlay = new TerminalsOverlay({
+    sessionId: 'session-1',
+    port,
+    attachTerminal: async () => ({ ok: false }),
+    notify: () => {},
+    close: () => { closeCalls += 1 },
+    requestRender: () => {},
+    runOwned: (label, task, settle) => runOwned(label, task, { ...settle, diag }),
+  })
+  return { overlay, closed: () => closeCalls }
+}
+
+function roleStart(paint: (text: string) => string): string {
+  const sample = paint('x')
+  return sample.slice(0, sample.indexOf('x'))
+}
+
+function directMouse(
+  type: TuiMouseEvent['type'],
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  overrides: Partial<TuiMouseEvent> = {},
+): TuiMouseEvent {
+  return {
+    type,
+    button: 'left',
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...overrides,
+  }
+}
+
+function directCell(rows: readonly string[], text: string): { readonly row: number; readonly col: number } | undefined {
+  const plainRows = rows.map(line => stripTerminalSequences(line))
+  const row = plainRows.findIndex(line => line.includes(text))
+  if (row < 0) return undefined
+  const line = plainRows[row]!
+  return { row, col: visibleWidth(line.slice(0, line.indexOf(text))) }
+}
+
+function directClick(
+  overlay: TerminalsOverlay,
+  width: number,
+  text: string,
+  overrides: Partial<TuiMouseEvent> = {},
+): void {
+  const rows = overlay.render(width)
+  const cell = directCell(rows, text)
+  assert.ok(cell !== undefined, `expected ${JSON.stringify(text)} in overlay:\n${rows.map(stripTerminalSequences).join('\n')}`)
+  overlay.handleMouse(directMouse('press', cell.col, cell.row, width, rows.length, overrides))
+  overlay.handleMouse(directMouse('click', cell.col, cell.row, width, rows.length, overrides))
+}
+
 function findCell(vt: VirtualTerminal, text: string): { readonly row: number; readonly col: number } | undefined {
   const lines = plainLines(vt)
   for (let row = 0; row < lines.length; row += 1) {
@@ -229,6 +321,19 @@ function pressAt(vt: VirtualTerminal, row: number, col: number): void {
 
 function releaseAt(vt: VirtualTerminal, row: number, col: number): void {
   vt.sendInput(`\x1b[<0;${col + 1};${row + 1}m`)
+}
+
+async function clickViewportText(vt: VirtualTerminal, text: string): Promise<void> {
+  await vt.waitForRender()
+  const cell = findCell(vt, text)
+  assert.ok(cell !== undefined, `expected clickable ${JSON.stringify(text)} in:\n${plainView(vt)}`)
+  pressAt(vt, cell.row, cell.col)
+  releaseAt(vt, cell.row, cell.col)
+}
+
+function disposeMount(app: TuiApp): void {
+  startedApps.delete(app)
+  if (!app.isDisposed()) app.dispose()
 }
 
 async function waitForText(vt: VirtualTerminal, text: string, attempts = 20): Promise<void> {
@@ -347,14 +452,14 @@ test('hand back asks for inline confirmation and confirms with y', async () => {
   const { vt, app, notices } = mount()
   await openOverlay(app, port, notices)
   await waitForText(vt, 'Agent term')
-  assert.match(plainView(vt), /agent · user control/u)
+  assert.match(plainView(vt), /\[agent\] · \[user control\] · running/u)
 
   vt.sendInput('h')
   await vi.waitFor(() => {
     assert.equal(port.handBackCalls.length, 1)
   })
   assert.deepEqual(port.handBackCalls[0], { terminalId: AGENT_ID, confirmed: false })
-  await waitForText(vt, 'Hand back "Agent term"?')
+  await waitForText(vt, 'Hand back "Agent term" to the Agent?')
   assert.match(plainView(vt), /y confirm/u)
 
   vt.sendInput('y')
@@ -419,7 +524,7 @@ test('x requires confirmation, n cancels it, and n creates a terminal from the f
   app.closeTerminalsOverlay()
 })
 
-test('the footer drops hints progressively and keeps a clickable Esc at 64 and 44 columns', async () => {
+test('the action bar compacts and drops hints and keeps a clickable Esc at 64 and 44 columns', async () => {
   for (const [columns, rows] of [[64, 24], [44, 20]] as const) {
     const port = new TestTerminalPort()
     port.terminals = [terminalInfo({
@@ -432,11 +537,14 @@ test('the footer drops hints progressively and keeps a clickable Esc at 64 and 4
     const { vt, app, notices } = mount({ columns, rows, fullscreen: true })
     try {
       await openOverlay(app, port, notices)
-      await waitForText(vt, 'Agent term')
+      await waitForText(vt, 'Terminals')
       await vt.waitForRender()
       const view = plainView(vt)
       assert.match(view, /Esc close/u)
-      assert.match(view, /Enter attach/u, `${columns} cols keeps the primary attach hint`)
+      assert.match(view, columns === 64 ? /Enter attach/u : /Enter\b/u, `${columns} cols keeps the attach hint`)
+      assert.match(view, columns === 64 ? /h hand back/u : /h hand/u, `${columns} cols fits the hand-back hint`)
+      assert.equal(view.includes('Enter attach'), columns === 64, 'the attach hint compacts only when needed')
+      for (const line of plainLines(vt)) assert.ok(visibleWidth(line) <= columns)
       const cell = findCell(vt, 'Esc close')
       assert.ok(cell !== undefined, `Esc close must be painted at ${columns} columns`)
       pressAt(vt, cell.row, cell.col)
@@ -445,62 +553,11 @@ test('the footer drops hints progressively and keeps a clickable Esc at 64 and 4
       await vi.waitFor(() => {
         assert.equal(port.watchSignals.at(-1)!.aborted, true)
       })
-      assert.equal(plainView(vt).includes('Agent term'), false)
+      assert.equal(plainView(vt).includes('Terminals'), false)
     } finally {
       startedApps.delete(app)
       app.dispose()
     }
-  }
-})
-
-test('a one-row overlay footer keeps a clickable Esc instead of dropping every hint', async () => {
-  const port = new TestTerminalPort()
-  port.terminals = [terminalInfo({
-    id: AGENT_ID,
-    title: 'Agent term',
-    origin: 'agent',
-    control: 'user',
-    state: 'running',
-  })]
-  let closed = 0
-  const overlay = new TerminalsOverlay({
-    sessionId: 'session-1',
-    port,
-    attachTerminal: async () => ({ ok: false }),
-    notify: () => {},
-    close: () => { closed += 1 },
-    requestRender: () => {},
-    runOwned: (label, task, settle) => runOwned(label, task, { ...settle, diag }),
-  })
-  try {
-    overlay.setMaxRows(3)
-    await vi.waitFor(() => {
-      assert.ok(stripTerminalSequences(overlay.render(40).join('\n')).includes('Agent term'))
-    })
-    overlay.setMaxRows(1)
-    const rows = overlay.render(40)
-    const plain = rows.map(line => stripTerminalSequences(line)).join('\n')
-    assert.match(plain, /Esc close/u)
-    const row = rows.length - 1
-    const col = visibleWidth(stripTerminalSequences(rows[row]!).slice(0, stripTerminalSequences(rows[row]!).indexOf('Esc close')))
-    const event = (type: 'press' | 'click'): TuiMouseEvent => ({
-      type,
-      button: 'left',
-      x: col,
-      y: row,
-      screenX: col,
-      screenY: row,
-      width: 40,
-      height: rows.length,
-      shift: false,
-      alt: false,
-      ctrl: false,
-    })
-    overlay.handleMouse(event('press'))
-    overlay.handleMouse(event('click'))
-    assert.equal(closed, 1)
-  } finally {
-    overlay.dispose()
   }
 })
 
@@ -602,4 +659,432 @@ test('runExclusiveTerminal and $EDITOR are mutually exclusive and preserve the d
   app.setDraft('')
   vt.sendInput('ok')
   assert.equal(app.getDraft(), 'ok', 'the surface is live again after the exclusive terminal returns')
+})
+
+test('/terminals uses the wide 88-column frame, rules, two-line rows with elided cwd and empty guidance', async () => {
+  const port = new TestTerminalPort()
+  const { vt, app, notices } = mount({ columns: 120, rows: 32, fullscreen: true })
+  try {
+    await openOverlay(app, port, notices)
+    await waitForText(vt, 'No terminals in this session.')
+    await vt.waitForRender()
+    let lines = plainLines(vt)
+    const top = lines.find(line => line.includes('╭'))
+    assert.ok(top !== undefined)
+    const topBox = top.slice(top.indexOf('╭')).trimEnd()
+    assert.equal(visibleWidth(topBox), 88, 'the wide overlay frame uses the D10 88-column tier')
+    const emptyView = lines.join('\n')
+    assert.match(emptyView, /\bn\b[^\n]*(?:create|new)/iu, 'the empty state explains creating a terminal')
+    assert.match(emptyView, /Ctrl\+\]/u, 'the empty state mentions detaching from an attached terminal')
+    assert.ok(lines.filter(line => /^\s*│ ─+ │\s*$/u.test(line)).length >= 2)
+
+    port.publish([
+      terminalInfo({
+        title: 'Build log', shell: { path: '/bin/zsh', args: [], name: 'zsh' },
+        cwd: '/Users/xmoon/project/dsh-pi-tui/.agents/worktrees/feat/dsh-030-phase3b-pr3b-terminal-ux', cols: 80, rows: 24,
+      }),
+      terminalInfo({
+        id: AGENT_ID, title: 'Agent term', shell: { path: '/bin/bash', args: [], name: 'bash' },
+        cwd: '/Users/xmoon/project/dsh-pi-tui/examples/very-long-terminal-project',
+        cols: 100, rows: 24, state: 'exited', exitCode: 7, origin: 'agent', control: 'user',
+      }),
+    ])
+    await waitForText(vt, 'Agent term')
+    await vt.waitForRender()
+    lines = plainLines(vt)
+    assert.match(lines.join('\n'), /2 terminals/u)
+    const firstMain = lines.find(line => line.includes('Build log'))
+    assert.ok(firstMain !== undefined)
+    assert.match(firstMain, /│ > Build log\s+.*running/u)
+    assert.equal(firstMain.includes('[agent]'), false)
+    const firstDetail = lines.find(line => line.includes('zsh ·'))
+    assert.ok(firstDetail !== undefined)
+    assert.ok(firstDetail.includes('/Users/…/dsh-030-phase3b-pr3b-terminal-ux') && firstDetail.includes('80×24'))
+    const secondMain = lines.find(line => line.includes('Agent term'))
+    assert.ok(secondMain !== undefined)
+    assert.match(secondMain, /\[agent\] · \[user control\] · exited \(7\)/u)
+    assert.equal(secondMain.includes('[user]'), false, 'ordinary user terminals carry no [user] chip')
+    assert.equal(secondMain.includes('> Agent term'), false)
+    const secondDetail = lines.find(line => line.includes('bash ·'))
+    assert.ok(secondDetail !== undefined)
+    assert.ok(secondDetail.includes('/Users/…/very-long-terminal-project') && secondDetail.includes('100×24'))
+
+    vt.resize(44, 20)
+    await vt.waitForRender()
+    const narrowDetail = plainLines(vt).find(line => line.includes('zsh ·'))
+    assert.ok(narrowDetail !== undefined)
+    const narrowContent = narrowDetail.slice(narrowDetail.indexOf('│ ') + 2, narrowDetail.lastIndexOf(' │'))
+    assert.ok(narrowContent.includes('zsh') && narrowContent.includes('/Users/…/') && narrowContent.includes('80×24'))
+    assert.ok(visibleWidth(narrowContent) <= 40)
+  } finally {
+    disposeMount(app)
+  }
+})
+
+test('the action bar paints muted hints, compacts on tight rows and keeps spans/fallback Esc clickable', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [
+    terminalInfo({ title: 'Build' }),
+    terminalInfo({ id: AGENT_ID, title: 'Beta' }),
+  ]
+  const { overlay, closed } = directOverlay(port)
+  try {
+    overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(overlay.render(84)).includes('Beta')))
+    let rows = overlay.render(84)
+    const footerRaw = rows.at(-1)!
+    const footerPlain = stripTerminalSequences(footerRaw)
+    assert.ok(footerPlain.trimEnd().endsWith('Esc close') && visibleWidth(footerPlain) <= 84)
+    for (const hint of ['↑↓ move', 'Enter attach', 'n new', 'x close', 'Esc close']) assert.ok(footerRaw.includes(color.textMuted(hint)))
+    assert.equal(footerRaw.includes(color.primary('Esc close')), false, 'Esc close never takes the primary ink')
+
+    const move = directCell(rows, '↑↓ move')!
+    overlay.handleMouse(directMouse('press', move.col, move.row, 84, rows.length))
+    overlay.handleMouse(directMouse('click', move.col, move.row, 84, rows.length))
+    assert.match(plainOverlay(overlay.render(84)), /> Build/u, 'the move hint is non-clickable')
+
+    overlay.handleMouse(directMouse('wheel', 0, 0, 84, rows.length, { wheelDelta: 1 }))
+    assert.match(plainOverlay(overlay.render(84)), /> Beta/u)
+    overlay.handleMouse(directMouse('wheel', 0, 0, 84, rows.length, { wheelDelta: -1 }))
+    assert.match(plainOverlay(overlay.render(84)), /> Build/u)
+
+    const compact40 = stripTerminalSequences(overlay.render(40).at(-1)!)
+    assert.ok(compact40.trimEnd().endsWith('Esc close') && visibleWidth(compact40) <= 40)
+    for (const hint of ['Enter', 'n new', 'x close']) assert.ok(compact40.includes(hint))
+    assert.equal(compact40.includes('Enter attach') || compact40.includes('↑↓ move'), false)
+    const compact30 = stripTerminalSequences(overlay.render(30).at(-1)!)
+    assert.ok(compact30.trimEnd().endsWith('Esc close') && visibleWidth(compact30) <= 30)
+    for (const hint of ['Enter', 'n new']) assert.ok(compact30.includes(hint))
+    assert.equal(compact30.includes('x close'), false)
+
+    rows = overlay.render(84)
+    let closeCell = directCell(rows, 'x close')!
+    const noPrompt = (): void => { assert.equal(plainOverlay(overlay.render(84)).includes('y confirm'), false) }
+    overlay.handleMouse(directMouse('press', closeCell.col, closeCell.row, 84, rows.length))
+    overlay.setMaxRows(9)
+    overlay.render(84)
+    overlay.handleMouse(directMouse('click', closeCell.col, closeCell.row, 84, rows.length))
+    noPrompt()
+
+    overlay.setMaxRows(10)
+    rows = overlay.render(84)
+    closeCell = directCell(rows, 'x close')!
+    overlay.handleMouse(directMouse('press', closeCell.col, closeCell.row, 84, rows.length))
+    overlay.handleMouse(directMouse('drag', closeCell.col, closeCell.row, 84, rows.length))
+    overlay.handleMouse(directMouse('click', closeCell.col, closeCell.row, 84, rows.length))
+    noPrompt()
+
+    overlay.handleMouse(directMouse('press', closeCell.col, closeCell.row, 84, rows.length, { button: 'right' }))
+    overlay.handleMouse(directMouse('click', closeCell.col, closeCell.row, 84, rows.length))
+    noPrompt()
+
+    overlay.handleMouse(directMouse('press', closeCell.col, closeCell.row, 84, rows.length))
+    overlay.handleMouse(directMouse('click', closeCell.col, closeCell.row, 85, rows.length))
+    noPrompt()
+
+    overlay.handleMouse(directMouse('press', closeCell.col, closeCell.row, 84, rows.length))
+    overlay.handleMouse(directMouse('click', closeCell.col, closeCell.row, 84, rows.length))
+    assert.ok(plainOverlay(overlay.render(84)).includes('y confirm'))
+
+    overlay.handleInput('n')
+    const truncated = overlay.render(8)
+    assert.ok(visibleWidth(truncated.at(-1)!) <= 8)
+    const lastRow = truncated.length - 1
+    overlay.handleMouse(directMouse('press', 0, lastRow, 8, truncated.length))
+    overlay.handleMouse(directMouse('click', 0, lastRow, 8, truncated.length))
+    assert.equal(closed(), 1, 'the truncated action bar falls back to a whole-row clickable Esc')
+  } finally { overlay.dispose() }
+})
+
+test('inline confirmation paints warning, primary and muted roles and degrades to one or zero prompt rows', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const { overlay } = directOverlay(port)
+  try {
+    overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(overlay.render(84)).includes('Build')))
+    overlay.handleInput('x')
+    let rows = overlay.render(84)
+    const prompt = rows.at(-2)!
+    let action = rows.at(-1)!
+    let promptPlain = stripTerminalSequences(prompt)
+    let actionPlain = stripTerminalSequences(action)
+    assert.ok(promptPlain.includes('Close') && promptPlain.includes('Build') && promptPlain.includes('Terminates'))
+    for (const label of ['y confirm', 'n cancel', 'Esc cancel']) assert.ok(actionPlain.includes(label))
+    assert.ok(prompt.includes(roleStart(color.warning)) && prompt.includes(roleStart(color.textStrong)) && prompt.includes(roleStart(color.textDim)))
+    assert.ok(action.includes(color.primary('y confirm')) && action.includes(color.textMuted('n cancel')) && action.includes(color.textMuted('Esc cancel')))
+    assert.equal(action.includes(color.primary('Esc cancel')), false)
+
+    overlay.setMaxRows(3)
+    rows = overlay.render(84)
+    assert.equal(rows.length, 3)
+    action = rows.at(-1)!
+    actionPlain = stripTerminalSequences(action)
+    for (const text of ['Close', 'Build', 'Terminates', 'y confirm', 'n cancel', 'Esc cancel']) assert.ok(actionPlain.includes(text))
+    assert.ok(action.includes(roleStart(color.warning)) && action.includes(color.primary('y confirm')) && action.includes(color.textMuted('Esc cancel')) && !action.includes(color.primary('Esc cancel')))
+
+    rows = overlay.render(30)
+    action = rows.at(-1)!
+    actionPlain = stripTerminalSequences(action)
+    assert.ok(actionPlain.includes('y confirm') && actionPlain.includes('Esc cancel') && visibleWidth(actionPlain) <= 30)
+    assert.ok(action.includes(color.primary('y confirm')) && action.includes(color.textMuted('Esc cancel')) && !action.includes(color.primary('Esc cancel')))
+
+    overlay.setMaxRows(1)
+    rows = overlay.render(40)
+    assert.equal(rows.length, 1)
+    action = rows[0]!
+    actionPlain = stripTerminalSequences(action)
+    for (const text of ['y confirm', 'n cancel', 'Esc cancel']) assert.ok(actionPlain.includes(text))
+    assert.ok(visibleWidth(actionPlain) <= 40 && action.includes(color.primary('y confirm')) && action.includes(color.textMuted('Esc cancel')) && !action.includes(color.primary('Esc cancel')))
+  } finally { overlay.dispose() }
+})
+
+test('close and hand-back prompts omit the running explanation when not applicable and preserve narrow titles', async () => {
+  const exitedPort = new TestTerminalPort()
+  exitedPort.terminals = [terminalInfo({ state: 'exited', exitCode: 2, title: 'Old' })]
+  const exited = directOverlay(exitedPort)
+  try {
+    exited.overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(exited.overlay.render(84)).includes('Old')))
+    exited.overlay.handleInput('x')
+    const rows = exited.overlay.render(84)
+    const exitedPrompt = rows.at(-2)!
+    const exitedPromptPlain = stripTerminalSequences(exitedPrompt)
+    assert.ok(exitedPromptPlain.includes('Close') && exitedPromptPlain.includes('Old'))
+    assert.equal(exitedPromptPlain.includes('Terminates'), false,
+      'exited terminals omit the running-process note')
+    assert.ok(exitedPrompt.includes(roleStart(color.warning)) && exitedPrompt.includes(roleStart(color.textStrong)))
+    assert.ok(rows.at(-1)!.includes(color.primary('y confirm')))
+  } finally { exited.overlay.dispose() }
+
+  const agentPort = new TestTerminalPort()
+  agentPort.terminals = [terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })]
+  agentPort.handBackOutcomes = ['needs-confirmation', 'returned']
+  const agent = directOverlay(agentPort)
+  try {
+    agent.overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(agent.overlay.render(84)).includes('Agent term')))
+    agent.overlay.handleInput('h')
+    await vi.waitFor(() => assert.ok(plainOverlay(agent.overlay.render(84)).includes('y confirm')))
+    const agentRows = agent.overlay.render(84)
+    const agentPrompt = agentRows.at(-2)!
+    const agentPromptPlain = stripTerminalSequences(agentPrompt)
+    const agentAction = agentRows.at(-1)!
+    assert.ok(agentPromptPlain.includes('Hand back') && agentPromptPlain.includes('Agent term'))
+    assert.ok(agentPrompt.includes(roleStart(color.textStrong)))
+    assert.ok(agentAction.includes(color.primary('y confirm')) && agentAction.includes(color.textMuted('Esc cancel')))
+  } finally { agent.overlay.dispose() }
+
+  const narrowPort = new TestTerminalPort()
+  narrowPort.terminals = [terminalInfo({ title: 'A very long terminal title that exceeds narrow width' })]
+  const narrow = directOverlay(narrowPort)
+  try {
+    narrow.overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(narrow.overlay.render(84)).includes('A very long terminal')))
+    narrow.overlay.handleInput('x')
+    const mediumPrompt = stripTerminalSequences(narrow.overlay.render(50).at(-2)!)
+    assert.ok(mediumPrompt.includes('Close') && mediumPrompt.includes('…') && mediumPrompt.includes('Terminates')
+      && visibleWidth(mediumPrompt) <= 50)
+    const basePrompt = stripTerminalSequences(narrow.overlay.render(40).at(-2)!)
+    assert.ok(basePrompt.includes('Close') && basePrompt.includes('…') && !basePrompt.includes('Terminates')
+      && visibleWidth(basePrompt) <= 40)
+  } finally { narrow.overlay.dispose() }
+})
+
+test('vertical layout drops rules and secondary chrome while preserving header, body and Esc', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const { overlay, closed } = directOverlay(port)
+  try {
+    overlay.setMaxRows(10)
+    await vi.waitFor(() => assert.ok(plainOverlay(overlay.render(84)).includes('Build')))
+    const rule = '─'.repeat(84)
+    const layoutAt = (maxRows: number, width = 84) => {
+      overlay.setMaxRows(maxRows)
+      const rendered = overlay.render(width)
+      return { rows: rendered, plain: rendered.map(line => stripTerminalSequences(line)) }
+    }
+    overlay.handleInput('x')
+    let shot = layoutAt(6)
+    assert.equal(shot.rows.length, 6)
+    assert.equal(shot.plain.filter(line => line === rule).length, 2)
+
+    shot = layoutAt(5)
+    assert.equal(shot.rows.length, 5)
+    assert.ok(!shot.plain.includes(rule) && shot.plain.at(-2)!.includes('Close'))
+
+    overlay.handleInput('n')
+    shot = layoutAt(4)
+    assert.equal(shot.rows.length, 4, 'compact regular layout keeps header, two body rows and action bar')
+    assert.ok(!shot.plain.includes(rule) && shot.plain.at(-1)!.includes('Esc close'))
+
+    shot = layoutAt(5)
+    assert.equal(shot.rows.length, 5)
+    assert.ok(shot.plain.filter(line => line === rule).length === 2 && shot.plain.at(-1)!.includes('Esc close'))
+
+    shot = layoutAt(1, 40)
+    assert.equal(shot.rows.length, 1)
+    assert.ok(stripTerminalSequences(shot.rows[0]!).includes('Esc close'))
+    directClick(overlay, 40, 'Esc close')
+    assert.equal(closed(), 1)
+  } finally {
+    overlay.dispose()
+  }
+})
+
+test('pointer clicks on Enter attach and n new share attach ownership and select created terminals', async () => {
+  {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({ title: 'Build' })]
+    const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+    try {
+      let attachCalls = 0
+      let attachedId: WebTerminalId | undefined
+      await openOverlay(app, port, notices, async (id) => {
+        attachCalls += 1
+        attachedId = id
+        return { ok: true, value: { reason: 'detached', info: port.terminals[0]! } }
+      })
+      await waitForText(vt, 'Enter attach')
+      await clickViewportText(vt, 'Enter attach')
+      await vi.waitFor(() => assert.equal(attachCalls, 1))
+      assert.equal(attachedId, TERM_ID)
+      await vi.waitFor(() => assert.equal(port.watchSignals[0]!.aborted, true))
+    } finally {
+      disposeMount(app)
+    }
+  }
+
+  {
+    const port = new TestTerminalPort()
+    const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+    try {
+      let attachCalls = 0
+      await openOverlay(app, port, notices, async () => {
+        attachCalls += 1
+        return { ok: false }
+      })
+      await waitForText(vt, 'No terminals in this session.')
+      await clickViewportText(vt, 'n new')
+      await vi.waitFor(() => {
+        assert.equal(port.createCalls.length, 1)
+        assert.match(plainView(vt), /│ > New terminal/u)
+      })
+      assert.equal(attachCalls, 0)
+      assert.ok(!port.watchSignals.at(-1)!.aborted && port.watchClosed === 0)
+
+      await clickViewportText(vt, 'n new')
+      await vi.waitFor(() => {
+        assert.equal(port.createCalls.length, 2)
+        const rows = plainView(vt).split('\n').filter(line => line.includes('New terminal') && line.includes('running'))
+        assert.deepEqual(rows.map(line => line.includes('> New terminal')), [false, true])
+      })
+      assert.equal(attachCalls, 0)
+      assert.ok(!port.watchSignals.at(-1)!.aborted && port.watchClosed === 0)
+    } finally {
+      disposeMount(app)
+    }
+  }
+})
+
+test('pointer clicks on the hand-back and close action spans share confirmation entries', async () => {
+  {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })]
+    port.handBackOutcomes = ['needs-confirmation', 'needs-confirmation', 'returned']
+    const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+    try {
+      await openOverlay(app, port, notices)
+      await waitForText(vt, 'h hand back')
+      await clickViewportText(vt, 'h hand back')
+      await vi.waitFor(() => {
+        assert.equal(port.handBackCalls.length, 1)
+      })
+      assert.deepEqual(port.handBackCalls[0], { terminalId: AGENT_ID, confirmed: false })
+      await waitForText(vt, 'Hand back "Agent term" to the Agent?')
+      await clickViewportText(vt, 'n cancel')
+      await vt.waitForRender()
+      assert.equal(plainView(vt).includes('y confirm'), false)
+      assert.equal(port.handBackCalls.length, 1)
+
+      await clickViewportText(vt, 'h hand back')
+      await vi.waitFor(() => {
+        assert.equal(port.handBackCalls.length, 2)
+      })
+      assert.deepEqual(port.handBackCalls[1], { terminalId: AGENT_ID, confirmed: false })
+      await waitForText(vt, 'y confirm')
+      await clickViewportText(vt, 'y confirm')
+      await vi.waitFor(() => {
+        assert.equal(port.handBackCalls.length, 3)
+      })
+      assert.deepEqual(port.handBackCalls[2], { terminalId: AGENT_ID, confirmed: true })
+      await vi.waitFor(() => {
+        assert.ok(notices.some(notice => notice.text === 'Terminal returned to the Agent.'))
+      })
+    } finally {
+      disposeMount(app)
+    }
+  }
+
+  {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({ title: 'Build' })]
+    const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+    try {
+      await openOverlay(app, port, notices)
+      await waitForText(vt, 'x close')
+      await clickViewportText(vt, 'x close')
+      await waitForText(vt, 'Close "Build"?')
+      await clickViewportText(vt, 'Esc cancel')
+      await vt.waitForRender()
+      assert.equal(plainView(vt).includes('Close "Build"?'), false)
+      assert.equal(port.closeCalls.length, 0)
+
+      await clickViewportText(vt, 'x close')
+      await waitForText(vt, 'y confirm')
+      await clickViewportText(vt, 'y confirm')
+      await vi.waitFor(() => {
+        assert.deepEqual(port.closeCalls, [TERM_ID])
+      })
+      await vi.waitFor(() => {
+        assert.ok(notices.some(notice => notice.text === 'Terminal closed.'))
+      })
+    } finally {
+      disposeMount(app)
+    }
+  }
+})
+
+test('pointer clicks hit both terminal rows, select on first click and attach on the selected running row', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [
+    terminalInfo({ title: 'Build', shell: { path: '/bin/zsh', args: [], name: 'zsh' }, cwd: '/first' }),
+    terminalInfo({ id: AGENT_ID, title: 'Beta', shell: { path: '/bin/bash', args: [], name: 'bash' }, cwd: '/second' }),
+  ]
+  const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+  try {
+    let attachCalls = 0
+    let attachedId: WebTerminalId | undefined
+    await openOverlay(app, port, notices, async (id) => {
+      attachCalls += 1
+      attachedId = id
+      return { ok: true, value: { reason: 'detached', info: port.terminals[1]! } }
+    })
+    await waitForText(vt, '/second')
+    await vt.waitForRender()
+    assert.match(plainView(vt), /> Build/u)
+    await clickViewportText(vt, 'Beta')
+    await waitForText(vt, '> Beta')
+    assert.equal(attachCalls, 0, 'clicking an unselected row only selects it')
+    await clickViewportText(vt, '/second')
+    await vi.waitFor(() => {
+      assert.equal(attachCalls, 1)
+    })
+    assert.equal(attachedId, AGENT_ID)
+    await vi.waitFor(() => {
+      assert.equal(port.watchSignals[0]!.aborted, true)
+    })
+  } finally {
+    disposeMount(app)
+  }
 })
