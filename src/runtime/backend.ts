@@ -41,6 +41,7 @@ import type { TeamBoardReadPort } from './team-board-read-port.ts'
 import type { McpServerPort } from './mcp-server-port.ts'
 import type { CuaAccessPort } from './cua-access-port.ts'
 import type { TerminalPort } from './terminal-port.ts'
+import type { SidechatPort } from './sidechat-port.ts'
 
 /** The sole supported production transport backend. */
 export type BackendKind = 'remote'
@@ -147,4 +148,8 @@ export interface Backend {
    *  roster, lifecycle and input control over the official generated
    *  `terminal` namespace. */
   readonly terminal: TerminalPort
+  /** The optional Host side-conversation port: fork, unused archive and the
+   *  parent Session's used-Side projection over the generated `sidechat`
+   *  namespace. */
+  readonly sidechat: SidechatPort
 }

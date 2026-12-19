@@ -43,6 +43,12 @@ import {
   type RemoteDirectoryPickerNamespace,
 } from '../../../src/runtime/remote/host-directory-browse-remote.ts'
 import { RemoteTeamModePort } from '../../../src/runtime/remote/team-mode-remote.ts'
+import {
+  acquireCompanionViewReference,
+  type CompanionViewReference,
+} from '../../../src/runtime/remote/session-reference.ts'
+import { RemoteSidechatPort } from '../../../src/runtime/remote/sidechat-remote.ts'
+import type { SidechatPort } from '../../../src/runtime/sidechat-port.ts'
 import type { ContextPressureProjection, ContextBreakdownProjection, TokenUsageProjection } from '@deepseek-ai/dsh-token-meter'
 import type { TurnOutlineEntry } from '@deepseek-ai/dsh-session-turn-outline/types'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
@@ -347,4 +353,16 @@ function officialRemoteInteractionPort(
  * Remote ConfigPort source without casts. */
 function officialRemoteWebConfig(runtime: RemoteClientRuntime): RemoteConfigPort {
   return new RemoteConfigPort({ remote: runtime.remote, connection: runtime.connection })
+}
+
+/** PR1: the official `ISessions` face satisfies the companion-view reference
+ *  acquisition with NO cast (the official source label is augmented in-module). */
+function officialCompanionViewReference(sessions: ISessions, id: string): CompanionViewReference {
+  return acquireCompanionViewReference(sessions, id)
+}
+
+/** PR1: the published `ISessions` list face and Connection generation satisfy
+ *  the sidechat adapter's session source with NO cast. */
+function officialSidechatPort(sessions: ISessions, generation: ConnectionGenerationState): SidechatPort {
+  return new RemoteSidechatPort({ namespace: undefined, sessions, generation })
 }

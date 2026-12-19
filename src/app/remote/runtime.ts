@@ -34,6 +34,7 @@ import { createRemoteSemantics, remoteRuntimeSourceOf, type RemoteRuntimeSource,
 import type { SplitClientInteractionDelivery } from '../../runtime/remote/interaction-remote.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
+import { RemoteSidechatPort, type RemoteSidechatNamespace } from '../../runtime/remote/sidechat-remote.ts'
 
 /** Compile-time proof that the shared Client runtime source satisfies the
  *  Remote ConfigPort's narrow source face (never called; referenced by the
@@ -209,6 +210,19 @@ export async function createRemoteBackendRuntime(
     } catch {
       // Recorded by `RemoteConfigPort.describe()`; construction continues.
     }
+    const sidechat = new RemoteSidechatPort({
+      namespace: (options.runtime.remote as unknown as { readonly sidechat?: RemoteSidechatNamespace }).sidechat,
+      sessions: options.runtime.sessions,
+      generation: options.runtime.connection.generation,
+      ...(options.archiveEligibility === undefined ? {} : { archiveEligibility: options.archiveEligibility }),
+      ...(options.archiveSubscribe === undefined ? {} : { archiveSubscribe: options.archiveSubscribe }),
+      ...(options.sessionBrowserStatus === undefined ? {} : { sessionBrowserStatus: options.sessionBrowserStatus }),
+      ...(options.delivery === undefined ? {} : {
+        forwardedAnswerEligibility: () => options.delivery!.currentEligibleRequests(),
+        subscribeForwardedAnswerEligibility: (listener: () => void) => options.delivery!.subscribeEligibility(listener),
+      }),
+    })
+    unwind.push(() => sidechat.dispose())
     let disposed = false
     const dispose = (): void => {
       if (disposed) return
@@ -288,6 +302,7 @@ export async function createRemoteBackendRuntime(
           (options.runtime.remote as unknown as { cuaAccess?: RemoteCuaAccessNamespace }).cuaAccess,
           options.runtime.connection.generation,
         ),
+        sidechat,
       }),
       semantics,
       dispose,

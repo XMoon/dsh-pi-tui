@@ -1885,9 +1885,13 @@ async function startSurfaceLocalClient(
  */
 export async function mountSurfaceClientDomainPrerequisites(
   context: Context,
-  options: { readonly dshAnchor: string },
+  options: { readonly dshAnchor: string; readonly profileDir?: string },
 ): Promise<MountedRemoteClientDomainPrerequisites> {
-  return await mountRemoteClientDomainPrerequisites({ context, dshAnchor: options.dshAnchor })
+  return await mountRemoteClientDomainPrerequisites({
+    context,
+    dshAnchor: options.dshAnchor,
+    ...options.profileDir === undefined ? {} : { profileDir: options.profileDir },
+  })
 }
 
 /**
