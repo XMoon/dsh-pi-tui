@@ -209,6 +209,7 @@ export function createControlDispatcher(
   let chain = Promise.resolve()
   return {
     dispatch(line: string): Promise<void> {
+      let requestId: string | undefined
       chain = chain.then(async () => {
         let request: EntryControlRequest
         try {
@@ -221,11 +222,13 @@ export function createControlDispatcher(
           emit({ m4a0: 'control-error', error: 'control request must be an object with a string op' })
           return
         }
+        if (typeof request.requestId === 'string') requestId = request.requestId
         const stop = await handler(request)
         if (stop) options.onStop?.()
       }).catch((error: unknown) => {
         emit({
           m4a0: 'control-failure',
+          ...(requestId === undefined ? {} : { requestId }),
           error: error instanceof Error ? error.message : String(error),
           ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
         })

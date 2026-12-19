@@ -180,10 +180,14 @@ test('a rejected control handler is reported and does not strand later commands'
     return false
   }, { emit: record => { records.push(record) } })
   await dispatcher.dispatch('{"op":"status"}')
+  await dispatcher.dispatch('{"op":"boom","requestId":"req-boom-1"}')
   await dispatcher.dispatch('{"op":"boom"}')
   await dispatcher.dispatch('{"op":"status"}')
-  assert.deepEqual(seen, ['status', 'boom', 'status'], 'the queue continues after a rejected handler')
-  assert.equal(records.filter(record => record.m4a0 === 'control-failure').length, 1)
+  assert.deepEqual(seen, ['status', 'boom', 'boom', 'status'], 'the queue continues after a rejected handler')
+  const failures = records.filter(record => record.m4a0 === 'control-failure')
+  assert.equal(failures.length, 2)
+  assert.equal(failures[0]?.requestId, 'req-boom-1')
+  assert.equal('requestId' in (failures[1] ?? {}), false)
 })
 
 /** A control stream that only records what the attachment does to it. */

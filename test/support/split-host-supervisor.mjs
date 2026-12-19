@@ -6950,8 +6950,11 @@ async function queryHostStatus(handle) {
   const hostRequestId = `supervisor-host-status-${String(++hostStatusSequence)}`
   handle.child.stdin.write(`${JSON.stringify({ op: 'status', requestId: hostRequestId })}\n`)
   const status = await waitForHostRecord(handle,
-    record => record.m4a0 === 'status' && record.requestId === hostRequestId,
+    record => (record.m4a0 === 'status' || record.m4a0 === 'control-failure') && record.requestId === hostRequestId,
     `Host status ${hostRequestId}`, 30_000)
+  if (status.m4a0 === 'control-failure') {
+    throw new Error(`HOST_STATUS: ${String(status.error ?? 'Host control handler failed')}`)
+  }
   if (status.localHost === undefined || status.localHost === null) {
     throw new Error('HOST_STATUS: the official status response carries no localHost identity')
   }
@@ -9228,25 +9231,30 @@ async function handleUpgradeRemoveProfileForReloadRefusal(message) {
   const sideOldHashBefore = installedPayloadHash(scene.sideOld.packageRoot)
   const profilePackageRoot = join(scene.installation.profileDir, 'node_modules', EXPECTED_PACKAGE_NAME)
   if (!existsSync(profilePackageRoot)) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile package is not installed before removal')
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile package is not installed before invalidation')
   }
-  const installEnv = installCacheEnvironment(scene.installation.env, scene.installCacheRoot)
-  const result = runDsh(scene.installation.dshInvocation,
-    ['plugin', '--profile', 'pi-tui', 'remove', EXPECTED_PACKAGE_NAME],
-    scene.installation.harnessDir, installEnv)
-  if (result.status !== 0) {
-    throw new Error(`UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official DSH remove failed (status ${String(result.status)})`)
+  // Remove only the active profile's replacement Client entry rather than
+  // running `dsh plugin remove`: uninstalling the bundle rewrites
+  // `profile/package.json` (`dsh.profile.bundles: []`), which legitimately
+  // triggers DSH HMR bundle teardown (disposing `fileReferences` etc. per
+  // docs/architecture/host-client.md). Removing `dist/local-client.mjs` keeps
+  // the live Host's bundle manifest intact while making `/reload-client`'s
+  // `resolveProfileInstalledClientTarget` fail closed with `target-invalid`.
+  const profileClientEntry = join(realpathSync(profilePackageRoot), 'dist', 'local-client.mjs')
+  if (!existsSync(profileClientEntry)) {
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile Client entry is already missing')
   }
-  if (existsSync(profilePackageRoot)) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official removal left the profile package behind')
+  unlinkSync(profileClientEntry)
+  if (existsSync(profileClientEntry)) {
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile Client entry remained after removal')
   }
   const statusAfter = await queryHostStatus(handle)
   assertIdentityKept(safeIdentity(statusAfter.localHost), identityBefore, 'UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL')
   if (installedPayloadHash(scene.sideOld.packageRoot) !== sideOldHashBefore) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official removal changed the live side-old payload')
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: invalidating the profile Client target changed the live side-old payload')
   }
   writeReceipt({ phase: 'PROFILE_REMOVED_FOR_RELOAD_REFUSAL' })
-  return { removed: true, profilePackageRoot, hostStatus: statusAfter }
+  return { removed: true, profilePackageRoot, profileClientEntry, hostStatus: statusAfter }
 }
 
 async function handleUpgradeProbeSideNewClientHostFoundation(message) {

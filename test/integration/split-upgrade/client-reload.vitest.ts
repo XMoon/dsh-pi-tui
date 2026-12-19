@@ -373,7 +373,7 @@ test('the destructive target-invalid refusal keeps the live old Host, Session an
       'the target-invalid Turn was held')
 
     await scene.removeProfilePackageForReloadRefusal(host)
-    await assertHostArtifactsKept(scene, host, artifactsBefore, 'official profile removal')
+    await assertHostArtifactsKept(scene, host, artifactsBefore, 'invalidated profile Client target')
     const boundary = recordIndex(client)
     const baselineFrame = await client.text()
     await client.submit('/reload-client')
