@@ -249,6 +249,54 @@ test('projection enriches listed main rows and Host search merges in authoritati
   assert.deepEqual(searchQueries, ['NEEDLE'], 'equivalent canonical queries do not restart Host search')
 })
 
+test('local metadata search ranks by relevance before Host content-only hits and keeps snippets in place', async (t) => {
+  const presentation = new PresentationProbe()
+  const listed = [
+    row('session-path', { updatedAt: 50, cwd: '/workspace/compact' }),
+    row('session-subsequence', { updatedAt: 40 }),
+    row('session-substring', { updatedAt: 30 }),
+    row('session-prefix', { updatedAt: 20 }),
+    row('session-content-only', { updatedAt: 10 }),
+  ]
+  const titles: Record<string, string> = {
+    'session-path': 'Other path',
+    'session-subsequence': 'c-o-m-p-a-c-t',
+    'session-substring': 'My compact tool',
+    'session-prefix': 'Compact session',
+    'session-content-only': 'Unrelated title',
+  }
+  const read = reader({
+    list: async () => listed,
+    projectionBatch: async (batch) => new Map(batch.map((item) => [item.id, { title: titles[item.id] ?? 'Other' }])),
+    search: async () => ({
+      items: [
+        { sessionId: 'session-content-only', snippet: 'host content excerpt' },
+        { sessionId: 'session-substring', snippet: 'host both excerpt' },
+      ],
+      hasMore: false,
+    }),
+  })
+  const { owner, diag } = ownerFor(presentation, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open()
+  await waitUntil('projection enrichment', () =>
+    presentation.latest()?.rows.some((entry) => entry.id === 'session-prefix' && entry.title === 'Compact session') === true)
+  presentation.requests[0]!.onQueryChange('comp')
+  await waitUntil('merged Host search page', () =>
+    presentation.latest()?.searchState === 'ready'
+    && presentation.latest()?.searchResults.some((result) => result.row.id === 'session-content-only') === true)
+  const results = presentation.latest()!.searchResults
+  assert.deepEqual(results.map((result) => [result.row.id, result.source]), [
+    ['session-prefix', 'Metadata'],
+    ['session-substring', 'Both'],
+    ['session-subsequence', 'Metadata'],
+    ['session-path', 'Metadata'],
+    ['session-content-only', 'Content'],
+  ])
+  assert.equal(results[1]?.snippet, 'host both excerpt', 'the duplicate Session keeps its metadata position and gains the snippet')
+  assert.equal(results[4]?.snippet, 'host content excerpt')
+})
+
 test('a blank-only roster revision prunes accepted search without projection/search IO', async (t) => {
   const presentation = new PresentationProbe()
   let rows = [row('session-target', { title: 'Needle target', blank: false }), row('session-other')]

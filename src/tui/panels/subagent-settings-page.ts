@@ -2,6 +2,7 @@
  * The controller owns every semantic draft, validation and Host write; this
  * page is the ONE grouped Detail TENANT for the two official sections. */
 import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import type { SubagentSettingsController, SubagentSettingsField, SubagentSettingsSnapshot, SubagentSectionSnapshot } from '../../app/command/subagent-settings.ts'
 import type { ModelDirectoryDto } from '../../runtime/catalog-port.ts'
 import type { SubagentAllowedModelRoute } from '../../runtime/config-port.ts'
@@ -535,9 +536,25 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     this.changed()
   }
   private directoryModels(snapshot: SubagentSettingsSnapshot): readonly SubagentAllowlistModelRow[] {
-    const query = this.searchInput.getValue().trim().toLowerCase()
-    return projectSubagentAllowlist({ catalog: this.catalog, allowed: snapshot.allowedModels }).models.filter(row =>
-      `${row.providerId} ${row.providerName} ${row.modelId} ${row.modelName ?? ''}`.toLowerCase().includes(query))
+    const models = projectSubagentAllowlist({ catalog: this.catalog, allowed: snapshot.allowedModels }).models
+    const query = this.searchInput.getValue()
+    if (query.trim() === '') return models
+    const groups: SubagentAllowlistModelRow[][] = []
+    let lastGroupKey: string | undefined
+    for (const model of models) {
+      const groupKey = model.savedRoute === undefined ? `provider:${model.providerId}` : 'saved'
+      if (groupKey !== lastGroupKey) {
+        lastGroupKey = groupKey
+        groups.push([model])
+      } else {
+        groups[groups.length - 1]!.push(model)
+      }
+    }
+    return groups.flatMap(group =>
+      new TextSearchIndex(group, row => ({
+        fuzzy: [row.providerId, row.providerName, row.modelId, row.modelName],
+      })).search(query),
+    )
   }
   private ensureRouteSelection(models: readonly SubagentAllowlistModelRow[]): void {
     if (models.some(row => allowlistRouteKey(row.providerId, row.modelId) === this.selectedRoute)) return

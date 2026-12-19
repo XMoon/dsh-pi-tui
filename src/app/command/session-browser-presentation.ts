@@ -462,6 +462,8 @@ export interface SessionBrowserPanelRequest {
   ) => Promise<WorkspaceActionOutcome>
   /** Absent = no Remove entry is painted (the revocation seam is required). */
   readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
+  /** Absent = no Archive all sessions entry is painted. */
+  readonly onArchiveAllWorkspaceSessions?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
   /** Whether the shared owner can move a Folder one step in the given
    *  direction from the SAME accepted view; false paints no executable Move. */
   readonly workspaceMoveAnchor?: (

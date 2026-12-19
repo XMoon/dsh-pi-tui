@@ -212,3 +212,22 @@ test('a Job whose kind is subagent stays source job and is never mixed into the 
   assert.deepEqual(byType.rows.map(row => row.value), ['job:subagent-bg', 'agent:live'],
     'the real Job kind matches the type filter; source stays independent')
 })
+
+test('task search uses official fuzzy identity keys and substring-only detail keys', () => {
+  const items: TaskPanelItem[] = [
+    { value: 'agent:a', label: 'compact build', group: 'subagents', status: 'running', active: true, source: 'subagent', type: 'subagent' },
+    { value: 'agent:b', label: 'Refactor build', group: 'subagents', status: 'done', active: false, source: 'subagent', type: 'subagent' },
+    { value: 'job:detail', label: 'Other', group: 'jobs', status: 'idle', active: false, source: 'job', type: 'bash', detail: 'c-o-m-p detail' },
+    { value: 'job:suffix', label: 'Other two', group: 'jobs', status: 'idle', active: false, source: 'job', type: 'bash', suffix: 'compact-suffix' },
+    { value: 'job:status', label: 'Other three', group: 'jobs', status: 'compact-status', active: false, source: 'job', type: 'bash' },
+  ]
+  const ids = (query: string): string[] =>
+    projectTaskItems(items, options({ query })).rows.map(row => row.value)
+  assert.deepEqual(ids('cpt'), ['agent:a'], 'label word-start fuzzy matches; detail/suffix/status never scatter')
+  assert.deepEqual(ids('sbg'), ['agent:a', 'agent:b'], 'group is a fuzzy identity key')
+  assert.deepEqual(ids('compact build'), ['agent:a'], 'every whitespace term must match')
+  assert.deepEqual(ids('comp'), ['agent:a', 'job:suffix', 'job:status'],
+    'suffix and status support only contiguous substrings, never scattered letters')
+  assert.deepEqual(ids('c-o-m-p'), ['job:detail'], 'detail matches only as a contiguous substring')
+  assert.deepEqual(ids('cptx'), [], 'a missing term keeps the result empty')
+})

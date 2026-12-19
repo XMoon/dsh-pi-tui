@@ -201,6 +201,10 @@ function remoteWorkspaceNamespace(
     rename?: () => Promise<RemoteReadResult<{ readonly workspace: { readonly workspaceId: string; readonly title: string } }>>
     delete?: () => Promise<RemoteReadResult<{ readonly deleted: true }>>
     insertBefore?: () => Promise<RemoteReadResult<{ readonly workspaceIds: readonly string[] }>>
+    archiveAllSessions?: (request: { readonly workspaceId: string }) => Promise<RemoteReadResult<{
+      readonly archivedSessionIds: readonly string[]
+      readonly newlyArchivedSessionIds: readonly string[]
+    }>>
   },
 ): { readonly namespace: RemoteWorkspaceArchiveNamespaceLike; readonly calls: string[] } {
   const calls: string[] = []
@@ -221,6 +225,12 @@ function remoteWorkspaceNamespace(
         calls.push(`move:${request.workspaceId}:${request.beforeWorkspaceId ?? 'append'}`)
         return await (reply.insertBefore ?? (async () => ({ ok: true as const, value: { workspaceIds: ['ws-b', request.workspaceId] as readonly string[] } })))()
       },
+      ...(reply.archiveAllSessions === undefined ? {} : {
+        archiveAllSessions: async (request: { readonly workspaceId: string }) => {
+          calls.push(`archive-all:${request.workspaceId}`)
+          return await reply.archiveAllSessions!(request)
+        },
+      }),
     },
   }
 }
@@ -266,4 +276,92 @@ test('Remote: a lost ACK or a replaced generation is indeterminate and never rep
   const unavailable = await new RemoteSessionArchiveMutation(missing.namespace, generation.source).moveWorkspace(workspaceId)
   assert.equal(unavailable.kind, 'refused')
   assert.deepEqual(missing.calls, [], 'no call is dispatched without a current generation')
+})
+
+// ── Batch archive of one registered Workspace ──────────────────────────────
+
+test('Remote: archive all forwards the workspace id and keeps both official archive id lists', async () => {
+  const generation = remoteGeneration()
+  const { namespace, calls } = remoteWorkspaceNamespace({
+    archiveAllSessions: async (request) => ({
+      ok: true,
+      value: { archivedSessionIds: ['old', 'new-a', 'new-b'], newlyArchivedSessionIds: ['new-a', 'new-b'] },
+    }),
+  })
+  const port = new RemoteSessionArchiveMutation(namespace, generation.source)
+  assert.deepEqual(await port.archiveAllWorkspaceSessions(workspaceId), {
+    kind: 'archived-all',
+    workspaceId,
+    archivedSessionIds: ['old', 'new-a', 'new-b'],
+    newlyArchivedSessionIds: ['new-a', 'new-b'],
+  })
+  assert.deepEqual(calls, [`archive-all:${workspaceId}`])
+})
+
+test('Remote: workspace/sessions-active is a definite active refusal with the active session count', async () => {
+  const generation = remoteGeneration()
+  const refused = remoteWorkspaceNamespace({
+    archiveAllSessions: async () => ({
+      ok: false,
+      error: {
+        code: 'workspace/sessions-active',
+        message: '2 sessions are running',
+        details: { workspaceId, sessions: [{ sessionId: 's1', activity: [] }, { sessionId: 's2', activity: [] }] },
+      },
+    }),
+  })
+  assert.deepEqual(await new RemoteSessionArchiveMutation(refused.namespace, generation.source).archiveAllWorkspaceSessions(workspaceId), {
+    kind: 'active-refusal',
+    activeSessionCount: 2,
+    message: '2 sessions are running',
+  })
+
+  const malformed = remoteWorkspaceNamespace({
+    archiveAllSessions: async () => ({
+      ok: false,
+      error: { code: 'workspace/sessions-active', message: '', details: { sessions: 'not-an-array' } },
+    }),
+  })
+  assert.deepEqual(await new RemoteSessionArchiveMutation(malformed.namespace, generation.source).archiveAllWorkspaceSessions(workspaceId), {
+    kind: 'active-refusal',
+    activeSessionCount: 0,
+    message: 'Active sessions are running in this workspace',
+  })
+})
+
+test('Remote: batch archive unknown faults stay indeterminate and never retry; a missing method is a graceful refusal', async () => {
+  const generation = remoteGeneration()
+  let calls = 0
+  const failed = remoteWorkspaceNamespace({
+    archiveAllSessions: async () => {
+      calls += 1
+      return { ok: false, error: { code: 'gateway/internal', message: 'boom' } }
+    },
+  })
+  assert.equal((await new RemoteSessionArchiveMutation(failed.namespace, generation.source).archiveAllWorkspaceSessions(workspaceId)).kind, 'indeterminate')
+  assert.equal(calls, 1, 'the dispatched call is never retried')
+
+  const oldHost = remoteWorkspaceNamespace({})
+  assert.deepEqual(await new RemoteSessionArchiveMutation(oldHost.namespace, generation.source).archiveAllWorkspaceSessions(workspaceId), {
+    kind: 'refused',
+    code: 'gateway/invocation-unavailable',
+    message: 'Host does not support workspace batch archive',
+  })
+  assert.deepEqual(oldHost.calls, [], 'an unsupported Host receives no call')
+
+  assert.deepEqual(await new RemoteSessionArchiveMutation(oldHost.namespace, generation.source).archiveAllWorkspaceSessions(''), {
+    kind: 'refused',
+    code: 'gateway/bad-request',
+    message: 'workspace id is required',
+  })
+
+  generation.generation = undefined
+  const disconnected = remoteWorkspaceNamespace({
+    archiveAllSessions: async () => ({
+      ok: true,
+      value: { archivedSessionIds: [], newlyArchivedSessionIds: [] },
+    }),
+  })
+  assert.equal((await new RemoteSessionArchiveMutation(disconnected.namespace, generation.source).archiveAllWorkspaceSessions(workspaceId)).kind, 'refused')
+  assert.deepEqual(disconnected.calls, [], 'no call is dispatched without a current generation')
 })

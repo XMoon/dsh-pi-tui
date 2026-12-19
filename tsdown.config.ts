@@ -58,7 +58,14 @@ const bundleConfig = defineConfig({
   clean: true,
   dts: true,
   deps: {
-    onlyBundle: ['@xmoon76/pi-tui', '@deepseek-ai/dsh-client-store', 'zustand', 'immer'],
+    onlyBundle: [
+      '@xmoon76/pi-tui',
+      '@deepseek-ai/dsh-client-store',
+      '@deepseek-ai/dsh-util-text-search',
+      'fuzzysort',
+      'zustand',
+      'immer',
+    ],
   },
 })
 
@@ -82,7 +89,14 @@ const processEntryConfig = defineConfig({
   clean: false,
   dts: false,
   deps: {
-    onlyBundle: ['@xmoon76/pi-tui', '@deepseek-ai/dsh-client-store', 'zustand', 'immer'],
+    onlyBundle: [
+      '@xmoon76/pi-tui',
+      '@deepseek-ai/dsh-client-store',
+      '@deepseek-ai/dsh-util-text-search',
+      'fuzzysort',
+      'zustand',
+      'immer',
+    ],
   },
 })
 
@@ -96,7 +110,14 @@ const nativeClientDtsConfig = defineConfig({
   clean: false,
   dts: { emitDtsOnly: true },
   deps: {
-    onlyBundle: ['@xmoon76/pi-tui', '@deepseek-ai/dsh-client-store', 'zustand', 'immer'],
+    onlyBundle: [
+      '@xmoon76/pi-tui',
+      '@deepseek-ai/dsh-client-store',
+      '@deepseek-ai/dsh-util-text-search',
+      'fuzzysort',
+      'zustand',
+      'immer',
+    ],
   },
 })
 

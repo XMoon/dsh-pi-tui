@@ -190,6 +190,13 @@ export type WorkspaceActionOutcome =
     readonly abandon?: () => void
     readonly notice: string
   }
+  | {
+    readonly kind: 'archived-all'
+    readonly workspaceId: string
+    readonly archivedSessionIds: readonly string[]
+    readonly newlyArchivedSessionIds: readonly string[]
+    readonly notice: string
+  }
   | { readonly kind: 'stale' }
   | { readonly kind: 'unavailable'; readonly notice: string }
   | { readonly kind: 'refused'; readonly notice: string }
@@ -234,6 +241,7 @@ export const SESSION_FORK_UNKNOWN_NOTICE = 'Fork outcome unknown — refresh bef
 export const WORKSPACE_RENAMED_NOTICE = 'Workspace renamed'
 export const WORKSPACE_REMOVED_NOTICE = 'Workspace registration removed — files and sessions kept'
 export const WORKSPACE_MOVED_NOTICE = 'Workspace moved'
+export const WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE = 'All sessions in this workspace are already archived'
 export const WORKSPACE_ACTION_UNAVAILABLE_NOTICE = 'Workspace action unavailable'
 export const WORKSPACE_ACTION_BUSY_NOTICE = 'Workspace action already in progress'
 export const WORKSPACE_ACTION_UNKNOWN_NOTICE = 'Workspace change outcome unknown — do not retry automatically'
@@ -543,6 +551,49 @@ export class SessionArchiveActionOwner {
     // an unknown view or a transient absence never claims a deletion.
     if (outcome.kind === 'removed') nextIntent.revokeRemovedWorkspace(target.workspaceId)
     return outcome
+  }
+
+  /**
+   * Archive every unarchived Session of one registered Folder. The official
+   * `workspace/sessions-active` refusal is a proved no-write refusal, never
+   * `indeterminate`; the Folder registration itself is kept.
+   */
+  async archiveAllWorkspaceSessions(target: WorkspaceFolderTarget, liveAdmission?: () => boolean): Promise<WorkspaceActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation === undefined || this.deps.beginClientWrite === undefined) {
+      return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
+    }
+    if (this.folderBusy(target)) return { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE }
+    if (this.folderStale(target)) return { kind: 'stale' }
+    return this.dispatchFolder(target, () => mutation.archiveAllWorkspaceSessions(target.workspaceId), result => {
+      switch (result.kind) {
+        case 'archived-all': {
+          const count = result.newlyArchivedSessionIds.length
+          return {
+            kind: 'archived-all',
+            workspaceId: result.workspaceId,
+            archivedSessionIds: result.archivedSessionIds,
+            newlyArchivedSessionIds: result.newlyArchivedSessionIds,
+            notice: count === 0
+              ? WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE
+              : `Archived ${count} ${count === 1 ? 'session' : 'sessions'}`,
+          }
+        }
+        case 'active-refusal': {
+          this.deps.diag.warn('workspace batch archive refused', {
+            workspaceId: target.workspaceId,
+            activeSessionCount: result.activeSessionCount,
+            error: result.message,
+          })
+          const notice = result.activeSessionCount > 0
+            ? `Not archived · ${result.activeSessionCount} active ${result.activeSessionCount === 1 ? 'session' : 'sessions'} in this workspace`
+            : `Not archived · ${result.message}`
+          return { kind: 'refused', notice }
+        }
+        default:
+          return this.settleFolderFailure(result, 'Not archived')
+      }
+    }, liveAdmission)
   }
 
   /**

@@ -2259,6 +2259,7 @@ export interface SessionWorkspaceOpenOptions {
   readonly onRenameWorkspace?: SessionWorkspacePanelHost['onRenameWorkspace']
   readonly onMoveWorkspace?: SessionWorkspacePanelHost['onMoveWorkspace']
   readonly onRemoveWorkspace?: SessionWorkspacePanelHost['onRemoveWorkspace']
+  readonly onArchiveAllWorkspaceSessions?: SessionWorkspacePanelHost['onArchiveAllWorkspaceSessions']
   readonly workspaceMoveAnchor?: SessionWorkspacePanelHost['workspaceMoveAnchor']
   readonly workspaceOrderPosition?: SessionWorkspacePanelHost['workspaceOrderPosition']
   /** SB-3/SB-6: apply ONE Client-local view option (F4 View Options page). */
@@ -30611,6 +30612,15 @@ export class TuiApp {
           }
           const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
           return options.onRemoveWorkspace!(target, live)
+        },
+      }),
+      ...(options.onArchiveAllWorkspaceSessions === undefined ? {} : {
+        onArchiveAllWorkspaceSessions: (target, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
+          return options.onArchiveAllWorkspaceSessions!(target, live)
         },
       }),
       ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),

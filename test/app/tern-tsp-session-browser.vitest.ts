@@ -251,7 +251,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
     | 'onArchiveSession' | 'onConfirmArchiveStop' | 'onUnarchiveSession' | 'onCopySessionId' | 'sessionBrowserView'
     | 'onPinSession' | 'onUnpinSession' | 'onRenameSession' | 'onRenameAdmission'
     | 'onForkSession' | 'archiveCurrentSupported'
-    | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'workspaceMoveAnchor' | 'workspaceOrderPosition'
+    | 'onRenameWorkspace' | 'onMoveWorkspace' | 'onRemoveWorkspace' | 'onArchiveAllWorkspaceSessions' | 'workspaceMoveAnchor' | 'workspaceOrderPosition'
   > = {},
   currentSessionId: string | null = 'session-current',
   nextCreateWorkspaceId?: string,
@@ -4435,6 +4435,60 @@ test('a Folder Remove confirmation defaults to Cancel, shows both risks, and com
   await waitUntil('the removal reached the shared owner', () => removes.length === 1)
   assert.deepEqual(removes, [{ workspaceId: 'ws-archive-test', revision: 1 }], 'the typed Folder id and its painted revision are the target')
   await waitUntil('the settled Remove returns to Browse', () => String(props(pane).title) === 'Sessions')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder Archive all sessions action opens the archive confirmation with a shortcut, default Cancel, and refused-count notice', async (t) => {
+  const calls: Array<{ readonly workspaceId: string; readonly revision: number }> = []
+  const source = pinWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onArchiveAllWorkspaceSessions: async (target) => {
+      calls.push({ workspaceId: target.workspaceId, revision: target.viewRevision })
+      return { kind: 'refused', notice: 'Not archived · 2 active sessions in this workspace' }
+    },
+  })
+  const { pane } = m
+  await waitUntil('the Archive Folder is listed', () => items(pane).some((item) => item.id === ARCHIVE_FOLDER))
+  await openFolderActions(pane)
+  const labels = items(pane).map((item) => String(item.label))
+  assert.ok(labels.includes('Archive all sessions [A]'), `the Folder menu offers Archive all sessions: ${JSON.stringify(labels)}`)
+  pane.key('a')
+  await waitUntil('the Archive all sessions confirmation is painted', () => confirmOverlay(pane) !== undefined)
+  const body = confirmPageText(pane)
+  assert.ok(body.includes('Target: Pin · /srv/pin'), `the exact Folder target is readable:\n${body}`)
+  assert.ok(body.includes('Archives all unarchived sessions in this workspace and removes their pins.'), 'the archive risk is painted')
+  assert.ok(body.includes('Active sessions block this action; files on disk are never modified.'), 'the no-disk-write risk is painted')
+  const cancel = confirmCancelNode(pane)
+  const confirm = confirmRemoveNode(pane)
+  assert.ok(cancel && confirm, 'both native buttons are painted')
+  assert.ok(String(cancel.p.text).includes('[Enter]') && !String(confirm.p.text).includes('[Enter]'),
+    'Cancel carries the initial Enter')
+  assert.ok(String(confirm.p.text).includes('Archive all sessions'), 'the danger button names the archive action')
+  pane.key('\r')
+  await waitUntil('Enter on the default Cancel returns to Folder Actions', () =>
+    confirmOverlay(pane) === undefined && String(props(pane).title) === 'Folder Actions')
+  assert.deepEqual(calls, [], 'the default Cancel dispatched nothing')
+
+  pane.key('a')
+  await waitUntil('the Archive all sessions confirmation is painted again', () => confirmOverlay(pane) !== undefined)
+  pane.key('\x1b[B')
+  await waitUntil('Down selects the dangerous Archive all sessions button', () =>
+    String(confirmRemoveNode(pane)?.p.text ?? '').includes('[Enter]'))
+  pane.key('\r')
+  await waitUntil('Enter on the explicit button reaches the shared owner', () => calls.length === 1)
+  assert.deepEqual(calls, [{ workspaceId: 'ws-archive-test', revision: 1 }],
+    'the typed Folder id and painted revision are the target')
+  await waitUntil('the active-session refusal notice is visible', () =>
+    sheetText(pane, 'dock').includes('Not archived · 2 active sessions in this workspace'))
+  await waitUntil('the refused confirmation returns to Browse', () => String(props(pane).title) === 'Sessions')
+
+  await openFolderActions(pane)
+  await chooseMenuItem(pane, 'Archive all sessions [A]')
+  await waitUntil('the pointer-path confirmation is painted', () => confirmRemoveNode(pane) !== undefined)
+  pane.event({ ev: 'action', sf: sf(pane), id: confirmRemoveNode(pane)!.id, act: 'session-browser-confirm-remove' })
+  await waitUntil('the native archive button reaches the shared owner', () => calls.length === 2)
+  assert.deepEqual(calls[1], { workspaceId: 'ws-archive-test', revision: 1 })
+  await waitUntil('the pointer refusal returns to Browse', () => String(props(pane).title) === 'Sessions')
   assert.equal(m.fatals.length, 0)
 })
 

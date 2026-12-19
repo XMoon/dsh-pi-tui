@@ -21,12 +21,26 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
+import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import { singlePhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32
 const PRIMARY_COLUMN_GAP = 2
 const MIN_DESCRIPTION_WIDTH = 10
+
+function searchKeysOf(item: SearchablePickerItem): SearchKeys {
+  if (item.fuzzyFields !== undefined) {
+    return {
+      fuzzy: item.fuzzyFields,
+      substring: [item.value, item.label, item.description, item.group, item.groupKey, item.searchText],
+    }
+  }
+  return {
+    fuzzy: [item.label, item.value, item.group],
+    substring: [item.description, item.groupKey, item.searchText],
+  }
+}
 
 /** One whole SGR sequence or one character, for the escape-aware badge trim:
  *  the trim may only land BETWEEN tokens, so it can never cut inside an
@@ -152,11 +166,18 @@ export interface SearchablePickerItem {
    */
   badgeLayoutText?: string
   /**
-   * Extra lowercased-match aliases merged into the search index (e.g. a
+   * Extra substring aliases merged into the search index (e.g. a
    * provider id whose display name differs from the group header). Optional
    * and additive: a row without aliases searches exactly as before.
    */
   searchText?: string
+  /**
+   * Optional explicit fuzzy-key fields for the official TextSearchIndex.
+   * When set, these replace the default fuzzy keys (label, value, group);
+   * the substring keys still cover value, label, description, group,
+   * groupKey and searchText.
+   */
+  fuzzyFields?: readonly string[]
 }
 
 /** The upstream SelectList palette plus the Host group-header style. */
@@ -181,9 +202,9 @@ export interface SearchablePickerLayoutOptions {
 
 export interface SearchablePickerOptions {
   /**
-   * Show a search input above the list. Typing filters items by a
-   * case-insensitive substring over value, label, description, the group
-   * label/`groupKey`, and any `searchText` aliases.
+   * Show a search input above the list. Typing filters items through the
+   * official TextSearchIndex: whitespace-separated terms are ANDed over the
+   * row's fuzzy keys and substring keys.
    */
   enableSearch?: boolean
   /**
@@ -251,9 +272,11 @@ export class SearchablePicker implements Component, Focusable {
    * (Moved from fork divergence X041; upstream has no search at all.)
    */
   private filterQuery = ''
-  /** Lowercased searchable text per item (value + label + description +
-   *  group/groupKey + `searchText` aliases), rebuilt on setItems. */
-  private searchTexts = new Map<SearchablePickerItem, string>()
+  /** Official search index over the current items, rebuilt on setItems.
+   *  Ungrouped lists use one flat index; grouped lists use one index per
+   *  contiguous group bucket so group order and headers stay intact. */
+  private flatIndex: TextSearchIndex<SearchablePickerItem> | undefined
+  private groupIndexes: readonly TextSearchIndex<SearchablePickerItem>[] = []
   private selectedIndex: number = 0
   /** Caller-configured item cap; the host may lower it for a short frame. */
   private configuredMaxVisible: number
@@ -305,7 +328,7 @@ export class SearchablePicker implements Component, Focusable {
   ) {
     this.items = items
     this.filteredItems = items
-    this.searchTexts = this.buildSearchTexts(items)
+    this.rebuildIndexes(items)
     this.configuredMaxVisible = Math.max(1, Math.floor(maxVisible))
     this.maxVisible = this.configuredMaxVisible
     this.theme = theme
@@ -367,7 +390,7 @@ export class SearchablePicker implements Component, Focusable {
    */
   setItems(items: SearchablePickerItem[]): void {
     this.items = items
-    this.searchTexts = this.buildSearchTexts(items)
+    this.rebuildIndexes(items)
     // Re-apply the CANONICAL query (not the search box's value): a
     // programmatic setFilter() must survive an async row refresh.
     this.applyFilter(this.filterQuery, true)
@@ -873,18 +896,12 @@ export class SearchablePicker implements Component, Focusable {
   private applyFilter(query: string, preserveSelection = false): void {
     this.filterQuery = query
     const previousValue = preserveSelection ? this.filteredItems[this.selectedIndex]?.value : undefined
-    if (query === '') {
+    if (query.trim() === '') {
       this.filteredItems = this.items
+    } else if (this.groupIndexes.length > 0) {
+      this.filteredItems = this.groupIndexes.flatMap(index => index.search(query))
     } else {
-      const needle = query.toLowerCase()
-      this.filteredItems = this.items.filter((item) => {
-        // Precomputed lowercased search text: filtering a large picker
-        // no longer re-lowercases every field on every keystroke.
-        const searchable = this.searchTexts.get(item)
-        return searchable === undefined
-          ? this.searchableTextOf(item).includes(needle)
-          : searchable.includes(needle)
-      })
+      this.filteredItems = [...(this.flatIndex?.search(query) ?? [])]
     }
     this.recomputeVisibleBudget()
     if (previousValue !== undefined) {
@@ -897,27 +914,31 @@ export class SearchablePicker implements Component, Focusable {
     this.selectedIndex = 0
   }
 
-  /** Lowercased value+label+description+group+aliases per item, for fast
-   * filtering. The group is searchable so a provider name/id finds its
-   * models; `searchText` carries aliases the display row does not show. */
-  private buildSearchTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, string> {
-    return new Map(items.map(item => [item, this.searchableTextOf(item)]))
+  /** Build the official TextSearchIndex for this list. Grouped lists use one
+   *  index per contiguous group bucket; group order and headers stay intact
+   *  while matches rank inside each group. */
+  private rebuildIndexes(items: SearchablePickerItem[]): void {
+    if (!items.some(item => this.groupKeyOf(item) !== '')) {
+      this.flatIndex = new TextSearchIndex(items, searchKeysOf)
+      this.groupIndexes = []
+      return
+    }
+    const buckets: TextSearchIndex<SearchablePickerItem>[] = []
+    let start = 0
+    while (start < items.length) {
+      const key = this.groupKeyOf(items[start]!)
+      let end = start + 1
+      while (end < items.length && this.groupKeyOf(items[end]!) === key) end += 1
+      buckets.push(new TextSearchIndex(items.slice(start, end), searchKeysOf))
+      start = end
+    }
+    this.flatIndex = undefined
+    this.groupIndexes = buckets
   }
 
   /** The stable group identity: `groupKey` when set, else the `group` label. */
   private groupKeyOf(item: SearchablePickerItem): string {
     return item.groupKey ?? item.group ?? ''
-  }
-
-  private searchableTextOf(item: SearchablePickerItem): string {
-    return [
-      item.value,
-      item.label,
-      item.description ?? '',
-      item.group ?? '',
-      item.groupKey ?? '',
-      item.searchText ?? '',
-    ].join('\n').toLowerCase()
   }
 
   private addHintLine(lines: string[], hits: PickerMouseHit[], priorities: number[], width: number): void {
@@ -945,32 +966,37 @@ export class SearchablePicker implements Component, Focusable {
     const prefix = isSelected ? this.theme.selectedPrefix('> ') : '  '
     const prefixWidth = visibleWidth(prefix)
 
-    // selected-below (command-palette detail) and any row carrying a badge
-    // render a single primary line; the description column below is skipped
-    // (selected-below shows it on its own row; a badge row has no column).
-    if (this.descriptionMode === 'selected-below' || item.badge !== undefined) {
+    // selected-below (command-palette detail) renders the selected detail on
+    // its own row; the column layout can pair a trailing badge with the
+    // description column instead of hiding the row's description.
+    if (this.descriptionMode === 'selected-below') {
       return this.renderPrimaryLine(item, prefix, prefixWidth, width, isSelected)
     }
 
     if (descriptionSingleLine && width > 40) {
       const effectivePrimaryColumnWidth = Math.max(1, Math.min(primaryColumnWidth, width - prefixWidth - 4))
       const maxPrimaryWidth = Math.max(1, effectivePrimaryColumnWidth - PRIMARY_COLUMN_GAP)
-      const truncatedValue = this.truncatePrimary(item, isSelected, maxPrimaryWidth, effectivePrimaryColumnWidth)
-      const truncatedValueWidth = visibleWidth(truncatedValue)
-      const spacing = ' '.repeat(Math.max(1, effectivePrimaryColumnWidth - truncatedValueWidth))
-      const descriptionStart = prefixWidth + truncatedValueWidth + spacing.length
+      const badge = item.badge === undefined ? '' : normalizeToSingleLine(item.badge)
+      const badgeTail = badge === '' ? '' : `  ${badge}`
+      const labelBudget = badgeTail === '' ? maxPrimaryWidth : Math.max(1, maxPrimaryWidth - visibleWidth(badgeTail))
+      const truncatedValue = this.truncatePrimary(item, isSelected, labelBudget, effectivePrimaryColumnWidth)
+      const plainPrimary = `${truncatedValue}${badgeTail}`
+      const primaryWidth = visibleWidth(plainPrimary)
+      const spacing = ' '.repeat(Math.max(1, effectivePrimaryColumnWidth - primaryWidth))
+      const descriptionStart = prefixWidth + primaryWidth + spacing.length
       const remainingWidth = width - descriptionStart - 2 // -2 for safety
 
       if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
         const truncatedDesc = truncateToWidth(descriptionSingleLine, remainingWidth, '')
         if (isSelected) {
-          return this.theme.selectedText(`${prefix}${truncatedValue}${spacing}${truncatedDesc}`)
+          return this.theme.selectedText(`${prefix}${plainPrimary}${spacing}${truncatedDesc}`)
         }
 
-        const descText = this.theme.description(spacing + truncatedDesc)
+        const descText = this.theme.description(`${badgeTail}${spacing}${truncatedDesc}`)
         return prefix + truncatedValue + descText
       }
     }
+    if (item.badge !== undefined) return this.renderPrimaryLine(item, prefix, prefixWidth, width, isSelected)
 
     const maxWidth = width - prefixWidth - 2
     const truncatedValue = this.truncatePrimary(item, isSelected, maxWidth, maxWidth)
@@ -1135,9 +1161,8 @@ export class SearchablePicker implements Component, Focusable {
     // embedded CR/LF can never leak into the framebuffer as extra
     // physical rows; measurement (column width, badge wrap) and rendering
     // share the same projection. Deliberately NOT trimmed — a label may
-    // carry structural whitespace. Search stays RAW (see
-    // searchableTextOf): a multiline label still matches by any of its
-    // lines while the row renders collapsed.
+    // carry structural whitespace. Search stays RAW (see searchKeysOf): a
+    // multiline label still matches while the row renders collapsed.
     return singlePhysicalLine(item.label || item.value)
   }
 

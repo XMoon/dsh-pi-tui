@@ -150,6 +150,171 @@ test('re-applies the active query when items are replaced', () => {
   assert.ok(!rendered.some((line) => line.includes('alpha')), 'setItems kept non-matching item')
 })
 
+test('search matches subsequence fuzzily and requires every whitespace token', () => {
+  const items = [
+    { value: 'one', label: 'dsh-pi-tui', description: 'workspace alpha' },
+    { value: 'two', label: 'tui helper', description: 'dsh tools' },
+    { value: 'three', label: 'unrelated', description: 'other' },
+  ]
+  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
+  picker.setFilter('dpui')
+  const fuzzy = picker.render(80).map(plainRow).join('\n')
+  assert.ok(fuzzy.includes('dsh-pi-tui'), 'subsequence characters in order match')
+  assert.ok(!fuzzy.includes('unrelated'), 'a non-matching row is dropped')
+
+  picker.setFilter('dsh alpha')
+  const andMatched = picker.render(80).map(plainRow).join('\n')
+  assert.ok(andMatched.includes('dsh-pi-tui'), 'all whitespace tokens must match the same row')
+  assert.ok(!andMatched.includes('tui helper'), 'a row matching only one token is dropped')
+  assert.ok(!andMatched.includes('unrelated'))
+
+  picker.setFilter('dsh missing')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('No matching'), 'AND semantics reject a row missing one token')
+})
+
+test('fuzzy subsequence cannot scatter across separate fields while substring search still covers descriptions', () => {
+  const picker = new SearchablePicker([
+    { value: 'c', label: 'u', description: 's t o m' },
+    { value: 'dsh-pi-tui', label: 'dsh-pi-tui', description: 'workspace' },
+  ], 5, testTheme, {}, { enableSearch: true })
+  picker.setFilter('custom')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('No matching'),
+    'letters scattered across value/label/description are not a fuzzy hit')
+  picker.setFilter('s t o m')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('s t o m'),
+    'existing description substring matching still works')
+})
+
+test('ungrouped fuzzy results put exact substrings first and order fuzzy matches by score', () => {
+  const items = [
+    { value: 'fuzzy-worse', label: 'd-x-s-x-h' },
+    { value: 'exact', label: 'dsh-pi-tui' },
+    { value: 'exact-late', label: 'my dsh' },
+    { value: 'fuzzy-better', label: 'd-s-h' },
+  ]
+  const picker = new SearchablePicker(items, 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('dsh')
+  const rows = picker.render(80).map(plainRow)
+  const order = ['dsh-pi-tui', 'my dsh', 'd-s-h', 'd-x-s-x-h'].map(label => rows.findIndex(row => row.includes(label)))
+  assert.ok(order.every(index => index >= 0), `all matching rows render:\n${rows.join('\n')}`)
+  assert.ok(order[0]! < order[1]! && order[1]! < order[2]! && order[2]! < order[3]!,
+    `exact hits keep input order ahead of fuzzy hits; fuzzy hits sort by score:\n${rows.join('\n')}`)
+})
+
+test('official search tiers rank fuzzy prefix over substring over word-start subsequence over substring-key hits', () => {
+  const items = [
+    { value: 'substring-key', label: 'Other', description: '/x/compact' },
+    { value: 'subsequence', label: 'c-o-m-p-a-c-t' },
+    { value: 'substring', label: 'my compact' },
+    { value: 'prefix', label: 'compact' },
+  ]
+  const picker = new SearchablePicker(items, 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('comp')
+  const rows = picker.render(80).map(plainRow)
+  const order = ['compact', 'my compact', 'c-o-m-p-a-c-t', '/x/compact'].map(needle =>
+    rows.findIndex(row => row.includes(needle)))
+  assert.ok(order.every(index => index >= 0), `all matching rows render:\n${rows.join('\n')}`)
+  assert.ok(order[0]! < order[1]! && order[1]! < order[2]! && order[2]! < order[3]!,
+    `official tiers must order prefix, substring, subsequence, substring-key:\n${rows.join('\n')}`)
+  assert.equal(picker.getSelectedItem()?.value, 'prefix', 'the best-ranked row is the default selection')
+})
+
+test('official fuzzy keys reject non-word-start subsequences', () => {
+  const picker = new SearchablePicker([
+    { value: 'refactor', label: 'Refactor build' },
+    { value: 'compact', label: 'compact' },
+  ], 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('fab')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('No matching'),
+    'fab must not match a subsequence inside Refactor build')
+  picker.setFilter('cpt')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('compact'),
+    'cpt matches the word-start fuzzy subsequence compact')
+})
+
+test('grouped fuzzy filtering preserves original group order and never repeats a group header', () => {
+  const items = [
+    { value: 'a', label: 'a-l-p-h-a', group: 'Group A' },
+    { value: 'b', label: 'alpha', group: 'Group B' },
+    { value: 'c', label: 'unalike', group: 'Group C' },
+  ]
+  const picker = new SearchablePicker(items, 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('alpha')
+  const rows = picker.render(80).map(plainRow)
+  const aHeader = rows.findIndex(row => row.includes('Group A · 1'))
+  const bHeader = rows.findIndex(row => row.includes('Group B · 1'))
+  const aRow = aHeader + 1
+  const bRow = bHeader + 1
+  assert.ok(rows[aRow]?.includes('a-l-p-h-a'), `Group A's row follows its header:\n${rows.join('\n')}`)
+  assert.ok(rows[bRow]?.includes('alpha'), `Group B's row follows its header:\n${rows.join('\n')}`)
+  assert.ok(aHeader >= 0 && bHeader >= 0 && aRow > aHeader && bRow > bHeader, `both groups paint one header:\n${rows.join('\n')}`)
+  assert.ok(aHeader < bHeader && aRow < bRow, 'exact Group B hit is never sorted across Group A')
+  assert.equal(rows.filter(row => row.includes('Group A')).length, 1, 'Group A header appears once')
+  assert.equal(rows.filter(row => row.includes('Group B')).length, 1, 'Group B header appears once')
+  assert.ok(!rows.some(row => row.includes('Group C')), 'a group with no matching row paints no header')
+})
+
+test('grouped lists keep group order while ranking matches within each group', () => {
+  const picker = new SearchablePicker([
+    { value: 'a-late', label: 'my alpha', group: 'Group A' },
+    { value: 'a-first', label: 'alpha first', group: 'Group A' },
+    { value: 'b', label: 'alpha beta', group: 'Group B' },
+    { value: 'c', label: 'unmatched', group: 'Group C' },
+  ], 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('alpha')
+  const rows = picker.render(80).map(plainRow)
+  const aHeader = rows.findIndex(row => row.includes('Group A · 2'))
+  const bHeader = rows.findIndex(row => row.includes('Group B · 1'))
+  assert.ok(aHeader >= 0 && bHeader > aHeader, `both groups paint once in order:\n${rows.join('\n')}`)
+  assert.ok(rows[aHeader + 1]?.includes('alpha first') && rows[aHeader + 2]?.includes('my alpha'),
+    `Group A ranks its own prefix hit before its substring hit:\n${rows.join('\n')}`)
+  assert.ok(rows[bHeader + 1]?.includes('alpha beta'), 'Group B follows the complete Group A bucket')
+  assert.equal(rows.filter(row => row.includes('Group A')).length, 1)
+  assert.ok(!rows.some(row => row.includes('Group C')))
+})
+
+test('description fields are substring-only and a badge row keeps its description column', () => {
+  const picker = new SearchablePicker([
+    { value: 'a', label: 'Alpha', description: '/host/alpha', badge: '[current]' },
+    { value: 'b', label: 'Beta', description: '/host/beta' },
+  ], 5, testTheme, {}, { enableSearch: true })
+  const rows = picker.render(100).map(plainRow)
+  const alpha = rows.find(row => row.includes('Alpha'))
+  assert.ok(alpha?.includes('[current]') && alpha.includes('/host/alpha'),
+    `the trailing badge never hides the description column:\n${rows.join('\n')}`)
+  picker.setFilter('hbt')
+  assert.ok(picker.render(100).map(plainRow).join('\n').includes('No matching'),
+    'a scattered subsequence across a path description is not a fuzzy hit')
+  picker.setFilter('host/bet')
+  const filtered = picker.render(100).map(plainRow).join('\n')
+  assert.ok(filtered.includes('Beta') && !filtered.includes('Alpha'),
+    `the path substring matches its row:\n${filtered}`)
+})
+
+test('empty or whitespace queries restore all rows while preserveSelection keeps a surviving fuzzy selection', () => {
+  const items = [
+    { value: 'one', label: 'alpha' },
+    { value: 'two', label: 'alphabet' },
+    { value: 'three', label: 'zulu' },
+  ]
+  const picker = new SearchablePicker(items, 5, testTheme, {}, { enableSearch: true })
+  picker.setFilter('alpha')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('alphabet'))
+  assert.ok(!picker.render(80).map(plainRow).join('\n').includes('zulu'))
+  picker.handleInput('\x1b[B')
+  assert.equal(picker.getSelectedItem()?.value, 'two')
+  picker.setItems(items.map(item => ({ ...item, description: 'refreshed' })))
+  assert.equal(picker.getSelectedItem()?.value, 'two', 'preserveSelection keeps the selected value after refresh')
+
+  picker.setFilter('   ')
+  const restored = picker.render(80).map(plainRow).join('\n')
+  assert.ok(restored.includes('alpha') && restored.includes('alphabet') && restored.includes('zulu'),
+    'empty/whitespace query restores the full item list')
+  picker.setFilter('no-such-match')
+  assert.equal(picker.getSelectedIndex(), 0, 'zero matches keep the selected index at 0')
+  assert.ok(picker.render(80).map(plainRow).join('\n').includes('No matching'))
+})
+
 test('keeps the selected row (by value) when setItems refreshes the list', () => {
   const items = [
     { value: 'a', label: 'alpha' },

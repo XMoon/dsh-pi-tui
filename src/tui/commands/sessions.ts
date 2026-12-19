@@ -404,6 +404,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             workspaceOrderPosition: (
               target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
             ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
+            onArchiveAllWorkspaceSessions: (
+              target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+              liveAdmission?: () => boolean,
+            ) => runner.sessionArchiveAction!.archiveAllWorkspaceSessions(target, liveAdmission),
           }),
           ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
             onRemoveWorkspace: (
@@ -553,6 +557,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
           workspaceOrderPosition: (
             target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
           ) => runner.sessionArchiveAction!.workspaceOrderPosition(target),
+          onArchiveAllWorkspaceSessions: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.archiveAllWorkspaceSessions(target, liveAdmission),
         }),
         ...(!runner.sessionArchiveAction!.workspaceRemoveAvailable ? {} : {
           onRemoveWorkspace: (

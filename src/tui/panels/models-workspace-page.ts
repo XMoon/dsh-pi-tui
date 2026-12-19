@@ -31,6 +31,7 @@ import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { QuestionFlow, type QuestionMouseGesture } from '../interaction/question.ts'
 import { authorizationFailureText, createAuthorizationFlow } from '../../app/command/authorization.ts'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import type {
   AuthorizationConfig,
   AuthorizationFlowEvent,
@@ -2491,8 +2492,8 @@ export class ModelsWorkspacePage implements Component {
    */
   private projectAddCatalog(width: number): Projection {
     const content: string[] = [color.textStrong('Add Provider'), '']
-    const available = this.availableCatalogRows().filter(row => this.catalogMatches(row))
-    const signIns = this.otherSignInRows().filter(row => this.catalogMatches(row))
+    const available = this.filterCatalogRows(this.availableCatalogRows())
+    const signIns = this.filterCatalogRows(this.otherSignInRows())
     let interactive = 0
     if (available.length > 0) {
       content.push(color.textDim('Available providers'))
@@ -3095,12 +3096,12 @@ export class ModelsWorkspacePage implements Component {
     this.requestRender()
   }
 
-  /** Whether a catalog entry matches the current filter (its label or its
-   *  route; an empty filter matches everything). */
-  private catalogMatches(row: ModelsProviderRow): boolean {
-    const filter = this.catalogFilter.trim().toLowerCase()
-    if (filter === '') return true
-    return row.label.toLowerCase().includes(filter) || row.route.toLowerCase().includes(filter)
+  /** Official TextSearchIndex over the provider's display label and route;
+   *  an empty/whitespace filter keeps the original candidate order. */
+  private filterCatalogRows(rows: readonly ModelsProviderRow[]): readonly ModelsProviderRow[] {
+    return new TextSearchIndex(rows, row => ({
+      fuzzy: [row.label, row.route],
+    })).search(this.catalogFilter)
   }
 
   private interactiveCount(): number {
