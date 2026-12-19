@@ -318,15 +318,15 @@ test('the status bar reserves the bottom row, reports rows-1 and redraws for inf
     assert.equal(statusBars(fixture).at(-1)!.includes('agent (user control)'), false)
   })
   assert.equal(stream.sent.length, 2, 'a state redraw does not send an extra resize')
-  fixture.stdin.emitData('\x1d')
-  assert.equal((await fixture.result).reason, 'detached')
-})
 
-test('a very narrow status bar truncates the fixed detach label only when it cannot fit', async () => {
-  const fixture = await started({ columns: 8, rows: 6 })
-  const bars = statusBars(fixture)
-  assert.equal(bars.length, 1)
-  assert.equal(visibleWidth(bars[0]!), 8)
+  fixture.stdout.emitResize(8, 6)
+  await vi.waitFor(() => {
+    assert.deepEqual(stream.sent[2], { type: 'resize', sequence: 3, cols: 8, rows: 5 })
+  })
+  bars = statusBars(fixture)
+  assert.equal(bars.length, 5)
+  assert.equal(visibleWidth(bars[4]!), 8)
+
   fixture.stdin.emitData('\x1d')
   assert.equal((await fixture.result).reason, 'detached')
 })
