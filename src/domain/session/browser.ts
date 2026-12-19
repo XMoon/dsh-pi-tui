@@ -1,4 +1,5 @@
 /** UI-neutral Session Browser query and identity projections. */
+import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 
 /** The official search-query cap in JavaScript UTF-16 code units. */
 export const SESSION_SEARCH_QUERY_MAX_CHARS = 500
@@ -104,19 +105,29 @@ export function sanitizeSessionSearchInput(value: string): string {
     : truncated
 }
 
-/** Metadata-only membership; content membership belongs to SessionReader.search(). */
-export function sessionRowMatchesQuery(row: {
+export interface SessionSearchRow {
   readonly id: string
   readonly title?: string
   readonly cwd?: string
   readonly preset?: string
   readonly workspace?: { readonly title: string; readonly path: string }
-}, query: string): boolean {
-  const needle = query.toLowerCase()
-  return row.id.toLowerCase().includes(needle)
-    || (row.title ?? '').toLowerCase().includes(needle)
-    || (row.cwd ?? '').toLowerCase().includes(needle)
-    || (row.preset ?? '').toLowerCase().includes(needle)
-    || (row.workspace?.title ?? '').toLowerCase().includes(needle)
-    || (row.workspace?.path ?? '').toLowerCase().includes(needle)
+}
+
+export function sessionSearchKeys(row: SessionSearchRow): SearchKeys {
+  return {
+    fuzzy: [row.title, row.workspace?.title],
+    substring: [row.id, row.cwd, row.workspace?.path, row.preset],
+  }
+}
+
+export function filterSessionRows<T extends SessionSearchRow>(
+  rows: readonly T[],
+  query: string,
+): readonly T[] {
+  return new TextSearchIndex(rows, sessionSearchKeys).search(query)
+}
+
+/** Metadata-only membership; content membership belongs to SessionReader.search(). */
+export function sessionRowMatchesQuery(row: SessionSearchRow, query: string): boolean {
+  return filterSessionRows([row], query).length > 0
 }

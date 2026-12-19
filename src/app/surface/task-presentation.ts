@@ -14,6 +14,7 @@
  */
 
 import type { TaskBrowserRow, ViewerAccess } from '../../domain/task/browser.ts'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 
 /** Picker group label for continuable subagents. */
 export const SUBAGENT_GROUP = 'subagents'
@@ -192,16 +193,16 @@ export function projectTaskItems(
   for (const item of all) parentById.set(item.value, parentIdOf(item, byId, byChildId))
 
   const typeFilter = options.typeFilter ?? null
-  const query = (options.query ?? '').trim().toLowerCase()
   const typeMatches = (item: TaskPanelItem): boolean => typeFilter === null || item.type === typeFilter
-  const queryMatches = (item: TaskPanelItem): boolean => query === '' || [
-    item.value,
-    item.label,
-    item.suffix ?? '',
-    item.status,
-    item.detail ?? '',
-    item.group ?? '',
-  ].join('\n').toLowerCase().includes(query)
+  const rawQuery = options.query ?? ''
+  const matchedByQuery = rawQuery.trim() === ''
+    ? undefined
+    : new Set(new TextSearchIndex(all, item => ({
+        fuzzy: [item.label, item.group],
+        substring: [item.value, item.suffix, item.status, item.detail],
+      })).search(rawQuery).map(item => item.value))
+  const queryMatches = (item: TaskPanelItem): boolean =>
+    matchedByQuery === undefined || matchedByQuery.has(item.value)
   const filterMatches = (item: TaskPanelItem): boolean => typeMatches(item) && queryMatches(item)
 
   const matchedIds = new Set(all.filter(filterMatches).map(item => item.value))
@@ -322,7 +323,7 @@ export function projectTaskItems(
   // Descendant predicates over the SELECTED tree, folded once per
   // projection pass (near-linear) — the disclosure pass below then answers
   // each query in constant time.
-  const hasMatchingDescendant = query === ''
+  const hasMatchingDescendant = matchedByQuery === undefined
     ? (): boolean => false
     : propagateSubtree(selected, children, item => matchedIds.has(item.value))
   const hasActiveDescendant = propagateSubtree(selected, children, isTaskItemActive)

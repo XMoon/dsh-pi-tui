@@ -1408,69 +1408,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
     return { kind: 'success' }
   }
 
-  const runNewCommand = (rawInput: string): Promise<CommandResult> => {
-    const query = rawInput.trim()
-    if (query === '') return runNewCommandWithRecovery()
-    const piTuiApp = app as TuiApp | undefined
-    if (piTuiApp === undefined) {
-      return Promise.resolve({
-        kind: 'error',
-        text: 'Workspace search picker is unavailable on this surface — use /sessions to choose a workspace',
-      })
-    }
-    const archiveSnapshot = runner.workspaceArchive?.snapshot()
-    if (archiveSnapshot === undefined || archiveSnapshot.state !== 'ready') {
-      return Promise.resolve({
-        kind: 'error',
-        text: 'Registered workspaces are not ready yet — retry in a moment or open /sessions',
-      })
-    }
-    if (archiveSnapshot.items.length === 0) {
-      return Promise.resolve({
-        kind: 'error',
-        text: 'No registered Host workspaces — add a directory in /sessions first',
-      })
-    }
-    const currentSessionId = runner.currentSessionId
-    const currentWorkspaceId = currentSessionId === undefined
-      ? undefined
-      : archiveSnapshot.items.find(workspace => workspace.sessionIds.includes(currentSessionId))?.workspaceId
-    const items = archiveSnapshot.items.map(workspace => ({
-      value: workspace.workspaceId,
-      label: sanitizeTerminalText(workspace.title),
-      description: sanitizeTerminalText(workspace.path),
-      ...(workspace.workspaceId === currentWorkspaceId ? { badge: '[current]' } : {}),
-      searchText: `${workspace.title} ${workspace.path}`,
-    }))
-    piTuiApp.openPicker(items, (selected) => {
-      runOwned('new session workspace pick', () => startNewSession({
-        workspaceIntent: { kind: 'workspace-id', workspaceId: selected },
-        source: 'command',
-      }), {
-        diag: runner.diag,
-        sessionId: () => runner.currentSessionId,
-        isCancellation: () => runner.signal.aborted,
-        onResult: (settlement) => {
-          const result = settlement.result
-          if (result.kind === 'error') notify(sanitizeTerminalText(result.text), 'error')
-        },
-        onError: (error) => notify(sanitizeTerminalText(safeErrorMessage(error)), 'error'),
-      })
-    }, () => {}, {
-      header: 'New session — choose workspace',
-      enableSearch: true,
-      initialQuery: query,
-      noMatchText: '  No matching workspaces',
-    })
-    return Promise.resolve({ kind: 'success' })
-  }
-
   const registerNew = (): void => {
     registerOne({
       name: 'new',
-      description: 'Start a fresh session in this workspace, or search registered workspaces by name or path',
-      input: { hint: '[workspace]' },
-      handler: (invocation) => runNewCommand(invocation.rawInput),
+      description: 'Start a fresh session in this workspace',
+      handler: () => runNewCommandWithRecovery(),
     })
   }
 

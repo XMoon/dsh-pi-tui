@@ -1425,6 +1425,32 @@ test('search matches a provider display name and a provider id independently', a
   h.app.stop()
 })
 
+test('model search fuzzy-matches provider and model identifiers through explicit fuzzyFields', async () => {
+  const directory = makeDirectory({
+    groups: [
+      { id: 'gw-42', name: 'Custom Gateway', models: [model('m1', { name: 'Sol' })] },
+      { id: 'p-model', name: 'Factory', models: [model('deepseek-reasoner', { name: 'Reasoner' })] },
+      { id: 'anthropic', name: 'Anthropic', models: [model('claude-opus', { name: 'Opus' })] },
+    ],
+    default: { provider: 'gw-42', model: 'm1' },
+  })
+  const h = await openPicker({ directory, current: { provider: 'gw-42', model: 'm1' } })
+  let previous = ''
+  for (const [query, expected, absent] of [
+    ['gw42', 'Sol', 'Opus'],
+    ['dsr', 'Reasoner', 'Sol'],
+    ['cstg', 'Sol', 'Reasoner'],
+  ] as const) {
+    for (let i = 0; i < previous.length; i += 1) h.vt.sendInput('\x7f')
+    h.vt.sendInput(query)
+    await h.vt.waitForRender()
+    const view = viewOf(h.vt)
+    assert.ok(view.includes(expected) && !view.includes(absent), `${query} fuzzy identity search:\n${view}`)
+    previous = query
+  }
+  h.app.stop()
+})
+
 test('a current model that is also the default shows [current] [default] and its effort in the strip', async () => {
   const directory = makeDirectory({
     groups: [{ id: 'p1', name: 'P1', models: [model('sol', { name: 'Sol', efforts: [

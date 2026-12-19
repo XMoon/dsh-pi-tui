@@ -26,7 +26,7 @@ import type { HistorySearchReadPort } from '../../src/runtime/history-search-rea
 import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
-import { TuiApp, type EditorWorkspaceEntryControl, type PickerItem, type PickerOptions, type SubagentViewerTarget } from '../../src/tui-app.ts'
+import { TuiApp, type EditorWorkspaceEntryControl, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
@@ -384,8 +384,6 @@ interface Harness {
   readonly facts: FactsSource
   readonly switchCalls: Array<{ readonly id: string; readonly scope: SessionScope | undefined }>
   readonly pickerCalls: number
-  /** The last argument set the real PiTUI picker was opened with. */
-  readonly lastPicker: () => { readonly items: readonly PickerItem[]; readonly options: PickerOptions } | undefined
   /** Every official roster read this open performed (initial + refreshes). */
   readonly listCalls: number
   /** Every explicit Reader Markdown read, with the caller's composed signal. */
@@ -524,15 +522,11 @@ function harness(options: {
     notices.push({ text, kind })
     originalNotify(text, kind)
   }
-  const picker: {
-    calls: number
-    last: { readonly items: readonly PickerItem[]; readonly options: PickerOptions } | undefined
-  } = { calls: 0, last: undefined }
+  const picker = { calls: 0 }
   const originalOpenPicker = app.openPicker.bind(app)
-  app.openPicker = ((items: readonly PickerItem[], onSelect: (value: string) => void, onCancel: () => void, openOptions: PickerOptions = {}) => {
+  app.openPicker = ((...args: never[]) => {
     picker.calls += 1
-    picker.last = { items, options: openOptions }
-    return originalOpenPicker(items, onSelect, onCancel, openOptions)
+    return (originalOpenPicker as (...inner: never[]) => unknown)(...args)
   }) as typeof app.openPicker
 
     const ctx = new Context()
@@ -745,7 +739,6 @@ function harness(options: {
     facts,
     switchCalls,
     get pickerCalls() { return picker.calls },
-    lastPicker: () => picker.last,
     get listCalls() { return listCalls.value },
     markdownReads,
     notices,
@@ -1173,130 +1166,6 @@ test('a thrown superseded actual commit is UI-silent and consumes no staged refs
     const result = await h.runCommand('new')
     assert.deepEqual(result, { kind: 'success' })
     assert.equal(cleared, 0)
-  } finally {
-    h.close()
-  }
-})
-
-test('bare /new keeps the current workspace create path without opening the workspace picker', async () => {
-  const resolutions: unknown[] = []
-  const h = harness({
-    currentSessionId: CURRENT,
-    agents: {
-      resolveWorkspace: (async (intent: unknown) => {
-        resolutions.push(intent)
-        return { workspaceId: 'ws-a', path: '/ws' }
-      }) as never,
-      create: (async () => ({ session: { id: 'session-bare' } })) as never,
-    },
-  })
-  try {
-    const result = await h.runCommand('new')
-    assert.equal(result.kind, 'success')
-    await waitUntil(() => resolutions.length === 1, 'bare /new resolves the current session workspace')
-    assert.deepEqual(resolutions, [{ kind: 'source-session', sessionId: CURRENT }])
-    assert.equal(h.pickerCalls, 0, 'bare /new never opens the workspace search picker')
-  } finally {
-    h.close()
-  }
-})
-
-test('/new <query> opens the workspace search picker, creates in the chosen workspace, and cancels with no side effects', async () => {
-  const resolutions: Array<{ readonly intent: unknown }> = []
-  const creates: string[] = []
-  const h = harness({
-    currentSessionId: CURRENT,
-    agents: {
-      resolveWorkspace: (async (intent: unknown) => {
-        const workspaceId = (intent as { readonly workspaceId: string }).workspaceId
-        resolutions.push({ intent })
-        return { workspaceId, path: workspaceId === 'ws-b' ? '/host/beta' : '/host/alpha' }
-      }) as never,
-      create: (async (input: { readonly workspaceId: string }) => {
-        creates.push(input.workspaceId)
-        return { session: { id: 'session-new' } }
-      }) as never,
-    },
-  })
-  try {
-    h.facts.handles[0]!.push(baseline(
-      { workspaceId: 'ws-a', path: '/host/alpha', title: 'Alpha', sessionIds: [CURRENT] },
-      { workspaceId: 'ws-b', path: '/host/beta', title: 'Beta', sessionIds: [OTHER] },
-      { workspaceId: 'ws-c', path: '/host/gamma', title: 'Gamma', sessionIds: [] },
-    ))
-    await waitUntil(() => h.runner.workspaceArchive?.snapshot().state === 'ready', 'workspace archive baseline accepted')
-    const opened = await h.runCommand('new', '  host beta  ')
-    assert.deepEqual(opened, { kind: 'success' })
-    await waitUntil(() => h.view().includes('New session — choose workspace'), 'the workspace picker opens')
-    const last = h.lastPicker()
-    assert.ok(last !== undefined, 'the real PiTUI picker was opened')
-    assert.equal(last.options.initialQuery, 'host beta', 'the trimmed query prefills the picker search')
-    assert.equal(last.options.header, 'New session — choose workspace')
-    assert.equal(last.options.enableSearch, true)
-    const alpha = last.items.find(item => item.value === 'ws-a')
-    const beta = last.items.find(item => item.value === 'ws-b')
-    assert.ok(alpha !== undefined && beta !== undefined)
-    assert.equal(alpha.label, 'Alpha')
-    assert.equal(alpha.description, '/host/alpha')
-    assert.equal(alpha.badge, '[current]')
-    assert.equal(beta.label, 'Beta')
-    assert.equal(beta.badge, undefined)
-    assert.equal(beta.searchText, 'Beta /host/beta')
-    const view = h.view()
-    assert.ok(view.includes('Beta') && !view.includes('/host/alpha'), `the prefilled query filters the workspace rows:\n${view}`)
-    h.vt.sendInput('\r')
-    await waitUntil(() => resolutions.length === 1 && creates.length === 1, 'the chosen workspace creates one session')
-    assert.deepEqual(resolutions, [{ intent: { kind: 'workspace-id', workspaceId: 'ws-b' } }])
-    assert.deepEqual(creates, ['ws-b'])
-    await waitUntil(() => !h.view().includes('New session — choose workspace'), 'the picker closes after selection')
-
-    const createsBeforeCancel = creates.length
-    await h.runCommand('new', 'alpha')
-    await waitUntil(() => h.view().includes('New session — choose workspace'), 'the picker reopens')
-    h.vt.sendInput('\x1b')
-    await waitUntil(() => !h.view().includes('New session — choose workspace'), 'Esc closes the picker')
-    assert.equal(creates.length, createsBeforeCancel, 'cancelling the picker creates no session')
-    assert.equal(resolutions.length, 1, 'cancelling the picker resolves no workspace')
-
-    await h.runCommand('new', 'host')
-    await waitUntil(() => h.view().includes('New session — choose workspace'), 'the picker reopens for both host workspaces')
-    const badgeView = h.view()
-    const alphaRow = badgeView.split('\n').find(line => line.includes('Alpha')) ?? ''
-    assert.ok(alphaRow.includes('[current]') && alphaRow.includes('/host/alpha'),
-      `the current workspace row paints both its [current] badge and path:\n${badgeView}`)
-    h.vt.sendInput('\x1b')
-    await waitUntil(() => !h.view().includes('New session — choose workspace'), 'Esc closes the unfiltered picker')
-
-    await h.runCommand('new', 'hbt')
-    await waitUntil(() => h.view().includes('New session — choose workspace'), 'the picker reopens for a path subsequence query')
-    const pathView = h.view()
-    assert.ok(pathView.includes('Beta') && !pathView.includes('Alpha'),
-      `the workspace path matches a subsequence query:\n${pathView}`)
-    h.vt.sendInput('\x1b')
-    await waitUntil(() => !h.view().includes('New session — choose workspace'), 'Esc closes the path-filtered picker')
-    assert.equal(creates.length, createsBeforeCancel, 'path-filtered cancel still creates no session')
-  } finally {
-    h.close()
-  }
-})
-
-test('/new <query> fails closed when the workspace archive is unknown or empty', async () => {
-  const h = harness({ currentSessionId: CURRENT })
-  try {
-    const notReady = await h.runCommand('new', 'beta')
-    assert.deepEqual(notReady, {
-      kind: 'error',
-      text: 'Registered workspaces are not ready yet — retry in a moment or open /sessions',
-    })
-    assert.equal(h.pickerCalls, 0)
-    h.facts.handles[0]!.push(baseline())
-    await waitUntil(() => h.runner.workspaceArchive?.snapshot().state === 'ready', 'empty workspace baseline accepted')
-    const empty = await h.runCommand('new', 'beta')
-    assert.deepEqual(empty, {
-      kind: 'error',
-      text: 'No registered Host workspaces — add a directory in /sessions first',
-    })
-    assert.equal(h.pickerCalls, 0)
   } finally {
     h.close()
   }
@@ -3254,17 +3123,10 @@ test('a /new refusal on a renderer without a Browser presenter keeps the command
     registrars.registerNew()
     const definition = definitions.find(entry => entry.name === 'new')
     assert.ok(definition?.handler !== undefined, 'the /new handler must register')
-    const handler = definition.handler as (invocation: { readonly rawInput: string }) => Promise<{ kind: string; text?: string }>
-    const result = await handler({ rawInput: '' })
+    const result = await (definition.handler as () => Promise<{ kind: string; text?: string }>)()
     assert.equal(result.kind, 'error', 'the original refusal stays the command result')
     assert.match(result.text ?? '', /fresh session creation failed/u)
     assert.equal(h.notices.length, 0, 'the command result is the ONE visible owner; no PiTUI fallback notice')
-    const query = await handler({ rawInput: '  beta  ' })
-    assert.deepEqual(query, {
-      kind: 'error',
-      text: 'Workspace search picker is unavailable on this surface — use /sessions to choose a workspace',
-    }, 'a query on a surface without the PiTUI picker fails closed instead of creating in the current workspace')
-    assert.equal(h.notices.length, 0)
   } finally {
     h.close()
   }

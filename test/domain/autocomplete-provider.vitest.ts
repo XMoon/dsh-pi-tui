@@ -253,6 +253,47 @@ test('the provider delegates indented slash-command completion without losing in
   assert.equal(applied.lines[0], '  /exit ', 'the command apply must preserve indentation')
 })
 
+test('slash command completion uses official name keys, never descriptions, and keeps bare skill names ahead', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = fixtureWorkspace(life)
+  const provider = new MentionProvider([
+    { name: 'compact', description: 'Compress context', argumentHint: '<summary>' },
+    { name: 'settings', description: 'Open context settings panel' },
+    { name: 'skill:deploy', description: 'Deploy service' },
+    { name: 'skills', description: 'List skills' },
+  ], root, fallbackSeam(root).port)
+  const cpt = await provider.getSuggestions(['/cpt'], 0, 4, { signal: abort })
+  assert.ok(cpt !== null, `/cpt must suggest:\n${JSON.stringify(cpt)}`)
+  assert.deepEqual(cpt.items.map(item => item.value), ['compact'])
+  assert.equal(cpt.items[0]?.description, '<summary> — Compress context',
+    'the command hint keeps the pi-tui description format')
+  assert.equal(cpt.prefix, '/cpt')
+  assert.equal(await provider.getSuggestions(['/context'], 0, 8, { signal: abort }), null,
+    'a word present only in command descriptions never returns a command')
+  const skill = await provider.getSuggestions(['/skill'], 0, 6, { signal: abort })
+  assert.ok(skill !== null)
+  assert.deepEqual(skill.items.map(item => item.value), ['skills', 'skill:deploy'],
+    'bare-name matches come before full-only skill matches')
+  const deploy = await provider.getSuggestions(['/deploy'], 0, 7, { signal: abort })
+  assert.ok(deploy !== null)
+  assert.deepEqual(deploy.items.map(item => item.value), ['skill:deploy'],
+    'a bare skill name is matched once and not duplicated by the full-name supplement')
+})
+
+test('inline skill completion uses official name keys and does not match descriptions', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = fixtureWorkspace(life)
+  const provider = new MentionProvider([], root, fallbackSeam(root).port, undefined, undefined, undefined, undefined, SKILLS, EMPTY_HOST_SHELL_COMPLETION)
+  const fuzzyLine = '看 /dsg'
+  const fuzzy = await provider.getSuggestions([fuzzyLine], 0, fuzzyLine.length, { signal: abort })
+  assert.ok(fuzzy !== null, `/dsg must suggest:\n${JSON.stringify(fuzzy)}`)
+  assert.deepEqual(fuzzy.items.map(item => item.value), ['diagnosing-skills'],
+    'the skill name supports a word-start fuzzy subsequence')
+  const descriptionLine = '看 /five'
+  assert.equal(await provider.getSuggestions([descriptionLine], 0, descriptionLine.length, { signal: abort }), null,
+    'a skill description word never returns the skill')
+})
+
 // ── slash-command path-argument completion (`/image <path>`) ──────────────
 
 test('a late port result is dropped when the request was aborted; a port rejection degrades to null', async (t) => {

@@ -11,7 +11,6 @@
 import {
   Input,
   dispatchMouseEvent,
-  fuzzyMatch,
   getKeybindings,
   truncateToWidth,
   visibleWidth,
@@ -22,15 +21,26 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
+import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import { singlePhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32
 const PRIMARY_COLUMN_GAP = 2
 const MIN_DESCRIPTION_WIDTH = 10
-/** A token matched as a substring by any searchable field outranks every
- *  fuzzy-subsequence fallback for the same token. */
-const SUBSTRING_TOKEN_SCORE = -1_000_000
+
+function searchKeysOf(item: SearchablePickerItem): SearchKeys {
+  if (item.fuzzyFields !== undefined) {
+    return {
+      fuzzy: item.fuzzyFields,
+      substring: [item.value, item.label, item.description, item.group, item.groupKey, item.searchText],
+    }
+  }
+  return {
+    fuzzy: [item.label, item.value, item.group],
+    substring: [item.description, item.groupKey, item.searchText],
+  }
+}
 
 /** One whole SGR sequence or one character, for the escape-aware badge trim:
  *  the trim may only land BETWEEN tokens, so it can never cut inside an
@@ -156,18 +166,16 @@ export interface SearchablePickerItem {
    */
   badgeLayoutText?: string
   /**
-   * Extra lowercased-match aliases merged into the search index (e.g. a
+   * Extra substring aliases merged into the search index (e.g. a
    * provider id whose display name differs from the group header). Optional
    * and additive: a row without aliases searches exactly as before.
    */
   searchText?: string
   /**
-   * Optional explicit fields for the fuzzy-subsequence fallback. When
-   * omitted, each searchable field is matched separately (never across field
-   * boundaries): value, label, description, group, groupKey, searchText.
-   * Callers whose description/searchText contains long prose can narrow fuzzy
-   * matching to their structured identity fields while keeping substring
-   * search over every field unchanged.
+   * Optional explicit fuzzy-key fields for the official TextSearchIndex.
+   * When set, these replace the default fuzzy keys (label, value, group);
+   * the substring keys still cover value, label, description, group,
+   * groupKey and searchText.
    */
   fuzzyFields?: readonly string[]
 }
@@ -194,11 +202,9 @@ export interface SearchablePickerLayoutOptions {
 
 export interface SearchablePickerOptions {
   /**
-   * Show a search input above the list. Typing filters items by a
-   * case-insensitive substring over value, label, description, the group
-   * label/`groupKey`, and any `searchText` aliases. A token that is not a
-   * substring of that text falls back to fuzzy subsequence matching over the
-   * row's fuzzy fields, matched one field at a time.
+   * Show a search input above the list. Typing filters items through the
+   * official TextSearchIndex: whitespace-separated terms are ANDed over the
+   * row's fuzzy keys and substring keys.
    */
   enableSearch?: boolean
   /**
@@ -266,13 +272,11 @@ export class SearchablePicker implements Component, Focusable {
    * (Moved from fork divergence X041; upstream has no search at all.)
    */
   private filterQuery = ''
-  /** Lowercased searchable text per item (value + label + description +
-   *  group/groupKey + `searchText` aliases), rebuilt on setItems. */
-  private searchTexts = new Map<SearchablePickerItem, string>()
-  /** Lowercased concise identity fields per item for fuzzy subsequence
-   *  matching; long descriptions stay substring-only so scattered letters in
-   *  prose cannot produce unrelated fuzzy hits. */
-  private fuzzyTexts = new Map<SearchablePickerItem, readonly string[]>()
+  /** Official search index over the current items, rebuilt on setItems.
+   *  Ungrouped lists use one flat index; grouped lists use one index per
+   *  contiguous group bucket so group order and headers stay intact. */
+  private flatIndex: TextSearchIndex<SearchablePickerItem> | undefined
+  private groupIndexes: readonly TextSearchIndex<SearchablePickerItem>[] = []
   private selectedIndex: number = 0
   /** Caller-configured item cap; the host may lower it for a short frame. */
   private configuredMaxVisible: number
@@ -324,8 +328,7 @@ export class SearchablePicker implements Component, Focusable {
   ) {
     this.items = items
     this.filteredItems = items
-    this.searchTexts = this.buildSearchTexts(items)
-    this.fuzzyTexts = this.buildFuzzyTexts(items)
+    this.rebuildIndexes(items)
     this.configuredMaxVisible = Math.max(1, Math.floor(maxVisible))
     this.maxVisible = this.configuredMaxVisible
     this.theme = theme
@@ -387,8 +390,7 @@ export class SearchablePicker implements Component, Focusable {
    */
   setItems(items: SearchablePickerItem[]): void {
     this.items = items
-    this.searchTexts = this.buildSearchTexts(items)
-    this.fuzzyTexts = this.buildFuzzyTexts(items)
+    this.rebuildIndexes(items)
     // Re-apply the CANONICAL query (not the search box's value): a
     // programmatic setFilter() must survive an async row refresh.
     this.applyFilter(this.filterQuery, true)
@@ -894,48 +896,12 @@ export class SearchablePicker implements Component, Focusable {
   private applyFilter(query: string, preserveSelection = false): void {
     this.filterQuery = query
     const previousValue = preserveSelection ? this.filteredItems[this.selectedIndex]?.value : undefined
-    const trimmed = query.trim()
-    if (trimmed === '') {
+    if (query.trim() === '') {
       this.filteredItems = this.items
+    } else if (this.groupIndexes.length > 0) {
+      this.filteredItems = this.groupIndexes.flatMap(index => index.search(query))
     } else {
-      const needle = trimmed.toLowerCase()
-      const tokens = trimmed.split(/\s+/).filter(Boolean)
-      const matched: Array<{ readonly item: SearchablePickerItem; readonly index: number; readonly exact: boolean; readonly score: number }> = []
-      for (const [index, item] of this.items.entries()) {
-        // Precomputed lowercased search text: filtering a large picker
-        // no longer re-lowercases every field on every keystroke.
-        const searchable = this.searchTexts.get(item) ?? ''
-        const fuzzyFields = this.fuzzyTexts.get(item) ?? []
-        let score = 0
-        let matchesAll = true
-        for (const token of tokens) {
-          if (searchable.includes(token.toLowerCase())) {
-            score += SUBSTRING_TOKEN_SCORE
-            continue
-          }
-          let bestScore: number | undefined
-          for (const field of fuzzyFields) {
-            const result = fuzzyMatch(token, field)
-            if (result.matches && (bestScore === undefined || result.score < bestScore)) bestScore = result.score
-          }
-          if (bestScore === undefined) {
-            matchesAll = false
-            break
-          }
-          score += bestScore
-        }
-        if (!matchesAll) continue
-        matched.push({ item, index, exact: searchable.includes(needle), score })
-      }
-      const hasGroups = this.items.some(item => this.groupKeyOf(item) !== '')
-      if (!hasGroups) {
-        matched.sort((a, b) => {
-          if (a.exact !== b.exact) return a.exact ? -1 : 1
-          if (!a.exact && a.score !== b.score) return a.score - b.score
-          return a.index - b.index
-        })
-      }
-      this.filteredItems = matched.map(entry => entry.item)
+      this.filteredItems = [...(this.flatIndex?.search(query) ?? [])]
     }
     this.recomputeVisibleBudget()
     if (previousValue !== undefined) {
@@ -948,40 +914,31 @@ export class SearchablePicker implements Component, Focusable {
     this.selectedIndex = 0
   }
 
-  /** Lowercased value+label+description+group+aliases per item, for fast
-   * filtering. The group is searchable so a provider name/id finds its
-   * models; `searchText` carries aliases the display row does not show. */
-  private buildSearchTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, string> {
-    return new Map(items.map(item => [item, this.searchableTextOf(item)]))
-  }
-
-  private buildFuzzyTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, readonly string[]> {
-    return new Map(items.map(item => [item, [
-      ...(item.fuzzyFields ?? [
-        item.value,
-        item.label,
-        item.description ?? '',
-        item.group ?? '',
-        item.groupKey ?? '',
-        item.searchText ?? '',
-      ]),
-    ].map(field => field.toLowerCase())]))
+  /** Build the official TextSearchIndex for this list. Grouped lists use one
+   *  index per contiguous group bucket; group order and headers stay intact
+   *  while matches rank inside each group. */
+  private rebuildIndexes(items: SearchablePickerItem[]): void {
+    if (!items.some(item => this.groupKeyOf(item) !== '')) {
+      this.flatIndex = new TextSearchIndex(items, searchKeysOf)
+      this.groupIndexes = []
+      return
+    }
+    const buckets: TextSearchIndex<SearchablePickerItem>[] = []
+    let start = 0
+    while (start < items.length) {
+      const key = this.groupKeyOf(items[start]!)
+      let end = start + 1
+      while (end < items.length && this.groupKeyOf(items[end]!) === key) end += 1
+      buckets.push(new TextSearchIndex(items.slice(start, end), searchKeysOf))
+      start = end
+    }
+    this.flatIndex = undefined
+    this.groupIndexes = buckets
   }
 
   /** The stable group identity: `groupKey` when set, else the `group` label. */
   private groupKeyOf(item: SearchablePickerItem): string {
     return item.groupKey ?? item.group ?? ''
-  }
-
-  private searchableTextOf(item: SearchablePickerItem): string {
-    return [
-      item.value,
-      item.label,
-      item.description ?? '',
-      item.group ?? '',
-      item.groupKey ?? '',
-      item.searchText ?? '',
-    ].join('\n').toLowerCase()
   }
 
   private addHintLine(lines: string[], hits: PickerMouseHit[], priorities: number[], width: number): void {
@@ -1204,9 +1161,8 @@ export class SearchablePicker implements Component, Focusable {
     // embedded CR/LF can never leak into the framebuffer as extra
     // physical rows; measurement (column width, badge wrap) and rendering
     // share the same projection. Deliberately NOT trimmed — a label may
-    // carry structural whitespace. Search stays RAW (see
-    // searchableTextOf): a multiline label still matches by any of its
-    // lines while the row renders collapsed.
+    // carry structural whitespace. Search stays RAW (see searchKeysOf): a
+    // multiline label still matches while the row renders collapsed.
     return singlePhysicalLine(item.label || item.value)
   }
 

@@ -611,6 +611,9 @@ importers:
       '@deepseek-ai/dsh-user-questions':
         specifier: 0.3.0-rc.4
         version: 0.3.0-rc.4(fd665b6e780dc3ed4b2a8f1591f63b2a)
+      '@deepseek-ai/dsh-util-text-search':
+        specifier: 0.3.0-rc.4
+        version: 0.3.0-rc.4(@deepseek-ai/cordis@4.2.1)
       '@deepseek-ai/dsh-util-time':
         specifier: 0.3.0-rc.4
         version: 0.3.0-rc.4(@deepseek-ai/cordis@4.2.1)

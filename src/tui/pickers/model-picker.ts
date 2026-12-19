@@ -436,6 +436,7 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
         // Search covers provider/model NAME + ID only: the (hidden) model
         // description and effort descriptions are deliberately NOT searchable.
         searchText: `${row.providerId} ${row.modelId} ${row.providerName} ${row.modelName}`,
+        fuzzyFields: [row.providerId, row.modelId, row.providerName, row.modelName],
       })
     }
     for (const failure of this.failures) {
@@ -447,6 +448,7 @@ export class ModelPicker implements Component, RowBudgetAware, Focusable {
         groupKey: FAILURE_GROUP_KEY,
         badge: 'unavailable',
         searchText: `${failure.providerId} ${failure.providerName}`,
+        fuzzyFields: [failure.providerId, failure.providerName],
       })
     }
     return items

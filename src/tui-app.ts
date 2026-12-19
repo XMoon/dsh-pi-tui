@@ -1775,10 +1775,6 @@ export interface PickerItem {
   label: string
   description?: string
   group?: string
-  /** Optional trailing status text on the primary row. */
-  badge?: string
-  /** Optional hidden search aliases merged into the row's search text. */
-  searchText?: string
 }
 
 /** One category tab of a categorized picker (e.g. /sessions: Main / All /

@@ -16,12 +16,12 @@
 
 import {
   CombinedAutocompleteProvider,
-  fuzzyFilter,
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
   type SlashCommand,
 } from '@xmoon76/pi-tui'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import {
   powershellCompletionContext,
   powershellWordRange,
@@ -114,6 +114,7 @@ function shellCompletionTargetOf(scope: HostFileScope): HostShellCompletionTarge
  */
 export class MentionProvider implements AutocompleteProvider {
   private readonly inner: CombinedAutocompleteProvider
+  private readonly slashCommands: readonly SlashCommand[]
   private readonly workDir: string
   private readonly fileReferences: HostFilePort
   /** The completion scope, resolved at SUGGESTION time. */
@@ -208,6 +209,7 @@ export class MentionProvider implements AutocompleteProvider {
     this.localCwdOf = typeof localCwd === 'function' ? localCwd : () => localCwd
     this.skillReferences = skillReferences
     this.hostShellCompletion = hostShellCompletion
+    this.slashCommands = [...slashCommands]
     this.inner = new CombinedAutocompleteProvider([...slashCommands], workDir, null)
     this.pathArgumentCommands = FILE_ARGUMENT_COMMANDS
     // `/attach` and `/image` discovery driver: the CLIENT's own filesystem.
@@ -530,16 +532,18 @@ export class MentionProvider implements AutocompleteProvider {
   }
 
   /** The inline skill candidates for one query: the detached human skill
-   * catalog filtered by the fork's fuzzy matcher (never a copied fuzzy
-   * algorithm), name/label/description presentation only. The command
-   * list is deliberately NOT mixed in — a skill reference is not a
-   * command advertisement. */
+   * catalog ranked by the official TextSearchIndex over the skill name,
+   * name/label/description presentation only. The command list is
+   * deliberately NOT mixed in — a skill reference is not a command
+   * advertisement. */
   private suggestInlineSkills(query: string): AutocompleteItem[] {
-    return fuzzyFilter([...this.skillReferences], query, skill => skill.name).map(skill => ({
-      value: skill.name,
-      label: skill.name,
-      description: skill.description,
-    }))
+    return new TextSearchIndex([...this.skillReferences], skill => ({ fuzzy: [skill.name] }))
+      .search(query)
+      .map(skill => ({
+        value: skill.name,
+        label: skill.name,
+        description: skill.description,
+      }))
   }
 
   /** The vendored slash-command provider currently expects `/name` at
@@ -557,6 +561,37 @@ export class MentionProvider implements AutocompleteProvider {
     const before = line.slice(0, cursorCol)
     const trimmed = before.trimStart()
     const leading = before.length - trimmed.length
+    const commandText = trimmed
+    if (!options.force && commandText.startsWith('/')) {
+      const spaceIndex = commandText.indexOf(' ')
+      if (spaceIndex === -1) {
+        const prefix = commandText.slice(1)
+        const commandItems = this.slashCommands.map(cmd => {
+          const hint = cmd.argumentHint
+          const desc = cmd.description ?? ''
+          return {
+            name: cmd.name,
+            label: cmd.name,
+            description: (hint ? desc ? `${hint} — ${desc}` : hint : desc) || undefined,
+          }
+        })
+        const bareNameOf = (item: { readonly name: string }): string =>
+          item.name.startsWith('skill:') ? item.name.slice(6) : item.name
+        const bareNameMatches = new TextSearchIndex(commandItems, item => ({ fuzzy: [bareNameOf(item)] })).search(prefix)
+        const bareNameMatchSet = new Set(bareNameMatches)
+        const fullNameOnlyMatches = new TextSearchIndex(
+          commandItems.filter(item => item.name.startsWith('skill:') && !bareNameMatchSet.has(item)),
+          item => ({ fuzzy: [item.name] }),
+        ).search(prefix)
+        const filtered = [...bareNameMatches, ...fullNameOnlyMatches].map(item => ({
+          value: item.name,
+          label: item.label,
+          ...(item.description && { description: item.description }),
+        }))
+        if (filtered.length === 0) return Promise.resolve(null)
+        return Promise.resolve({ items: filtered, prefix: commandText })
+      }
+    }
     if (leading === 0) return this.inner.getSuggestions(lines, cursorLine, cursorCol, options)
     const normalizedLines = lines.map((value, index) => index === cursorLine ? value.slice(leading) : value)
     return this.inner.getSuggestions(normalizedLines, cursorLine, cursorCol - leading, options)

@@ -154,16 +154,22 @@ const patchImports = new Set(
   [...patch.matchAll(/^\s+name:\s*['"](@deepseek-ai\/[^'"\/]+)(?:\/[^'"]+)?['"]\s*$/gmu)].map(match => match[1]),
 )
 const peers = new Set(Object.keys(rootPkg.peerDependencies ?? {}))
+const INLINE_BUILD_INPUTS = new Map([
+  ['@deepseek-ai/dsh-client-store', 'Client platform Store'],
+  ['@deepseek-ai/dsh-util-text-search', 'official text search'],
+])
 for (const imported of [...srcImports].sort()) {
-  if (imported === '@deepseek-ai/dsh-client-store') {
-    // The Client platform Store is the Owner-approved NARROW exception: it is
-    // an exact development build input bundled into the Client Shell, never a
-    // runtime dependency, peer or user-install prerequisite. Every other
-    // @deepseek-ai import must still have a Harness peer.
+  const inlineLabel = INLINE_BUILD_INPUTS.get(imported)
+  if (inlineLabel !== undefined) {
+    // Each listed package is an exact development build input bundled into
+    // the published artifact, never a runtime dependency, peer or
+    // user-install prerequisite. Every other @deepseek-ai import must still
+    // have a Harness peer.
     const bundled = rootPkg.dependencies?.[imported] === undefined
       && rootPkg.devDependencies?.[imported] === COMPAT_MATRIX.current.upgradeDsh
-      && tsdown.includes("'@deepseek-ai/dsh-client-store'")
-    check('Client platform Store is an exact bundled build input, not a peer', bundled,
+      && tsdown.includes(`'${imported}'`)
+      && !peers.has(imported)
+    check(`${inlineLabel} is an exact bundled build input, not a peer`, bundled,
       `dependencies=${String(rootPkg.dependencies?.[imported])} dev=${String(rootPkg.devDependencies?.[imported])} peer=${String(peers.has(imported))}`)
     continue
   }
@@ -177,6 +183,8 @@ for (const peer of [...peers].sort()) {
 // The bundled Store must never leak back into the runtime dependency graph.
 check('bundled Client Store is not a runtime dependency', rootPkg.dependencies?.['@deepseek-ai/dsh-client-store'] === undefined,
   String(rootPkg.dependencies?.['@deepseek-ai/dsh-client-store']))
+check('bundled official text search is not a runtime dependency', rootPkg.dependencies?.['@deepseek-ai/dsh-util-text-search'] === undefined,
+  String(rootPkg.dependencies?.['@deepseek-ai/dsh-util-text-search']))
 
 // 9. The M0–M11 pluginization contract survives the root-package migration:
 //    the public SDK subpaths and their tsdown entries must all stay present.

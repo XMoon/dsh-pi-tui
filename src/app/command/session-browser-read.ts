@@ -10,7 +10,7 @@ import type {
   SessionReaderListSnapshot,
   SessionReaderObservableList,
 } from '../../runtime/session-reader-port.ts'
-import { sanitizeSessionSearchInput, sessionRowMatchesQuery } from '../../domain/session/browser.ts'
+import { filterSessionRows, sanitizeSessionSearchInput } from '../../domain/session/browser.ts'
 import {
   classifySessionBrowserRow,
   type SessionBrowserAnswerEligibility,
@@ -875,8 +875,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     rows.filter(row => classifySessionBrowserRow(row, undefined, undefined, undefined, filter).searchEligible)
 
   const localResults = (panel: ActiveRead): SessionBrowserSearchResult[] =>
-    searchEligibleRows(panel.rows, panel.archiveFilter)
-      .filter((row) => sessionRowMatchesQuery(row, panel.query))
+    filterSessionRows(searchEligibleRows(panel.rows, panel.archiveFilter), panel.query)
       .map((row) => ({ row, source: 'Metadata' }))
 
   const mergeSearchPage = (
@@ -886,7 +885,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     filter: SessionBrowserArchiveFilter,
   ): SessionBrowserSearchResult[] => {
     const eligible = searchEligibleRows(rows, filter)
-    const metadataRows = eligible.filter((row) => sessionRowMatchesQuery(row, query))
+    const metadataRows = filterSessionRows(eligible, query)
     const metadataIds = new Set(metadataRows.map((row) => row.id))
     const rowById = new Map(eligible.map((row) => [row.id, row]))
     const contentById = new Map<string, string>()
