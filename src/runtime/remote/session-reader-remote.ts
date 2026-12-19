@@ -46,6 +46,8 @@ export interface RemoteProjectionValues {
   readonly inbox?: unknown
   /** Official durable parent→child catalog; activity is NEVER read from it. */
   readonly subagentCatalog?: unknown
+  /** Official parent→side conversation list (sidechat plugin projection). */
+  readonly sideConversations?: unknown
 }
 
 /** One listed Session's retained projection snapshot: the full shared store
