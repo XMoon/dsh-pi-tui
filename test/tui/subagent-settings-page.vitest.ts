@@ -3324,6 +3324,59 @@ test('an absent saved default route stays under Saved routes with the real catal
   h.page.dispose()
 })
 
+test('the default model directory compares Current: against the confirmed Host route, not the staged choice', async () => {
+  const h = await started({
+    defaultModel: { provider: 'p', model: 'm1' },
+    directoryValue: {
+      default: { provider: 'p', model: 'm1' },
+      routableProviders: ['p', 'q'],
+      groups: [
+        { id: 'p', name: 'Provider P', models: [{ id: 'm1', name: 'Model One' }] },
+        { id: 'q', name: 'Provider Q', models: [{ id: 'x', name: 'Model X' }] },
+      ],
+      failures: [],
+    },
+  })
+  const { page, controller } = h
+  page.focused = true
+  let frame = selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Model One/u)
+
+  // Stage a different route without saving; the Host-confirmed default stays p/m1.
+  page.handleInput(DOWN)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Model X/u)
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Default model\s+q \/ x/u)
+  assert.deepEqual(controller.snapshot().selection.patch.defaultModel, {
+    kind: 'set',
+    value: { provider: 'q', model: 'x' },
+  })
+
+  // Re-open: the staged q/x is selected but is not the confirmed Host default.
+  frame = selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  frame = page.render(80)
+  let plain = strip(frame.join('\n'))
+  assert.match(plain, /> Model X \[selected\]/u)
+  assert.match(plain, /Current: not default/u)
+  assert.doesNotMatch(plain, /Current: default/u)
+
+  // Selecting the real effective route reports it as Current despite the dirty patch.
+  page.handleInput(UP)
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /> Model One/u)
+  assert.match(plain, /Current: default/u)
+  assert.doesNotMatch(plain, /Current: not default/u)
+  page.dispose()
+})
+
 test('switching directory modes resets search/selection and a stale cross-mode pointer click is ignored', async () => {
   const h = await started({
     allowedModels: [{ provider: 'p', model: 'm1' }],

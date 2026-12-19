@@ -1779,9 +1779,10 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
         const section = snapshot.selection
         if (section.source.kind === 'ready' && section.dirty) {
           if (this.directoryMode === 'default') {
-            const effectiveMember = snapshot.defaultModel !== undefined
-              && snapshot.defaultModel.provider === model.providerId
-              && snapshot.defaultModel.model === model.modelId
+            const effectiveDefault = (section.source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel
+            const effectiveMember = effectiveDefault !== undefined
+              && effectiveDefault.provider === model.providerId
+              && effectiveDefault.model === model.modelId
             for (const line of this.note(`Current: ${effectiveMember ? 'default' : 'not default'}`, copyWidth)) lines.push(detail(line))
           } else {
             const effectiveMember = (section.source.effective as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels
