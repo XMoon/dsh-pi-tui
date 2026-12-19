@@ -76,6 +76,18 @@ import {
 import { copyFailureDetails, remoteFailureCode, remoteFailureMessage } from '../../runtime/remote/write-failure.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
+
+const scheduleNextRunAt = (entry: ScheduleCatalogEntry): string =>
+  entry.deliveryFloorEndsAt !== undefined
+  && Date.parse(entry.deliveryFloorEndsAt) > Date.parse(entry.scheduledAt)
+    ? entry.deliveryFloorEndsAt
+    : entry.scheduledAt
+
+const scheduleTaskSessionId = (entry: ScheduleCatalogEntry): string | undefined =>
+  entry.target.kind === 'new'
+    ? entry.lastDelivery?.targetSessionId
+    : entry.target.sessionId
 
 /** The owned-task entry the composition supplies (the app's `runOwned`). */
 export type ScheduleOwnedRunner = (label: string, task: () => Promise<void>) => void
@@ -1719,17 +1731,21 @@ export class ScheduleWorkspaceController {
 
   // ── projection / settlement ───────────────────────────────────────────────
 
-  /** The read-only projection of the committed catalog: the filter and then the
-   *  case-insensitive substring over title+prompt. It never requests a Host. */
+  /** The read-only projection of the committed catalog: the status filter, the
+   *  official next-run order, then the official TextSearchIndex over fuzzy title
+   *  plus substring destination session and prompt. It never requests a Host. */
   private projectedRows(): readonly ScheduleCatalogEntry[] {
-    const query = this.query.trim().toLowerCase()
-    return this.catalog.filter(entry => {
-      if (this.filter === 'active' && entry.status !== 'active') return false
-      if (this.filter === 'paused' && entry.status !== 'paused') return false
-      if (this.filter === 'ended' && entry.status !== 'ended') return false
-      if (query === '') return true
-      return entry.title.toLowerCase().includes(query) || entry.prompt.toLowerCase().includes(query)
-    })
+    const filtered = this.catalog.filter(entry =>
+      this.filter === 'all'
+      || (this.filter === 'active' && entry.status === 'active')
+      || (this.filter === 'paused' && entry.status === 'paused')
+      || (this.filter === 'ended' && entry.status === 'ended'))
+    const ordered = filtered.toSorted((left, right) =>
+      Date.parse(scheduleNextRunAt(left)) - Date.parse(scheduleNextRunAt(right)))
+    return new TextSearchIndex(ordered, entry => ({
+      fuzzy: [entry.title],
+      substring: [scheduleTaskSessionId(entry), entry.prompt],
+    })).search(this.query)
   }
 
   private settleSelection(): void {

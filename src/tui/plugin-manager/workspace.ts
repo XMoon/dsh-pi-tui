@@ -37,6 +37,7 @@ import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from 
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
+import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import type { PluginInstallView, PluginManagerController, PluginUpdateView } from '../../app/plugin-manager/controller.ts'
 import type {
   PluginChangeFact,
@@ -81,6 +82,24 @@ const DUAL_MIN_COLUMNS = 76
 const COLUMN_GAP = 2
 /** The bounded log tail kept by the controller; the view only windows it. */
 const LOG_TAIL_LINES = 40
+
+function pluginSearchKeysOf(card: PluginCardView): SearchKeys {
+  return {
+    fuzzy: [
+      card.name,
+      card.title,
+      ...card.rows.map(row => row.rowId),
+      ...card.rows.map(row => row.moduleName),
+      ...card.rows.map(row => row.title),
+    ],
+    substring: [
+      card.description,
+      card.source,
+      card.installTarget?.spec,
+      ...card.rows.map(row => row.description),
+    ],
+  }
+}
 
 /** The four local status filters (a view projection, never catalog truth). */
 const FILTERS = ['all', 'enabled', 'installed', 'available'] as const
@@ -2136,18 +2155,15 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     )
   }
 
-  private static matchesQuery(card: PluginCardView, query: string): boolean {
-    const needle = query.trim().toLowerCase()
-    if (needle === '') return true
-    const haystack = [
-      card.name,
-      card.title ?? '',
-      card.description ?? '',
-      card.source ?? '',
-      card.installTarget?.spec ?? '',
-      ...card.rows.flatMap(row => [row.moduleName, row.title ?? '', row.description ?? '']),
-    ].join('\n').toLowerCase()
-    return haystack.includes(needle)
+  /**
+   * The one query rank projection over the full inventory. Empty/whitespace
+   * queries keep the existing filter+section order; non-empty queries let the
+   * official TextSearchIndex decide membership and relevance.
+   */
+  private queryRank(model: ReturnType<PluginManagerController['model']>): ReadonlyMap<string, number> | undefined {
+    if (this.query.trim() === '') return undefined
+    const ranked = new TextSearchIndex(model.cards, pluginSearchKeysOf).search(this.query)
+    return new Map(ranked.map((card, index) => [card.value, index]))
   }
 
   private matchesFilter(card: PluginCardView): boolean {
@@ -2176,18 +2192,38 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
   }
 
   /** The ONE visible-card predicate shared by the list and the selection. */
-  private visibleCard(card: PluginCardView): boolean {
+  private visibleCard(card: PluginCardView, rank: ReadonlyMap<string, number> | undefined): boolean {
     return !this.hiddenByDefault(card)
       && this.matchesFilter(card)
-      && PluginManagerWorkspacePanel.matchesQuery(card, this.query)
+      && (rank === undefined || rank.has(card.value))
+  }
+
+  /**
+   * The ONE section ordering shared by filteredCards() and listEntries().
+   * Third-party keeps its proven -> unverified sub-order, with each partition
+   * rank-sorted; every other section is rank-sorted as a whole.
+   */
+  private orderedSectionCards(
+    section: ReturnType<PluginManagerController['model']>['sections'][number],
+    rank: ReadonlyMap<string, number> | undefined,
+  ): readonly PluginCardView[] {
+    const visible = section.cards.filter(card => this.visibleCard(card, rank))
+    if (rank === undefined) return visible
+    const byRank = (left: PluginCardView, right: PluginCardView): number =>
+      rank.get(left.value)! - rank.get(right.value)!
+    if (section.id === 'third-party') {
+      const proven = visible.filter(card => !card.unverified).sort(byRank)
+      const unverified = visible.filter(card => card.unverified).sort(byRank)
+      return [...proven, ...unverified]
+    }
+    return [...visible].sort(byRank)
   }
 
   private filteredCards(model: ReturnType<PluginManagerController['model']>): readonly PluginCardView[] {
+    const rank = this.queryRank(model)
     const out: PluginCardView[] = []
     for (const section of model.sections) {
-      for (const card of section.cards) {
-        if (this.visibleCard(card)) out.push(card)
-      }
+      out.push(...this.orderedSectionCards(section, rank))
     }
     return out
   }
@@ -2239,6 +2275,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
   private listEntries(model: ReturnType<PluginManagerController['model']>): ListEntry[] {
     const entries: ListEntry[] = []
     const status = this.controller.status()
+    const rank = this.queryRank(model)
     if (model.cards.length === 0 && status.state !== 'ready') {
       return [{
         kind: 'empty',
@@ -2246,7 +2283,7 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       }]
     }
     for (const section of model.sections) {
-      const cards = section.cards.filter(card => this.visibleCard(card))
+      const cards = this.orderedSectionCards(section, rank)
       if (cards.length === 0) {
         // The unfiltered view keeps every frozen section discoverable with an
         // honest empty state; a filter/query drops the empty group instead.

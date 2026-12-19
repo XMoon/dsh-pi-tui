@@ -6,6 +6,8 @@ import { KeybindingRegistry } from '../../src/extension/internal/keybinding-regi
 import {
   buildKeybindingEditorModel,
   searchKeybindingRows,
+  searchMatchesLeader,
+  type KeybindingEditorRow,
 } from '../../src/tui/keybindings/ui/model.ts'
 
 function modelFor(raw: unknown) {
@@ -123,6 +125,73 @@ test('search matches action ids, effective keys, and replaced defaults', () => {
   } finally {
     manager.dispose()
   }
+})
+
+function searchRow(
+  id: string,
+  fields: Partial<KeybindingEditorRow['searchFields']> & { readonly label: string },
+): KeybindingEditorRow {
+  return {
+    id,
+    searchFields: {
+      label: fields.label,
+      description: fields.description ?? '',
+      action: fields.action ?? id,
+      category: fields.category ?? 'General',
+      effective: fields.effective ?? '',
+      defaults: fields.defaults ?? '',
+    },
+  } as unknown as KeybindingEditorRow
+}
+
+test('search uses official TextSearchIndex tiers over identity and substring-only prose', () => {
+  const rows = [
+    searchRow('key-only', { label: 'Other', description: '/x/compact', category: 'General' }),
+    searchRow('subsequence', { label: 'c-o-m-p-a-c-t' }),
+    searchRow('substring', { label: 'my compact' }),
+    searchRow('prefix', { label: 'compact' }),
+    searchRow('refactor', {
+      label: 'Refactor build', action: 'app.refactor', effective: 'ctrl+r', defaults: 'ctrl+r',
+      description: 'Refactoring prose', category: 'General',
+    }),
+    searchRow('prose', { label: 'Wrap action', description: 'Wrap long lines', category: 'Layout' }),
+    searchRow('cjk', { label: '项目工作区', action: 'app.cjk' }),
+  ]
+  const ids = (query: string): readonly string[] =>
+    searchKeybindingRows(rows, query).map(match => String(match.row.id))
+  assert.deepEqual(ids('comp'), ['prefix', 'substring', 'subsequence', 'key-only'],
+    'prefix > fuzzy substring > word-start subsequence > substring key; ties keep row order')
+  assert.deepEqual(
+    searchKeybindingRows(rows, 'comp').find(match => String(match.row.id) === 'key-only')?.fields,
+    ['description'],
+    'the compatibility fields list still names the matched substring field',
+  )
+  assert.deepEqual(ids('fab'), [], 'fab must not match inside Refactor build')
+  assert.deepEqual(ids('wll'), [], 'scattered prose letters must not fuzzy-match a substring-only field')
+  assert.deepEqual(ids('long lines'), ['prose'], 'a contiguous description phrase still matches')
+  assert.deepEqual(ids('lay'), ['prose'], 'category stays searchable as a substring key')
+  assert.deepEqual(ids('工作'), ['cjk'], 'CJK characters are word starts')
+})
+
+test('search combines fuzzy action/key words with AND and keeps leader on the official index', () => {
+  const rows = [
+    searchRow('app.todo.toggle', {
+      label: 'Toggle todo', action: 'app.todo.toggle', effective: 'ctrl+y', defaults: 'ctrl+t',
+      description: 'Switch the task', category: 'Tasks',
+    }),
+  ]
+  assert.deepEqual(searchKeybindingRows(rows, 'att').map(match => String(match.row.id)), ['app.todo.toggle'],
+    'word-start subsequence across action separators finds app.todo.toggle')
+  assert.deepEqual(searchKeybindingRows(rows, 'todo ctrl+y').map(match => String(match.row.id)), ['app.todo.toggle'],
+    'every whitespace term must match some fuzzy key')
+  assert.deepEqual(searchKeybindingRows(rows, 'todo nope').map(match => String(match.row.id)), [])
+  assert.deepEqual(searchKeybindingRows(rows, '   ').map(match => String(match.row.id)), ['app.todo.toggle'])
+  const unbound = { key: undefined, customized: false, safeMode: false } as unknown as Parameters<typeof searchMatchesLeader>[0]
+  assert.equal(searchMatchesLeader(unbound, 'leader'), true)
+  assert.equal(searchMatchesLeader(unbound, 'unbound'), true)
+  assert.equal(searchMatchesLeader(unbound, 'zzz'), false)
+  const bound = { ...unbound, key: 'ctrl+q' as never }
+  assert.equal(searchMatchesLeader(bound, 'ctrl+q'), true)
 })
 
 test('model marks disabled, fixed, leader, and conflicting states distinctly', () => {

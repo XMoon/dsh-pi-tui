@@ -146,6 +146,97 @@ test('search and the Tab status filter are local projections that keep identity'
   assert.match(harness.view(), /\[available\]/, 'the Available projection keeps the catalog entries')
 })
 
+test('plugin search ranks official keys and keeps third-party proven/unverified navigation in painted order', async () => {
+  const PROVEN_PREFIX = 'compact-proven'
+  const PROVEN_SUBSTR = '@vendor/proven-compact'
+  const UNVERIFIED_PREFIX = 'compact-unverified'
+  const REFACTOR = '@vendor/refactor'
+  const harness = await open({
+    columns: 120,
+    rows: 40,
+    bundles: [
+      bundle({ name: SELF_BUNDLE, source: 'file:/tmp/tui', rows: [] }),
+      bundle({
+        name: PROVEN_PREFIX, title: 'Proven prefix', source: 'file:/tmp/proven-prefix',
+        rows: [{ rowId: 'row-other', moduleName: 'mod-other', title: 'Row Other' }],
+      }),
+      bundle({
+        name: PROVEN_SUBSTR, title: 'Proven substring', description: 'continuous prose needle',
+        source: 'file:/tmp/proven-substr',
+        rows: [{ rowId: 'row-compact', moduleName: 'mod-proven', title: 'Row Proven', description: 'row prose needle' }],
+      }),
+      bundle({
+        name: UNVERIFIED_PREFIX, title: 'Unverified prefix', installed: false, enabled: false,
+        source: undefined, rows: [],
+      }),
+      bundle({
+        name: REFACTOR, title: 'Refactor build', description: 'Refactoring prose',
+        source: 'file:/tmp/refactor', rows: [],
+      }),
+    ],
+    plugins: [],
+  })
+  const reads = harness.snapshotCalls()
+  const search = async (query: string): Promise<void> => {
+    harness.vt.sendInput('/')
+    await harness.waitForFrame()
+    for (const character of query) harness.vt.sendInput(character)
+    await harness.waitForFrame()
+    harness.vt.sendInput('\r')
+    await harness.waitForFrame()
+  }
+  const clear = async (): Promise<void> => {
+    harness.vt.sendInput('/')
+    await harness.waitForFrame()
+    harness.vt.sendInput('\x1b')
+    await harness.waitForFrame()
+  }
+  await search('comp')
+  const comp = harness.view()
+  assert.ok(
+    comp.indexOf('Proven prefix') >= 0
+    && comp.indexOf('Proven prefix') < comp.indexOf('Proven substring')
+    && comp.indexOf('Proven substring') < comp.indexOf('Unverified origin')
+    && comp.indexOf('Unverified origin') < comp.indexOf('Unverified prefix'),
+    `third-party proven cards keep rank order before the unverified partition:\n${comp}`,
+  )
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${PROVEN_PREFIX}`)
+  harness.vt.sendInput('\x1b[B')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${PROVEN_SUBSTR}`, 'Down reaches the second proven row')
+  harness.vt.sendInput('\x1b[B')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${UNVERIFIED_PREFIX}`,
+    'Down crosses Unverified origin in painted order, not the raw relevance order')
+  harness.vt.sendInput('\x1b[A')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${PROVEN_SUBSTR}`, 'Up returns to the proven partition')
+  harness.vt.sendInput('\x1b[F')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${UNVERIFIED_PREFIX}`, 'End selects the painted tail')
+  harness.vt.sendInput('\x1b[H')
+  await harness.waitForFrame()
+  assert.equal(harness.panel.selectedCardValue(), `bundle:${PROVEN_PREFIX}`, 'Home selects the painted head')
+
+  await clear()
+  await search('contnd')
+  assert.ok(!harness.view().includes('Proven substring'),
+    'scattered description letters must not fuzzy-match substring-only prose')
+  await clear()
+  await search('prose needle')
+  assert.match(harness.view(), /Proven substring/u, 'contiguous description words still match')
+  await clear()
+  await search('rcomp')
+  assert.match(harness.view(), /Proven substring/u, 'rowId participates as a fuzzy identity key')
+  await clear()
+  await search('proven needle')
+  assert.match(harness.view(), /Proven substring/u, 'every term must match a key')
+  await clear()
+  await search('fab')
+  assert.ok(!harness.view().includes('Refactor build'), 'fab must not match inside Refactor build')
+  assert.equal(harness.snapshotCalls(), reads, 'plugin search never requests another Host inventory')
+})
+
 const hexToRgb = (hex: string): number =>
   (parseInt(hex.slice(1, 3), 16) << 16) | (parseInt(hex.slice(3, 5), 16) << 8) | parseInt(hex.slice(5, 7), 16)
 

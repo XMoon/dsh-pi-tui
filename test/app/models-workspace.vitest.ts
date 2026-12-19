@@ -1833,6 +1833,46 @@ test('the Add catalog filters by typed text, and Esc clears the filter before it
   assert.doesNotMatch(viewText(page), /Available providers/u, 'the second Esc leaves the catalog')
 })
 
+test('the Add catalog uses official fuzzy label/route tiers and rejects non-word-start scatter', async () => {
+  const available = (route: string, label: string): ModelsProviderRow => ({
+    kind: 'reference', identity: `route:${route}`, route, label, ref: `${route.toUpperCase()}_API_KEY`,
+    configured: false, declared: false, namesCredential: false, canProvisionProfile: true, group: 'available',
+    methods: [], inFlight: false,
+    profile: { route, configured: false, displayName: label, models: [] },
+  })
+  const rows: ModelsProviderRow[] = [
+    available('c-o-m-p-a-c-t', 'Subsequence'),
+    available('my-compact', 'Substring'),
+    available('compact', 'Prefix'),
+    available('openai', 'OpenAI'),
+    available('refactor', 'Refactor build'),
+  ]
+  const { source } = fakeSource()
+  source.readCatalog = async () => ({ kind: 'ready' as const, rows })
+  const page = openWith(source, { view: 'list' }, 24)
+  await drainPageTasks()
+  page.handleInput('\u001b[B') // Add Provider…
+  page.handleInput('\r')
+  viewText(page)
+  const visible = (): string => viewText(page)
+  page.handleInput('comp')
+  const ranking = visible()
+  const prefix = ranking.indexOf('Prefix')
+  const substring = ranking.indexOf('Substring')
+  const subsequence = ranking.indexOf('Subsequence')
+  assert.ok(prefix >= 0 && prefix < substring && substring < subsequence,
+    `route fuzzy tiers must order prefix > substring > subsequence:\n${ranking}`)
+  page.handleInput('\u001b') // clear, stay in catalog
+  page.handleInput('oai')
+  assert.match(visible(), /OpenAI/u, 'a word-start route subsequence still matches openai')
+  assert.doesNotMatch(visible(), /Refactor build/u)
+  page.handleInput('\u001b')
+  page.handleInput('fab')
+  assert.match(visible(), /No provider matches/u, 'fab must not match inside Refactor build')
+  page.handleInput('\u001b')
+  assert.match(visible(), /Prefix/u, 'empty filter restores the original catalog')
+})
+
 test('the catalog filter never paints a terminal control character', async () => {
   const available = (route: string, label: string): ModelsProviderRow => ({
     kind: 'reference', identity: `route:${route}`, route, label, ref: `${route.toUpperCase()}_API_KEY`,

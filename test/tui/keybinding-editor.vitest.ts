@@ -29,7 +29,7 @@ function plain(text: string): string {
   return stripTerminalSequences(text)
 }
 
-function makePanel(onClose: () => void) {
+function makePanel(onClose: () => void, maxRows = 30) {
   const manager = new HostKeybindingManager()
   const parsed = parseUserKeybindings(undefined)
   manager.setUserConfiguration(parsed)
@@ -38,9 +38,9 @@ function makePanel(onClose: () => void) {
     model,
     onClose,
     runMutation: () => {},
-    maxRows: () => 30,
+    maxRows: () => maxRows,
   })
-  return { manager, panel }
+  return { manager, panel, model }
 }
 
 test('editor renders an action-first list with a leader row and non-selectable category headers', () => {
@@ -672,6 +672,28 @@ test('editor search: list navigation keys stay parent-owned while editing', () =
     // Esc back: the list returns with the query preserved.
     panel.handleInput('\x1b')
     assert.match(plain(panel.render(88).join('\n')), /Search: submit/, 'query must survive the detail round trip')
+  } finally {
+    panel.dispose()
+    manager.dispose()
+  }
+})
+
+test('editor search uses official fuzzy keys and never repeats category headers', () => {
+  const { manager, panel, model } = makePanel(() => {}, 100)
+  try {
+    panel.handleInput('att')
+    const filtered = plain(panel.render(88).join('\n'))
+    assert.match(filtered, /Search: att/)
+    assert.match(filtered, /Toggle todo panel/, 'a word-start action subsequence finds app.todo.toggle')
+    const categories = new Set(model.sections.map(section => section.category))
+    const headers = filtered.split('\n').map(line => line.trim()).filter(line => categories.has(line))
+    assert.equal(new Set(headers).size, headers.length, `a category header must appear at most once:\n${filtered}`)
+    panel.handleInput('\x1b')
+    const cleared = plain(panel.render(88).join('\n'))
+    assert.doesNotMatch(cleared, /Search: att/, 'first Esc clears the query')
+    panel.handleInput('wll')
+    const proseMiss = plain(panel.render(88).join('\n'))
+    assert.doesNotMatch(proseMiss, /Toggle todo panel/, 'scattered prose letters must not fuzzy-match descriptions')
   } finally {
     panel.dispose()
     manager.dispose()

@@ -849,11 +849,13 @@ export class KeybindingEditorPanel implements Component, Focusable {
   private displayEntries(): readonly ListEntry[] {
     if (this.filter === 'conflicts') return this.displayConflictEntries()
     const matches = searchKeybindingRows(this.model.rows, this.query)
-    const matchedRows = new Set(matches.map(match => match.row.id))
+    const rank = new Map(matches.map((match, index) => [match.row.id, index]))
     const entries: ListEntry[] = []
     if (searchMatchesLeader(this.model.leader, this.query)) entries.push({ kind: 'leader', id: 'leader' })
     for (const section of this.model.sections) {
-      const rows = section.rows.filter(row => matchedRows.has(row.id))
+      const rows = section.rows
+        .filter(row => rank.has(row.id))
+        .sort((left, right) => rank.get(left.id)! - rank.get(right.id)!)
       if (rows.length === 0) continue
       entries.push({ kind: 'header', label: section.category })
       for (const row of rows) entries.push({ kind: 'action', row })
@@ -867,10 +869,12 @@ export class KeybindingEditorPanel implements Component, Focusable {
   private displayConflictEntries(): readonly ListEntry[] {
     const entries: ListEntry[] = []
     const matches = searchKeybindingRows(this.model.rows, this.query)
-    const matchedRows = new Set(matches.map(match => match.row.id))
+    const rank = new Map(matches.map((match, index) => [match.row.id, index]))
     const affected: ListEntry[] = []
     for (const section of this.model.sections) {
-      const rows = section.rows.filter(row => row.conflict && matchedRows.has(row.id))
+      const rows = section.rows
+        .filter(row => row.conflict && rank.has(row.id))
+        .sort((left, right) => rank.get(left.id)! - rank.get(right.id)!)
       if (rows.length === 0) continue
       affected.push({ kind: 'header', label: section.category })
       for (const row of rows) affected.push({ kind: 'action', row })

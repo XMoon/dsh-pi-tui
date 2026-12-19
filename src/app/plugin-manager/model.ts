@@ -44,6 +44,8 @@ import type { ClientExtensionObservation } from '../client-extensions/mount-owne
 /** One declared/live plugin row of a package card. */
 export interface PluginRowView {
   readonly entryId: string
+  /** Declared bundle row identity; absent on standalone live-entry rows. */
+  readonly rowId?: string
   readonly moduleName: string
   readonly title?: string
   readonly description?: string
@@ -884,6 +886,7 @@ function rowView(
   const addressable = live !== undefined && live.patchId !== undefined && live.readOnlyReason === undefined
   return Object.freeze({
     entryId,
+    rowId: row.rowId,
     moduleName: live?.moduleName ?? row.moduleName,
     ...(title === undefined ? {} : { title }),
     ...(description === undefined ? {} : { description }),

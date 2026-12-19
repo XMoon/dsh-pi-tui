@@ -519,6 +519,97 @@ test('directory search, no-match and return preserve the query and the selected 
   assert.equal(controller.snapshot().allowedModels.length, 0)
 })
 
+test('directory search uses official fuzzy identity keys and rejects non-word-start scatter', async () => {
+  const h = await started({
+    directoryValue: {
+      default: { provider: 'p', model: 'm' },
+      routableProviders: ['p'],
+      groups: [{ id: 'p', name: 'Provider P', models: [
+        { id: 'm', name: 'Model M' },
+        { id: 'n', name: 'Other N' },
+        { id: 'r', name: 'Refactor build' },
+      ] }],
+      failures: [],
+    },
+  })
+  const { page } = h
+  page.focused = true
+  selectField(page, 'Allowed models')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  const reads = h.directoryReadCount()
+  page.handleInput('/')
+  page.handleInput('mdl')
+  let frame = page.render(80)
+  let plain = strip(frame.join('\n'))
+  assert.match(plain, /Model M/u, 'word-start subsequence reaches Model M')
+  assert.doesNotMatch(plain, /Other N/u)
+  page.handleInput('\x15')
+  page.handleInput('other p')
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /Other N/u, 'every term must match provider/model identity')
+  assert.doesNotMatch(plain, /Model M/u)
+  page.handleInput('\x15')
+  page.handleInput('fab')
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /No matching models/u, 'fab must not match inside Refactor build')
+  page.handleInput('\x15')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Model M/u, 'clearing restores the original directory order')
+  assert.equal(h.directoryReadCount(), reads, 'searching never re-reads the Host directory')
+})
+
+test('directory search keeps provider/saved group headers unique and ranks within each group', async () => {
+  const h = await started({
+    allowedModels: [{ provider: 'compact-saved', model: 'saved-model' }],
+    directoryValue: {
+      default: { provider: 'alpha', model: 'a1' },
+      routableProviders: ['alpha', 'beta'],
+      groups: [
+        { id: 'alpha', name: 'Alpha Provider', models: [
+          { id: 'a1', name: 'My compact alpha' },
+          { id: 'a2', name: 'Compact alpha' },
+        ] },
+        { id: 'beta', name: 'Beta Provider', models: [
+          { id: 'b1', name: 'Compact beta' },
+          { id: 'r1', name: 'Refactor build' },
+        ] },
+      ],
+      failures: [],
+    },
+  })
+  const { page } = h
+  page.setMaxRows(40)
+  page.focused = true
+  selectField(page, 'Allowed models')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  const reads = h.directoryReadCount()
+  page.handleInput('/')
+  page.handleInput('comp')
+  const lines = strip(page.render(80).join('\n')).split('\n')
+  const indexOf = (needle: string): number => lines.findIndex(line => line.includes(needle))
+  const occurrences = (needle: string): number => lines.filter(line => line.includes(needle)).length
+  assert.equal(occurrences('Alpha Provider'), 1, `Alpha Provider header must appear once:\n${lines.join('\n')}`)
+  assert.equal(occurrences('Beta Provider'), 1, `Beta Provider header must appear once:\n${lines.join('\n')}`)
+  assert.equal(occurrences('Saved routes'), 1, `Saved routes header must appear once:\n${lines.join('\n')}`)
+  assert.ok(
+    indexOf('Alpha Provider') < indexOf('Compact alpha')
+    && indexOf('Compact alpha') < indexOf('My compact alpha')
+    && indexOf('My compact alpha') < indexOf('Beta Provider')
+    && indexOf('Beta Provider') < indexOf('Compact beta')
+    && indexOf('Compact beta') < indexOf('Saved routes')
+    && indexOf('Saved routes') < indexOf('saved-model'),
+    `groups keep their order and rank inside each group:\n${lines.join('\n')}`,
+  )
+  assert.equal(h.directoryReadCount(), reads, 'cross-provider search is local to the cached directory')
+  page.handleInput('\x15')
+  page.handleInput('fab')
+  assert.match(strip(page.render(80).join('\n')), /No matching models/u)
+})
+
 test('a failed directory keeps saved routes visible and removable and never claims absence', async () => {
   const h = await started({
     allowedModels: [{ provider: 'missing-provider', model: 'saved-model' }],

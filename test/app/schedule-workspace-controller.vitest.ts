@@ -327,6 +327,81 @@ test('L6: filter and search project the committed catalog with no Host call', as
   }
 })
 
+test('official schedule search uses next-run order and TextSearchIndex keys', async () => {
+  const life = await opened()
+  try {
+    life.port.entries = [
+      entry({ id: 'schedule-prefix' as never, title: 'Compact', prompt: 'plain note', target: { kind: 'session', sessionId: 'session-prefix' as never }, scheduledAt: '2026-01-05T09:00:00.000Z' }),
+      entry({ id: 'schedule-substr' as never, title: 'my compact', prompt: 'plain note', status: 'paused', target: { kind: 'new', create: {} }, lastDelivery: { targetSessionId: 'session-last' } as never, scheduledAt: '2026-01-02T09:00:00.000Z' }),
+      entry({ id: 'schedule-subseq' as never, title: 'c-o-m-p-a-c-t', prompt: 'run needle', target: { kind: 'session', sessionId: 'session-subseq' as never }, scheduledAt: '2026-01-03T09:00:00.000Z' }),
+      entry({ id: 'schedule-prompt' as never, title: 'Other', prompt: 'session prompt needle', target: { kind: 'session', sessionId: 'session-prompt' as never }, scheduledAt: '2026-01-04T09:00:00.000Z' }),
+      entry({ id: 'schedule-refactor' as never, title: 'Refactor build', prompt: 'plain note', target: { kind: 'session', sessionId: 'session-refactor' as never }, scheduledAt: '2026-01-01T09:00:00.000Z' }),
+      entry({ id: 'schedule-cjk' as never, title: '项目工作区', prompt: 'plain note', target: { kind: 'session', sessionId: 'session-cjk' as never }, scheduledAt: '2026-01-06T09:00:00.000Z' }),
+      entry({ id: 'schedule-unicode' as never, title: 'ＣＯＭＰＡＣＴ café', prompt: 'plain note', target: { kind: 'session', sessionId: 'session-unicode' as never }, scheduledAt: '2026-01-07T09:00:00.000Z' }),
+    ]
+    life.controller.dispatch({ kind: 'refresh' })
+    await flush()
+    const titles = (): readonly string[] => life.controller.snapshot().rows.map(row => row.title)
+    const ids = (): readonly string[] => life.controller.snapshot().rows.map(row => String(row.id))
+    assert.deepEqual(ids(), [
+      'schedule-refactor', 'schedule-substr', 'schedule-subseq', 'schedule-prompt',
+      'schedule-prefix', 'schedule-cjk', 'schedule-unicode',
+    ], 'empty query keeps the official next-run ascending order')
+    const calls = life.port.calls.length
+    life.controller.dispatch({ kind: 'set-query', query: 'comp' })
+    assert.deepEqual(ids(), [
+      'schedule-prefix', 'schedule-unicode', 'schedule-substr', 'schedule-subseq',
+    ], 'prefix (stable tie) > substring > word-start subsequence')
+    life.controller.dispatch({ kind: 'set-query', query: 'fab' })
+    assert.deepEqual(titles(), [], 'fab must not match inside Refactor build')
+    life.controller.dispatch({ kind: 'set-query', query: 'session-last' })
+    assert.deepEqual(ids(), ['schedule-substr'], 'new target uses lastDelivery.targetSessionId as substring')
+    life.controller.dispatch({ kind: 'set-query', query: 'session-prompt' })
+    assert.deepEqual(ids(), ['schedule-prompt'], 'session target id is a substring key')
+    life.controller.dispatch({ kind: 'set-query', query: 'sesspr' })
+    assert.deepEqual(titles(), [], 'scattered letters across session id/prompt do not match')
+    life.controller.dispatch({ kind: 'set-query', query: 'compact needle' })
+    assert.deepEqual(ids(), ['schedule-subseq'], 'every term must match some key')
+    life.controller.dispatch({ kind: 'set-query', query: 'compact cafe' })
+    assert.deepEqual(ids(), ['schedule-unicode'], 'NFKC width and diacritics fold before matching')
+    life.controller.dispatch({ kind: 'set-query', query: '工作' })
+    assert.deepEqual(ids(), ['schedule-cjk'], 'CJK characters are word starts')
+    life.controller.dispatch({ kind: 'set-query', query: 'comp' })
+    life.controller.dispatch({ kind: 'set-filter', filter: 'paused' })
+    assert.deepEqual(ids(), ['schedule-substr'], 'status filter composes with query')
+    life.controller.dispatch({ kind: 'set-filter', filter: 'active' })
+    assert.deepEqual(ids(), ['schedule-prefix', 'schedule-unicode', 'schedule-subseq'])
+    assert.deepEqual(life.controller.snapshot().statusCounts, { active: 6, paused: 1, ended: 0 })
+    assert.equal(life.controller.snapshot().total, 7)
+    life.controller.dispatch({ kind: 'set-filter', filter: 'all' })
+    life.controller.dispatch({ kind: 'set-query', query: '   ' })
+    assert.equal(life.controller.snapshot().rows.length, 7, 'whitespace query restores every sorted row')
+    assert.equal(life.port.calls.length, calls, 'filter/search never reaches the Host')
+  } finally {
+    life.controller.dispose()
+  }
+})
+
+test('schedule next-run ordering honors deliveryFloorEndsAt and keeps equal instants stable', async () => {
+  const life = await opened()
+  try {
+    life.port.entries = [
+      entry({ id: 'schedule-floor' as never, title: 'Floor', scheduledAt: '2026-01-01T09:00:00.000Z', deliveryFloorEndsAt: '2026-01-06T09:00:00.000Z' }),
+      entry({ id: 'schedule-second' as never, title: 'Second', scheduledAt: '2026-01-02T09:00:00.000Z' }),
+      entry({ id: 'schedule-same-a' as never, title: 'Same A', scheduledAt: '2026-01-03T09:00:00.000Z' }),
+      entry({ id: 'schedule-same-b' as never, title: 'Same B', scheduledAt: '2026-01-03T09:00:00.000Z' }),
+    ]
+    life.controller.dispatch({ kind: 'refresh' })
+    await flush()
+    assert.deepEqual(life.controller.snapshot().rows.map(row => row.title),
+      ['Second', 'Same A', 'Same B', 'Floor'], 'the later delivery floor orders Floor last; ties keep input order')
+    life.controller.dispatch({ kind: 'set-query', query: 'floor' })
+    assert.deepEqual(life.controller.snapshot().rows.map(row => row.title), ['Floor'])
+  } finally {
+    life.controller.dispose()
+  }
+})
+
 test('L6: a burst of refresh requests coalesces into ONE newest read', async () => {
   const life = await opened()
   try {

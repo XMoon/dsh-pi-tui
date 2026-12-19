@@ -12,6 +12,7 @@ import { formatKeyId, formatLeaderSequence } from '../hints.ts'
 import type { HostKeybindingManager } from '../manager.ts'
 import type { ParsedUserKeybindings } from '../config.ts'
 import type { KeyId } from '@xmoon76/pi-tui'
+import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
 import type { AppKeybindingDefinition, AppKeybindingId, KeybindingSource } from '../types.ts'
 
 export type KeybindingEditorBindingKind = 'direct' | 'leader'
@@ -333,15 +334,28 @@ export interface KeybindingSearchMatch {
   readonly fields: readonly string[]
 }
 
-/** Search labels, descriptions, action IDs, categories, effective keys, and
- * defaults. All terms must match, while the original definition order stays
- * stable. */
+/** Search the official TextSearchIndex over short identity fields (label,
+ * action id, effective/default keys) plus substring-only description/category.
+ * All terms must match; equal scores retain the original definition order. */
 export function searchKeybindingRows(
   rows: readonly KeybindingEditorRow[],
   query: string,
 ): readonly KeybindingSearchMatch[] {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  if (terms.length === 0) return rows.map(row => ({ row, fields: [] }))
+  const keysOf = (row: KeybindingEditorRow): SearchKeys => ({
+    fuzzy: [
+      row.searchFields.label,
+      row.searchFields.action,
+      row.searchFields.effective,
+      row.searchFields.defaults,
+    ],
+    substring: [
+      row.searchFields.description,
+      row.searchFields.category,
+    ],
+  })
+  const matched = new TextSearchIndex(rows, keysOf).search(query)
+  if (terms.length === 0) return matched.map(row => ({ row, fields: [] }))
   const fieldsFor = (row: KeybindingEditorRow): Readonly<Record<string, string>> => ({
     label: row.searchFields.label,
     description: row.searchFields.description,
@@ -350,26 +364,26 @@ export function searchKeybindingRows(
     effective: row.searchFields.effective,
     defaults: row.searchFields.defaults,
   })
-  const matches: KeybindingSearchMatch[] = []
-  for (const row of rows) {
+  return matched.map(row => {
     const fields = fieldsFor(row)
     const matchedFields = Object.entries(fields)
       .filter(([, value]) => terms.some(term => value.toLowerCase().includes(term)))
       .map(([name]) => name)
-    const matchesAllTerms = terms.every(term => Object.values(fields).some(value => value.toLowerCase().includes(term)))
-    if (matchesAllTerms) matches.push({ row, fields: matchedFields })
-  }
-  return matches
+    return { row, fields: matchedFields }
+  })
 }
 
 export function searchMatchesLeader(
   leader: KeybindingEditorLeader,
   query: string,
 ): boolean {
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
-  if (terms.length === 0) return true
-  const text = ['leader', 'leader key', leader.key === undefined ? 'unbound' : leader.key, leader.key === undefined ? '' : formatKeyId(leader.key)].join(' ').toLowerCase()
-  return terms.every(term => text.includes(term))
+  return new TextSearchIndex([leader], row => ({
+    fuzzy: [
+      'Leader key',
+      row.key ?? 'unbound',
+      ...(row.key === undefined ? [] : [formatKeyId(row.key)]),
+    ],
+  })).search(query).length === 1
 }
 
 export function editorBindingsFor(
