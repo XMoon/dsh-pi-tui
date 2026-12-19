@@ -9828,3 +9828,43 @@ test('Right on an expanded empty chooser Folder is inert, never a following sibl
   assert.doesNotMatch(h.view(), /^> +[▸▾] Next/m, 'the sibling never becomes the Right target')
   h.dispose()
 })
+
+test('an idle scheduled Session paints one whole muted chip without changing row hits or selection', async () => {
+  for (const columns of [100, 44] as const) {
+    const h = harness({ columns, rows: 24 })
+    h.handle.setSnapshot(snapshot({
+      rows: [
+        row(CURRENT, 3_000, { title: 'Working session' }),
+        row(OTHER, 2_000, { title: 'Other session' }),
+      ],
+      scheduledSessionIds: new Set([CURRENT, OTHER]),
+    }))
+    h.handle.setActivityFacts({
+      listRevision: 1,
+      facts: [
+        fact(CURRENT, { running: true, attention: 'none', attentionSourceState: 'known' }),
+        fact(OTHER, { running: false, attention: 'none', attentionSourceState: 'known' }),
+      ],
+      answerEligibility: [],
+    })
+    await h.paint()
+    const view = h.view()
+    const scheduledLines = view.split('\n').filter(line => line.includes('[scheduled]'))
+    assert.equal(scheduledLines.length, 1, `${columns}: only the idle row carries the scheduled chip`)
+    assert.match(scheduledLines[0] ?? '', /Other/u, `${columns}: idle row keeps the scheduled chip`)
+    assert.doesNotMatch(view, /Working session.*\[scheduled\]/u, `${columns}: non-idle row keeps its primary status only`)
+    for (const line of view.split('\n')) {
+      assert.ok(visibleWidth(line) <= columns, `${columns}: no row overflows: ${line}`)
+    }
+    if (columns === 44) {
+      const frame = panelFrame(h)
+      const otherRow = listLineIndexOf(frame, 'Other ses')
+      await clickCell(h, 6, otherRow)
+      const selected = panelFrame(h)
+        .find(line => line.startsWith('> ') && line.includes('Other ses'))
+      assert.ok(selected?.includes('[scheduled]') === true,
+        'the scheduled chip stays on the same clickable, selectable row')
+    }
+    h.dispose()
+  }
+})

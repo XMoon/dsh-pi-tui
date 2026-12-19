@@ -313,6 +313,7 @@ function effectiveSortMode(panel: SessionBrowserPanel): SessionBrowserSortMode {
 
 function workspaceModel(panel: SessionBrowserPanel) {
   const snapshot = panel.snapshot.workspace
+  const scheduledSessionIds = panel.snapshot.scheduledSessionIds
   // A missing/unproven official baseline still has ONE shared ordering and
   // eligibility derivation; only its membership/pin facts are absent.
   return buildSessionWorkspaceView({
@@ -325,6 +326,7 @@ function workspaceModel(panel: SessionBrowserPanel) {
     status: panel.snapshot.status?.rows,
     workspaces: snapshot?.facts ?? [],
     pinnedSessionIds: snapshot?.pinnedSessionIds ?? [],
+    ...(scheduledSessionIds === undefined ? {} : { scheduledSessionIds }),
     workspaceBaselineProven: snapshot?.baselineProven === true,
     currentSessionId: panel.request.subject.currentSessionId,
     ...(panel.request.subject.currentSessionId === undefined && panel.nextCreateWorkspaceId !== undefined
@@ -1163,6 +1165,7 @@ function rowItem(
   // SB-4A: the explicit native pinned fact. The row label stays title-first and
   // the complete real Activity/status fact stays in its own detail slot.
   if (fact?.pin === 'pinned') badges.push({ text: 'Pinned', tone: 'muted' })
+  if (fact?.scheduled === true) badges.push({ text: 'Scheduled', tone: 'muted' })
   if (result !== undefined) badges.push({
     text: sanitizeTerminalText(result.source),
     tone: result.source === 'Content' ? 'info' : 'muted',
@@ -1301,7 +1304,9 @@ function visibleBrowseItems(panel: SessionBrowserPanel): PickerItem[] {
   const model = workspaceModel(panel)
   // No Workspace snapshot means no accepted Activity/Inspector fact source for
   // the row status, even though the shared ordering is still well-defined.
-  const factFor = (id: string) => panel.snapshot.workspace === undefined ? undefined : model.rowsById.get(id)
+  const factFor = (id: string) => panel.snapshot.workspace === undefined
+    ? (panel.snapshot.scheduledSessionIds?.has(id) === true ? model.rowsById.get(id) : undefined)
+    : model.rowsById.get(id)
   if (!model.workspaceBaselineProven) {
     // The unproven fallback keeps the historical flat item shape, but its
     // order is the SAME shared listIds derivation as every other view (so the
@@ -1350,9 +1355,12 @@ function pickerLayerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
 function searchPickerItems(panel: SessionBrowserPanel): readonly PickerItem[] {
   if (!queryMode(panel)) return []
   const results = visibleSearchResults(panel)
-  const statusById = panel.snapshot.workspace === undefined ? undefined : workspaceModel(panel).rowsById
+  const model = workspaceModel(panel)
+  const factFor = (id: string) => panel.snapshot.workspace === undefined
+    ? (panel.snapshot.scheduledSessionIds?.has(id) === true ? model.rowsById.get(id) : undefined)
+    : model.rowsById.get(id)
   const duplicates = duplicateTitleIds(results.map((result) => result.row))
-  return results.map(result => rowItem(result.row, undefined, result, statusById?.get(result.row.id), false, duplicates.has(result.row.id)))
+  return results.map(result => rowItem(result.row, undefined, result, factFor(result.row.id), false, duplicates.has(result.row.id)))
 }
 
 /** The currently painted picker rows (Browse or Search). Selection, action

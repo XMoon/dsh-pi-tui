@@ -83,6 +83,7 @@ function view(input: {
   readonly workspaces?: readonly SessionWorkspaceFact[]
   readonly proven?: boolean
   readonly pinnedSessionIds?: readonly string[]
+  readonly scheduledSessionIds?: ReadonlySet<string>
   readonly currentSessionId?: string
   readonly priorIdOrder?: readonly string[]
   readonly archiveFilter?: SessionBrowserArchiveFilter
@@ -100,6 +101,7 @@ function view(input: {
     workspaces: input.workspaces ?? [],
     workspaceBaselineProven: input.proven ?? false,
     pinnedSessionIds: input.pinnedSessionIds ?? [],
+    ...(input.scheduledSessionIds === undefined ? {} : { scheduledSessionIds: input.scheduledSessionIds }),
     currentSessionId: input.currentSessionId,
     ...(input.priorIdOrder === undefined ? {} : { priorIdOrder: input.priorIdOrder }),
   })
@@ -972,4 +974,41 @@ test('Updated is the one order in the unproven fallback and explicit Flat stays 
   const activityOrder = view({ rows, activity: facts, eligibility: [live('needs-old')], proven: false })
   assert.deepEqual(activityOrder.listIds, ['needs-old', 'working-mid', 'recent-new'],
     'Activity keeps its historical unproven priority order')
+})
+
+test('the scheduled mark applies only to idle rows and never replaces an active status', () => {
+  const built = view({
+    rows: [
+      row('idle', 5_000),
+      row('working', 4_000),
+      row('needs', 3_000),
+      row('unread', 2_000),
+      row('unscheduled', 1_000),
+    ],
+    activity: [
+      activity('idle', { running: false, attention: 'none', attentionSourceState: 'known' }),
+      activity('working', { running: true, attention: 'none', attentionSourceState: 'known' }),
+      question('needs', { running: false }),
+      activity('unscheduled', { running: false, attention: 'none', attentionSourceState: 'known' }),
+    ],
+    eligibility: [live('needs')],
+    status: new Map([
+      ['unread', { sessionId: 'unread', main: true, running: false, completionUnread: true }],
+    ]),
+    scheduledSessionIds: new Set(['idle', 'working', 'needs', 'unread']),
+  })
+  assert.equal(built.rowsById.get('idle')?.scheduled, true)
+  assert.equal(built.rowsById.get('working')?.scheduled, false)
+  assert.equal(built.rowsById.get('needs')?.scheduled, false)
+  assert.equal(built.rowsById.get('unread')?.scheduled, false)
+  assert.equal(built.rowsById.get('unscheduled')?.scheduled, false)
+  assert.equal(built.rowsById.get('working')?.priority, 'working')
+  assert.equal(built.rowsById.get('needs')?.priority, 'needs')
+  assert.equal(built.rowsById.get('unread')?.priority, 'unread')
+  const withoutSchedule = view({
+    rows: [row('idle', 5_000)],
+    activity: [activity('idle', { running: false, attention: 'none', attentionSourceState: 'known' })],
+  })
+  assert.equal(withoutSchedule.rowsById.get('idle')?.scheduled, false,
+    'an absent schedule set never claims a row is scheduled')
 })

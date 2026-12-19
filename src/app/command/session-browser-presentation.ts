@@ -344,6 +344,10 @@ export interface SessionBrowserReadSnapshot {
   /** A FAILED background roster refresh. The last good roster stays listed;
    *  this is a nonfatal freshness fact, cleared by the next success. */
   readonly refreshError?: string
+  /** Active Sessions targeted by at least one active Host schedule, when the
+   *  schedule catalog read has settled. Absent/empty never claims "unscheduled";
+   *  presenters render the mark only for idle rows in this set. */
+  readonly scheduledSessionIds?: ReadonlySet<string>
 }
 
 /** B1-B's narrow handoff, intentionally not connected to any writer in B1-A. */

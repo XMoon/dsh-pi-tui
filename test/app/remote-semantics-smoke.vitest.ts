@@ -802,6 +802,10 @@ test('the M3-3A semantic bundle serves over one real Host wire', { timeout: 120_
     },
   })
   try {
+    const disposeScheduleEvents = semantics.schedule.onChanged(() => {})
+    assert.equal(typeof disposeScheduleEvents, 'function',
+      'the schedule change subscription reaches the real forwarded-event seat')
+    disposeScheduleEvents()
     // The main Session is a REAL live Agent (the file-reference Host face
     // resolves the live Agent from the exact session identity); the child is
     // its own live Agent with COMPETING projection facts; the bare session

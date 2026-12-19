@@ -45,6 +45,7 @@ import type {
 } from '../../runtime/session-workspace-facts-port.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
+import type { SchedulePort } from '../../runtime/schedule-port.ts'
 import type { SessionScope } from '../session/scope.ts'
 import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
 import type { SessionBrowserViewOwner } from './session-browser-view-owner.ts'
@@ -67,6 +68,7 @@ const CONTENT_SEARCH_DEBOUNCE_MS = 250
 /** The fixed selected-Session Inspector debounce: a settled typed selection
  *  must reach exactly ONE exact read after this window. */
 const INSPECTOR_DEBOUNCE_MS = 150
+const EMPTY_SCHEDULED_SESSION_IDS: ReadonlySet<string> = new Set()
 
 interface CapturedSessionBrowserSubject {
   readonly subject: SessionBrowserSubject
@@ -169,6 +171,12 @@ interface ActiveRead {
   /** The Client-root status view this open borrows; root lifetime is NOT per-open. */
   statusSnapshot: SessionBrowserStatusSnapshot | undefined
   statusUnsubscribe: (() => void) | undefined
+  /** The schedule catalog read and its change subscription for THIS open. */
+  scheduleAbort: AbortController | undefined
+  scheduleGeneration: number
+  scheduleUnsubscribe: (() => void) | undefined
+  scheduleSettled: boolean
+  lastScheduledSessionIds: ReadonlySet<string>
   /** The push-driven official list subscription (Remote only). */
   listSubscription: (() => void) | undefined
   answerEligibility: readonly SessionBrowserAnswerEligibility[] | undefined
@@ -238,6 +246,9 @@ export interface SessionBrowserReadOwnerOptions {
   /** The ONE Client-root view preference (archive filter), borrowed for this
    *  open. It outlives the Browser and is never written by the read owner. */
   readonly sessionBrowserView?: SessionBrowserViewOwner
+  /** The Host Schedule port whose active fixed-Session targets mark idle rows.
+   *  Absent = no Schedule capability; the mark simply stays empty. */
+  readonly schedule?: SchedulePort
   /** The ONE Client-root status view, borrowed for this open. It outlives the
    *  Browser and is never written or disposed by the read owner. */
   readonly sessionBrowserStatus?: SessionBrowserStatusView
@@ -446,6 +457,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
+    scheduledSessionIds: panel.scheduleSettled
+      ? panel.lastScheduledSessionIds
+      : EMPTY_SCHEDULED_SESSION_IDS,
     archiveFilter: panel.archiveFilter,
     groupMode: panel.groupMode,
     sortMode: panel.sortMode,
@@ -504,6 +518,57 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     } finally {
       panel.publicationDepth -= 1
     }
+  }
+
+  const stopScheduleObservation = (panel: ActiveRead): void => {
+    const unsubscribe = panel.scheduleUnsubscribe
+    panel.scheduleUnsubscribe = undefined
+    unsubscribe?.()
+    panel.scheduleAbort?.abort()
+    panel.scheduleAbort = undefined
+    panel.scheduleGeneration += 1
+  }
+
+  const refreshScheduleCatalog = (panel: ActiveRead): void => {
+    const schedule = options.schedule
+    if (schedule === undefined || !isActive(panel)) return
+    panel.scheduleAbort?.abort()
+    const abort = new AbortController()
+    panel.scheduleAbort = abort
+    const generation = ++panel.scheduleGeneration
+    const current = (): boolean => isActive(panel) && panel.scheduleGeneration === generation && !abort.signal.aborted
+    runOwned('session browser schedule catalog', () => schedule.catalog(abort.signal), {
+      diag: options.diag,
+      sessionId: options.sessionId,
+      isCancellation: () => abort.signal.aborted || !isActive(panel) || panel.scheduleGeneration !== generation,
+      onResult: (entries) => {
+        if (!current()) return
+        if (panel.scheduleAbort === abort) panel.scheduleAbort = undefined
+        const ids = new Set<string>()
+        for (const entry of entries) {
+          if (entry.status === 'active' && entry.target.kind !== 'new' && entry.target.sessionId !== undefined) {
+            ids.add(entry.target.sessionId)
+          }
+        }
+        panel.lastScheduledSessionIds = ids
+        panel.scheduleSettled = true
+        if (panel.publicationDepth === 0) publish(panel)
+      },
+      onError: () => {
+        if (!current()) return
+        if (panel.scheduleAbort === abort) panel.scheduleAbort = undefined
+        panel.scheduleSettled = false
+        panel.lastScheduledSessionIds = EMPTY_SCHEDULED_SESSION_IDS
+        if (panel.publicationDepth === 0) publish(panel)
+      },
+    })
+  }
+
+  const startScheduleObservation = (panel: ActiveRead): void => {
+    const schedule = options.schedule
+    if (schedule === undefined) return
+    panel.scheduleUnsubscribe = schedule.onChanged(() => { refreshScheduleCatalog(panel) })
+    refreshScheduleCatalog(panel)
   }
 
   // ── Selected-Session Inspector lifecycle ──────────────────────────────────
@@ -790,6 +855,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.refreshing = false
     panel.queryController?.abort()
     panel.controller.abort()
+    stopScheduleObservation(panel)
+    panel.scheduleSettled = false
+    panel.lastScheduledSessionIds = EMPTY_SCHEDULED_SESSION_IDS
     // The selected Inspector read belongs to THIS panel: clear its selection,
     // timer and subscription and fence its request before the panel data is
     // dropped. The owner-level physical slot stays until the promise settles.
@@ -1233,6 +1301,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   const startRefresh = (panel: ActiveRead): void => {
     if (!isActive(panel) || panel.refreshing || panel.listState === 'loading') return
     panel.refreshing = true
+    refreshScheduleCatalog(panel)
     const revisionAtStart = panel.listRevision
     runOwned('session browser list refresh', () => options.reader.list(panel.subject.currentSessionId, panel.controller.signal), {
       diag: options.diag,
@@ -1615,6 +1684,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         activitySnapshot: undefined,
         statusSnapshot: undefined,
         statusUnsubscribe: undefined,
+        scheduleAbort: undefined,
+        scheduleGeneration: 0,
+        scheduleUnsubscribe: undefined,
+        scheduleSettled: false,
+        lastScheduledSessionIds: EMPTY_SCHEDULED_SESSION_IDS,
         listSubscription: undefined,
         answerEligibility: undefined,
         eligibilitySubscription: undefined,
@@ -1847,6 +1921,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           if (panel.publicationDepth === 0) publish(panel)
         })
       }
+      startScheduleObservation(panel)
       publish(panel)
       if (!isActive(panel)) return handle
       // An explicit initial query is the OPENING input, not a list-settlement

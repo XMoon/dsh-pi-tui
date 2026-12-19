@@ -565,6 +565,8 @@ const CURRENT_CHIP_CELLS = 1 + visibleWidth(CURRENT_CHIP_TEXT)
  *  identity or the key status group. */
 const PINNED_CHIP_TEXT = '[pinned]'
 const PINNED_CHIP_CELLS = 1 + visibleWidth(PINNED_CHIP_TEXT)
+const SCHEDULED_CHIP_TEXT = '[scheduled]'
+const SCHEDULED_CHIP_CELLS = 1 + visibleWidth(SCHEDULED_CHIP_TEXT)
 
 /** How an existing identity budget is split between the title and the optional
  *  disambiguating short id / whole state chips. A title-less row paints its
@@ -576,18 +578,22 @@ function identityCells(
   shortId: string,
   current: boolean,
   pinned: boolean,
+  scheduled: boolean,
   showId: boolean,
   titled: boolean,
-): { readonly label: number; readonly id: number; readonly chip: number; readonly pinnedChip: number } {
+): { readonly label: number; readonly id: number; readonly chip: number; readonly pinnedChip: number; readonly scheduledChip: number } {
   const chip = current && cells >= CURRENT_CHIP_CELLS + 1 ? CURRENT_CHIP_CELLS : 0
   const id = titled && showId && cells > chip + 2 + visibleWidth(shortId)
     ? 2 + visibleWidth(shortId)
     : 0
-  // The pinned chip is the LOWEST-priority identity device: it yields whole
+  // Pinned and scheduled are optional identity chips: each yields whole
   // before the disambiguating id or a readable title, never the reverse.
   const minimumLabel = titled ? MIN_TITLE_CELLS : 1
   const pinnedChip = pinned && cells - chip - id >= PINNED_CHIP_CELLS + minimumLabel ? PINNED_CHIP_CELLS : 0
-  return { label: Math.max(0, cells - chip - pinnedChip - id), id, chip, pinnedChip }
+  const scheduledChip = scheduled && cells - chip - id - pinnedChip >= SCHEDULED_CHIP_CELLS + minimumLabel
+    ? SCHEDULED_CHIP_CELLS
+    : 0
+  return { label: Math.max(0, cells - chip - pinnedChip - scheduledChip - id), id, chip, pinnedChip, scheduledChip }
 }
 
 /** Compose the title-first identity: title (or the canonical short id when the
@@ -597,13 +603,13 @@ function composeIdentity(
   title: string | undefined,
   shortId: string,
   cells: number,
-  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean; readonly pinned: boolean },
+  options: { readonly selected: boolean; readonly showId: boolean; readonly current: boolean; readonly pinned: boolean; readonly scheduled: boolean },
 ): string {
   const titled = title !== undefined && title.trim() !== ''
-  const split = identityCells(Math.max(0, cells), shortId, options.current, options.pinned, options.showId, titled)
-  const chip = `${split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)}${split.pinnedChip === 0 ? '' : color.textMuted(` ${PINNED_CHIP_TEXT}`)}`
+  const split = identityCells(Math.max(0, cells), shortId, options.current, options.pinned, options.scheduled, options.showId, titled)
+  const chip = `${split.chip === 0 ? '' : color.textMuted(` ${CURRENT_CHIP_TEXT}`)}${split.pinnedChip === 0 ? '' : color.textMuted(` ${PINNED_CHIP_TEXT}`)}${split.scheduledChip === 0 ? '' : color.textMuted(` ${SCHEDULED_CHIP_TEXT}`)}`
   if (!titled) {
-    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip - split.pinnedChip), '…', false)
+    const label = truncateToWidth(shortId, Math.max(0, cells - split.chip - split.pinnedChip - split.scheduledChip), '…', false)
     return `${options.selected ? color.textStrong(label) : color.text(label)}${chip}`
   }
   const label = truncateToWidth(title, split.label, '…', false)
@@ -621,9 +627,10 @@ function identityTitlePrefix(
   cells: number,
   current: boolean,
   pinned: boolean,
+  scheduled: boolean,
 ): string {
   if (title === undefined || title.trim() === '') return shortId
-  const split = identityCells(Math.max(0, cells), shortId, current, pinned, false, true)
+  const split = identityCells(Math.max(0, cells), shortId, current, pinned, scheduled, false, true)
   return truncateToWidth(title, split.label, '…', false)
 }
 
@@ -1283,6 +1290,9 @@ export class SessionWorkspacePanel implements Component {
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
       pinnedSessionIds: this.workspaces.pinned,
+      ...(this.snapshot.scheduledSessionIds === undefined
+        ? {}
+        : { scheduledSessionIds: this.snapshot.scheduledSessionIds }),
       currentSessionId: this.options.currentSessionId,
       ...(this.options.currentSessionId === undefined && this.nextCreateWorkspaceId !== undefined
         ? { nextCreateWorkspaceId: this.nextCreateWorkspaceId }
@@ -5928,6 +5938,7 @@ export class SessionWorkspacePanel implements Component {
   ): { readonly line: string; readonly titlePrefix: string } {
     const current = row.id === this.options.currentSessionId
     const pinned = fact.pin === 'pinned'
+    const scheduled = fact.scheduled
     const marker = selected ? color.primary('> ') : '  '
     // SB-3: an archived row carries the explicit shared marker; it consumes
     // the row's own cells, never the status/current identity reservation.
@@ -5949,15 +5960,15 @@ export class SessionWorkspacePanel implements Component {
       const metaCells = visibleWidth(meta)
       if (metaCells > 0 && baseIdentity + 2 + metaCells <= contentWidth) {
         const identityBudget = contentWidth - 2 - metaCells
-        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
+        const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned, scheduled })
         return {
           line: fit(`${marker}${treeIndent}${archiveMark}${padColumn(identity, identityBudget)}  ${meta}`, width),
-          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current, pinned),
+          titlePrefix: identityTitlePrefix(title, shortId, identityBudget, current, pinned, scheduled),
         }
       }
       return {
-        line: fit(`${marker}${treeIndent}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
-        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned),
+        line: fit(`${marker}${treeIndent}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned, scheduled })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned, scheduled),
       }
     }
     // The status group is reserved WHOLE at the right edge before the identity
@@ -5993,7 +6004,7 @@ export class SessionWorkspacePanel implements Component {
       : Math.max(0, contentWidth - visibleWidth(statusText) - 2)
     let identityCellsBudget = identityBudget
     let tail = ''
-    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
+    const identityFull = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned, scheduled })
     let room = identityBudget - visibleWidth(identityFull)
     for (const factText of [age, ...(cwd === undefined ? [] : [cwd])]) {
       const cost = 3 + visibleWidth(factText)
@@ -6002,11 +6013,11 @@ export class SessionWorkspacePanel implements Component {
       room -= cost
     }
     identityCellsBudget = Math.max(0, identityBudget - visibleWidth(tail))
-    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current, pinned })
+    const identity = composeIdentity(title, shortId, identityCellsBudget, { selected, showId, current, pinned, scheduled })
     const left = `${identity}${tail}`
     return {
       line: fit(`${marker}${treeIndent}${archiveMark}${padColumn(left, identityBudget)}${statusText === undefined ? '' : `  ${statusText}`}`, width),
-      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current, pinned),
+      titlePrefix: identityTitlePrefix(title, shortId, identityCellsBudget, current, pinned, scheduled),
     }
   }
 
@@ -6026,6 +6037,7 @@ export class SessionWorkspacePanel implements Component {
     const row = result.row
     const current = row.id === this.options.currentSessionId
     const pinned = this.frameView().rowsById.get(row.id)?.pin === 'pinned'
+    const scheduled = this.frameView().rowsById.get(row.id)?.scheduled === true
     const marker = selected ? color.primary('> ') : '  '
     const archiveMark = row.archive === 'archived' ? color.textDim('Archived · ') : ''
     const shortId = sanitizedPhysicalLine(shortSessionId(row.id))
@@ -6044,16 +6056,16 @@ export class SessionWorkspacePanel implements Component {
     // before it. Only an actual extreme-width impossibility drops the source.
     if (sourceCells + fixedIdentity > contentWidth) {
       return {
-        line: fit(`${marker}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned })}`, width),
-        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned),
+        line: fit(`${marker}${archiveMark}${composeIdentity(title, shortId, contentWidth, { selected, showId, current, pinned, scheduled })}`, width),
+        titlePrefix: identityTitlePrefix(title, shortId, contentWidth, current, pinned, scheduled),
       }
     }
     if (result.snippet === undefined) {
       // Metadata-only Search never reserves a nonexistent excerpt. The source
       // word is whole; age/cwd use only cells left after the real identity.
       const identityBudget = contentWidth - sourceCells
-      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
-      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned)
+      const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned, scheduled })
+      const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned, scheduled)
       const meta = [color.textMuted(formatSessionAge(row.updatedAt))]
       if (row.cwd !== undefined) meta.push(color.textDim(workspaceKey(row.cwd)))
       let extra = ''
@@ -6074,8 +6086,8 @@ export class SessionWorkspacePanel implements Component {
     const excerptReserve = 8
     const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
     const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
-    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned })
-    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned)
+    const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned, scheduled })
+    const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned, scheduled)
     const snippet = sanitizedPhysicalLine(result.snippet)
     const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
     let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`

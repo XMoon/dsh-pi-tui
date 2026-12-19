@@ -67,6 +67,7 @@ type SessionCommandRunner = Pick<
   | 'isSessionScopeCurrent'
   | 'openRewindPicker'
   | 'requireLiveSessionScope'
+  | 'schedule'
   | 'sessionCwd'
   | 'sessionReader'
   | 'sessionMarkdown'
@@ -509,6 +510,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       },
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
+      ...(runner.schedule === undefined ? {} : { schedule: runner.schedule }),
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
       ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
       ...(runner.sessionBrowserView === undefined ? {} : { sessionBrowserView: runner.sessionBrowserView }),

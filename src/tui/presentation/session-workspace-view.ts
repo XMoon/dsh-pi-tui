@@ -87,6 +87,8 @@ export interface SessionWorkspaceRowFact {
   readonly archive: SessionBrowserArchiveFact
   /** SB-4A: the row's proven pin posture under the SAME accepted snapshot. */
   readonly pin: SessionWorkspacePin
+  /** True only for an idle row targeted by an active Host schedule. */
+  readonly scheduled: boolean
   readonly openable: boolean
   readonly unarchivable: boolean
 }
@@ -236,6 +238,8 @@ export interface SessionWorkspaceViewInput {
    *  most recently pinned first. A proven baseline requires this list; the
    *  caller never substitutes "no facts" for the known empty set. */
   readonly pinnedSessionIds: readonly string[]
+  /** Active schedule targets from the settled catalog; absent never marks. */
+  readonly scheduledSessionIds?: ReadonlySet<string>
   /** Whether this open received a valid official Workspace baseline. */
   readonly workspaceBaselineProven: boolean
   readonly currentSessionId: string | undefined
@@ -603,6 +607,8 @@ export function buildSessionWorkspaceView(input: SessionWorkspaceViewInput): Ses
       membership: workspaceMembershipOf(input.workspaces, row.id, input.workspaceBaselineProven),
       archive: classification.archive,
       pin: pinOf(row),
+      scheduled: classification.priority === 'recent'
+        && input.scheduledSessionIds?.has(row.id) === true,
       openable: classification.openable,
       unarchivable: classification.unarchivable,
     }

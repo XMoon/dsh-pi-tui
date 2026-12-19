@@ -2303,6 +2303,8 @@ export interface ScheduleWorkspaceBindings {
   readonly dispatch: (intent: ScheduleIntent) => void
   /** Teardown notification of THIS lease (the controller is disposed here). */
   readonly onClose?: () => void
+  /** Use one empty-state recommendation: the app closes the lease first. */
+  readonly onUseRecommendation?: (prompt: string) => void
 }
 
 /** The instance-fenced handle of ONE Schedule workspace open. */
@@ -30766,6 +30768,7 @@ export class TuiApp {
       rows: () => this.terminal.rows,
       columns: () => this.terminal.columns,
       close: () => record?.close(),
+      ...(bindings.onUseRecommendation === undefined ? {} : { onUseRecommendation: bindings.onUseRecommendation }),
     })
     record = this.leaseWorkspaceScreen('schedule', panel, () => bindings.onClose?.())
     const close = (): void => record.close()

@@ -21,7 +21,9 @@ import {
   SESSIONLESS_COMMANDS,
 } from '../../src/domain/command/policy.ts'
 import { TSP_SUPPORTED_TUI_BUILTINS, tspBuiltinAvailability } from '../../src/app/command/tsp-capability.ts'
-import { openScheduleWorkspace } from '../../src/app/schedule/runtime.ts'
+import { openScheduleWorkspace, prefillScheduleComposer } from '../../src/app/schedule/runtime.ts'
+import { SCHEDULE_RECOMMENDATIONS } from '../../src/tui/schedule/recommendations.ts'
+import { waitUntil } from '../support/tsp-runner-harness.ts'
 import type { TuiCommandSpec } from '../../src/commands.ts'
 import type {
   ScheduleCatalogEntry,
@@ -189,4 +191,75 @@ test('without a PiTui renderer the command answers a real error and leases nothi
   assert.equal(result.kind, 'error')
   assert.match(result.kind === 'error' ? result.text : '', /Pi-TUI renderer only/u)
   assert.deepEqual(port.calls, [], 'no Host read happens without a surface')
+})
+
+test('prefillScheduleComposer preserves a non-empty draft and replaces a whitespace-only draft', () => {
+  const terminal = new VirtualTerminal(80, 24)
+  const app = new TuiApp(terminal, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  try {
+    prefillScheduleComposer(app, 'Prompt one')
+    assert.equal(app.getDraft(), 'Prompt one')
+    app.setEditorText('   ')
+    prefillScheduleComposer(app, 'Prompt two')
+    assert.equal(app.getDraft(), 'Prompt two')
+    app.setEditorText('existing draft')
+    prefillScheduleComposer(app, 'Prompt three')
+    assert.equal(app.getDraft(), 'existing draft\n\nPrompt three')
+  } finally {
+    app.dispose()
+  }
+})
+
+test('using a template closes the Schedule lease before prefilling, and a retired callback writes nothing', async () => {
+  const port = new ReadOnlyPort()
+  const terminal = new VirtualTerminal(100, 30)
+  const app = new TuiApp(terminal, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  const owned: Promise<void>[] = []
+  const order: string[] = []
+  let bindings: Parameters<typeof app.openScheduleWorkspace>[0] | undefined
+  const mount = app.openScheduleWorkspace.bind(app)
+  const observedMount = vi.spyOn(app, 'openScheduleWorkspace').mockImplementation(input => {
+    bindings = input
+    const handle = mount(input)
+    return {
+      ...handle,
+      close: () => {
+        handle.close()
+        order.push('close')
+      },
+    }
+  })
+  app.setEditorText('Keep this draft')
+  try {
+    const result = openScheduleWorkspace({
+      port,
+      sessionReader,
+      runOwned: (_label, task) => { owned.push(task()) },
+      captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
+      app: () => app,
+      prefillComposer: (prompt) => {
+        order.push('prefill')
+        prefillScheduleComposer(app, prompt)
+      },
+    })
+    assert.deepEqual(result, { kind: 'success' })
+    while (owned.length > 0) await owned.shift()
+    await waitUntil('empty schedule templates are painted', () =>
+      terminal.getViewport().join('\n').includes('Daily brief · Weekdays at 9:00'))
+    terminal.sendInput('\r')
+    await terminal.waitForRender()
+    assert.deepEqual(order, ['close', 'prefill'], 'the workspace lease closes before the composer is prefilled')
+    assert.equal(app.getDraft(), `Keep this draft\n\n${SCHEDULE_RECOMMENDATIONS[0]!.prompt}`)
+    assert.equal(port.listeners.size, 0, 'the workspace subscription is disposed on close')
+    assert.doesNotMatch(terminal.getViewport().join('\n'), /Schedule · Tasks/u)
+    const draftAfterClose = app.getDraft()
+    bindings?.onUseRecommendation?.('late template prompt')
+    assert.equal(app.getDraft(), draftAfterClose, 'a callback invoked after the lease was disposed writes nothing')
+    assert.deepEqual(order, ['close', 'prefill'])
+  } finally {
+    observedMount.mockRestore()
+    app.dispose()
+  }
 })
