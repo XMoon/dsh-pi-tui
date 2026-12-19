@@ -107,6 +107,11 @@ export interface ApplicationEventsViewer {
 /** The mounted-surface capabilities the event adapter drives. */
 export interface ApplicationEventsSurface {
   readonly app: TuiApp
+  /** Renderer-neutral viewer-generation read (both mounted renderers own a
+   *  surface display seam; TSP has no `TuiApp`). */
+  readonly display: {
+    getViewerGeneration(): number
+  }
   /**
    * PR3-B B2-6: the renderer-neutral composer projection. The MAIN composer
    * draft lives here (on the PiTui branch it is the same live `TuiApp`; on the
@@ -511,7 +516,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       const composer = deps.surface.composer
       const generation = deps.lifecycle.generation()
       const sessionId = deps.lifecycle.currentSessionId()
-      const viewerGeneration = deps.surface.app.getViewerGeneration()
+      const viewerGeneration = deps.surface.display.getViewerGeneration()
       const viewingChildId = deps.viewer.read()?.id
       // The ownership generation is the AUTHORITY of this intent's currency;
       // the exact composer object pins the seat it may write. The session id is
@@ -521,7 +526,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         && deps.lifecycle.generation() === generation
         && deps.lifecycle.currentSessionId() === sessionId
         && deps.surface.composer === composer
-        && deps.surface.app.getViewerGeneration() === viewerGeneration
+        && deps.surface.display.getViewerGeneration() === viewerGeneration
         && deps.viewer.read()?.id === viewingChildId
         && (viewingChildId === undefined
           || (deps.viewer.read()?.mode === 'continuable'

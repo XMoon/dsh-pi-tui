@@ -141,6 +141,7 @@ function harness(options: {
     surface: {
       get composer() { return seat.current },
       app: { getViewerGeneration: () => 0 },
+      display: { getViewerGeneration: () => 0 },
       handleTerminalFocus: () => {},
       noteUserInput: () => {},
       openTasksBrowser: () => {},

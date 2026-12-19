@@ -439,3 +439,29 @@ test('selectModel refuses pre-dispatch abort/disconnect and fences per-child ove
   assert.equal(r1.ownership, 'superseded', 'an older same-child switch loses local ownership')
   assert.equal(r1.outcome.kind, 'committed', 'the committed settlement remains observable')
 })
+
+test('per-child model selection epochs leave a different child in flight current', async () => {
+  interface SelectedResult { readonly ok: true; readonly value: { readonly selected: { readonly provider: string; readonly model: string } } }
+  const firstA = Promise.withResolvers<SelectedResult>()
+  const childB = Promise.withResolvers<SelectedResult>()
+  const secondA = Promise.withResolvers<SelectedResult>()
+  const pending = [firstA, childB, secondA]
+  let call = 0
+  const h = harness(undefined, {
+    selectModelByUser: async () => await pending[call++]!.promise,
+  })
+  const a1 = h.port.selectModel({ childSessionId: 'child-A', provider: 'p', model: 'mA1' })
+  const b = h.port.selectModel({ childSessionId: 'child-B', provider: 'p', model: 'mB' })
+  const a2 = h.port.selectModel({ childSessionId: 'child-A', provider: 'p', model: 'mA2' })
+  childB.resolve({ ok: true, value: { selected: { provider: 'p', model: 'mB' } } })
+  const rb = await b
+  assert.equal(rb.ownership, 'current', 'child B is not superseded by child A switches')
+  assert.equal(rb.outcome.kind, 'committed')
+  firstA.resolve({ ok: true, value: { selected: { provider: 'p', model: 'mA1' } } })
+  const ra1 = await a1
+  assert.equal(ra1.ownership, 'superseded', 'only the newer switch for child A supersedes A1')
+  secondA.resolve({ ok: true, value: { selected: { provider: 'p', model: 'mA2' } } })
+  const ra2 = await a2
+  assert.equal(ra2.ownership, 'current')
+  assert.equal(ra2.outcome.kind, 'committed')
+})

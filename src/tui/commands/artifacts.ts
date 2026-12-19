@@ -122,6 +122,10 @@ export interface AttachmentIntakeTarget {
   seatCurrent(): boolean
   /** The live draft, or undefined when the seat moved away. */
   draft(): string | undefined
+  /** Every live draft the composer still owns (main, parked main, and child
+   *  slots), so attach-time pruning never evicts an attachment referenced by
+   *  another live draft. */
+  liveDrafts(): readonly string[]
   /** The commit target, or undefined once the seat moved away. */
   commit(): AttachmentIntakeCommit | undefined
   /** One transient notice of a REAL outcome (success/failure). Gated by the
@@ -177,7 +181,7 @@ export async function runAttachmentIntake(deps: AttachmentIntakeDeps): Promise<v
   }
   const initialDraft = target.draft()
   if (initialDraft === undefined) return
-  pruneUnreferencedDraftAttachments(initialDraft, runner.imageStore, runner.fileStore)
+  pruneUnreferencedDraftAttachments(target.liveDrafts(), runner.imageStore, runner.fileStore)
 
   /** The post-read fence, shared by both kinds: session owner, transition and
    *  the caller's seat. `kind` only shapes the transition notice wording. */
@@ -215,7 +219,7 @@ export async function runAttachmentIntake(deps: AttachmentIntakeDeps): Promise<v
   ): void => {
     const commit = target.commit()
     if (commit === undefined) return
-    pruneUnreferencedDraftAttachments(commit.draft(), runner.imageStore, runner.fileStore)
+    pruneUnreferencedDraftAttachments(target.liveDrafts(), runner.imageStore, runner.fileStore)
     const staged = add()
     try {
       if (!commit.commit(staged.placeholder)) {
@@ -328,6 +332,7 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
               return false
             },
             draft: () => seatCurrent() ? composer.getDraft() : undefined,
+            liveDrafts: () => composer.getAllLiveDrafts(),
             commit: () => seatCurrent()
               ? {
                   draft: () => composer.getDraft(),
@@ -386,6 +391,12 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
           target: {
             seatCurrent: () => stillOwned(),
             draft: () => stillOwned() ? stake.draft() : undefined,
+            liveDrafts: () => {
+              const live = composerGetter()
+              if (live !== undefined) return live.getAllLiveDrafts()
+              const draft = stake.draft()
+              return draft === undefined || draft === '' ? [] : [draft]
+            },
             commit: () => stillOwned()
               ? {
                   // The fragment is re-proven inside the synchronous commit

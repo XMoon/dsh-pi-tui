@@ -869,6 +869,7 @@ test('PR2/F4: the public steer-draft action shares the composer admission', asyn
       submission: controller,
       surface: {
         app: { getDraft: () => composer.getDraft() },
+        display: { getViewerGeneration: () => 0 },
         composer,
       },
       viewer: { isViewing: () => false },

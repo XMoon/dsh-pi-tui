@@ -10,6 +10,7 @@ import { afterEach, test, vi } from 'vitest'
 import { createApplicationEvents, type ApplicationEventsDeps } from '../../src/app/surface/application-events.ts'
 import { createViewerRuntime, type ViewerChildSource, type ViewerChildView } from '../../src/app/surface/viewer-runtime.ts'
 import { createPastedImageIntakeOwner, PASTE_PENDING_NOTICE, type PastedImageIntakeOwner, type PastedImageIntakePort } from '../../src/app/surface/pasted-image-intake.ts'
+import { createArtifactsCommands } from '../../src/tui/commands/artifacts.ts'
 import type { SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
 import type { SurfaceRuntime } from '../../src/app/surface/runtime.ts'
 import { TuiApp, type TuiAppEvents } from '../../src/tui-app.ts'
@@ -139,6 +140,7 @@ function mountViewer(options: MountOptions = {}) {
   const deps = {
     surface: {
       app,
+      display: { getViewerGeneration: () => app.getViewerGeneration() },
       composer: app,
       handleTerminalFocus: () => {},
       noteUserInput: () => {},
@@ -234,7 +236,6 @@ test('clipboard paste stages into the child draft, renders the viewer preview, a
   await h.enter()
   h.app.setEditorText('child text ')
   await h.vt.waitForRender()
-  assert.equal(typeof h.images.isPinned(1), 'boolean')
 
   // Ctrl+V in the interactive viewer reaches the clipboard intake (the viewer
   // no longer blocks pasteMedia; one-shot/nested are covered below).
@@ -494,6 +495,92 @@ test('pasted image paths stage in the interactive viewer, block submission while
   assert.match(h.app.getDraft(), /\[image #1 \(800×100\)\]/u)
 })
 
+test('viewer attachment intake keeps parked main/sibling images while pruning only unreferenced drafts', async () => {
+  const h = mountViewer()
+  const mainImage = h.addImage('main.png')
+  const siblingImage = h.addImage('sibling.png')
+  const extraInline = h.addImage('extra-inline.png')
+  h.app.setDraft(mainImage.placeholder)
+  await h.vt.waitForRender()
+  await h.enter(CHILD)
+  h.app.setEditorText(siblingImage.placeholder)
+  await h.vt.waitForRender()
+  await h.enter(CHILD2)
+  h.app.setEditorText('/tmp/inline.png ')
+  await h.vt.waitForRender()
+
+  const scope = { sessionId: PARENT } as never
+  let registered: {
+    readonly name: string
+    readonly aliasHandlers?: { readonly image: (invocation: { readonly rawInput: string; readonly signal?: AbortSignal }) => unknown }
+  } | undefined
+  const commands = createArtifactsCommands({
+    runner: {
+      app: h.app,
+      captureSessionScope: () => scope,
+      copyToClipboard: async () => true,
+      currentSessionId: PARENT,
+      cwd: '/tmp',
+      deliveredFilesSnapshot: () => undefined,
+      diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+      fileStore: h.files,
+      imageStore: h.images,
+      imageLimits: () => undefined,
+      isSessionScopeCurrent: () => true,
+      lastAssistantText: async () => undefined,
+      requireLiveSessionScope: async () => ({}) as never,
+      sessionTransitionPending: () => false,
+      signal: new AbortController().signal,
+    } as never,
+    app: h.app,
+    composer: () => h.app,
+    registerOne: () => {},
+    registerTuiCommand: (spec) => { registered = spec as typeof registered },
+    detach: (_label, task) => { task() },
+    notifyOutcome: () => {},
+  })
+  commands.registerAttach()
+  setImageReadForTest(async (rawPath) => ({
+    bytes: PNG_BYTES,
+    mediaType: 'image/png',
+    width: 800,
+    height: 100,
+    name: rawPath.split('/').at(-1) ?? 'shot.png',
+    path: rawPath,
+  }))
+
+  // Inline completion path: the accepted fragment becomes the image token.
+  commands.inlineAttachmentStager()({
+    command: 'image',
+    path: '/tmp/inline.png',
+    rawDraft: '/tmp/inline.png ',
+    span: { start: 0, end: '/tmp/inline.png'.length } as never,
+    current: () => true,
+    draft: () => h.app.getDraft(),
+    commit: (placeholder) => {
+      const current = h.app.getDraft()
+      if (!current.includes('/tmp/inline.png')) return false
+      h.app.setEditorText(current.replace('/tmp/inline.png', placeholder))
+      return true
+    },
+    notify: (message) => { h.notices.push(message) },
+  })
+  await vi.waitFor(() => assert.match(h.app.getDraft(), /\[image #\d+ \(800×100\)\]/u))
+  assert.notEqual(h.images.get(mainImage.id), undefined, 'the parked main image survives inline intake')
+  assert.notEqual(h.images.get(siblingImage.id), undefined, 'the sibling child slot image survives inline intake')
+  assert.equal(h.images.get(extraInline.id), undefined, 'the unreferenced parked image is pruned by inline intake')
+
+  // Leading `/image` command path also prunes against every live draft.
+  const before = h.images.size()
+  const extraLeading = h.addImage('extra-leading.png')
+  const outcome = await registered!.aliasHandlers!.image({ rawInput: '/tmp/leading.png' })
+  assert.deepEqual(outcome, { kind: 'success' })
+  await vi.waitFor(() => assert.equal(h.images.size(), before + 1))
+  assert.notEqual(h.images.get(mainImage.id), undefined, 'the parked main image survives leading intake')
+  assert.notEqual(h.images.get(siblingImage.id), undefined, 'the sibling child slot image survives leading intake')
+  assert.equal(h.images.get(extraLeading.id), undefined, 'the unreferenced parked image is pruned by leading intake')
+})
+
 test('readonly-nested viewers hide the preview and keep paste/submit inert even with a parked image draft', async () => {
   const h = mountViewer({
     clipboard: async () => ({ kind: 'image', bytes: PNG_BYTES, mediaType: 'image/png', width: 800, height: 100 }),
@@ -543,4 +630,29 @@ test('a viewer switch between the preview x press and release retires the stale 
   await h.enter()
   assert.equal(h.app.getDraft(), image.placeholder, 'the child slot still holds its untouched draft')
   h.app.setFullscreen(false)
+})
+
+test('generic file placeholders stay literal text and are never consumed by viewer image submit', async () => {
+  const h = mountViewer({ promptHandler: () => ({ kind: 'ok', messageId: 'msg-1' }) })
+  const file = h.files.add({
+    name: 'report.pdf',
+    byteLength: 123,
+    source: {
+      type: 'path',
+      path: '/tmp/report.pdf',
+      fingerprint: { dev: 1n, ino: 2n, size: 123n, mtimeNs: 4n },
+    },
+  })
+  await h.enter()
+  h.app.setEditorText(`see ${file.placeholder}`)
+  await h.vt.waitForRender()
+  h.app.submitDraft('enter')
+  await vi.waitFor(() => assert.equal(h.releases, 1))
+  assert.equal(h.promptCalls.length, 1)
+  assert.deepEqual(h.promptCalls[0]!.content, [{
+    type: 'text',
+    text: `see ${file.placeholder}`,
+  }], 'a generic file placeholder stays literal content, never an image block')
+  assert.notEqual(h.files.get(file.id), undefined, 'the generic file store is not consumed by the image-only settlement')
+  assert.equal(h.app.getDraft(), '')
 })

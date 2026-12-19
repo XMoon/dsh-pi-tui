@@ -651,14 +651,18 @@ test('bare /model in an interactive viewer opens the child model picker instead 
 test('a one-shot viewer ignores the bare /model submit path', async () => {
   const childSubmits: unknown[] = []
   const opens: number[] = []
-  const { app } = await startApp({
+  const { vt, app } = await startApp({
     onSubagentSubmit: (request) => childSubmits.push(request),
     onFooterModelOpen: () => { opens.push(1) },
   })
   app.setViewerMode(oneShot())
+  app.setEditorText('/model')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), '/model', 'the preserved one-shot draft really carries the bare command')
   app.submitDraft('enter')
   assert.deepEqual(opens, [], 'one-shot viewers never open the child model picker')
   assert.deepEqual(childSubmits, [])
+  assert.equal(app.getDraft(), '/model', 'the read-only viewer never clears or submits its draft')
   app.setViewerMode(undefined)
   app.stop()
 })
