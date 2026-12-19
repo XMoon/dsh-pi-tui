@@ -617,11 +617,22 @@ async function mountProductionPage(options: {
   app.start()
   await settlePage(vt)
   const panels: PluginManagerWorkspacePanel[] = []
+  let mountedController: PluginManagerController | undefined
+  let paintedReadGeneration = 0
+  let paintedStatus: 'loading' | 'ready' | 'error' | undefined
   const runtime = createPluginManagerRuntime({
     mounted: () => app,
     service: () => service as unknown as SurfaceExtensionService,
     createPanel: (controller, deps) => {
+      mountedController = controller
       const panel = createPluginManagerWorkspacePanel(controller, deps)
+      const originalRender = panel.render
+      panel.render = function observedRender(this: PluginManagerWorkspacePanel, width: number): string[] {
+        const lines = originalRender.call(this, width)
+        paintedReadGeneration = controller.readGeneration()
+        paintedStatus = controller.status().state
+        return lines
+      }
       panels.push(panel)
       return panel
     },
@@ -645,7 +656,19 @@ async function mountProductionPage(options: {
       onOpenPlugins: (onYieldNavigation) => owner.page(onYieldNavigation) as EmbeddedPluginPage | undefined,
     },
   )
-  await settlePage(vt)
+  await vt.waitForViewport(
+    (viewport) => {
+      const frame = plain(viewport)
+      return panels[0] !== undefined
+        && mountedController !== undefined
+        && paintedReadGeneration > 0
+        && paintedStatus !== 'loading'
+        && paintedStatus === mountedController.status().state
+        && frame.includes('Settings · Plugins')
+        && !frame.includes('Loading plugins…')
+    },
+    { message: 'the production Plugin Manager page did not settle its initial inventory frame' },
+  )
   const panel = panels[0]
   assert.ok(panel !== undefined, 'the production runtime must build the Plugin Manager page')
   return {
@@ -674,7 +697,10 @@ test('a failing Host inventory does not contaminate the real extension diagnosti
     assert.match(list, /Stale/u, 'a failed inventory read is stated as Stale on the page notice row')
     assert.match(list, /Host inventory failed/u)
     page.vt.sendInput('d')
-    await settlePage(page.vt)
+    await page.vt.waitForViewport(
+      (viewport) => page.panel.currentView() === 'diagnostics' && plain(viewport).includes('Plugins · Diagnostics'),
+      { message: 'the diagnostics view did not paint after pressing d' },
+    )
     assert.equal(page.panel.currentView(), 'diagnostics')
     const frame = plain(page.vt.getViewport())
     const expected = expectedDiagnostics(page.service)
@@ -699,23 +725,50 @@ test('a Host package install failure stays out of the real extension diagnostics
   try {
     const { vt, panel } = page
     vt.sendInput('\x1b[F')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      () => panel.selectedCardValue() === 'bundle:@deepseek-ai/dsh-subagent-claude-code',
+      { message: 'End did not select the installable bundle card' },
+    )
     vt.sendInput('\r')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => panel.currentView() === 'details' && plain(viewport).includes('Settings · Plugins · Details'),
+      { message: 'Enter did not open the bundle Details view' },
+    )
+    if (!plain(vt.getViewport()).includes('> Install')) {
+      vt.sendInput('\r')
+      await vt.waitForViewport(
+        (viewport) => panel.currentView() === 'install' || plain(viewport).includes('> Install'),
+        { message: 'Enter did not reveal the Install action on Details' },
+      )
+    }
+    if (panel.currentView() === 'details') {
+      vt.sendInput('\r')
+    }
+    await vt.waitForViewport(
+      (viewport) => panel.currentView() === 'install'
+        && plain(viewport).includes('Plugins · Install')
+        && /offered version 0\.0\.0/u.test(plain(viewport)),
+      { message: 'the Install inspect step did not settle and paint' },
+    )
     vt.sendInput('\r')
-    await settlePage(vt)
-    vt.sendInput('\r')
-    await settlePage(vt)
-    vt.sendInput('\r')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => /install failed/u.test(plain(viewport)) && /Host package install failed/u.test(plain(viewport)),
+      { message: 'the Host install failure did not paint on the Install view' },
+    )
     assert.equal(panel.currentView(), 'install')
     const installFrame = plain(vt.getViewport())
     assert.match(installFrame, /install failed/)
     assert.match(installFrame, /Host package install failed/)
     vt.sendInput('\x1b')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => panel.currentView() === 'list' && !plain(viewport).includes('Plugins · Install'),
+      { message: 'Esc did not return from Install to the List view' },
+    )
     vt.sendInput('d')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => panel.currentView() === 'diagnostics' && plain(viewport).includes('Plugins · Diagnostics'),
+      { message: 'd did not paint the Diagnostics view after install failure' },
+    )
     assert.equal(panel.currentView(), 'diagnostics')
     const frame = plain(vt.getViewport())
     const expected = expectedDiagnostics(page.service)
@@ -771,7 +824,10 @@ test('a real renderer failure reaches the Plugin Manager diagnostics and recover
     assert.equal(health?.lastError, message.slice(0, 200))
 
     vt.sendInput('d')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => panel.currentView() === 'diagnostics' && plain(viewport).includes('c4-broken-renderer'),
+      { message: 'the diagnostics view did not paint the failed renderer' },
+    )
     assert.equal(panel.currentView(), 'diagnostics')
     const expected = expectedDiagnostics(service)
     const contribution = [...expected.entries, ...expected.unmappedEntries]
@@ -785,7 +841,10 @@ test('a real renderer failure reaches the Plugin Manager diagnostics and recover
     assert.doesNotMatch(frame, /\u001b|\u009b/u, 'the page display is sanitized')
 
     vt.sendInput('C')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => copied.length === 1 && !panel.grantAwaitingPaint() && plain(viewport).includes('Copy sent'),
+      { message: 'Copy All did not settle via runOwned' },
+    )
     assert.equal(copied.at(-1), serializeTuiExtensionDiagnostics(expected), 'Copy All uses the production projection')
     assert.doesNotMatch(copied.at(-1) ?? '', /\u001b|\u009b/u, 'Copy All carries no raw ESC/C1 control')
     assert.match(copied.at(-1) ?? '', /renderer failed: RED .*C1/u)
@@ -793,9 +852,15 @@ test('a real renderer failure reaches the Plugin Manager diagnostics and recover
     const facts = [...expected.entries, ...expected.unmappedEntries]
     const down = 3 + facts.findIndex(entry => entry.id === 'c4-broken-renderer')
     for (let step = 0; step < down; step += 1) vt.sendInput('\x1b[B')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      (viewport) => />\s+transcript\.tool\.renderer:c4-broken-renderer/u.test(plain(viewport)),
+      { message: 'Down navigation did not select and paint the failed renderer fact' },
+    )
     vt.sendInput('c')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      () => copied.length === 2,
+      { message: 'per-fact copy did not settle via runOwned' },
+    )
     assert.equal(copied.at(-1), formatTuiContributionDiagnostic(contribution), 'per-fact copy uses the production projection')
     assert.doesNotMatch(copied.at(-1) ?? '', /\u001b|\u009b/u, 'per-fact copy carries no raw ESC/C1 control')
     assert.match(copied.at(-1) ?? '', /RED .*C1/u)
@@ -805,8 +870,14 @@ test('a real renderer failure reaches the Plugin Manager diagnostics and recover
     assert.equal(recovered?.rendererId, 'c4-broken-renderer', 'the recovered renderer claims the new card')
     assert.equal(service._ledger().healthSnapshot().find(record => record.id === 'c4-broken-renderer')?.state, 'active')
     app.requestRender()
-    await settlePage(vt)
     const recoveredExpected = expectedDiagnostics(service)
+    await vt.waitForViewport(
+      (viewport) => {
+        const current = plain(viewport)
+        return current.includes(recoveredExpected.healthSummary) && !/renderer failed:/u.test(current)
+      },
+      { message: 'the recovered diagnostics frame did not repaint' },
+    )
     const recoveredFrame = plain(vt.getViewport())
     assert.ok(
       recoveredFrame.includes(recoveredExpected.healthSummary),
@@ -814,7 +885,10 @@ test('a real renderer failure reaches the Plugin Manager diagnostics and recover
     )
     assert.doesNotMatch(recoveredFrame, /renderer failed:/)
     vt.sendInput('C')
-    await settlePage(vt)
+    await vt.waitForViewport(
+      () => copied.length === 3,
+      { message: 'recovered Copy All did not settle via runOwned' },
+    )
     assert.equal(copied.at(-1), serializeTuiExtensionDiagnostics(recoveredExpected), 'Copy All reflects recovery')
     assert.doesNotMatch(copied.at(-1) ?? '', /renderer failed:|\nError:/u, 'recovered copy cannot retain stale error')
   } finally {

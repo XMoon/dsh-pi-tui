@@ -348,4 +348,27 @@ export class VirtualTerminal implements Terminal {
 		await new Promise<void>((resolve) => setTimeout(resolve, 20));
 		await this.flush();
 	}
+
+	/**
+	 * Wait until the flushed viewport satisfies `predicate`, polling in short
+	 * steps rather than relying on a single fixed render timer. On timeout, the
+	 * thrown error includes the last observed viewport text.
+	 */
+	async waitForViewport(
+		predicate: (viewport: readonly string[]) => boolean,
+		options?: { readonly timeoutMs?: number; readonly message?: string },
+	): Promise<string[]> {
+		const timeoutMs = options?.timeoutMs ?? 3_000;
+		const deadline = Date.now() + timeoutMs;
+		let viewport = await this.flushAndGetViewport();
+		while (!predicate(viewport)) {
+			if (Date.now() >= deadline) {
+				const message = options?.message ?? "timed out waiting for viewport condition";
+				throw new Error(`${message}:\n${viewport.join("\n")}`);
+			}
+			await new Promise<void>((resolve) => setTimeout(resolve, 4));
+			viewport = await this.flushAndGetViewport();
+		}
+		return viewport;
+	}
 }

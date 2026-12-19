@@ -164,6 +164,12 @@ export interface WorkspaceHarness {
    *  `test/support` would make the New Test Policy guard read every call as a
    *  blind sleep.) */
   waitForFrame(rounds?: number): Promise<void>
+  /** Wait until the flushed plain viewport satisfies `predicate` (short-step
+   *  flush polling; includes the last viewport text on timeout). */
+  waitForViewport(
+    predicate: (view: string) => boolean,
+    options?: { readonly timeoutMs?: number; readonly message?: string },
+  ): Promise<string>
   view(): string
   viewport(): readonly string[]
 }
@@ -320,6 +326,8 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
   // second screen or a second owner.
   let panel: PluginManagerWorkspacePanel | undefined
   let settings: { close(): void } | undefined
+  let paintedReadGeneration = 0
+  let paintedStatus: 'loading' | 'ready' | 'error' | undefined
   /** Open ONE Settings lease on this app. The page factory is the SAME one the
    *  first lease used, so a re-open exercises the production owner release. */
   const openLease = (startOn: 'plugins' | 'rail'): { close(): void } => app.openSettingsWorkspace(
@@ -335,13 +343,21 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
       onClose: () => {},
       initialCategory: startOn === 'rail' ? 'about' : 'plugins',
       onOpenPlugins: (onYieldNavigation) => {
-        panel = new PluginManagerWorkspacePanel(controller, {
+        const created = new PluginManagerWorkspacePanel(controller, {
           requestRender: () => app.requestRender(),
           onCopy: (text) => { copied.push(text) },
           ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
           ...(options.clientExtensions === undefined ? {} : { clientExtensions: options.clientExtensions }),
           onYieldNavigation,
         }, { onDispose: () => {} })
+        const originalRender = created.render
+        created.render = function observedRender(this: PluginManagerWorkspacePanel, width: number): string[] {
+          const lines = originalRender.call(this, width)
+          paintedReadGeneration = controller.readGeneration()
+          paintedStatus = controller.status().state
+          return lines
+        }
+        panel = created
         // PRODUCTION SEMANTICS: `PluginManagerRuntime.page()` opens the
         // controller on EVERY successful page creation, so a re-mount after a
         // dispose starts a NEW inventory read (and advances the read
@@ -349,17 +365,43 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
         // mount only" flag, or a reopen would prove a path production never
         // takes.
         controller.open()
-        return panel
+        return created
       },
     },
   )
-  settings = openLease(options.startOn === 'rail' ? 'rail' : 'plugins')
+  const waitForViewport = async (
+    predicate: (view: string) => boolean,
+    waitOptions?: { readonly timeoutMs?: number; readonly message?: string },
+  ): Promise<string> => plain(await vt.waitForViewport(viewport => predicate(plain(viewport)), waitOptions))
+  const waitForOpen = async (startOn: 'plugins' | 'rail', generationBefore: number): Promise<void> => {
+    if (startOn === 'rail') {
+      await waitForViewport(
+        frame => frame.includes('Settings ·'),
+        { message: 'the Settings rail frame did not paint' },
+      )
+      return
+    }
+    await waitForViewport(
+      frame => panel !== undefined
+        && paintedReadGeneration > generationBefore
+        && paintedStatus !== 'loading'
+        && paintedStatus === controller.status().state
+        && frame.includes('Settings · Plugins')
+        && !frame.includes('Loading plugins…'),
+      {
+        timeoutMs: options.port === undefined ? 5_000 : 30_000,
+        message: 'the Plugin Manager initial inventory frame did not settle',
+      },
+    )
+  }
+  const initialStartOn = options.startOn === 'rail' ? 'rail' : 'plugins'
+  settings = openLease(initialStartOn)
 
   const waitForFrame = async (rounds = 8): Promise<void> => {
     for (let index = 0; index < rounds; index += 1) await new Promise<void>(resolve => setTimeout(resolve, 0))
     await vt.waitForRender()
   }
-  await waitForFrame()
+  await waitForOpen(initialStartOn, 0)
   if (options.startOn !== 'rail') {
     assert.ok(panel !== undefined, 'the Settings root must mount the Plugin page on its first visible paint')
   } else {
@@ -393,10 +435,15 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
     updateSubscriptions: () => updateListeners.size,
     close: () => settings!.close(),
     reopen: async (reopenOptions = {}) => {
-      settings = openLease(reopenOptions.startOn === 'rail' ? 'rail' : 'plugins')
-      await waitForFrame()
+      const startOn = reopenOptions.startOn === 'rail' ? 'rail' : 'plugins'
+      const generationBefore = controller.readGeneration()
+      panel = undefined
+      paintedStatus = undefined
+      settings = openLease(startOn)
+      await waitForOpen(startOn, generationBefore)
     },
     waitForFrame,
+    waitForViewport,
     view: () => plain(vt.getViewport()),
     viewport: () => vt.getViewport(),
   }
