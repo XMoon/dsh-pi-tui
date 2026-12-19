@@ -178,7 +178,7 @@ test('one shared mirror projects both official sections with inherited values an
   const selection = fixture.port.subagentModelSelection.read()
   assert.equal(selection.kind, 'ready')
   if (selection.kind !== 'ready') return
-  assert.deepEqual(selection.overridden, { enabled: true, allowedModels: true })
+  assert.deepEqual(selection.overridden, { enabled: true, allowedModels: true, defaultModel: false })
 })
 
 test('model Reset sends one exact unset and preserves the sibling USER override', async () => {
@@ -681,4 +681,84 @@ test('Action Cards reports an absent Host section as unavailable and follows an 
   const refreshed = fixture.port.actionCards.read()
   assert.equal(refreshed.kind, 'ready')
   if (refreshed.kind === 'ready') assert.deepEqual(refreshed.effective, { enabled: false })
+})
+
+test('defaultModel projects independently of enabled, sets exact routes, and reset sends unset', async () => {
+  const baseDefault = route('base-provider', 'base-model')
+  const userDefault = route('user-provider', 'user-model')
+  const fixture = makePort({
+    namespaces: [{
+      ns: LIMITS_NS,
+      base: { maxDepth: 1, maxActiveSubagents: 8 },
+      user: {},
+      value: { maxDepth: 1, maxActiveSubagents: 8 },
+      revision: 5,
+    }, {
+      ns: SELECTION_NS,
+      base: { enabled: false, allowedModels: [], defaultModel: baseDefault },
+      user: { enabled: false, allowedModels: [], defaultModel: userDefault },
+      value: { enabled: false, allowedModels: [], defaultModel: userDefault },
+      revision: 12,
+    }],
+  })
+  await fixture.port.describe()
+  const opened = fixture.port.subagentModelSelection.read()
+  assert.equal(opened.kind, 'ready')
+  if (opened.kind !== 'ready') return
+  assert.deepEqual(opened.effective.defaultModel, userDefault)
+  assert.deepEqual(opened.inherited.defaultModel, baseDefault)
+  assert.equal(opened.overridden.defaultModel, true)
+  assert.equal(opened.effective.enabled, false)
+
+  const next = route('next-provider', 'next-model')
+  assert.deepEqual(await fixture.port.subagentModelSelection.mutate(
+    { defaultModel: { kind: 'set', value: next } }, opened.revision, opened.generation,
+  ), { kind: 'accepted' })
+  assert.deepEqual(fixture.calls.at(-1), {
+    ns: SELECTION_NS,
+    ops: [{ op: 'set', path: ['defaultModel'], value: next }],
+    revision: 12,
+  })
+  const afterSet = fixture.port.subagentModelSelection.read()
+  assert.equal(afterSet.kind, 'ready')
+  if (afterSet.kind !== 'ready') return
+  assert.deepEqual(afterSet.effective.defaultModel, next)
+
+  assert.deepEqual(await fixture.port.subagentModelSelection.mutate(
+    { defaultModel: { kind: 'reset' } }, afterSet.revision, afterSet.generation,
+  ), { kind: 'accepted' })
+  assert.deepEqual(fixture.calls.at(-1), {
+    ns: SELECTION_NS,
+    ops: [{ op: 'unset', path: ['defaultModel'] }],
+    revision: 13,
+  })
+  const afterReset = fixture.port.subagentModelSelection.read()
+  assert.equal(afterReset.kind, 'ready')
+  if (afterReset.kind === 'ready') {
+    assert.deepEqual(afterReset.effective.defaultModel, baseDefault, 'unset restores the inherited deployment route')
+    assert.equal(afterReset.overridden.defaultModel, false)
+  }
+})
+
+test('a malformed defaultModel makes the selection section unreadable instead of silently inheriting', async () => {
+  for (const malformed of [{ provider: 'p' }, { provider: '', model: 'm' }, { provider: 'p', model: 7 }, 'bad']) {
+    const fixture = makePort({
+      namespaces: [{
+        ns: LIMITS_NS,
+        base: { maxDepth: 1, maxActiveSubagents: 8 },
+        user: {},
+        value: { maxDepth: 1, maxActiveSubagents: 8 },
+        revision: 5,
+      }, {
+        ns: SELECTION_NS,
+        base: { enabled: false, allowedModels: [] },
+        user: { defaultModel: malformed },
+        value: { enabled: false, allowedModels: [], defaultModel: malformed },
+        revision: 12,
+      }],
+    })
+    await fixture.port.describe()
+    assert.equal(fixture.port.subagentModelSelection.read().kind, 'unreadable',
+      `malformed defaultModel ${JSON.stringify(malformed)} must fail closed`)
+  }
 })

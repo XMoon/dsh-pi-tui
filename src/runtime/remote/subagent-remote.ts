@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { classifySubagentPromptSettlement } from '../subagent-outcome.ts'
+import { classifySubagentPromptSettlement, classifySubagentSelectModelFailure } from '../subagent-outcome.ts'
 import type {
   SubagentInterruptOutcome,
   SubagentInterruptRequest,
@@ -27,8 +27,11 @@ import type {
   SubagentPromptContext,
   SubagentPromptOutcome,
   SubagentPort,
+  SubagentSelectModelRequest,
 } from '../subagent-port.ts'
-import { isRemoteBusinessRefusalCode } from '../write-outcome.ts'
+import type { ModelSelectionDto } from '../catalog-port.ts'
+import { isRemoteBusinessRefusalCode, type OperationResult, type WriteOutcome } from '../write-outcome.ts'
+import type { RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import { remoteFailureMessage } from './write-failure.ts'
 
 /** Structural official `RemoteResult`. */
@@ -54,6 +57,29 @@ export interface RemoteSubagentSource {
   interruptByUser(
     childSessionId: string,
   ): Promise<RemoteSubagentResult<{ readonly accepted: true }>>
+  selectModelByUser(
+    request: {
+      readonly childSessionId: string
+      readonly provider: string
+      readonly model: string
+      readonly reasoningEffort?: string
+    },
+    signal?: AbortSignal,
+  ): Promise<RemoteSubagentResult<{ readonly selected: ModelSelectionDto }>>
+}
+
+function copySelectedSelection(value: unknown): ModelSelectionDto | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as { readonly provider?: unknown; readonly model?: unknown; readonly reasoningEffort?: unknown }
+  if (typeof record.provider !== 'string' || record.provider === '') return undefined
+  if (typeof record.model !== 'string' || record.model === '') return undefined
+  if (record.reasoningEffort !== undefined
+    && (typeof record.reasoningEffort !== 'string' || record.reasoningEffort === '')) return undefined
+  return {
+    provider: record.provider,
+    model: record.model,
+    ...record.reasoningEffort === undefined ? {} : { reasoningEffort: record.reasoningEffort },
+  }
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -95,19 +121,25 @@ function promptOutcomeOf(error: unknown): SubagentPromptOutcome {
 /** The experimental Remote subagent port. */
 export class RemoteSubagentPort implements SubagentPort {
   private readonly subagents: RemoteSubagentSource
+  private readonly generation: RemoteConnectionGenerationSource
   /** Canonicalization is async, so serialize calls per parent/child target
    * before the official prompt admission observes them — the same ordering
    * invariant the Direct adapter preserves. */
   private readonly promptTails = new Map<string, Promise<void>>()
+  /** Per-child selection ownership so only the newest switch for the SAME
+   * child supersedes an older one. */
+  private readonly selectEpochs = new Map<string, number>()
 
   private readonly archiveEligibility: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility
 
   constructor(
     subagents: RemoteSubagentSource,
-    archiveEligibility?: (sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility,
+    archiveEligibility: ((sessionId: string) => import('../session-workspace-facts-port.ts').SessionArchiveEligibility) | undefined,
+    generation: RemoteConnectionGenerationSource,
   ) {
     this.subagents = subagents
     this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.generation = generation
   }
 
   prompt(
@@ -205,5 +237,50 @@ export class RemoteSubagentPort implements SubagentPort {
     const result = await this.subagents.interruptByUser(request.childSessionId)
     if (result.ok) return { kind: 'committed' }
     return classifyInterruptFailure(result.error)
+  }
+
+  async selectModel(
+    request: SubagentSelectModelRequest,
+    signal?: AbortSignal,
+  ): Promise<OperationResult<ModelSelectionDto>> {
+    if (signal?.aborted === true) {
+      return { ownership: 'current', outcome: { kind: 'cancelled' } }
+    }
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { ownership: 'current', outcome: { kind: 'cancelled' } }
+    }
+    const epoch = (this.selectEpochs.get(request.childSessionId) ?? 0) + 1
+    this.selectEpochs.set(request.childSessionId, epoch)
+    let result: RemoteSubagentResult<{ readonly selected: ModelSelectionDto }>
+    try {
+      result = await this.subagents.selectModelByUser({
+        childSessionId: request.childSessionId,
+        provider: request.provider,
+        model: request.model,
+        ...request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort },
+      }, signal)
+    } catch (error) {
+      result = { ok: false, error }
+    }
+    const selected = result.ok
+      ? (result.value as { readonly selected?: unknown } | undefined)?.selected
+      : undefined
+    const normalized = result.ok ? copySelectedSelection(selected) : undefined
+    const outcome: WriteOutcome<ModelSelectionDto> = !result.ok
+      ? classifySubagentSelectModelFailure(result.error)
+      : normalized !== undefined
+        ? { kind: 'committed', value: normalized }
+        : {
+            kind: 'indeterminate',
+            error: {
+              code: 'subagent/model-result-invalid',
+              message: 'the Host returned an unusable normalized selection',
+            },
+          }
+    const superseded = !Object.is(captured, this.generation.getSnapshot())
+      || epoch !== this.selectEpochs.get(request.childSessionId)
+      || Boolean(signal?.aborted)
+    return { ownership: superseded ? 'superseded' : 'current', outcome }
   }
 }

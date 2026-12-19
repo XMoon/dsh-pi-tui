@@ -81,7 +81,7 @@ async function harness(options: {
 } = {}) {
   const limits = new SettingsSection<SubagentLimits>(options.limits ?? ready(HOST_A, 41,
     { maxDepth: 1, maxActiveSubagents: 8 }, { maxDepth: 1, maxActiveSubagents: 8 }))
-  const selection = new SettingsSection<SubagentModelSelection>(options.selection ?? ready(HOST_A, 82,
+  const selection = new SettingsSection<SubagentModelSelection>(options.selection ?? ready<SubagentModelSelection>(HOST_A, 82,
     { enabled: false, allowedModels: [ROUTE] }, { enabled: false, allowedModels: [ROUTE] }))
   const tasks: Array<{ readonly label: string; readonly promise: Promise<void> }> = []
   const errors: unknown[] = []
@@ -194,7 +194,7 @@ for (const failed of ['limits', 'selection'] as const) {
 }
 
 test('removing the last allowed route while enabled retains the route and dispatches no write', async () => {
-  const h = await harness({ selection: ready(HOST_A, 82,
+  const h = await harness({ selection: ready<SubagentModelSelection>(HOST_A, 82,
     { enabled: true, allowedModels: [ROUTE] }, { enabled: true, allowedModels: [] }) })
   h.controller.toggleRoute(ROUTE)
   assert.match(h.controller.snapshot().issues.allowedModels ?? '', /Disable model selection/u)
@@ -224,7 +224,7 @@ test('an invalid or blank numeric Stage is refused with zero patch and zero writ
 })
 
 test('Resetting the only allowed route while enabled blocks Save without a Host write', async () => {
-  const h = await harness({ selection: ready(HOST_A, 82,
+  const h = await harness({ selection: ready<SubagentModelSelection>(HOST_A, 82,
     { enabled: true, allowedModels: [ROUTE] }, { enabled: true, allowedModels: [] }) })
   h.controller.reset('allowedModels')
   const taskCount = h.tasks.length
@@ -243,7 +243,7 @@ test('a Host replacement during the first settlement preserves drafts and never 
   t.onTestFinished(() => first.released.resolve())
   h.limits.plans.push({ hold: first, afterMutation: () => {
     h.limits.state = ready(HOST_B, 41, { maxDepth: 1, maxActiveSubagents: 8 }, { maxDepth: 1, maxActiveSubagents: 8 })
-    h.selection.state = ready(HOST_B, 82, { enabled: false, allowedModels: [ROUTE] }, { enabled: false, allowedModels: [ROUTE] })
+    h.selection.state = ready<SubagentModelSelection>(HOST_B, 82, { enabled: false, allowedModels: [ROUTE] }, { enabled: false, allowedModels: [ROUTE] })
   } })
   stageBoth(h)
   h.controller.save()
@@ -312,7 +312,7 @@ test('a definite stale section keeps a current sibling committable, while both s
   h.controller.toggleEnabled()
   h.limits.state = ready(HOST_A, 42, { maxDepth: 1, maxActiveSubagents: 8 }, { maxDepth: 1, maxActiveSubagents: 8 })
   assert.equal(h.controller.canSave(), true, 'the current Selection section keeps its own Save')
-  h.selection.state = ready(HOST_A, 83, { enabled: false, allowedModels: [ROUTE] }, { enabled: false, allowedModels: [ROUTE] })
+  h.selection.state = ready<SubagentModelSelection>(HOST_A, 83, { enabled: false, allowedModels: [ROUTE] }, { enabled: false, allowedModels: [ROUTE] })
   assert.equal(h.controller.canSave(), false, 'two stale sections have no writable field to offer')
 })
 
@@ -421,10 +421,10 @@ test('a stale Limits revision retains its draft while independent Selection save
 test('an accepted Reset verifies the new current descriptor and a repeated Reset uses its new revision', async () => {
   const oldBase = [{ provider: 'old-provider', model: 'old-model' }]
   const newBase = [{ provider: 'new-provider', model: 'new-model' }]
-  const h = await harness({ selection: ready(HOST_A, 82,
+  const h = await harness({ selection: ready<SubagentModelSelection>(HOST_A, 82,
     { enabled: true, allowedModels: [ROUTE] }, { enabled: true, allowedModels: oldBase }) })
   h.selection.plans.push({ afterMutation: () => {
-    h.selection.state = ready(HOST_A, 83,
+    h.selection.state = ready<SubagentModelSelection>(HOST_A, 83,
       { enabled: true, allowedModels: newBase }, { enabled: true, allowedModels: newBase })
   } })
   h.controller.reset('allowedModels')
@@ -976,4 +976,72 @@ test('a failed definite refresh keeps a readable last-confirmed source, not the 
   assert.equal(snapshot.limits.status?.kind, 'not-saved')
   h.controller.setNumber('maxDepth', '3')
   assert.deepEqual(h.controller.snapshot().limits.patch, {})
+})
+
+test('default model stages a set while selection is disabled and verifies the Host readback', async () => {
+  const h = await harness()
+  assert.equal(h.controller.snapshot().defaultModel, undefined)
+  h.controller.setDefaultModel(ROUTE)
+  const staged = h.controller.snapshot()
+  assert.equal(staged.enabled, false, 'defaultModel does not depend on the enabled flag')
+  assert.deepEqual(staged.defaultModel, ROUTE)
+  assert.deepEqual(staged.selection.patch, { defaultModel: { kind: 'set', value: ROUTE } })
+  assert.equal(staged.dirty, true)
+  h.controller.save()
+  await latest(h)
+  assert.deepEqual(h.selection.calls[0], {
+    patch: { defaultModel: { kind: 'set', value: ROUTE } }, revision: 82, generation: HOST_A,
+  })
+  const settled = h.controller.snapshot()
+  assert.equal(settled.selection.status?.kind, 'verified')
+  assert.deepEqual(settled.defaultModel, ROUTE)
+  assert.equal(settled.dirty, false)
+})
+
+test('clearing default model stages the official unset and restores a deployment default', async () => {
+  const base = { provider: 'base-provider', model: 'base-model' }
+  const h = await harness({
+    selection: ready<SubagentModelSelection>(HOST_A, 82,
+      { enabled: false, allowedModels: [], defaultModel: base },
+      { enabled: false, allowedModels: [], defaultModel: base }),
+  })
+  h.controller.setDefaultModel(undefined)
+  assert.deepEqual(h.controller.snapshot().selection.patch, { defaultModel: { kind: 'reset' } })
+  assert.deepEqual(h.controller.snapshot().defaultModel, base, 'reset follows the inherited layer')
+  h.controller.save()
+  await latest(h)
+  assert.deepEqual(h.selection.calls[0], {
+    patch: { defaultModel: { kind: 'reset' } }, revision: 82, generation: HOST_A,
+  })
+  const settled = h.controller.snapshot()
+  assert.equal(settled.selection.status?.kind, 'verified')
+  assert.deepEqual(settled.defaultModel, base, 'the deployment default is restored, never fabricated undefined')
+  assert.equal(settled.dirty, false)
+})
+
+test('selecting the already effective default route clears the staged default patch', async () => {
+  const h = await harness({
+    selection: ready<SubagentModelSelection>(HOST_A, 82,
+      { enabled: false, allowedModels: [], defaultModel: ROUTE },
+      { enabled: false, allowedModels: [] }),
+  })
+  h.controller.setDefaultModel(ROUTE)
+  assert.equal(h.controller.snapshot().dirty, false)
+  assert.deepEqual(h.controller.snapshot().selection.patch, {})
+  h.controller.setDefaultModel(undefined)
+  h.controller.setDefaultModel(undefined)
+  assert.deepEqual(h.controller.snapshot().selection.patch, { defaultModel: { kind: 'reset' } })
+})
+
+test('a replaced Host authority refuses a staged default model save before dispatch', async () => {
+  const h = await harness()
+  h.controller.setDefaultModel(ROUTE)
+  h.selection.state = ready<SubagentModelSelection>(HOST_B, 83,
+    { enabled: false, allowedModels: [] }, { enabled: false, allowedModels: [] })
+  h.controller.save()
+  await h.tasks[0]!.promise
+  assert.equal(h.selection.calls.length, 0)
+  assert.equal(h.controller.snapshot().saving, false)
+  assert.equal(h.controller.snapshot().selection.status?.kind, undefined, 'a definite stale section never claims a write')
+  assert.deepEqual(h.controller.snapshot().selection.patch, { defaultModel: { kind: 'set', value: ROUTE } })
 })

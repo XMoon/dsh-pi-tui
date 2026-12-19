@@ -88,15 +88,18 @@ export function consumeDraftAttachments(
  * submission is about to admit.
  */
 export function pruneUnreferencedDraftAttachments(
-  text: string,
+  drafts: string | readonly string[],
   imageStore: DraftImageStore,
   fileStore?: DraftFileStore,
 ): void {
+  const texts = typeof drafts === 'string' ? [drafts] : drafts
   const referencedImages = new Set<number>()
   const referencedFiles = new Set<number>()
-  for (const segment of expandAttachmentPlaceholders(text, imageStore, fileStore)) {
-    if (segment.type === 'image') referencedImages.add(segment.image.id)
-    else if (segment.type === 'file') referencedFiles.add(segment.file.id)
+  for (const text of texts) {
+    for (const segment of expandAttachmentPlaceholders(text, imageStore, fileStore)) {
+      if (segment.type === 'image') referencedImages.add(segment.image.id)
+      else if (segment.type === 'file') referencedFiles.add(segment.file.id)
+    }
   }
   for (const image of imageStore.values()) {
     if (!referencedImages.has(image.id) && !imageStore.isPinned(image.id)) imageStore.remove(image.id)

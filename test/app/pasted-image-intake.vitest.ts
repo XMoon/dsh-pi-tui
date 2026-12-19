@@ -34,6 +34,7 @@ class FakeComposer implements SubmissionComposerPort {
   text = ''
   readonly notices: { readonly message: string; readonly kind: string }[] = []
   getDraft(): string { return this.text }
+  getAllLiveDrafts(): readonly string[] { return this.text === '' ? [] : [this.text] }
   setDraft(text: string): void { this.text = text }
   setEditorText(text: string): void { this.text = text }
   insertIntoEditor(text: string): void { this.text += text }

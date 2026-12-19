@@ -16,11 +16,12 @@
  * @module @xmoon76/dsh-pi-tui/runtime/subagent-port
  */
 
+import type { ModelSelectionDto } from './catalog-port.ts'
+import type { OperationResult } from './write-outcome.ts'
+
 /** One human-authored content part for a viewer prompt. The DTO mirrors
  * the official `PromptContentPart` vocabulary from the DSH subagent API;
- * `prompt()` admits image parts through the Host attachment store, so the
- * delivery contract is not locked to text-only — the viewer's image intake
- * joins in a later milestone without another port change. */
+ * `prompt()` admits image parts through the Host attachment store. */
 export type SubagentPromptContentPart =
   | { readonly type: 'text'; readonly text: string }
   | {
@@ -130,4 +131,21 @@ export interface SubagentPort {
   /** Interrupt one explicit continuable child on behalf of its direct parent.
    * A completed/idle child remains an official service no-op. */
   interrupt(request: SubagentInterruptRequest): Promise<SubagentInterruptOutcome>
+
+  /** Select the current model of one explicit continuable child. A proven
+   *  refusal is `rejected`; an unconfirmed/indeterminate settlement keeps its
+   *  ambiguous ownership so the caller never claims success. */
+  selectModel(
+    request: SubagentSelectModelRequest,
+    signal?: AbortSignal,
+  ): Promise<OperationResult<ModelSelectionDto>>
+}
+
+/** One user-selected model change for a continuable child. The Host owns
+ * route validation and durable commit; global user defaults stay untouched. */
+export interface SubagentSelectModelRequest {
+  readonly childSessionId: string
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
 }

@@ -29,6 +29,9 @@ import type { SubmitPendingDetail } from './ack.ts'
 export interface SubmissionComposerPort {
   /** The editor's current draft in its WIRE form (`TuiApp.getDraft`). */
   getDraft(): string
+  /** Every live draft the surface still owns: the visible draft, the preserved
+   *  main draft while a viewer is open, and all stashed child drafts. */
+  getAllLiveDrafts(): readonly string[]
   /**
    * SB-3: the MAIN Session's draft, distinct from `getDraft()` while an
    * interactive child viewer owns the visible editor (that draft belongs to

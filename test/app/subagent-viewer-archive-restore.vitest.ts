@@ -91,7 +91,7 @@ function mountViewer(options: { readonly realRunOwned?: boolean; readonly cancel
   let archive: 'current' | 'archived' | 'unknown' = 'archived'
   const setArchive = (state: 'current' | 'archived' | 'unknown'): void => { archive = state }
   const deps = {
-    surface: { app },
+    surface: { app, display: { getViewerGeneration: () => app.getViewerGeneration() } },
     viewer,
     settings: { busyEnter: () => false },
     archiveEligibility: () => archive,

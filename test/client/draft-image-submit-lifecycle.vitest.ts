@@ -79,6 +79,7 @@ function startHarness(options: { failSessionCreate?: boolean } = {}): Harness {
   let app!: TuiApp
   const composer = {
     getDraft: () => app.getDraft(),
+    getAllLiveDrafts: () => app.getAllLiveDrafts(),
     setDraft: (text: string) => { app.setDraft(text) },
     setEditorText: (text: string) => {
       // The controller's own deferred-failure restore goes through this port:

@@ -57,6 +57,9 @@ import { readTspBlobMessages, type ObservedTspBlob } from '../support/tsp-blob-w
 import type { ImageAttachmentRefLike } from '../../src/domain/media/types.ts'
 import { svgContentBlocks, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { createApplicationEvents, type ApplicationEventsDeps } from '../../src/app/surface/application-events.ts'
+import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
+import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 
 import {
@@ -805,6 +808,57 @@ test('the read-only renderer advertises no modals and the dock notice is observa
   }
 })
 
+test('Ctrl+V through the TSP renderer reaches clipboard intake without accessing the PiTui-only app', async () => {
+  const harness = await mountTspHarness()
+  try {
+    const reads = { count: 0 }
+    const failures: unknown[] = []
+    const events = createApplicationEvents({
+      submission: { composerHoldActive: () => false },
+      viewer: { read: () => undefined },
+      surface: harness.surface,
+      settings: { busyEnter: () => false },
+      client: {
+        readClipboardImage: async () => {
+          reads.count += 1
+          return { kind: 'text' as const, text: 'tsp pasted prompt' }
+        },
+      },
+      drafts: { images: new DraftImageStore(), files: new DraftFileStore() },
+      lifecycle: {
+        isCleanedUp: () => false,
+        generation: () => 1,
+        currentSessionId: () => SESSION_ID,
+        runOwned: (_label: string, task: () => unknown) => {
+          try {
+            Promise.resolve(task()).catch(error => { failures.push(error) })
+          } catch (error) {
+            failures.push(error)
+          }
+        },
+        signal: () => new AbortController().signal,
+        requestExit: () => {},
+        liveAgent: () => undefined,
+        navigationEpoch: () => 0,
+      },
+    } as unknown as ApplicationEventsDeps).events
+    const startEvents = harness.startDeps.events as { onClipboardPaste?: () => void }
+    startEvents.onClipboardPaste = events.onClipboardPaste
+    harness.surface.bindRendererInput()
+    const handlers = harness.boundHandlers()
+    assert.ok(handlers, 'the TSP renderer input handlers are bound')
+    assert.doesNotThrow(() => handlers.pasteMedia())
+    for (let index = 0; index < 4; index += 1) await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(failures, [], 'TSP paste never rejects through the PiTui-only app getter')
+    assert.equal(reads.count, 1, 'the shared clipboard intake ran exactly once')
+    assert.match(harness.surface.composer.getDraft(), /tsp pasted prompt/u,
+      'plain clipboard text lands in the renderer-neutral composer')
+  } finally {
+    await harness.dispose()
+    await harness.session.close()
+  }
+})
+
 test('the interaction owner registers fail-closed answerers on a modal-less renderer', async () => {
   // The REAL interaction runtime over the TSP display seam: an approval ask
   // resolves 'unavailable' (the official no-answerer outcome — never an
@@ -966,6 +1020,7 @@ test('the surface withdraws the interaction owner BEFORE it starts the renderer 
   }
   const composer = {
     getDraft: () => '',
+    getAllLiveDrafts: () => [],
     setDraft: () => {},
     setEditorText: () => {},
     insertIntoEditor: () => {},

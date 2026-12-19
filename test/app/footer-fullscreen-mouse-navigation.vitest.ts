@@ -24,7 +24,9 @@ import { afterEach, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
-import { createSurfaceRuntime } from '../../src/app/surface/runtime.ts'
+import { createSurfaceRuntime, type SurfaceRuntime } from '../../src/app/surface/runtime.ts'
+import { createViewerRuntime, type ViewerChildSource, type ViewerRuntime } from '../../src/app/surface/viewer-runtime.ts'
+import type { SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
 import { createCommandSurface } from '../../src/app/command/surface.ts'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
@@ -37,6 +39,13 @@ import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
+import type { ModelSelectionDto } from '../../src/runtime/catalog-port.ts'
+import type { SubagentSelectModelRequest } from '../../src/runtime/subagent-port.ts'
+import type { OperationResult } from '../../src/runtime/write-outcome.ts'
+import { toolSummaryKeys } from '../../src/tui/transcript/tool-presentation.ts'
+import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
+import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
+import { StatsFolder } from '../../src/domain/status/stats.ts'
 import type { FooterLayoutV1 } from '../../src/domain/footer/layout.ts'
 import type { SessionSubject } from '../../src/app/session/subject.ts'
 import type { JobObservationPort } from '../../src/runtime/job-observation-port.ts'
@@ -114,6 +123,10 @@ interface Harness {
   readonly tasksOpens: readonly number[]
   /** Replace the LIVE Direct Host catalog the next refresh reads. */
   readonly setCatalogCommands: (rows: readonly SurfaceCommandSummary[]) => void
+  readonly viewer: ViewerRuntime<SessionPresentationEvent> | undefined
+  readonly selectRequests: readonly SubagentSelectModelRequest[]
+  readonly selectionCalls: { readonly parent: number; readonly child: number }
+  readonly refreshChildStatus: () => void
   readonly dispose: () => void
 }
 
@@ -141,6 +154,18 @@ async function startHarness(options: {
   catalogCommands?: readonly SurfaceCommandSummary[]
   /** Mouse PR4: advertise the mounted pane's Task Center capability. */
   taskCenterCapability?: boolean
+  /** The live viewer subject the surface's footer-model admission reads. */
+  viewerTarget?: () => {
+    readonly mode: 'one-shot' | 'continuable'
+    readonly access: 'interactive-direct-child' | 'readonly-one-shot' | 'readonly-nested'
+  } | undefined
+  /** Optional real ViewerRuntime + `/model` child target wiring. */
+  subagentModel?: {
+    readonly childModel: ModelSelectionDto
+    readonly parentSelection?: ModelSelectionDto
+    readonly directory?: readonly { readonly id: string; readonly name: string }[]
+    readonly select: (request: SubagentSelectModelRequest) => Promise<OperationResult<ModelSelectionDto>> | OperationResult<ModelSelectionDto>
+  }
 } = {}): Promise<Harness> {
   const vt = new VirtualTerminal(100, options.rows ?? 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
@@ -150,6 +175,13 @@ async function startHarness(options: {
   const catalogRows: { rows: readonly SurfaceCommandSummary[] } = { rows: options.catalogCommands ?? [] }
   const notices: string[] = []
   const tasksOpens: number[] = []
+  let viewerRuntime: ViewerRuntime<SessionPresentationEvent> | undefined
+  let childModel: ModelSelectionDto | undefined = options.subagentModel === undefined
+    ? undefined
+    : { ...options.subagentModel.childModel }
+  const selectRequests: SubagentSelectModelRequest[] = []
+  const selectionCalls = { parent: 0, child: 0 }
+  let refreshChildStatus: () => void = () => {}
   // Structural Host stand-ins: the llm + agentDefaultModel services the real
   // DirectModelCatalog reads (the /model handler's own read owner).
   const llm = {
@@ -197,8 +229,22 @@ async function startHarness(options: {
       void command.openModelPicker(entry)
     },
     modelPickerAvailable: () => command.modelPickerAvailable(),
+    ...(options.subagentModel !== undefined
+      ? { viewerTarget: () => viewerRuntime?.read() }
+      : options.viewerTarget === undefined ? {} : { viewerTarget: options.viewerTarget }),
   })
   // The real event routing minimum (the mount needs a current session).
+  const mainFolder = new TranscriptFolder()
+  const mainWindow = new TranscriptWindowController({ windowTurns: 20, stepTurns: 10 })
+  const mainStats = new StatsFolder()
+  const mainPresentation = {
+    folder: mainFolder,
+    stats: mainStats,
+    window: mainWindow,
+    previews: new Map(),
+    applyToolPreview: () => {},
+  }
+  const notExercised = (): never => { throw new Error('not exercised') }
   surface.attachEventRouting({
     isCleanedUp: () => false,
     isAttachedSession: () => true,
@@ -207,11 +253,13 @@ async function startHarness(options: {
     completionOwnerId: () => undefined,
     observeMainEvent: () => ({ refreshAgents: false }),
     appendOpeningViewerEvent: () => false,
-    main: () => { throw new Error('not exercised') },
-    viewedChildId: () => undefined,
-    viewedChild: () => { throw new Error('not exercised') },
-    mainFolder: () => { throw new Error('not exercised') },
-    viewedChildFolder: () => { throw new Error('not exercised') },
+    main: () => options.subagentModel === undefined ? notExercised() : mainPresentation,
+    viewedChildId: () => options.subagentModel === undefined ? undefined : viewerRuntime?.read()?.id,
+    viewedChild: () => options.subagentModel === undefined ? notExercised() : viewerRuntime!.presentation(),
+    mainFolder: () => options.subagentModel === undefined ? notExercised() : mainFolder,
+    viewedChildFolder: () => options.subagentModel === undefined
+      ? notExercised()
+      : viewerRuntime!.presentation().folder as TranscriptFolder,
     pendingSubjectId: () => undefined,
     pendingSnapshot: () => undefined,
     submissionEchoes: () => undefined,
@@ -278,6 +326,56 @@ async function startHarness(options: {
   } as never)
   const app = surface.app
   startedApps.add(app)
+  if (options.subagentModel !== undefined) {
+    refreshChildStatus = () => {
+      const viewed = viewerRuntime?.read()
+      if (viewed === undefined || childModel === undefined) return
+      const model = childModel
+      surface.commitStatus({
+        view: {
+          subject: {
+            kind: 'subagent',
+            id: viewed.id,
+            ...viewed.label === undefined ? {} : { label: viewed.label },
+            mode: viewed.mode,
+            activity: viewed.activity,
+          },
+        },
+        composition: {
+          model: {
+            provider: model.provider,
+            id: model.model,
+            displayName: model.model,
+            ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort },
+          },
+        },
+      }, {}, undefined)
+    }
+    const childView: ViewerChildSource<SessionPresentationEvent> = {
+      open: async target => ({
+        childSessionId: target.childSessionId,
+        parentSessionId: target.parentSessionId,
+        snapshot: { durableEvents: [], liveInputs: [], activity: 'inactive', cwd: '/tmp', revision: 1 },
+        rehydrate: async () => undefined,
+        loadOlder: async () => {},
+        currentActivity: () => 'inactive',
+        subscribe: () => ({ dispose() {} }),
+        release: () => {},
+      }),
+      childWriterSubject: () => undefined,
+    }
+    viewerRuntime = createViewerRuntime<SessionPresentationEvent>({
+      surface: surface as unknown as SurfaceRuntime<SessionPresentationEvent>,
+      isCleanedUp: () => false,
+      summaryKeys: toolSummaryKeys,
+      currentSessionId: () => 'sess-main',
+      liveParentSessionId: () => 'sess-main',
+      childView,
+      refreshStatus: () => refreshChildStatus(),
+      restoreMainTranscriptAnchor: () => {},
+      runDetached: (_label, task) => { void task().catch(() => {}) },
+    })
+  }
   // The real TaskRuntime feeds through the surface's own attachTasks.
   const roster: { rows: TaskBrowserJobInput[] } = { rows: [...(options.jobs ?? [{ id: 'j1', kind: 'bash', label: 'build the project', status: 'running', startedAt: 1_000 }])] }
   const subject = {} as SessionSubject
@@ -338,11 +436,31 @@ async function startHarness(options: {
           groups: [{
             id: 'deepseek',
             name: 'DeepSeek',
-            models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }],
+            models: (options.subagentModel?.directory ?? [{ id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' }])
+              .map(model => ({ id: model.id, name: model.name })),
           }],
           failures: [],
         }),
-        sessionSelection: () => undefined,
+        sessionSelection: () => {
+          selectionCalls.parent += 1
+          return options.subagentModel?.parentSelection
+        },
+        childSessionSelection: (childId: string) => {
+          selectionCalls.child += 1
+          return options.subagentModel !== undefined && childId === 'child-1' && childModel !== undefined
+            ? { ...childModel }
+            : undefined
+        },
+        selectSessionModel: async () => {
+          selectionCalls.parent += 1
+          return {
+            ownership: 'current' as const,
+            outcome: {
+              kind: 'committed' as const,
+              value: options.subagentModel?.parentSelection ?? { provider: 'deepseek', model: 'deepseek-v4-flash' },
+            },
+          }
+        },
         resolveCallConfig: async (config: { provider: string; model: string }) => config,
         discoverModels: async () => [],
         listConfigurableProviders: () => [],
@@ -383,7 +501,7 @@ async function startHarness(options: {
     get effectivePresetId() { return undefined },
     setModelSelectionPending: () => {},
     sessionBlank: () => undefined,
-    refreshStatus: () => {},
+    refreshStatus: () => { refreshChildStatus() },
     progressUpdatesState: { mode: 'milestones' }, responseStyleState: { style: 'default' }, gitAttributionState: { mode: 'off' },
     displayPreset: () => 'full' as const,
     setNotificationMode: () => {}, currentNotificationMode: () => 'unfocused', currentNotificationMethod: () => 'auto',
@@ -500,6 +618,26 @@ async function startHarness(options: {
       setPending: () => {},
     } as never,
     viewer: { enterView: async () => {} },
+    ...(options.subagentModel === undefined ? {} : {
+      viewedSubagent: () => {
+        const viewed = viewerRuntime?.read()
+        if (viewed === undefined) return undefined
+        return {
+          parentSessionId: viewed.parentSessionId,
+          childSessionId: viewed.id,
+          mode: viewed.mode,
+          access: viewed.access,
+          viewerGeneration: app.getViewerGeneration(),
+        }
+      },
+      selectSubagentModel: async (request: SubagentSelectModelRequest) => {
+        selectRequests.push(request)
+        const result = await options.subagentModel!.select(request)
+        if (result.outcome.kind === 'committed') childModel = result.outcome.value
+        refreshChildStatus()
+        return result
+      },
+    }),
     drafts: {
       images: undefined as never,
       files: { pin: () => {}, unpin: () => {}, clearUnpinned: () => {}, attach: () => {} } as never,
@@ -594,6 +732,10 @@ async function startHarness(options: {
     notices,
     tasksOpens,
     setCatalogCommands: (rows) => { catalogRows.rows = rows },
+    viewer: viewerRuntime,
+    selectRequests,
+    selectionCalls,
+    refreshChildStatus: () => refreshChildStatus(),
     dispose: () => {
       command.disposeCatalog()
       surface.dispose()
@@ -1355,6 +1497,145 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
     await waitFor(() => h.tasksOpens.length === admitted + 1, h.vt)
     assert.equal(h.tasksOpens.length, admitted + 1,
       'the admitted call runs the registered /tasks opener exactly once')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a continuable interactive child footer model click opens the picker; one-shot, nested, tasks and stale releases stay inert', async () => {
+  let target: {
+    readonly mode: 'one-shot' | 'continuable'
+    readonly access: 'interactive-direct-child' | 'readonly-one-shot' | 'readonly-nested'
+  } | undefined = { mode: 'continuable', access: 'interactive-direct-child' }
+  const h = await startHarness({ childSubject: true, viewerTarget: () => target })
+  try {
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(cell, `the viewed child model is painted in the footer:\n${screen(h.vt)}`)
+    const tasksHit = (h.app as unknown as {
+      footerPaintedProjection?: { hits: readonly { id: string }[] }
+    }).footerPaintedProjection?.hits.some(hit => hit.id === 'tasks')
+    assert.equal(tasksHit, false, 'a child viewer footer never publishes a tasks hit')
+
+    click(h.vt, cell.x, cell.row)
+    await waitFor(() => screen(h.vt).includes('Models'), h.vt)
+    assert.equal(h.modelOpens(), 1, 'the child footer model click entered the real child model command')
+    h.vt.sendInput('\x1b')
+    await waitFor(() => !screen(h.vt).includes('Models'), h.vt)
+
+    // A viewer switch between press and release retires the footer gesture.
+    press(h.vt, cell.x, cell.row)
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'other',
+      mode: 'continuable',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    release(h.vt, cell.x, cell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the stale release never opens the replacement child picker')
+
+    // One-shot and readonly-nested viewers keep the model footer inert.
+    target = { mode: 'one-shot', access: 'readonly-one-shot' }
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'other',
+      mode: 'one-shot',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    const oneShotCell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(oneShotCell)
+    click(h.vt, oneShotCell.x, oneShotCell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'a one-shot viewer model cell is inert')
+
+    target = { mode: 'continuable', access: 'readonly-nested' }
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'nested',
+      mode: 'continuable',
+      access: 'readonly-nested',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    const nestedCell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(nestedCell)
+    click(h.vt, nestedCell.x, nestedCell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'a readonly-nested viewer model cell is inert')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a real viewer footer /model click selects the child model, updates its footer/status, and leaves the parent untouched', async () => {
+  const selected: SubagentSelectModelRequest[] = []
+  const h = await startHarness({
+    jobs: [],
+    subagentModel: {
+      childModel: { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      parentSelection: { provider: 'deepseek', model: 'deepseek-v4-flash' },
+      directory: [
+        { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' },
+        { id: 'deepseek-v4-reasoner', name: 'DeepSeek V4 Reasoner' },
+      ],
+      select: (request) => {
+        selected.push(request)
+        return {
+          ownership: 'current',
+          outcome: { kind: 'committed', value: { provider: request.provider, model: request.model } },
+        }
+      },
+    },
+  })
+  try {
+    await h.viewer!.enterView('child-1', 'research', 'continuable', 'sess-main', 'inactive')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    await waitFor(() => screen(h.vt).includes('[deepseek/deepseek-v4-flash]'), h.vt)
+    const status = (): StatusSnapshot => (h.app as unknown as {
+      statusStore: { snapshot(): StatusSnapshot }
+    }).statusStore.snapshot()
+    assert.equal(status().view.subject.kind, 'subagent')
+    assert.equal(status().composition.model?.id, 'deepseek-v4-flash')
+
+    const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(cell, `the child footer model badge is painted:\n${screen(h.vt)}`)
+    click(h.vt, cell.x, cell.row)
+    await waitFor(() => screen(h.vt).includes('Models'), h.vt)
+    assert.equal(h.modelOpens(), 1, 'the footer click entered the real /model command')
+    await waitFor(() => screen(h.vt).includes('DeepSeek V4 Reasoner'), h.vt)
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await waitFor(() => screen(h.vt).includes('deepseek/deepseek-v4-reasoner'), h.vt)
+    assert.deepEqual(selected, [{
+      childSessionId: 'child-1',
+      provider: 'deepseek',
+      model: 'deepseek-v4-reasoner',
+    }])
+    assert.deepEqual(h.selectRequests, selected)
+    assert.equal(h.selectionCalls.parent, 0, 'the parent Session selection is never read or written')
+    assert.ok(h.selectionCalls.child > 0, 'the child projection hydrated the picker')
+    const subject = status().view.subject
+    assert.equal(subject.kind, 'subagent')
+    if (subject.kind === 'subagent') assert.equal(subject.id, 'child-1')
+    assert.equal(status().composition.model?.provider, 'deepseek')
+    assert.equal(status().composition.model?.id, 'deepseek-v4-reasoner')
+    assert.equal(screen(h.vt).includes('Models'), false, 'the picker closes after the committed child selection')
   } finally {
     h.dispose()
   }

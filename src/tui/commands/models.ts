@@ -62,6 +62,8 @@ type ModelCommandRunner = Pick<
   | 'withSessionTransition'
   | 'withWriter'
   | 'workspaceArchive'
+  | 'viewedSubagent'
+  | 'selectSubagentModel'
 >
 
 export interface ModelCommandDeps {
@@ -174,6 +176,14 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         }
         const models = runner.catalog.models
         if (!models.available()) return { kind: 'error', text: 'model service unavailable' }
+        const viewed = runner.viewedSubagent?.()
+        if (viewed !== undefined && (viewed.mode !== 'continuable' || viewed.access !== 'interactive-direct-child')) {
+          return { kind: 'error', text: 'Model selection is only available for continuable subagents' }
+        }
+        const selectSubagentModel = runner.selectSubagentModel
+        if (viewed !== undefined && selectSubagentModel === undefined) {
+          return { kind: 'error', text: 'model service unavailable for subagents' }
+        }
         // The picker belongs to the Session that opened it: capture BOTH the
         // generation and the identity before the catalog read, then bail
         // silently if either moved (v2 §0.2.5/§0.3.1) — never hydrate a picker
@@ -184,6 +194,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // never a bare session id re-resolved after an await.
         const liveScope = runner.captureLiveSessionScope()
         const ownerCurrent = (): boolean => runner.isSessionScopeCurrent(scope)
+          && (viewed === undefined
+            || (runner.viewedSubagent?.()?.childSessionId === viewed.childSessionId
+              && runner.viewedSubagent?.()?.viewerGeneration === viewed.viewerGeneration))
         /** Close the mounted presentation of THIS request (assigned right after
          *  the presenter opens it). A refusal that keeps the overlay covering the
          *  notice would hide the explanation; closing is presentation-only and
@@ -192,9 +205,54 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         /** Commit a selection (model, optional effort) and resolve with its
          *  semantic settlement so the picker stays truthful: a rejected write
          *  keeps the picker usable, a committed/indeterminate one dismisses. */
+        const applyViewedSubagent = async (
+          next: NonNullable<Parameters<TuiCommandRunner['setModelSelectionPending']>[0]>,
+        ): Promise<ModelApplyOutcome> => {
+          if (viewed === undefined || selectSubagentModel === undefined) return 'superseded'
+          const token = ++modelOperationToken
+          if (!ownerCurrent()) return 'superseded'
+          const childArchive = runner.workspaceArchive?.archiveState(viewed.childSessionId) ?? 'current'
+          const parentArchive = runner.workspaceArchive?.archiveState(viewed.parentSessionId) ?? 'current'
+          const blocking = childArchive !== 'current' ? childArchive : parentArchive
+          if (blocking !== 'current') {
+            presentation.notify(
+              blocking === 'archived' ? SESSION_ARCHIVED_NOTICE : SESSION_ARCHIVE_UNKNOWN_NOTICE,
+              'info',
+            )
+            runner.refreshStatus()
+            return 'cancelled'
+          }
+          const result = await selectSubagentModel({
+            childSessionId: viewed.childSessionId,
+            provider: next.provider,
+            model: next.model,
+            ...(next.reasoningEffort === undefined ? {} : { reasoningEffort: next.reasoningEffort }),
+          }, runner.signal)
+          if (token !== modelOperationToken) return 'superseded'
+          if (!ownerCurrent() || result.ownership === 'superseded') return 'superseded'
+          const outcome = result.outcome
+          if (outcome.kind === 'committed') {
+            notifyOutcome('model selection saved for subagent')
+            runner.refreshStatus()
+            return 'committed'
+          }
+          if (outcome.kind === 'rejected') {
+            presentation.notify(`model selection: ${outcome.error.message}`, 'error')
+            return 'rejected'
+          }
+          if (outcome.kind === 'indeterminate') {
+            presentation.notify(`model selection unconfirmed: ${outcome.error.message} — refresh or check child status`, 'error')
+            runner.refreshStatus()
+            return 'indeterminate'
+          }
+          if (outcome.kind === 'cancelled') return 'cancelled'
+          presentation.notify(`model selection unsupported: ${outcome.reason}`, 'error')
+          return 'rejected'
+        }
         const apply = async (
           next: NonNullable<Parameters<TuiCommandRunner['setModelSelectionPending']>[0]>,
         ): Promise<ModelApplyOutcome> => {
+          if (viewed !== undefined) return applyViewedSubagent(next)
           const liveSessionId = scope.sessionId
           if (liveSessionId === undefined || liveScope === undefined) return 'superseded'
           // This operation owns its footer pending marker and notices; a newer
@@ -290,7 +348,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // can never read or write another owner; the Team write is admitted
         // through the SAME Session writer barrier as the model write and never
         // rides on a model `apply()`.
-        const teamModePort = runner.teamMode
+        const teamModePort = viewed === undefined ? runner.teamMode : undefined
         const teamControl: ModelPickerTeamControl | undefined = teamModePort === undefined ? undefined : {
           read: () => {
             if (!runner.isSessionScopeCurrent(scope)) {
@@ -462,7 +520,9 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               if (picker.isDisposed()) return
               picker.setDirectory({
                 directory,
-                current: models.sessionSelection(sessionId),
+                current: viewed === undefined
+                  ? models.sessionSelection(sessionId)
+                  : models.childSessionSelection(viewed.childSessionId),
               })
             },
             onError: (error) => {

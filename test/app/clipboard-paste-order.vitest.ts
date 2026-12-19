@@ -52,6 +52,7 @@ function recordingComposer(initial = ''): RecordingComposer {
     notices,
     inserts,
     getDraft: () => text,
+    getAllLiveDrafts: () => (text === '' ? [] : [text]),
     setDraft: (next) => { text = next; caret = next.length },
     setEditorText: (next) => { text = next; caret = next.length },
     insertIntoEditor: (value) => {
@@ -130,7 +131,7 @@ function harness(options: {
     submission: {
       composerHoldActive: () => submitHold.active,
     } as unknown as ApplicationEventsDeps['submission'],
-    viewer: {} as ApplicationEventsDeps['viewer'],
+    viewer: { read: () => undefined } as unknown as ApplicationEventsDeps['viewer'],
     status: {} as ApplicationEventsDeps['status'],
     settings: {} as ApplicationEventsDeps['settings'],
     rewind: {} as ApplicationEventsDeps['rewind'],
@@ -139,7 +140,8 @@ function harness(options: {
     // this getter returns at trigger time with the one at commit time.
     surface: {
       get composer() { return seat.current },
-      app: seat.current,
+      app: { getViewerGeneration: () => 0 },
+      display: { getViewerGeneration: () => 0 },
       handleTerminalFocus: () => {},
       noteUserInput: () => {},
       openTasksBrowser: () => {},

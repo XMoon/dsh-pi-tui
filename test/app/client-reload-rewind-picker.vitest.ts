@@ -109,6 +109,7 @@ function setup(mode: TerminalMode): Harness {
     viewer: {}, status: {}, settings: {}, subagentDelivery: {},
     surface: {
       app,
+      display: { getViewerGeneration: () => 0 },
       get composer() { return { getDraft: () => draft.value } },
       handleTerminalFocus: () => {},
       noteUserInput: () => {},

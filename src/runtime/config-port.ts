@@ -652,6 +652,9 @@ export interface SubagentLimitsConfig {
 export interface SubagentModelSelection {
   readonly enabled: boolean
   readonly allowedModels: readonly SubagentAllowedModelRoute[]
+  /** Optional route used when a delegation omits route fields; independent
+   *  of whether explicit selection is enabled. Omitted = inherit parent. */
+  readonly defaultModel?: SubagentAllowedModelRoute
 }
 
 /** Official live Host model-selection preference, consulted on each delegation. */

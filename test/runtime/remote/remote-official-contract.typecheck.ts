@@ -22,7 +22,7 @@ import { RemoteModelCatalog, type RemoteLlmRemotes } from '../../../src/runtime/
 import { RemotePresetCatalog } from '../../../src/runtime/remote/preset-remote.ts'
 import { RemotePendingInputReader } from '../../../src/runtime/remote/pending-input-reader-remote.ts'
 import { RemoteHostCommandPort } from '../../../src/runtime/remote/host-command-remote.ts'
-import { RemoteSubagentPort } from '../../../src/runtime/remote/subagent-remote.ts'
+import { RemoteSubagentPort, type RemoteSubagentSource } from '../../../src/runtime/remote/subagent-remote.ts'
 import { RemoteTaskReader } from '../../../src/runtime/remote/task-read-remote.ts'
 import { RemotePresentationReader } from '../../../src/runtime/remote/presentation-read-remote.ts'
 import { RemoteSurfaceAuthorityReader } from '../../../src/runtime/remote/surface-authority-remote.ts'
@@ -109,8 +109,14 @@ function officialHostCommandPort(commands: ClientRemote['commands']): RemoteHost
   })
 }
 
-function officialSubagentPort(subagents: ClientRemote['subagents']): RemoteSubagentPort {
-  return new RemoteSubagentPort(subagents)
+function officialSubagentPort(
+  subagents: ClientRemote['subagents'],
+  generation: ConnectionGenerationState,
+): RemoteSubagentPort {
+  // The official generated namespace must assign directly, including the new
+  // `selectModelByUser` Remote method — no structural re-declaration or cast.
+  const source: RemoteSubagentSource = subagents
+  return new RemoteSubagentPort(source, undefined, generation)
 }
 
 function officialTaskReader(

@@ -632,7 +632,6 @@ export const VIEWER_BLOCKED_PARENT_ACTIONS: ReadonlySet<AppKeybindingId> = new S
   'app.editor.external',
   'app.todo.toggle',
   'app.transcript.toggleThinking',
-  'app.clipboard.pasteMedia',
   'app.tasks.open',
   // Interrupting the PARENT agent from inside a subagent viewer would
   // cancel the very session the child is part of — meaningless and

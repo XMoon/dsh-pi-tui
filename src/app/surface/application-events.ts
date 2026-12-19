@@ -38,7 +38,14 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { SessionArchivedAdmissionError } from '../session/archive-admission.ts'
 import type { DraftImageStore } from '../../client/media/image/draft-store.ts'
 import { checkImageLimits } from '../../client/media/image/intake.ts'
-import { draftHasAttachments, draftHasImages, pruneUnreferencedDraftAttachments } from '../../client/media/draft-attachments.ts'
+import {
+  consumeDraftAttachments,
+  draftHasAttachments,
+  draftHasImages,
+  pinDraftAttachments,
+  pruneUnreferencedDraftAttachments,
+} from '../../client/media/draft-attachments.ts'
+import { expandImagePlaceholders } from '../../client/media/image/placeholder.ts'
 import { clientTimeZone } from '../../client/time-zone.ts'
 import { resolveComposerDelivery } from '../../commands.ts'
 import { rewindCandidateOfLoadedWindow } from '../../domain/session/rewind.ts'
@@ -56,7 +63,7 @@ import {
 } from '../../tui-app.ts'
 import { viewerActionCapability } from './viewer-policy.ts'
 import { viewerCanonicalizeScope } from './viewer-submission.ts'
-import type { SubagentPromptOutcome, SubagentViewerSubmitRequest } from '../../runtime/subagent-port.ts'
+import type { SubagentPromptContentPart, SubagentPromptOutcome, SubagentViewerSubmitRequest } from '../../runtime/subagent-port.ts'
 import type { SessionForkOutcome } from '../session/runtime.ts'
 import type { SubmissionController } from '../submission/controller.ts'
 import type { PastedImageIntakeOwner } from './pasted-image-intake.ts'
@@ -100,6 +107,11 @@ export interface ApplicationEventsViewer {
 /** The mounted-surface capabilities the event adapter drives. */
 export interface ApplicationEventsSurface {
   readonly app: TuiApp
+  /** Renderer-neutral viewer-generation read (both mounted renderers own a
+   *  surface display seam; TSP has no `TuiApp`). */
+  readonly display: {
+    getViewerGeneration(): number
+  }
   /**
    * PR3-B B2-6: the renderer-neutral composer projection. The MAIN composer
    * draft lives here (on the PiTui branch it is the same live `TuiApp`; on the
@@ -504,6 +516,8 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       const composer = deps.surface.composer
       const generation = deps.lifecycle.generation()
       const sessionId = deps.lifecycle.currentSessionId()
+      const viewerGeneration = deps.surface.display.getViewerGeneration()
+      const viewingChildId = deps.viewer.read()?.id
       // The ownership generation is the AUTHORITY of this intent's currency;
       // the exact composer object pins the seat it may write. The session id is
       // a supplementary fence (never a substitute for the generation): a
@@ -512,6 +526,11 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         && deps.lifecycle.generation() === generation
         && deps.lifecycle.currentSessionId() === sessionId
         && deps.surface.composer === composer
+        && deps.surface.display.getViewerGeneration() === viewerGeneration
+        && deps.viewer.read()?.id === viewingChildId
+        && (viewingChildId === undefined
+          || (deps.viewer.read()?.mode === 'continuable'
+            && deps.viewer.read()?.access === 'interactive-direct-child'))
         // PR2/F2: a held Composer owns its document. The clipboard read is
         // asynchronous, so this is re-read at BOTH the trigger and the commit:
         // a gesture started before the hold and settling after it must not
@@ -538,7 +557,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         // Attach-time prune (review finding 2): placeholders deleted or
         // Ctrl+C-cleared since the last attach must not hold their bytes until
         // the store fills up. The draft comes from the LIVE composer seat.
-        pruneUnreferencedDraftAttachments(composer.getDraft(), deps.drafts.images, deps.drafts.files)
+        pruneUnreferencedDraftAttachments(composer.getAllLiveDrafts(), deps.drafts.images, deps.drafts.files)
         const limits = deps.imageLimits()
         if (limits !== undefined) {
           checkImageLimits(
@@ -766,9 +785,9 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         return
       }
       // The viewer editor's text becomes the prompt's content parts at the
-      // client boundary (text today; image parts join with the viewer's image
-      // intake). Resolve the Web composer policy against the CHILD's activity;
-      // the parent status is irrelevant while viewing.
+      // client boundary (text and staged image parts). Resolve the Web
+      // composer policy against the CHILD's activity; the parent status is
+      // irrelevant while viewing.
       const delivery = submit.gesture === 'explicit-queue'
         ? 'queue'
         : resolveComposerDelivery(
@@ -877,12 +896,26 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         })
         return
       }
+      const content: SubagentPromptContentPart[] = []
+      for (const segment of expandImagePlaceholders(submit.text, deps.drafts.images)) {
+        if (segment.type === 'text') {
+          if (segment.text !== '') content.push({ type: 'text', text: segment.text })
+        } else {
+          content.push({
+            type: 'image',
+            mediaType: segment.image.mediaType,
+            data: Buffer.from(segment.image.bytes).toString('base64'),
+            ...segment.image.name === undefined ? {} : { name: segment.image.name },
+          })
+        }
+      }
       const request: SubagentViewerSubmitRequest = {
         parentSessionId: submit.parentSessionId,
         childSessionId: submit.childSessionId,
         delivery,
-        content: [{ type: 'text', text: submit.text }],
+        content,
       }
+      const releasePin = pinDraftAttachments(submit.text, deps.drafts.images)
       // SB-3: the viewed child's own archive posture (and its real immediate
       // ancestor) gates this dispatch; an archived/unknown target keeps the
       // exact child draft and dispatches nothing. The rejection carries the
@@ -892,12 +925,16 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       const parentArchive = deps.archiveEligibility?.(submit.parentSessionId) ?? 'current'
       const blockingArchive = childArchive !== 'current' ? childArchive : parentArchive
       if (blockingArchive !== 'current') {
-        deps.viewer.settleSubmit(
-          request,
-          submit.text,
-          { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } },
-          viewerGeneration,
-        )
+        try {
+          deps.viewer.settleSubmit(
+            request,
+            submit.text,
+            { kind: 'rejected', reason: { kind: 'archived', reason: blockingArchive } },
+            viewerGeneration,
+          )
+        } finally {
+          releasePin()
+        }
         return
       }
       const promptViewerAbort = deps.viewer.followUpSignal()
@@ -934,19 +971,28 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         sessionId: () => deps.lifecycle.liveAgent()?.session.id,
         onResult: (outcome) => {
           try {
-            deps.viewer.settleSubmit(request, submit.text, outcome, viewerGeneration)
+            try {
+              deps.viewer.settleSubmit(request, submit.text, outcome, viewerGeneration)
+            } finally {
+              releasePin()
+            }
+            if (outcome.kind === 'ok') consumeDraftAttachments(submit.text, deps.drafts.images)
           } finally {
             endClientWrite()
           }
         },
         onError: (error) => {
           try {
-            deps.viewer.settleSubmit(
-              request,
-              submit.text,
-              { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
-              viewerGeneration,
-            )
+            try {
+              deps.viewer.settleSubmit(
+                request,
+                submit.text,
+                { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
+                viewerGeneration,
+              )
+            } finally {
+              releasePin()
+            }
           } finally {
             endClientWrite()
           }
@@ -956,12 +1002,16 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         // and only then release the local-write lease.
         onCancel: (error) => {
           try {
-            deps.viewer.settleSubmit(
-              request,
-              submit.text,
-              { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
-              viewerGeneration,
-            )
+            try {
+              deps.viewer.settleSubmit(
+                request,
+                submit.text,
+                { kind: 'rejected', reason: { kind: 'error', message: safeErrorMessage(error) } },
+                viewerGeneration,
+              )
+            } finally {
+              releasePin()
+            }
           } finally {
             endClientWrite()
           }

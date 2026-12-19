@@ -648,6 +648,7 @@ export function applyRunnerWithRuntime(
         openRegisteredModelQuick()
       },
       modelPickerAvailable: () => modelPickerAvailableOwner?.() ?? false,
+      viewerTarget: () => viewerRef?.read(),
       // TSP-7 PR-E: the LATE-BOUND narrow Permission UI seam (TSP only). A
       // click before the StatusRuntime assignment reaches the throwing
       // select placeholder; the catalog read returns empty until then.
@@ -2442,6 +2443,18 @@ export function applyRunnerWithRuntime(
               sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
       sessionBrowserStatus: () => override.sessionBrowserStatus,
       workspaceArchive: () => workspaceArchive,
+      viewedSubagent: () => {
+        const viewed = viewerRef?.read()
+        if (viewed === undefined) return undefined
+        return {
+          parentSessionId: viewed.parentSessionId,
+          childSessionId: viewed.id,
+          mode: viewed.mode,
+          access: viewed.access,
+          viewerGeneration: surface.app.getViewerGeneration(),
+        }
+      },
+      selectSubagentModel: (request, signal) => backend.subagent.selectModel(request, signal),
       sessionBrowserView: () => sessionBrowserView,
       sessionArchiveAction: () => sessionArchiveAction,
       archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),

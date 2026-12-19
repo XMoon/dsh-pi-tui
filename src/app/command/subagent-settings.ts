@@ -14,7 +14,7 @@ import type {
 import { isDeepStrictEqual } from 'node:util'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 
-export type SubagentSettingsField = 'maxDepth' | 'maxActiveSubagents' | 'enabled' | 'allowedModels'
+export type SubagentSettingsField = 'maxDepth' | 'maxActiveSubagents' | 'defaultModel' | 'enabled' | 'allowedModels'
 export type SubagentSectionStatus = {
   readonly kind: 'saving' | 'verified' | 'not-saved' | 'unverified' | 'outcome-unconfirmed'
   readonly text: string
@@ -44,6 +44,7 @@ export interface SubagentSettingsSnapshot {
   readonly capacityText: string
   readonly enabled?: boolean
   readonly allowedModels: readonly SubagentAllowedModelRoute[]
+  readonly defaultModel?: SubagentAllowedModelRoute
   readonly issues: Readonly<Partial<Record<SubagentSettingsField, string>>>
   readonly notice?: string
 }
@@ -65,6 +66,13 @@ interface SectionState<T extends object> {
 function sameRoutes(left: readonly SubagentAllowedModelRoute[], right: readonly SubagentAllowedModelRoute[]): boolean {
   return left.length === right.length && left.every((route, index) =>
     route.provider === right[index]!.provider && route.model === right[index]!.model)
+}
+function sameOptionalRoute(
+  left: SubagentAllowedModelRoute | undefined,
+  right: SubagentAllowedModelRoute | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return left.provider === right.provider && left.model === right.model
 }
 function patched<T>(field: FieldPatch<T> | undefined, effective: T, inherited: T): T {
   return field === undefined ? effective : field.kind === 'reset' ? inherited : field.value
@@ -114,6 +122,10 @@ export class SubagentSettingsController {
       depthText: this.candidateText('maxDepth'),
       capacityText: this.candidateText('maxActiveSubagents'),
       ...(selection.kind === 'ready' ? { enabled: patched(this.selection.patch.enabled, selection.effective.enabled, selection.inherited.enabled) } : {}),
+      ...(selection.kind === 'ready' ? (() => {
+        const defaultModel = patched(this.selection.patch.defaultModel, selection.effective.defaultModel, selection.inherited.defaultModel)
+        return defaultModel === undefined ? {} : { defaultModel }
+      })() : {}),
       allowedModels: selection.kind === 'ready'
         ? patched(this.selection.patch.allowedModels, selection.effective.allowedModels, selection.inherited.allowedModels)
         : [],
@@ -184,6 +196,24 @@ export class SubagentSettingsController {
     const patch = { ...this.selection.patch }
     if (value === source.effective.enabled) delete patch.enabled
     else patch.enabled = { kind: 'set', value }
+    this.selection.patch = patch
+    this.selection.status = undefined
+    this.validate()
+    this.changed()
+  }
+
+  setDefaultModel(route: SubagentAllowedModelRoute | undefined): void {
+    if (!this.mayEdit('defaultModel')) return
+    const source = this.selection.source as Ready<SubagentModelSelection>
+    const patch = { ...this.selection.patch }
+    if (route === undefined) {
+      if (source.effective.defaultModel === undefined) delete patch.defaultModel
+      else patch.defaultModel = { kind: 'reset' }
+    } else if (sameOptionalRoute(route, source.effective.defaultModel)) {
+      delete patch.defaultModel
+    } else {
+      patch.defaultModel = { kind: 'set', value: { provider: route.provider, model: route.model } }
+    }
     this.selection.patch = patch
     this.selection.status = undefined
     this.validate()
@@ -333,6 +363,13 @@ export class SubagentSettingsController {
         seen.add(key)
       }
       if (enabled && routes.length === 0) issues.allowedModels = 'Select at least one allowed route before enabling model selection.'
+      const stagedDefault = this.selection.patch.defaultModel
+      if (stagedDefault !== undefined && stagedDefault.kind === 'set'
+        && (stagedDefault.value === undefined
+          || stagedDefault.value.provider === ''
+          || stagedDefault.value.model === '')) {
+        issues.defaultModel = 'Choose a non-empty provider/model route.'
+      }
     }
     this.issues = issues
     return Object.keys(issues).length === 0

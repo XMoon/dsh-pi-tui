@@ -77,6 +77,8 @@ function makeHarness(options: {
   effectiveSelection?: (sessionId: string) => { provider: string; model: string; reasoningEffort?: string } | undefined
   /** Display-only exact-model provider-default effort. */
   displayEffort?: (selection: { provider: string; model: string; reasoningEffort?: string }) => string | undefined
+  /** The parent Session in-flight model marker (must never leak to a child). */
+  marker?: () => { readonly selection: { provider: string; model: string; reasoningEffort?: string }; readonly status: 'pending' | 'unresolved' } | undefined
   /** The Welcome card sink, read through the same StatusRuntime derivation. */
   welcome?: (card: { model?: string; sessionId: string; preset?: string }) => void
 } = {}): {
@@ -126,7 +128,7 @@ function makeHarness(options: {
       ...options.effectiveSelection === undefined ? {} : { effectiveSelection: options.effectiveSelection },
       ...options.displayEffort === undefined ? {} : { displayEffort: options.displayEffort },
       defaultSelection: options.defaultSelection ?? (() => undefined),
-      marker: () => undefined,
+      marker: options.marker ?? (() => undefined),
       preset: () => undefined,
     },
     host: () => ({
@@ -884,4 +886,40 @@ test('R10 A6: the real TuiApp legacy merge + Extension + Footer clear an old bra
   assert.deepEqual(store.snapshot().view, { subject: { kind: 'main' } })
   assert.equal(store.snapshot().workspace.branch, undefined)
   assert.equal(extensionHost.state().session.branch, undefined)
+})
+
+test('child composition applies display-only effort without borrowing the parent model', () => {
+  const h = makeHarness({
+    displayEffort: selection => selection.provider === 'deepseek' && selection.model === 'child-model' ? 'medium' : undefined,
+    marker: () => ({ selection: { provider: 'parent', model: 'parent-model' }, status: 'pending' }),
+  })
+  h.setStatus('main', { sessionId: 'main', model: { provider: 'parent', model: 'parent-model', reasoningEffort: 'high' } })
+  h.setStatus('child-a', { sessionId: 'child-a', model: { provider: 'deepseek', model: 'child-model' } })
+  h.setChild(childRead('child-a', 'research'))
+  h.runtime.refresh()
+  let commit = h.commits.at(-1)!
+  assert.deepEqual(commit.patch.composition?.model, {
+    provider: 'deepseek', id: 'child-model', displayName: 'child-model', reasoningEffort: 'medium',
+  })
+  let footer = plain(footerComposer.render({
+    snapshot: h.store.snapshot(),
+    layout: { schemaVersion: 1, rows: [{ left: [{ id: 'model' }], right: [] }] },
+    width: 120,
+    context: { taskBrowserAvailable: true, extensionFooterText: '' },
+  }))
+  assert.match(footer, /@medium/u, 'the footer paints the child display-only effort')
+  assert.doesNotMatch(footer, /\(selecting…\)|parent\/parent-model/u,
+    'the parent ModelSelectionOwner marker never leaks into the child footer')
+
+  h.setStatus('child-a', { sessionId: 'child-a', model: { provider: 'deepseek', model: 'child-model', reasoningEffort: 'high' } })
+  h.runtime.refresh()
+  commit = h.commits.at(-1)!
+  assert.equal(commit.patch.composition?.model?.reasoningEffort, 'high',
+    'an explicit child effort outranks the provider default')
+
+  h.setStatus('child-a', { sessionId: 'child-a' })
+  h.runtime.refresh()
+  commit = h.commits.at(-1)!
+  assert.equal(commit.patch.composition?.model, undefined,
+    'an absent child model stays absent even when a displayEffort function exists')
 })

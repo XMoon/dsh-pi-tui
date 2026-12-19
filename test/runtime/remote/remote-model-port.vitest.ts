@@ -848,3 +848,25 @@ test('session/writer-held is a proven pre-commit model rejection with actionable
   assert.equal(result.outcome.kind === 'rejected' && 'value' in result.outcome, false)
   assert.equal(harness.calls.selections.length, 1, 'no automatic retry')
 })
+
+test('childSessionSelection reads only the child modelSelection projection and never falls back to the global default', async () => {
+  const harness = modelHarness()
+  await harness.catalog.loadDirectory()
+  harness.setBinding('child-a', true)
+  harness.setProjection({ next: null, lastUsed: null })
+  assert.deepEqual(harness.catalog.sessionSelection('session-a'), { provider: 'p', model: 'm-default' },
+    'an ordinary empty Session may read the current Host default')
+  assert.equal(harness.catalog.childSessionSelection('child-a'), undefined,
+    'an empty child projection is unknown, never the global default')
+
+  harness.setProjection({ next: null, lastUsed: { provider: 'child-provider', model: 'child-model', reasoningEffort: 'high' } })
+  assert.deepEqual(harness.catalog.childSessionSelection('child-a'), {
+    provider: 'child-provider', model: 'child-model', reasoningEffort: 'high',
+  })
+  assert.equal(harness.catalog.childSessionSelection('missing-child'), undefined)
+  harness.setProjection({ next: null })
+  assert.equal(harness.catalog.childSessionSelection('child-a'), undefined, 'a malformed face stays unknown')
+  harness.generation.set(undefined)
+  assert.equal(harness.catalog.childSessionSelection('child-a'), undefined,
+    'a disconnected generation hides the child projection')
+})

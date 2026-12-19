@@ -96,6 +96,7 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
         loadDirectory: async () => ({ default: { provider: '', model: '' }, routableProviders: [], groups: [], failures: [] }),
         defaultSelection: () => undefined,
         sessionSelection: () => undefined,
+        childSessionSelection: () => undefined,
         selectSessionModel: async () => ({ ownership: 'current' as const, outcome: { kind: 'committed' as const, value: { provider: '', model: '' } } }),
         discoverModels: async () => [],
         listConfigurableProviders: () => [],

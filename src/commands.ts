@@ -318,6 +318,20 @@ export interface TuiCommandRunner {  ctx: Context
    *  its snapshot; the writer/answer admission reads it as the ONE local
    *  archive fact. Never a second registry or a Host write. */
   readonly workspaceArchive?: import('./app/session/workspace-archive-observation.ts').WorkspaceArchiveObservation
+  /** The CURRENTLY viewed subagent child, read live for `/model` target
+   *  resolution. Absent on compositions without a subagent viewer. */
+  readonly viewedSubagent?: () => {
+    readonly parentSessionId: string
+    readonly childSessionId: string
+    readonly mode: 'continuable' | 'one-shot' | 'unknown'
+    readonly access: import('./domain/task/browser.ts').ViewerAccess
+    readonly viewerGeneration: number
+  } | undefined
+  /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
+  selectSubagentModel?(
+    request: import('./runtime/subagent-port.ts').SubagentSelectModelRequest,
+    signal?: AbortSignal,
+  ): Promise<import('./runtime/write-outcome.ts').OperationResult<import('./runtime/catalog-port.ts').ModelSelectionDto>>
   /** The Client-local Session Browser view preference (archive filter). */
   readonly sessionBrowserView?: import('./app/command/session-browser-view-owner.ts').SessionBrowserViewOwner
   /** The ONE archive/unarchive action owner (SB-3). It captures the painted

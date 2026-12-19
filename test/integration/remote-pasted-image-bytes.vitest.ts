@@ -41,6 +41,7 @@ function pngBytes(width = 64, height = 48): Uint8Array {
 class Composer implements SubmissionComposerPort {
   text = ''
   getDraft(): string { return this.text }
+  getAllLiveDrafts(): readonly string[] { return this.text === '' ? [] : [this.text] }
   setDraft(text: string): void { this.text = text }
   setEditorText(text: string): void { this.text = text }
   insertIntoEditor(text: string): void { this.text += text }

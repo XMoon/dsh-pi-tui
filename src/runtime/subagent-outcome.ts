@@ -7,8 +7,9 @@
  * @module @xmoon76/dsh-pi-tui/runtime/subagent-outcome
  */
 
-import { isRemoteBusinessRefusalCode } from './write-outcome.ts'
+import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from './write-outcome.ts'
 import type { SubagentPromptReject } from './subagent-port.ts'
+import type { RemoteWriteFailure } from './remote/write-failure.ts'
 
 /** A failed viewer prompt: a PROVEN refusal vs an ambiguous post-dispatch
  * outcome that may already have committed. */
@@ -54,6 +55,30 @@ export function classifySubagentPromptError(error: unknown): SubagentPromptRejec
   if (code === 'subagent/delivery-unavailable'
     || code === 'subagent/projections-unavailable') return { kind: 'unavailable' }
   return { kind: 'error', message: safeSubagentErrorMessage(error) }
+}
+
+/**
+ * Classify one failed `subagents.selectModelByUser` call. Only the exact
+ * proven pre-commit refusal codes are `rejected`; every other post-dispatch
+ * failure — including `subagent/model-selection-unconfirmed`, cancellation,
+ * internal, transport throws and unknown codes — stays `indeterminate`.
+ */
+export function classifySubagentSelectModelFailure(error: unknown): RemoteWriteFailure {
+  const code = remoteErrorCode(error)
+  const message = safeSubagentErrorMessage(error)
+  if (code !== undefined
+    && (code === 'gateway/bad-request'
+      || code === 'subagent/not-resumable'
+      || code === 'subagent/unauthorized'
+      || code === 'subagent/model-unavailable'
+      || code === 'subagent/model-selection-unavailable'
+      || GATEWAY_PRE_INVOCATION_CODES.has(code))) {
+    return { kind: 'rejected', error: { code, message } }
+  }
+  return {
+    kind: 'indeterminate',
+    error: { code: code ?? 'subagent/model-selection-indeterminate', message },
+  }
 }
 
 /** The stable failure code of a structural official failure, if any. */

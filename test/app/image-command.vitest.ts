@@ -400,6 +400,7 @@ function mountedComposer(initial = ''): SubmissionComposerPort & {
   return {
     notices,
     getDraft: () => text,
+    getAllLiveDrafts: () => (text === '' ? [] : [text]),
     setDraft: (next) => { text = next; caret = next.length },
     setEditorText: (next) => { text = next; caret = next.length },
     insertIntoEditor: (value) => {

@@ -310,16 +310,22 @@ type DisplaySessionStatus = import('../../runtime/session-reader-port.ts').Sessi
  *  own model/preset ONLY. An absent child fact stays ABSENT — never the
  *  parent's model, never the sessionless default and never the child Agent's
  *  options (M3-5 PR1 §9.4). */
-function childCompositionStatus(status: DisplaySessionStatus | undefined): CompositionStatus {
+function childCompositionStatus(
+  status: DisplaySessionStatus | undefined,
+  displayEffort?: (selection: ModelSelectionValue) => string | undefined,
+): CompositionStatus {
   if (status === undefined) return {}
   const model = status.model
+  const effort = model === undefined
+    ? undefined
+    : model.reasoningEffort ?? displayEffort?.(model)
   return {
     ...model === undefined ? {} : {
       model: {
         provider: model.provider,
         id: model.model,
         displayName: model.model,
-        ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort },
+        ...effort === undefined ? {} : { reasoningEffort: effort },
       },
     },
     ...status.preset === undefined ? {} : { agentPreset: { id: status.preset, label: status.preset } },
@@ -773,7 +779,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     const current = deps.surface.status.snapshot()
     const composition = viewed === undefined
       ? deriveCompositionStatus()
-      : childCompositionStatus(childStatus)
+      : childCompositionStatus(childStatus, deps.model.displayEffort)
     // The access section (permission preset / sandbox mode / approval
     // override) is derived from the in-process Host services, which are the
     // LIVE-AGENT subject's facts. On the Remote branch (no live Agent) the

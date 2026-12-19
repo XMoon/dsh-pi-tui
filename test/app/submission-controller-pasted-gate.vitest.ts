@@ -28,6 +28,7 @@ class Composer implements SubmissionComposerPort {
   text = ''
   readonly notices: { readonly message: string; readonly kind: string }[] = []
   getDraft(): string { return this.text }
+  getAllLiveDrafts(): readonly string[] { return this.text === '' ? [] : [this.text] }
   setDraft(text: string): void { this.text = text }
   setEditorText(text: string): void { this.text = text }
   insertIntoEditor(text: string): void { this.text += text }
@@ -174,6 +175,7 @@ class AttemptComposer implements SubmissionComposerPort {
   held = false
   readonly notices: { readonly message: string; readonly kind: string }[] = []
   getDraft(): string { return this.text }
+  getAllLiveDrafts(): readonly string[] { return this.text === '' ? [] : [this.text] }
   setDraft(text: string): void { if (!this.held) this.text = text }
   setEditorText(text: string): void { if (!this.held) this.text = text }
   insertIntoEditor(text: string): void { if (!this.held) this.text += text }
@@ -867,6 +869,7 @@ test('PR2/F4: the public steer-draft action shares the composer admission', asyn
       submission: controller,
       surface: {
         app: { getDraft: () => composer.getDraft() },
+        display: { getViewerGeneration: () => 0 },
         composer,
       },
       viewer: { isViewing: () => false },

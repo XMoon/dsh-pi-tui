@@ -138,7 +138,7 @@ export function createPastedImageIntakeOwner(deps: PastedImageIntakeDeps): Paste
    */
   const commit = (entry: PendingPaste, resolved: ImageFileIntake): void => {
     const composer = entry.composer
-    pruneUnreferencedDraftAttachments(composer.getDraft(), deps.drafts.images, deps.drafts.files)
+    pruneUnreferencedDraftAttachments(composer.getAllLiveDrafts(), deps.drafts.images, deps.drafts.files)
     const staged = deps.drafts.images.add({
       bytes: resolved.bytes,
       mediaType: resolved.mediaType,
