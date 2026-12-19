@@ -201,6 +201,22 @@ test('ungrouped fuzzy results put exact substrings first and order fuzzy matches
     `exact hits keep input order ahead of fuzzy hits; fuzzy hits sort by score:\n${rows.join('\n')}`)
 })
 
+test('ungrouped multi-token substring hits rank ahead of rows needing fuzzy fallback', () => {
+  const items = [
+    { value: 'fuzzy', label: 'd-s-h tool' },
+    { value: 'substring', label: 'dsh', description: 'my tool' },
+  ]
+  const picker = new SearchablePicker(items, 10, testTheme, {}, { enableSearch: true })
+  picker.setFilter('dsh tool')
+  const rows = picker.render(80).map(plainRow)
+  const substringRow = rows.findIndex(row => row.includes('my tool'))
+  const fuzzyRow = rows.findIndex(row => row.includes('d-s-h tool'))
+  assert.ok(substringRow >= 0 && fuzzyRow >= 0, `both rows match:\n${rows.join('\n')}`)
+  assert.ok(substringRow < fuzzyRow, `all-substring tokens must outrank a fuzzy fallback:\n${rows.join('\n')}`)
+  picker.handleInput('\r')
+  assert.equal(picker.getSelectedItem()?.value, 'substring', 'the best row is the default selection')
+})
+
 test('grouped fuzzy filtering preserves original group order and never repeats a group header', () => {
   const items = [
     { value: 'a', label: 'a-l-p-h-a', group: 'Group A' },
@@ -221,6 +237,21 @@ test('grouped fuzzy filtering preserves original group order and never repeats a
   assert.equal(rows.filter(row => row.includes('Group A')).length, 1, 'Group A header appears once')
   assert.equal(rows.filter(row => row.includes('Group B')).length, 1, 'Group B header appears once')
   assert.ok(!rows.some(row => row.includes('Group C')), 'a group with no matching row paints no header')
+})
+
+test('description fields support fuzzy fallback and a badge row keeps its description column', () => {
+  const picker = new SearchablePicker([
+    { value: 'a', label: 'Alpha', description: '/host/alpha', badge: '[current]' },
+    { value: 'b', label: 'Beta', description: '/host/beta' },
+  ], 5, testTheme, {}, { enableSearch: true })
+  const rows = picker.render(100).map(plainRow)
+  const alpha = rows.find(row => row.includes('Alpha'))
+  assert.ok(alpha?.includes('[current]') && alpha.includes('/host/alpha'),
+    `the trailing badge never hides the description column:\n${rows.join('\n')}`)
+  picker.setFilter('hbt')
+  const filtered = picker.render(100).map(plainRow).join('\n')
+  assert.ok(filtered.includes('Beta') && !filtered.includes('Alpha'),
+    `the workspace path supports a subsequence query:\n${filtered}`)
 })
 
 test('empty or whitespace queries restore all rows while preserveSelection keeps a surviving fuzzy selection', () => {

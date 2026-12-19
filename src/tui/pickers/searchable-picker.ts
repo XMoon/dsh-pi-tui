@@ -28,6 +28,9 @@ import { color } from '../theme/runtime.ts'
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32
 const PRIMARY_COLUMN_GAP = 2
 const MIN_DESCRIPTION_WIDTH = 10
+/** A token matched as a substring by any searchable field outranks every
+ *  fuzzy-subsequence fallback for the same token. */
+const SUBSTRING_TOKEN_SCORE = -1_000_000
 
 /** One whole SGR sequence or one character, for the escape-aware badge trim:
  *  the trim may only land BETWEEN tokens, so it can never cut inside an
@@ -158,6 +161,15 @@ export interface SearchablePickerItem {
    * and additive: a row without aliases searches exactly as before.
    */
   searchText?: string
+  /**
+   * Optional explicit fields for the fuzzy-subsequence fallback. When
+   * omitted, each searchable field is matched separately (never across field
+   * boundaries): value, label, description, group, groupKey, searchText.
+   * Callers whose description/searchText contains long prose can narrow fuzzy
+   * matching to their structured identity fields while keeping substring
+   * search over every field unchanged.
+   */
+  fuzzyFields?: readonly string[]
 }
 
 /** The upstream SelectList palette plus the Host group-header style. */
@@ -186,7 +198,7 @@ export interface SearchablePickerOptions {
    * case-insensitive substring over value, label, description, the group
    * label/`groupKey`, and any `searchText` aliases. A token that is not a
    * substring of that text falls back to fuzzy subsequence matching over the
-   * concise identity fields (value, label, group, groupKey).
+   * row's fuzzy fields, matched one field at a time.
    */
   enableSearch?: boolean
   /**
@@ -897,7 +909,10 @@ export class SearchablePicker implements Component, Focusable {
         let score = 0
         let matchesAll = true
         for (const token of tokens) {
-          if (searchable.includes(token.toLowerCase())) continue
+          if (searchable.includes(token.toLowerCase())) {
+            score += SUBSTRING_TOKEN_SCORE
+            continue
+          }
           let bestScore: number | undefined
           for (const field of fuzzyFields) {
             const result = fuzzyMatch(token, field)
@@ -942,10 +957,14 @@ export class SearchablePicker implements Component, Focusable {
 
   private buildFuzzyTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, readonly string[]> {
     return new Map(items.map(item => [item, [
-      item.value,
-      item.label,
-      item.group ?? '',
-      item.groupKey ?? '',
+      ...(item.fuzzyFields ?? [
+        item.value,
+        item.label,
+        item.description ?? '',
+        item.group ?? '',
+        item.groupKey ?? '',
+        item.searchText ?? '',
+      ]),
     ].map(field => field.toLowerCase())]))
   }
 
@@ -990,32 +1009,37 @@ export class SearchablePicker implements Component, Focusable {
     const prefix = isSelected ? this.theme.selectedPrefix('> ') : '  '
     const prefixWidth = visibleWidth(prefix)
 
-    // selected-below (command-palette detail) and any row carrying a badge
-    // render a single primary line; the description column below is skipped
-    // (selected-below shows it on its own row; a badge row has no column).
-    if (this.descriptionMode === 'selected-below' || item.badge !== undefined) {
+    // selected-below (command-palette detail) renders the selected detail on
+    // its own row; the column layout can pair a trailing badge with the
+    // description column instead of hiding the row's description.
+    if (this.descriptionMode === 'selected-below') {
       return this.renderPrimaryLine(item, prefix, prefixWidth, width, isSelected)
     }
 
     if (descriptionSingleLine && width > 40) {
       const effectivePrimaryColumnWidth = Math.max(1, Math.min(primaryColumnWidth, width - prefixWidth - 4))
       const maxPrimaryWidth = Math.max(1, effectivePrimaryColumnWidth - PRIMARY_COLUMN_GAP)
-      const truncatedValue = this.truncatePrimary(item, isSelected, maxPrimaryWidth, effectivePrimaryColumnWidth)
-      const truncatedValueWidth = visibleWidth(truncatedValue)
-      const spacing = ' '.repeat(Math.max(1, effectivePrimaryColumnWidth - truncatedValueWidth))
-      const descriptionStart = prefixWidth + truncatedValueWidth + spacing.length
+      const badge = item.badge === undefined ? '' : normalizeToSingleLine(item.badge)
+      const badgeTail = badge === '' ? '' : `  ${badge}`
+      const labelBudget = badgeTail === '' ? maxPrimaryWidth : Math.max(1, maxPrimaryWidth - visibleWidth(badgeTail))
+      const truncatedValue = this.truncatePrimary(item, isSelected, labelBudget, effectivePrimaryColumnWidth)
+      const plainPrimary = `${truncatedValue}${badgeTail}`
+      const primaryWidth = visibleWidth(plainPrimary)
+      const spacing = ' '.repeat(Math.max(1, effectivePrimaryColumnWidth - primaryWidth))
+      const descriptionStart = prefixWidth + primaryWidth + spacing.length
       const remainingWidth = width - descriptionStart - 2 // -2 for safety
 
       if (remainingWidth > MIN_DESCRIPTION_WIDTH) {
         const truncatedDesc = truncateToWidth(descriptionSingleLine, remainingWidth, '')
         if (isSelected) {
-          return this.theme.selectedText(`${prefix}${truncatedValue}${spacing}${truncatedDesc}`)
+          return this.theme.selectedText(`${prefix}${plainPrimary}${spacing}${truncatedDesc}`)
         }
 
-        const descText = this.theme.description(spacing + truncatedDesc)
+        const descText = this.theme.description(`${badgeTail}${spacing}${truncatedDesc}`)
         return prefix + truncatedValue + descText
       }
     }
+    if (item.badge !== undefined) return this.renderPrimaryLine(item, prefix, prefixWidth, width, isSelected)
 
     const maxWidth = width - prefixWidth - 2
     const truncatedValue = this.truncatePrimary(item, isSelected, maxWidth, maxWidth)

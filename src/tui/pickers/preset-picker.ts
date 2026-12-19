@@ -421,6 +421,8 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
         ...(badgeParts === undefined ? {} : { badgeParts }),
         // Complete `name id description` — never a truncated label.
         searchText: `${row.name} ${row.id} ${row.description ?? ''}`,
+        // Descriptions are prose; fuzzy matching stays on the preset identity.
+        fuzzyFields: [row.name, row.id],
       }
     })
   }

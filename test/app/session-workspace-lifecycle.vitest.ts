@@ -1261,10 +1261,20 @@ test('/new <query> opens the workspace search picker, creates in the chosen work
     await h.runCommand('new', 'host')
     await waitUntil(() => h.view().includes('New session — choose workspace'), 'the picker reopens for both host workspaces')
     const badgeView = h.view()
-    assert.ok(badgeView.includes('Alpha') && badgeView.includes('[current]'),
-      `the current workspace row paints its [current] badge:\n${badgeView}`)
+    const alphaRow = badgeView.split('\n').find(line => line.includes('Alpha')) ?? ''
+    assert.ok(alphaRow.includes('[current]') && alphaRow.includes('/host/alpha'),
+      `the current workspace row paints both its [current] badge and path:\n${badgeView}`)
     h.vt.sendInput('\x1b')
     await waitUntil(() => !h.view().includes('New session — choose workspace'), 'Esc closes the unfiltered picker')
+
+    await h.runCommand('new', 'hbt')
+    await waitUntil(() => h.view().includes('New session — choose workspace'), 'the picker reopens for a path subsequence query')
+    const pathView = h.view()
+    assert.ok(pathView.includes('Beta') && !pathView.includes('Alpha'),
+      `the workspace path matches a subsequence query:\n${pathView}`)
+    h.vt.sendInput('\x1b')
+    await waitUntil(() => !h.view().includes('New session — choose workspace'), 'Esc closes the path-filtered picker')
+    assert.equal(creates.length, createsBeforeCancel, 'path-filtered cancel still creates no session')
   } finally {
     h.close()
   }
