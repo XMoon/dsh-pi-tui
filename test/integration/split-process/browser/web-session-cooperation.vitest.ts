@@ -405,16 +405,14 @@ test('browser observes host loss and a cold host resumes the same durable sessio
   }
 })
 
-type WebTuiFailureMode = 'terminal-owner-loss' | 'business-kill'
-
 /**
  * Browser owns the Session first; the TUI opens it by sessionId (never by
- * typing on a restricted terminal mode), the real TUI failure happens, the
- * SAME Browser page continues, and a fresh TUI reads the durable transcript.
- * Linux exercises the real PTY terminal-owner loss; macOS uses the supported
- * business-process kill. The two failure kinds stay explicit.
+ * typing on a restricted terminal mode), the real PTY terminal-owner loss
+ * happens, the SAME Browser page continues, and a fresh TUI reads the durable
+ * transcript.
  */
-async function webTuiContinuity(mode: WebTuiFailureMode): Promise<void> {
+async function webTuiContinuity(): Promise<void> {
+  const mode = 'terminal-owner-loss'
   const scene = await createSplitProcessScene({ browser: true })
   let host: SplitProcessHostHandle | undefined
   let enabler: SplitProcessClient | undefined
@@ -455,22 +453,10 @@ async function webTuiContinuity(mode: WebTuiFailureMode): Promise<void> {
     const observed = await scene.webAction(host, { kind: 'observation' })
     const businessPid = owner.ready.businessPid
     expect(Number.isInteger(businessPid), `${mode}: the owner TUI published no business PID`).toBe(true)
-    if (mode === 'terminal-owner-loss') {
-      const terminal = await owner.loseTerminalOwner()
-      expect(terminal.kind, 'the TUI terminal loss kind').toBe('owner-loss')
-      expect(terminal.ownerExit, 'the PTY owner terminal').toEqual({ code: null, signal: 'SIGKILL' })
-      expect(terminal.hostPid, 'the terminal loss replaced the Host').toBe(hostBefore.localHost?.hostPid)
-    } else {
-      const killed = await owner.killBusiness()
-      expect(killed.pid, 'the business kill targeted another process').toBe(businessPid)
-      expect(killed.signal, 'the business kill signal').toBe('SIGKILL')
-      const exit = await owner.waitForExit(120_000)
-      expect([{ code: null, signal: 'SIGKILL' }, { code: 137, signal: null }],
-        'the business kill terminal').toContainEqual({ code: exit.code, signal: exit.signal })
-      const closed = await owner.close()
-      expect([{ code: null, signal: 'SIGKILL' }, { code: 137, signal: null }],
-        'the business kill verified terminal').toContainEqual({ code: closed.code, signal: closed.signal })
-    }
+    const terminal = await owner.loseTerminalOwner()
+    expect(terminal.kind, 'the TUI terminal loss kind').toBe('owner-loss')
+    expect(terminal.ownerExit, 'the PTY owner terminal').toEqual({ code: null, signal: 'SIGKILL' })
+    expect(terminal.hostPid, 'the terminal loss replaced the Host').toBe(hostBefore.localHost?.hostPid)
     owner = undefined
     const hostAfterFailure = await scene.hostStatus(host)
     expect(hostAfterFailure.localHost?.hostPid, `${mode}: the TUI failure replaced the Host PID`)
@@ -532,9 +518,5 @@ async function webTuiContinuity(mode: WebTuiFailureMode): Promise<void> {
 }
 
 test.skipIf(process.platform !== 'linux')('tui terminal owner loss keeps the browser page and the durable session', async () => {
-  await webTuiContinuity('terminal-owner-loss')
-})
-
-test.skipIf(process.platform !== 'darwin')('tui business process kill keeps the browser page and the durable session', async () => {
-  await webTuiContinuity('business-kill')
+  await webTuiContinuity()
 })

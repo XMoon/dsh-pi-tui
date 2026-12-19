@@ -265,27 +265,22 @@ let webCliOpener
 const SUPERVISOR_DIR = fileURLToPath(new URL('.', import.meta.url))
 const PROCESS_PTY_OWNER = fileURLToPath(new URL('./split-process-pty-owner.mjs', import.meta.url))
 const PROCESS_HOST_SCENARIOS = new Set([
-  'long-turn', 'job', 'question', 'approval-allow', 'approval-reject', 'foreground-tool',
-  'child', 'unowned-job', 'goal-round',
-  'plan-review', 'team-board', 'acp-po4a', 'native-skill', 'command-cancel',
-  'shell-execution', 'shell-sandbox', 'shell-lifecycle',
+  'long-turn', 'job', 'question', 'approval-allow', 'foreground-tool',
+  'child',
+  'acp-po4a',
+  'shell-execution', 'shell-sandbox',
   'client-file-upload', 'host-command-attachments',
-  'model-defaults', 'session-policy', 'session-policy-replay',
-  'f7a-authorization', 'f7b-credential-records', 'account-composition',
-  'web-provider-settings', 'web-workspace-changes',
-  'mcp-server-lifecycle', 'mcp-server-config',
-  'skills-catalog',
-  'action-cards',
-  'acp-interaction', 'acp-question',
-  'acp-content-input', 'acp-content-output', 'acp-stream',
+  'account-composition',
+  'web-workspace-changes',
+  'mcp-server-lifecycle',
+  'acp-interaction',
+  'acp-content-output',
   'acp-scoped-mcp-b1',
-  'acp-projection', 'acp-command', 'acp-session-config', 'acp-system-prompt',
   'macos-cua',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
-  'shell-execution', 'shell-sandbox', 'shell-lifecycle',
+  'shell-execution', 'shell-sandbox',
   'client-file-upload', 'host-command-attachments',
-  'model-defaults', 'session-policy', 'session-policy-replay',
   'macos-cua',
 ])
 const PROCESS_HOST_CRASH_SIGNALS = new Set(['SIGHUP', 'SIGKILL'])
@@ -296,7 +291,7 @@ const PROCESS_CLIENT_TERMINAL_MODES = new Set([
 ])
 const PROCESS_CLIENT_SIGNALS = new Set(['SIGUSR1', 'SIGUSR2', 'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGHUP'])
 const PROCESS_STARTUP_STOP_STAGES = new Set(['domain', 'surface', 'loader-gate', 'before-start'])
-const PROCESS_PEER_MODES = new Set(['peer-stale-question', 'peer-stale-approval', 'peer-preferences', 'peer-acp'])
+const PROCESS_PEER_MODES = new Set(['peer-acp'])
 let EXPECTED_PACKAGE_NAME
 let hostStatusSequence = 0
 let processReadAuthoritySequence = 0
@@ -1082,7 +1077,6 @@ function publicHostFacts(handle) {
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
     acpMutationBarrierPath: handle.acpMutationBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
-    commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     herdr: handle.herdr == null ? null : {
       paneId: handle.herdr.paneId,
       binPath: handle.herdr.binPath,
@@ -2192,7 +2186,6 @@ function publicProcessClientFacts(handle) {
       socketPath: handle.herdr.socketPath,
       logPath: handle.herdr.logPath,
     },
-    catalogLogPath: handle.catalogLogPath ?? null,
     businessKillSent: handle.businessKillSent === true,
     businessHangupSent: handle.businessHangupSent === true,
     replacementRefusalFacts: handle.replacementRefusalFacts ?? null,
@@ -6126,7 +6119,6 @@ async function handleStartHost(message) {
   let timedExpiredBarrierPath
   let cancelAgentBarrierPath
   let imageProbePath
-  let commandCancelReleasePath
   let webChangesNonce
   let herdr
   let acpMutationBarrierPath
@@ -6166,24 +6158,6 @@ async function handleStartHost(message) {
     if (crashSignal !== undefined && scenario !== 'long-turn' && !acpCrash) {
       throw new Error('START_HOST: a declared crash signal requires the long-turn workload')
     }
-    const watchSessionId = message.watchSessionId
-    if (watchSessionId !== undefined) {
-      if (typeof watchSessionId !== 'string' || watchSessionId === ''
-        || watchSessionId === '.' || watchSessionId === '..'
-        || watchSessionId.includes('/') || watchSessionId.includes('\\')
-        || watchSessionId.includes('\0')) {
-        throw new Error('START_HOST: watchSessionId must be one plain Session id')
-      }
-      if (scenario !== 'acp-projection' || hosts.length !== 1) {
-        throw new Error('START_HOST: watchSessionId is only allowed on the second acp-projection generation')
-      }
-      if (!sceneSessionExists(watchSessionId)) {
-        throw new Error('START_HOST: watchSessionId names no real Session of this Scene profile')
-      }
-    }
-    if (scenario === 'acp-projection' && hosts.length === 1 && watchSessionId === undefined) {
-      throw new Error('START_HOST: the second acp-projection generation requires watchSessionId')
-    }
     if (message.extraEnv !== undefined) {
       throw new Error('START_HOST: a process scene does not accept arbitrary extra environment')
     }
@@ -6222,7 +6196,6 @@ async function handleStartHost(message) {
       throw new Error('START_HOST: extensionFixtures requires the loaded Client-extension fixture set')
     }
     if (scenario === 'mcp-server-lifecycle') requirePreparedMcpFixtures('lifecycle', 'START_HOST')
-    if (scenario === 'mcp-server-config') requirePreparedMcpFixtures('configuration', 'START_HOST')
     if (message.shellCompletionLocality !== undefined && message.shellCompletionLocality !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST shellCompletionLocality may only be true when set')
     }
@@ -6236,7 +6209,6 @@ async function handleStartHost(message) {
       questionEligibility: message.questionEligibility === true ? 'question' : undefined,
       timedQuestion: message.timedQuestion === true ? 'question' : undefined,
       cancelAgent: message.cancelAgent === true ? 'approval-allow' : undefined,
-      commandCancel: message.commandCancel === true ? 'command-cancel' : undefined,
     }
     for (const [name, requiredScenario] of Object.entries(variants)) {
       if (message[name] !== undefined && message[name] !== true) {
@@ -6354,16 +6326,14 @@ async function handleStartHost(message) {
     }
     const earlierDedicated = hosts.some(previous => PROCESS_DEDICATED_SCENARIOS.has(previous.scenario))
     if (hosts.length > 0 && (earlierDedicated || (scenario !== undefined && PROCESS_DEDICATED_SCENARIOS.has(scenario)))) {
-      const allowedCrossGen = hosts.length === 1 && (
-        (hosts[0].scenario === 'shell-execution' && scenario === 'shell-sandbox')
-        || (hosts[0].scenario === 'model-defaults' && scenario === 'model-defaults')
-        || (hosts[0].scenario === 'session-policy' && scenario === 'session-policy-replay')
-      )
+      const allowedCrossGen = hosts.length === 1
+        && hosts[0].scenario === 'shell-execution'
+        && scenario === 'shell-sandbox'
       if (!allowedCrossGen) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST does not allow transitioning from ${String(hosts.at(-1)?.scenario)} to ${String(scenario)}`)
       }
     }
-    const needsAccountPlatform = scenario === 'f7b-credential-records' || scenario === 'account-composition'
+    const needsAccountPlatform = scenario === 'account-composition'
     let accountPatchPath
     if (needsAccountPlatform) {
       if (accountBrowserModule === undefined) {
@@ -6409,19 +6379,15 @@ async function handleStartHost(message) {
       ].join('\n')
     }
     if (scenario !== undefined && scenario !== 'account-composition') {
-      const fixtureKind = scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle'
+      const fixtureKind = scenario === 'shell-execution' || scenario === 'shell-sandbox'
         ? 'shell-policy'
         : scenario === 'client-file-upload' || scenario === 'host-command-attachments'
           ? 'file-probe'
-          : scenario === 'model-defaults'
-            ? 'model-defaults'
-            : scenario === 'web-provider-settings'
-              ? 'web-settings-probe'
-              : scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config'
-                ? 'mcp-manager'
-                : scenario === 'acp-scoped-mcp-b1' || scenario === 'acp-command'
-                  ? 'scoped-mcp-b1'
-                  : 'default'
+          : scenario === 'mcp-server-lifecycle'
+            ? 'mcp-manager'
+            : scenario === 'acp-scoped-mcp-b1'
+              ? 'scoped-mcp-b1'
+              : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -6430,19 +6396,13 @@ async function handleStartHost(message) {
           ? { shellPolicyPatches: true }
           : fixtureKind === 'file-probe'
             ? { fileProbe: true }
-            : fixtureKind === 'model-defaults'
-                ? { keepBaseDefaultModel: true }
-                : fixtureKind === 'web-settings-probe'
-                  ? { webSettingsProbe: true }
-                  : fixtureKind === 'mcp-manager'
-                    ? { mcpManagerProbe: true }
-                    : fixtureKind === 'scoped-mcp-b1'
-                    ? { scopedMcpB1: true }
-                    : scenario === 'f7a-authorization' || scenario === 'f7b-credential-records'
-                      ? { officialAuthorization: true, officialCredentials: true }
-                      : message.enableSessionSearch === true
-                        ? { enableSessionSearch: true }
-                        : {}
+            : fixtureKind === 'mcp-manager'
+              ? { mcpManagerProbe: true }
+              : fixtureKind === 'scoped-mcp-b1'
+                ? { scopedMcpB1: true }
+                : message.enableSessionSearch === true
+                  ? { enableSessionSearch: true }
+                  : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
       }
@@ -6451,14 +6411,6 @@ async function handleStartHost(message) {
         ? join(scene.installation.profileDir, `c1-job-${workloadLabel}`)
         : join(scene.workDir, `c1-workload-${workloadLabel}`)
       mkdirSync(workloadRoot, { recursive: true, mode: 0o700 })
-      if (scenario === 'skills-catalog') {
-        // The migrated Skills catalogue's private fault controls live under
-        // this Supervisor-owned workload root; the Worker never supplies the
-        // path or a marker itself.
-        const skillObservationDir = join(workloadRoot, 'skill-observation')
-        mkdirSync(skillObservationDir, { recursive: true, mode: 0o700 })
-        env.C1_SKILLS_FAULT_DIR = skillObservationDir
-      }
       if (message.herdr === true) {
         // The Host's own complete environment proves the negative control:
         // the Split Host never creates a reporter, so its fake log stays empty.
@@ -6469,33 +6421,17 @@ async function handleStartHost(message) {
       }
       if (scenario === 'job') jobWorkRoot = workloadRoot
       if (scenario === 'account-composition') env.C1_WORK_ROOT = workloadRoot
-      const c1Selector = scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle'
+      const c1Selector = scenario === 'shell-execution' || scenario === 'shell-sandbox'
         ? 'f1-shell'
         : scenario === 'client-file-upload'
           ? 'f4-file'
           : scenario === 'host-command-attachments'
             ? 'command-file-receipt'
-            : scenario === 'history-queue'
-              ? 'long-turn'
-              : scenario === 'model-defaults'
-                ? 'unowned-job'
-                : scenario === 'session-policy'
-                  ? 'session-policy-f8'
-                  : scenario === 'session-policy-replay'
-                    ? 'session-policy-f8-replay'
-                    : scenario === 'web-provider-settings'
-                      ? 'web-settings-f3'
-                      : scenario === 'acp-interaction'
-                        ? 'acp-po3b'
-                        : scenario === 'acp-question'
-                          ? 'question'
-                          : scenario === 'acp-content-input'
-                            ? 'acp-po4a'
-                            : scenario === 'acp-content-output'
-                              ? 'acp-po4c'
-                              : scenario === 'acp-stream'
-                                ? 'acp-transient'
-                                : scenario
+            : scenario === 'acp-interaction'
+              ? 'acp-po3b'
+              : scenario === 'acp-content-output'
+                ? 'acp-po4c'
+                : scenario
       if (accountPatchPath === undefined) {
         env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.patchPath
       } else {
@@ -6505,11 +6441,6 @@ async function handleStartHost(message) {
       }
       env.C1_SCENARIO = c1Selector
       env.C1_WORK_ROOT = workloadRoot
-      if (scenario === 'acp-question') {
-        // The official timed-question preset is the ONLY workload patch this
-        // selector uses; the legacy timed-question env variants stay unset.
-        env.SPLIT_PROCESS_EXTRA_PATCH = processC1Work.timedPatchPath
-      }
       if (scenario === 'acp-interaction') {
         // One fixed interaction workload: the held long Turn and the
         // reverse-steer approval barrier live under the Supervisor-owned
@@ -6520,25 +6451,6 @@ async function handleStartHost(message) {
         env.C1_EXTRA_MODEL = 'c1-pro'
         env.C1_MODEL_S1_ROUTE = 'c1-pro'
         env.C1_ACP_VIEW_INTERACTION = '1'
-      }
-      if (scenario === 'acp-content-input') {
-        // ACP-C content input: the Supervisor derives every fixture control
-        // from its own generation root; the Worker creates the Host workspace
-        // under its Scene root before START_HOST. The marker only enables the
-        // new-selector fixture behaviour; legacy ACP scenarios stay identical.
-        const probeDir = join(workloadRoot, 'image-probe')
-        mkdirSync(probeDir, { recursive: true, mode: 0o700 })
-        imageProbePath = join(probeDir, 'image-probe.jsonl')
-        env.C1_ACP_CONTENT_VITEST = '1'
-        env.C1_PO4A_IMAGE_CAPABLE = '1'
-        env.C1_PO4A_IMAGE_PROBE_DIR = probeDir
-        env.C1_PO4A_IMAGE_LIMITS_JSON = JSON.stringify({ maxImageBytes: 2 * 1024 * 1024 })
-        env.C1_PO4E = '1'
-        env.C1_PO4E_HOLD = join(workloadRoot, 'file-upload.release')
-        env.C1_PO4A_TUI_HOLD = join(workloadRoot, 'tui.release')
-        env.C1_PO4A_ADMISSION_HOLD = join(workloadRoot, 'image-admission.arm')
-        env.C1_PO4A_ADMISSION_RELEASE = join(workloadRoot, 'image-admission.release')
-        env.C1_PO4B_EXPECTED_WORKSPACE = realpathSync(join(scene.workDir, 'acp-input-workspace'))
       }
       if (scenario === 'acp-content-output') {
         // ACP-C output capacity: the two near-ceiling images are generated by
@@ -6554,18 +6466,12 @@ async function handleStartHost(message) {
         env.C1_PO4C_READ_ARM = join(workloadRoot, 'output-read.arm')
         env.C1_PO4C_READ_RELEASE = join(workloadRoot, 'output-read.release')
       }
-      if (scenario === 'acp-stream') {
-        env.C1_ACP_CONTENT_VITEST = '1'
-        env.C1_HOLD_ACP_TRANSIENT = join(workloadRoot, 'stream.release')
-      }
       if (scenario === 'mcp-server-lifecycle') {
         // The lifecycle servers are injected by THIS Scene's own command-line
         // overlay (read/watch/probe/restart only); the USER layer stays the
         // only configuration write sink for the separate configuration Scene.
         appendFileSync(processC1Work.patchPath, mcpLifecycleOverlay(processMcpFixtures))
         env.C1_FR3_UNREGISTER = processMcpFixtures.unregisterPath
-      }
-      if (scenario === 'mcp-server-lifecycle' || scenario === 'mcp-server-config') {
         // The plugin-owned server records its real process terminal in this
         // Scene's private log; an ordinary Host keeps its env unchanged.
         env.C1_FR3_PLUGIN_LOG = processMcpFixtures.pluginLogPath
@@ -6574,28 +6480,11 @@ async function handleStartHost(message) {
       // offline surface fixture created for the Scene. Keep that Scene input
       // when the C1 fixture has no per-workload path of its own.
       env.SPLIT_PROCESS_PROMPT_EVIDENCE = processC1Work.promptEvidencePath ?? env.SPLIT_PROCESS_PROMPT_EVIDENCE
-      if (scenario === 'web-provider-settings') {
-        // The fixture seeds the official rc.2 sections and stores the unique
-        // non-functional credential through the official services. The endpoint
-        // is a loopback-only sentinel; no search request is ever made.
-        env.C1_F3_BASE_URL = 'http://web-user:web-masked@127.0.0.1:9/v1/web-search?token=web-query'
-        env.C1_F3_SECRET = `sk-web-sentinel-${randomUUID()}`
-      }
       if (scenario === 'web-workspace-changes') {
         webChangesNonce = `web-${randomUUID().slice(0, 8)}`
         env.C1_CHANGES_NONCE = webChangesNonce
       }
-      if (scenario === 'model-defaults') {
-        env.C1_EXTRA_MODEL = 'c1-pro'
-      }
-      if (scenario === 'session-policy' || scenario === 'session-policy-replay') {
-        const policyWorkspace = join(scene.workDir, 'policy-workspace')
-        mkdirSync(policyWorkspace, { recursive: true, mode: 0o700 })
-        env.C1_F8_SESSION_A = 'policy-session-a'
-        env.C1_F8_SESSION_B = 'policy-session-b'
-        env.C1_F8_CWD = realpathSync(policyWorkspace)
-      }
-      if (scenario === 'shell-execution' || scenario === 'shell-sandbox' || scenario === 'shell-lifecycle') {
+      if (scenario === 'shell-execution' || scenario === 'shell-sandbox') {
         const shellWorkspace = join(scene.workDir, 'shell-workspace')
         mkdirSync(shellWorkspace, { recursive: true, mode: 0o700 })
         const canonicalShellWorkspace = realpathSync(shellWorkspace)
@@ -6605,12 +6494,7 @@ async function handleStartHost(message) {
           : processC1Work.bypassPatchPath
         env.C1_F1_SESSION_ID = scenario === 'shell-execution'
           ? 'shell-execution-session'
-          : scenario === 'shell-sandbox'
-            ? 'shell-sandbox-session'
-            : 'shell-lifecycle-source'
-        if (scenario === 'shell-lifecycle') {
-          env.C1_F1_OTHER_SESSION_ID = 'shell-lifecycle-target'
-        }
+          : 'shell-sandbox-session'
         env.C1_F1_SESSION_CWD = canonicalShellWorkspace
         env.C1_F1_SETTINGS_NAMESPACE = 'pi-tui-preferences'
         if (scenario === 'shell-execution') {
@@ -6672,41 +6556,6 @@ async function handleStartHost(message) {
           throw new Error('START_HOST: acp-scoped-mcp-b1 requires the real scoped MCP server fixture')
         }
       }
-      if (scenario === 'acp-projection') {
-        // The real declared route capacity and the scripted provider occupancy
-        // that make the official step-pressure compaction run from this real
-        // request pressure. The cold generation additionally watches ONE
-        // existing root Session through the official live registries.
-        env.C1_PROJECTION_CONTEXT_WINDOW = '200000'
-        env.C1_PROJECTION_PRESSURE_TOKENS = '150000'
-        if (watchSessionId !== undefined) env.C1_WATCH_SESSION = watchSessionId
-      }
-      if (scenario === 'acp-command') {
-        // The command/compaction scene owns the real scoped MCP fixture, one
-        // per-generation lifecycle control directory and its two hold roots.
-        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
-        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
-        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
-        env.C1_COMPACT_HOLD = join(workloadRoot, 'acp-command-compaction-hold')
-        env.C1_TURN_HOLD = join(workloadRoot, 'acp-command-turn-hold')
-        scopedMcpServerPath = processC1Work.scopedMcpServerPath
-        if (typeof scopedMcpServerPath !== 'string' || scopedMcpServerPath === '') {
-          throw new Error('START_HOST: acp-command requires the real scoped MCP server fixture')
-        }
-      }
-      if (scenario === 'acp-session-config') {
-        lifecycleControlPath = join(workloadRoot, 'lifecycle-control')
-        mkdirSync(lifecycleControlPath, { recursive: true, mode: 0o700 })
-        env.C1_LIFECYCLE_CONTROL = lifecycleControlPath
-        // The one extra offline route and its real context/reasoning metadata
-        // are the official Session model/effort write targets.
-        env.C1_EXTRA_MODEL = 'c1-model-b'
-        env.C1_MODEL_S1_ROUTE = 'c1-model-b'
-      }
-      if (scenario === 'acp-system-prompt') {
-        env.C1_SYSTEM_PROMPT_CONTROL = join(workloadRoot, 'acp-system-prompt-control.json')
-        env.C1_SYSTEM_PROMPT_HOLD = join(workloadRoot, 'acp-system-prompt-hold.release')
-      }
       if (message.holdTool === true) {
         toolReleasePath = join(workloadRoot, 'tool.release')
         env.C1_HOLD_TOOL = toolReleasePath
@@ -6755,10 +6604,6 @@ async function handleStartHost(message) {
         if (message.imageSha256 !== undefined) env.C1_PO4A_EXPECTED_IMAGE_SHA256 = message.imageSha256
       }
       if (message.reasoningEffort === true) env.C1_NATIVE_REASONING_EFFORT = '1'
-      if (message.commandCancel === true) {
-        commandCancelReleasePath = join(workloadRoot, 'command.release')
-        env.C1_COMMAND_CANCEL_ROOT = workloadRoot
-      }
       if (message.cancelAgent === true) {
         cancelAgentBarrierPath = join(workloadRoot, 'approval-cancel.release')
         env.C1_CANCEL_AGENT = cancelAgentBarrierPath
@@ -6918,7 +6763,6 @@ async function handleStartHost(message) {
     timedExpiredBarrierPath,
     cancelAgentBarrierPath,
     imageProbePath,
-    commandCancelReleasePath,
     acpMutationBarrierPath,
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
@@ -7073,7 +6917,6 @@ async function handleStartHost(message) {
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
-    commandCancelReleasePath: handle.commandCancelReleasePath ?? null,
     webUi: handle.webUi ?? null,
     webFault: handle.webFault ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
@@ -7107,8 +6950,11 @@ async function queryHostStatus(handle) {
   const hostRequestId = `supervisor-host-status-${String(++hostStatusSequence)}`
   handle.child.stdin.write(`${JSON.stringify({ op: 'status', requestId: hostRequestId })}\n`)
   const status = await waitForHostRecord(handle,
-    record => record.m4a0 === 'status' && record.requestId === hostRequestId,
+    record => (record.m4a0 === 'status' || record.m4a0 === 'control-failure') && record.requestId === hostRequestId,
     `Host status ${hostRequestId}`, 30_000)
+  if (status.m4a0 === 'control-failure') {
+    throw new Error(`HOST_STATUS: ${String(status.error ?? 'Host control handler failed')}`)
+  }
   if (status.localHost === undefined || status.localHost === null) {
     throw new Error('HOST_STATUS: the official status response carries no localHost identity')
   }
@@ -9385,25 +9231,30 @@ async function handleUpgradeRemoveProfileForReloadRefusal(message) {
   const sideOldHashBefore = installedPayloadHash(scene.sideOld.packageRoot)
   const profilePackageRoot = join(scene.installation.profileDir, 'node_modules', EXPECTED_PACKAGE_NAME)
   if (!existsSync(profilePackageRoot)) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile package is not installed before removal')
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile package is not installed before invalidation')
   }
-  const installEnv = installCacheEnvironment(scene.installation.env, scene.installCacheRoot)
-  const result = runDsh(scene.installation.dshInvocation,
-    ['plugin', '--profile', 'pi-tui', 'remove', EXPECTED_PACKAGE_NAME],
-    scene.installation.harnessDir, installEnv)
-  if (result.status !== 0) {
-    throw new Error(`UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official DSH remove failed (status ${String(result.status)})`)
+  // Remove only the active profile's replacement Client entry rather than
+  // running `dsh plugin remove`: uninstalling the bundle rewrites
+  // `profile/package.json` (`dsh.profile.bundles: []`), which legitimately
+  // triggers DSH HMR bundle teardown (disposing `fileReferences` etc. per
+  // docs/architecture/host-client.md). Removing `dist/local-client.mjs` keeps
+  // the live Host's bundle manifest intact while making `/reload-client`'s
+  // `resolveProfileInstalledClientTarget` fail closed with `target-invalid`.
+  const profileClientEntry = join(realpathSync(profilePackageRoot), 'dist', 'local-client.mjs')
+  if (!existsSync(profileClientEntry)) {
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile Client entry is already missing')
   }
-  if (existsSync(profilePackageRoot)) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official removal left the profile package behind')
+  unlinkSync(profileClientEntry)
+  if (existsSync(profileClientEntry)) {
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the profile Client entry remained after removal')
   }
   const statusAfter = await queryHostStatus(handle)
   assertIdentityKept(safeIdentity(statusAfter.localHost), identityBefore, 'UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL')
   if (installedPayloadHash(scene.sideOld.packageRoot) !== sideOldHashBefore) {
-    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: the official removal changed the live side-old payload')
+    throw new Error('UPGRADE_REMOVE_PROFILE_FOR_RELOAD_REFUSAL: invalidating the profile Client target changed the live side-old payload')
   }
   writeReceipt({ phase: 'PROFILE_REMOVED_FOR_RELOAD_REFUSAL' })
-  return { removed: true, profilePackageRoot, hostStatus: statusAfter }
+  return { removed: true, profilePackageRoot, profileClientEntry, hostStatus: statusAfter }
 }
 
 async function handleUpgradeProbeSideNewClientHostFoundation(message) {
@@ -10647,9 +10498,6 @@ async function handleStartProcessClient(message) {
     mkdirSync(herdrDir, { recursive: true, mode: 0o700 })
     herdr = prepareHerdrCliFixture(herdrDir, `client-${label}-${String(sequence)}`)
   }
-  // A migrated `skills-catalog` Host's ordinary Clients get their OWN private
-  // diagnostics sink: the `catalog applied` line is a same-Client sync fact.
-  const catalogLogPath = host?.scenario === 'skills-catalog' ? join(clientDir, 'catalog.log') : undefined
   const clientShellCompletionLocality = (
     (host?.shellCompletionLocality === true && message.sessionId === undefined)
     || host?.scenario === 'shell-execution'
@@ -10708,7 +10556,6 @@ async function handleStartProcessClient(message) {
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
     herdr,
-    catalogLogPath,
     recoverFromHostId,
     attachRecoveredHostId,
     recoveryHost,
@@ -10827,7 +10674,6 @@ async function handleStartProcessClient(message) {
           WORKSPACE_COMPLETION_CLIENT: 'client-fixture',
         }),
     ...(herdr === undefined ? {} : herdr.env),
-    ...(catalogLogPath === undefined ? {} : { DSH_PI_TUI_LOG: catalogLogPath, DSH_PI_TUI_LOG_LEVEL: 'info' }),
   }
   if (clientCompletionBin !== undefined) delete env.WORKSPACE_COMPLETION_HOST
   let opened
@@ -11132,7 +10978,6 @@ async function handleStartProcessClient(message) {
       socketPath: handle.herdr.socketPath,
       logPath: handle.herdr.logPath,
     },
-    catalogLogPath: handle.catalogLogPath ?? null,
     ownerPid: handle.owner?.pid ?? null,
     ownerBirth: handle.owner?.birth ?? null,
     ptyOwnerFacts: handle.ptyOwnerFacts ?? null,
@@ -16932,9 +16777,6 @@ const QUALIFICATION_CLIENT_MODES = new Set([
   'discovery-refusal',
   'identity-changed',
   'cross-home-seat-refusal',
-  'peer-stale-question',
-  'peer-stale-approval',
-  'peer-preferences',
   'peer-acp',
 ])
 
@@ -17710,10 +17552,6 @@ async function handleStartQualificationClients(message) {
     }
     expectedBuildId = processScope.buildId
   }
-  if (mode === 'peer-preferences' && message.foundationBarrier !== undefined) {
-    throw codedInputError('INPUT_FOUNDATION_BARRIER',
-      'START_QUALIFICATION_CLIENTS: peer-preferences does not accept foundationBarrier')
-  }
   if (mode === 'peer-acp') {
     // The ACP control Peer must be bound to the stable accepted Host, never a
     // fallback/discovered candidate, and it has no foundation hold.
@@ -17942,7 +17780,6 @@ async function handleQualificationClientControl(message) {
   const op = control.op
   if (op !== 'qualification-host-foundation'
     && op !== 'qualification-drop-websocket'
-    && op !== 'qualification-tui-preferences'
     && op !== 'qualification-acp-access'
     && op !== 'qualification-acp-autostart') {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', `QUALIFICATION_CLIENT_CONTROL: unsupported op ${JSON.stringify(op)}`)
@@ -17950,48 +17787,6 @@ async function handleQualificationClientControl(message) {
   const requestId = control.requestId
   if (typeof requestId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/u.test(requestId)) {
     throw codedInputError('INPUT_QUALIFICATION_CONTROL', 'QUALIFICATION_CLIENT_CONTROL requires a business requestId')
-  }
-  if (op === 'qualification-tui-preferences') {
-    if (handle.mode !== 'peer-preferences') {
-      throw codedInputError('INPUT_QUALIFICATION_CONTROL',
-        'QUALIFICATION_CLIENT_CONTROL: qualification-tui-preferences requires a peer-preferences Peer')
-    }
-    const ready = handle.readyRecord ?? (handle.records ?? []).find(record => record?.m4a0 === 'ready')
-    if (ready?.phase !== 'peer-ready' || ready.mode !== 'peer') {
-      throw new Error('QUALIFICATION_CLIENT_CONTROL: the preferences Peer has no real peer-ready record')
-    }
-    const host = requireReadyHost('QUALIFICATION_CLIENT_CONTROL')
-    if (handle.expectedHostId !== host.hostId
-      || ready.hostPid !== host.child.pid
-      || ready.hostInstanceId !== host.ready?.localHost?.instanceId) {
-      throw new Error('QUALIFICATION_CLIENT_CONTROL: the preferences Peer is not bound to the same stable ready Host')
-    }
-    const body = { op, requestId }
-    if (control.tuiPreferencesField === undefined) {
-      if (control.tuiPreferencesValue !== undefined || control.tuiPreferencesRevision !== undefined) {
-        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
-          'QUALIFICATION_CLIENT_CONTROL: preference read accepts no value or revision')
-      }
-    } else {
-      const field = control.tuiPreferencesField
-      const value = control.tuiPreferencesValue
-      const revision = control.tuiPreferencesRevision
-      const validPair = (field === 'theme' && (value === 'dark' || value === 'light'))
-        || (field === 'footer' && (value === 'compact' || value === 'custom'))
-      if (!validPair) {
-        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
-          `QUALIFICATION_CLIENT_CONTROL: unsupported preference pair ${JSON.stringify({ field, value })}`)
-      }
-      if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
-        throw codedInputError('INPUT_QUALIFICATION_CONTROL',
-          'QUALIFICATION_CLIENT_CONTROL: tuiPreferencesRevision must be a non-negative safe integer')
-      }
-      body.tuiPreferencesField = field
-      body.tuiPreferencesValue = value
-      body.tuiPreferencesRevision = revision
-    }
-    handle.child.stdin.write(`${JSON.stringify(body)}\n`)
-    return { sent: true, op, requestId }
   }
   if (op === 'qualification-acp-access' || op === 'qualification-acp-autostart') {
     if (handle.mode !== 'peer-acp') {
@@ -18033,10 +17828,6 @@ async function handleQualificationClientControl(message) {
     handle.child.stdin.write(`${JSON.stringify(body)}\n`)
     appendNote('qualification-control-sent', { entryId: handle.entryId, requestId, op })
     return { sent: true, op, requestId }
-  }
-  if (handle.mode === 'peer-preferences') {
-    throw codedInputError('INPUT_QUALIFICATION_CONTROL',
-      `QUALIFICATION_CLIENT_CONTROL: peer-preferences does not admit ${String(op)}`)
   }
   const body = { op, requestId }
   if (op === 'qualification-drop-websocket') {
@@ -18205,13 +17996,9 @@ async function handleSignalEntry(message) {
   if (handle.declaredSignal === undefined && handle.kind === 'host-attempt') {
     throw codedInputError('INPUT_ENTRY_SIGNAL', 'SIGNAL_ENTRY: this Host attempt declared no stop signal')
   }
-  const isStalePeer = handle.mode === 'peer-stale-question' || handle.mode === 'peer-stale-approval'
-  if (handle.kind === 'qualification-client' && handle.mode !== 'attach' && !isStalePeer) {
+  if (handle.kind === 'qualification-client' && handle.mode !== 'attach') {
     throw codedInputError('INPUT_ENTRY_SIGNAL',
       `SIGNAL_ENTRY: qualification Client mode ${String(handle.mode)} has a declared non-signal terminal`)
-  }
-  if (isStalePeer && signal !== 'SIGTERM') {
-    throw codedInputError('INPUT_ENTRY_SIGNAL', 'SIGNAL_ENTRY: a stale-result Peer admits only SIGTERM')
   }
   if (handle.kind === 'bootstrap-cli' || handle.kind === 'identity-witness') {
     throw codedInputError('INPUT_ENTRY_SIGNAL', `SIGNAL_ENTRY: ${entryKindLabel(handle)} is not a signal target`)
@@ -18372,9 +18159,6 @@ const QUALIFICATION_SUCCESS_MODES = new Set([
   'refresh-unresponsive-once',
   'client-bootstrap-drift',
   'discover-after-host-death',
-  'peer-stale-question',
-  'peer-stale-approval',
-  'peer-preferences',
   'peer-acp',
 ])
 

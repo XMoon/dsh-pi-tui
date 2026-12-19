@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -20,7 +20,6 @@ import {
   composerDraft,
   matchesKnownDraft,
   type SplitProcessClient,
-  type SplitProcessHostHandle,
   type SplitProcessScene,
 } from './split-process-fixture.ts'
 
@@ -360,136 +359,5 @@ export async function waitForPaintedSkills(
       throw new Error(`${label}: the completion never reached the expected state (visible=${JSON.stringify(spec.visible)}, absent=${JSON.stringify(absent)}, draft=${JSON.stringify(draft)}, rows=${JSON.stringify(candidates)})\n${frame.slice(-4000)}`)
     }
     await sleep(25)
-  }
-}
-
-/** The Supervisor-owned fault control root of one `skills-catalog` Host. */
-export function skillObservationDir(host: SplitProcessHostHandle): string {
-  if (host.workloadRoot === null || host.workloadRoot === undefined || host.workloadRoot === '') {
-    throw new Error('the skills-catalog Host has no registered workload root')
-  }
-  return join(host.workloadRoot, 'skill-observation')
-}
-
-export interface SkillFaultRead {
-  readonly phase: 'start' | 'end'
-  readonly incomplete: boolean
-  readonly held: boolean
-  readonly cwd: string | undefined
-  readonly seq: number | undefined
-  readonly time: number
-  readonly aborted?: boolean
-}
-
-/** Read every COMPLETE provider observation record. */
-export function readSkillFaultReads(faultDir: string): SkillFaultRead[] {
-  const path = join(faultDir, 'fault-reads.jsonl')
-  if (!existsSync(path)) return []
-  const raw = readFileSync(path, 'utf8')
-  if (raw === '') return []
-  const lines = raw.split('\n')
-  // A line without its terminating newline is a torn append while polling; it
-  // is not a complete observation. A malformed COMPLETE line is never skipped:
-  // it is exactly the proof these tests consume.
-  if (lines.at(-1) !== '') lines.pop()
-  if (lines.at(-1) === '') lines.pop()
-  return lines.filter(line => line !== '').map(line => {
-    let parsed: Record<string, any>
-    try {
-      parsed = JSON.parse(line) as Record<string, any>
-    } catch {
-      throw new Error(`the skill provider observation log carried a malformed complete line: ${JSON.stringify(line)}`)
-    }
-    return {
-      phase: parsed.phase === 'end' ? 'end' : 'start',
-      incomplete: parsed.incomplete === true,
-      held: parsed.held === true,
-      cwd: typeof parsed.cwd === 'string' ? parsed.cwd : undefined,
-      seq: Number.isInteger(parsed.seq) ? Number(parsed.seq) : undefined,
-      time: Number(parsed.time),
-      ...(parsed.aborted === true ? { aborted: true } : {}),
-    }
-  })
-}
-
-export function skillFaultReadCount(faultDir: string): number {
-  return readSkillFaultReads(faultDir).length
-}
-
-/** Wait for one fresh provider observation record after an explicit cut. */
-export async function waitForSkillFaultRead(
-  faultDir: string,
-  afterCount: number,
-  predicate: (read: SkillFaultRead) => boolean,
-  label: string,
-  timeoutMs = 60_000,
-): Promise<SkillFaultRead> {
-  const started = Date.now()
-  for (;;) {
-    const read = readSkillFaultReads(faultDir).slice(afterCount).find(predicate)
-    if (read !== undefined) return read
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: no fresh provider observation within ${String(timeoutMs)}ms`)
-    }
-    await sleep(50)
-  }
-}
-
-export interface CatalogApplied {
-  readonly epoch: number
-  readonly source: string
-  readonly skills: number
-  readonly issues: number
-}
-
-function parseCatalogApplied(line: string): CatalogApplied | undefined {
-  if (!line.includes('catalog applied ')) return undefined
-  const fields: Record<string, string> = {}
-  for (const token of line.slice(line.indexOf('catalog applied ')).split(' ')) {
-    const at = token.indexOf('=')
-    if (at > 0) fields[token.slice(0, at)] = token.slice(at + 1)
-  }
-  const epoch = Number(fields.epoch)
-  const skills = Number(fields.skills)
-  const issues = Number(fields.issues)
-  if (!Number.isInteger(epoch) || !Number.isInteger(skills) || !Number.isInteger(issues)
-    || typeof fields.source !== 'string' || fields.source === '') return undefined
-  return { epoch, source: fields.source, skills, issues }
-}
-
-/** The current byte offset of this Client's private catalog diagnostics log. */
-export function catalogLogOffset(client: SplitProcessClient): number {
-  if (client.catalogLogPath === null) throw new Error(`${client.label}: no catalog diagnostics log`)
-  return existsSync(client.catalogLogPath) ? statSync(client.catalogLogPath).size : 0
-}
-
-/** Every complete `catalog applied` line this Client wrote after `fromOffset`. */
-export function readCatalogApplies(client: SplitProcessClient, fromOffset: number): CatalogApplied[] {
-  if (client.catalogLogPath === null) throw new Error(`${client.label}: no catalog diagnostics log`)
-  if (!existsSync(client.catalogLogPath)) return []
-  const bytes = readFileSync(client.catalogLogPath).subarray(fromOffset)
-  return bytes.toString('utf8').split('\n')
-    .flatMap(line => {
-      const parsed = parseCatalogApplied(line)
-      return parsed === undefined ? [] : [parsed]
-    })
-}
-
-/** Wait for one fresh `catalog applied` line after an explicit byte cut. */
-export async function waitForCatalogApply(
-  client: SplitProcessClient,
-  fromOffset: number,
-  predicate: (applied: CatalogApplied) => boolean,
-  label: string,
-  timeoutMs = 60_000,
-): Promise<CatalogApplied> {
-  const started = Date.now()
-  for (;;) {
-    const applied = readCatalogApplies(client, fromOffset).find(predicate)
-    if (applied !== undefined) return applied
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: no matching 'catalog applied' line within ${String(timeoutMs)}ms`)
-    }
-    await sleep(50)
   }
 }

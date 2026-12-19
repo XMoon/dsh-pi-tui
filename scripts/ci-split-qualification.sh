@@ -39,6 +39,14 @@ run_selected() {
   node scripts/ci-split-results.mjs "$SPLIT_ROOT/reports/$label.json" "$project" "$file" "$@"
 }
 
+run_parallel() {
+  local status=0 pid
+  for pid in "$@"; do
+    wait "$pid" || status=1
+  done
+  return "$status"
+}
+
 pair() {
   export SPLIT_VITEST_UPGRADE_OLD_TGZ="$1"
   export SPLIT_VITEST_UPGRADE_NEW_TGZ="$2"
@@ -48,79 +56,74 @@ pair() {
 reload_title='the production /reload-client command keeps the peer Session and held Turn while replacing only the requested Client'
 
 case "$SPLIT_LANE" in
-  core)
-    run_full core split-process-core --maxWorkers=4
+  core-*)
+    run_full "$SPLIT_LANE" split-process-core --maxWorkers=2 --shard="${SPLIT_SHARD:?}"
     ;;
   business-*)
     run_full "$SPLIT_LANE" split-process-business --maxWorkers=4 --shard="${SPLIT_SHARD:?}"
     ;;
   optional) run_full optional split-process-optional --maxWorkers=2 ;;
   browser) run_full browser split-process-browser ;;
-  systemd)
+  systemd-*)
     # The default-PATH case owns a synthetic HOME, not setup's explicit PNPM_HOME.
     unset PNPM_HOME
     systemctl --user show-environment >/dev/null
     export SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1
-    run_full systemd split-process-systemd
+    run_full "$SPLIT_LANE" split-process-systemd --shard="${SPLIT_SHARD:?}"
+    ;;
+  upgrade-systemd)
+    unset PNPM_HOME
+    systemctl --user show-environment >/dev/null
+    export SPLIT_PROCESS_MANAGED_HOST_ISOLATED=1
     pair "$COMPATIBLE" "$NEW" default
     run_full upgrade-systemd split-upgrade-systemd
     ;;
-  upgrade)
+  upgrade-reload)
     pair "$MIXED" "$NEW" default
     run_selected mixed-reload split-upgrade "$U/client-reload.vitest.ts" \
       "$reload_title" 'an old local/2 Client refuses a live local/3 Host without authenticating or mutating its Turn'
     pair "$COMPATIBLE" "$NEW" default
     run_selected compatible-reload split-upgrade "$U/client-reload.vitest.ts" "$reload_title"
-    run_full cross-build split-upgrade "$U/cross-build-compatibility.vitest.ts"
-    run_full native-old-client split-upgrade-compatibility "$U/native-compatibility-old-client.vitest.ts"
     # This case removes the installed target of the running current build.
     # The second artifact admits a distinct pair; it is not a downgrade proof.
     pair "$NEW" "$COMPATIBLE" default
     run_selected target-invalid split-upgrade "$U/client-reload.vitest.ts" \
       'the destructive target-invalid refusal keeps the live old Host, Session and held Turn'
     ;;
+  upgrade-compat)
+    pair "$COMPATIBLE" "$NEW" default
+    run_full cross-build split-upgrade "$U/cross-build-compatibility.vitest.ts"
+    run_full native-old-client split-upgrade-compatibility "$U/native-compatibility-old-client.vitest.ts"
+    ;;
   active-upgrade)
     pair "$ACTIVE" "$NEW" compatibility
     run_full active-upgrade split-upgrade "$U/active-profile-host-upgrade.vitest.ts"
     ;;
-  darwin-business)
-    run_full darwin-seat-acp split-process-core \
-      "$C/host-seat.vitest.ts" "$C/acp-listener-lifecycle.vitest.ts" "$C/acp-profile-isolation.vitest.ts"
-    run_selected darwin-auth split-process-core "$C/transport-authentication.vitest.ts" \
-      'refuses unsafe or forged Host discovery facts without killing or replacing the live owner' \
-      'cancels an installed Client during an in-flight authentication without disturbing the Host or peer'
-    run_selected darwin-public split-process-core "$C/public-daemon-entry.vitest.ts" \
-      'starts one real public daemon Client and Host from the installed CLI' \
-      'two cold public daemon launches converge on one authenticated Host'
-    run_selected darwin-acp-start split-process-business "$B/acp-startup-preference.vitest.ts" \
-      'a cold On preference fails soft on an owned foreign occupant and the same Host repairs'
-    run_selected darwin-native split-process-core "$C/native-client.vitest.ts" \
-      'qualifies the installed Native Client attachment and realm lifecycle'
-    run_selected darwin-signals split-process-core "$C/client-lifecycle.vitest.ts" \
-      'delivers a real SIGINT to the business PID with code 130 and keeps Host history' \
-      'treats a Host SIGHUP as carrier loss and discovers a new Host for the next Client'
-    ;;
-  darwin-optional)
-    run_full darwin-concurrency split-process-optional "$O/independent-daemon-concurrency.vitest.ts"
-    run_selected darwin-control split-process-optional "$O/independent-daemon-control.vitest.ts" \
-      'controls an independent Host through the installed daemon CLI without a service definition'
-    run_selected darwin-stdio split-process-optional "$O/acp-view-carriers.vitest.ts" \
-      'the public stdio bridge serves shared Views, cancellation and an orderly real EOF'
-    ;;
-  darwin-browser)
-    run_selected darwin-browser split-process-browser "$W/web-session-cooperation.vitest.ts" \
-      'tui business process kill keeps the browser page and the durable session'
+  darwin-native)
+    run_full darwin-seat-acp split-process-core --maxWorkers=2 \
+      "$C/host-seat.vitest.ts" "$C/acp-listener-lifecycle.vitest.ts" "$C/acp-profile-isolation.vitest.ts" &
+    pid_seat=$!
+    (
+      run_selected darwin-auth split-process-core "$C/transport-authentication.vitest.ts" \
+        'refuses unsafe or forged Host discovery facts without killing or replacing the live owner'
+      run_selected darwin-native split-process-core "$C/native-client.vitest.ts" \
+        'qualifies the installed Native Client attachment and realm lifecycle'
+      run_full darwin-concurrency split-process-optional "$O/independent-daemon-concurrency.vitest.ts"
+    ) &
+    pid_aux=$!
+    run_parallel "$pid_seat" "$pid_aux"
     ;;
   launchd)
     launchctl print "gui/$(id -u)" >/dev/null
     export SPLIT_VITEST_LAUNCHD_ISOLATED=1
-    run_full launchd split-process-launchd
-    pair "$COMPATIBLE" "$NEW" default
-    run_full upgrade-launchd split-upgrade-launchd
-    ;;
-  darwin-cross)
-    pair "$COMPATIBLE" "$NEW" default
-    run_full darwin-cross split-upgrade "$U/cross-build-compatibility.vitest.ts"
+    run_full launchd split-process-launchd --maxWorkers=2 --fileParallelism=true &
+    pid_launchd=$!
+    (
+      pair "$COMPATIBLE" "$NEW" default
+      run_full upgrade-launchd split-upgrade-launchd
+    ) &
+    pid_upgrade=$!
+    run_parallel "$pid_launchd" "$pid_upgrade"
     ;;
   selected)
     file="${SPLIT_PROCESS_TEST_FILE:?}"

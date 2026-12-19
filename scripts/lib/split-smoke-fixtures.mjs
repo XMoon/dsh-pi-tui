@@ -150,19 +150,12 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
     '- insert:',
     '    - id: split-process-host-work',
     `      name: '${pathToFileURL(fixturePath).href}'`,
-    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.officialAuthorization === true ? ', authorization' : ''}${options.officialCredentials === true ? ', credentials' : ''}${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.webSettingsProbe === true ? ', settings, credentials' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
-    // The default agent route is normally forced to the offline fixture. A case
-    // that must exercise the OFFICIAL writable `agent-default-model` profile
-    // entry (the sessionless default-model save) sets `keepBaseDefaultModel` so
-    // the base profile row is neither overridden (which the ConfigEditor
-    // refuses to edit) nor masked across a restart.
-    ...(options.keepBaseDefaultModel === true ? [] : [
-      '- id: agent-default-model',
-      '  config:',
-      '    provider: c1-qualification',
-      '    model: c1',
-      '',
-    ]),
+    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
+    '- id: agent-default-model',
+    '  config:',
+    '    provider: c1-qualification',
+    '    model: c1',
+    '',
     // The official bounded content search is opt-in (`openAt: never` in the
     // base bundle). A qualification that proves the Installed official search
     // path asks for the REAL SQLite index explicitly; no other fixture enables
