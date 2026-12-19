@@ -280,7 +280,7 @@ export interface UpgradeScene {
   hostStatus(host: OpaqueHostHandle): Promise<Record<string, any>>
   /** Ask the Supervisor that owns this Host generation to release its C1 barrier. */
   releaseHeldTurn(host: OpaqueHostHandle): Promise<void>
-  /** Run the official profile remove transaction for the target-invalid negative. */
+  /** Invalidate the active profile's `dist/local-client.mjs` entry for the target-invalid refusal without triggering DSH HMR bundle teardown on the live Host. */
   removeProfilePackageForReloadRefusal(host: OpaqueHostHandle): Promise<void>
   /** Send SIGUSR2 only to this Scene's live qualification-probe business PID. */
   signalClientForQualification(client: UpgradeClientHandle): Promise<number>

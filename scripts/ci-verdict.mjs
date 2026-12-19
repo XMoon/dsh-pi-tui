@@ -20,10 +20,12 @@
  *     Source Mode the pinned distribution must have been built (`success`),
  *     and the npm-only client-family gate must be `skipped`; in npm mode the
  *     distribution must be `skipped` and client-family `success`. The
- *     `split-process` Release gate is required on npm release-tag pushes and on
- *     explicit npm `refs/heads/...` workflow_dispatch requests, while
- *     `split-process-core` is required on all other npm runs (strictly
- *     mutually exclusive). Source Mode requires both to be `skipped`;
+ *     `split-process` Release gate (paired with `split-process-upgrade` for
+ *     upgrade-input lanes unless a focused manual test-file selector is set) is
+ *     required on npm release-tag pushes and on explicit npm `refs/heads/...`
+ *     workflow_dispatch requests, while `split-process-core` is required on all
+ *     other npm runs (strictly mutually exclusive). Source Mode requires all
+ *     three to be `skipped`;
  *   - on a RELEASE TAG the release phases are required too.
  *
  * Usage:
@@ -334,7 +336,7 @@ function main() {
   const args = process.argv.slice(2)
   const role = args[0]
   if (role !== 'qualify' && role !== 'summary') {
-    console.error('usage: node scripts/ci-verdict.mjs <qualify|summary> --mode <npm|source> --ref <github-ref> [--event <event>] [--run-split-process] [--release] [--started <epoch>] --phase <job>=<result>...')
+    console.error('usage: node scripts/ci-verdict.mjs <qualify|summary> --mode <npm|source> --ref <github-ref> [--event <event>] [--run-split-process] [--split-process-test-file <file>] [--release] [--started <epoch>] --phase <job>=<result>...')
     process.exit(2)
   }
   const valueOf = (name) => {

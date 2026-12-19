@@ -279,7 +279,7 @@ npm-mode remote branch and enable **Run packed Host/Client Split qualification
 on this npm-mode branch**, leaving `split_process_test_file` empty. Setting
 `split_process_test_file` to `core` runs the 3-shard `split-process-core`
 project; a specific tracked Split Vitest file path runs that one file; neither
-proves the full Release gate. Source Mode skips both Split jobs; a manual
+proves the full Release gate. Source Mode skips all three Split jobs; a manual
 request on a Source Mode or non-branch ref fails explicitly. See the
 [test guide](./testing.md#split-process-vitest-e2e) for the selection rules. A
 manual run qualifies only its actual candidate; it cannot replace a

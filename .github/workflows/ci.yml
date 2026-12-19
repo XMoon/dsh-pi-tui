@@ -1066,7 +1066,7 @@ jobs:
             local role="$1" tree="$2"
             (
               cd "$tree"
-              node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
+              GITHUB_ENV="$inputs/env-$role" node scripts/ci-deps.mjs --mode npm --workspace "$PWD"
               # All three OLD roles are qualification-only builds of the exact
               # candidate source on the same DSH pin. The 0.6.0/rc.5 released
               # package is a different-runtime upgrade boundary, not an input
