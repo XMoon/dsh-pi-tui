@@ -63,6 +63,7 @@ async function startApp(
     onSteer?: (text: string) => void
     onAcceleratedSubmit?: (text: string) => void
     onSubagentSubmit?: (request: { parentSessionId: string; childSessionId: string; text: string; gesture: 'enter' | 'accelerated' | 'explicit-queue' }) => void
+    onFooterModelOpen?: () => void
   } = {},
 ): Promise<{ vt: VirtualTerminal; app: TuiApp }> {
   const vt = new VirtualTerminal(80, 24)
@@ -77,7 +78,7 @@ async function startApp(
     onSingleEscape: events.onSingleEscape,
     onSteer: events.onSteer,
     onSubagentSubmit: events.onSubagentSubmit,
-  })
+  }, events.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: events.onFooterModelOpen })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
@@ -581,4 +582,83 @@ test('semantic plugin actions admit only child or surface-local routes while vie
     for (const action of allowed) assert.equal(viewerActionCapability(action, target), true, action)
     for (const action of blocked) assert.equal(viewerActionCapability(action, target), false, action)
   }
+})
+
+test('bare /model in an interactive viewer opens the child model picker instead of sending to the child', async () => {
+  const parentSubmits: string[] = []
+  const childSubmits: unknown[] = []
+  const opens: number[] = []
+  const { vt, app } = await startApp({
+    onSubmit: (text) => parentSubmits.push(text),
+    onSubagentSubmit: (request) => childSubmits.push(request),
+    onFooterModelOpen: () => { opens.push(1) },
+  })
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  vt.sendInput('/model')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), '/model')
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), '', 'Enter clears the intercepted child draft')
+  assert.deepEqual(childSubmits, [], 'the literal /model never reached the child prompt')
+  assert.deepEqual(parentSubmits, [], 'the parent command never fired from the viewer')
+  assert.deepEqual(opens, [1], 'the exact bare /model opened the model picker once')
+  assert.equal(app.getDraft(), '', 'the child draft was cleared by the interception')
+  // The per-child slot is empty too: closing and reopening shows no stale text.
+  app.setViewerMode(undefined)
+  await vt.waitForRender()
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), '')
+  app.setViewerMode(undefined)
+
+  // Text merely containing /model is not intercepted: the viewer's own submit
+  // path remains the only route.
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  vt.sendInput('look at /model')
+  await vt.waitForRender()
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.equal(opens.length, 1, 'text merely containing /model is not intercepted')
+  assert.equal(childSubmits.length, 1, 'ordinary child text still goes to the child')
+
+  // An explicit queue gesture is not the Enter-only bare /model interception.
+  app.setEditorText('/model')
+  await vt.waitForRender()
+  app.submitDraft('explicit-queue')
+  await vt.waitForRender()
+  assert.equal(opens.length, 1, 'explicit-queue does not open the picker')
+  assert.equal(childSubmits.length, 2, 'the explicit-queue gesture reaches the child')
+
+  // Shell-mode input is never the bare prompt-mode /model command.
+  vt.sendInput('!')
+  await vt.waitForRender()
+  assert.equal(app.inputModeForTest(), 'shell-context')
+  vt.sendInput('/model')
+  await vt.waitForRender()
+  vt.sendInput('\r')
+  await vt.waitForRender()
+  assert.equal(opens.length, 1, 'shell-mode /model never opens the picker')
+  assert.equal(childSubmits.length, 3, 'shell-mode /model reaches the child as shell input')
+  const lastChild = (childSubmits as unknown[]).at(-1) as { text: string } | undefined
+  assert.equal(lastChild?.text, '!/model')
+  app.setViewerMode(undefined)
+  app.stop()
+})
+
+test('a one-shot viewer ignores the bare /model submit path', async () => {
+  const childSubmits: unknown[] = []
+  const opens: number[] = []
+  const { app } = await startApp({
+    onSubagentSubmit: (request) => childSubmits.push(request),
+    onFooterModelOpen: () => { opens.push(1) },
+  })
+  app.setViewerMode(oneShot())
+  app.submitDraft('enter')
+  assert.deepEqual(opens, [], 'one-shot viewers never open the child model picker')
+  assert.deepEqual(childSubmits, [])
+  app.setViewerMode(undefined)
+  app.stop()
 })

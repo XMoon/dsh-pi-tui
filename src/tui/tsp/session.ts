@@ -6288,6 +6288,10 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   // fact in the dock (no derived queue state).
   const composerPort: SubmissionComposerPort = {
     getDraft: () => composer.getDraft(),
+    getAllLiveDrafts: () => {
+      const draft = composer.getDraft()
+      return draft === '' ? [] : [draft]
+    },
     // PR2: a held document is frozen against programmatic writes too (the
     // accepted settlement clears through the composer directly, below).
     setDraft: (text) => { if (!composerHeld()) composer.setDraft(text) },

@@ -1029,6 +1029,12 @@ export interface SurfaceRuntimeOptions {
    *  installed. The footer's model/reasoning fallback reads this fact, not
    *  the presence of a painted composer button. */
   readonly modelPickerAvailable?: () => boolean
+  /** The viewer's current child subject, read live for footer model-click
+   *  admission (only an interactive continuable direct child may switch). */
+  readonly viewerTarget?: () => {
+    readonly mode: 'one-shot' | 'continuable'
+    readonly access: import('../../domain/task/browser.ts').ViewerAccess
+  } | undefined
   /**
    * TSP-7 PR-E: the LATE-BOUND narrow Permission UI seam (TSP only). The
    * composition root assigns the real StatusRuntime owner AFTER
@@ -3457,7 +3463,12 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // `displaySeam().supportsTaskCenter` is the TaskRuntime's own reachability
     // truth (never a shadow capability), read at release time.
     onFooterModelOpen: () => options.openModelPicker?.('models'),
-    footerModelAvailable: () => options.openModelPicker !== undefined && options.modelPickerAvailable?.() === true,
+    footerModelAvailable: () => {
+      if (options.openModelPicker === undefined || options.modelPickerAvailable?.() !== true) return false
+      const viewing = options.viewerTarget?.()
+      return viewing === undefined
+        || (viewing.mode === 'continuable' && viewing.access === 'interactive-direct-child')
+    },
     onFooterTasksOpen: () => task.openTasksBrowser('full'),
     footerTasksAvailable: () => displaySeam().supportsTaskCenter,
   })

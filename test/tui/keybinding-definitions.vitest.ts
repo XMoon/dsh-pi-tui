@@ -125,7 +125,8 @@ test('viewer-blocked parent actions are all defined and configurable', () => {
   assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.editor.external'))
   assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.todo.toggle'))
   assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.transcript.toggleThinking'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.clipboard.pasteMedia'))
+  assert.equal(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.clipboard.pasteMedia'), false,
+    'the viewer host guard lets pasteMedia reach its own interactive/read-only admission')
   assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.tasks.open'))
 })
 

@@ -102,6 +102,7 @@ export function createClientReloadLifetimeOwner(): ClientReloadLifetimeOwner {
   }
   const composer: SubmissionComposerPort & { getDraft(): string } = {
     getDraft: () => draft,
+    getAllLiveDrafts: () => (draft === '' ? [] : [draft]),
     setDraft: (text: string) => { draft = text },
     setEditorText: (text: string) => { draft = text },
     insertIntoEditor: (text: string) => { draft += text },

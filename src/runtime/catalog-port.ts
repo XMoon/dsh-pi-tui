@@ -134,6 +134,10 @@ export interface ModelCatalog {
   /** The effective selection of one currently live ordinary Session. An
    *  absent answer means unknown/unavailable, never a guessed default. */
   sessionSelection(sessionId: string): ModelSelectionDto | undefined
+  /** The effective selection of one child Session's own `modelSelection`
+   *  projection. An empty/unknown projection stays `undefined` — never the
+   *  global default. */
+  childSessionSelection(childSessionId: string): ModelSelectionDto | undefined
   /** The display-only effort for one effective selection: explicit effort when
    *  present, otherwise the current directory's exact `(provider, model)`
    *  advertised default. Never changes the business selection or write payload. */

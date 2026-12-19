@@ -42,11 +42,27 @@ function routesOf(value: unknown): readonly SubagentAllowedModelRoute[] | undefi
   return Object.freeze(routes)
 }
 
+function optionalRouteOf(value: unknown):
+  | { readonly ok: true; readonly route: SubagentAllowedModelRoute | undefined }
+  | { readonly ok: false } {
+  if (value === undefined) return { ok: true, route: undefined }
+  const route = plainRecord(value)
+  if (route === undefined || typeof route.provider !== 'string' || route.provider.length === 0
+    || typeof route.model !== 'string' || route.model.length === 0) return { ok: false }
+  return { ok: true, route: Object.freeze({ provider: route.provider, model: route.model }) }
+}
+
 function modelSelectionOf(value: Record<string, unknown>): SubagentModelSelection | undefined {
   if (!Object.hasOwn(value, 'enabled') || typeof value.enabled !== 'boolean') return undefined
   const allowedModels = routesOf(value.allowedModels)
   if (allowedModels === undefined) return undefined
-  return Object.freeze({ enabled: value.enabled, allowedModels })
+  const defaultModel = optionalRouteOf(value.defaultModel)
+  if (!defaultModel.ok) return undefined
+  return Object.freeze({
+    enabled: value.enabled,
+    allowedModels,
+    ...(defaultModel.route === undefined ? {} : { defaultModel: defaultModel.route }),
+  })
 }
 
 function sameRoutes(
@@ -55,6 +71,14 @@ function sameRoutes(
 ): boolean {
   return left.length === right.length && left.every((route, index) =>
     route.provider === right[index]?.provider && route.model === right[index]?.model)
+}
+
+function sameOptionalRoute(
+  left: SubagentAllowedModelRoute | undefined,
+  right: SubagentAllowedModelRoute | undefined,
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return left.provider === right.provider && left.model === right.model
 }
 
 export function projectSubagentLimits(
@@ -100,6 +124,7 @@ export function projectSubagentModelSelection(
     overridden: Object.freeze({
       enabled: effective.enabled !== inherited.enabled,
       allowedModels: !sameRoutes(effective.allowedModels, inherited.allowedModels),
+      defaultModel: !sameOptionalRoute(effective.defaultModel, inherited.defaultModel),
     }),
   })
 }

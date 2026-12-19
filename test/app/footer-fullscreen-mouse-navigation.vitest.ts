@@ -141,6 +141,11 @@ async function startHarness(options: {
   catalogCommands?: readonly SurfaceCommandSummary[]
   /** Mouse PR4: advertise the mounted pane's Task Center capability. */
   taskCenterCapability?: boolean
+  /** The live viewer subject the surface's footer-model admission reads. */
+  viewerTarget?: () => {
+    readonly mode: 'one-shot' | 'continuable'
+    readonly access: 'interactive-direct-child' | 'readonly-one-shot' | 'readonly-nested'
+  } | undefined
 } = {}): Promise<Harness> {
   const vt = new VirtualTerminal(100, options.rows ?? 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
@@ -197,6 +202,7 @@ async function startHarness(options: {
       void command.openModelPicker(entry)
     },
     modelPickerAvailable: () => command.modelPickerAvailable(),
+    ...(options.viewerTarget === undefined ? {} : { viewerTarget: options.viewerTarget }),
   })
   // The real event routing minimum (the mount needs a current session).
   surface.attachEventRouting({
@@ -343,6 +349,7 @@ async function startHarness(options: {
           failures: [],
         }),
         sessionSelection: () => undefined,
+        childSessionSelection: () => undefined,
         resolveCallConfig: async (config: { provider: string; model: string }) => config,
         discoverModels: async () => [],
         listConfigurableProviders: () => [],
@@ -1355,6 +1362,85 @@ test('the Tasks UI entry follows the LIVE Host-origin authority, not the startup
     await waitFor(() => h.tasksOpens.length === admitted + 1, h.vt)
     assert.equal(h.tasksOpens.length, admitted + 1,
       'the admitted call runs the registered /tasks opener exactly once')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a continuable interactive child footer model click opens the picker; one-shot, nested, tasks and stale releases stay inert', async () => {
+  let target: {
+    readonly mode: 'one-shot' | 'continuable'
+    readonly access: 'interactive-direct-child' | 'readonly-one-shot' | 'readonly-nested'
+  } | undefined = { mode: 'continuable', access: 'interactive-direct-child' }
+  const h = await startHarness({ childSubject: true, viewerTarget: () => target })
+  try {
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    const cell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(cell, `the viewed child model is painted in the footer:\n${screen(h.vt)}`)
+    const tasksHit = (h.app as unknown as {
+      footerPaintedProjection?: { hits: readonly { id: string }[] }
+    }).footerPaintedProjection?.hits.some(hit => hit.id === 'tasks')
+    assert.equal(tasksHit, false, 'a child viewer footer never publishes a tasks hit')
+
+    click(h.vt, cell.x, cell.row)
+    await waitFor(() => screen(h.vt).includes('Models'), h.vt)
+    assert.equal(h.modelOpens(), 1, 'the child footer model click entered the real child model command')
+    h.vt.sendInput('\x1b')
+    await waitFor(() => !screen(h.vt).includes('Models'), h.vt)
+
+    // A viewer switch between press and release retires the footer gesture.
+    press(h.vt, cell.x, cell.row)
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'other',
+      mode: 'continuable',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    release(h.vt, cell.x, cell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'the stale release never opens the replacement child picker')
+
+    // One-shot and readonly-nested viewers keep the model footer inert.
+    target = { mode: 'one-shot', access: 'readonly-one-shot' }
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'other',
+      mode: 'one-shot',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    const oneShotCell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(oneShotCell)
+    click(h.vt, oneShotCell.x, oneShotCell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'a one-shot viewer model cell is inert')
+
+    target = { mode: 'continuable', access: 'readonly-nested' }
+    h.app.setViewerMode({
+      parentSessionId: 'sess-main',
+      childSessionId: 'child-2',
+      label: 'nested',
+      mode: 'continuable',
+      access: 'readonly-nested',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+    const nestedCell = cellOf(h.vt, '[deepseek/deepseek-v4-flash]')
+    assert.ok(nestedCell)
+    click(h.vt, nestedCell.x, nestedCell.row)
+    await h.vt.waitForRender()
+    assert.equal(h.modelOpens(), 1, 'a readonly-nested viewer model cell is inert')
   } finally {
     h.dispose()
   }

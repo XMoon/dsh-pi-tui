@@ -73,6 +73,7 @@ function startHarness(): Harness {
   const writeResolvers: ((outcome: WriteOutcome) => void)[] = []
   const composer = {
     getDraft: () => draft,
+    getAllLiveDrafts: () => (draft === '' ? [] : [draft]),
     setDraft: (text: string) => { draft = text },
     setEditorText: (text: string) => { draft = text },
     insertIntoEditor: (text: string) => { draft += text },

@@ -12,6 +12,7 @@ import {
   projectSubagentAllowlist,
   allowlistRouteKey,
   allowlistSummary,
+  defaultModelSummary,
   type AllowlistCatalogState,
   type SubagentAllowlistModelRow,
 } from '../pickers/subagent-model-menu.ts'
@@ -68,23 +69,26 @@ interface Question {
   readonly leave?: () => void
 }
 
-const FIELDS = ['maxDepth', 'maxActiveSubagents', 'enabled', 'allowedModels'] as const
+const FIELDS = ['maxDepth', 'maxActiveSubagents', 'defaultModel', 'enabled', 'allowedModels'] as const
 const NUMBER_FIELDS: readonly NumberField[] = ['maxDepth', 'maxActiveSubagents']
 const LABELS: Record<SubagentSettingsField, string> = {
   maxDepth: 'Maximum depth',
   maxActiveSubagents: 'Parallelism',
+  defaultModel: 'Default model',
   enabled: 'Enabled',
   allowedModels: 'Allowed models',
 }
 const FULL_LABELS: Record<SubagentSettingsField, string> = {
   maxDepth: 'Maximum recursion depth',
   maxActiveSubagents: 'Subagent parallelism limit',
+  defaultModel: 'Default Subagent model',
   enabled: 'Enabled',
   allowedModels: 'Allowed models',
 }
 const SECTION_OF: Record<SubagentSettingsField, 'Limits' | 'Model selection'> = {
   maxDepth: 'Limits',
   maxActiveSubagents: 'Limits',
+  defaultModel: 'Model selection',
   enabled: 'Model selection',
   allowedModels: 'Model selection',
 }
@@ -100,6 +104,15 @@ const GROUP_REFRESH = ['Refresh discards unsaved edits.', 'The staged values are
 const AMBIGUOUS_COPY = ['The Host may have applied changes.', 'Leaving does not undo them.'] as const
 /** The ONE recovery line of an accepted-but-unattributable write. */
 const MAY_HAVE_BEEN_SAVED = 'The change may have been saved. Refresh and check.'
+
+type DirectoryRow =
+  | { readonly kind: 'inherit'; readonly key: '__inherit__'; readonly label: string; readonly group: 'inherit' }
+  | {
+    readonly kind: 'model'
+    readonly key: string
+    readonly model: SubagentAllowlistModelRow
+    readonly group: string
+  }
 
 function fit(text: string, width: number): string {
   const line = truncateToWidth(text, Math.max(0, width), '…', false)
@@ -145,6 +158,8 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   private rowGrant = 8
   private revision = 0
   private view: 'browse' | 'directory' = 'browse'
+  private directoryMode: 'allowed' | 'default' = 'allowed'
+  private lastDirectoryMode: 'allowed' | 'default' | undefined
   private fieldIndex = 0
   private browseOffset = 0
   private directoryOffset = 0
@@ -258,7 +273,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     return `${this.revision}|${snapshot.revision}|${this.authorityIdentity(snapshot)}|${snapshot.loading}|${snapshot.saving}`
       + `|${this._focused}|${this.view}|${this.advanced ? 'adv' : ''}|${this.numberInput === undefined ? '' : 'input'}`
       + `|${this.question === undefined ? '' : `${this.question.kind}:${this.question.instance}`}`
-      + `|${this.fieldIndex}|${this.selectedRoute ?? ''}|${this.searching ? 'search' : ''}`
+      + `|${this.fieldIndex}|${this.directoryMode}|${this.selectedRoute ?? ''}|${this.searching ? 'search' : ''}`
       + `|${this.catalogAuthority ?? ''}|${this.handoff === 0 ? '' : 'handoff'}|${this.feedback ?? ''}`
   }
   private questionIdentity(): string | undefined {
@@ -297,6 +312,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   private fieldValue(snapshot: SubagentSettingsSnapshot, field: SubagentSettingsField): string {
     const section = this.sectionOf(snapshot, field)
     if (section.source.kind !== 'ready') return 'Unknown'
+    if (field === 'defaultModel') return defaultModelSummary(snapshot.defaultModel)
     const reset = (section.patch as Readonly<Partial<Record<SubagentSettingsField, { readonly kind: string }>>>)[field]?.kind === 'reset'
     if (reset) return 'Reset staged'
     if (field === 'maxDepth') return snapshot.depthText === '' ? 'Reset staged' : snapshot.depthText
@@ -309,6 +325,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     if (section.source.kind !== 'ready') return 'Unknown'
     const source = section.source as Extract<typeof section.source, { kind: 'ready' }>
     if (field === 'maxDepth' || field === 'maxActiveSubagents') return String((source.effective as Record<string, unknown>)[field])
+    if (field === 'defaultModel') return defaultModelSummary((source.effective as { defaultModel?: SubagentAllowedModelRoute }).defaultModel)
     if (field === 'enabled') return (source.effective as { enabled: boolean }).enabled ? 'On' : 'Off'
     return allowlistSummary((source.effective as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels)
   }
@@ -317,6 +334,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     if (section.source.kind !== 'ready') return 'Unknown'
     const source = section.source as Extract<typeof section.source, { kind: 'ready' }>
     if (field === 'maxDepth' || field === 'maxActiveSubagents') return String((source.inherited as Record<string, unknown>)[field])
+    if (field === 'defaultModel') return defaultModelSummary((source.inherited as { defaultModel?: SubagentAllowedModelRoute }).defaultModel)
     if (field === 'enabled') return (source.inherited as { enabled: boolean }).enabled ? 'On' : 'Off'
     return allowlistSummary((source.inherited as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels)
   }
@@ -332,6 +350,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     const entry = (section.patch as Readonly<Partial<Record<SubagentSettingsField, { readonly kind: string; readonly value?: unknown }>>>)[field]
     if (entry === undefined) return undefined
     if (entry.kind === 'reset') return 'official unset'
+    if (field === 'defaultModel') return defaultModelSummary(entry.value as SubagentAllowedModelRoute | undefined)
     if (field === 'enabled') return entry.value === true ? 'On' : 'Off'
     if (field === 'allowedModels') return allowlistSummary(entry.value as readonly SubagentAllowedModelRoute[])
     return String(entry.value)
@@ -491,13 +510,24 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     this.advancedFactLines = []
     this.changed()
   }
-  private openDirectory(): void {
+  private openDirectory(mode: 'allowed' | 'default'): void {
     if (this.view === 'directory') return
-    if (!this.editable('allowedModels', this.controller.snapshot())) return
+    const snapshot = this.controller.snapshot()
+    if (!this.editable(mode === 'default' ? 'defaultModel' : 'allowedModels', snapshot)) return
+    if (this.lastDirectoryMode !== mode) {
+      this.searchInput.setValue('')
+      this.searching = false
+      this.searchInput.focused = false
+      this.selectedRoute = undefined
+      this.directoryOffset = 0
+      this.routeNotice = undefined
+    }
+    this.directoryMode = mode
+    this.lastDirectoryMode = mode
     // First/new-authority entry reveals the selected route. Re-entering the
     // same live directory (Back -> Manage) preserves its manually scrolled
     // offset/query/key; it is the same projection, not a fresh disclosure.
-    const sameAuthority = this.catalogAuthority === this.authorityIdentity(this.controller.snapshot())
+    const sameAuthority = this.catalogAuthority === this.authorityIdentity(snapshot)
     this.view = 'directory'
     this.revealSelection = !sameAuthority
     if (!sameAuthority) this.directoryOffset = 0
@@ -535,46 +565,80 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     this.feedback = undefined
     this.changed()
   }
-  private directoryModels(snapshot: SubagentSettingsSnapshot): readonly SubagentAllowlistModelRow[] {
-    const models = projectSubagentAllowlist({ catalog: this.catalog, allowed: snapshot.allowedModels }).models
+  private directoryProjection(snapshot: SubagentSettingsSnapshot) {
+    const allowed = this.directoryMode === 'default'
+      ? (snapshot.defaultModel === undefined ? [] : [snapshot.defaultModel])
+      : snapshot.allowedModels
+    return projectSubagentAllowlist({ catalog: this.catalog, allowed })
+  }
+  private directoryRows(snapshot: SubagentSettingsSnapshot): readonly DirectoryRow[] {
+    const rows: DirectoryRow[] = []
+    if (this.directoryMode === 'default') {
+      const source = snapshot.selection.source
+      const inherited = source.kind === 'ready' ? source.inherited.defaultModel : undefined
+      const label = inherited === undefined
+        ? 'Same as parent agent'
+        : `Reset to inherited (${inherited.provider} / ${inherited.model})`
+      rows.push({ kind: 'inherit', key: '__inherit__', label, group: 'inherit' })
+    }
+    for (const model of this.directoryProjection(snapshot).models) {
+      rows.push({
+        kind: 'model',
+        key: allowlistRouteKey(model.providerId, model.modelId),
+        model,
+        group: model.savedRoute === undefined ? `provider:${model.providerId}` : 'saved',
+      })
+    }
     const query = this.searchInput.getValue()
-    if (query.trim() === '') return models
-    const groups: SubagentAllowlistModelRow[][] = []
+    if (query.trim() === '') return rows
+    const groups: DirectoryRow[][] = []
     let lastGroupKey: string | undefined
-    for (const model of models) {
-      const groupKey = model.savedRoute === undefined ? `provider:${model.providerId}` : 'saved'
-      if (groupKey !== lastGroupKey) {
-        lastGroupKey = groupKey
-        groups.push([model])
+    for (const row of rows) {
+      if (row.group !== lastGroupKey) {
+        lastGroupKey = row.group
+        groups.push([row])
       } else {
-        groups[groups.length - 1]!.push(model)
+        groups[groups.length - 1]!.push(row)
       }
     }
     return groups.flatMap(group =>
       new TextSearchIndex(group, row => ({
-        fuzzy: [row.providerId, row.providerName, row.modelId, row.modelName],
+        fuzzy: row.kind === 'inherit'
+          ? [row.label, 'inherit', 'parent', 'reset']
+          : [row.model.providerId, row.model.providerName, row.model.modelId, row.model.modelName],
       })).search(query),
     )
   }
-  private ensureRouteSelection(models: readonly SubagentAllowlistModelRow[]): void {
-    if (models.some(row => allowlistRouteKey(row.providerId, row.modelId) === this.selectedRoute)) return
-    const first = models.find(row => row.allowed) ?? models[0]
-    this.selectedRoute = first === undefined ? undefined : allowlistRouteKey(first.providerId, first.modelId)
+  private ensureRouteSelection(snapshot: SubagentSettingsSnapshot, rows: readonly DirectoryRow[]): void {
+    if (rows.some(row => row.key === this.selectedRoute)) return
+    let preferred: string | undefined
+    if (this.directoryMode === 'default') {
+      const route = snapshot.defaultModel
+      preferred = route === undefined ? '__inherit__' : allowlistRouteKey(route.provider, route.model)
+    } else {
+      preferred = rows.find(row => row.kind === 'model' && row.model.allowed)?.key
+    }
+    this.selectedRoute = rows.find(row => row.key === preferred)?.key ?? rows[0]?.key
   }
   private moveRoute(delta: number): void {
-    const models = this.directoryModels(this.controller.snapshot())
-    this.ensureRouteSelection(models)
-    const index = models.findIndex(row => allowlistRouteKey(row.providerId, row.modelId) === this.selectedRoute)
-    const next = models[Math.max(0, Math.min(models.length - 1, index + delta))]
-    this.selectedRoute = next === undefined ? undefined : allowlistRouteKey(next.providerId, next.modelId)
+    const snapshot = this.controller.snapshot()
+    const rows = this.directoryRows(snapshot)
+    this.ensureRouteSelection(snapshot, rows)
+    const index = rows.findIndex(row => row.key === this.selectedRoute)
+    const next = rows[Math.max(0, Math.min(rows.length - 1, index + delta))]
+    this.selectedRoute = next?.key
     this.revealSelection = true
     this.routeNotice = undefined
     this.changed()
   }
+  private selectedDirectoryRow(snapshot: SubagentSettingsSnapshot): DirectoryRow | undefined {
+    const rows = this.directoryRows(snapshot)
+    this.ensureRouteSelection(snapshot, rows)
+    return rows.find(row => row.key === this.selectedRoute)
+  }
   private selectedModel(snapshot: SubagentSettingsSnapshot): SubagentAllowlistModelRow | undefined {
-    const models = this.directoryModels(snapshot)
-    this.ensureRouteSelection(models)
-    return models.find(row => allowlistRouteKey(row.providerId, row.modelId) === this.selectedRoute)
+    const row = this.selectedDirectoryRow(snapshot)
+    return row?.kind === 'model' ? row.model : undefined
   }
   private routeBlockReason(snapshot: SubagentSettingsSnapshot, model: SubagentAllowlistModelRow): string | undefined {
     if (!model.allowed) return undefined
@@ -583,10 +647,21 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     }
     return undefined
   }
-  private routeActionLabel(snapshot: SubagentSettingsSnapshot, model: SubagentAllowlistModelRow): string | undefined {
+  private routeActionLabel(snapshot: SubagentSettingsSnapshot, row: DirectoryRow): string | undefined {
+    if (this.directoryMode === 'default') {
+      return this.editable('defaultModel', snapshot) ? 'Select [Enter]' : undefined
+    }
+    if (row.kind !== 'model') return undefined
     if (!this.editable('allowedModels', snapshot)) return undefined
-    if (this.routeBlockReason(snapshot, model) !== undefined) return undefined
-    return model.allowed ? 'Remove route [Enter]' : 'Add route [Enter]'
+    if (this.routeBlockReason(snapshot, row.model) !== undefined) return undefined
+    return row.model.allowed ? 'Remove route [Enter]' : 'Add route [Enter]'
+  }
+  private directoryActionWord(snapshot: SubagentSettingsSnapshot): string | undefined {
+    const row = this.selectedDirectoryRow(snapshot)
+    if (row === undefined) return undefined
+    if (this.directoryMode === 'default') return this.routeActionLabel(snapshot, row)
+    if (row.kind !== 'model' || this.routeActionLabel(snapshot, row) === undefined) return undefined
+    return row.model.allowed ? 'Remove route [Enter]' : 'Add route [Enter]'
   }
 
   // ── local commits (callbacks may re-enter synchronously) ──────────────────
@@ -695,6 +770,60 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
   private stageRouteToggle(): void {
     if (this.disposed || this.handoff !== 0 || this.searching || this.view !== 'directory') return
     const snapshot = this.controller.snapshot()
+    if (this.directoryMode === 'default') {
+      if (!this.editable('defaultModel', snapshot)) return
+      if (!this.paintedActions.has('route-toggle')) return
+      const row = this.selectedDirectoryRow(snapshot)
+      if (row === undefined) return
+      const captured = snapshot.selection.source
+      const token = this.beginLocal()
+      try {
+        this.controller.setDefaultModel(row.kind === 'inherit'
+          ? undefined
+          : { provider: row.model.providerId, model: row.model.modelId })
+        const staged = this.controller.snapshot()
+        if (this.disposed || this.handoff !== token) return
+        const expected = row.kind === 'inherit'
+          ? (captured.kind === 'ready' && captured.effective.defaultModel === undefined
+            ? undefined
+            : { kind: 'reset' as const })
+          : (captured.kind === 'ready'
+            && captured.effective.defaultModel?.provider === row.model.providerId
+            && captured.effective.defaultModel?.model === row.model.modelId
+            ? undefined
+            : { kind: 'set' as const, value: { provider: row.model.providerId, model: row.model.modelId } })
+        const patchEntry = staged.selection.patch.defaultModel
+        let patchMatches = false
+        if (expected === undefined) patchMatches = patchEntry === undefined
+        else if (expected.kind === 'reset') patchMatches = patchEntry?.kind === 'reset'
+        else patchMatches = patchEntry?.kind === 'set'
+          && patchEntry.value?.provider === expected.value.provider
+          && patchEntry.value?.model === expected.value.model
+        const accepted = staged.notice === undefined && staged.issues.defaultModel === undefined
+          && staged.selection.current && staged.selection.source.kind === 'ready'
+          && captured.kind === 'ready'
+          && staged.selection.source.revision === captured.revision
+          && staged.selection.source.generation === captured.generation
+          && patchMatches
+        if (!accepted) {
+          this.routeNotice = staged.notice ?? staged.issues.defaultModel
+            ?? 'Host settings changed or are unavailable; cancel and refresh.'
+          this.changed()
+          return
+        }
+        this.searching = false
+        this.searchInput.focused = false
+        this.routeNotice = undefined
+        this.view = 'browse'
+        this.fieldIndex = FIELDS.indexOf('defaultModel')
+        this.revealSelection = true
+        this.browseOffset = 0
+        this.feedback = staged.dirty ? undefined : 'no-changes'
+      } finally {
+        this.endLocal(token)
+      }
+      return
+    }
     if (!this.editable('allowedModels', snapshot)) return
     if (!this.paintedActions.has('route-toggle')) return
     const model = this.selectedModel(snapshot)
@@ -951,10 +1080,12 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     }
     if (field === 'maxDepth' || field === 'maxActiveSubagents') this.openInput()
     else if (field === 'enabled') this.stageToggle()
-    else this.openDirectory()
+    else if (field === 'defaultModel') this.openDirectory('default')
+    else this.openDirectory('allowed')
   }
   private fieldActionOf(field: SubagentSettingsField): BarAction {
-    return field === 'enabled' ? 'toggle' : field === 'allowedModels' ? 'manage' : 'edit'
+    return field === 'enabled' ? 'toggle'
+      : field === 'defaultModel' || field === 'allowedModels' ? 'manage' : 'edit'
   }
 
   private scrollKey(data: string): boolean {
@@ -1412,7 +1543,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     for (const field of FIELDS) {
       const section = this.sectionOf(snapshot, field)
       if (field === 'maxDepth') lines.push({ text: color.textDim('Limits') })
-      if (field === 'enabled') lines.push({ text: color.textDim('Model selection') })
+      if (field === 'defaultModel') lines.push({ text: color.textDim('Model selection') })
       const selected = index === this.fieldIndex
       const active = selected && this.focused
       const marker = active ? color.primary('> ') : '  '
@@ -1493,7 +1624,9 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     return { lines, saveFacts: { ...(countLines === undefined ? {} : { count: countLines }), dirty: dirtyBlocks } }
   }
   private fieldActionLabel(field: SubagentSettingsField): string {
-    return field === 'enabled' ? 'Toggle [Enter]' : field === 'allowedModels' ? 'Manage [Enter]' : 'Edit [Enter]'
+    return field === 'enabled' ? 'Toggle [Enter]'
+      : field === 'defaultModel' ? 'Choose [Enter]'
+        : field === 'allowedModels' ? 'Manage [Enter]' : 'Edit [Enter]'
   }
   private inputLines(width: number, snapshot: SubagentSettingsSnapshot): {
     lines: ContentLine[]
@@ -1601,21 +1734,34 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
     const lines: ContentLine[] = []
     const rowWidth = Math.min(width, 64)
     const copyWidth = Math.min(width, 72)
-    const models = this.directoryModels(snapshot)
-    this.ensureRouteSelection(models)
+    const rows = this.directoryRows(snapshot)
+    this.ensureRouteSelection(snapshot, rows)
     let group: string | undefined
-    for (const model of models) {
-      const key = allowlistRouteKey(model.providerId, model.modelId)
-      const groupKey = model.savedRoute === undefined ? `provider:${model.providerId}` : 'saved'
-      if (groupKey !== group) {
-        group = groupKey
-        lines.push({ text: color.textDim(sanitizedPhysicalLine(model.savedRoute === undefined ? model.providerName : 'Saved routes')) })
+    for (const row of rows) {
+      const key = row.key
+      if (row.group !== group) {
+        group = row.group
+        const header = row.kind === 'inherit'
+          ? 'Inherited'
+          : row.model.savedRoute === undefined ? row.model.providerName : 'Saved routes'
+        lines.push({ text: color.textDim(sanitizedPhysicalLine(header)) })
       }
       const selected = key === this.selectedRoute
       const active = selected && this.focused && !this.searching
       const marker = active ? color.primary('> ') : '  '
-      const chip = model.allowed ? ' [allowed]' : ''
-      const label = sanitizedPhysicalLine(model.modelName ?? model.modelId)
+      let chip = ''
+      if (row.kind === 'inherit') {
+        if (snapshot.defaultModel === undefined) chip = ' [selected]'
+      } else if (this.directoryMode === 'allowed') {
+        if (row.model.allowed) chip = ' [allowed]'
+      } else if (snapshot.defaultModel !== undefined
+        && snapshot.defaultModel.provider === row.model.providerId
+        && snapshot.defaultModel.model === row.model.modelId) {
+        chip = ' [selected]'
+      }
+      const label = row.kind === 'inherit'
+        ? sanitizedPhysicalLine(row.label)
+        : sanitizedPhysicalLine(row.model.modelName ?? row.model.modelId)
       const room = Math.max(1, rowWidth - 2 - (chip === '' ? 0 : visibleWidth(chip)))
       const name = truncateToWidth(label, room, '…', false)
       const text = `${marker}${selected ? color.textStrong(name) : color.text(name)}${chip === '' ? '' : color.textMuted(chip)}`
@@ -1627,22 +1773,34 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
       })
       if (!selected || searching) continue
       const detail = (line: ContentLine): ContentLine => ({ ...line, routeKey: key })
-      for (const line of this.note(`${model.providerId} / ${model.modelId}`, copyWidth)) lines.push(detail(line))
-      const section = snapshot.selection
-      if (section.source.kind === 'ready' && section.dirty) {
-        const effectiveMember = (section.source.effective as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels
-          .some(route => route.provider === model.providerId && route.model === model.modelId)
-        for (const line of this.note(`Current: ${effectiveMember ? 'allowed' : 'not allowed'}`, copyWidth)) lines.push(detail(line))
+      if (row.kind === 'model') {
+        const model = row.model
+        for (const line of this.note(`${model.providerId} / ${model.modelId}`, copyWidth)) lines.push(detail(line))
+        const section = snapshot.selection
+        if (section.source.kind === 'ready' && section.dirty) {
+          if (this.directoryMode === 'default') {
+            const effectiveMember = snapshot.defaultModel !== undefined
+              && snapshot.defaultModel.provider === model.providerId
+              && snapshot.defaultModel.model === model.modelId
+            for (const line of this.note(`Current: ${effectiveMember ? 'default' : 'not default'}`, copyWidth)) lines.push(detail(line))
+          } else {
+            const effectiveMember = (section.source.effective as { allowedModels: readonly SubagentAllowedModelRoute[] }).allowedModels
+              .some(route => route.provider === model.providerId && route.model === model.modelId)
+            for (const line of this.note(`Current: ${effectiveMember ? 'allowed' : 'not allowed'}`, copyWidth)) lines.push(detail(line))
+          }
+        }
+        if (model.savedRoute !== undefined) {
+          const note = model.savedRoute === 'absent' ? 'Saved route not listed in the current directory.'
+            : model.savedRoute === 'catalog-loading' ? 'Saved route; the model directory is still loading.'
+              : model.savedRoute === 'provider-unavailable' ? "Saved route; this provider's directory is unavailable."
+                : 'Saved route; the model directory is unavailable.'
+          for (const line of this.note(note, copyWidth)) lines.push(detail(line))
+        }
       }
-      if (model.savedRoute !== undefined) {
-        const note = model.savedRoute === 'absent' ? 'Saved route not listed in the current directory.'
-          : model.savedRoute === 'catalog-loading' ? 'Saved route; the model directory is still loading.'
-            : model.savedRoute === 'provider-unavailable' ? "Saved route; this provider's directory is unavailable."
-              : 'Saved route; the model directory is unavailable.'
-        for (const line of this.note(note, copyWidth)) lines.push(detail(line))
-      }
-      const actionLabel = this.routeActionLabel(snapshot, model)
-      const blocked = this.routeBlockReason(snapshot, model)
+      const actionLabel = this.routeActionLabel(snapshot, row)
+      const blocked = row.kind === 'model' && this.directoryMode === 'allowed'
+        ? this.routeBlockReason(snapshot, row.model)
+        : undefined
       if (actionLabel !== undefined && visibleWidth(actionLabel) <= rowWidth) {
         lines.push(detail({
           text: color.primary(actionLabel),
@@ -1650,11 +1808,11 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
         }))
       } else if (blocked !== undefined) for (const line of this.note(blocked, copyWidth, color.warning)) lines.push(detail(line))
     }
-    const projection = projectSubagentAllowlist({ catalog: this.catalog, allowed: snapshot.allowedModels })
+    const projection = this.directoryProjection(snapshot)
     for (const failure of projection.failures) {
       lines.push(...this.note(`Unavailable: ${failure.providerName}: ${failure.message}`, copyWidth, color.error))
     }
-    if (models.length === 0) {
+    if (rows.length === 0) {
       lines.push(...this.note(this.catalog.state === 'loading' ? 'Loading models…'
         : this.catalog.state === 'ready' ? 'No matching models' : 'Model directory unavailable', copyWidth))
     } else if (this.catalog.state === 'loading') {
@@ -1808,11 +1966,7 @@ export class SubagentSettingsPage implements EmbeddedSpecialistPage {
           { text: 'Back [Esc]', priority: 1000, escape: true },
         ]
       } else {
-        const model = this.selectedModel(snapshot)
-        const action = model === undefined ? undefined : this.routeActionLabel(snapshot, model)
-        const actionWord = model !== undefined && action !== undefined && routeActionRead
-          ? `${model.allowed ? 'Remove' : 'Add'} route [Enter]`
-          : undefined
+        const actionWord = routeActionRead ? this.directoryActionWord(snapshot) : undefined
         segments = [
           ...(actionWord === undefined ? [] : [{ text: actionWord, priority: 850, action: 'route-toggle' as const }]),
           { text: `Search [${KEYS.search}]`, priority: 400, action: 'search' as const },

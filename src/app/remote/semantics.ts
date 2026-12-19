@@ -428,7 +428,7 @@ export function createRemoteSemantics(
       options.archiveSubscribe,
       options.archiveTerminal,
     ),
-    subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility),
+    subagent: new RemoteSubagentPort(remote.subagents, options.archiveEligibility, generation),
     catalog: {
       models: modelCatalog,
       presets: presetCatalog,

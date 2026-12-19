@@ -387,6 +387,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
   let app!: TuiApp
   const composer = {
     getDraft: () => app.getDraft(),
+    getAllLiveDrafts: () => app.getAllLiveDrafts(),
     setDraft: (text: string) => { app.setDraft(text) },
     setEditorText: (text: string) => { app.setEditorText(text) },
     insertIntoEditor: (text: string) => { app.insertIntoEditor(text) },

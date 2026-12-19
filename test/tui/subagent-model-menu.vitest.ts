@@ -88,3 +88,9 @@ test('a provider-side failure never claims that provider\'s saved routes absent'
   assert.equal(okGone.savedRoute, 'absent',
     'the loaded provider\'s omission IS provable')
 })
+
+test('defaultModelSummary distinguishes inherited from an explicit route', async () => {
+  const { defaultModelSummary } = await import('../../src/tui/pickers/subagent-model-menu.ts')
+  assert.equal(defaultModelSummary(undefined), 'Same as parent agent')
+  assert.equal(defaultModelSummary({ provider: 'p', model: 'm' }), 'p / m')
+})

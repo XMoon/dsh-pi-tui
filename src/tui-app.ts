@@ -3272,7 +3272,8 @@ const VIEWER_BACK_HIT = 'back'
 type FooterPressGesture = {
   readonly screen: TuiAltScreen
   readonly compositionRevision: number
-  readonly subjectKind: 'main'
+  readonly subjectKind: 'main' | 'subagent'
+  readonly viewerGeneration?: number
   readonly id: FooterClickId
   readonly placement: string
   /** Absolute screen cell (0-based; half-open columns). */
@@ -4120,7 +4121,12 @@ export class TuiApp {
    * apart from the transcript-cell gesture: the preview is pinned chrome,
    * not a transcript row, and its release must re-prove the exact draft
    * text/occurrence geometry it was pressed against. */
-  private draftPreviewGesture: { remove: DraftPreviewRemoveHit; columns: number; termRows: number } | undefined
+  private draftPreviewGesture: {
+    remove: DraftPreviewRemoveHit
+    columns: number
+    termRows: number
+    viewerGeneration: number
+  } | undefined
   /** PR3: the transient footer click provenance. The pending projection is
    * the last COMPOSED footer (waiting for its frame commit); the painted
    * projection describes the frame the user actually saw; the press gesture
@@ -5840,14 +5846,7 @@ export class TuiApp {
       // child-scoped follow-up to the parent.
       const target = this.viewerMode
       if (target !== undefined && isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
-        this.clearNotify()
-        this.resetEditorMode()
-        this.events.onSubagentSubmit?.({
-          parentSessionId: target.parentSessionId,
-          childSessionId: target.childSessionId,
-          text: serialized,
-        gesture,
-        })
+        this.submitInteractiveViewerDraft(target, serialized, gesture)
         return
       }
       this.rememberInput(serialized)
@@ -8664,6 +8663,8 @@ export class TuiApp {
         // without probing the clipboard (no orphan DraftImageStore bytes, no
         // "attached" notice beside a document that refuses the placeholder).
         if (this.composerHeld() || this.disposed || this.surfaceStopped) return true
+        if (this.viewerMode !== undefined
+          && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) return true
         if (this.events.onClipboardPaste === undefined) return false
         this.events.onClipboardPaste()
         return true
@@ -16447,7 +16448,6 @@ export class TuiApp {
     if (pending === undefined || pending.revision !== painted.revision) return undefined
     // Inside the painted footer box the press is CONSUMED even when no hit
     // applies: the footer is not a transcript surface.
-    if (painted.subjectKind !== 'main') return undefined
     // The transcript-search box's passthrough exception belongs to transcript
     // inspection ONLY: any visible modal — search included — blocks footer
     // navigation, as does a non-capturing overlay actually painted here.
@@ -16458,10 +16458,19 @@ export class TuiApp {
     const hit = painted.hits.find(candidate =>
       candidate.row === y && x >= candidate.startCol && x < candidate.endCol)
     if (hit === undefined) return undefined
+    if (painted.subjectKind === 'subagent') {
+      if (hit.id !== 'model') return undefined
+      const viewing = this.viewerMode
+      if (viewing === undefined
+        || !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))
+        || this.footerModelAvailable?.() !== true) return undefined
+    }
+    const subjectKind = painted.subjectKind === 'subagent' ? 'subagent' as const : 'main' as const
     return {
       screen: painted.screen,
       compositionRevision: painted.revision,
-      subjectKind: 'main',
+      subjectKind,
+      ...(subjectKind === 'subagent' ? { viewerGeneration: this.viewerGeneration } : {}),
       id: hit.id,
       placement: hit.placement,
       row: hit.row,
@@ -16490,8 +16499,8 @@ export class TuiApp {
     // paint.
     const pending = this.footerPendingProjection
     if (pending === undefined || pending.revision !== painted.revision) return
-    if (painted.subjectKind !== 'main') return
-    if (this.statusStore.snapshot().view.subject.kind !== 'main') return
+    if (painted.subjectKind !== pressed.subjectKind) return
+    if (this.statusStore.snapshot().view.subject.kind !== pressed.subjectKind) return
     if (this.taskQuick.focused || this.optionalSeatOwnsKeyboard()) return
     if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return
     if (this.overlayBroker.hasVisibleModalOverlay()) return
@@ -16507,6 +16516,16 @@ export class TuiApp {
     if (current === undefined) return
     // The painted geometry is not a capability: re-read the live business
     // availability the original owner exposes.
+    if (pressed.subjectKind === 'subagent') {
+      if (pressed.id !== 'model') return
+      if (this.viewerGeneration !== pressed.viewerGeneration) return
+      const viewing = this.viewerMode
+      if (viewing === undefined
+        || !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))) return
+      if (this.footerModelOpen === undefined || this.footerModelAvailable?.() !== true) return
+      this.footerModelOpen()
+      return
+    }
     if (pressed.id === 'model') {
       if (this.footerModelOpen === undefined || this.footerModelAvailable?.() !== true) return
       this.footerModelOpen()
@@ -17605,6 +17624,7 @@ export class TuiApp {
           remove,
           columns: preview.columns,
           termRows: preview.termRows,
+          viewerGeneration: this.viewerGeneration,
         }
       }
       return
@@ -17813,6 +17833,7 @@ export class TuiApp {
     const pressedPreview = this.draftPreviewGesture
     if (pressedPreview !== undefined) {
       this.draftPreviewGesture = undefined
+      if (pressedPreview.viewerGeneration !== this.viewerGeneration) return
       if (this.activeQuestions !== undefined || this.approvals.isActive()) return
       if (this.overlayBlocksTranscriptPointer() || this.searchOverlayCoversCell(x, y)) return
       const preview = this.draftPreviewHitAt(y)
@@ -18944,14 +18965,23 @@ export class TuiApp {
    */
   private acceptHostPastedText(commit: TuiEditorPasteCommit): void {
     if (this.events.onTerminalPastedPath === undefined) return
-    if (this.disposed || this.viewerMode !== undefined) return
+    if (this.disposed) return
+    const viewing = this.viewerMode
+    if (viewing !== undefined
+      && !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))) return
     if (this.seatEditor().id !== 'host' || this.editor.getInputMode() !== 'prompt') return
     const id = this.pasteRanges.add(commit.span)
     if (id === undefined) return
+    const startedInViewer = viewing !== undefined
+    const capturedViewerGeneration = this.viewerGeneration
     const receipt: PastedPathReceipt = {
       text: commit.text,
       seatCurrent: () => !this.disposed
-        && this.viewerMode === undefined
+        && this.viewerGeneration === capturedViewerGeneration
+        && (startedInViewer
+          ? this.viewerMode !== undefined
+            && isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))
+          : this.viewerMode === undefined)
         && this.seatEditor().id === 'host'
         && this.editor.getInputMode() === 'prompt',
       hasLivePath: (path) => this.pasteRanges.live(id)?.expected === path,
@@ -19020,8 +19050,7 @@ export class TuiApp {
    * path (`/image`, Ctrl+V). A replacement editor without cursor insertion
    * falls back to appending at the end of the draft; the host editor
    * inserts at the cursor (fork `Editor.insertTextAtCursor`). In a
-   * continuable viewer the insert targets the CHILD draft (image support
-   * in the viewer is a later milestone — text-only follow-ups for now).
+   * continuable viewer the insert targets the CHILD draft.
    */
   insertIntoEditor(text: string): void {
     this.clearExitConfirmation()
@@ -19357,6 +19386,48 @@ export class TuiApp {
     this.subagentDrafts.set(childSessionId, current === '' ? text : `${current}\n\n${text}`)
   }
 
+  /** The ONE interactive-viewer submit path shared by Enter, the semantic
+   * submit action and the replacement-editor fallback: reserve the staged
+   * images before the clear, recover them on refusal, and intercept only an
+   * exact bare `/model` in prompt mode for the viewer's own model picker. */
+  private submitInteractiveViewerDraft(
+    target: SubagentViewerTarget,
+    serialized: string,
+    gesture: ComposerSubmitRequest,
+  ): void {
+    if (this.disposed) return
+    if (!isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) return
+    if (this.blocksPastedPathDelivery(serialized)) return
+    if (gesture === 'enter' && this.editor.getInputMode() === 'prompt' && serialized.trim() === '/model') {
+      this.clearNotify()
+      this.subagentDrafts.set(target.childSessionId, '')
+      this.seatEditor().setText('')
+      this.editorSeatHolder.notifyChanged()
+      this.resetEditorMode()
+      this.requestRender()
+      this.footerModelOpen?.()
+      return
+    }
+    if (this.events.onSubagentSubmit === undefined) return
+    this.clearNotify()
+    const bridgeRelease = this.draftImagePreviewReserve?.(serialized)
+    try {
+      this.subagentDrafts.set(target.childSessionId, '')
+      this.seatEditor().setText('')
+      this.editorSeatHolder.notifyChanged()
+      this.resetEditorMode()
+      this.requestRender()
+      this.events.onSubagentSubmit({
+        parentSessionId: target.parentSessionId,
+        childSessionId: target.childSessionId,
+        text: serialized,
+        gesture,
+      })
+    } finally {
+      bridgeRelease?.()
+    }
+  }
+
   /** A composer submit gesture in a continuable viewer: snapshot the child draft, clear the
    * visible editor, and hand the follow-up to the runner through
    * {@link TuiAppEvents.onSubagentSubmit}. The draft is cleared BEFORE
@@ -19365,8 +19436,7 @@ export class TuiApp {
   private submitSubagentDraft(gesture: ComposerSubmitGesture): void {
     if (this.disposed) return
     const target = this.viewerMode
-    if (target === undefined || target.mode !== 'continuable') return
-    if (this.events.onSubagentSubmit === undefined) return
+    if (target === undefined || !isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) return
     // The shell-editor-mode boundary: the visible body is re-serialized
     // into the wire form before it leaves the app (a shell-mode draft
     // reaches the child exactly as the user would have typed it) — with
@@ -19379,23 +19449,7 @@ export class TuiApp {
     // An empty accelerated submit is meaningful: it is the child-scoped
     // steer-all gesture, not an empty prompt. Enter remains a no-op.
     if (serialized.trim() === '' && !isEmptyAcceleratedViewerSubmit(serialized, gesture)) return
-    this.clearNotify()
-    // Snapshot + clear the visible child draft. The per-child SLOT is
-    // cleared EXPLICITLY — not via the onChange mirror — because a
-    // replacement editor in the seat does not guarantee onChange: an
-    // accepted submission must never resurrect in the child's slot (a
-    // reopened viewer would otherwise show already-delivered text).
-    this.subagentDrafts.set(target.childSessionId, '')
-    this.seatEditor().setText('')
-    this.editorSeatHolder.notifyChanged()
-    this.resetEditorMode()
-    this.requestRender()
-    this.events.onSubagentSubmit({
-      parentSessionId: target.parentSessionId,
-      childSessionId: target.childSessionId,
-      text: serialized,
-      gesture,
-    })
+    this.submitInteractiveViewerDraft(target, serialized, gesture)
   }
 
   /** Keys the interactive (continuable) viewer consumes so they can never
@@ -27015,6 +27069,17 @@ export class TuiApp {
     return this.mainDraftBeforeViewer ?? ''
   }
 
+  /** Every live draft this surface still owns (visible child/main editor, the
+   *  preserved main draft while viewing, and every stashed child slot). The
+   *  image store's live-draft classifier and attach-time pruning protect all
+   *  of them equally. */
+  getAllLiveDrafts(): readonly string[] {
+    const visible = this.getDraft()
+    const main = this.viewerMode !== undefined ? (this.mainDraftBeforeViewer ?? '') : ''
+    const drafts = [visible, main, ...this.subagentDrafts.values()]
+    return drafts.filter(draft => draft !== '')
+  }
+
   /**
    * M6 host-owned draft submission (the semantic actions submit-draft /
    * queue-draft route through this, NOT a raw dispatch): mirrors the
@@ -27062,26 +27127,9 @@ export class TuiApp {
     if (this.blocksPastedPathDelivery(serialized)) return
     this.clearNotify()
     if (target !== undefined && isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
-      // A plugin action inside an interactive viewer submits to the
-      // SUBAGENT (the semantic target of the visible editor), never the
-      // parent — the runner resolves queue or steer delivery from the raw
-      // gesture. The draft restore on rejection is the
-      // runner's job (onSubagentSubmit), exactly like the Enter path.
-      // Viewer submissions never enter the shared editor history (an ↑
-      // recall in the MAIN editor must not resend child-scoped text to
-      // the parent). The per-child slot clears EXPLICITLY (a replacement
-      // editor does not guarantee the onChange mirror).
-      this.subagentDrafts.set(target.childSessionId, '')
-      this.seatEditor().setText('')
-      this.editorSeatHolder.notifyChanged()
-      this.resetEditorMode()
-      this.requestRender()
-      this.events.onSubagentSubmit?.({
-        parentSessionId: target.parentSessionId,
-        childSessionId: target.childSessionId,
-        text: serialized,
-        gesture,
-      })
+      // A plugin action inside an interactive viewer submits to the SUBAGENT
+      // through the ONE shared viewer submit path (never the parent).
+      this.submitInteractiveViewerDraft(target, serialized, gesture)
       return
     }
     if (target !== undefined) {
@@ -27303,11 +27351,13 @@ export class TuiApp {
    * the same text submission expands (`getDraft()`), so occurrence count and
    * identity can never disagree with what would be sent. Large-paste markers
    * are expanded here; the raw body is kept separately for safe occurrence
-   * removal. Subagent viewers are text-only today, so the preview is hidden
-   * there. The cache is keyed by raw body + visible mode.
+   * removal. A read-only subagent viewer hides the preview; an interactive
+   * viewer previews its child draft. The cache is keyed by raw body + visible
+   * mode.
    */
   private draftPreviewText(): string {
-    if (this.viewerMode !== undefined) return ''
+    if (this.viewerMode !== undefined
+      && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) return ''
     const editor = this.seatEditor()
     const raw = editor.getText()
     const mode = this.seatInputMode()
@@ -27324,8 +27374,7 @@ export class TuiApp {
    *  covers the composer: both the child draft and the preserved main draft
    *  can return to the composer, so either one's images are live. */
   private draftImageLiveText(): string {
-    if (this.viewerMode === undefined) return this.draftPreviewText()
-    return `${this.mainDraftBeforeViewer ?? ''}\n${this.getDraft()}`
+    return this.getAllLiveDrafts().join('\n')
   }
 
   /** Occurrences of the exact expanded preview text (cached per text). */
@@ -27440,7 +27489,9 @@ export class TuiApp {
    */
   private draftImagePreviewMaxRows(width: number): number {
     const source = this.draftImagePreviewSource
-    if (source === undefined || this.disposed || this.viewerMode !== undefined) return 0
+    if (source === undefined || this.disposed) return 0
+    if (this.viewerMode !== undefined
+      && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) return 0
     // No staged image can be referenced: never expand a large paste on the
     // typing/render hot path just to discover an empty band.
     if (source.values().length === 0) return 0
@@ -27476,7 +27527,8 @@ export class TuiApp {
     // press-side gates make the control non-operable; this check closes the
     // stale-gesture window (press → hold → release).
     if (!this.draftWriteAdmitted()) return
-    if (this.viewerMode !== undefined) return
+    if (this.viewerMode !== undefined
+      && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) return
     if (this.activeQuestions !== undefined || this.approvals.isActive()) return
     const source = this.draftImagePreviewSource
     if (source === undefined) return
@@ -27523,6 +27575,10 @@ export class TuiApp {
     // onChange converges the Store's undo leases for the removed image.
     if (editor.replaceTextUndoable === undefined) return
     editor.replaceTextUndoable(next, nextCursor)
+    if (this.viewerMode !== undefined
+      && isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) {
+      this.subagentDrafts.set(this.viewerMode.childSessionId, this.expandedSeatWireDraft())
+    }
     this.invalidateDraftPreviewCaches()
     // The fork withholds onCellClick when a second press at the same cell
     // falls inside its 500 ms multi-click window (a double-click/word-select

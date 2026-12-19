@@ -966,6 +966,7 @@ test('the surface withdraws the interaction owner BEFORE it starts the renderer 
   }
   const composer = {
     getDraft: () => '',
+    getAllLiveDrafts: () => [],
     setDraft: () => {},
     setEditorText: () => {},
     insertIntoEditor: () => {},

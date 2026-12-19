@@ -42,6 +42,8 @@ function directory(): ModelDirectoryDto {
 
 interface RigOptions {
   readonly allowedModels?: readonly SubagentAllowedModelRoute[]
+  readonly defaultModel?: SubagentAllowedModelRoute
+  readonly inheritedDefaultModel?: SubagentAllowedModelRoute
   readonly directoryError?: Error
   readonly directoryValue?: ModelDirectoryDto
   readonly lostAckLimits?: boolean
@@ -54,10 +56,15 @@ function rig(options: RigOptions = {}) {
   const limitsBase: SubagentLimits = { maxDepth: 1, maxActiveSubagents: 8 }
   let limitsValue: SubagentLimits = { ...limitsBase }
   let limitsRevision = 1
-  const selectionBase: SubagentModelSelection = { enabled: false, allowedModels: [] }
+  const selectionBase: SubagentModelSelection = {
+    enabled: false,
+    allowedModels: [],
+    ...(options.inheritedDefaultModel === undefined ? {} : { defaultModel: { ...options.inheritedDefaultModel } }),
+  }
   let selectionValue: SubagentModelSelection = {
     enabled: false,
     allowedModels: options.allowedModels?.map(route => ({ ...route })) ?? [],
+    ...(options.defaultModel === undefined ? {} : { defaultModel: { ...options.defaultModel } }),
   }
   let selectionRevision = 1
   const writes: Array<{ readonly section: 'limits' | 'selection'; readonly patch: object; readonly revision: number; readonly generation: object }> = []
@@ -80,11 +87,20 @@ function rig(options: RigOptions = {}) {
   })
   const selectionRead = (): SectionRead<SubagentModelSelection> => ({
     kind: 'ready', generation, revision: selectionRevision,
-    effective: { enabled: selectionValue.enabled, allowedModels: selectionValue.allowedModels.map(route => ({ ...route })) },
-    inherited: { enabled: selectionBase.enabled, allowedModels: [] },
+    effective: {
+      enabled: selectionValue.enabled,
+      allowedModels: selectionValue.allowedModels.map(route => ({ ...route })),
+      ...(selectionValue.defaultModel === undefined ? {} : { defaultModel: { ...selectionValue.defaultModel } }),
+    },
+    inherited: {
+      enabled: selectionBase.enabled,
+      allowedModels: [],
+      ...(selectionBase.defaultModel === undefined ? {} : { defaultModel: { ...selectionBase.defaultModel } }),
+    },
     overridden: {
       enabled: selectionValue.enabled !== selectionBase.enabled,
       allowedModels: JSON.stringify(selectionValue.allowedModels) !== JSON.stringify(selectionBase.allowedModels),
+      defaultModel: JSON.stringify(selectionValue.defaultModel) !== JSON.stringify(selectionBase.defaultModel),
     },
   })
   const apply = <T extends object>(value: T, inherited: T, patch: SectionPatch<T>): T => {
@@ -226,7 +242,7 @@ function selectField(page: SubagentSettingsPage, name: string): string[] {
   return frame
 }
 
-test('the grouped Subagent tenant browses four fields and opens the editor only on an explicit Edit', async () => {
+test('the grouped Subagent tenant browses five fields and opens the editor only on an explicit Edit', async () => {
   const h = await started()
   const { page, controller } = h
   page.focused = true
@@ -236,6 +252,7 @@ test('the grouped Subagent tenant browses four fields and opens the editor only 
   assert.match(plain, /> Maximum depth\s+1/u, 'entering the group selects the first field, never its Input')
   assert.match(plain, /Parallelism\s+8/u)
   assert.match(plain, /Model selection/u)
+  assert.match(plain, /Default model\s+Same as parent agent/u)
   assert.match(plain, /Enabled\s+Off/u)
   assert.match(plain, /Allowed models\s+0 routes/u)
   assert.match(plain, /Edit values, then Save to apply\./u)
@@ -269,6 +286,9 @@ test('the grouped Subagent tenant browses four fields and opens the editor only 
   assert.ok(page.paintedBarSpans().some(span => span.id === 'bar:save'), 'the grouped Save is painted for the dirty field')
 
   // Tab wraps field selection locally and never leaves the tenant.
+  page.handleInput('\t')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Default model/u)
   page.handleInput('\t')
   frame = page.render(80)
   assert.match(strip(frame.join('\n')), /> Enabled/u)
@@ -3163,5 +3183,226 @@ test('a zero-body authority drift starts no directory read until a real body gra
   await h.drainTasks()
   assert.equal(h.directoryReadCount(), reads + 1, 'the returned body grant reads the current authority once')
   assert.match(strip(page.render(80).join('\n')), /Provider P/u)
+  h.page.dispose()
+})
+
+test('default model directory searches, selects via keyboard and pointer, and resets through Details', async () => {
+  const h = await started({
+    defaultModel: { provider: 'p', model: 'm2' },
+    inheritedDefaultModel: { provider: 'base', model: 'base-model' },
+    directoryValue: {
+      default: { provider: 'p', model: 'm1' },
+      routableProviders: ['p', 'q'],
+      groups: [
+        { id: 'p', name: 'Provider P', models: [{ id: 'm1', name: 'Model One' }, { id: 'm2', name: 'Model Two' }] },
+        { id: 'q', name: 'Provider Q', models: [{ id: 'x', name: 'Model X' }] },
+      ],
+      failures: [],
+    },
+  })
+  const { page, controller, writes } = h
+  page.focused = true
+  let frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Default model\s+p \/ m2/u)
+  selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  frame = page.render(80)
+  let plain = strip(frame.join('\n'))
+  assert.match(plain, /Inherited/u)
+  assert.match(plain, /Reset to inherited \(base \/ base-model\)/u)
+  assert.match(plain, /Provider P/u)
+  assert.match(plain, /> Model Two/u, 'the current default route is the initial selection')
+
+  // Keyboard: move to Model One and Select; it returns to browse immediately.
+  page.handleInput(UP)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Model One/u)
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Default model\s+p \/ m1/u)
+  assert.deepEqual(controller.snapshot().defaultModel, { provider: 'p', model: 'm1' })
+  activateBar(page, 'bar:save')
+  await h.drainTasks()
+  assert.deepEqual(writes.at(-1)?.patch, { defaultModel: { kind: 'set', value: { provider: 'p', model: 'm1' } } })
+
+  // Search runs per group and preserves the provider/saved group headers.
+  page.render(80)
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  page.render(80)
+  page.handleInput('/')
+  page.handleInput('two')
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /Provider P/u)
+  assert.match(plain, /Model Two/u)
+  assert.doesNotMatch(plain, /Model One|Provider Q/u)
+  assert.match(plain, /Search: two/u)
+  page.handleInput('\x15')
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search \[\/\]/u)
+
+  // Pointer: click Model X then its explicit Select action.
+  const xRow = rowIndex(frame, line => line.includes('Model X'))
+  assert.notEqual(xRow, -1)
+  clickRow(page, frame, xRow, 80, 'Model X')
+  frame = page.render(80)
+  const selectRow = rowIndex(frame, line => line.includes('Select [Enter]'))
+  assert.notEqual(selectRow, -1)
+  clickRow(page, frame, selectRow, 80, 'Select [Enter]')
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Default model\s+q \/ x/u)
+  assert.deepEqual(controller.snapshot().defaultModel, { provider: 'q', model: 'x' })
+
+  // Details shows the effective/inherited facts; its Reset stages official unset.
+  page.setMaxRows(40)
+  frame = page.render(80)
+  page.handleInput('?')
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /Default Subagent model/u)
+  assert.match(plain, /Effective\s+p \/ m1/u)
+  assert.match(plain, /Inherited\s+base \/ base-model/u)
+  assert.match(plain, /Comparison\s+Differs from base/u)
+  assert.match(plain, /Revision\s+\d+/u)
+  assert.match(plain, /Scope/u)
+  assert.match(plain, /Staged\s+q \/ x/u)
+  activateBar(page, 'bar:reset')
+  frame = page.render(80)
+  assert.deepEqual(controller.snapshot().selection.patch.defaultModel, { kind: 'reset' })
+  assert.deepEqual(controller.snapshot().defaultModel, { provider: 'base', model: 'base-model' })
+  assert.match(strip(frame.join('\n')), /Default model\s+base \/ base-model/u)
+  activateBar(page, 'bar:save')
+  await h.drainTasks()
+  assert.deepEqual(writes.at(-1)?.patch, { defaultModel: { kind: 'reset' } })
+  frame = page.render(80)
+  plain = strip(frame.join('\n'))
+  assert.match(plain, /Default model\s+base \/ base-model/u)
+  assert.equal(controller.snapshot().selection.status?.kind, 'verified')
+})
+
+test('an absent saved default route stays under Saved routes with the real catalog authority note', async () => {
+  const h = await started({
+    defaultModel: { provider: 'gone', model: 'old-model' },
+    directoryError: new Error('directory offline'),
+  })
+  const { page, controller } = h
+  page.focused = true
+  selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  let frame = page.render(80)
+  let plain = strip(frame.join('\n'))
+  assert.match(plain, /Saved routes/u)
+  assert.match(plain, /old-model/u)
+  assert.match(plain, /Saved route; the model directory is unavailable\./u)
+  assert.match(plain, /Unavailable: Model directory: directory offline/u)
+  assert.doesNotMatch(plain, /not listed in the current directory/u)
+  assert.match(barLine(frame), /Select \[Enter\]/u)
+
+  // The saved default is the initial selection; Up moves to the inherit row.
+  page.handleInput(UP)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Same as parent agent/u)
+  page.handleInput(ENTER)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Default model\s+Same as parent agent/u)
+  assert.deepEqual(controller.snapshot().defaultModel, undefined)
+  activateBar(page, 'bar:save')
+  await h.drainTasks()
+  assert.deepEqual(h.writes.at(-1)?.patch, { defaultModel: { kind: 'reset' } })
+  assert.equal(controller.snapshot().selection.status?.kind, 'verified')
+
+  // 44-column hard floor still renders the default directory without corruption.
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  const narrow = strip(page.render(44).join('\n'))
+  assert.match(narrow, /Same as parent agent/u)
+  assert.ok(narrow.split('\n').every(line => visibleWidth(line) <= 44))
+  h.page.dispose()
+})
+
+test('switching directory modes resets search/selection and a stale cross-mode pointer click is ignored', async () => {
+  const h = await started({
+    allowedModels: [{ provider: 'p', model: 'm1' }],
+    directoryValue: {
+      default: { provider: 'p', model: 'm1' },
+      routableProviders: ['p'],
+      groups: [{ id: 'p', name: 'Provider P', models: [{ id: 'm1', name: 'Model One' }, { id: 'm2', name: 'Model Two' }] }],
+      failures: [],
+    },
+  })
+  const { page, controller } = h
+  page.focused = true
+  selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  page.render(80)
+  page.handleInput('/')
+  page.handleInput('two')
+  page.handleInput(TAB)
+  let frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /Search \[\/\]\s+two/u)
+  assert.match(strip(frame.join('\n')), /Model Two/u)
+  // Press the route action in the default-mode directory, then leave without releasing.
+  const actionRow = rowIndex(frame, line => line.includes('Select [Enter]'))
+  assert.notEqual(actionRow, -1)
+  const line = strip(frame[actionRow] ?? '')
+  const start = line.indexOf('Select [Enter]')
+  const x = visibleWidth(line.slice(0, start))
+  assert.equal(page.handleMouse(mouse('press', x, actionRow, 80, frame.length))?.handled, true)
+  page.handleInput(ESC)
+  frame = page.render(80)
+  assert.match(strip(frame.join('\n')), /> Default model/u, 'Back returns to browse with the selected field')
+
+  selectField(page, 'Allowed models')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  frame = page.render(80)
+  const plain = strip(frame.join('\n'))
+  assert.doesNotMatch(plain, /two/u, 'the previous mode query is cleared')
+  assert.match(plain, /Search \[\/\]\s*$/mu)
+  assert.match(plain, /> Model One/u, 'allowed mode selects its own allowlisted route')
+  assert.equal(controller.snapshot().dirty, false)
+  // The release at the old default-mode coordinates must not toggle anything.
+  const stale = page.handleMouse(mouse('click', x, actionRow, 80, frame.length))
+  assert.equal(stale?.handled, undefined)
+  assert.deepEqual(controller.snapshot().allowedModels, [{ provider: 'p', model: 'm1' }])
+  assert.deepEqual(controller.snapshot().selection.patch, {})
+  h.page.dispose()
+})
+
+test('an ambiguous leave names the requested and last confirmed Default model', async () => {
+  const h = await started({
+    lostAckSelection: true,
+    directoryValue: {
+      default: { provider: 'p', model: 'm' },
+      routableProviders: ['p'],
+      groups: [{ id: 'p', name: 'Provider P', models: [{ id: 'm', name: 'Model M' }] }],
+      failures: [],
+    },
+  })
+  const { page } = h
+  page.setMaxRows(40)
+  page.focused = true
+  selectField(page, 'Default model')
+  page.handleInput(ENTER)
+  await h.drainTasks()
+  page.render(80)
+  page.handleInput(DOWN)
+  page.render(80)
+  page.handleInput(ENTER)
+  page.render(80)
+  activateBar(page, 'bar:save')
+  await h.drainTasks()
+  page.render(80)
+  assert.equal(h.controller.snapshot().selection.status?.kind, 'outcome-unconfirmed')
+  page.handleInput(ESC)
+  const plain = strip(page.render(80).join('\n'))
+  assert.match(plain, /Requested Default model\s+p \/ m/u)
+  assert.match(plain, /Last confirmed Default model\s+Same as parent agent/u)
+  assert.match(plain, /The Host may have applied changes\./u)
   h.page.dispose()
 })

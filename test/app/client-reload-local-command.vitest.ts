@@ -206,6 +206,7 @@ function startHarness(options: { pendingTransition?: boolean } = {}): Harness {
 
   const composer = {
     getDraft: () => draft,
+    getAllLiveDrafts: () => (draft === '' ? [] : [draft]),
     setDraft: (text: string) => { draft = text },
     setEditorText: (text: string) => { draft = text },
     insertIntoEditor: (text: string) => { draft += text },

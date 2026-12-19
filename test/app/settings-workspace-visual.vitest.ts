@@ -2842,6 +2842,7 @@ test('Subagent settings stages Enabled and routes in one lease until explicit Sa
   // Enabled with an empty route list is a LEGAL staged draft, not a write.
   await key(h, '\x1b[B')
   await key(h, '\x1b[B')
+  await key(h, '\x1b[B')
   assert.match(h.view(), /> Enabled/u)
   await key(h, '\r') // the explicit Toggle
   await h.vt.waitForRender()
@@ -2916,6 +2917,7 @@ test('the embedded Subagent tenant keeps its selection and Save bar inside every
     }
     assertRowWidths(h, columns)
     assert.match(h.rowsPlain().at(-1) ?? '', /Back \[Esc\]/u, `${columns}x${rows}: the Root-owned exit stays painted`)
+    await key(h, '\x1b[B')
     await key(h, '\x1b[B')
     await key(h, '\x1b[B')
     await key(h, '\r') // Enabled changes only the per-open draft.

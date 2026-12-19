@@ -497,15 +497,24 @@ export class RemoteModelCatalog implements ModelCatalog {
   }
 
   sessionSelection(sessionId: string): ModelSelectionDto | undefined {
-    if (this.disposed) return undefined
-    const binding = this.sessions.binding(sessionId)
-    if (binding === undefined || !this.projectionCurrent()) return undefined
-    const snapshot = binding.session.projections.faceOf('modelSelection').getSnapshot()
-    const projected = projectedSelection(snapshot)
+    const projected = this.projectedSessionSelection(sessionId)
+    if (projected === undefined) return undefined
     if (projected.kind === 'selected') return projected.selection
     // Only a legally empty current Session may follow the current Host default;
     // an absent/malformed face stays unknown.
     return projected.kind === 'empty' ? this.defaultSelection() : undefined
+  }
+
+  childSessionSelection(childSessionId: string): ModelSelectionDto | undefined {
+    const projected = this.projectedSessionSelection(childSessionId)
+    return projected?.kind === 'selected' ? projected.selection : undefined
+  }
+
+  private projectedSessionSelection(sessionId: string): ProjectedSelection | undefined {
+    if (this.disposed) return undefined
+    const binding = this.sessions.binding(sessionId)
+    if (binding === undefined || !this.projectionCurrent()) return undefined
+    return projectedSelection(binding.session.projections.faceOf('modelSelection').getSnapshot())
   }
 
   async selectSessionModel(

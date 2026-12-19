@@ -8,6 +8,11 @@ export function allowlistSummary(routes: readonly SubagentAllowedModelRoute[]): 
   return routes.length === 1 ? '1 route' : `${routes.length} routes`
 }
 
+/** Format the outer Default model row's value. */
+export function defaultModelSummary(route: SubagentAllowedModelRoute | undefined): string {
+  return route === undefined ? 'Same as parent agent' : `${route.provider} / ${route.model}`
+}
+
 /** One flattened, identity-complete model presentation row. */
 export interface SubagentAllowlistModelRow {
   readonly providerId: string

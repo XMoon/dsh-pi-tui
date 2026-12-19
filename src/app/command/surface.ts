@@ -147,6 +147,10 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
    *  the ONE local archive fact the Session Browser borrows and every guarded
    *  admission reads; the surface never writes or disposes it. */
   readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
+  /** The currently viewed subagent child for `/model` target resolution. */
+  readonly viewedSubagent?: TuiCommandRunner['viewedSubagent']
+  /** The ONE child model selection write (`subagents.selectModelByUser`). */
+  readonly selectSubagentModel?: TuiCommandRunner['selectSubagentModel']
   /** SB-3: the Client-local Session Browser view preference, read live. */
   readonly sessionBrowserView?: () => import('./session-browser-view-owner.ts').SessionBrowserViewOwner | undefined
   /** SB-3: the ONE archive/unarchive action owner, read live. */
@@ -1357,6 +1361,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionBrowserPresentation() { return deps.sessionBrowserPresentation?.() },
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       get workspaceArchive() { return deps.workspaceArchive?.() },
+      ...(deps.viewedSubagent === undefined ? {} : { viewedSubagent: deps.viewedSubagent }),
+      ...(deps.selectSubagentModel === undefined ? {} : { selectSubagentModel: deps.selectSubagentModel }),
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
       get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,

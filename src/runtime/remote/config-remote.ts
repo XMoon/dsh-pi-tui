@@ -2017,6 +2017,11 @@ class RemoteSubagentModelSelectionConfig implements SubagentModelSelectionConfig
         ? { op: 'unset', path: ['allowedModels'] }
         : { op: 'set', path: ['allowedModels'], value: patch.allowedModels.value.map(route => ({ ...route })) })
     }
+    if (patch.defaultModel !== undefined) {
+      ops.push(patch.defaultModel.kind === 'reset' || patch.defaultModel.value === undefined
+        ? { op: 'unset', path: ['defaultModel'] }
+        : { op: 'set', path: ['defaultModel'], value: { provider: patch.defaultModel.value.provider, model: patch.defaultModel.value.model } })
+    }
     return mutateRemoteSection(this.mirror, SUBAGENT_SETTINGS_NS, ops, expectedRevision, generation)
   }
 }

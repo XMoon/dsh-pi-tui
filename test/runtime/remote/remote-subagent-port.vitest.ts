@@ -23,18 +23,42 @@ interface PromptCall {
   readonly signal: AbortSignal | undefined
 }
 
+interface SelectModelCall {
+  readonly request: {
+    readonly childSessionId: string
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }
+  readonly signal: AbortSignal | undefined
+}
+
 interface Harness {
   readonly port: RemoteSubagentPort
   readonly promptCalls: PromptCall[]
   readonly interruptCalls: { child: string }[]
+  readonly selectModelCalls: SelectModelCall[]
   setPromptResult(result: { ok: true; value: { messageId: unknown } } | { ok: false; error: unknown }): void
   setInterruptResult(result: { ok: true; value: { accepted: true } } | { ok: false; error: unknown }): void
+  setSelectModelResult(result: { ok: true; value: { selected: unknown } } | { ok: false; error: unknown }): void
+  setSelectModelHandler(handler: RemoteSubagentSource['selectModelByUser'] | undefined): void
+  setGeneration(generation: { readonly id: number } | undefined): void
   setPromptThrows(error: unknown): void
 }
 
-function harness(archiveEligibility?: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility): Harness {
+function harness(
+  archiveEligibility?: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
+  options: { readonly selectModelByUser?: RemoteSubagentSource['selectModelByUser'] } = {},
+): Harness {
   const promptCalls: PromptCall[] = []
   const interruptCalls: { child: string }[] = []
+  const selectModelCalls: SelectModelCall[] = []
+  let generation: { readonly id: number } | undefined = { id: 1 }
+  let selectModelHandler = options.selectModelByUser
+  let selectModelResult: { ok: true; value: { selected: unknown } } | { ok: false; error: unknown } = {
+    ok: true,
+    value: { selected: { provider: 'p', model: 'm' } },
+  }
   let promptResult: { ok: true; value: { messageId: unknown } } | { ok: false; error: unknown } = {
     ok: true,
     value: { messageId: 'msg-1' },
@@ -54,13 +78,26 @@ function harness(archiveEligibility?: (sessionId: string) => import('../../../sr
       interruptCalls.push({ child })
       return interruptResult
     },
+    selectModelByUser: async (request, signal) => {
+      selectModelCalls.push({ request, signal })
+      if (selectModelHandler !== undefined) return await selectModelHandler(request, signal)
+      return selectModelResult as Awaited<ReturnType<RemoteSubagentSource['selectModelByUser']>>
+    },
+  }
+  const generationSource = {
+    getSnapshot: () => generation,
+    subscribe: () => () => {},
   }
   return {
-    port: new RemoteSubagentPort(source, archiveEligibility),
+    port: new RemoteSubagentPort(source, archiveEligibility, generationSource),
     promptCalls,
     interruptCalls,
+    selectModelCalls,
     setPromptResult: value => { promptResult = value },
     setInterruptResult: value => { interruptResult = value },
+    setSelectModelResult: value => { selectModelResult = value },
+    setSelectModelHandler: value => { selectModelHandler = value },
+    setGeneration: value => { generation = value },
     setPromptThrows: value => { promptThrows = value },
   }
 }
@@ -287,4 +324,118 @@ test('an unexpected prompt rejection keeps a proven domain refusal as rejected',
     context(),
   )
   assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'unavailable' } })
+})
+
+test('selectModel dispatches the official selectModelByUser request and returns the normalized selection', async () => {
+  const h = harness()
+  const outcome = await h.port.selectModel({
+    childSessionId: 'child-1',
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  })
+  assert.deepEqual(outcome, {
+    ownership: 'current',
+    outcome: { kind: 'committed', value: { provider: 'p', model: 'm' } },
+  })
+  assert.equal(h.selectModelCalls.length, 1)
+  assert.deepEqual(h.selectModelCalls[0]!.request, {
+    childSessionId: 'child-1',
+    provider: 'provider-a',
+    model: 'model-a',
+    reasoningEffort: 'high',
+  })
+  const withoutEffort = await h.port.selectModel({ childSessionId: 'child-2', provider: 'p', model: 'm' })
+  assert.equal(withoutEffort.outcome.kind, 'committed')
+  assert.equal('reasoningEffort' in h.selectModelCalls[1]!.request, false)
+})
+
+test('selectModel keeps exact proven refusals rejected and everything else indeterminate', async () => {
+  const rejected = [
+    'gateway/bad-request',
+    'subagent/not-resumable',
+    'subagent/unauthorized',
+    'subagent/model-unavailable',
+    'subagent/model-selection-unavailable',
+    'gateway/service-unavailable',
+  ]
+  for (const code of rejected) {
+    const h = harness()
+    h.setSelectModelResult({ ok: false, error: { code, message: `refused ${code}` } })
+    const result = await h.port.selectModel({ childSessionId: 'child-1', provider: 'p', model: 'm' })
+    assert.equal(result.ownership, 'current')
+    assert.equal(result.outcome.kind, 'rejected', `${code} must be rejected`)
+    if (result.outcome.kind === 'rejected') assert.equal(result.outcome.error.code, code)
+  }
+  const indeterminate = [
+    'subagent/model-selection-unconfirmed',
+    'gateway/cancelled',
+    'gateway/internal',
+    'gateway/result-invalid',
+    'unexpected/code',
+  ]
+  for (const code of indeterminate) {
+    const h = harness()
+    h.setSelectModelResult({ ok: false, error: { code, message: `ambiguous ${code}` } })
+    const result = await h.port.selectModel({ childSessionId: 'child-1', provider: 'p', model: 'm' })
+    assert.equal(result.ownership, 'current')
+    assert.equal(result.outcome.kind, 'indeterminate', `${code} must remain indeterminate`)
+    if (result.outcome.kind === 'indeterminate') assert.equal(result.outcome.error.code, code)
+  }
+
+  const thrown = harness(undefined, {
+    selectModelByUser: async () => { throw new Error('transport closed') },
+  })
+  const transport = await thrown.port.selectModel({ childSessionId: 'child-1', provider: 'p', model: 'm' })
+  assert.equal(transport.outcome.kind, 'indeterminate')
+  assert.match(transport.outcome.kind === 'indeterminate' ? transport.outcome.error.message : '', /transport closed/u)
+
+  for (const selected of [
+    { provider: '', model: 'm' },
+    { provider: 'p', model: '' },
+    { provider: 'p', model: 'm', reasoningEffort: null },
+    { provider: 'p', model: 'm', reasoningEffort: '' },
+    null,
+  ]) {
+    const malformed = harness()
+    malformed.setSelectModelResult({ ok: true, value: { selected } })
+    const result = await malformed.port.selectModel({ childSessionId: 'child-1', provider: 'p', model: 'm' })
+    assert.equal(result.outcome.kind, 'indeterminate', 'a malformed success payload is never fabricated as committed')
+    if (result.outcome.kind === 'indeterminate') assert.equal(result.outcome.error.code, 'subagent/model-result-invalid')
+  }
+})
+
+test('selectModel refuses pre-dispatch abort/disconnect and fences per-child overlapping ownership', async () => {
+  const aborted = harness()
+  const controller = new AbortController()
+  controller.abort()
+  const cancelled = await aborted.port.selectModel(
+    { childSessionId: 'child-1', provider: 'p', model: 'm' },
+    controller.signal,
+  )
+  assert.deepEqual(cancelled, { ownership: 'current', outcome: { kind: 'cancelled' } })
+  assert.equal(aborted.selectModelCalls.length, 0)
+
+  const disconnected = harness()
+  disconnected.setGeneration(undefined)
+  const notSent = await disconnected.port.selectModel({ childSessionId: 'child-1', provider: 'p', model: 'm' })
+  assert.deepEqual(notSent, { ownership: 'current', outcome: { kind: 'cancelled' } })
+  assert.equal(disconnected.selectModelCalls.length, 0)
+
+  const first = Promise.withResolvers<{ ok: true; value: { selected: { provider: string; model: string } } }>()
+  const second = Promise.withResolvers<{ ok: true; value: { selected: { provider: string; model: string } } }>()
+  let call = 0
+  const h = harness(undefined, {
+    selectModelByUser: async () => (++call === 1 ? first.promise : second.promise),
+  })
+  const p1 = h.port.selectModel({ childSessionId: 'child-A', provider: 'p', model: 'm1' })
+  const p2 = h.port.selectModel({ childSessionId: 'child-A', provider: 'p', model: 'm2' })
+  second.resolve({ ok: true, value: { selected: { provider: 'p', model: 'm2' } } })
+  const r2 = await p2
+  assert.equal(r2.ownership, 'current')
+  assert.equal(r2.outcome.kind, 'committed')
+  first.resolve({ ok: true, value: { selected: { provider: 'p', model: 'm1' } } })
+  const r1 = await p1
+  assert.equal(r1.ownership, 'superseded', 'an older same-child switch loses local ownership')
+  assert.equal(r1.outcome.kind, 'committed', 'the committed settlement remains observable')
 })

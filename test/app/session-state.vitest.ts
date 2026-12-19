@@ -1363,6 +1363,7 @@ function scriptedModelCatalog(
       },
       defaultSelection: () => current,
       sessionSelection: () => current,
+      childSessionSelection: () => undefined,
       selectSessionModel: (async () => ({ ownership, outcome: await outcome() })) as TuiCommandRunner['catalog']['models']['selectSessionModel'],
       discoverModels: async () => [],
       listConfigurableProviders: () => [],
@@ -1660,6 +1661,7 @@ function gatedModelCatalog(modelId = 'm1', modelName = 'M1'): {
       listModels: async () => [{ id: modelId }],
       defaultSelection: () => undefined,
       sessionSelection: () => undefined,
+      childSessionSelection: () => undefined,
       selectSessionModel: (async () => ({
         ownership: 'current',
         outcome: { kind: 'committed', value: { provider: 'p', model: modelId } },
