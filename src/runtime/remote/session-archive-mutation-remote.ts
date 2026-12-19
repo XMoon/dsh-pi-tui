@@ -54,6 +54,12 @@ export interface RemoteWorkspaceArchiveNamespaceLike {
   delete(request: {
     readonly workspaceId: string
   }): Promise<RemoteReadResult<{ readonly deleted: true }>>
+  archiveAllSessions?(request: {
+    readonly workspaceId: string
+  }): Promise<RemoteReadResult<{
+    readonly archivedSessionIds: readonly string[]
+    readonly newlyArchivedSessionIds: readonly string[]
+  }>>
   insertBefore(request: {
     readonly workspaceId: string
     readonly beforeWorkspaceId?: string
@@ -124,6 +130,15 @@ export function remotePinFailureOf(error: unknown): SessionPinMutationResult {
 export function remoteWorkspaceFailureOf(error: unknown): WorkspaceMutationResult {
   const code = remoteFailureCode(error)
   const message = remoteFailureMessage(error)
+  if (code === 'workspace/sessions-active') {
+    const details = failureDetailsOf(error)
+    const activeSessionCount = Array.isArray(details?.sessions) ? details.sessions.length : 0
+    return {
+      kind: 'active-refusal',
+      activeSessionCount,
+      message: message || 'Active sessions are running in this workspace',
+    }
+  }
   if (code !== undefined && REMOTE_WORKSPACE_REFUSAL_CODES.has(code)) {
     return { kind: 'refused', code, message }
   }
@@ -206,6 +221,33 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
     return this.settle(async () => await this.workspace.delete({ workspaceId }),
       captured,
       () => ({ kind: 'removed', workspaceId }),
+      remoteWorkspaceFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  async archiveAllWorkspaceSessions(workspaceId: string): Promise<WorkspaceMutationResult> {
+    if (workspaceId === '') {
+      return { kind: 'refused', code: 'gateway/bad-request', message: 'workspace id is required' }
+    }
+    if (typeof this.workspace.archiveAllSessions !== 'function') {
+      return {
+        kind: 'refused',
+        code: 'gateway/invocation-unavailable',
+        message: 'Host does not support workspace batch archive',
+      }
+    }
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.archiveAllSessions!({ workspaceId }),
+      captured,
+      value => ({
+        kind: 'archived-all',
+        workspaceId,
+        archivedSessionIds: value.archivedSessionIds,
+        newlyArchivedSessionIds: value.newlyArchivedSessionIds,
+      }),
       remoteWorkspaceFailureOf,
       message => ({ kind: 'indeterminate', message }))
   }

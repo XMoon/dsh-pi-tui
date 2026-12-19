@@ -86,7 +86,7 @@ type FooterBase =
 
 /** The same-layer Actions menu items. Only navigation/read-only items may be
  *  opened by a row activation; every operation needs the explicit `Select`. */
-type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork' | 'use-directory' | 'new-session' | 'view' | 'add-directory' | 'rename-workspace' | 'move-up' | 'move-down' | 'remove-workspace'
+type ActionMenuItem = 'details' | 'copy' | 'archive' | 'unarchive' | 'pin' | 'unpin' | 'rename' | 'fork' | 'use-directory' | 'new-session' | 'view' | 'add-directory' | 'rename-workspace' | 'move-up' | 'move-down' | 'archive-all-workspace' | 'remove-workspace'
 const NAVIGATION_MENU_ITEMS: ReadonlySet<ActionMenuItem> = new Set<ActionMenuItem>(['details', 'view', 'add-directory'])
 
 /** The exact painted row an Actions page was opened for. `viewRevision` is the
@@ -145,9 +145,10 @@ interface ConfirmPage {
   busy: boolean
 }
 
-/** SB-5: the same-layer Remove-registration confirmation of ONE official
- *  Folder. Cancel is the initial choice. */
+/** SB-5: the same-layer danger confirmation of ONE official Folder (Remove
+ *  registration or Archive all sessions). Cancel is the initial choice. */
 interface FolderConfirmPage {
+  readonly kind: 'remove' | 'archive-all'
   readonly workspaceId: string
   readonly title: string
   readonly path: string
@@ -728,6 +729,7 @@ function actionMenuItems(panel: SessionBrowserPanel, target: SessionMenuTarget):
       if (folderMoveOffered(panel, target, 'up')) items.push('move-up')
       if (folderMoveOffered(panel, target, 'down')) items.push('move-down')
     }
+    if (panel.request.onArchiveAllWorkspaceSessions !== undefined) items.push('archive-all-workspace')
     if (panel.request.onRemoveWorkspace !== undefined) items.push('remove-workspace')
   }
   // The Sessionless chooser is a picker over registered Workspaces: it forces
@@ -754,6 +756,7 @@ function actionMenuItemLabel(item: ActionMenuItem): string {
     case 'rename-workspace': return 'Rename workspace [R]'
     case 'move-up': return 'Move up [U]'
     case 'move-down': return 'Move down [D]'
+    case 'archive-all-workspace': return 'Archive all sessions [A]'
     case 'remove-workspace': return 'Remove workspace [X]'
   }
 }
@@ -892,6 +895,7 @@ function actionPendingLabel(page: ActionsPage): string {
     case 'rename-workspace': return 'Renaming workspace…'
     case 'move-up': return 'Moving up…'
     case 'move-down': return 'Moving down…'
+    case 'archive-all-workspace': return 'Archiving all sessions…'
     case 'remove-workspace': return 'Removing registration…'
     default: return page.target.archive === 'archived' ? 'Unarchiving…' : 'Archiving…'
   }
@@ -925,13 +929,13 @@ function folderConfirmPageBusy(panel: SessionBrowserPanel): boolean {
 }
 
 /** The ONE truthful status of a settled Folder verb. */
-function folderOutcomeNotice(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Remove'): string {
+function folderOutcomeNotice(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Archive' | 'Remove'): string {
   if (outcome.kind === 'stale') return `${verb} unavailable — view changed`
   return outcome.notice
 }
 
 function folderOutcomeIsError(outcome: WorkspaceActionOutcome): boolean {
-  return outcome.kind !== 'renamed' && outcome.kind !== 'removed' && outcome.kind !== 'moved'
+  return outcome.kind !== 'renamed' && outcome.kind !== 'removed' && outcome.kind !== 'moved' && outcome.kind !== 'archived-all'
 }
 
 /** Whether the captured page actually paints a pin/unpin verb. A page whose
@@ -1547,9 +1551,11 @@ function actionsLayer(panel: SessionBrowserPanel): Node {
                     ? 'Edit this Workspace title. The path, its Sessions and the current Session stay.'
                     : item === 'move-up' || item === 'move-down'
                       ? 'Move this Workspace one step in the Host order. Current/Next shown first may differ.'
-                      : item === 'remove-workspace'
-                        ? 'Remove the registration only: files, Sessions and running tasks stay.'
-                        : 'Open the read-only Session details.'
+                      : item === 'archive-all-workspace'
+                        ? 'Archive every unarchived Session in this Workspace; active Sessions block the action.'
+                        : item === 'remove-workspace'
+                          ? 'Remove the registration only: files, Sessions and running tasks stay.'
+                          : 'Open the read-only Session details.'
     return {
       id: actionMenuItemId(item),
       label: actionMenuItemLabel(item),
@@ -1720,31 +1726,44 @@ const CONFIRM_CANCEL_ACTION = 'session-browser-confirm-cancel'
 const CONFIRM_STOP_ACTION = 'session-browser-confirm-stop'
 const CONFIRM_REMOVE_ACTION = 'session-browser-confirm-remove'
 
-/** Whether the Remove page can still paint its exact Folder. When the Folder
- *  left the accepted Browse corpus nothing may be committed for it. */
+/** Whether the Folder confirm page can still paint its exact Folder and the
+ *  owning callback for its kind. When the Folder left the accepted Browse
+ *  corpus nothing may be committed for it. */
 function folderConfirmTargetPainted(panel: SessionBrowserPanel, confirm: FolderConfirmPage): boolean {
   return panel.folderConfirmPage === confirm
     && folderTargetVisible(panel, confirm.workspaceId)
-    && panel.request.onRemoveWorkspace !== undefined
+    && (confirm.kind === 'archive-all'
+      ? panel.request.onArchiveAllWorkspaceSessions !== undefined
+      : panel.request.onRemoveWorkspace !== undefined)
 }
 
 function confirmLayer(panel: SessionBrowserPanel): Node {
   const folderConfirm = panel.folderConfirmPage
   if (folderConfirm !== undefined) {
     const scope = `${panel.serial}-${panel.pageVisit}`
-    const removePainted = folderConfirmTargetPainted(panel, folderConfirm)
+    const archiveAll = folderConfirm.kind === 'archive-all'
+    const confirmPainted = folderConfirmTargetPainted(panel, folderConfirm)
     return ui.col(
       { key: `session-browser-confirm-layer-${scope}` },
       ui.overlay(
-        { key: `session-browser-confirm-${scope}`, head: 'Remove workspace?', size: 'md', modal: true },
+        { key: `session-browser-confirm-${scope}`, head: archiveAll ? 'Archive all sessions?' : 'Remove workspace?', size: 'md', modal: true },
         ui.col(
           { key: `session-browser-confirm-body-${scope}`, gap: 'xs' },
           ui.text({ wrap: 'word' }, span(`Target: ${sanitizeTerminalText(folderConfirm.title)} · ${sanitizeTerminalText(folderConfirm.path)}`, 'accent')),
-          ui.text({ wrap: 'word' }, span('Removes the registration, not files or sessions.', 'muted')),
-          ui.text({ wrap: 'word' }, span('Does not stop running tasks.', 'muted')),
-          ...(removePainted ? [] : [ui.text({ wrap: 'word' }, span('This Workspace is no longer in this view; removal is unavailable.', 'error'))]),
+          ...(archiveAll
+            ? [
+                ui.text({ wrap: 'word' }, span('Archives all unarchived sessions in this workspace and removes their pins.', 'muted')),
+                ui.text({ wrap: 'word' }, span('Active sessions block this action; files on disk are never modified.', 'muted')),
+              ]
+            : [
+                ui.text({ wrap: 'word' }, span('Removes the registration, not files or sessions.', 'muted')),
+                ui.text({ wrap: 'word' }, span('Does not stop running tasks.', 'muted')),
+              ]),
+          ...(confirmPainted ? [] : [ui.text({ wrap: 'word' }, span(archiveAll
+            ? 'This Workspace is no longer in this view; archiving is unavailable.'
+            : 'This Workspace is no longer in this view; removal is unavailable.', 'error'))]),
           ...(folderConfirm.busy
-            ? [ui.text(span('Removing registration…', 'muted'))]
+            ? [ui.text(span(archiveAll ? 'Archiving all sessions…' : 'Removing registration…', 'muted'))]
             : [
                 ui.button({
                   key: `session-browser-confirm-cancel-${scope}`,
@@ -1752,10 +1771,10 @@ function confirmLayer(panel: SessionBrowserPanel): Node {
                   ...(folderConfirm.index === 0 ? { variant: 'primary' as const } : {}),
                   actions: { click: CONFIRM_CANCEL_ACTION },
                 }),
-                ...(removePainted
+                ...(confirmPainted
                   ? [ui.button({
                       key: `session-browser-confirm-remove-${scope}`,
-                      text: `Remove${folderConfirm.index === 1 ? ' [Enter]' : ''}`,
+                      text: `${archiveAll ? 'Archive all sessions' : 'Remove'}${folderConfirm.index === 1 ? ' [Enter]' : ''}`,
                       variant: 'danger' as const,
                       actions: { click: CONFIRM_REMOVE_ACTION },
                     })]
@@ -2619,14 +2638,18 @@ export class TspSessionBrowser {
 
   // ── SB-5: Folder move / remove through the shared action owner ───────────
 
-  /** Open the Remove-registration confirmation for the exact Folder page. */
-  private openFolderConfirm(panel: SessionBrowserPanel, page: ActionsPage): void {
+  /** Open the Folder danger confirmation for the exact Folder page. */
+  private openFolderConfirm(panel: SessionBrowserPanel, page: ActionsPage, kind: FolderConfirmPage['kind']): void {
     const target = page.target
-    if (target.folderWorkspaceId === undefined || panel.request.onRemoveWorkspace === undefined) return
+    const run = kind === 'archive-all'
+      ? panel.request.onArchiveAllWorkspaceSessions
+      : panel.request.onRemoveWorkspace
+    if (target.folderWorkspaceId === undefined || run === undefined) return
     if (!folderMenuViewCurrent(panel, page) || !folderTargetVisible(panel, target.folderWorkspaceId)) return
     const folder = panel.snapshot.workspace?.facts.find(fact => fact.workspaceId === target.folderWorkspaceId)
     if (folder === undefined) return
     panel.folderConfirmPage = {
+      kind,
       workspaceId: folder.workspaceId,
       title: folder.title,
       path: folder.path,
@@ -2640,14 +2663,18 @@ export class TspSessionBrowser {
     this.change(panel)
   }
 
-  /** The ONE explicit Remove: dispatch only while the exact Folder is still
-   *  painted; the shared owner re-proves root/target at the real cut. */
-  private runFolderRemove(panel: SessionBrowserPanel): void {
+  /** The ONE explicit Folder confirmation: dispatch only while the exact
+   *  Folder is still painted; the shared owner re-proves root/target at the
+   *  real cut. */
+  private runFolderConfirm(panel: SessionBrowserPanel): void {
     const confirm = panel.folderConfirmPage
     if (panel.page !== 'confirm' || confirm === undefined || confirm.busy) return
     if (!folderConfirmTargetPainted(panel, confirm)) return
-    const run = panel.request.onRemoveWorkspace
+    const run = confirm.kind === 'archive-all'
+      ? panel.request.onArchiveAllWorkspaceSessions
+      : panel.request.onRemoveWorkspace
     if (run === undefined) return
+    const verb = confirm.kind === 'archive-all' ? 'Archive' : 'Remove'
     confirm.busy = true
     confirm.index = 1
     this.change(panel)
@@ -2664,10 +2691,10 @@ export class TspSessionBrowser {
       (outcome) => {
         if (this.current() !== panel) return
         if (panel.folderConfirmPage !== confirm) {
-          this.notify(folderOutcomeNotice(outcome, 'Remove'), folderOutcomeIsError(outcome) ? 'error' : 'info')
+          this.notify(folderOutcomeNotice(outcome, verb), folderOutcomeIsError(outcome) ? 'error' : 'info')
           return
         }
-        this.finishMenuPage(panel, folderOutcomeNotice(outcome, 'Remove'), folderOutcomeIsError(outcome) ? 'error' : 'info')
+        this.finishMenuPage(panel, folderOutcomeNotice(outcome, verb), folderOutcomeIsError(outcome) ? 'error' : 'info')
       },
       (error: unknown) => this.failFolderConfirm(panel, confirm, error),
     )
@@ -2939,8 +2966,11 @@ export class TspSessionBrowser {
       case 'move-down':
         this.runFolderMove(panel, page, 'down')
         return
+      case 'archive-all-workspace':
+        this.openFolderConfirm(panel, page, 'archive-all')
+        return
       case 'remove-workspace':
-        this.openFolderConfirm(panel, page)
+        this.openFolderConfirm(panel, page, 'remove')
         return
     }
   }
@@ -3126,7 +3156,7 @@ export class TspSessionBrowser {
         if (panel.page === 'confirm' && panel.confirmPage?.busy !== true && panel.folderConfirmPage?.busy !== true) this.closeConfirm(panel)
         return
       case 'confirm-stop':
-        if (panel.folderConfirmPage !== undefined) this.runFolderRemove(panel)
+        if (panel.folderConfirmPage !== undefined) this.runFolderConfirm(panel)
         else this.runConfirmStop(panel)
         return
       default:
@@ -3349,12 +3379,13 @@ export class TspSessionBrowser {
           u: 'move-up',
           d: 'move-down',
           x: 'remove-workspace',
+          ...(actions.target.folderWorkspaceId === undefined ? {} : { a: 'archive-all-workspace' }),
         }
         const item = wanted[key.name]
         const index = item === undefined ? -1 : actions.items.findIndex(candidate => candidate === item)
         if (index >= 0) return { kind: 'menu-commit', index }
       }
-      if (key.name === 'r' || key.name === 'f' || key.name === 'u' || key.name === 'd' || key.name === 'x') return undefined
+      if (key.name === 'r' || key.name === 'f' || key.name === 'u' || key.name === 'd' || key.name === 'x' || key.name === 'a') return undefined
     }
     if (panel.page === 'actions' && key.name === 'p' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
       const actions = panel.actionsPage
@@ -3382,9 +3413,9 @@ export class TspSessionBrowser {
       const folderConfirm = panel.folderConfirmPage
       if (folderConfirm.busy) return undefined
       if (key.name === 'escape') return { kind: 'confirm-cancel' }
-      const removePainted = folderConfirmTargetPainted(panel, folderConfirm)
+      const confirmPainted = folderConfirmTargetPainted(panel, folderConfirm)
       if (key.name === 'tab' || key.name === 'left' || key.name === 'right' || key.name === 'up' || key.name === 'down') {
-        return { kind: 'confirm-focus', index: removePainted && folderConfirm.index === 0 ? 1 : 0 }
+        return { kind: 'confirm-focus', index: confirmPainted && folderConfirm.index === 0 ? 1 : 0 }
       }
       if (key.name === 'enter') return { kind: folderConfirm.index === 1 ? 'confirm-stop' : 'confirm-cancel' }
       return undefined

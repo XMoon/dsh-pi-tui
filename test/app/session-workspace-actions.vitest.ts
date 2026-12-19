@@ -36,6 +36,7 @@ import {
   WORKSPACE_ACTION_BUSY_NOTICE,
   WORKSPACE_ACTION_UNAVAILABLE_NOTICE,
   WORKSPACE_ACTION_UNKNOWN_NOTICE,
+  WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE,
   WORKSPACE_REMOVED_NOTICE,
   WORKSPACE_RENAMED_NOTICE,
   SessionArchiveActionOwner,
@@ -151,7 +152,7 @@ function harness(t: TestContext, options: {
    *  test here and stay refused unless a case installs `beginClientWrite`. */
   readonly mutation?: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'>
   /** SB-5: the registered-Folder verbs a case scripts. */
-  readonly folderMutation?: Partial<Pick<SessionArchiveMutationPort, 'renameWorkspace' | 'removeWorkspace' | 'moveWorkspace'>>
+  readonly folderMutation?: Partial<Pick<SessionArchiveMutationPort, 'renameWorkspace' | 'removeWorkspace' | 'moveWorkspace' | 'archiveAllWorkspaceSessions'>>
   readonly pin?: SessionArchiveMutationPort['pin']
   readonly unpin?: SessionArchiveMutationPort['unpin']
   readonly unresolved?: (sessionId: string) => boolean
@@ -208,6 +209,7 @@ function harness(t: TestContext, options: {
     renameWorkspace: options.folderMutation?.renameWorkspace ?? folderRefused,
     removeWorkspace: options.folderMutation?.removeWorkspace ?? folderRefused,
     moveWorkspace: options.folderMutation?.moveWorkspace ?? folderRefused,
+    archiveAllWorkspaceSessions: options.folderMutation?.archiveAllWorkspaceSessions ?? folderRefused,
   }
   const owner = new SessionArchiveActionOwner({
     mutation,
@@ -738,6 +740,7 @@ interface FolderHarness {
   readonly h: Harness
   readonly moves: Array<{ readonly workspaceId: string; readonly beforeWorkspaceId: string | undefined }>
   readonly removes: string[]
+  readonly archivesAll: string[]
   readonly renames: Array<{ readonly workspaceId: string; readonly title: string }>
   readonly nextIntent: ReturnType<typeof createWorkspaceNextIntentOwner>
   /** The reload-gate counter the composition's `beginClientWrite` drives. */
@@ -748,10 +751,12 @@ function folderHarness(t: TestContext, options: {
   readonly move?: SessionArchiveMutationPort['moveWorkspace']
   readonly remove?: SessionArchiveMutationPort['removeWorkspace']
   readonly rename?: SessionArchiveMutationPort['renameWorkspace']
+  readonly archiveAll?: SessionArchiveMutationPort['archiveAllWorkspaceSessions']
   readonly withNextIntent?: boolean
 } = {}): FolderHarness {
   const moves: FolderHarness['moves'] = []
   const removes: string[] = []
+  const archivesAll: string[] = []
   const renames: FolderHarness['renames'] = []
   const nextIntent = createWorkspaceNextIntentOwner(undefined)
   nextIntent.setResolvedWorkspace('ws-b', '/b')
@@ -777,9 +782,18 @@ function folderHarness(t: TestContext, options: {
         renames.push({ workspaceId, title })
         return { kind: 'renamed', workspaceId, title }
       }),
+      archiveAllWorkspaceSessions: options.archiveAll ?? (async (workspaceId) => {
+        archivesAll.push(workspaceId)
+        return {
+          kind: 'archived-all',
+          workspaceId,
+          archivedSessionIds: [TARGET],
+          newlyArchivedSessionIds: [TARGET],
+        }
+      }),
     },
   })
-  return { h, moves, removes, renames, nextIntent, unsettled: () => unsettled }
+  return { h, moves, removes, archivesAll, renames, nextIntent, unsettled: () => unsettled }
 }
 
 const folderTarget = (h: Harness, workspaceId: string) => ({ workspaceId, viewRevision: h.revision() })
@@ -991,6 +1005,7 @@ test('the Folder verbs are unavailable without the Controller or the write seam,
       renameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'x', title: 'x' }),
       removeWorkspace: async (id) => ({ kind: 'removed', workspaceId: id }),
       moveWorkspace: async () => ({ kind: 'moved', workspaceIds: [] }),
+      archiveAllWorkspaceSessions: async (id) => ({ kind: 'archived-all', workspaceId: id, archivedSessionIds: [], newlyArchivedSessionIds: [] }),
     },
     observation,
     hasUnresolvedContent: () => false,
@@ -1002,6 +1017,7 @@ test('the Folder verbs are unavailable without the Controller or the write seam,
   assert.deepEqual(await bare.renameWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'x'), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
   assert.deepEqual(await bare.moveWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }, 'up'), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
   assert.deepEqual(await bare.removeWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+  assert.deepEqual(await bare.archiveAllWorkspaceSessions({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
   // With the write seam but without the revocation seam, Rename/Move work and
   // Remove stays unavailable (a deleted next-create target must not survive).
   const noRevoke = new SessionArchiveActionOwner({
@@ -1014,6 +1030,7 @@ test('the Folder verbs are unavailable without the Controller or the write seam,
       renameWorkspace: async () => ({ kind: 'renamed', workspaceId: 'x', title: 'x' }),
       removeWorkspace: async (id) => ({ kind: 'removed', workspaceId: id }),
       moveWorkspace: async () => ({ kind: 'moved', workspaceIds: [] }),
+      archiveAllWorkspaceSessions: async (id) => ({ kind: 'archived-all', workspaceId: id, archivedSessionIds: [], newlyArchivedSessionIds: [] }),
     },
     observation,
     hasUnresolvedContent: () => false,
@@ -1024,6 +1041,97 @@ test('the Folder verbs are unavailable without the Controller or the write seam,
   assert.equal(noRevoke.workspaceActionsAvailable, true)
   assert.equal(noRevoke.workspaceRemoveAvailable, false)
   assert.deepEqual(await noRevoke.removeWorkspace({ workspaceId: 'ws-b', viewRevision: 0 }), { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE })
+})
+
+// ── Batch archive of one registered Workspace ──────────────────────────────
+
+test('Archive all sessions reports the official archive counts and keeps the Folder registration', async (t) => {
+  const passed: string[] = []
+  const f = folderHarness(t, {
+    archiveAll: async (workspaceId) => {
+      passed.push(workspaceId)
+      return { kind: 'archived-all', workspaceId, archivedSessionIds: [TARGET, CURRENT], newlyArchivedSessionIds: [TARGET, CURRENT] }
+    },
+  })
+  await f.h.publish([])
+  const outcome = await f.h.owner.archiveAllWorkspaceSessions(folderTarget(f.h, 'ws-b'))
+  assert.deepEqual(outcome, {
+    kind: 'archived-all',
+    workspaceId: 'ws-b',
+    archivedSessionIds: [TARGET, CURRENT],
+    newlyArchivedSessionIds: [TARGET, CURRENT],
+    notice: 'Archived 2 sessions',
+  })
+  assert.deepEqual(passed, ['ws-b'])
+  assert.equal(f.unsettled(), 0, 'the settlement releases the reload gate')
+
+  const single = folderHarness(t, {
+    archiveAll: async workspaceId => ({ kind: 'archived-all', workspaceId, archivedSessionIds: [TARGET], newlyArchivedSessionIds: [TARGET] }),
+  })
+  await single.h.publish([])
+  const singleOutcome = await single.h.owner.archiveAllWorkspaceSessions(folderTarget(single.h, 'ws-b'))
+  if (singleOutcome.kind !== 'archived-all') assert.fail('expected archived-all')
+  assert.equal(singleOutcome.notice, 'Archived 1 session')
+
+  const noop = folderHarness(t, {
+    archiveAll: async workspaceId => ({ kind: 'archived-all', workspaceId, archivedSessionIds: [TARGET], newlyArchivedSessionIds: [] }),
+  })
+  await noop.h.publish([])
+  const idempotent = await noop.h.owner.archiveAllWorkspaceSessions(folderTarget(noop.h, 'ws-b'))
+  assert.equal(idempotent.kind, 'archived-all')
+  assert.equal(idempotent.notice, WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE)
+})
+
+test('Archive all sessions maps a Host sessions-active refusal to a proved refusal with the active count', async (t) => {
+  const f = folderHarness(t, {
+    archiveAll: async () => ({ kind: 'active-refusal', activeSessionCount: 2, message: '2 sessions are running' }),
+  })
+  await f.h.publish([])
+  assert.deepEqual(await f.h.owner.archiveAllWorkspaceSessions(folderTarget(f.h, 'ws-b')), {
+    kind: 'refused',
+    notice: 'Not archived · 2 active sessions in this workspace',
+  })
+  assert.equal(f.unsettled(), 0)
+
+  const one = folderHarness(t, {
+    archiveAll: async () => ({ kind: 'active-refusal', activeSessionCount: 1, message: 'one is running' }),
+  })
+  await one.h.publish([])
+  assert.deepEqual(await one.h.owner.archiveAllWorkspaceSessions(folderTarget(one.h, 'ws-b')), {
+    kind: 'refused',
+    notice: 'Not archived · 1 active session in this workspace',
+  })
+
+  const noCount = folderHarness(t, {
+    archiveAll: async () => ({ kind: 'active-refusal', activeSessionCount: 0, message: 'Host reports active work' }),
+  })
+  await noCount.h.publish([])
+  assert.deepEqual(await noCount.h.owner.archiveAllWorkspaceSessions(folderTarget(noCount.h, 'ws-b')), {
+    kind: 'refused',
+    notice: 'Not archived · Host reports active work',
+  })
+})
+
+test('Archive all sessions never retries an indeterminate result and shares the Folder stale/busy guards', async (t) => {
+  let calls = 0
+  let release!: (result: WorkspaceMutationResult) => void
+  const f = folderHarness(t, {
+    archiveAll: async () => {
+      calls += 1
+      return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
+    },
+  })
+  await f.h.publish([])
+  const target = folderTarget(f.h, 'ws-b')
+  const pending = f.h.owner.archiveAllWorkspaceSessions(target)
+  assert.deepEqual(await f.h.owner.archiveAllWorkspaceSessions(target), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(await f.h.owner.removeWorkspace(target), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(await f.h.owner.renameWorkspace(target, 'x'), { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  release({ kind: 'indeterminate', message: 'carrier lost' })
+  assert.deepEqual(await pending, { kind: 'indeterminate', notice: WORKSPACE_ACTION_UNKNOWN_NOTICE })
+  assert.equal(calls, 1, 'an indeterminate outcome is never retried')
+  assert.deepEqual(await f.h.owner.archiveAllWorkspaceSessions({ workspaceId: 'ws-missing', viewRevision: f.h.revision() }), { kind: 'stale' })
+  assert.equal(calls, 1)
 })
 
 test('one dispatched Folder write holds the reload gate until its official settlement and never while waiting for the follow', async (t) => {

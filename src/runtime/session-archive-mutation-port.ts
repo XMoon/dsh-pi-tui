@@ -78,12 +78,24 @@ export type SessionPinMutationResult =
   | { readonly kind: 'refused'; readonly code: string; readonly message: string }
   | { readonly kind: 'indeterminate'; readonly message: string }
 
-/** The terminal answer of one registered-Workspace rename/remove/move
- *  (SB-5). `moved` carries the official complete order the ACK returned. */
+/** The terminal answer of one registered-Workspace rename/remove/move/archive-all
+ *  (SB-5). `moved` carries the official complete order the ACK returned;
+ *  `archived-all` carries both official archive id lists. */
 export type WorkspaceMutationResult =
   | { readonly kind: 'renamed'; readonly workspaceId: string; readonly title: string }
   | { readonly kind: 'removed'; readonly workspaceId: string }
   | { readonly kind: 'moved'; readonly workspaceIds: readonly string[] }
+  | {
+    readonly kind: 'archived-all'
+    readonly workspaceId: string
+    readonly archivedSessionIds: readonly string[]
+    readonly newlyArchivedSessionIds: readonly string[]
+  }
+  | {
+    readonly kind: 'active-refusal'
+    readonly activeSessionCount: number
+    readonly message: string
+  }
   | { readonly kind: 'refused'; readonly code: string; readonly message: string }
   | { readonly kind: 'indeterminate'; readonly message: string }
 
@@ -131,6 +143,10 @@ export interface SessionArchiveMutationPort {
   /** Remove one registered Workspace. Only the registration goes: the
    *  directory, its Session logs and the archive/pin sets are untouched. */
   removeWorkspace(workspaceId: string): Promise<WorkspaceMutationResult>
+  /** Archive every unarchived Session of one registered Workspace, keeping
+   *  the registration. A Host `workspace/sessions-active` refusal is the
+   *  definite `active-refusal` (nothing was written). */
+  archiveAllWorkspaceSessions(workspaceId: string): Promise<WorkspaceMutationResult>
   /** Move one registered Workspace before `beforeWorkspaceId` in the official
    *  registry order; an omitted anchor appends. */
   moveWorkspace(workspaceId: string, beforeWorkspaceId?: string): Promise<WorkspaceMutationResult>

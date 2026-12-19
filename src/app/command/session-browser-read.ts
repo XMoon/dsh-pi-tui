@@ -301,6 +301,7 @@ export interface SessionBrowserReadOwnerOptions {
     liveAdmission?: () => boolean,
   ) => Promise<WorkspaceActionOutcome>
   readonly onRemoveWorkspace?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
+  readonly onArchiveAllWorkspaceSessions?: (target: WorkspaceFolderTarget, liveAdmission?: () => boolean) => Promise<WorkspaceActionOutcome>
   readonly workspaceMoveAnchor?: (
     target: WorkspaceFolderTarget,
     direction: WorkspaceMoveDirection,
@@ -1791,6 +1792,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
               const live = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
               if (!live()) return { kind: 'stale' }
               return await options.onRemoveWorkspace!(target, live)
+            },
+          }),
+          ...(options.onArchiveAllWorkspaceSessions === undefined ? {} : {
+            onArchiveAllWorkspaceSessions: async (target, liveSeat) => {
+              const live = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
+              if (!live()) return { kind: 'stale' }
+              return await options.onArchiveAllWorkspaceSessions!(target, live)
             },
           }),
           ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),

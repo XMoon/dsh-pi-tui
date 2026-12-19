@@ -11,6 +11,7 @@
 import {
   Input,
   dispatchMouseEvent,
+  fuzzyMatch,
   getKeybindings,
   truncateToWidth,
   visibleWidth,
@@ -183,7 +184,9 @@ export interface SearchablePickerOptions {
   /**
    * Show a search input above the list. Typing filters items by a
    * case-insensitive substring over value, label, description, the group
-   * label/`groupKey`, and any `searchText` aliases.
+   * label/`groupKey`, and any `searchText` aliases. A token that is not a
+   * substring of that text falls back to fuzzy subsequence matching over the
+   * concise identity fields (value, label, group, groupKey).
    */
   enableSearch?: boolean
   /**
@@ -254,6 +257,10 @@ export class SearchablePicker implements Component, Focusable {
   /** Lowercased searchable text per item (value + label + description +
    *  group/groupKey + `searchText` aliases), rebuilt on setItems. */
   private searchTexts = new Map<SearchablePickerItem, string>()
+  /** Lowercased concise identity fields per item for fuzzy subsequence
+   *  matching; long descriptions stay substring-only so scattered letters in
+   *  prose cannot produce unrelated fuzzy hits. */
+  private fuzzyTexts = new Map<SearchablePickerItem, readonly string[]>()
   private selectedIndex: number = 0
   /** Caller-configured item cap; the host may lower it for a short frame. */
   private configuredMaxVisible: number
@@ -306,6 +313,7 @@ export class SearchablePicker implements Component, Focusable {
     this.items = items
     this.filteredItems = items
     this.searchTexts = this.buildSearchTexts(items)
+    this.fuzzyTexts = this.buildFuzzyTexts(items)
     this.configuredMaxVisible = Math.max(1, Math.floor(maxVisible))
     this.maxVisible = this.configuredMaxVisible
     this.theme = theme
@@ -368,6 +376,7 @@ export class SearchablePicker implements Component, Focusable {
   setItems(items: SearchablePickerItem[]): void {
     this.items = items
     this.searchTexts = this.buildSearchTexts(items)
+    this.fuzzyTexts = this.buildFuzzyTexts(items)
     // Re-apply the CANONICAL query (not the search box's value): a
     // programmatic setFilter() must survive an async row refresh.
     this.applyFilter(this.filterQuery, true)
@@ -873,18 +882,45 @@ export class SearchablePicker implements Component, Focusable {
   private applyFilter(query: string, preserveSelection = false): void {
     this.filterQuery = query
     const previousValue = preserveSelection ? this.filteredItems[this.selectedIndex]?.value : undefined
-    if (query === '') {
+    const trimmed = query.trim()
+    if (trimmed === '') {
       this.filteredItems = this.items
     } else {
-      const needle = query.toLowerCase()
-      this.filteredItems = this.items.filter((item) => {
+      const needle = trimmed.toLowerCase()
+      const tokens = trimmed.split(/\s+/).filter(Boolean)
+      const matched: Array<{ readonly item: SearchablePickerItem; readonly index: number; readonly exact: boolean; readonly score: number }> = []
+      for (const [index, item] of this.items.entries()) {
         // Precomputed lowercased search text: filtering a large picker
         // no longer re-lowercases every field on every keystroke.
-        const searchable = this.searchTexts.get(item)
-        return searchable === undefined
-          ? this.searchableTextOf(item).includes(needle)
-          : searchable.includes(needle)
-      })
+        const searchable = this.searchTexts.get(item) ?? ''
+        const fuzzyFields = this.fuzzyTexts.get(item) ?? []
+        let score = 0
+        let matchesAll = true
+        for (const token of tokens) {
+          if (searchable.includes(token.toLowerCase())) continue
+          let bestScore: number | undefined
+          for (const field of fuzzyFields) {
+            const result = fuzzyMatch(token, field)
+            if (result.matches && (bestScore === undefined || result.score < bestScore)) bestScore = result.score
+          }
+          if (bestScore === undefined) {
+            matchesAll = false
+            break
+          }
+          score += bestScore
+        }
+        if (!matchesAll) continue
+        matched.push({ item, index, exact: searchable.includes(needle), score })
+      }
+      const hasGroups = this.items.some(item => this.groupKeyOf(item) !== '')
+      if (!hasGroups) {
+        matched.sort((a, b) => {
+          if (a.exact !== b.exact) return a.exact ? -1 : 1
+          if (!a.exact && a.score !== b.score) return a.score - b.score
+          return a.index - b.index
+        })
+      }
+      this.filteredItems = matched.map(entry => entry.item)
     }
     this.recomputeVisibleBudget()
     if (previousValue !== undefined) {
@@ -902,6 +938,15 @@ export class SearchablePicker implements Component, Focusable {
    * models; `searchText` carries aliases the display row does not show. */
   private buildSearchTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, string> {
     return new Map(items.map(item => [item, this.searchableTextOf(item)]))
+  }
+
+  private buildFuzzyTexts(items: SearchablePickerItem[]): Map<SearchablePickerItem, readonly string[]> {
+    return new Map(items.map(item => [item, [
+      item.value,
+      item.label,
+      item.group ?? '',
+      item.groupKey ?? '',
+    ].map(field => field.toLowerCase())]))
   }
 
   /** The stable group identity: `groupKey` when set, else the `group` label. */

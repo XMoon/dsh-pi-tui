@@ -234,6 +234,10 @@ export interface SessionWorkspacePanelHost {
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
     liveAdmission?: () => boolean,
   ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
+  readonly onArchiveAllWorkspaceSessions?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    liveAdmission?: () => boolean,
+  ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
   /** The shared owner's raw-order anchor probe. An undefined result paints no
    *  executable Move for that direction. */
   readonly workspaceMoveAnchor?: (
@@ -450,12 +454,13 @@ interface FolderActionsPage {
 }
 
 /** One Folder actions-page item. `u`/`d` are the menu-local move shortcuts. */
-type FolderActionItem = 'rename' | 'move-up' | 'move-down' | 'remove'
+type FolderActionItem = 'rename' | 'move-up' | 'move-down' | 'archive-all' | 'remove'
 
-/** SB-5: the explicit Remove-registration danger confirmation. Cancel is the
- *  initial choice; Remove is selectable only while the exact target and BOTH
- *  risk lines are readable in the frame. */
+/** SB-5: the explicit Folder danger confirmation (Remove registration or
+ *  Archive all sessions). Cancel is the initial choice; the confirm row is
+ *  selectable only while the exact target and BOTH risk lines are readable. */
 interface FolderConfirmPage {
+  readonly kind: 'remove' | 'archive-all'
   readonly workspaceId: string
   readonly title: string
   readonly path: string
@@ -943,7 +948,7 @@ export class SessionWorkspacePanel implements Component {
    *  crossed Folder + the official anchor): a gesture commits THE PAINTED
    *  decision, and the shared dispatch cut re-proves it. */
   private paintedFolderMoves: Partial<Record<'move-up' | 'move-down', { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string }>> = {}
-  private lastPaintedFolderConfirmRemove = false
+  private lastPaintedFolderConfirm = false
   /** SB-3: the ONE Archived-sessions view page. */
   private viewPage: SessionViewPage | undefined
   /** SB-3: the explicit Stop-and-Archive confirmation. */
@@ -2583,6 +2588,7 @@ export class SessionWorkspacePanel implements Component {
       if (this.folderMoveOffered(page, 'up')) items.push('move-up')
       if (this.folderMoveOffered(page, 'down')) items.push('move-down')
     }
+    if (this.host.onArchiveAllWorkspaceSessions !== undefined) items.push('archive-all')
     if (this.host.onRemoveWorkspace !== undefined) items.push('remove')
     return items
   }
@@ -2592,6 +2598,7 @@ export class SessionWorkspacePanel implements Component {
       case 'rename': return 'Rename workspace [R]'
       case 'move-up': return 'Move up [U]'
       case 'move-down': return 'Move down [D]'
+      case 'archive-all': return 'Archive all sessions [A]'
       case 'remove': return 'Remove workspace [X]'
     }
   }
@@ -2662,8 +2669,9 @@ export class SessionWorkspacePanel implements Component {
     const shortcut: FolderActionItem | undefined = data === 'r' ? 'rename'
       : data === 'u' ? 'move-up'
         : data === 'd' ? 'move-down'
-          : data === 'x' ? 'remove'
-            : undefined
+          : data === 'a' ? 'archive-all'
+            : data === 'x' ? 'remove'
+              : undefined
     if (shortcut === undefined) return
     if (!items.includes(shortcut) || !this.lastPaintedFolderActionItems.includes(shortcut)) return
     page.selected = shortcut
@@ -2695,6 +2703,21 @@ export class SessionWorkspacePanel implements Component {
         return
       case 'remove':
         this.folderConfirmPage = {
+          kind: 'remove',
+          workspaceId: page.workspaceId,
+          title: page.title,
+          path: page.path,
+          viewRevision: page.viewRevision,
+          index: 0,
+          busy: false,
+        }
+        this.focus = 'confirm'
+        this.host.requestRender()
+        return
+      case 'archive-all':
+        if (this.host.onArchiveAllWorkspaceSessions === undefined) return
+        this.folderConfirmPage = {
+          kind: 'archive-all',
           workspaceId: page.workspaceId,
           title: page.title,
           path: page.path,
@@ -2829,7 +2852,7 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
-  private folderOutcomeStatus(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Remove'): string {
+  private folderOutcomeStatus(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Archive' | 'Remove'): string {
     if (outcome.kind === 'stale') return `${verb} unavailable — view changed`
     return outcome.notice
   }
@@ -2955,7 +2978,7 @@ export class SessionWorkspacePanel implements Component {
     if (matchesKey(data, Key.up) || matchesKey(data, Key.down)
       || matchesKey(data, Key.left) || matchesKey(data, Key.right)
       || matchesKey(data, Key.tab)) {
-      page.index = page.index === 0 && this.lastPaintedFolderConfirmRemove ? 1 : 0
+      page.index = page.index === 0 && this.lastPaintedFolderConfirm ? 1 : 0
       return this.host.requestRender()
     }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) this.runFolderConfirmSelection()
@@ -2977,15 +3000,15 @@ export class SessionWorkspacePanel implements Component {
       this.closeFolderConfirm()
       return
     }
-    const run = this.host.onRemoveWorkspace
+    const run = page.kind === 'archive-all' ? this.host.onArchiveAllWorkspaceSessions : this.host.onRemoveWorkspace
     if (run === undefined) return
     // A commit row the current frame did not paint is not a decision target.
-    if (!this.lastPaintedFolderConfirmRemove) return
+    if (!this.lastPaintedFolderConfirm) return
     if (!this.folderPageCurrent(page) || !this.actionTargetAdmittedFolder(page.workspaceId)) {
       this.folderConfirmPage = undefined
       this.retireFolderActions()
       this.focus = 'list'
-      this.statusMessage = 'Remove unavailable — view changed'
+      this.statusMessage = `${page.kind === 'archive-all' ? 'Archive' : 'Remove'} unavailable — view changed`
       this.host.requestRender()
       return
     }
@@ -3004,7 +3027,7 @@ export class SessionWorkspacePanel implements Component {
     pending.then(outcome => {
       if (this.disposed) return
       if (this.folderConfirmPage !== page) {
-        this.statusMessage = this.folderOutcomeStatus(outcome, 'Remove')
+        this.statusMessage = this.folderOutcomeStatus(outcome, page.kind === 'archive-all' ? 'Archive' : 'Remove')
         this.host.requestRender()
         return
       }
@@ -3012,7 +3035,7 @@ export class SessionWorkspacePanel implements Component {
       this.folderConfirmPage = undefined
       this.retireFolderActions()
       this.focus = 'list'
-      this.statusMessage = this.folderOutcomeStatus(outcome, 'Remove')
+      this.statusMessage = this.folderOutcomeStatus(outcome, page.kind === 'archive-all' ? 'Archive' : 'Remove')
       this.host.requestRender()
     }, error => this.failFolderConfirm(safeErrorMessage(error)))
   }
@@ -4110,7 +4133,7 @@ export class SessionWorkspacePanel implements Component {
               this.closeFolderConfirm()
               return
             }
-            if (region.id === 'folder-remove' && this.lastPaintedFolderConfirmRemove) {
+            if (region.id === 'folder-confirm' && this.lastPaintedFolderConfirm) {
               folderConfirm.index = 1
               this.runFolderConfirmSelection()
             }
@@ -4200,7 +4223,7 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedResultIds = []
     this.lastPaintedActionItems = []
     this.lastPaintedFolderActionItems = []
-    this.lastPaintedFolderConfirmRemove = false
+    this.lastPaintedFolderConfirm = false
     this.lastPaintedViewOptions = []
     this.lastPaintedConfirmCancel = false
     this.lastPaintedConfirmStop = false
@@ -4305,7 +4328,11 @@ export class SessionWorkspacePanel implements Component {
       return { line: fit(`${color.textStrong('Workspace Actions')}${color.textMuted(identity)}`, width), regions: [] }
     }
     if (this.focus === 'confirm' && this.folderConfirmPage !== undefined) {
-      const identity = ` · ${sanitizedPhysicalLine(this.folderConfirmPage.title)}`
+      const title = sanitizedPhysicalLine(this.folderConfirmPage.title)
+      if (this.folderConfirmPage.kind === 'archive-all') {
+        return { line: fit(color.textStrong(`Archive all sessions in "${title}"?`), width), regions: [] }
+      }
+      const identity = ` · ${title}`
       return { line: fit(`${color.textStrong('Remove workspace?')}${color.textMuted(identity)}`, width), regions: [] }
     }
     const folderRename = this.folderRenamePage()
@@ -5666,22 +5693,27 @@ export class SessionWorkspacePanel implements Component {
     return { lines: lines.slice(0, budget), regions }
   }
 
-  /** SB-5: the Remove-registration confirmation. The exact target and BOTH
-   *  risk lines are the mandatory readable body; the Remove row exists only
-   *  when the whole decision fits, so a short frame never paints a dangerous
-   *  commit it could not explain. */
+  /** SB-5: the Folder danger confirmation. The exact target and BOTH risk
+   *  lines are the mandatory readable body; the confirm row exists only when
+   *  the whole decision fits, so a short frame never paints a dangerous commit
+   *  it could not explain. */
   private renderFolderConfirmPage(page: FolderConfirmPage, width: number, budget: number): PaneRender {
     if (budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
     const regions: HitRegion[] = []
+    const archiveAll = page.kind === 'archive-all'
     if (page.busy) {
       if (budget >= 2) lines.push(fit(color.textDim(sanitizedPhysicalLine(page.title)), width))
-      lines.push(fit(color.textDim('Removing registration…'), width))
+      lines.push(fit(color.textDim(archiveAll ? 'Archiving all sessions…' : 'Removing registration…'), width))
       return { lines: lines.slice(0, budget), regions }
     }
     const identity = `${page.title} · ${page.path}`
-    const riskOne = 'Removes the registration, not files or sessions.'
-    const riskTwo = 'Does not stop running tasks.'
+    const riskOne = archiveAll
+      ? 'Archives all unarchived sessions in this workspace and removes their pins.'
+      : 'Removes the registration, not files or sessions.'
+    const riskTwo = archiveAll
+      ? 'Active sessions block this action; files on disk are never modified.'
+      : 'Does not stop running tasks.'
     const body: Array<{ readonly text: string; readonly strong: boolean }> = [
       ...wrapTextWithAnsi(sanitizedPhysicalLine(identity), width).map(text => ({ text, strong: true })),
       ...wrapTextWithAnsi(riskOne, width).map(text => ({ text, strong: false })),
@@ -5699,9 +5731,9 @@ export class SessionWorkspacePanel implements Component {
     }
     const removeIndex = lines.length
     if (decisionReadable && removeIndex < budget) {
-      lines.push(this.pageRowLine('Remove', page.index === 1, width))
-      regions.push({ kind: 'page-row', id: 'folder-remove', xStart: 0, xEnd: Math.max(0, width - 1), line: removeIndex })
-      this.lastPaintedFolderConfirmRemove = true
+      lines.push(this.pageRowLine(archiveAll ? 'Archive all sessions' : 'Remove', page.index === 1, width))
+      regions.push({ kind: 'page-row', id: 'folder-confirm', xStart: 0, xEnd: Math.max(0, width - 1), line: removeIndex })
+      this.lastPaintedFolderConfirm = true
     }
     return { lines: lines.slice(0, budget), regions }
   }
@@ -6260,9 +6292,11 @@ export class SessionWorkspacePanel implements Component {
     if (this.focus === 'confirm') {
       const folderConfirm = this.folderConfirmPage
       if (folderConfirm !== undefined) {
-        if (folderConfirm.busy) return [{ text: 'Removing registration…', priority: 9, short: 'Working' }]
+        if (folderConfirm.busy) {
+          return [{ text: folderConfirm.kind === 'archive-all' ? 'Archiving all sessions…' : 'Removing registration…', priority: 9, short: 'Working' }]
+        }
         const segments: SessionBarSegment[] = []
-        if (this.lastPaintedFolderConfirmRemove) {
+        if (this.lastPaintedFolderConfirm) {
           segments.push({ text: 'Select [Enter]', priority: 7, short: 'Select', action: 'confirm-select', ink: 'primary' })
         }
         segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'confirm-cancel', ink: 'secondary' })
@@ -6423,7 +6457,7 @@ export class SessionWorkspacePanel implements Component {
         // this composition really installed a registration verb.
         if (this.workspaces.proven && this.workspaces.byId.has(selected.workspaceId)
           && (this.host.onRenameWorkspace !== undefined || this.host.onMoveWorkspace !== undefined
-            || this.host.onRemoveWorkspace !== undefined)) {
+            || this.host.onArchiveAllWorkspaceSessions !== undefined || this.host.onRemoveWorkspace !== undefined)) {
           segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId: selected.id })
         }
       } else {

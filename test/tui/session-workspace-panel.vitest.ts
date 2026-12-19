@@ -111,6 +111,7 @@ function harness(options: {
   readonly onRenameWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onRenameWorkspace']
   readonly onMoveWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onMoveWorkspace']
   readonly onRemoveWorkspace?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onRemoveWorkspace']
+  readonly onArchiveAllWorkspaceSessions?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onArchiveAllWorkspaceSessions']
   readonly workspaceMoveAnchor?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['workspaceMoveAnchor']
   readonly workspaceOrderPosition?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['workspaceOrderPosition']
   readonly isCurrent?: () => boolean
@@ -160,6 +161,7 @@ function harness(options: {
     ...(options.onRenameWorkspace === undefined ? {} : { onRenameWorkspace: options.onRenameWorkspace }),
     ...(options.onMoveWorkspace === undefined ? {} : { onMoveWorkspace: options.onMoveWorkspace }),
     ...(options.onRemoveWorkspace === undefined ? {} : { onRemoveWorkspace: options.onRemoveWorkspace }),
+    ...(options.onArchiveAllWorkspaceSessions === undefined ? {} : { onArchiveAllWorkspaceSessions: options.onArchiveAllWorkspaceSessions }),
     ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
     ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
     onClose: () => { state.closes += 1 },
@@ -8986,6 +8988,108 @@ test('an even shorter frame that cannot paint a menu item makes its shortcut ine
   h.vt.sendInput('x')
   await h.paint()
   assert.ok(!h.view().includes('Remove workspace?'), 'the shortcut for an unpainted item is inert')
+  h.dispose()
+})
+
+test('Archive all sessions defaults to Cancel, shows both archive risks, and commits only on the explicit confirm', async () => {
+  const calls: Array<{ readonly workspaceId: string; readonly revision: number }> = []
+  const h = harness({
+    onArchiveAllWorkspaceSessions: async (target) => {
+      calls.push({ workspaceId: target.workspaceId, revision: target.viewRevision })
+      return {
+        kind: 'archived-all',
+        workspaceId: target.workspaceId,
+        archivedSessionIds: ['s1', 's2'],
+        newlyArchivedSessionIds: ['s1', 's2'],
+        notice: 'Archived 2 sessions',
+      }
+    },
+    ...folderProbes(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Archive all sessions [A]'), `the Folder menu paints Archive all sessions:\n${h.view()}`)
+  h.vt.sendInput('a')
+  await h.paint()
+  const confirm = h.view()
+  assert.ok(confirm.includes('Archive all sessions in "Beta"?'), `the danger page names the exact Folder title:\n${confirm}`)
+  assert.ok(confirm.includes('/host/b'), 'the exact target path is readable')
+  assert.ok(confirm.includes('Archives all unarchived sessions in this workspace and removes their pins.')
+    && confirm.includes('Active sessions block this action; files on disk are never modified.'),
+  'both archive risk lines are painted before any control')
+  assert.ok(/^> Cancel/m.test(confirm), 'Cancel is the initial choice')
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [], 'the default Cancel dispatches nothing')
+  assert.ok(h.view().includes('Workspace Actions'), 'Cancel returns to the Folder Actions page')
+  h.vt.sendInput('a')
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(/^> Archive all sessions/m.test(h.view()), `Down selects the explicit Archive all sessions row:\n${h.view()}`)
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.deepEqual(calls, [{ workspaceId: 'ws-b', revision: 3 }], 'only the explicit confirmation dispatches once')
+  assert.ok(h.view().includes('Archived 2 sessions'), 'the official archive count notice is shown')
+  assert.ok(!h.view().includes('Workspace Actions'), 'a settled Archive all sessions returns to Browse')
+  h.dispose()
+})
+
+test('Archive all sessions is reachable by pointer and shows the active-session refusal notice', async () => {
+  const calls: string[] = []
+  const h = harness({
+    columns: 100,
+    rows: 30,
+    onArchiveAllWorkspaceSessions: async (target) => {
+      calls.push(target.workspaceId)
+      return { kind: 'refused', notice: 'Not archived · 2 active sessions in this workspace' }
+    },
+    ...folderProbes(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Beta')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  const archiveRow = lineIndexOf(panelFrame(h), 'Archive all sessions [A]')
+  await clickCell(h, 3, archiveRow)
+  assert.ok(/^> Archive all sessions/m.test(h.view()), 'a row click only highlights the Archive all sessions verb')
+  assert.deepEqual(calls, [], 'highlighting dispatched nothing')
+  const bar = panelFrame(h)
+  const selectLine = bar.at(-1) ?? ''
+  const selectX = visibleWidth(selectLine.slice(0, selectLine.indexOf('Select [Enter]'))) + 2
+  await clickCell(h, selectX, bar.length - 1)
+  assert.ok(h.view().includes('Archive all sessions in "Beta"?'), 'the bar Select opens the archive confirmation')
+  const confirmRow = panelFrame(h).findIndex(line => line.trim() === 'Archive all sessions')
+  assert.ok(confirmRow >= 0, `the archive confirm row is painted:\n${h.view()}`)
+  await clickCell(h, 3, confirmRow)
+  assert.deepEqual(calls, ['ws-b'], 'clicking the painted confirm row dispatched once')
+  assert.ok(h.view().includes('Not archived · 2 active sessions in this workspace'), 'the active-session refusal count is shown')
+  assert.ok(!h.view().includes('Workspace Actions'), 'the refused confirmation returns to Browse')
+  h.dispose()
+})
+
+test('a short frame withholds the Archive all sessions row until both risk lines fit', async () => {
+  const h = harness({
+    rows: 8,
+    columns: 60,
+    onArchiveAllWorkspaceSessions: async () => { assert.fail('an unreadable archive confirmation must never dispatch') },
+    ...folderProbes(FOLDER_FACTS.map(folder => folder.workspaceId)),
+  })
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000), row(OTHER, 2_000)], workspace: folderSnapshot() }))
+  await h.paint()
+  await selectFolder(h, 'Gamma')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  h.vt.sendInput('a')
+  await h.paint()
+  const confirm = h.view()
+  assert.ok(confirm.includes('Archive all sessions in "Gamma"?'), `the danger page opens:\n${confirm}`)
+  assert.ok(!confirm.includes('Active sessions block this action'), 'the unread risk text is not claimed as painted')
+  assert.ok(!panelFrame(h).some(line => line.trim() === 'Archive all sessions'), `no unreadable archive confirm row:\n${confirm}`)
   h.dispose()
 })
 
