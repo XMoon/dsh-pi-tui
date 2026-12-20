@@ -1024,7 +1024,7 @@ test('a throwing Hub cleanup cannot truncate the TaskRuntime reset or disposal',
     ownership: {
       currentSessionId: () => 'sess-main',
       captureSubject: () => subject,
-      isSubjectCurrent: candidate => candidate === subject,
+      isSubjectCurrent: (candidate: SessionSubject) => candidate === subject,
     } as never,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
   })
