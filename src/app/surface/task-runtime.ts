@@ -1002,7 +1002,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
           mode: 'one-shot',
           activity: 'inactive',
           depth: 1,
-        })
+        }, openOptions)
         // The transcript viewer is a session surface, not a Job child
         // overlay: it keeps its own Esc semantics (browser closed).
         return 'close'
@@ -1179,7 +1179,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
         mode: row.mode,
         activity: row.activity,
         depth: row.depth,
-      })
+      }, openOptions)
       // The subagent transcript is a session/viewer surface, not a
       // child overlay of the browser: it REPLACES the Task Center and
       // keeps its own Esc semantics.

@@ -2223,6 +2223,17 @@ export async function apply(ctx) {
         record('interaction-child-ask', { requestId: action.requestId, sessionId: action.sessionId, policy: 'ask' })
         return
       }
+      if (action.action === 'followup-session') {
+        if (agent === undefined) throw new Error('m4-c1-host-work: followup-session requires the exact live Agent')
+        agent.followup({
+          id: `qualification-followup-${String(action.requestId)}`,
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: String(action.text) }],
+        })
+        record('lifecycle-followup', { requestId: action.requestId, sessionId: action.sessionId })
+        return
+      }
       if (agent === undefined) {
         record('lifecycle-action-no-agent', { action: action.action, sessionId: action.sessionId })
         return

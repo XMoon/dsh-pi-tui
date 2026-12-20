@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createApplicationEvents } from '../../../src/app/surface/application-events.ts'
+import {
+  createSplitClientInteractionDelivery,
+  type SplitClientInteractionEventsSource,
+} from '../../../src/app/remote-process/client-interaction-delivery.ts'
 import {
   createViewerRuntime,
   type ViewerChildSource,
@@ -17,6 +23,14 @@ import { toolSummaryKeys } from '../../../src/tui/transcript/tool-presentation.t
 import { displaySeamStub } from '../../support/display-seam-stub.ts'
 import { createAppLifecycleGuard } from '../../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../../support/virtual-terminal.ts'
+import { sessionScopeFacts } from '../../support/session-scope-facts.ts'
+import { createCommandSurface, type CommandSurfaceDeps } from '../../../src/app/command/surface.ts'
+import { createClientCommandRegistry } from '../../../src/app/command/client-command-registry.ts'
+import type { ModelSelectionValue } from '../../../src/domain/session/model-selection.ts'
+import type { ModelPickerDirectory, ModelPickerRequest, ModelPresentation } from '../../../src/app/command/model-presentation.ts'
+import type { SubagentSelectModelRequest } from '../../../src/runtime/subagent-port.ts'
+import type { ModelSelectionDto } from '../../../src/runtime/catalog-port.ts'
+import type { OperationResult } from '../../../src/runtime/write-outcome.ts'
 
 const { started, disposeAll } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => { disposeAll() })
@@ -300,4 +314,431 @@ test('locked viewer rejected follow-up restores the child draft through the view
   assert.equal(h.app.getDraft(), 'restore me')
   assert.ok(h.notices.some(text => text.includes('could not send to child')), JSON.stringify(h.notices))
   h.cleanup()
+})
+
+function mountCompanionModelHarness(options: {
+  readonly register: boolean
+  readonly mode?: 'one-shot' | 'continuable'
+  readonly access?: 'interactive-direct-child' | 'readonly-one-shot' | 'readonly-nested'
+}) {
+  const vt = new VirtualTerminal(100, 30)
+  const notices: string[] = []
+  const requests: ModelPickerRequest[] = []
+  const selectRequests: SubagentSelectModelRequest[] = []
+  let command: ReturnType<typeof createCommandSurface<ModelSelectionValue, string, never>> | undefined
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    onFooterModelOpen: () => command?.openModelPicker('models'),
+    footerModelAvailable: () => command?.modelPickerAvailable() === true,
+  })
+  app.start()
+  started.add(app)
+  const view = {
+    mode: options.mode ?? 'continuable',
+    access: options.access ?? 'interactive-direct-child',
+  }
+  const directory: ModelPickerDirectory = {
+    directory: {
+      default: { provider: 'deepseek', model: 'child-model' },
+      routableProviders: ['deepseek'],
+      groups: [{
+        id: 'deepseek',
+        name: 'DeepSeek',
+        models: [
+          { id: 'child-model', name: 'Child Model' },
+          { id: 'selected-model', name: 'Selected Model' },
+        ],
+      }],
+      failures: [],
+    },
+    current: { provider: 'deepseek', model: 'child-model' },
+  }
+  const presentation: ModelPresentation = {
+    notify: (message) => { notices.push(message) },
+    open: (request) => {
+      requests.push(request)
+      return {
+        setLoading: () => {},
+        setDirectory: () => {},
+        setLoadError: () => {},
+        isDisposed: () => false,
+        close: () => {},
+      }
+    },
+  }
+  const scopeFacts = sessionScopeFacts(() => undefined, () => 0)
+  const ctx = new Context()
+  const selection: OperationResult<ModelSelectionDto> = {
+    ownership: 'current',
+    outcome: { kind: 'committed', value: { provider: 'deepseek', model: 'selected-model' } },
+  }
+  const deps = {
+    ctx,
+    logError: () => {},
+    diag,
+    signal: new AbortController().signal,
+    app: () => app,
+    notify: (text: string) => { notices.push(text) },
+    liveAgent: () => undefined,
+    sessionScope: {
+      capture: () => scopeFacts.captureSessionScope(),
+      captureLive: () => undefined,
+      isCurrent: (scope: never) => scopeFacts.isSessionScopeCurrent(scope),
+    },
+    ownership: { generation: () => 0, currentSessionId: () => undefined },
+    transition: { pending: () => false, run: async (task: () => Promise<unknown>) => task() },
+    clientCommands: createClientCommandRegistry(parseCommand),
+    direct: {
+      sessionStats: async () => undefined,
+      lastAssistantText: async () => undefined,
+      promptAdmission: async (_agent: never, _hasImages: boolean, task: () => Promise<unknown>) => task(),
+    },
+    catalog: { skills: {} } as never,
+    toCatalogAgent: (agent: never) => agent,
+    presets: {
+      launch: undefined,
+      pending: () => undefined,
+      setPending: () => {},
+      current: () => undefined,
+      blank: () => undefined,
+    },
+    clientCwd: '/client',
+    surface: {
+      setNotificationMode: () => {},
+      setNotificationMethod: () => {},
+      currentNotificationMode: () => 'focused',
+      currentNotificationMethod: () => 'auto',
+      setTerminalProgressMode: () => {},
+      openJobView: () => {},
+      openTasksBrowser: () => {},
+      openScheduleWorkspace: () => ({ kind: 'success' }),
+      composer: () => app,
+      deliveredFilesSnapshot: () => undefined,
+      installTspCommandCompletions: () => {},
+      installTspInlineAttachmentStager: () => {},
+      tspCommandPickerCapabilities: () => ({}),
+    },
+    backend: {
+      kind: 'remote',
+      sessionReader: {} as never,
+      sessionWorkspaceFacts: {} as never,
+      hostDirectoryBrowse: {} as never,
+      sessionWriter: {} as never,
+      interaction: {} as never,
+      catalog: {
+        models: {
+          available: () => true,
+          loadDirectory: async () => directory,
+          defaultSelection: () => ({ provider: 'deepseek', model: 'child-model' }),
+          sessionSelection: () => ({ provider: 'deepseek', model: 'child-model' }),
+          childSessionSelection: () => ({ provider: 'deepseek', model: 'child-model' }),
+          selectSessionModel: async () => { throw new Error('parent model write must not run') },
+          discoverModels: async () => [],
+          listConfigurableProviders: () => [],
+        },
+        presets: { available: () => false },
+        skills: { available: () => false },
+      },
+      config: {} as never,
+      hostFile: {} as never,
+      webAccess: {} as never,
+      acpAccess: {} as never,
+      hostShellCompletion: {} as never,
+    },
+    session: {
+      ensureSession: async () => {},
+      withWriter: async (_scope: never, task: () => Promise<unknown>) => task(),
+      switchSession: async () => undefined,
+      forkSession: async () => ({ kind: 'committed', value: undefined }),
+      isNavigationCurrent: () => false,
+      transitionTo: async () => ({ ok: false, message: 'not exercised' }),
+    },
+    status: {
+      forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' }),
+      sessionCwd: () => '/client',
+      refresh: () => {},
+      updateWelcomeCard: () => {},
+      subscribeSessionScopeInvalidation: () => () => {},
+    },
+    settings: { applyFooterSettings: () => {}, setDisplayPreset: () => ({ applied: true }) },
+    model: { selected: undefined, setPending: () => {} } as never,
+    viewer: { enterView: async () => {} },
+    drafts: { images: {} as never, files: {} as never },
+    extensions: { current: () => undefined, recordError: () => {}, clearError: () => {} },
+    pluginManager: { page: () => undefined },
+    client: { runCopyCommand: async () => true, copyEnv: {} },
+    submission: {
+      prepareDeps: () => ({}) as never,
+      settleQueueRecalls: () => {},
+      beginClientWrite: () => () => {},
+    },
+    promptState: {
+      progressUpdates: { mode: 'milestones' },
+      responseStyle: { style: 'default' },
+      gitAttribution: { mode: 'off' },
+    },
+    tuiSettings: undefined,
+    displayState: { preset: 'full' } as never,
+    agents: {} as never,
+    imageLimits: () => undefined,
+    openRewindPicker: () => {},
+    requestExit: () => {},
+    exit: () => {},
+    modelPresentation: () => presentation,
+    workspaceArchive: () => ({ archiveState: () => 'current' as const }),
+    viewedSubagent: () => ({
+      parentSessionId: PARENT,
+      childSessionId: CHILD,
+      mode: view.mode,
+      access: view.access,
+      viewerGeneration: app.getViewerGeneration(),
+    }),
+    selectSubagentModel: async (request: SubagentSelectModelRequest) => {
+      selectRequests.push(request)
+      return selection
+    },
+  } as unknown as CommandSurfaceDeps<ModelSelectionValue, never>
+  const surface = createCommandSurface<ModelSelectionValue, string, never>(deps)
+  surface.attachRuntime()
+  if (options.register) surface.registerCompanionModel()
+  command = surface
+  return { vt, app, command: surface, notices, requests, selectRequests, view }
+}
+
+test('an interactive direct child installs only /model and its picker reaches selectSubagentModel', async () => {
+  const h = mountCompanionModelHarness({ register: true })
+  try {
+    assert.equal(h.command.modelPickerAvailable(), true)
+    assert.deepEqual(h.command.runner().clientCommands.list().map(entry => entry.name), ['model'])
+    assert.equal(h.command.sessionBrowserAvailable(), false)
+    assert.equal(h.command.tasksBrowserUiAvailable(), false)
+    h.app.setViewerMode({
+      parentSessionId: PARENT,
+      childSessionId: CHILD,
+      label: 'research',
+      mode: 'continuable',
+      activity: 'inactive',
+    })
+    await h.vt.waitForRender()
+
+    // The footer model action is the same command entry the surface wires.
+    h.command.openModelPicker('models')
+    await vi.waitFor(() => assert.equal(h.requests.length, 1))
+    const footerRequest = h.requests[0]!
+    assert.equal(await footerRequest.apply({ provider: 'deepseek', model: 'selected-model' }), 'committed')
+    assert.deepEqual(h.selectRequests, [{
+      childSessionId: CHILD,
+      provider: 'deepseek',
+      model: 'selected-model',
+    }])
+    assert.ok(h.notices.includes('model selection saved for subagent'))
+
+    // Bare /model typed into the interactive child viewer goes through the
+    // same command entry instead of becoming a child prompt.
+    h.vt.sendInput('/model')
+    await h.vt.waitForRender()
+    h.vt.sendInput('\r')
+    await vi.waitFor(() => assert.equal(h.requests.length, 2))
+    const typedRequest = h.requests[1]!
+    assert.equal(await typedRequest.apply({ provider: 'deepseek', model: 'selected-model' }), 'committed')
+    assert.equal(h.selectRequests.length, 2)
+    assert.equal(h.app.getDraft(), '')
+
+    // A viewer state mutation that is no longer interactive is refused by
+    // the command handler before opening any picker or writing the child.
+    h.view.access = 'readonly-nested'
+    h.command.openModelPicker('models')
+    await vi.waitFor(() => assert.ok(h.notices.some(text => text.includes('only available for continuable subagents'))))
+    assert.equal(h.requests.length, 2)
+    assert.equal(h.selectRequests.length, 2)
+  } finally {
+    h.app.dispose()
+  }
+})
+
+test('a one-shot or nested companion does not register /model and refuses its picker', async () => {
+  for (const access of ['readonly-one-shot', 'readonly-nested'] as const) {
+    const h = mountCompanionModelHarness({
+      register: false,
+      mode: access === 'readonly-one-shot' ? 'one-shot' : 'continuable',
+      access,
+    })
+    try {
+      assert.equal(h.command.modelPickerAvailable(), false)
+      assert.deepEqual(h.command.runner().clientCommands.list(), [])
+      h.command.openModelPicker('models')
+      await vi.waitFor(() => assert.ok(h.notices.some(text => text.includes('the /model command is not registered'))))
+      assert.equal(h.requests.length, 0)
+      assert.equal(h.selectRequests.length, 0)
+    } finally {
+      h.app.dispose()
+    }
+  }
+})
+
+class InteractionSeat {
+  private questionListener: ((this: unknown, request: Record<string, unknown>, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  private approvalListener: ((this: unknown, request: Record<string, unknown>, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  $on(event: string, listener: (this: unknown, request: Record<string, unknown>, next: () => Promise<unknown>) => Promise<unknown>): () => void {
+    if (event === 'user-questions/request') this.questionListener = listener
+    else this.approvalListener = listener
+    return () => {}
+  }
+  emitQuestion(sessionId: string, request: Record<string, unknown>, next: () => Promise<unknown>): Promise<unknown> {
+    assert.ok(this.questionListener)
+    return this.questionListener.call({ sessionId }, request, next)
+  }
+  emitApproval(sessionId: string, request: Record<string, unknown>, next: () => Promise<unknown>): Promise<unknown> {
+    assert.ok(this.approvalListener)
+    return this.approvalListener.call({ sessionId }, request, next)
+  }
+}
+
+test('a target request that arrives before viewing commit is presented only after the child subject commits', async () => {
+  const h = mountLockedViewer()
+  const seat = new InteractionSeat()
+  const generation = { id: 1 }
+  const delivery = createSplitClientInteractionDelivery({
+    remote: seat as unknown as SplitClientInteractionEventsSource,
+    sessions: { scopeOf: owner => (owner as { readonly sessionId?: string } | undefined)?.sessionId },
+    generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+    admitSession: sessionId => sessionId === CHILD,
+  })
+  delivery.bindCommittedSession(
+    () => h.viewer.read()?.id,
+    listener => h.viewer.subscribeSubjectChange(listener),
+  )
+  const presented: string[] = []
+  delivery.attachSurface(1, {
+    onQuestion: async request => {
+      presented.push(`question:${request.sessionId}`)
+      return { answers: [] } as never
+    },
+    onApproval: async request => {
+      presented.push(`approval:${request.sessionId}`)
+      return 'allowed-once'
+    },
+  })
+  let nextCalls = 0
+  const question = seat.emitQuestion(
+    CHILD,
+    { questions: [{ id: 'q1', question: 'Continue?' }], wait: { callId: 'cold-question' } },
+    async () => { nextCalls += 1; return { answers: [] } },
+  )
+  const approval = seat.emitApproval(
+    CHILD,
+    { toolName: 'interactive_probe', callId: 'cold-approval' },
+    async () => { nextCalls += 1; return 'rejected' },
+  )
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(presented, [], 'the requests wait while no child viewing subject is committed')
+  assert.deepEqual(
+    delivery.currentEligibleRequests().map(request => request.kind).sort(),
+    ['approval', 'question'],
+  )
+  await h.viewer.enterView(CHILD, 'child', 'continuable', PARENT, 'inactive', 1)
+  await vi.waitFor(() => assert.equal(presented.length, 2))
+  assert.deepEqual(presented.sort(), [`approval:${CHILD}`, `question:${CHILD}`])
+  assert.deepEqual(await question, { answers: [] })
+  assert.equal(await approval, 'allowed-once')
+  assert.equal(nextCalls, 0, 'the target interaction is answered locally, never delegated to the Host fallback')
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  delivery.dispose()
+  h.cleanup()
+})
+
+test('a readonly companion immediately delegates both target question and approval without presenting', async () => {
+  const seat = new InteractionSeat()
+  const delivery = createSplitClientInteractionDelivery({
+    remote: seat as unknown as SplitClientInteractionEventsSource,
+    sessions: { scopeOf: owner => (owner as { readonly sessionId?: string } | undefined)?.sessionId },
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
+    admitSession: () => false,
+  })
+  let presented = 0
+  delivery.attachSurface(1, {
+    onQuestion: async () => { presented += 1; return { answers: [] } as never },
+    onApproval: async () => { presented += 1; return 'allowed-once' },
+  })
+  let nextCalls = 0
+  const question = await seat.emitQuestion(
+    CHILD,
+    { questions: [{ id: 'q1', question: 'Continue?' }], wait: { callId: 'readonly-question' } },
+    async () => { nextCalls += 1; return { answers: [] } },
+  )
+  const approval = await seat.emitApproval(
+    CHILD,
+    { toolName: 'interactive_probe', callId: 'readonly-approval' },
+    async () => { nextCalls += 1; return 'rejected' },
+  )
+  assert.deepEqual(question, { answers: [] })
+  assert.equal(approval, 'rejected')
+  assert.equal(nextCalls, 2)
+  assert.equal(presented, 0)
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  delivery.dispose()
+})
+
+test('disposing the viewer while a child open is pending aborts it and releases the acquired handle', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  started.add(app)
+  let cleanedUp = false
+  let openStarted = false
+  let releaseCalls = 0
+  let openAborted = false
+  const view: ViewerChildView<SessionPresentationEvent> = {
+    childSessionId: CHILD,
+    parentSessionId: PARENT,
+    snapshot: { durableEvents: [], liveInputs: [], activity: 'inactive', cwd: '', revision: 1 },
+    rehydrate: async () => undefined,
+    loadOlder: async () => {},
+    currentActivity: () => 'inactive',
+    subscribe: () => ({ dispose() {} }),
+    release: () => { releaseCalls += 1 },
+  }
+  const childView: ViewerChildSource<SessionPresentationEvent> = {
+    open: async target => {
+      openStarted = true
+      await new Promise<void>(resolve => {
+        if (target.signal.aborted) resolve()
+        else target.signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      openAborted = target.signal.aborted
+      return view
+    },
+    childWriterSubject: () => undefined,
+  }
+  const surface = {
+    app,
+    routeSessionEvent: () => {},
+    repaint: () => {},
+    refreshPendingInput: () => {},
+    display: displaySeamStub(),
+    restoreMainTranscriptAnchor: () => {},
+  } as unknown as SurfaceRuntime<SessionPresentationEvent>
+  const viewer = createViewerRuntime<SessionPresentationEvent>({
+    surface,
+    isCleanedUp: () => cleanedUp,
+    summaryKeys: toolSummaryKeys,
+    currentSessionId: () => undefined,
+    viewerParentSessionId: () => PARENT,
+    liveParentSessionId: () => PARENT,
+    childView,
+    refreshStatus: () => {},
+    restoreMainTranscriptAnchor: () => {},
+    runDetached: () => {},
+  })
+  const changes: number[] = []
+  viewer.subscribeSubjectChange(() => { changes.push(1) })
+  const opening = viewer.enterView(CHILD, 'child', 'continuable', PARENT, 'inactive', 1)
+  await vi.waitFor(() => assert.equal(openStarted, true))
+  cleanedUp = true
+  viewer.dispose()
+  await opening
+  assert.equal(openAborted, true, 'dispose aborts the pending child open')
+  assert.equal(releaseCalls, 1, 'the late returned handle is released exactly once')
+  assert.equal(viewer.read(), undefined, 'a cancelled open never commits a viewer subject')
+  assert.equal(changes.length, 1, 'dispose still invalidates the viewer-subject subscribers')
+  app.dispose()
 })

@@ -4676,6 +4676,8 @@ export function applyRunnerWithRuntime(
           onResult: () => {},
         })
       })
+    } else if (companionAccess === 'interactive-direct-child') {
+      command.registerCompanionModel()
     }
     // PR-C (TSP-7): the `/model` UI entry is armed the moment its registration
     // settled and BEFORE `bindRendererInput()` (the end of this startup) can

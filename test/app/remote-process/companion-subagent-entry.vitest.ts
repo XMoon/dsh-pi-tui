@@ -6,8 +6,10 @@ import type { CompanionLaunchPayloadV1 } from '../../../src/app/companion/launch
 
 const mocked = vi.hoisted(() => ({
   calls: [] as string[],
-  loaderReject: undefined as ((error: unknown) => void) | undefined,
-  pendingLoader: false,
+  deliveryOptions: undefined as Record<string, unknown> | undefined,
+  applicationInput: undefined as Record<string, unknown> | undefined,
+  uiInput: undefined as Record<string, unknown> | undefined,
+  loaderPending: false,
 }))
 
 vi.mock('../../../src/app/remote-process/local-transport.ts', () => ({
@@ -47,15 +49,17 @@ vi.mock('../../../src/app/remote-process/client-bootstrap.ts', () => ({
 }))
 
 vi.mock('../../../src/app/remote/client-ui-runtime.ts', () => ({
-  createRemoteClientUiRuntime: async () => {
+  createRemoteClientUiRuntime: async (input: Record<string, unknown>) => {
     mocked.calls.push('ui.create')
+    mocked.uiInput = input
     return { dispose: async () => { mocked.calls.push('ui.dispose') } }
   },
 }))
 
 vi.mock('../../../src/app/remote/application-runtime.ts', () => ({
-  createRemoteApplicationRuntimeFromClient: async () => {
+  createRemoteApplicationRuntimeFromClient: async (input: Record<string, unknown>) => {
     mocked.calls.push('application.create')
+    mocked.applicationInput = input
     return {
       selected: {
         backend: { sessionWorkspaceFacts: {} },
@@ -78,8 +82,9 @@ vi.mock('../../../src/app/session/workspace-archive-observation.ts', () => ({
 }))
 
 vi.mock('../../../src/app/remote-process/client-interaction-delivery.ts', () => ({
-  createSplitClientInteractionDelivery: () => {
+  createSplitClientInteractionDelivery: (options: Record<string, unknown>) => {
     mocked.calls.push('delivery.create')
+    mocked.deliveryOptions = options
     return {
       bindArchiveEligibility: () => { mocked.calls.push('delivery.bindArchive') },
       dispose: () => { mocked.calls.push('delivery.dispose') },
@@ -89,8 +94,10 @@ vi.mock('../../../src/app/remote-process/client-interaction-delivery.ts', () => 
 
 afterEach(() => {
   mocked.calls.length = 0
-  mocked.loaderReject = undefined
-  mocked.pendingLoader = false
+  mocked.deliveryOptions = undefined
+  mocked.applicationInput = undefined
+  mocked.uiInput = undefined
+  mocked.loaderPending = false
   vi.restoreAllMocks()
 })
 
@@ -146,7 +153,7 @@ const diag = {
   debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {},
 }
 
-test('the subagent companion follows the six startup steps and disposes in reverse order', async () => {
+test('the subagent companion follows the six startup steps, scopes admission, and disposes in reverse order', async () => {
   const stdin = new FakeStdin()
   let appExit: ((code: number) => void) | undefined
   let loaderDisposed = false
@@ -161,11 +168,6 @@ test('the subagent companion follows the six startup steps and disposes in rever
     plugin: (plugin: unknown, options?: unknown) => {
       if (plugin === Loader) {
         mocked.calls.push('loader.plugin')
-        if (mocked.pendingLoader) {
-          return Object.assign(new Promise<void>((_resolve, reject) => {
-            mocked.loaderReject = reject
-          }), { dispose: async () => { loaderDisposed = true } })
-        }
         return Object.assign(Promise.resolve(), {
           dispose: async () => { mocked.calls.push('loaderFiber.dispose') },
         })
@@ -224,6 +226,17 @@ test('the subagent companion follows the six startup steps and disposes in rever
   const { runCompanionSubagentSession } = await import('../../../src/app/remote-process/companion-subagent-entry.ts')
   const code = await runCompanionSubagentSession(options as never)
   assert.equal(code, 0)
+  const admitSession = mocked.deliveryOptions?.admitSession
+  assert.equal(typeof admitSession, 'function', 'the companion delivery carries the hard target admission')
+  const admits = admitSession as (sessionId: string) => boolean
+  assert.equal(admits('child-1'), true, 'the locked child is admitted')
+  assert.equal(admits('parent-1'), false, 'the parent session is refused')
+  assert.equal(admits('child-2'), false, 'sibling sessions are refused')
+  const applicationInput = mocked.applicationInput!
+  assert.equal('allocation' in applicationInput, false, 'the companion never supplies an allocation owner')
+  assert.equal(applicationInput.trustedHostOrigin, 'http://127.0.0.1:41001')
+  assert.equal(applicationInput.hostShellPathLiteralDialect, 'bash')
+  assert.deepEqual(mocked.uiInput?.startup, {}, 'the UI runtime starts without extension activation')
   assert.equal(loaderDisposed, false)
   assert.deepEqual(mocked.calls, [
     'loader.plugin',
@@ -261,8 +274,10 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
   const { runCompanionSubagentSession } = await import('../../../src/app/remote-process/companion-subagent-entry.ts')
   for (const source of ['EOF', 'SIGTERM', 'SIGHUP'] as const) {
     mocked.calls.length = 0
-    mocked.pendingLoader = true
     const stdin = new FakeStdin()
+    const startupAbort = new AbortController()
+    const stderrLines: string[] = []
+    mocked.loaderPending = false
     const loader = { builtins: {}, create: async () => {} }
     const Loader = class Loader {}
     const context = {
@@ -270,7 +285,8 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
         if (plugin === Loader) {
           mocked.calls.push('loader.plugin')
           return Object.assign(new Promise<void>((_resolve, reject) => {
-            mocked.loaderReject = reject
+            mocked.loaderPending = true
+            startupAbort.signal.addEventListener('abort', () => reject(new Error('aborted by shutdown')), { once: true })
           }), { dispose: async () => {} })
         }
         throw new Error('runner must not mount')
@@ -285,17 +301,17 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
       scope: {},
       context,
       diag,
-      startupAbort: new AbortController(),
+      startupAbort,
       profileDir: '/profile',
       Loader,
       stdin,
       stdout: { isTTY: true },
-      stderr: { write: () => {} },
+      stderr: { write: (text: string) => { stderrLines.push(text) } },
       loadBootstrapModule: async () => { throw new Error('bootstrap must not load') },
     }
     const before = new Set(source === 'EOF' ? [] : process.listeners(source))
     const pending = runCompanionSubagentSession(options as never)
-    await vi.waitFor(() => assert.ok(mocked.loaderReject !== undefined))
+    await vi.waitFor(() => assert.equal(mocked.loaderPending, true))
     if (source === 'EOF') {
       stdin.emit('end')
     } else {
@@ -303,8 +319,8 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
       assert.ok(added, `${source}: subagent session registered its listener`)
       ;(added as () => void)()
     }
-    mocked.loaderReject?.(new Error('loader cancelled'))
     assert.equal(await pending, 0)
+    assert.deepEqual(stderrLines, [], `${source}: a clean cancellation writes no error line`)
     assert.equal(stdin.paused, 1)
     assert.equal(stdin.listenerCount(), 0)
     if (source !== 'EOF') {

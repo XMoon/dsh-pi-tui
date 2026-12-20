@@ -42,6 +42,7 @@ async function harness(options: {
   readonly jobKind?: string
   readonly jobStatus?: string
   readonly subagentChildSessionId?: string
+  readonly includeJob?: boolean
   readonly descendants?: readonly {
     readonly kind: 'child'
     readonly id: string
@@ -74,14 +75,16 @@ async function harness(options: {
   const opened: Array<{ readonly sessionId: string | undefined; readonly jobId: string; closed: number }> = []
   const notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }> = []
   const enteredViews: unknown[] = []
-  const rows: TaskBrowserJobInput[] = [{
-    id: 'job-1',
-    kind: options.jobKind ?? 'bash',
-    label: 'bash · build',
-    status: options.jobStatus ?? 'running',
-    detail: 'compile step',
-    startedAt: Date.now() - 1_000,
-  }]
+  const rows: TaskBrowserJobInput[] = options.includeJob === false
+    ? []
+    : [{
+        id: 'job-1',
+        kind: options.jobKind ?? 'bash',
+        label: 'bash · build',
+        status: options.jobStatus ?? 'running',
+        detail: 'compile step',
+        startedAt: Date.now() - 1_000,
+      }]
   const jobObservation: JobObservationPort = {
     open(sessionId, jobId) {
       const record = { sessionId, jobId, closed: 0 }
@@ -234,6 +237,48 @@ test('forceFullscreen keeps the existing synchronous Job path and suppresses com
   assert.equal(h.opened.length, 1)
   await h.vt.waitForRender()
   assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
+})
+
+test('Shift+F on a Task Center subagent row opens the fullscreen viewer instead of a companion split', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    includeJob: false,
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  h.tasks.openTasksBrowser('full')
+  await vi.waitFor(() => {
+    assert.ok(h.vt.getViewport().join('\n').includes('research'))
+  })
+  h.vt.sendInput('\x1b[102;2u')
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(calls.length, 0, 'Shift+F must not hand a forceFullscreen request to the split router')
+  assert.deepEqual(h.enteredViews[0], [
+    'child-1', 'research', 'continuable', 'sess-1', 'running', 1,
+  ])
+})
+
+test('Shift+F on a stable-child subagent Job row in Task Center opens fullscreen instead of a split', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router, jobKind: 'subagent', subagentChildSessionId: 'child-1' })
+  h.tasks.openTasksBrowser('full')
+  await vi.waitFor(() => {
+    assert.ok(h.vt.getViewport().join('\n').includes('bash · build'))
+  })
+  h.vt.sendInput('\x1b[102;2u')
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(calls.length, 0, 'Shift+F must not hand a forceFullscreen request to the split router')
+  assert.deepEqual(h.enteredViews[0], [
+    'child-1', 'bash · build', 'one-shot', 'sess-1', 'inactive', 1,
+  ])
 })
 
 test('a subagent job row with a stable child session id routes through the companion split opener', async () => {

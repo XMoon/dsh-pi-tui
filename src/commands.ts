@@ -1092,6 +1092,37 @@ export interface TuiCommandPresentation {
   readonly tspCommandPickerCapabilities?: () => TspBuiltinPickers
 }
 
+/**
+ * Install only the `/model` command surface for a locked companion viewer.
+ * The companion deliberately keeps main-session commands unregistered; this
+ * reuses the same model registrar/picker body without exposing that catalog.
+ */
+export function createCompanionModelPicker(input: {
+  readonly runner: TuiCommandRunner
+  readonly app: TuiApp
+  readonly notifyOutcome: (text: string, kind?: 'info' | 'error') => void
+  readonly modelPresentation?: ModelPresentation
+  readonly presetPresentation?: PresetPresentation
+}): {
+  openModel(entry: 'models' | 'effort'): Promise<CommandResult>
+  openModelQuick(): Promise<CommandResult>
+} {
+  const modelCommands = createModelCommands({
+    runner: input.runner,
+    app: input.app,
+    registerOne: definition => input.runner.clientCommands.register(definition),
+    recordCommandDraftDisposition: () => {},
+    notifyOutcome: input.notifyOutcome,
+    ...(input.modelPresentation === undefined ? {} : { modelPresentation: input.modelPresentation }),
+    ...(input.presetPresentation === undefined ? {} : { presetPresentation: input.presetPresentation }),
+  })
+  modelCommands.registerModel()
+  return {
+    openModel: entry => modelCommands.openModel(entry),
+    openModelQuick: () => modelCommands.openModelQuick(),
+  }
+}
+
 export function registerTuiCommands(
   runner: TuiCommandRunner,
   initial?: InitialCommandCatalog,

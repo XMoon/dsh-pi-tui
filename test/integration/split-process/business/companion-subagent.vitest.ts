@@ -297,6 +297,22 @@ async function setChildAskPolicy(host: SplitProcessHostHandle, sessionId: string
   )
 }
 
+async function followupSession(host: SplitProcessHostHandle, sessionId: string, text: string): Promise<void> {
+  const control = host.lifecycleControlPath
+  if (typeof control !== 'string' || control === '') throw new Error('followup test requires the lifecycle control path')
+  const requestId = randomUUID()
+  writeFileSync(
+    join(control, `followup-session-${requestId}.json`),
+    JSON.stringify({ action: 'followup-session', sessionId, text, requestId }),
+    { mode: 0o600, flag: 'wx' },
+  )
+  await fixtureHelpers.waitForC1WorkEvent(
+    host.workloadRoot!,
+    event => event.kind === 'lifecycle-followup' && event.requestId === requestId,
+    'host lifecycle followup',
+  )
+}
+
 test('companion Subagent Client detaches without cancelling a held child and forwards an interactive follow-up', async () => {
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
@@ -416,6 +432,7 @@ test('companion Subagent Client answers only its locked child approval without t
   const scene = await createSplitProcessScene()
   let host: SplitProcessHostHandle | undefined
   let mainClient: SplitProcessClient | undefined
+  let readonlyCompanion: CompanionProcess | undefined
   let companion: CompanionProcess | undefined
   let primary: unknown
   try {
@@ -446,6 +463,45 @@ test('companion Subagent Client answers only its locked child approval without t
     const sessionsBefore = (await scene.sessionIds()).sort()
     const profileBefore = profileSnapshot(scene)
 
+    // The Host request lands BEFORE either companion process starts. The
+    // parent main Client is still alive but never owns the child interaction;
+    // the interactive companion must wake after its viewing commit, while the
+    // one-shot companion must never present or steal it.
+    releaseFile(host.childReleasePath, 'approval child release')
+    const request = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-request' && event.sessionId === childId,
+      'exact child approval request',
+      120_000,
+    )
+    expect(typeof request.allocationRecordCount).toBe('number')
+    const allocationBaseline = request.allocationRecordCount
+    expect((await mainClient.text()).includes('[y] Allow once'),
+      'the parent main Client must not take the child approval').toBe(false)
+
+    readonlyCompanion = spawnCompanion(scene, extraPayload(scene, host, {
+      kind: 'subagent',
+      parentSessionId,
+      childSessionId: childId,
+      mode: 'continuable',
+      depth: 2,
+      label: 'G2-1 readonly approval',
+      activity: 'running',
+      theme: 'light',
+    }), 'companion-subagent-approval-readonly')
+    const readonlyScreen = await waitScreenText(readonlyCompanion,
+      text => text.includes('G2-1 readonly approval'),
+      'readonly companion approval viewer mount')
+    expect(readonlyScreen.includes('[y] Allow once'),
+      'a one-shot companion must never present the child approval').toBe(false)
+    // Bounded observation window: the pending request predates this process,
+    // so a wrongly admitted companion would already have painted its modal.
+    await sleep(750)
+    expect((await readonlyCompanion.screenText()).includes('[y] Allow once')).toBe(false)
+    expect(fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+      event.kind === 'approval-settled' && event.callId === request.callId),
+    'a readonly companion never settles the child approval').toBe(false)
+
     companion = spawnCompanion(scene, extraPayload(scene, host, {
       kind: 'subagent',
       parentSessionId,
@@ -458,18 +514,10 @@ test('companion Subagent Client answers only its locked child approval without t
     }), 'companion-subagent-approval')
     await waitScreenText(companion, text => text.includes('G2-1 exact child approval'),
       'companion approval locked viewer mount')
-    releaseFile(host.childReleasePath, 'approval child release')
-    const request = await fixtureHelpers.waitForC1WorkEvent(
-      host.workloadRoot!,
-      event => event.kind === 'approval-request' && event.sessionId === childId,
-      'exact child approval request',
-      120_000,
-    )
-    expect(typeof request.allocationRecordCount).toBe('number')
+    // The target request was already pending before this process started: the
+    // modal appears only after viewing commits and the delivery wake fires.
     await waitScreenText(companion, text => text.includes('[y] Allow once'),
       'companion child approval modal', 120_000)
-    expect((await mainClient.text()).includes('[y] Allow once'),
-      'the parent main Client must not take the child approval').toBe(false)
     companion.write('y')
     const settled = await fixtureHelpers.waitForC1WorkEvent(
       host.workloadRoot!,
@@ -477,7 +525,8 @@ test('companion Subagent Client answers only its locked child approval without t
       'companion child approval settled',
     )
     expect(settled.outcome).toBe('allowed-once')
-    expect(settled.allocationRecordCount, 'the companion claimed no Host allocation during the child approval').toBe(request.allocationRecordCount)
+    expect(settled.allocationRecordCount,
+      'the companion claimed no Host allocation before startup, during startup, or while answering').toBe(allocationBaseline)
     const approvalOutcome = await fixtureHelpers.waitForC1WorkEvent(
       host.workloadRoot!,
       event => event.kind === 'interaction-approval-outcome' && event.sessionId === childId,
@@ -494,7 +543,10 @@ test('companion Subagent Client answers only its locked child approval without t
     )
     companion.kill('SIGTERM')
     expect(await companion.exit, 'SIGTERM detaches the companion after the approval').toEqual({ code: 0, signal: null })
+    readonlyCompanion.write('\x1b')
+    expect(await readonlyCompanion.exit, 'Esc detaches the readonly companion after the approval').toEqual({ code: 0, signal: null })
     assertCompanionEnvironmentScrubbed(scene, companion)
+    assertCompanionEnvironmentScrubbed(scene, readonlyCompanion)
     expect(profileSnapshot(scene), 'the companion wrote nothing to the Profile during the approval').toBe(profileBefore)
     expect((await scene.sessionIds()).sort(), 'the companion created no Session during the approval').toEqual(sessionsBefore)
     await mainClient.type('still-main-after-approval')
@@ -502,6 +554,117 @@ test('companion Subagent Client answers only its locked child approval without t
     await mainClient.press('Ctrl+U')
     await waitFrameGone(mainClient, 'still-main-after-approval', 'main Client editor cleared after child approval')
     await mainClient.exitGracefully()
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    for (const proc of [companion, readonlyCompanion]) {
+      if (proc !== undefined) {
+        try { proc.write('\x1b') } catch { /* already closed */ }
+        try { proc.kill('SIGTERM') } catch { /* already closed */ }
+        try { proc.stop() } catch { /* already closed */ }
+      }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'companion subagent approval E2E failed and Scene cleanup also failed')
+      throw cleanupError
+    }
+  }
+})
+
+test('after the main Client exits, the companion returns next for a parent approval so the Host waterfall settles', async () => {
+  const scene = await createSplitProcessScene()
+  let host: SplitProcessHostHandle | undefined
+  let mainClient: SplitProcessClient | undefined
+  let companion: CompanionProcess | undefined
+  let primary: unknown
+  try {
+    host = await scene.startHost({ scenario: 'child', holdChild: true, interactionChildFork: true })
+    mainClient = await scene.startClient({
+      label: 'companion-subagent-d1-approval-main',
+      ...clientDirectories(scene, 'companion-subagent-d1-approval-main'),
+    })
+    const parentSessionId = await openSession(
+      scene,
+      mainClient,
+      'companion D1 approval parent',
+      'companion-d1-approval-main',
+    )
+    const started = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'subagent-start' && event.childId !== undefined,
+      'D1 approval child start',
+    )
+    const childId = String(started.childId)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'child-stream-held' && event.sessionId === childId,
+      'D1 approval child stream held',
+    )
+    const sessionsBefore = (await scene.sessionIds()).sort()
+    const profileBefore = profileSnapshot(scene)
+    const releasePath = host.childReleasePath
+    if (typeof releasePath !== 'string' || releasePath === '') throw new Error('D1 approval requires the child release path')
+
+    companion = spawnCompanion(scene, extraPayload(scene, host, {
+      kind: 'subagent',
+      parentSessionId,
+      childSessionId: childId,
+      mode: 'continuable',
+      depth: 1,
+      label: 'D1 live approval child',
+      activity: 'running',
+      theme: 'dark',
+    }), 'companion-subagent-d1-approval')
+    await waitScreenText(companion, text => text.includes('D1 live approval child'),
+      'D1 approval companion viewer mount')
+
+    releaseFile(releasePath, 'D1 first child release')
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'subagent-end' && event.childId === childId,
+      'D1 approval child completed',
+    )
+    await scene.waitForSessionEvent(
+      parentSessionId,
+      0,
+      event => event.type === 'turn/end',
+      'D1 approval parent first turn end',
+    )
+
+    await mainClient.exitGracefully()
+    expect((await companion.screenText()).includes('D1 live approval child'),
+      'the companion stays alive after the main Client exits').toBe(true)
+
+    await setChildAskPolicy(host, parentSessionId)
+    await followupSession(host, parentSessionId, 'interaction-child-approval after main exit')
+    const request = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-request' && event.sessionId === parentSessionId,
+      'D1 parent approval request after main exit',
+      120_000,
+    )
+    const settled = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'approval-settled' && event.callId === request.callId,
+      'D1 parent approval settled without a main Client',
+      30_000,
+    )
+    expect(typeof settled.outcome, 'the Host waterfall settled the parent approval').toBe('string')
+    expect((await companion.screenText()).includes('[y] Allow once'),
+      'the companion never presents a parent approval').toBe(false)
+    const pid = companion.pid()
+    expect(typeof pid).toBe('number')
+    expect(() => process.kill(pid!, 0)).not.toThrow()
+
+    companion.write('\x1b')
+    expect(await companion.exit, 'Esc detaches the companion after the parent approval settles').toEqual({ code: 0, signal: null })
+    assertCompanionEnvironmentScrubbed(scene, companion)
+    expect(profileSnapshot(scene), 'the D1 companion wrote nothing to the Profile').toBe(profileBefore)
+    expect((await scene.sessionIds()).sort(), 'the D1 companion created no Session').toEqual(sessionsBefore)
     await scene.stopHost(host)
   } catch (error) {
     primary = error
@@ -515,7 +678,120 @@ test('companion Subagent Client answers only its locked child approval without t
     try {
       await scene.dispose()
     } catch (cleanupError) {
-      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'companion subagent approval E2E failed and Scene cleanup also failed')
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'D1 approval E2E failed and Scene cleanup also failed')
+      throw cleanupError
+    }
+  }
+})
+
+test('after the main Client exits, the companion returns next for a parent question so the Host waterfall settles', async () => {
+  const scene = await createSplitProcessScene()
+  let host: SplitProcessHostHandle | undefined
+  let mainClient: SplitProcessClient | undefined
+  let companion: CompanionProcess | undefined
+  let primary: unknown
+  try {
+    host = await scene.startHost({ scenario: 'child', holdChild: true, interactionChildFork: true })
+    mainClient = await scene.startClient({
+      label: 'companion-subagent-d1-question-main',
+      ...clientDirectories(scene, 'companion-subagent-d1-question-main'),
+    })
+    const parentSessionId = await openSession(
+      scene,
+      mainClient,
+      'companion D1 question parent',
+      'companion-d1-question-main',
+    )
+    const started = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'subagent-start' && event.childId !== undefined,
+      'D1 question child start',
+    )
+    const childId = String(started.childId)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'child-stream-held' && event.sessionId === childId,
+      'D1 question child stream held',
+    )
+    const sessionsBefore = (await scene.sessionIds()).sort()
+    const profileBefore = profileSnapshot(scene)
+    const releasePath = host.childReleasePath
+    if (typeof releasePath !== 'string' || releasePath === '') throw new Error('D1 question requires the child release path')
+
+    companion = spawnCompanion(scene, extraPayload(scene, host, {
+      kind: 'subagent',
+      parentSessionId,
+      childSessionId: childId,
+      mode: 'continuable',
+      depth: 1,
+      label: 'D1 live question child',
+      activity: 'running',
+      theme: 'light',
+    }), 'companion-subagent-d1-question')
+    await waitScreenText(companion, text => text.includes('D1 live question child'),
+      'D1 question companion viewer mount')
+
+    releaseFile(releasePath, 'D1 question child release')
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'subagent-end' && event.childId === childId,
+      'D1 question child completed',
+    )
+    await scene.waitForSessionEvent(
+      parentSessionId,
+      0,
+      event => event.type === 'turn/end',
+      'D1 question parent first turn end',
+    )
+    await mainClient.exitGracefully()
+    expect((await companion.screenText()).includes('D1 live question child'),
+      'the companion stays alive after the main Client exits').toBe(true)
+
+    await followupSession(host, parentSessionId, 'interaction-child-question after main exit')
+    const request = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === parentSessionId,
+      'D1 parent question request after main exit',
+      120_000,
+    )
+    const settled = await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => (event.kind === 'question-settled' || event.kind === 'question-failed')
+        && event.callId === request.callId,
+      'D1 parent question waterfall settled without a main Client',
+      30_000,
+    )
+    expect(settled.callId).toBe(request.callId)
+    if (settled.kind === 'question-failed') {
+      expect(String(settled.error), 'with every peer returning next, the Host reports no answerer rather than hanging')
+        .toMatch(/no user-questions answerer accepted|NO_PROVIDER/u)
+    }
+    const screen = await companion.screenText()
+    expect(screen.includes('Continue the delegated child test?'),
+      'the companion never presents a parent question').toBe(false)
+    const pid = companion.pid()
+    expect(typeof pid).toBe('number')
+    expect(() => process.kill(pid!, 0)).not.toThrow()
+
+    companion.write('\x1b')
+    expect(await companion.exit, 'Esc detaches the companion after the parent question settles').toEqual({ code: 0, signal: null })
+    assertCompanionEnvironmentScrubbed(scene, companion)
+    expect(profileSnapshot(scene), 'the D1 companion wrote nothing to the Profile').toBe(profileBefore)
+    expect((await scene.sessionIds()).sort(), 'the D1 companion created no Session').toEqual(sessionsBefore)
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    if (companion !== undefined) {
+      try { companion.write('\x1b') } catch { /* already closed */ }
+      try { companion.kill('SIGTERM') } catch { /* already closed */ }
+      try { companion.stop() } catch { /* already closed */ }
+    }
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'D1 question E2E failed and Scene cleanup also failed')
       throw cleanupError
     }
   }

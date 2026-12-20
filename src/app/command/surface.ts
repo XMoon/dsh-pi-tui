@@ -36,7 +36,7 @@ import type { SkillCatalogCapability } from '../../runtime/catalog-port.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope, type SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionRuntime as ApplicationSessionRuntime } from '../session/runtime.ts'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshOutcome, type CatalogRefreshRequest, type CatalogRefreshSource } from './catalog-refresh.ts'
-import { registerTuiCommands, type ClientReloadCommandResult, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
+import { createCompanionModelPicker, registerTuiCommands, type ClientReloadCommandResult, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
 import type { ClientCommandRegistry } from './client-command-registry.ts'
 import type { SubmissionComposerPort } from '../submission/composer-port.ts'
 import type { RemoteCommandSourceFace } from '../application-runtime.ts'
@@ -488,6 +488,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
 export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgent extends CommandAgentShape> {
   /** Register the TUI command surface once. */
   register(initial?: InitialCommandCatalog): void
+  /** Register only the child `/model` picker for a locked companion viewer. */
+  registerCompanionModel(): void
   /** Refresh the live owner's scoped catalog through the coordinator. */
   refreshLiveCatalog(agent: ExactAgent): Promise<void>
   /** Refresh the live owner's catalog by SESSION id (the Remote branch:
@@ -681,6 +683,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   // session becomes live.
   
   let commandsRegistered = false
+  /** Whether the `/model` entry is installed (full registration or companion). */
+  let modelEntryRegistered = false
 
   /** The claim test installed by registerTuiCommands: is a slash name
    * advertised by the CURRENT completion list? The dispatch captures it
@@ -953,7 +957,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    *  itself through the existing notice path; it never constructs a
    *  `ModelPickerRequest` of its own. */
   const openModelPicker = (entry: 'models' | 'effort'): void => {
-    if (!commandsRegistered || modelPickerOpener === undefined) {
+    if (!modelEntryRegistered || modelPickerOpener === undefined) {
       deps.notify('model selection is unavailable in this session (the /model command is not registered)', 'error')
       return
     }
@@ -983,7 +987,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     })
   }
 
-  const modelPickerAvailable = (): boolean => commandsRegistered && modelPickerOpener !== undefined
+  const modelPickerAvailable = (): boolean => modelEntryRegistered && modelPickerOpener !== undefined
 
   /**
    * TSP-7 PR-G: the ONE quick `/model` UI entry. It admits through exactly the
@@ -994,7 +998,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    * call on the Session subject it captured.
    */
   const openModelQuick = (): void => {
-    if (!commandsRegistered || modelQuickOpener === undefined) {
+    if (!modelEntryRegistered || modelQuickOpener === undefined) {
       deps.notify('model selection is unavailable in this session (the /model command is not registered)', 'error')
       return
     }
@@ -1224,6 +1228,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // TSP-7 PR-G: the QUICK entry rides the SAME registration fact —
       // `registerTuiCommands` supplies both or neither.
       modelQuickOpener = installed.openModelQuick
+      modelEntryRegistered = modelPickerOpener !== undefined
       // TSP-7 Welcome D: the `/sessions` UI entry rides the SAME registration
       // fact — `registerTuiCommands` supplies it only when the `/sessions`
       // registration really installed one.
@@ -1337,11 +1342,28 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // silently): reset the flag for a later retry and surface the
       // failure visibly instead of swallowing it.
       commandsRegistered = false
+      modelEntryRegistered = false
       const message = safeErrorMessage(error)
       deps.logError(`tui-runner: command registration failed: ${message}`)
       deps.diag.error('command registration failed', { error: message, ...(error instanceof Error && error.stack ? { stack: error.stack } : {}) })
       deps.notify(`command registration failed: ${message}`, 'error')
     }
+  }
+
+  const registerCompanionModel = (): void => {
+    if (modelEntryRegistered) return
+    const app = deps.app()
+    if (app === undefined) return
+    const picker = createCompanionModelPicker({
+      runner: runner(),
+      app,
+      notifyOutcome: (text, kind) => deps.notify(text, kind),
+      ...(deps.modelPresentation === undefined ? {} : { modelPresentation: deps.modelPresentation() }),
+      ...(deps.presetPresentation === undefined ? {} : { presetPresentation: deps.presetPresentation() }),
+    })
+    modelPickerOpener = entry => picker.openModel(entry)
+    modelQuickOpener = () => picker.openModelQuick()
+    modelEntryRegistered = true
   }
 
 
@@ -1414,7 +1436,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
       get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
-      get currentSessionId() { return deps.ownership.currentSessionId() },
+      get currentSessionId() {
+        return deps.ownership.currentSessionId() ?? deps.viewedSubagent?.()?.childSessionId
+      },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
       // skill execution, stats/read, catalog refresh, prompt admission and the
       // writer exposure) — the runner delegates these members to it.
@@ -1795,6 +1819,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   return {
     attachRuntime,
     register: registerCommands,
+    registerCompanionModel,
     refreshLiveCatalog,
     refreshLiveCatalogById,
     wasAdvertisedClaim: (name) => wasAdvertisedClaim?.(name) === true,
