@@ -455,6 +455,7 @@ test('150ms single-active Job preview: wide only, sanitized tail, quick Enter op
   h.jobOpened.length = 0
   h.vt.sendInput('\r')
   await waitFrame(h, frame => frame.includes('Job · job-a'), 'Job Inspector opens')
+  // bounded window to prove the quick Enter never starts a delayed preview stream
   await new Promise(resolve => setTimeout(resolve, 220))
   assert.equal(h.jobOpened.length, 0, 'opening the Inspector before 150ms never starts a preview stream')
   h.vt.sendInput('\x1b')
