@@ -75,6 +75,8 @@ export interface TaskBrowserPresentationOpen {
   readonly canSplitRow?: (value: string) => boolean
   readonly onViewportExpose: (ids: readonly string[]) => void
   readonly onRetired: (reason: string) => void
+  /** FR2: a Workflow-scoped browser renders only the Work tab and locks Tab. */
+  readonly singleTabWork?: boolean
   /** FR2: the READ-ONLY Team page DTO. Absent = Work-only (a Child, a
    * Workflow-scoped browser, a TSP Work Hub, or no Team board source). */
   readonly team?: TeamBrowserPresentation

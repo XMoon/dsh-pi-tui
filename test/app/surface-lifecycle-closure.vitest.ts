@@ -4,7 +4,7 @@
  * The REAL production closure chains, not synthetic helper booleans:
  *
  * - a mounted `TuiApp` + `VirtualTerminal` drives the real OverlayBroker,
- *   `ResponsiveOverlayFrame` and `OutputViewerPanel`/`TaskBrowserPanel`;
+ *   `ResponsiveOverlayFrame` and `OutputViewerPanel`/`SessionHubOverlay`;
  * - the TaskRuntime half composes the REAL `createTaskRuntime` owner against
  *   the real app, with the external Job-observation PORT replaced by an
  *   acquire/disposer recorder (the only substitution: it is the external
@@ -34,7 +34,7 @@ import { JobInspectorPanel } from '../../src/tui/panels/job-inspector-panel.ts'
 import { SettingsWorkspacePanel, type SettingsWorkspaceSource } from '../../src/tui/panels/settings-workspace-panel.ts'
 import { SessionWorkspacePanel } from '../../src/tui/panels/session-workspace-panel.ts'
 import { pituiDisplaySeam } from '../../src/app/surface/display-seam-pitui.ts'
-import { TaskBrowserPanel } from '../../src/tui/panels/task-panel.ts'
+import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
 import { createTaskRuntime, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
 import type { AdvancedInteractiveComponent } from '../../src/extension/advanced-types.ts'
@@ -433,8 +433,8 @@ test('a parent-only browser close releases the Job child observer once; the Job 
   // Count the real panel release (its 1s elapsed tick lives in the panel):
   // the owning frame must dispose it exactly once, on any close path.
   let panelDisposals = 0
-  const originalPanelDispose = TaskBrowserPanel.prototype.dispose
-  TaskBrowserPanel.prototype.dispose = function (): void {
+  const originalPanelDispose = SessionHubOverlay.prototype.dispose
+  SessionHubOverlay.prototype.dispose = function (): void {
     panelDisposals += 1
     originalPanelDispose.call(this)
   }
@@ -485,7 +485,7 @@ test('a parent-only browser close releases the Job child observer once; the Job 
     assert.equal(panelDisposals, 1, 'a repeated close must not release the panel twice')
     app.stop()
   } finally {
-    TaskBrowserPanel.prototype.dispose = originalPanelDispose
+    SessionHubOverlay.prototype.dispose = originalPanelDispose
   }
 })
 
@@ -960,8 +960,8 @@ test('a throwing browser hide cannot strand the reset mirrors or the dataset sco
     'the scoped browser must show exactly the scope child ids',
   )
   const panelError = new Error('browser panel dispose boom')
-  const originalPanelDispose = TaskBrowserPanel.prototype.dispose
-  TaskBrowserPanel.prototype.dispose = function (): void {
+  const originalPanelDispose = SessionHubOverlay.prototype.dispose
+  SessionHubOverlay.prototype.dispose = function (): void {
     originalPanelDispose.call(this)
     throw panelError
   }
@@ -975,7 +975,7 @@ test('a throwing browser hide cannot strand the reset mirrors or the dataset sco
     assert.equal(harness.mirrors.resetTasks, before.resetTasks + 1, 'the task mirror must still be reset')
     assert.equal(harness.mirrors.resetAgents, before.resetAgents + 1, 'the agent mirror must still be reset')
   } finally {
-    TaskBrowserPanel.prototype.dispose = originalPanelDispose
+    SessionHubOverlay.prototype.dispose = originalPanelDispose
   }
 
   // The dataset scope was reset despite the throw: the next ordinary open
@@ -1294,9 +1294,9 @@ test('a throwing owner retire and a throwing parent hide are both attempted; no 
     const inner = options.onClose
     return originalOpenJobInspector.call(this, { ...options, onClose: () => { inner?.(); throw childError } })
   }
-  const originalPanelDispose = TaskBrowserPanel.prototype.dispose
+  const originalPanelDispose = SessionHubOverlay.prototype.dispose
   let panelDisposals = 0
-  TaskBrowserPanel.prototype.dispose = function (): void {
+  SessionHubOverlay.prototype.dispose = function (): void {
     panelDisposals += 1
     originalPanelDispose.call(this)
     throw panelError
@@ -1327,7 +1327,7 @@ test('a throwing owner retire and a throwing parent hide are both attempted; no 
     assert.equal(panelDisposals, 1, 'a repeated close must not release the panel twice')
     app.stop()
   } finally {
-    TaskBrowserPanel.prototype.dispose = originalPanelDispose
+    SessionHubOverlay.prototype.dispose = originalPanelDispose
   }
 })
 

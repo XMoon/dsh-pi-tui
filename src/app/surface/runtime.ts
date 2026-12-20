@@ -216,6 +216,29 @@ import type { ExitSessionActivity } from '../../domain/command/policy.ts'
 import { pituiExitChoiceSeam } from './exit-choice-pitui.ts'
 import { pituiTaskCenterPresentation } from './task-presentation-pitui.ts'
 import type { TaskCenterPresentationPort } from './task-presentation-port.ts'
+import { pituiSessionHubPresentation } from './session-hub-presentation-pitui.ts'
+import {
+  createSessionHubCoordinator,
+  type SessionHubCoordinator,
+  type SessionHubSideSurface,
+} from './session-hub-coordinator.ts'
+import type { SidechatPort } from '../../runtime/sidechat-port.ts'
+import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
+import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import type { SessionArchiveActionOwner } from '../command/session-archive-action.ts'
+import type { SessionOwnershipCore } from '../session/ownership-core.ts'
+import type { CommandResult } from '@deepseek-ai/dsh-commands'
+
+/** PiTui Session Hub wiring supplied by the composition root. */
+export interface SurfaceSessionHubDeps {
+  readonly sidechat: SidechatPort
+  readonly sideSurface: () => SessionHubSideSurface | undefined
+  readonly sessionArchiveAction: SessionArchiveActionOwner
+  readonly workspaceArchive: WorkspaceArchiveObservation
+  readonly jobObservation: JobObservationPort
+  readonly ownership: SessionOwnershipCore
+  readonly diag: Diag
+}
 
 // The moved public/internal surface types stay importable from this exact path
 // (the aggregate remains the stable entry for its consumers).
@@ -1283,6 +1306,14 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    */
   attachTasks(source: TaskSurfaceSource, deps: TaskSurfaceDeps): void
   /**
+   * PiTui Session Hub wiring (PR4): constructs the coordinator, injects the
+   * Side toggle key hint from the mounted app and upgrades the Task Center
+   * presentation in place. TSP renderer mounts never call this.
+   */
+  attachSessionHub(deps: SurfaceSessionHubDeps): void
+  /** `/side list` entry exposed to the command surface. */
+  openSessionHub(initialTab: 'side'): CommandResult
+  /**
    * Acquire the Agent Context identity enrichment: the ONE short-lived owner
    * of the CURRENT display subject's readable relay/settled sender names. It
    * reads the existing `SessionReader` port and the Task Center's GLOBAL
@@ -1604,6 +1635,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
    * is an internal wiring failure — there is no no-op fallback port.
    */
   let taskPresentation: TaskCenterPresentationPort | undefined
+  let baseTaskPresentation: TaskCenterPresentationPort | undefined
+  let hubCoordinator: SessionHubCoordinator | undefined
   /**
    * PR3-B §3.1: the live composer projection. PiTui assigns the mounted app
    * (structurally a `SubmissionComposerPort`); a renderer mount injects its
@@ -1989,6 +2022,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     mounted: () => mounted(),
     ...(options.companionRouter === undefined ? {} : { companionRouter: options.companionRouter }),
     ...(options.currentTheme === undefined ? {} : { currentTheme: options.currentTheme }),
+    onJobViewerStateChange: open => hubCoordinator?.setJobViewerOpen(open),
     display: () => displaySeam(),
     // B3-A1: the Task Center presentation sink is read LATE because this owner
     // is constructed before the renderer mount transfers the terminal. The
@@ -3690,6 +3724,41 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     attachTasks(source, deps) {
       task.attachTasks(source, deps)
     },
+    attachSessionHub(deps) {
+      if (disposed || app === undefined || hubCoordinator !== undefined) return
+      const mountedApp = app
+      const base = baseTaskPresentation ?? taskPresentation ?? pituiTaskCenterPresentation(mountedApp)
+      hubCoordinator = createSessionHubCoordinator({
+        presentation: pituiSessionHubPresentation(mountedApp),
+        sidechat: deps.sidechat,
+        sideSurface: deps.sideSurface,
+        sessionArchiveAction: deps.sessionArchiveAction,
+        workspaceArchive: deps.workspaceArchive,
+        jobObservation: deps.jobObservation,
+        ownership: {
+          currentSessionId: () => deps.ownership.currentSessionId(),
+          captureSubject: () => deps.ownership.captureSubject(),
+          isSubjectCurrent: subject => subject !== undefined && deps.ownership.isSubjectCurrent(subject),
+        },
+        diag: deps.diag,
+        isCleanedUp: () => isCleanedUp(),
+        notify: (text, kind) => {
+          if (disposed || isCleanedUp()) return
+          displaySeam().notify(text, kind)
+        },
+        openTasksBrowser: () => task.openTasksBrowser('full'),
+        sideToggleKeyHint: () => mountedApp.keybindingsManager().keyHint('app.side.toggle'),
+        display: () => displaySeam(),
+      })
+      taskPresentation = hubCoordinator.asTaskCenterPresentation(base)
+    },
+    openSessionHub(initialTab) {
+      if (initialTab !== 'side') return { kind: 'error', text: 'Session Hub is unavailable.' }
+      if (hubCoordinator === undefined) {
+        return { kind: 'error', text: 'Session Hub is unavailable in this renderer.' }
+      }
+      return hubCoordinator.openSideList()
+    },
     attachAgentContextIdentity(source) {
       if (agentContextIdentity !== undefined) {
         throw new Error('the agent context identity enrichment is already attached')
@@ -3734,6 +3803,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       return task.hasTask(childId)
     },
     resetTasks() {
+      hubCoordinator?.resetSession()
       task.resetTasks()
     },
     openTasksBrowser(viewMode, scope, header) {
@@ -3832,6 +3902,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       task.disposeJobObservation()
     },
     disposeTaskBrowser() {
+      hubCoordinator?.dispose()
       task.disposeTaskBrowser()
     },
     start(deps) {
@@ -4064,7 +4135,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // itself, wrapped by the pure delegation adapter. It is installed
       // BEFORE the post-mount attention republish below, so that republish
       // reaches the real Quick window.
-      taskPresentation = pituiTaskCenterPresentation(app)
+      baseTaskPresentation = pituiTaskCenterPresentation(app)
+      taskPresentation = baseTaskPresentation
       // PR3-B §3.1/§3.2: the PiTui branch's projections are the ONE live app
       // itself (structural compatibility is the contract). The modal presenter
       // is the narrow DELEGATING adapter over it (PR3-B B3): the app has no
@@ -4175,6 +4247,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         // classification (ASK_ABORTED/ASK_CANCELLED) instead of manufacturing a
         // user cancellation.
         () => interaction.dispose(),
+        () => hubCoordinator?.dispose(),
         () => {
           if (app === undefined) return
           // Capture, rather than rethrow into the synchronous aggregate: the

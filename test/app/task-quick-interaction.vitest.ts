@@ -549,7 +549,7 @@ ${view(h.vt)}`)
   const fromQuick = fullTaskLabels()
   assert.deepEqual(fromQuick, ['bash · build', 'bash · test'], `Full shows the global task rows:
 ${view(h.vt)}`)
-  assert.ok(view(h.vt).includes('Tasks'), `the existing Full Task Center is open:
+  assert.ok(view(h.vt).includes('[Work'), `the existing Full Task Center is open:
 ${view(h.vt)}`)
   assert.equal(h.band().identity, -1, 'Full owns the surface while Quick remains hidden')
 
@@ -597,7 +597,7 @@ ${view(h.vt)}`)
   assert.deepEqual(h.quickFocusedAtFullOpen(), [false])
   assert.deepEqual(h.editorFocusedAtFullOpen(), [true], 'Fullscreen click restores Editor before opening Full')
   assert.equal(h.band().identity, -1, 'the mouse route also leaves Quick first')
-  assert.ok(view(h.vt).includes('Tasks'), `the Full Task Center is visible after the click:
+  assert.ok(view(h.vt).includes('[Work'), `the Full Task Center is visible after the click:
 ${view(h.vt)}`)
 })
 
@@ -1368,7 +1368,7 @@ test('the /tasks Full browser opens and filters while the Quick stays hidden', a
 
   h.tasks.openTasksBrowser('full')
   await h.vt.waitForRender()
-  assert.ok(view(h.vt).includes('Tasks [TRACKED]'), `the Full browser opens:\n${view(h.vt)}`)
+  assert.ok(view(h.vt).includes('[Work'), `the Full browser opens:\n${view(h.vt)}`)
   for (const width of [44, 80, 120]) {
     h.vt.resize(width, 40)
     await h.vt.waitForRender()
@@ -1403,7 +1403,7 @@ test('the /tasks Full browser opens and filters while the Quick stays hidden', a
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()
-  assert.ok(!view(h.vt).includes('Tasks [TRACKED]'), 'Esc closes the Full browser')
+  assert.ok(!view(h.vt).includes('[Work'), 'Esc closes the Full browser')
   assert.equal(h.band().identity, -1, 'the on-demand Quick stays hidden the whole time')
 })
 

@@ -329,19 +329,19 @@ test('a queued approval keeps ownership until it settles, then the browser is re
   const second = app.showApprovalPrompt({ toolName: 'fs', reason: 'second' })
   await vt.waitForRender()
   assert.ok(viewOf(vt).includes('Approve bash?'), `approval A must be visible:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick must stay hidden:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `Quick must stay hidden:\n${viewOf(vt)}`)
 
   vt.sendInput('y') // settle A → B takes the screen
   await vt.waitForRender()
   assert.ok(viewOf(vt).includes('Approve fs?'), `queued approval B must take the screen:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick stays hidden behind B:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `Quick stays hidden behind B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the queued approval B must hold physical focus')
 
   vt.sendInput('y') // settle B → Quick restored
   await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be restored after B:\n${viewOf(vt)}`)
+  assert.ok(viewOf(vt).includes('[Work'), `Quick must be restored after B:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the restored Quick must hold physical focus after the whole approval chain')
@@ -351,7 +351,7 @@ test('a queued approval keeps ownership until it settles, then the browser is re
   assert.equal(app.getDraft(), 'draft')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `one Esc must close the browser:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `one Esc must close the browser:\n${viewOf(vt)}`)
   vt.sendInput('Z')
   await vt.waitForRender()
   assert.equal(app.seatTextForTest(), 'draftZ')
@@ -372,13 +372,13 @@ test('cancelling an approval over the Task browser also restores its focus', asy
 
   vt.sendInput('\x1b') // cancel the approval
   await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be restored after a cancel:\n${viewOf(vt)}`)
+  assert.ok(viewOf(vt).includes('[Work'), `Quick must be restored after a cancel:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'a cancelled approval must still restore the underlying focus')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'a cancelled approval must still restore the underlying physical focus')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `one Esc must close the browser:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `one Esc must close the browser:\n${viewOf(vt)}`)
   app.stop()
 })
 
@@ -470,12 +470,12 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
     { mode: 'full', header: 'Tasks', enableSearch: true, maxVisible: 8 },
   )
   await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be visible:\n${viewOf(vt)}`)
+  assert.ok(viewOf(vt).includes('[Work'), `the browser must be visible:\n${viewOf(vt)}`)
 
   vt.sendInput('\r') // open the Job detail
   await vt.waitForRender()
   assert.ok(viewOf(vt).includes('job detail'), `the Job View must be visible:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick must be hidden beneath the Job View:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `Quick must be hidden beneath the Job View:\n${viewOf(vt)}`)
   assert.equal(app.overlayGraphState().handles, 2, 'Quick stays mounted beneath the Job View')
   assert.equal(seatOf(host), 'overlay')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
@@ -491,7 +491,7 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   vt.sendInput('y') // settle the approval → the Job View returns
   await vt.waitForRender()
   assert.ok(viewOf(vt).includes('job detail'), `the Job View must be restored:\n${viewOf(vt)}`)
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `Quick stays hidden beneath the Job View:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `Quick stays hidden beneath the Job View:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored Job View owns the seat')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the restored Job View holds physical focus')
@@ -500,7 +500,7 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.ok(!viewOf(vt).includes('job detail'), `Esc must close the Job View:\n${viewOf(vt)}`)
-  assert.ok(viewOf(vt).includes('Tasks [TRACKED]'), `the browser must be restored:\n${viewOf(vt)}`)
+  assert.ok(viewOf(vt).includes('[Work'), `the browser must be restored:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay', 'the restored Quick owns the seat')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the restored Quick holds physical focus')
@@ -511,7 +511,7 @@ test('Task browser → Job → Approval settles one layer at a time back to the 
   assert.equal(app.seatTextForTest(), 'draft', 'the restored Quick must own input')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('Tasks [TRACKED]'), `the second Esc must close Quick:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('[Work'), `the second Esc must close Quick:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'editor')
   assert.equal(app.focusedComponentForTest(), app.seatEditorForTest().component,
     'the editor regains physical focus')

@@ -352,6 +352,7 @@ export interface TuiCommandRunner {  ctx: Context
     exitSideToMain(options?: { readonly restoreMainDraft?: boolean }): CommandResult
     quoteSideToMain(): Promise<CommandResult>
     toggleSide(): Promise<CommandResult>
+    openSideList(): CommandResult
   }
   /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
   selectSubagentModel?(

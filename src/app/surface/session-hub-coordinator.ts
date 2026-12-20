@@ -1,0 +1,984 @@
+/**
+ * The Session Hub coordinator (PR4).
+ *
+ * One application owner bridges `/tasks` (TaskRuntime), `/side list`,
+ * the SidechatPort projections, the session title/archive owner and the
+ * selected-Job observation stream. It keeps all lifecycle, write-fence and
+ * preview debounce decisions; the mounted renderer only receives semantic
+ * presentation facts.
+ *
+ * @module @xmoon76/dsh-pi-tui/app/surface/session-hub-coordinator
+ */
+
+import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import type { Diag } from '../../runtime/process/diagnostics.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
+import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
+import type { SidechatPort, SideConversationSummary } from '../../runtime/sidechat-port.ts'
+import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
+import type { SessionSubject } from '../session/subject.ts'
+import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
+import type {
+  SessionArchiveActionOwner,
+  SessionArchiveActionOutcome,
+  SessionArchiveTarget,
+  SessionRenameActionOutcome,
+  SessionRenameIntent,
+  SessionRenameAdmissionOutcome,
+} from '../command/session-archive-action.ts'
+import type { TaskCenterPresentationPort, TaskBrowserPresentationHandle, TaskBrowserPresentationOpen, TeamBrowserPresentation } from './task-presentation-port.ts'
+import type { TaskPanelItem } from './task-presentation.ts'
+import type { TaskBrowserViewState } from './task-runtime.ts'
+import { ALREADY_IN_SIDE_MESSAGE, SIDE_PLUGIN_INSTALL_MESSAGE } from './side-surface-runtime.ts'
+import type {
+  SessionHubHandle,
+  SessionHubJobPreviewState,
+  SessionHubOpenOptions,
+  SessionHubPresentationPort,
+  SessionHubSideRenameStart,
+  SessionHubSideViewState,
+  SessionHubTabId,
+  SessionHubViewContext,
+  SessionHubWorkOpenOptions,
+} from './session-hub-presentation-port.ts'
+
+export interface SessionHubSideOperationResult {
+  readonly kind: 'success' | 'info' | 'error' | 'cancelled'
+  readonly text?: string
+}
+
+export interface SessionHubSideSurface {
+  activeSideRef(): { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number } | undefined
+  read(): { readonly parentTitle?: string } | undefined
+  exitToMain(options?: { readonly restoreMainDraft?: boolean }): boolean
+  openExistingSide(parentSessionId: string, sideSessionId: string): Promise<SessionHubSideOperationResult>
+  openNewSide(): Promise<SessionHubSideOperationResult>
+}
+
+export interface SessionHubOwnership {
+  currentSessionId(): string | undefined
+  captureSubject(): SessionSubject | undefined
+  isSubjectCurrent(subject: SessionSubject | undefined): boolean
+}
+
+export interface SessionHubDisplaySeam {
+  readonly supportsTaskCenter: boolean
+}
+
+export interface SessionHubCoordinatorDeps {
+  readonly presentation: SessionHubPresentationPort
+  readonly sidechat: SidechatPort
+  readonly sideSurface: () => SessionHubSideSurface | undefined
+  readonly sessionArchiveAction: SessionArchiveActionOwner
+  readonly workspaceArchive: WorkspaceArchiveObservation
+  readonly jobObservation: JobObservationPort
+  readonly ownership: SessionHubOwnership
+  readonly diag: Diag
+  readonly isCleanedUp: () => boolean
+  readonly notify: (text: string, kind?: 'info' | 'error') => void
+  readonly openTasksBrowser: () => void
+  readonly sideToggleKeyHint: () => string | undefined
+  readonly display: () => SessionHubDisplaySeam
+}
+
+export interface SessionHubCoordinator {
+  /** Wrap the base PiTui presentation; only `openBrowser` is intercepted. */
+  asTaskCenterPresentation(base: TaskCenterPresentationPort): TaskCenterPresentationPort
+  /** `/side list` entry. */
+  openSideList(): CommandResult
+  /** TaskRuntime's Job Inspector opened/closed notification. */
+  setJobViewerOpen(open: boolean): void
+  /** Session-generation reset / surface teardown entry points. */
+  resetSession(): void
+  dispose(): void
+}
+
+interface PreviewState {
+  timer?: NodeJS.Timeout
+  closer?: () => void
+  key?: string
+  state?: SessionHubJobPreviewState
+}
+
+interface HubLease {
+  readonly token: object
+  readonly parentSessionId: string
+  readonly parentSubject: SessionSubject | undefined
+  readonly singleTabWork: boolean
+  readonly sideAvailable: boolean
+  handle: SessionHubHandle | undefined
+  activeTab: SessionHubTabId
+  viewContext: SessionHubViewContext | undefined
+  workAttached: boolean
+  workAttachInFlight: boolean
+  workOnSelect: (
+    value: string,
+    options?: { readonly forceFullscreen?: boolean },
+  ) => 'close' | 'keep-open'
+  workOnClose: ((state: TaskBrowserViewState) => void) | undefined
+  workOnRetired: ((reason: string) => void) | undefined
+  workItems: TaskPanelItem[]
+  sideSubscription: (() => void) | undefined
+  sideRefreshStarted: boolean
+  sideState: SessionHubSideViewState
+  sideErrorMessage: string | undefined
+  lastArchived: { readonly sessionId: string; readonly displayTitle: string } | undefined
+  busySessionId: string | undefined
+  pendingRename: {
+    readonly sessionId: string
+    readonly intent: SessionRenameIntent
+    readonly abort: AbortController
+    readonly initialTitle: string
+  } | undefined
+  pendingArchive: {
+    readonly sessionId: string
+    readonly target: SessionArchiveTarget
+    readonly displayTitle: string
+  } | undefined
+  readonly preview: PreviewState
+  retired: boolean
+}
+
+const WAIT_FOR_JOB_PREVIEW_MS = 150
+
+export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): SessionHubCoordinator {
+  let disposed = false
+  let previewPaused = false
+  let activeHub: HubLease | undefined
+  let pendingAttachHub: HubLease | undefined
+
+  const parentOf = (): string | undefined => {
+    const side = deps.sideSurface()
+    const active = side?.activeSideRef()
+    return active?.parentSessionId ?? deps.ownership.currentSessionId()
+  }
+
+  const isLeaseCurrent = (lease: HubLease): boolean =>
+    !disposed && !lease.retired && activeHub === lease
+
+  const parentCurrent = (lease: HubLease): boolean => {
+    if (disposed || deps.isCleanedUp()) return false
+    if (parentOf() !== lease.parentSessionId) return false
+    return lease.parentSubject === undefined || deps.ownership.isSubjectCurrent(lease.parentSubject)
+  }
+
+  const sideParentTitle = (): string | undefined => {
+    const surface = deps.sideSurface()
+    const active = surface?.activeSideRef()
+    if (active === undefined) return undefined
+    return surface?.read()?.parentTitle
+  }
+
+  const readSideState = (lease: HubLease): SessionHubSideViewState => {
+    if (!lease.sideAvailable) {
+      return { availability: 'unavailable', items: [], renameAvailable: deps.sessionArchiveAction.renameAvailable }
+    }
+    const snapshot = deps.sidechat.readSideConversations(lease.parentSessionId)
+    const activeSide = deps.sideSurface()?.activeSideRef()
+    const parentTitle = sideParentTitle()
+    return {
+      availability: snapshot.availability,
+      items: snapshot.items,
+      ...(activeSide === undefined ? {} : { activeSideSessionId: activeSide.sideSessionId }),
+      ...(parentTitle === undefined ? {} : { parentTitle }),
+      renameAvailable: deps.sessionArchiveAction.renameAvailable,
+      ...(lease.busySessionId === undefined ? {} : { busySessionId: lease.busySessionId }),
+      ...(lease.lastArchived === undefined ? {} : { lastArchived: lease.lastArchived }),
+      ...(lease.sideErrorMessage === undefined ? {} : { errorMessage: lease.sideErrorMessage }),
+    }
+  }
+
+  const pushSideState = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease)) return
+    lease.sideState = readSideState(lease)
+    lease.handle?.setSideState(lease.sideState)
+  }
+
+  const releasePreview = (lease: HubLease): void => {
+    const preview = lease.preview
+    if (preview.timer !== undefined) {
+      clearTimeout(preview.timer)
+      preview.timer = undefined
+    }
+    const closer = preview.closer
+    preview.closer = undefined
+    preview.key = undefined
+    preview.state = undefined
+    closer?.()
+  }
+
+  const previewEligible = (lease: HubLease, key: string): boolean => {
+    if (!isLeaseCurrent(lease) || previewPaused || deps.isCleanedUp()) return false
+    const context = lease.viewContext
+    if (context === undefined || context.activeTab !== 'work' || !context.wideLayout || context.workBlocksPreview) return false
+    if (lease.preview.key !== key) return false
+    const selected = context.selectedWorkValue
+    if (selected === undefined) return false
+    const item = lease.workItems.find(candidate => candidate.value === selected)
+    if (item === undefined || item.source !== 'job' || !item.value.startsWith('job:')) return false
+    return `job:${lease.parentSessionId}:${item.value.slice('job:'.length)}` === key
+  }
+
+  const schedulePreview = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease)) return
+    const context = lease.viewContext
+    const selected = context?.selectedWorkValue
+    const item = selected === undefined ? undefined : lease.workItems.find(candidate => candidate.value === selected)
+    const eligible = context !== undefined
+      && context.activeTab === 'work'
+      && context.wideLayout
+      && !previewPaused
+      && !context.workBlocksPreview
+      && !deps.isCleanedUp()
+      && item !== undefined
+      && item.source === 'job'
+      && item.value.startsWith('job:')
+      && lease.parentSessionId !== undefined
+    if (!eligible || item === undefined) {
+      releasePreview(lease)
+      lease.handle?.setJobPreview(undefined)
+      return
+    }
+    const jobId = item.value.slice('job:'.length)
+    const key = `job:${lease.parentSessionId}:${jobId}`
+    if (lease.preview.key === key) return
+    releasePreview(lease)
+    lease.preview.key = key
+    const initial: SessionHubJobPreviewState = {
+      jobId,
+      kind: item.type ?? 'job',
+      label: item.label,
+      status: item.status,
+      ...(item.detail === undefined ? {} : { detail: item.detail }),
+    }
+    lease.preview.state = initial
+    lease.handle?.setJobPreview(initial)
+    const timer = setTimeout(() => {
+      lease.preview.timer = undefined
+      if (!previewEligible(lease, key)) return
+      try {
+        const closer = deps.jobObservation.open(lease.parentSessionId, jobId, (snapshot) => {
+          if (!previewEligible(lease, key)) return
+          const next: SessionHubJobPreviewState = {
+            ...(lease.preview.state ?? initial),
+            ...(snapshot.label === '' ? {} : { label: snapshot.label }),
+            ...(snapshot.kind === '' ? {} : { kind: snapshot.kind }),
+            ...(snapshot.status === '' ? {} : { status: snapshot.status }),
+            ...(snapshot.detail === undefined ? {} : { detail: snapshot.detail }),
+            observed: snapshot,
+          }
+          lease.preview.state = next
+          lease.handle?.setJobPreview(next)
+        })
+        if (!previewEligible(lease, key)) {
+          closer()
+          return
+        }
+        lease.preview.closer = closer
+      } catch (error) {
+        if (!previewEligible(lease, key)) return
+        const failed: SessionHubJobPreviewState = {
+          ...(lease.preview.state ?? initial),
+          observationError: safeErrorMessage(error),
+        }
+        lease.preview.state = failed
+        lease.handle?.setJobPreview(failed)
+      }
+    }, WAIT_FOR_JOB_PREVIEW_MS)
+    timer.unref()
+    lease.preview.timer = timer
+  }
+
+  const maybeRefreshProjections = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease) || !lease.sideAvailable || lease.sideRefreshStarted) return
+    if (deps.sidechat.readSideConversations(lease.parentSessionId).availability !== 'projection-missing') return
+    lease.sideRefreshStarted = true
+    const parentSessionId = lease.parentSessionId
+    runDetached('session hub side projection refresh', async () => {
+      try {
+        await deps.sidechat.refreshProjections(parentSessionId)
+      } finally {
+        if (isLeaseCurrent(lease) && !deps.isCleanedUp()) pushSideState(lease)
+      }
+    }, {
+      diag: deps.diag,
+      sessionId: () => parentSessionId,
+    })
+  }
+
+  const ensureSideSubscription = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease) || !lease.sideAvailable || lease.sideSubscription !== undefined) return
+    if (!deps.sidechat.available()) return
+    const listener = (): void => {
+      if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return
+      pushSideState(lease)
+      maybeRefreshProjections(lease)
+    }
+    lease.sideSubscription = deps.sidechat.subscribeSideConversations(lease.parentSessionId, listener)
+    pushSideState(lease)
+    maybeRefreshProjections(lease)
+  }
+
+  const releaseLease = (lease: HubLease, reason: string): void => {
+    if (lease.retired) return
+    lease.retired = true
+    if (activeHub === lease) activeHub = undefined
+    if (pendingAttachHub === lease) pendingAttachHub = undefined
+    const timer = lease.preview.timer
+    lease.preview.timer = undefined
+    const closer = lease.preview.closer
+    lease.preview.closer = undefined
+    lease.preview.key = undefined
+    lease.preview.state = undefined
+    const sideUnsubscribe = lease.sideSubscription
+    lease.sideSubscription = undefined
+    const renameAbort = lease.pendingRename?.abort
+    lease.pendingRename = undefined
+    lease.pendingArchive = undefined
+    const workOnRetired = lease.workOnRetired
+    lease.workOnRetired = undefined
+    lease.workOnSelect = () => 'keep-open'
+    runSyncDisposalSteps('session hub retire', [
+      () => { if (timer !== undefined) clearTimeout(timer) },
+      () => closer?.(),
+      () => sideUnsubscribe?.(),
+      () => renameAbort?.abort(),
+      () => workOnRetired?.(reason),
+    ])
+  }
+
+  const mountHub = (args: {
+    readonly initialTab: SessionHubTabId
+    readonly singleTabWork: boolean
+    readonly sideAvailable: boolean
+    readonly work?: SessionHubWorkOpenOptions
+    readonly workOnSelect?: HubLease['workOnSelect']
+    readonly workOnClose?: (state: TaskBrowserViewState) => void
+    readonly workOnRetired?: (reason: string) => void
+  }): HubLease | undefined => {
+    const parentSessionId = parentOf()
+    if (parentSessionId === undefined) return undefined
+    const parentSubject = deps.ownership.captureSubject()
+    const lease: HubLease = {
+      token: {},
+      parentSessionId,
+      parentSubject,
+      singleTabWork: args.singleTabWork,
+      sideAvailable: args.sideAvailable,
+      handle: undefined,
+      activeTab: args.initialTab,
+      viewContext: undefined,
+      workAttached: args.work !== undefined,
+      workAttachInFlight: false,
+      workOnSelect: args.workOnSelect ?? (() => 'keep-open'),
+      workOnClose: args.workOnClose,
+      workOnRetired: args.workOnRetired,
+      workItems: args.work === undefined ? [] : [...args.work.items],
+      sideSubscription: undefined,
+      sideRefreshStarted: false,
+      sideState: { availability: 'unavailable', items: [], renameAvailable: deps.sessionArchiveAction.renameAvailable },
+      sideErrorMessage: undefined,
+      lastArchived: undefined,
+      busySessionId: undefined,
+      pendingRename: undefined,
+      pendingArchive: undefined,
+      preview: {},
+      retired: false,
+    }
+    lease.sideState = readSideState(lease)
+    const openOptions: SessionHubOpenOptions = {
+      initialTab: args.initialTab,
+      sidechatAvailable: args.sideAvailable,
+      side: lease.sideState,
+      ...(args.work === undefined ? {} : { work: args.work }),
+      onSelect: (value, options) => {
+        if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return 'keep-open'
+        return lease.workOnSelect(value, options)
+      },
+      onCancel: (state) => {
+        lease.workOnClose?.(state)
+      },
+      onRetired: (reason) => {
+        releaseLease(lease, reason)
+      },
+      onViewContextChange: (context) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.viewContext = context
+        lease.activeTab = context.activeTab
+        if (context.activeTab === 'side') ensureSideSubscription(lease)
+        if ((context.activeTab === 'work' || context.activeTab === 'team') && !lease.workAttached && !lease.workAttachInFlight) {
+          lease.workAttachInFlight = true
+          pendingAttachHub = lease
+          try {
+            deps.openTasksBrowser()
+          } catch (error) {
+            deps.diag.warn('session hub lazy work attach failed', { error: safeErrorMessage(error) })
+          } finally {
+            if (pendingAttachHub === lease) pendingAttachHub = undefined
+            lease.workAttachInFlight = false
+          }
+          if (isLeaseCurrent(lease) && !lease.workAttached && lease.activeTab === 'work') {
+            lease.handle?.setActiveTab(lease.sideAvailable ? 'side' : 'work')
+          }
+        }
+        schedulePreview(lease)
+      },
+      onSideOpen: (sessionId) => handleSideOpen(lease, sessionId),
+      onSideNew: () => handleSideNew(lease),
+      onSideRenameStart: (sessionId) => handleSideRenameStart(lease, sessionId),
+      onSideRenameCommit: (sessionId, title) => handleSideRenameCommit(lease, sessionId, title),
+      onSideRenameCancel: (sessionId) => handleSideRenameCancel(lease, sessionId),
+      onSideArchive: (sessionId, settled) => handleSideArchive(lease, sessionId, settled),
+      onSideArchiveConfirm: (sessionId) => handleSideArchiveConfirm(lease, sessionId),
+      onSideArchiveCancel: (sessionId) => handleSideArchiveCancel(lease, sessionId),
+      onSideUndo: () => handleSideUndo(lease),
+    }
+    const handle = deps.presentation.openSessionHub(openOptions)
+    lease.handle = handle
+    if (lease.retired) {
+      handle.close()
+      return undefined
+    }
+    if (activeHub !== undefined) activeHub = undefined
+    activeHub = lease
+    if (args.initialTab === 'side') {
+      ensureSideSubscription(lease)
+      pushSideState(lease)
+    }
+    handle.refreshViewContext()
+    return lease
+  }
+
+  const workOptionsOf = (
+    items: readonly TaskPanelItem[],
+    options: TaskBrowserPresentationOpen,
+  ): SessionHubWorkOpenOptions => ({
+    items,
+    header: options.header,
+    enableSearch: options.enableSearch,
+    maxVisible: options.maxVisible,
+    scope: options.scope,
+    expandedIds: options.expandedIds,
+    collapsedIds: options.collapsedIds,
+    preferredValue: options.preferredValue,
+    loading: options.loading,
+    groupLabels: options.groupLabels,
+    onRefresh: options.onRefresh,
+    onStop: options.onStop,
+    ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
+    onViewportExpose: options.onViewportExpose,
+    ...(options.team === undefined ? {} : { team: options.team }),
+    ...(options.interactionCurrent === undefined ? {} : { interactionCurrent: options.interactionCurrent }),
+    ...(options.singleTabWork === true ? { singleTabWork: true } : {}),
+  })
+
+  const makePresentationHandle = (
+    lease: HubLease,
+    onSelect: HubLease['workOnSelect'],
+    onClose: (state: TaskBrowserViewState) => void,
+    options: TaskBrowserPresentationOpen,
+  ): TaskBrowserPresentationHandle => {
+    lease.workAttached = true
+    lease.workAttachInFlight = false
+    lease.workOnSelect = onSelect
+    lease.workOnClose = onClose
+    lease.workOnRetired = options.onRetired
+    return {
+      close: () => {
+        if (lease.retired) return
+        lease.handle?.close()
+      },
+      setItems: (items, preferred) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.workItems = [...items]
+        lease.handle?.setItems(items, preferred)
+        schedulePreview(lease)
+      },
+      setRefreshState: (state, error) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.handle?.setRefreshState(state, error)
+      },
+      setTeamPage: (value) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.handle?.setTeamPage(value)
+      },
+    }
+  }
+
+  const openBrowser: TaskCenterPresentationPort['openBrowser'] = (items, onSelect, onClose, options) => {
+    if (disposed) {
+      return {
+        close: () => {},
+        setItems: () => {},
+        setRefreshState: () => {},
+        setTeamPage: () => {},
+      }
+    }
+    const pending = pendingAttachHub
+    if (pending !== undefined && isLeaseCurrent(pending)) {
+      pendingAttachHub = undefined
+      const work = workOptionsOf(items, options)
+      pending.workItems = [...items]
+      pending.workOnSelect = onSelect
+      pending.workOnClose = onClose
+      pending.workOnRetired = options.onRetired
+      pending.handle?.setWorkBinding(work)
+      pending.workAttached = true
+      pending.workAttachInFlight = false
+      schedulePreview(pending)
+      pending.handle?.refreshViewContext()
+      return makePresentationHandle(pending, onSelect, onClose, options)
+    }
+    const previous = activeHub
+    if (previous !== undefined && !previous.retired) {
+      previous.handle?.close()
+    }
+    const singleTabWork = options.singleTabWork === true
+    const sideAvailable = !singleTabWork && deps.sidechat.available()
+    const work = workOptionsOf(items, options)
+    const lease = mountHub({
+      initialTab: 'work',
+      singleTabWork,
+      sideAvailable,
+      work,
+      workOnSelect: onSelect,
+      workOnClose: onClose,
+      workOnRetired: options.onRetired,
+    })
+    if (lease === undefined) {
+      return {
+        close: () => {},
+        setItems: () => {},
+        setRefreshState: () => {},
+        setTeamPage: () => {},
+      }
+    }
+    return makePresentationHandle(lease, onSelect, onClose, options)
+  }
+
+  // ── Side actions ────────────────────────────────────────────────────────
+
+  const announceOperation = (
+    result: SessionHubSideOperationResult,
+    fallbackError: string,
+    parentSessionId: string,
+  ): void => {
+    if (disposed || deps.isCleanedUp()) return
+    if ((deps.sideSurface()?.activeSideRef()?.parentSessionId ?? deps.ownership.currentSessionId()) !== parentSessionId) return
+    if (result.kind === 'error') deps.notify(result.text ?? fallbackError, 'error')
+    else if (result.kind === 'info' && result.text !== undefined) deps.notify(result.text, 'info')
+  }
+
+  const handleSideOpen = (lease: HubLease, sessionId: string): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease)) return
+    const surface = deps.sideSurface()
+    const activeSide = surface?.activeSideRef()
+    const parentSessionId = lease.parentSessionId
+    if (activeSide?.sideSessionId === sessionId) {
+      lease.handle?.close()
+      return
+    }
+    const wasInSide = activeSide !== undefined
+    lease.handle?.close()
+    if (surface === undefined) {
+      deps.notify('Side conversations are unavailable.', 'error')
+      return
+    }
+    runOwned('side hub open conversation', (): Promise<SessionHubSideOperationResult> => {
+      if (wasInSide) {
+        if (deps.sideSurface()?.activeSideRef() !== undefined) {
+          deps.sideSurface()?.exitToMain({ restoreMainDraft: true })
+        }
+      }
+      const currentSurface = deps.sideSurface()
+      if (currentSurface === undefined) {
+        return Promise.resolve({ kind: 'error' as const, text: 'Side conversations are unavailable.' })
+      }
+      return currentSurface.openExistingSide(parentSessionId, sessionId)
+    }, {
+      diag: deps.diag,
+      sessionId: () => parentSessionId,
+      onResult: (result) => announceOperation(result, 'Could not open the side conversation.', parentSessionId),
+      onError: (error) => {
+        if (disposed || deps.isCleanedUp()) return
+        if ((deps.sideSurface()?.activeSideRef()?.parentSessionId ?? deps.ownership.currentSessionId()) !== parentSessionId) return
+        deps.notify(`Could not open the side conversation: ${safeErrorMessage(error)}`, 'error')
+      },
+    })
+  }
+
+  const handleSideNew = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease)) return
+    const surface = deps.sideSurface()
+    if (surface?.activeSideRef() !== undefined) {
+      lease.sideErrorMessage = ALREADY_IN_SIDE_MESSAGE
+      pushSideState(lease)
+      return
+    }
+    const parentSessionId = lease.parentSessionId
+    lease.handle?.close()
+    if (surface === undefined) {
+      deps.notify('Side conversations are unavailable.', 'error')
+      return
+    }
+    runOwned('side hub new conversation', () => surface.openNewSide(), {
+      diag: deps.diag,
+      sessionId: () => parentSessionId,
+      onResult: (result) => announceOperation(result, 'Could not start a side conversation.', parentSessionId),
+      onError: (error) => {
+        if (disposed || deps.isCleanedUp()) return
+        if ((deps.sideSurface()?.activeSideRef()?.parentSessionId ?? deps.ownership.currentSessionId()) !== parentSessionId) return
+        deps.notify(`Could not start a side conversation: ${safeErrorMessage(error)}`, 'error')
+      },
+    })
+  }
+
+  const handleSideRenameStart = (lease: HubLease, sessionId: string): SessionHubSideRenameStart => {
+    if (!isLeaseCurrent(lease)) return { kind: 'notice', notice: 'The Session Hub is no longer available.' }
+    const row = lease.sideState.items.find(candidate => candidate.sessionId === sessionId)
+    if (row === undefined) {
+      const notice = 'The side conversation is no longer available.'
+      lease.sideErrorMessage = notice
+      pushSideState(lease)
+      return { kind: 'notice', notice }
+    }
+    if (lease.pendingRename !== undefined) lease.pendingRename.abort.abort()
+    lease.pendingRename = undefined
+    const admission: SessionRenameAdmissionOutcome = deps.sessionArchiveAction.renameAdmission({
+      sessionId,
+      viewRevision: deps.workspaceArchive.snapshot().revision,
+      ...(row.formatStatus === undefined ? {} : { formatStatus: row.formatStatus }),
+    })
+    if (admission.kind !== 'editable') {
+      const notice = admission.kind === 'stale' ? 'Session list changed — try again.' : admission.notice
+      lease.sideErrorMessage = notice
+      pushSideState(lease)
+      return { kind: 'notice', notice }
+    }
+    const abort = new AbortController()
+    const initialTitle = row.title ?? ''
+    lease.pendingRename = { sessionId, intent: admission.intent, abort, initialTitle }
+    lease.sideErrorMessage = undefined
+    pushSideState(lease)
+    return { kind: 'edit', sessionId, initialTitle }
+  }
+
+  const describeRenameOutcome = (outcome: SessionRenameActionOutcome): { readonly success: boolean; readonly notice: string } => {
+    if (outcome.kind === 'renamed' || outcome.kind === 'committed-with-cleanup-issue') {
+      return { success: true, notice: outcome.notice }
+    }
+    if (outcome.kind === 'stale') return { success: false, notice: 'Session list changed — try again.' }
+    return { success: false, notice: outcome.notice }
+  }
+
+  const handleSideRenameCommit = (lease: HubLease, sessionId: string, title: string): void => {
+    if (!isLeaseCurrent(lease)) return
+    const pending = lease.pendingRename
+    if (pending === undefined || pending.sessionId !== sessionId) return
+    const trimmed = title.trim()
+    if (trimmed === '') return
+    lease.busySessionId = sessionId
+    lease.sideErrorMessage = undefined
+    pushSideState(lease)
+    const liveAdmission = (): boolean => isLeaseCurrent(lease) && parentCurrent(lease)
+    runOwned('side hub rename conversation', () =>
+      deps.sessionArchiveAction.rename(pending.intent, trimmed, liveAdmission, pending.abort.signal), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      isCancellation: error => pending.abort.signal.aborted,
+      onResult: (outcome) => {
+        if (lease.pendingRename === pending) lease.pendingRename = undefined
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        const described = describeRenameOutcome(outcome)
+        if (described.success) {
+          lease.sideErrorMessage = undefined
+          deps.notify(described.notice, 'info')
+        } else {
+          lease.sideErrorMessage = described.notice
+        }
+        pushSideState(lease)
+      },
+      onCancel: () => {
+        if (lease.pendingRename === pending) lease.pendingRename = undefined
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        pushSideState(lease)
+      },
+      onError: (error) => {
+        if (lease.pendingRename === pending) lease.pendingRename = undefined
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        lease.sideErrorMessage = `Could not rename the side conversation: ${safeErrorMessage(error)}`
+        pushSideState(lease)
+      },
+    })
+  }
+
+  const handleSideRenameCancel = (lease: HubLease, sessionId: string): void => {
+    if (lease.pendingRename?.sessionId !== sessionId) return
+    lease.pendingRename.abort.abort()
+    lease.pendingRename = undefined
+  }
+
+  const describeArchiveOutcome = (outcome: SessionArchiveActionOutcome): { readonly success: boolean; readonly notice?: string; readonly confirm?: boolean } => {
+    if (outcome.kind === 'archived') return { success: true, notice: outcome.notice }
+    if (outcome.kind === 'needs-confirmation') return { success: false, confirm: true }
+    if (outcome.kind === 'stale') return { success: false, notice: 'Session list changed — try again.' }
+    return { success: false, notice: outcome.notice }
+  }
+
+  const finishArchiveResult = (
+    lease: HubLease,
+    outcome: SessionArchiveActionOutcome,
+    sessionId: string,
+    displayTitle: string,
+    target: SessionArchiveTarget,
+  ): boolean => {
+    if (!isLeaseCurrent(lease)) return false
+    lease.busySessionId = undefined
+    const described = describeArchiveOutcome(outcome)
+    if (described.confirm === true) {
+      lease.pendingArchive = {
+        sessionId,
+        target,
+        displayTitle,
+      }
+      pushSideState(lease)
+      return true
+    }
+    if (described.success) {
+      lease.lastArchived = { sessionId, displayTitle }
+      lease.pendingArchive = undefined
+      lease.sideErrorMessage = undefined
+      if (described.notice !== undefined) deps.notify(described.notice, 'info')
+    } else {
+      lease.sideErrorMessage = described.notice ?? 'The side conversation could not be archived.'
+    }
+    pushSideState(lease)
+    return false
+  }
+
+  const handleSideArchive = (lease: HubLease, sessionId: string, settled: (result: 'confirm' | 'handled') => void): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.busySessionId !== undefined) {
+      settled('handled')
+      return
+    }
+    const row = lease.sideState.items.find(candidate => candidate.sessionId === sessionId)
+    if (row === undefined) {
+      lease.sideErrorMessage = 'The side conversation is no longer available.'
+      pushSideState(lease)
+      settled('handled')
+      return
+    }
+    const activeSide = deps.sideSurface()?.activeSideRef()
+    if (activeSide?.sideSessionId === sessionId || lease.sideState.activeSideSessionId === sessionId) {
+      const hint = deps.sideToggleKeyHint() ?? ''
+      const backCue = hint === '' ? '(/back)' : `(${hint})`
+      lease.sideErrorMessage = `Switch back to main ${backCue} before archiving the active side conversation.`
+      pushSideState(lease)
+      settled('handled')
+      return
+    }
+    const target: SessionArchiveTarget = {
+      sessionId,
+      viewRevision: deps.workspaceArchive.snapshot().revision,
+    }
+    lease.busySessionId = sessionId
+    lease.sideErrorMessage = undefined
+    pushSideState(lease)
+    runOwned('side hub archive conversation', () => deps.sessionArchiveAction.archive(target), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      onResult: (outcome) => {
+        if (!isLeaseCurrent(lease)) {
+          settled('handled')
+          return
+        }
+        const needsConfirm = finishArchiveResult(lease, outcome, sessionId, row.displayTitle, target)
+        settled(needsConfirm ? 'confirm' : 'handled')
+      },
+      onCancel: () => {
+        if (!isLeaseCurrent(lease)) {
+          settled('handled')
+          return
+        }
+        lease.busySessionId = undefined
+        pushSideState(lease)
+        settled('handled')
+      },
+      onError: (error) => {
+        if (!isLeaseCurrent(lease)) {
+          settled('handled')
+          return
+        }
+        lease.busySessionId = undefined
+        lease.sideErrorMessage = `Could not archive the side conversation: ${safeErrorMessage(error)}`
+        pushSideState(lease)
+        settled('handled')
+      },
+    })
+  }
+
+  const handleSideArchiveConfirm = (lease: HubLease, sessionId: string): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease)) return
+    const pending = lease.pendingArchive
+    if (pending === undefined || pending.sessionId !== sessionId) return
+    lease.pendingArchive = undefined
+    lease.busySessionId = sessionId
+    lease.sideErrorMessage = undefined
+    pushSideState(lease)
+    runOwned('side hub confirm archive', () => deps.sessionArchiveAction.confirmStop(pending.target), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      onResult: (outcome) => {
+        if (!isLeaseCurrent(lease)) return
+        finishArchiveResult(lease, outcome, sessionId, pending.displayTitle, pending.target)
+      },
+      onCancel: () => {
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        pushSideState(lease)
+      },
+      onError: (error) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        lease.sideErrorMessage = `Could not archive the side conversation: ${safeErrorMessage(error)}`
+        pushSideState(lease)
+      },
+    })
+  }
+
+  const handleSideArchiveCancel = (lease: HubLease, sessionId: string): void => {
+    if (lease.pendingArchive?.sessionId === sessionId) lease.pendingArchive = undefined
+  }
+
+  const handleSideUndo = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.busySessionId !== undefined) return
+    const last = lease.lastArchived
+    if (last === undefined) return
+    const target: SessionArchiveTarget = {
+      sessionId: last.sessionId,
+      viewRevision: deps.workspaceArchive.snapshot().revision,
+    }
+    lease.busySessionId = last.sessionId
+    lease.sideErrorMessage = undefined
+    pushSideState(lease)
+    runOwned('side hub unarchive conversation', () => deps.sessionArchiveAction.unarchive(target), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      onResult: (outcome) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        if (outcome.kind === 'unarchived') {
+          lease.lastArchived = undefined
+          lease.sideErrorMessage = undefined
+          deps.notify(outcome.notice, 'info')
+        } else if (outcome.kind === 'stale') {
+          lease.sideErrorMessage = 'Session list changed — try again.'
+        } else if ('notice' in outcome) {
+          lease.sideErrorMessage = outcome.notice
+        } else {
+          lease.sideErrorMessage = 'The side conversation could not be restored.'
+        }
+        pushSideState(lease)
+      },
+      onCancel: () => {
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        pushSideState(lease)
+      },
+      onError: (error) => {
+        if (!isLeaseCurrent(lease)) return
+        lease.busySessionId = undefined
+        lease.sideErrorMessage = `Could not restore the side conversation: ${safeErrorMessage(error)}`
+        pushSideState(lease)
+      },
+    })
+  }
+
+  // ── Public coordinator surface ──────────────────────────────────────────
+
+  return {
+    asTaskCenterPresentation(base) {
+      return {
+        ...base,
+        openBrowser,
+      }
+    },
+    openSideList() {
+      if (disposed) return { kind: 'error', text: 'Session Hub is unavailable.' }
+      if (!deps.display().supportsTaskCenter) {
+        return { kind: 'error', text: 'Session Hub is unavailable in this renderer.' }
+      }
+      if (!deps.sidechat.available()) {
+        return { kind: 'error', text: SIDE_PLUGIN_INSTALL_MESSAGE }
+      }
+      const activeSide = deps.sideSurface()?.activeSideRef()
+      const parentSessionId = activeSide?.parentSessionId ?? deps.ownership.currentSessionId()
+      if (parentSessionId === undefined) {
+        deps.notify('No active session.', 'info')
+        return { kind: 'success' }
+      }
+      const existing = activeHub
+      if (existing !== undefined && isLeaseCurrent(existing)) {
+        if (!existing.singleTabWork) {
+          existing.handle?.setActiveTab('side')
+          ensureSideSubscription(existing)
+          pushSideState(existing)
+          return { kind: 'success' }
+        }
+        existing.handle?.close()
+      }
+      const lease = mountHub({
+        initialTab: 'side',
+        singleTabWork: false,
+        sideAvailable: true,
+      })
+      if (lease === undefined) return { kind: 'error', text: 'Session Hub is unavailable.' }
+      ensureSideSubscription(lease)
+      maybeRefreshProjections(lease)
+      pushSideState(lease)
+      return { kind: 'success' }
+    },
+    setJobViewerOpen(open) {
+      if (disposed) return
+      if (!open && (disposed || deps.isCleanedUp())) return
+      if (deps.isCleanedUp()) return
+      previewPaused = open
+      if (activeHub === undefined) return
+      if (open) {
+        releasePreview(activeHub)
+        activeHub.handle?.setJobPreview(undefined)
+      } else {
+        schedulePreview(activeHub)
+      }
+    },
+    resetSession() {
+      if (disposed) return
+      pendingAttachHub = undefined
+      previewPaused = false
+      const lease = activeHub
+      if (lease !== undefined && !lease.retired) {
+        lease.handle?.close()
+        if (!lease.retired) releaseLease(lease, 'external')
+      }
+      activeHub = undefined
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      pendingAttachHub = undefined
+      const lease = activeHub
+      activeHub = undefined
+      if (lease !== undefined) {
+        try {
+          lease.handle?.close()
+        } finally {
+          releaseLease(lease, 'external')
+        }
+      }
+    },
+  }
+}

@@ -36,7 +36,7 @@ Verify whenever touching overlays, focus, fullscreen mode, or workspace leases:
 - [ ] Reentrant `open`/`close`/`replace` inside callbacks leaves the newest logical intent in charge and physical focus aligned with `focusedSeat`.
 - [ ] Stale `focusRevision` release cannot steal focus from a newly opened overlay or composer.
 - [ ] Blocking modal absorbs all non-permitted keys (`Enter`, `Esc`, arrows, typing) with zero leak to composer/transcript.
-- [ ] Closing any overlay or workspace lease restores focus cleanly to the composer (or underlying paused owner, e.g. Job Workspace → Task Browser) with no dead keyboard state.
+- [ ] Closing any overlay or workspace lease restores focus cleanly to the composer (or underlying paused owner, e.g. Job Workspace → Session Hub) with no dead keyboard state.
 - [ ] **Fullscreen pointer-journey coverage gate**: Fullscreen mouse press/drag/release/click/wheel paths validate live painted geometry and reject shifted targets after repaint or resize.
 - [ ] `Alt+W` peek/navigation does not submit, cancel, or lose pending modal answers.
 - [ ] Switching sessions or disposing the surface tears down active optional tenants and invalidates pending captures.
@@ -50,7 +50,7 @@ Verify whenever touching overlays, focus, fullscreen mode, or workspace leases:
 
 - **One-shot closure**: Dismissing a leased screen or modal fires its close settlement at most once; duplicate close triggers are idempotent no-ops.
 - **Five mutually exclusive workspace screen leases** (at most one may occupy the full workspace screen at a time; requesting a new lease refuses or cleanly replaces according to lease policy, leaving no phantom claim on refusal):
-  1. **Job Workspace** (may pause and return to the same Task Browser lease)
+  1. **Job Workspace** (may pause and return to the same Session Hub lease)
   2. **Settings Workspace** (hosts sub-page Detail tenants and Workbench without spawning a second root lease; Plugin Manager / Diagnostics also run inside this single lease model)
   3. **Image Viewer**
   4. **Session Workspace**

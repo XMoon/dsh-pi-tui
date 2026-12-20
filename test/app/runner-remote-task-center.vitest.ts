@@ -409,16 +409,17 @@ test('`/tasks` renders the REAL Remote descendant tree and the child row opens t
 
   // ── §14.4 `/tasks` through the real application surface.
   const generationBefore = app.getViewerGeneration()
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the full Task Center rendered the tree', () => viewport().includes(LABEL_A), 20_000)
-  // Every direct child is a rendered `<label>` row with the durable mode as
-  // its non-truncatable suffix; Tracked discloses the nested C by
-  // default.
+  // Every direct child is a rendered `<label>` row with the durable mode on
+  // its second line; the expanded Finished disclosure shows the nested C.
   const tracked = viewport()
-  assert.match(tracked, /child A m3-5-pr2-child-a · continuable/u,
-    `the direct continuable child A row must render:\n${tracked}`)
-  assert.match(tracked, /child B m3-5-pr2-child-b · one-shot/u,
-    `the direct one-shot child B row must render:\n${tracked}`)
+  const trackedLines = tracked.split('\n')
+  const lineIndexOfText = (needle: string): number => trackedLines.findIndex(line => line.includes(needle))
+  assert.ok(trackedLines[lineIndexOfText(LABEL_A) + 1]?.includes('continuable'),
+    `the direct continuable child A row must render its mode subrow:\n${tracked}`)
+  assert.ok(trackedLines[lineIndexOfText(LABEL_B) + 1]?.includes('one-shot'),
+    `the direct one-shot child B row must render its mode subrow:\n${tracked}`)
   const trackedIndexA = lineIndexOf(tracked, LABEL_A)
   const trackedIndexC = lineIndexOf(tracked, LABEL_C)
   const trackedIndexB = lineIndexOf(tracked, LABEL_B)
@@ -888,12 +889,14 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
   assert.equal(sessions.binding(SessionId(CHILD_A_ID)), undefined,
     'the Task listing must not retain the child generation (plan §6.6)')
 
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the rendered child A row shows running', () =>
-    /child A m3-5-pr2-child-a · mode\s+continuable · activity\s+running/u.test(viewport()), 20_000)
+    /child A m3-5-pr2-child-a[^\n]*‣ Running/u.test(viewport()), 20_000)
   const runningView = viewport()
-  assert.match(runningView, /child A m3-5-pr2-child-a · continuable\s+‣ Running/u,
+  assert.match(runningView, /child A m3-5-pr2-child-a[^\n]*‣ Running/u,
     `the row's own status tail must show the shared marker and Running word:\n${runningView}`)
+  assert.match(runningView, /subagent · continuable/u,
+    `the running child's second line keeps its durable mode:\n${runningView}`)
   // The dock/agents badge (the StatusStore activity projection) arms from the
   // same projected activity.
   assert.equal(app.statusStore.snapshot().activity?.childAgentCount, 1,
@@ -913,9 +916,9 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
   await waitFor('the official Client list reports the child idle', () =>
     sessions.list.getSnapshot().byId[CHILD_A_ID]?.running === false, 15_000)
   await waitFor('the rendered child A row converges to inactive', () =>
-    /child A m3-5-pr2-child-a · mode\s+continuable · activity\s+inactive/u.test(viewport()), 20_000)
+    /child A m3-5-pr2-child-a[^\n]*‣ Inactive/u.test(viewport()), 20_000)
   const inactiveView = viewport()
-  assert.match(inactiveView, /child A m3-5-pr2-child-a · continuable\s+‣ Inactive/u,
+  assert.match(inactiveView, /child A m3-5-pr2-child-a[^\n]*‣ Inactive/u,
     `the row's own status tail must converge to the shared marker and Inactive word:\n${inactiveView}`)
   assert.equal(app.statusStore.snapshot().activity?.childAgentCount, 0,
     'the agents badge must converge back to zero')
@@ -993,7 +996,7 @@ test('Remote Task listing and child viewing never read the process-local subagen
   assert.equal(directAuthorityReads, 1, 'the spy intercepts the Direct Task authority method')
   directAuthorityReads = 0
 
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the task center rendered', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer mounted', () => viewport().includes('childa answer 30'), 20_000)
@@ -1202,7 +1205,7 @@ test('a REAL delegated continuable child receives the viewer follow-up through t
 
   // ── Open the REAL child from the actual `/tasks` row.
   const generationBefore = app.getViewerGeneration()
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the task center rendered the real child row', () => viewport().includes(REAL_LABEL), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the real child viewer mounted', () => app.getViewerGeneration() > generationBefore, 20_000)
@@ -1568,7 +1571,7 @@ test('the mounted child viewer routes the durable child image through the CHILD 
 
   // ── Open the REAL child viewer from the Task row; its transcript renders the
   // durable image row and fires the production loader for that ref.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   const childBinding = sessions.binding(SessionId(CHILD_A_ID)) as unknown as ReadAttachmentFace | undefined
@@ -1740,7 +1743,7 @@ test('ending the viewer aborts a STILL-PENDING child open and releases its retai
   }
   life.defer(() => { retainFace.retain = realRetain })
 
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   const generationBefore = app.getViewerGeneration()
   fixture.vt.sendInput('\r')
@@ -1772,7 +1775,7 @@ test('the runner teardown releases the MOUNTED child viewer child generation exa
   assert.equal(retainFacts(clientSessions, CHILD_A_ID).referenceCount, 0,
     'the Task listing retains no child generation')
 
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer mounted', () => viewport().includes('childa answer 30'), 20_000)
@@ -1801,7 +1804,7 @@ test('the OPEN Task Center + child viewer survive a normal reconnect in place �
   const aAppend = appenderOf(host.ctx, CHILD_A_ID)
 
   // ── Open the Task Center and a real continuable child viewer.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer mounted', () => viewport().includes('childa answer 30'), 20_000)
@@ -1880,7 +1883,7 @@ test('the OPEN Task Center + child viewer survive a normal reconnect in place �
     { version: SUBAGENT_DESCRIPTOR_VERSION, mode: 'one-shot', provider: 'fixture', label: `child D ${CHILD_D_ID}` })
   aAppend('subagent/catalog', { version: 1, childId: CHILD_D_ID, childCreatedAt: 5_000, mode: 'one-shot', label: `child D ${CHILD_D_ID}` })
   const LABEL_D = `child D ${CHILD_D_ID}`
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered again over the B generation', () =>
     viewport().includes(LABEL_A), 20_000)
   // The nested B-side row is behind the parent row disclosure: expand A
@@ -1899,6 +1902,22 @@ test('the OPEN Task Center + child viewer survive a normal reconnect in place �
 const MAIN_B_ID = 'm3-5-pr2-main-b'
 const MAIN_B_DIR = 'b-main-ws'
 
+/** Open `/tasks` and expand the default Finished disclosure so settled child
+ *  branches are visible before a row gesture. */
+async function openTasksCenter(
+  fixture: { readonly vt: { sendInput(data: string): void; waitForRender(): Promise<void> } },
+  app: MountedApp,
+  viewport: () => string,
+): Promise<void> {
+  submit(app, '/tasks')
+  await waitFor('the Task Center mounted', () =>
+    viewport().includes('[Work') && viewport().includes('Esc close'), 20_000)
+  if (viewport().includes('h to show')) {
+    fixture.vt.sendInput('h')
+    await fixture.vt.waitForRender()
+  }
+}
+
 /** Select one Task-Center row by its label and press Enter — the real gesture
  *  (the row walk the existing read-only proof also uses). */
 async function openTaskRow(
@@ -1907,7 +1926,7 @@ async function openTaskRow(
   viewport: () => string,
   rowLabel: string,
 ): Promise<void> {
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor(`the Task Center rendered ${rowLabel}`, () => viewport().includes(rowLabel), 20_000)
   // The dock strip on the MAIN surface also carries running-subagent labels
   // (the passive quick-task projection commits with no browser open), so the
@@ -1915,10 +1934,10 @@ async function openTaskRow(
   // own chrome (its hint line) before reading the selection, or the first
   // Down below races the browser's first frame and pushes the selection —
   // which STARTS on the panel's running-subagent preference — off the row.
-  await waitFor('the Task Center browser frame painted', () => viewport().includes('↑↓ select · ←→ tree'), 20_000)
+  await waitFor('the Task Center browser frame painted', () => viewport().includes('[Work') && viewport().includes('Esc close'), 20_000)
   const lines = (): string[] => viewport().split('\n')
   const selectedLine = (): number =>
-    lines().findIndex(line => line.includes('→') && line.includes(rowLabel))
+    lines().findIndex(line => /│\s*>\s/u.test(line) && line.includes(rowLabel))
   for (let step = 0; step < 12; step += 1) {
     if (selectedLine() >= 0) {
       fixture.vt.sendInput('\r')
@@ -1927,7 +1946,7 @@ async function openTaskRow(
     // Walk TOWARD the target row: the initial selection is the panel's own
     // preference (the first running subagent), which may sit above or below.
     const target = lines().findIndex(line => line.includes(rowLabel))
-    const pointer = lines().findIndex(line => line.includes('→'))
+    const pointer = lines().findIndex(line => /│\s*>\s/u.test(line))
     fixture.vt.sendInput(target >= 0 && pointer > target ? '\x1b[A' : '\x1b[B')
     await fixture.vt.waitForRender()
   }
@@ -1943,7 +1962,7 @@ async function openTaskRowByPointer(
   viewport: () => string,
   rowNeedle: string,
 ): Promise<void> {
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center mounted', () =>
     viewport().includes('child A') || viewport().includes('child B'), 20_000)
   for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -1985,7 +2004,7 @@ test('a main-Session switch fences the in-flight child open — no stale child o
   seedTurns(appenderOf(host.ctx, MAIN_B_ID), 1, 1, 'mainb')
 
   // ── Start the child open, then switch in the SAME turn while it is pending.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   const generationBefore = app.getViewerGeneration()
   fixture.vt.sendInput('\r')
@@ -2374,7 +2393,7 @@ test('dual-subject: the SAME attachment id loaded under the parent and child sco
   // ── Mount the child viewer FIRST so BOTH scopes and BOTH subscribers exist
   // before either settle: a cross-scope wake would then be observable, never a
   // vacuous zero.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer hydrated', () => viewport().includes('childa answer 30'), 20_000)
@@ -2454,7 +2473,7 @@ test('reincarnation: a read stamped with the OLD child lifetime fails closed and
   const address = `${CHILD_A_ID}\u0000${orphan.attachmentId}`
 
   // ── OPEN child A (lifetime 1) and capture its scope token + exact binding.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer A hydrated', () => viewport().includes('childa answer 30'), 20_000)
@@ -2489,7 +2508,7 @@ test('reincarnation: a read stamped with the OLD child lifetime fails closed and
 
   // ── REOPEN the SAME child A: a NEW viewer generation, a NEW scope token and a
   // NEW binding object for the same Session id.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row again', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer A re-hydrated', () => viewport().includes('childa answer 30'), 20_000)
@@ -2605,7 +2624,7 @@ test('a durable image read under the STILL-OWNED presentation survives a same-bi
 
   // ── Open the child viewer: its presentation owns the child:1 lifetime and
   // the EXACT retained child binding.
-  submit(app, '/tasks')
+  await openTasksCenter(fixture, app, viewport)
   await waitFor('the Task Center rendered the child row', () => viewport().includes(LABEL_A), 20_000)
   fixture.vt.sendInput('\r')
   await waitFor('the child viewer hydrated', () => viewport().includes('childa answer 30'), 20_000)
@@ -3093,14 +3112,14 @@ test('selected child Stop: an admitted ordinary writer is held while the real na
   fixture.vt.sendInput(`\x1b[<0;${cell.x + 1};${cell.row + 1}M`)
   fixture.vt.sendInput(`\x1b[<0;${cell.x + 1};${cell.row + 1}m`)
   await waitFor('the mounted Task Center opened from the footer during the frozen transition', () =>
-    viewport().includes(LABEL_A) && viewport().includes('↑↓ select · ←→ tree'), 20_000)
+    viewport().includes(LABEL_A) && viewport().includes('[Work') && viewport().includes('Esc close'), 20_000)
 
   const selectedChildA = (): boolean =>
-    viewport().split('\n').some(line => line.includes('→') && line.includes(LABEL_A))
+    viewport().split('\n').some(line => /│\s*>\s/u.test(line) && line.includes(LABEL_A))
   for (let step = 0; step < 12 && !selectedChildA(); step += 1) {
     const lines = viewport().split('\n')
     const target = lines.findIndex(line => line.includes(LABEL_A))
-    const pointer = lines.findIndex(line => line.includes('→'))
+    const pointer = lines.findIndex(line => /│\s*>\s/u.test(line))
     fixture.vt.sendInput(target >= 0 && pointer > target ? '\x1b[A' : '\x1b[B')
     await fixture.vt.waitForRender()
   }
@@ -3131,7 +3150,7 @@ test('selected child Stop: an admitted ordinary writer is held while the real na
 
   fixture.vt.sendInput('s')
   await waitFor('the Task Center painted the child Stop confirmation', () =>
-    /Confirm stop|Y confirm stop/u.test(viewport()), 15_000)
+    /y confirm stop/u.test(viewport()), 15_000)
   fixture.vt.sendInput('y')
   await waitFor('exactly one child interrupt was dispatched before the writer release', () =>
     interruptCalls.length === 1, 20_000)

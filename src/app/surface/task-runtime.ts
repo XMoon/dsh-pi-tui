@@ -168,7 +168,7 @@ export interface TaskQuestionAttention {
  * The lifecycle owner is this runtime, so the type lives here and the TUI
  * panel consumes it as a TYPE only (TS4 plan §13/§14). The row model
  * (`TaskPanelItem`, `TaskScope`) stays presentation-owned in
- * `task-presentation.ts`, and the concrete `TaskBrowserPanel` stays
+ * `task-presentation.ts`, and the concrete Session Hub presenters stay
  * TUI-owned.
  */
 export interface TaskBrowserViewState {
@@ -219,6 +219,8 @@ export interface TaskRuntimeOptions {
   readonly companionRouter?: CompanionOpenRouter
   /** Current surface theme family captured into the companion Job payload. */
   readonly currentTheme?: () => 'dark' | 'light' | undefined
+  /** Job Inspector overlay opened/closed (true releases the Hub's preview stream). */
+  readonly onJobViewerStateChange?: (open: boolean) => void
   /**
    * A catalog row commit landed (the ONE `commitRows` entry, after the global
    * rows were replaced). The Agent Context identity enrichment re-resolves the
@@ -834,6 +836,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     previousCloser?.()
     if (activeJobViewerToken !== viewerToken) return
     const viewerCurrent = (): boolean => activeJobViewerToken === viewerToken
+    options.onJobViewerStateChange?.(true)
     // The ONE captured state of this workspace instance: the opening Task row is
     // the first-frame identity fallback, and every Job fact after the first
     // snapshot comes from the SAME observed object.
@@ -927,7 +930,10 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
           runSyncDisposalSteps('job viewer finalization', [
             releaseOnce,
             () => {
-              if (wasCurrent && activeJobViewerToken === undefined && !options.isCleanedUp()) refreshTasks()
+              if (wasCurrent && activeJobViewerToken === undefined) {
+                if (!options.isCleanedUp()) refreshTasks()
+                options.onJobViewerStateChange?.(false)
+              }
             },
           ])
         },
@@ -937,12 +943,17 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       // THIS open's observation exactly once, retire the instance fence, and
       // rethrow the real failure — never a silent "no output" and never a leaked
       // background stream.
+      let wasCurrent = false
       runSyncDisposalStepsWithPrimary('job viewer open failure', error, [
         releaseOnce,
         () => {
           if (!viewerCurrent()) return
+          wasCurrent = true
           activeJobViewerToken = undefined
           activeJobViewerClose = undefined
+        },
+        () => {
+          if (wasCurrent && activeJobViewerToken === undefined) options.onJobViewerStateChange?.(false)
         },
       ])
     }
@@ -1391,6 +1402,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
         maxVisible: 18,
         loading: runtime !== undefined && taskBrowserRows.length === 0,
         groupLabels: true,
+        singleTabWork: scope !== undefined,
         ...(teamPresentation === undefined ? {} : { team: teamPresentation }),
         // The physical pointer final admission for the Work type filter (and the
         // Team page when present): injected for EVERY browser, including

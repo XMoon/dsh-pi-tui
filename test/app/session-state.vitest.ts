@@ -588,6 +588,8 @@ test('/tasks Enter opens the job detail through the shared openJobView', async (
   assert.ok(tasksDef?.handler !== undefined, 'tasks handler missing')
   ;(tasksDef!.handler as () => unknown)()
   await vt.waitForRender()
+  vt.sendInput('h') // terminal Jobs start folded in Finished
+  await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('bash · pnpm build'), `job row missing:\n${view}`)
   // Enter on the row must open the detail — completed jobs are reachable

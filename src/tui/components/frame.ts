@@ -131,7 +131,7 @@ export class Frame implements Component {
  * IME cursor-marker contract): the fork sets `focused` only on the
  * component it focuses directly — a plain Frame SWALLOWS the flag, so an
  * Input-owning child behind it (HistoryPanel, the picker's search box,
- * SettingsList, TaskBrowserPanel) never emits the hardware CURSOR_MARKER
+ * SettingsList, SessionHubOverlay) never emits the hardware CURSOR_MARKER
  * and the IME candidate window misplaces itself. Forwarding is a no-op
  * for non-Focusable children (plain dialogs).
  */

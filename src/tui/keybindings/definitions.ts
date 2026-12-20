@@ -455,7 +455,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.open': {
     id: 'tasks.open',
     defaultKeys: ['enter'],
-    description: 'Open the selected task',
+    description: 'Open the selected Work, Side, or Team row',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -463,7 +463,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.open.fullscreen': {
     id: 'tasks.open.fullscreen',
     defaultKeys: ['shift+f'],
-    description: 'Open the selected task fullscreen',
+    description: 'Open the selected Work Job fullscreen',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -471,7 +471,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.search.enter': {
     id: 'tasks.search.enter',
     defaultKeys: ['/'],
-    description: 'Enter task search mode',
+    description: 'Enter search mode in the active Session Hub tab',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -479,23 +479,24 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.search.exit': {
     id: 'tasks.search.exit',
     defaultKeys: ['escape'],
-    description: 'Exit task search mode or close the Task Center',
+    description: 'Exit Session Hub search or confirmation, or close the Hub',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
   },
   'tasks.scope.toggle': {
     id: 'tasks.scope.toggle',
-    defaultKeys: ['a'],
-    description: 'Toggle Active and Tracked task scope',
+    defaultKeys: [],
+    description: 'Deprecated Work scope toggle (replaced by the Finished disclosure)',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
+    availability: 'reserved',
   },
   'tasks.tab.next': {
     id: 'tasks.tab.next',
     defaultKeys: ['tab'],
-    description: 'Switch to the Team page of the Task Center',
+    description: 'Switch to the next Session Hub tab (Work, Side, Team)',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -503,7 +504,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.tab.previous': {
     id: 'tasks.tab.previous',
     defaultKeys: ['shift+tab'],
-    description: 'Switch back to the Work page of the Task Center',
+    description: 'Switch to the previous Session Hub tab (Work, Side, Team)',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -511,15 +512,15 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.type.filter': {
     id: 'tasks.type.filter',
     defaultKeys: ['f'],
-    description: 'Open the Work type filter list',
+    description: 'Open the Work type filter list in Session Hub',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
   },
   'tasks.jobs.toggleHistory': {
     id: 'tasks.jobs.toggleHistory',
-    defaultKeys: ['j'],
-    description: 'Show or hide tracked past Jobs',
+    defaultKeys: ['h'],
+    description: 'Show or hide finished Work items',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -527,7 +528,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.tree.expand': {
     id: 'tasks.tree.expand',
     defaultKeys: ['right'],
-    description: 'Expand the selected task branch',
+    description: 'Expand the selected Work task branch',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -535,7 +536,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.tree.collapse': {
     id: 'tasks.tree.collapse',
     defaultKeys: ['left'],
-    description: 'Collapse the selected task branch',
+    description: 'Collapse the selected Work task branch',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -543,7 +544,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.stop': {
     id: 'tasks.stop',
     defaultKeys: ['s', 'shift+s'],
-    description: 'Stop the selected task after confirmation',
+    description: 'Stop the selected Work task after confirmation',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -551,7 +552,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.refresh': {
     id: 'tasks.refresh',
     defaultKeys: ['r'],
-    description: 'Refresh task rows',
+    description: 'Refresh Work task rows',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -559,7 +560,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.cursorUp': {
     id: 'tasks.cursorUp',
     defaultKeys: ['up'],
-    description: 'Move the selection up',
+    description: 'Move the selection up in the active Session Hub tab',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -567,7 +568,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.cursorDown': {
     id: 'tasks.cursorDown',
     defaultKeys: ['down'],
-    description: 'Move the selection down',
+    description: 'Move the selection down in the active Session Hub tab',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -575,7 +576,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.pageUp': {
     id: 'tasks.pageUp',
     defaultKeys: ['pageUp'],
-    description: 'Page the task list up',
+    description: 'Page the active Session Hub list up',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -583,7 +584,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.pageDown': {
     id: 'tasks.pageDown',
     defaultKeys: ['pageDown'],
-    description: 'Page the task list down',
+    description: 'Page the active Session Hub list down',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,

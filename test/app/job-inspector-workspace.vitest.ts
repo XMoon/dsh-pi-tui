@@ -514,12 +514,12 @@ test('an expanded terminal Job opens its workspace and returns to the SAME brows
   const harness = attachTasks(app, { jobIds: ['job-live', 'job-old'], jobStatuses: ['running', 'completed'] })
   harness.tasks.openTasksBrowser('full')
   await vt.waitForRender()
-  assert.ok(view(vt).includes('Show 1 past jobs [J]'), `precondition — terminal history collapsed:\n${view(vt)}`)
+  assert.ok(view(vt).includes('Finished (1)') && view(vt).includes('h to show'), `precondition — terminal history collapsed:\n${view(vt)}`)
   assert.ok(!view(vt).includes('job job-old'))
 
-  vt.sendInput('j') // explicit history disclosure
+  vt.sendInput('h') // explicit Finished disclosure
   await vt.waitForRender()
-  assert.ok(view(vt).includes('Hide 1 past jobs [J]'), `j expands the history:\n${view(vt)}`)
+  assert.ok(view(vt).includes('Finished (1)') && view(vt).includes('h to hide'), `h expands the history:\n${view(vt)}`)
   assert.ok(view(vt).includes('job job-old'))
 
   vt.sendInput('f') // type list: All → bash
@@ -546,7 +546,7 @@ test('an expanded terminal Job opens its workspace and returns to the SAME brows
   assert.equal(state.searchQuery, 'old', 'the search query survives the viewer round trip')
   assert.equal(state.typeFilter, 'bash', 'the type filter survives the viewer round trip')
   assert.equal(state.selectedId, 'job:job-old', 'the selected terminal Job survives the viewer round trip')
-  assert.ok(view(vt).includes('Jobs / executions'), 'the SAME Full browser instance is restored')
+  assert.ok(view(vt).includes('[Work (1)]'), 'the SAME Full browser instance is restored')
   assert.ok(view(vt).includes('[search: old]') && view(vt).includes('[bash]'), `search/type chrome is intact:\n${view(vt)}`)
 
   // Clearing the query restores the expanded history chosen before the viewer.
@@ -554,7 +554,7 @@ test('an expanded terminal Job opens its workspace and returns to the SAME brows
   for (let index = 0; index < 'old'.length; index += 1) vt.sendInput('\x7f')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(view(vt).includes('Hide 1 past jobs [J]'), 'the manual history expansion survived the round trip')
+  assert.ok(view(vt).includes('h to hide'), 'the manual history expansion survived the round trip')
   assert.ok(view(vt).includes('job job-old'))
   back.close()
   await vt.waitForRender()
