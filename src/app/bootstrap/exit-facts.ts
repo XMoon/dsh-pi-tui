@@ -24,6 +24,17 @@ export interface ExitIntentRemoteFacts {
   isTransportTokenCurrent(sessionId: string, token: unknown): boolean
 }
 
+/** The active side conversation captured beside the main Session scope. */
+export interface ExitIntentSideSnapshot {
+  readonly ref: {
+    readonly sideSessionId: string
+    readonly parentSessionId: string
+    readonly viewerGeneration: number
+  }
+  readonly running: boolean | undefined
+  readonly transportToken?: unknown
+}
+
 /** The narrow composition seams the facts read. */
 export interface ExitIntentFactSources {
   /** The backend selected for THIS process (always `'daemon'`). */
@@ -36,6 +47,12 @@ export interface ExitIntentFactSources {
   shellRunning(): boolean
   /** The official Session facts (undefined = not observable). */
   remote?: ExitIntentRemoteFacts
+  /** The active Side conversation's own identity and authoritative running
+   *  fact (the exit decision is the union of Main and Side). */
+  side?: {
+    capture(): ExitIntentSideSnapshot | undefined
+    isCurrent(snapshot: ExitIntentSideSnapshot): boolean
+  }
 }
 
 const SESSIONLESS_TRANSPORT_SENTINEL = ''
@@ -48,12 +65,14 @@ export function createExitIntentFacts(sources: ExitIntentFactSources): ExitInten
     const live = sources.scopes.captureLive()
     const scope = live ?? sources.scopes.capture()
     const shellRunning = sources.shellRunning()
+    const side = sources.side?.capture()
     const transportToken = sources.remote?.captureTransportToken(live?.sessionId ?? SESSIONLESS_TRANSPORT_SENTINEL)
     const base = {
       scope,
       live,
       shellRunning,
       transportToken,
+      ...(side === undefined ? {} : { side }),
     }
     if (live === undefined) {
       return {
@@ -65,25 +84,39 @@ export function createExitIntentFacts(sources: ExitIntentFactSources): ExitInten
       return { ...base, activity: 'working' as ExitSessionActivity }
     }
     const facts = sources.remote
-    if (facts === undefined) return { ...base, activity: 'unknown' as ExitSessionActivity }
+    if (facts === undefined) {
+      return {
+        ...base,
+        activity: side?.running === true ? 'working' as ExitSessionActivity : 'unknown' as ExitSessionActivity,
+      }
+    }
     if (!facts.isTransportTokenCurrent(live.sessionId, transportToken)) {
       return { ...base, activity: 'unknown' as ExitSessionActivity }
     }
     const running = facts.running(live.sessionId)
+    const mainActivity: ExitSessionActivity = running === true
+      ? 'working'
+      : running === false ? 'idle' : 'unknown'
+    if (side === undefined) return { ...base, activity: mainActivity }
+    if (side.running === true) return { ...base, activity: 'working' }
+    if (mainActivity === 'working') return { ...base, activity: 'working' }
+    if (side.running === false && mainActivity === 'idle') return { ...base, activity: 'idle' }
     return {
       ...base,
-      activity: running === true ? 'working' as ExitSessionActivity : running === false ? 'idle' as ExitSessionActivity : 'unknown' as ExitSessionActivity,
+      activity: 'unknown' as ExitSessionActivity,
     }
   }
 
   return {
     currentBackend: sources.backend,
     capture,
-    isScopeCurrent: (scope: SessionScope, transportToken: unknown): boolean => {
+    isScopeCurrent: (scope: SessionScope, transportToken: unknown, side?: ExitIntentSideSnapshot): boolean => {
       if (!sources.scopes.isCurrent(scope)) return false
       const facts = sources.remote
       if (facts === undefined) return false
-      return facts.isTransportTokenCurrent(scope.sessionId ?? SESSIONLESS_TRANSPORT_SENTINEL, transportToken)
+      if (!facts.isTransportTokenCurrent(scope.sessionId ?? SESSIONLESS_TRANSPORT_SENTINEL, transportToken)) return false
+      if (side !== undefined && sources.side?.isCurrent(side) !== true) return false
+      return true
     },
   }
 }

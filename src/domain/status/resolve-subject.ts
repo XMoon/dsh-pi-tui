@@ -24,12 +24,45 @@ export interface ViewerStateLike {
   readonly activity?: 'running' | 'inactive'
 }
 
+/** The side conversation identity the selector reads (the durable side
+ * session identity plus its own activity and the parent-main projection). */
+export interface SideStateLike {
+  readonly id: string
+  readonly parentSessionId: string
+  readonly title?: string
+  readonly activity: 'idle' | 'running'
+  readonly mainActivity: 'idle' | 'running' | 'waiting'
+  readonly mainRunningElapsedMs?: number
+  readonly toggleKeyHint?: string
+  readonly queuedCount?: number
+  readonly compacting?: boolean
+  readonly applyingCompaction?: boolean
+}
+
 /**
  * Resolve the display subject.
  * @param viewer - the open viewer's target, undefined when none.
+ * @param side - the active side conversation, undefined when none.
  * @returns the view section.
  */
-export function resolveDisplaySubject(viewer: ViewerStateLike | undefined): ViewStatus {
+export function resolveDisplaySubject(viewer: ViewerStateLike | undefined, side?: SideStateLike): ViewStatus {
+  if (side !== undefined) {
+    return {
+      subject: {
+        kind: 'side',
+        id: side.id,
+        parentSessionId: side.parentSessionId,
+        ...side.title === undefined || side.title === '' ? {} : { title: side.title },
+        activity: side.activity,
+        mainActivity: side.mainActivity,
+        ...side.mainRunningElapsedMs === undefined ? {} : { mainRunningElapsedMs: side.mainRunningElapsedMs },
+        ...side.toggleKeyHint === undefined ? {} : { toggleKeyHint: side.toggleKeyHint },
+        ...side.queuedCount === undefined ? {} : { queuedCount: side.queuedCount },
+        ...side.compacting === true ? { compacting: true } : {},
+        ...side.applyingCompaction === true ? { applyingCompaction: true } : {},
+      },
+    }
+  }
   if (viewer === undefined) return { subject: { kind: 'main' } }
   return {
     subject: {

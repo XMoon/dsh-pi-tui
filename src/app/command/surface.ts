@@ -149,6 +149,10 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly workspaceArchive?: () => import('../session/workspace-archive-observation.ts').WorkspaceArchiveObservation | undefined
   /** The currently viewed subagent child for `/model` target resolution. */
   readonly viewedSubagent?: TuiCommandRunner['viewedSubagent']
+  readonly activeSide?: TuiCommandRunner['activeSide']
+  readonly withSideWriter?: TuiCommandRunner['withSideWriter']
+  readonly lastSideAssistantText?: TuiCommandRunner['lastSideAssistantText']
+  readonly sidechatControl?: TuiCommandRunner['sidechatControl']
   /** The ONE child model selection write (`subagents.selectModelByUser`). */
   readonly selectSubagentModel?: TuiCommandRunner['selectSubagentModel']
   /** SB-3: the Client-local Session Browser view preference, read live. */
@@ -1363,6 +1367,10 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionBrowserStatus() { return deps.sessionBrowserStatus?.() },
       get workspaceArchive() { return deps.workspaceArchive?.() },
       ...(deps.viewedSubagent === undefined ? {} : { viewedSubagent: deps.viewedSubagent }),
+      ...(deps.activeSide === undefined ? {} : { activeSide: deps.activeSide }),
+      ...(deps.withSideWriter === undefined ? {} : { withSideWriter: deps.withSideWriter }),
+      ...(deps.lastSideAssistantText === undefined ? {} : { lastSideAssistantText: deps.lastSideAssistantText }),
+      ...(deps.sidechatControl === undefined ? {} : { sidechatControl: deps.sidechatControl }),
       ...(deps.selectSubagentModel === undefined ? {} : { selectSubagentModel: deps.selectSubagentModel }),
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
       get sessionArchiveAction() { return deps.sessionArchiveAction?.() },

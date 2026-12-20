@@ -105,6 +105,7 @@ import { registerTerminalsCommand } from './tui/commands/terminals.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type { TerminalPort } from './runtime/terminal-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
+import { createSideCommands } from './tui/commands/side.ts'
 import type { ModelPresentation } from './app/command/model-presentation.ts'
 import type { WebAccessPresentation } from './app/command/web-access-presentation.ts'
 import type { AcpAccessPresentation } from './app/command/acp-access-presentation.ts'
@@ -327,6 +328,30 @@ export interface TuiCommandRunner {  ctx: Context
     readonly access: import('./domain/task/browser.ts').ViewerAccess
     readonly viewerGeneration: number
   } | undefined
+  /** The active fullscreen side conversation target, read live for Side-scoped
+   *  commands and writer fences. */
+  readonly activeSide?: () => {
+    readonly sideSessionId: string
+    readonly parentSessionId: string
+    readonly viewerGeneration: number
+  } | undefined
+  /** Side-scoped writer admission (validates the exact mounted generation). */
+  withSideWriter?<T>(
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+    task: () => Promise<T> | T,
+  ): Promise<T | undefined>
+  /** Latest completed side assistant reply (already folded in memory). */
+  lastSideAssistantText?: (
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+  ) => string | undefined
+  /** Side conversation command/event entrypoints. */
+  readonly sidechatControl?: {
+    openNewSide(): Promise<CommandResult>
+    openNewSideWithPrompt(prompt: string): Promise<CommandResult>
+    exitSideToMain(options?: { readonly restoreMainDraft?: boolean }): CommandResult
+    quoteSideToMain(): Promise<CommandResult>
+    toggleSide(): Promise<CommandResult>
+  }
   /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
   selectSubagentModel?(
     request: import('./runtime/subagent-port.ts').SubagentSelectModelRequest,
@@ -2308,6 +2333,10 @@ export function registerTuiCommands(
   modelCommands.registerYolo()
 
   modelCommands.registerPreset()
+
+  const sideCommands = createSideCommands({ runner, registerTuiCommand })
+  sideCommands.registerSide()
+  sideCommands.registerBack()
 
   sessionCommands.registerSearch()
 

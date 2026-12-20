@@ -84,6 +84,8 @@ export type AppKeybindingId =
   | 'app.session.new'
   | 'app.session.resume'
   | 'app.model.open'
+  // Companion conversations
+  | 'app.side.toggle'
   // Focused component: the user-questions flow (plan §3.3)
   | 'question.confirm'
   | 'question.cancel'

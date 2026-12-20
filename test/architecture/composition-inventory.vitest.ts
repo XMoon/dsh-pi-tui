@@ -23,6 +23,7 @@ const SINGLE_OWNER_SITES: ReadonlyArray<readonly [string, number, string]> = [
   // child — each owned by its presentation module.
   ['new TranscriptWindowController(', 1, 'src/app/surface/session-presentation.ts'],
   ['new TranscriptWindowController(', 1, 'src/app/surface/viewer-runtime.ts'],
+  ['new TranscriptWindowController(', 1, 'src/app/surface/side-surface-runtime.ts'],
 ]
 
 

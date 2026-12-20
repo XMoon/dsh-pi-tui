@@ -26,6 +26,21 @@ export interface ViewStatus {
          * persisted only). Display fact of the viewer identity block. */
         readonly activity?: 'running' | 'inactive'
       }
+    | {
+        readonly kind: 'side'
+        readonly id: string
+        readonly parentSessionId: string
+        readonly title?: string
+        readonly activity: 'idle' | 'running'
+        readonly mainActivity: 'idle' | 'running' | 'waiting'
+        readonly mainRunningElapsedMs?: number
+        readonly toggleKeyHint?: string
+        /** Side-local queued-input count (never the main session's). */
+        readonly queuedCount?: number
+        /** Side-local compaction facts (never the main session's). */
+        readonly compacting?: boolean
+        readonly applyingCompaction?: boolean
+      }
 }
 
 /** UI keyboard focus and screen state (plan §4.5). Distinct from Focus Mode. */

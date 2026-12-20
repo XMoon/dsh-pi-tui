@@ -1035,6 +1035,12 @@ export interface SurfaceRuntimeOptions {
     readonly mode: 'one-shot' | 'continuable'
     readonly access: import('../../domain/task/browser.ts').ViewerAccess
   } | undefined
+  /** The active side conversation, read live for footer model-click admission
+   *  (the Side is interactive while its archive state is current). */
+  readonly sideTarget?: () => {
+    readonly sessionId: string
+    readonly current: boolean
+  } | undefined
   /**
    * TSP-7 PR-E: the LATE-BOUND narrow Permission UI seam (TSP only). The
    * composition root assigns the real StatusRuntime owner AFTER
@@ -1766,6 +1772,25 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // keeps only the facts the child's own authority answers (the display
     // subject's todo list and its queued input).
     const isMain = subject.kind === 'main'
+    if (subject.kind === 'side') {
+      const running = subject.activity === 'running'
+      return deriveActivityStatus(
+        {
+          working: running,
+          compacting: subject.compacting === true,
+          applyingCompaction: subject.applyingCompaction === true,
+          approvalOpen: false,
+          questionOpen: false,
+        },
+        running || subject.compacting === true || subject.applyingCompaction === true,
+        {
+          queuedCount: subject.queuedCount ?? 0,
+          taskCount: 0,
+          childAgentCount: 0,
+          todoCount: childTodoCount ?? 0,
+        },
+      )
+    }
     return deriveActivityStatus(
       {
         working: isMain && tspActivityFacts.working === true,
@@ -1817,7 +1842,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     const subject = current.view.subject
     const next = deriveForSubject(
       subject,
-      subject.kind === 'subagent' ? current.activity.todoCount : undefined,
+      subject.kind === 'subagent' || subject.kind === 'side' ? current.activity.todoCount : undefined,
     )
     if (next === undefined) return
     if (plainSectionEqual(current.activity, next)) return
@@ -3466,8 +3491,11 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     footerModelAvailable: () => {
       if (options.openModelPicker === undefined || options.modelPickerAvailable?.() !== true) return false
       const viewing = options.viewerTarget?.()
-      return viewing === undefined
-        || (viewing.mode === 'continuable' && viewing.access === 'interactive-direct-child')
+      if (viewing !== undefined) {
+        return viewing.mode === 'continuable' && viewing.access === 'interactive-direct-child'
+      }
+      const side = options.sideTarget?.()
+      return side === undefined || side.current
     },
     onFooterTasksOpen: () => task.openTasksBrowser('full'),
     footerTasksAvailable: () => displaySeam().supportsTaskCenter,

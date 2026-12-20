@@ -1287,6 +1287,13 @@ export interface SubagentViewerTarget {
   readonly access?: ViewerAccess
 }
 
+/** The active side conversation identity carried by the TuiApp side surface. */
+export interface SideSurfaceTarget {
+  readonly parentSessionId: string
+  readonly sideSessionId: string
+  readonly title?: string
+}
+
 // The submit-gesture contract stays on this facade (TS5 §11.3 packaging
 // constraint): `resolveSubmitDelivery` in `app/submission/command-policy.ts`
 // exposes it through the PUBLIC declaration surface, and tsdown emits a
@@ -1520,6 +1527,10 @@ export interface TuiAppEventsBase {
    * cancel. Optional.
    */
   onSingleEscape?: () => boolean | void
+  /** The fullscreen subject bar's `‹ back` pointer entry. */
+  onViewerBack?: () => void
+  /** Toggle between the main conversation and the latest side conversation. */
+  onSideToggle?: () => void
   /**
    * Cycle the permission preset (the permission-cycle action, default:
    * Shift+Tab; read-only → workspace-write → danger-full-access). The host
@@ -3274,7 +3285,7 @@ const VIEWER_BACK_HIT = 'back'
 type FooterPressGesture = {
   readonly screen: TuiAltScreen
   readonly compositionRevision: number
-  readonly subjectKind: 'main' | 'subagent'
+  readonly subjectKind: 'main' | 'subagent' | 'side'
   readonly viewerGeneration?: number
   readonly id: FooterClickId
   readonly placement: string
@@ -3316,7 +3327,7 @@ type PaintedFooterHit = {
 type PaintedFooterProjection = {
   readonly screen: TuiAltScreen
   readonly revision: number
-  readonly subjectKind: 'main' | 'subagent'
+  readonly subjectKind: 'main' | 'subagent' | 'side'
   readonly columns: number
   readonly termRows: number
   readonly top: number
@@ -3329,7 +3340,7 @@ type PaintedFooterProjection = {
 /** PR3: one transient composition awaiting its paint commit. */
 type PendingFooterProjection = {
   readonly revision: number
-  readonly subjectKind: 'main' | 'subagent'
+  readonly subjectKind: 'main' | 'subagent' | 'side'
   readonly projection: FooterPaintProjection
 }
 
@@ -5276,12 +5287,16 @@ export class TuiApp {
    * notify line is not the only signal. The SUBJECT BAR itself reads the
    * committed StatusSnapshot, never this field. */
   private viewerMode: SubagentViewerTarget | undefined
+  /** The active side conversation surface (strictly exclusive with viewerMode). */
+  private sideMode: SideSurfaceTarget | undefined
   /** The MAIN session's real draft, preserved while the viewer covers the
    * editor bar (restored on exit). Never written by viewer editing. */
   private mainDraftBeforeViewer: string | undefined
   /** Per-child unsent drafts (`childSessionId → text`): isolated from the
    * main draft, retained across viewer open/close cycles. */
   private subagentDrafts = new Map<string, string>()
+  /** Per-side unsent drafts (`sideSessionId → text`). */
+  private sideDrafts = new Map<string, string>()
   /** Bumped on every viewer open / close / child switch. Async viewer-
    * bound work (follow-up sends) captures it at start and refuses to
    * touch the surface once it changed. */
@@ -5851,7 +5866,7 @@ export class TuiApp {
         this.submitInteractiveViewerDraft(target, serialized, gesture)
         return
       }
-      this.rememberInput(serialized)
+      if (this.sideMode === undefined) this.rememberInput(serialized)
       // Fresh user input supersedes any transient notice (a stale error
       // from the previous submission must not outlive the next one).
       this.clearNotify()
@@ -5920,6 +5935,12 @@ export class TuiApp {
         const draftSeat = this.seatEditor()
         this.subagentDrafts.set(
           viewer.childSessionId,
+          this.serializeSeatDraft(draftSeat.getExpandedText?.() ?? draftSeat.getText()),
+        )
+      } else if (this.sideMode !== undefined) {
+        const draftSeat = this.seatEditor()
+        this.sideDrafts.set(
+          this.sideMode.sideSessionId,
           this.serializeSeatDraft(draftSeat.getExpandedText?.() ?? draftSeat.getText()),
         )
       }
@@ -6060,6 +6081,7 @@ export class TuiApp {
             // recall entry (an ↑ in the parent would resend it).
             if (this.memoryRecall !== undefined
               && this.viewerMode === undefined
+              && this.sideMode === undefined
               && serializedDraftHasPayload(serialized)) {
               this.rememberInput(serialized)
             }
@@ -8263,6 +8285,12 @@ export class TuiApp {
 
   private handleInterruptAction(data: string): TuiInputListenerResult | undefined {
     this.clearExitConfirmation()
+    // A side conversation owns Esc while idle: single or repeated Esc is a
+    // no-op (never the parent's double-Esc rewind/cancel).
+    if (this.sideMode !== undefined && !this.isDisplayedSubjectBusy()) {
+      this.lastEscapeAt = undefined
+      return { consume: true }
+    }
     // The host may consume the first Esc (runner-owned modes like the
     // subagent viewer); otherwise it arms the double-Esc cancel. A
     // CONSUMED Esc is a fresh action: it disarms any pending window (a
@@ -8279,7 +8307,7 @@ export class TuiApp {
     // shell-mode exit below and a replacement editor's own Esc state
     // machine (a busy Esc must stop the agent, never vanish into a
     // plugin's modal handling).
-    if (this.busy) {
+    if (this.isDisplayedSubjectBusy()) {
       this.lastEscapeAt = undefined
       this.events.onCancel?.()
       return { consume: true }
@@ -8326,7 +8354,7 @@ export class TuiApp {
     // Host-owned priority over EVERY physical Escape seam (shell-mode exit,
     // replacement-editor Esc). A remapped interrupt intentionally bypasses
     // this semantic core, just like its other physical-key distinctions.
-    if (includeInterrupt && this.busy) {
+    if (includeInterrupt && this.isDisplayedSubjectBusy()) {
       this.lastEscapeAt = undefined
       this.events.onCancel?.()
       return { consume: true }
@@ -8387,6 +8415,9 @@ export class TuiApp {
    * takes precedence over cancel/exit. Idle retains clear-then-confirm;
    * working/unknown draft clears never arm an exit. */
   private handleExitRequest(trigger: ExitConfirmationTrigger, activity?: ExitSessionActivity): void {
+    const displayedActivity: ExitSessionActivity = this.sideMode !== undefined
+      ? (this.isDisplayedSubjectBusy() ? 'working' : 'idle')
+      : (activity ?? 'idle')
     // Only the current keyboard-owning editor can clear its draft. A leased
     // Job workspace can route Host exit actions while the return editor is
     // paused; a held submission also cannot be edited. A shell-mode prefix
@@ -8397,7 +8428,7 @@ export class TuiApp {
       this.seatEditor().setText('')
       this.resetEditorMode()
       this.editorSeatHolder.notifyChanged()
-      if (activity === 'working' || activity === 'unknown') this.clearExitConfirmation()
+      if (displayedActivity === 'working' || displayedActivity === 'unknown') this.clearExitConfirmation()
       else this.armExitConfirmation(trigger)
       // The consumed key never reaches the focused editor's own repaint.
       this.requestRender()
@@ -8406,12 +8437,12 @@ export class TuiApp {
 
     // No editable draft: preserve the existing authoritative cancel/refusal
     // paths, including the cancel of an in-flight held submission.
-    if (activity === 'working') {
+    if (displayedActivity === 'working') {
       this.clearExitConfirmation()
       this.events.onCancel?.()
       return
     }
-    if (activity === 'unknown') {
+    if (displayedActivity === 'unknown') {
       this.clearExitConfirmation()
       this.notify("The current session's running state cannot be verified.", 'error')
       return
@@ -8484,6 +8515,7 @@ export class TuiApp {
         // not a parent recall input.
         if (this.memoryRecall !== undefined
           && this.viewerMode === undefined
+          && this.sideMode === undefined
           && serializedDraftHasPayload(serialized)) {
           this.rememberInput(serialized)
         }
@@ -8635,6 +8667,14 @@ export class TuiApp {
         this.events.onCyclePermission?.()
         return true
       },
+      sideToggle: () => {
+        if (this.activeQuestions !== undefined || this.approvals.isActive()
+          || this.activeSaveLocation !== undefined || this.overlayBroker.hasFocusedOverlay()) {
+          return true
+        }
+        this.events.onSideToggle?.()
+        return true
+      },
       openExternalEditor: () => {
         // External editor. An owned workflow routed through the host's
         // runOwned (diag attached by the runner): a spawn failure lands in
@@ -8698,7 +8738,15 @@ export class TuiApp {
         // remainder; a guard no-op stays host-owned). The continuable
         // subagent viewer keeps its OWN live editor — the chord is a
         // no-op there (never the child draft, never the parent draft).
-        if (this.historySearchRead === undefined || this.viewerMode !== undefined) return true
+        if (this.historySearchRead === undefined) return true
+        if (this.viewerMode !== undefined) return true
+        if (this.sideMode !== undefined) {
+          const hint = this.keybindings.keyHint('app.side.toggle')
+          this.notify(hint === ''
+            ? 'Input history is unavailable in a side conversation — return to the main conversation first.'
+            : `Input history is unavailable in a side conversation — press ${hint} to return to the main conversation.`, 'info')
+          return true
+        }
         this.openHistorySearch()
         return true
       },
@@ -8742,7 +8790,7 @@ export class TuiApp {
         : isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access)) ? 'continuable' : 'readonly',
       searchActive: this.searchOverlay !== undefined,
       overlayActive: keyboardOwner,
-      agentRunning: this.busy,
+      agentRunning: this.isDisplayedSubjectBusy(),
       editorEmpty: () => this.seatEditor().getText().trim() === '',
       // LAZY like editorEmpty: the VISIBLE seat editor's input mode decides
       // (a plugin editor is prompt semantics — see seatInputMode).
@@ -9154,8 +9202,15 @@ export class TuiApp {
   /** Capture the source row and accepted display order at the submit gesture. */
   captureLocalShellPlacement(): UserShellPresentationPlacement {
     const acceptedOrder = ++this.localShellAcceptedOrder
+    const sideSessionId = this.sideMode?.sideSessionId
     if (this.transcriptWindow?.mode === 'history' || this.transcriptWindow?.hasNewer === true) {
-      return { anchor: undefined, turn: undefined, target: 'deferred-to-latest', acceptedOrder }
+      return {
+        anchor: undefined,
+        turn: undefined,
+        target: 'deferred-to-latest',
+        acceptedOrder,
+        ...(sideSessionId === undefined ? {} : { sideSessionId }),
+      }
     }
     let anchor: TranscriptMessage | undefined
     for (let index = this.messages.length - 1; index >= 0; index -= 1) {
@@ -9164,12 +9219,21 @@ export class TuiApp {
       anchor = candidate
       break
     }
-    if (anchor === undefined) return { anchor: undefined, turn: undefined, target: 'beginning', acceptedOrder }
+    if (anchor === undefined) {
+      return {
+        anchor: undefined,
+        turn: undefined,
+        target: 'beginning',
+        acceptedOrder,
+        ...(sideSessionId === undefined ? {} : { sideSessionId }),
+      }
+    }
     return {
       anchor,
       turn: 'turn' in anchor ? anchor.turn : undefined,
       target: 'anchored',
       acceptedOrder,
+      ...(sideSessionId === undefined ? {} : { sideSessionId }),
     }
   }
 
@@ -11661,7 +11725,7 @@ export class TuiApp {
   }
 
   private localShellEntryInCurrentWindow(entry: LocalShellEntry): boolean {
-    if (this.viewerMode !== undefined || entry.placement.target === 'deferred-to-latest') return false
+    if (this.viewerMode !== undefined || this.sideMode !== undefined || entry.placement.target === 'deferred-to-latest') return false
     if (entry.placement.target === 'beginning') return this.transcriptWindow?.hasOlder !== true
     if (entry.placement.anchor !== undefined && this.messages.includes(entry.placement.anchor)) return true
     return entry.placement.turn !== undefined
@@ -13019,7 +13083,7 @@ export class TuiApp {
 
   /** Interleave Client-local cards only after canonical Work/Focus projection. */
   private interleaveLocalShellCards(blocks: TranscriptRenderBlock[]): void {
-    if (this.viewerMode !== undefined) return
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return
     const entries = [...this.localMessages].sort((left, right) => left.acceptedOrder - right.acceptedOrder)
     const latestSource = (): TranscriptMessage | undefined => {
       for (let index = this.messages.length - 1; index >= 0; index -= 1) {
@@ -15815,6 +15879,19 @@ export class TuiApp {
       }
       return
     }
+    if (subject.kind === 'side') {
+      const compacting = subject.compacting === true || subject.applyingCompaction === true
+      this.working.setMessage('Working...')
+      this.working.setSuffixAnimation(compacting ? { frames: COMPACTION_PROGRESS_FRAMES } : undefined)
+      if (subject.activity === 'running' || compacting) {
+        this.working.start()
+      } else {
+        this.working.stop()
+        this.working.setText('')
+        this.requestRender()
+      }
+      return
+    }
     this.working.setMessage(this.effectiveWorkingMessage())
     if (this.compactionPhase === 'idle') {
       this.working.setSuffixAnimation(undefined)
@@ -15837,7 +15914,28 @@ export class TuiApp {
   private displaySubjectRunning(): boolean {
     const subject = this.statusStore.snapshot().view.subject
     if (subject.kind === 'subagent') return subject.activity === 'running'
+    if (subject.kind === 'side') return subject.activity === 'running'
     return this.workingActive
+  }
+
+  /** Whether the CURRENTLY DISPLAYED subject is itself busy. In a side
+   *  conversation the hidden main session's busy state is never consulted. */
+  private isDisplayedSubjectBusy(): boolean {
+    return this.sideMode !== undefined
+      ? (this.displaySubjectRunning() || this.sideLocalShellRunning())
+      : this.busy
+  }
+
+  /** Whether a local shell card belonging to the displayed side is running.
+   *  Side local-shell cards are tagged by the user-shell owner from the active
+   *  subject; the main session's hidden cards never count here. */
+  private sideLocalShellRunning(): boolean {
+    if (this.sideMode === undefined) return false
+    return this.localMessages.some(entry =>
+      entry.message.kind === 'tool'
+      && isLocalShellCard(entry.message)
+      && entry.message.status === 'running'
+      && entry.placement.sideSessionId === this.sideMode?.sideSessionId)
   }
 
   /** Capture the rendered top and bottom transcript rows before replacing a
@@ -16466,13 +16564,16 @@ export class TuiApp {
       if (viewing === undefined
         || !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))
         || this.footerModelAvailable?.() !== true) return undefined
+    } else if (painted.subjectKind === 'side') {
+      if (hit.id !== 'model') return undefined
+      if (this.sideMode === undefined || this.footerModelAvailable?.() !== true) return undefined
     }
-    const subjectKind = painted.subjectKind === 'subagent' ? 'subagent' as const : 'main' as const
+    const subjectKind = painted.subjectKind
     return {
       screen: painted.screen,
       compositionRevision: painted.revision,
       subjectKind,
-      ...(subjectKind === 'subagent' ? { viewerGeneration: this.viewerGeneration } : {}),
+      ...(subjectKind === 'main' ? {} : { viewerGeneration: this.viewerGeneration }),
       id: hit.id,
       placement: hit.placement,
       row: hit.row,
@@ -16518,12 +16619,14 @@ export class TuiApp {
     if (current === undefined) return
     // The painted geometry is not a capability: re-read the live business
     // availability the original owner exposes.
-    if (pressed.subjectKind === 'subagent') {
+    if (pressed.subjectKind === 'subagent' || pressed.subjectKind === 'side') {
       if (pressed.id !== 'model') return
       if (this.viewerGeneration !== pressed.viewerGeneration) return
-      const viewing = this.viewerMode
-      if (viewing === undefined
-        || !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))) return
+      if (pressed.subjectKind === 'subagent') {
+        const viewing = this.viewerMode
+        if (viewing === undefined
+          || !isViewerAccessInteractive(resolveViewerAccess(viewing.mode, viewing.access))) return
+      } else if (this.sideMode === undefined) return
       if (this.footerModelOpen === undefined || this.footerModelAvailable?.() !== true) return
       this.footerModelOpen()
       return
@@ -16560,7 +16663,7 @@ export class TuiApp {
   ): { top: number; cells: number; subjectId: string; generation: number } | undefined {
     if (barHeight <= 0 || this.viewerSubjectBarNavigationCells <= 0) return undefined
     const subject = this.statusStore.snapshot().view.subject
-    if (subject.kind !== 'subagent') return undefined
+    if (subject.kind !== 'subagent' && subject.kind !== 'side') return undefined
     return {
       top: headerHeight,
       cells: this.viewerSubjectBarNavigationCells,
@@ -16682,7 +16785,7 @@ export class TuiApp {
   }
 
   private triggerActionCardAction(cardId: ActionCardId, action: ActionCardAction): void {
-    if (this.disposed || this.viewerMode !== undefined) return
+    if (this.disposed || this.viewerMode !== undefined || this.sideMode !== undefined) return
     const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
     if (entry === undefined || entry.viewModel.inFlight) return
     switch (action.kind) {
@@ -18016,11 +18119,12 @@ export class TuiApp {
       if (pressedBack.ownerId !== viewerBackOwnerId(viewerBack)) return
       if (this.viewerGeneration !== viewerBack.generation) return
       const subject = this.statusStore.snapshot().view.subject
-      if (subject.kind !== 'subagent' || subject.id !== viewerBack.subjectId) return
+      if ((subject.kind !== 'subagent' && subject.kind !== 'side') || subject.id !== viewerBack.subjectId) return
       if (x >= viewerBack.cells || x >= this.viewerSubjectBarNavigationCells) return
       if (this.searchOverlayCoversCell(x, y)) return
       this.lastEscapeAt = undefined
-      this.events.onSingleEscape?.()
+      if (this.events.onViewerBack !== undefined) this.events.onViewerBack()
+      else this.events.onSingleEscape?.()
       return
     }
     // The dock strip (the todo summary row) sits directly above the panel:
@@ -18785,7 +18889,7 @@ export class TuiApp {
    * wins; the plan hint shows only for the MAIN subject's EMPTY prompt-mode
    * draft. Presentation-only — the hint is never part of the draft text. */
   private refreshComposerPlaceholder(): void {
-    if (this.viewerMode !== undefined) return
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return
     const hint = this.planHint
     if (hint === undefined) {
       this.clearViewerPlaceholder()
@@ -18898,6 +19002,13 @@ export class TuiApp {
     this.clearExitConfirmation()
     if (!this.draftWriteAdmitted()) return
     this.invalidateDraftPreviewCaches()
+    if (this.sideMode !== undefined) {
+      this.sideDrafts.set(this.sideMode.sideSessionId, text)
+      this.setSeatSerializedInput(text)
+      this.editorSeatHolder.notifyChanged()
+      this.requestRender()
+      return
+    }
     const target = this.viewerMode
     if (target !== undefined && isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
       this.subagentDrafts.set(target.childSessionId, text)
@@ -19058,6 +19169,14 @@ export class TuiApp {
     this.clearExitConfirmation()
     if (!this.draftWriteAdmitted()) return
     this.invalidateDraftPreviewCaches()
+    if (this.sideMode !== undefined) {
+      const editor = this.seatEditor()
+      if (editor.insertTextAtCursor !== undefined) editor.insertTextAtCursor(text)
+      else editor.setText(editor.getText() + text)
+      this.editorSeatHolder.notifyChanged()
+      this.requestRender()
+      return
+    }
     const target = this.viewerMode
     if (target !== undefined && isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
       const editor = this.seatEditor()
@@ -19198,6 +19317,123 @@ export class TuiApp {
     this.syncExtensionState()
   }
 
+  /** Enter, switch or leave the fullscreen side conversation surface. The
+   *  side conversation is strictly exclusive with the subagent viewer and
+   *  shares the ONE parked main-draft slot with it. */
+  setSideMode(
+    mode: SideSurfaceTarget | undefined,
+    options?: { readonly restoreMainDraft?: boolean },
+  ): void {
+    this.invalidateDraftPreviewCaches()
+    this.clearExitConfirmation()
+    this.keybindings.cancelLeader()
+    if (mode === undefined) {
+      const leaving = this.sideMode
+      if (leaving === undefined) return
+      this.parkSideDraft(leaving.sideSessionId)
+      this.sideMode = undefined
+      this.clearActionCardSubjectState(true)
+      this.viewerGeneration += 1
+      const seat = this.seatEditor()
+      seat.borderColor = this.editorBorder
+      this.clearViewerPlaceholder()
+      this.refreshComposerPlaceholder()
+      if (options?.restoreMainDraft !== false) {
+        this.setSeatSerializedInput(this.mainDraftBeforeViewer ?? '')
+      } else {
+        this.setSeatSerializedInput('')
+      }
+      // The parked main draft belongs to the parent session that was left;
+      // never carry it into a replacement session's composer.
+      this.mainDraftBeforeViewer = undefined
+      seat.invalidate()
+      this.editorSeatHolder.notifyChanged()
+      this.renderHeader()
+      this.requestRender()
+      this.syncExtensionState()
+      return
+    }
+    const previous = this.sideMode
+    if (previous !== undefined) {
+      this.parkSideDraft(previous.sideSessionId)
+    } else {
+      this.mainDraftBeforeViewer = this.expandedSeatWireDraft()
+      this.pendingTailRows = []
+    }
+    this.sideMode = mode
+    this.clearActionCardSubjectState(true)
+    this.viewerGeneration += 1
+    this.rebuildMessages()
+    const seat = this.seatEditor()
+    seat.borderColor = color.accent
+    const hint = this.keybindings.keyHint('app.side.toggle')
+    this.setViewerPlaceholder(hint === ''
+      ? 'Message side conversation… — Enter send · /back returns to main'
+      : `Message side conversation… — Enter send · ${hint} back to main`)
+    this.setSeatSerializedInput(this.sideDrafts.get(mode.sideSessionId) ?? '')
+    seat.invalidate()
+    this.editorSeatHolder.notifyChanged()
+    this.renderHeader()
+    this.requestRender()
+    this.syncExtensionState()
+  }
+
+  /** Append text to the parked main draft without overwriting existing text. */
+  appendToMainDraft(text: string): void {
+    if (text === '') return
+    const current = this.mainDraftBeforeViewer ?? ''
+    this.mainDraftBeforeViewer = current === '' ? text : `${current}\n\n${text}`
+  }
+
+  /** Write one side's draft slot (and the visible composer while that side is
+   *  active). Used when a `/side <prompt>` first submission fails or settles
+   *  indeterminately. */
+  setSideDraft(sideSessionId: string, text: string): void {
+    this.sideDrafts.set(sideSessionId, text)
+    if (this.sideMode?.sideSessionId !== sideSessionId) return
+    this.setSeatSerializedInput(text)
+    this.resetEditorMode()
+    this.requestRender()
+    this.editorSeatHolder.notifyChanged()
+  }
+
+  /** Read one side's parked/visible draft (the visible Side composer is the
+   *  current authority while mounted). */
+  getSideDraft(sideSessionId: string): string {
+    return this.sideMode?.sideSessionId === sideSessionId
+      ? this.expandedSeatWireDraft()
+      : (this.sideDrafts.get(sideSessionId) ?? '')
+  }
+
+  /** Merge failed text into one side's draft without leaking it into Main. */
+  restoreSideDraft(sideSessionId: string, text: string): 'merged-verbatim' | 'merged' {
+    if (text === '') return 'merged-verbatim'
+    const current = this.getSideDraft(sideSessionId)
+    const merged = current === '' ? text : `${current}\n\n${text}`
+    this.sideDrafts.set(sideSessionId, merged)
+    if (this.sideMode?.sideSessionId === sideSessionId) {
+      this.setSeatSerializedInput(merged)
+      this.editorSeatHolder.notifyChanged()
+      this.requestRender()
+    }
+    return merged === text ? 'merged-verbatim' : 'merged'
+  }
+
+  private parkSideDraft(sideSessionId: string): void {
+    const visible = this.expandedSeatWireDraft()
+    const slotted = this.sideDrafts.get(sideSessionId)
+    if (visible === slotted) return
+    if (slotted === undefined || slotted === '') {
+      if (visible !== '') this.sideDrafts.set(sideSessionId, visible)
+      return
+    }
+    if (visible === '') return
+    this.sideDrafts.set(sideSessionId,
+      slotted.startsWith(`${visible}\n\n`)
+        ? slotted
+        : `${slotted}\n\n${visible}`)
+  }
+
   /** The viewer generation for stale-guards: async viewer-bound work
    * captures this value at start and must not touch the surface once it
    * changed (a viewer open/close/switch bumps it). */
@@ -19227,6 +19463,9 @@ export class TuiApp {
       previousSubject.kind !== nextSubject.kind
       || previousSubject.kind === 'subagent'
         && nextSubject.kind === 'subagent'
+        && previousSubject.id !== nextSubject.id
+      || previousSubject.kind === 'side'
+        && nextSubject.kind === 'side'
         && previousSubject.id !== nextSubject.id
     )) {
       this.clearRenderedViewSearch({ rebuild: false })
@@ -21484,7 +21723,7 @@ export class TuiApp {
     if (this.jobWorkspace !== undefined) return false
     if (this.workspaceLease !== undefined) return false
     if (this.taskQuick.focused) return false
-    if (this.viewerMode !== undefined) return false
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return false
     if (this.searchOverlay !== undefined) return false
     if (this.keybindings.leaderMachine()?.pending === true) return false
     return true
@@ -22822,7 +23061,7 @@ export class TuiApp {
   private ensureActionCardLookup(sessionId: string | undefined, proposal: ActionCardProposal): void {
     const port = this.actionCardPort
     if (port === undefined || sessionId === undefined) return
-    if (this.viewerMode !== undefined || this.actionCardView === undefined) return
+    if (this.viewerMode !== undefined || this.sideMode !== undefined || this.actionCardView === undefined) return
     if (proposal.action !== 'enable_official_plugin') return
     const rawName = proposal.details['name']
     if (typeof rawName !== 'string' || rawName.trim() === '') return
@@ -22840,7 +23079,7 @@ export class TuiApp {
         result = null
       }
       if (this.disposed || epoch !== this.actionCardEpoch || this.actionCardSessionOf() !== sessionId) return
-      if (this.viewerMode !== undefined) return
+      if (this.viewerMode !== undefined || this.sideMode !== undefined) return
       const current = this.actionCardLookupCache.get(sessionId)
       if (current === undefined || !current.has(cardId)) return
       current.set(cardId, result)
@@ -22879,13 +23118,13 @@ export class TuiApp {
       this.actionCardCatalogFor(sessionId, proposal),
       pending,
       error,
-      this.viewerMode !== undefined,
+      this.viewerMode !== undefined || this.sideMode !== undefined,
     )
   }
 
   private actionCardOverlayEntries(): readonly ActionCardOverlayEntry[] {
     const view = this.actionCardView
-    if (view === undefined || this.viewerMode !== undefined) return []
+    if (view === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return []
     const sessionId = this.actionCardSessionOf()
     const rows = Object.values(view.proposals).map(proposal => {
       this.ensureActionCardLookup(sessionId, proposal)
@@ -22901,7 +23140,7 @@ export class TuiApp {
   }
 
   private actionCardTailProposal(message: TranscriptMessage): ActionCardProposal | undefined {
-    if (this.actionCardView === undefined || this.viewerMode !== undefined) return undefined
+    if (this.actionCardView === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return undefined
     if (message.kind !== 'assistant' || message.interrupted === true) return undefined
     if (this.actionCardSessionId !== undefined && this.mainSessionIdText !== undefined
       && this.actionCardSessionId !== this.mainSessionIdText) return undefined
@@ -22984,7 +23223,7 @@ export class TuiApp {
     payload?: Record<string, string | number | boolean | null | readonly unknown[] | object>,
   ): Promise<{ readonly ok: boolean; readonly text?: string }> {
     if (this.disposed) return { ok: false, text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined) return { ok: false, text: 'Action Cards are available only in the main Session.' }
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return { ok: false, text: 'Action Cards are available only in the main Session.' }
     const port = this.actionCardPort
     const view = this.actionCardView
     const sessionId = this.actionCardSessionOf()
@@ -23079,7 +23318,7 @@ export class TuiApp {
 
   private retryActionCardLookup(cardId: ActionCardId): void {
     const sessionId = this.actionCardSessionOf()
-    if (sessionId === undefined || this.actionCardView === undefined || this.viewerMode !== undefined) return
+    if (sessionId === undefined || this.actionCardView === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return
     if (this.actionCardPending.get(sessionId)?.has(cardId) === true) return
     this.actionCardLookupCache.get(sessionId)?.delete(cardId)
     this.actionCardError.get(sessionId)?.delete(cardId)
@@ -23149,7 +23388,7 @@ export class TuiApp {
 
   openActionCardOverlay(initial: ActionCardOverlayInitial = { view: 'cards' }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
     if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined) {
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) {
       return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
     }
     if (this.actionCardOverlayComponent !== undefined) this.closeActionCardOverlay()
@@ -23498,7 +23737,7 @@ export class TuiApp {
     readonly cardId?: string
   }): Promise<{ readonly kind: 'success'; readonly text?: string } | { readonly kind: 'error'; readonly text: string }> {
     if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined) {
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) {
       return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
     }
     const resolved = this.resolveActionCardCommandTarget(command.cardId)
@@ -26295,6 +26534,27 @@ export class TuiApp {
    * footer). Its `todoCount` is the DISPLAY SUBJECT's list length, so the
    * display-subject commit carries it in the SAME store patch (M3-5 PR1). */
   private activityStatus(): ActivityStatus {
+    const subject = this.statusStore.snapshot().view.subject
+    if (subject.kind === 'side') {
+      const compacting = subject.compacting === true
+      const applyingCompaction = subject.applyingCompaction === true
+      return deriveActivityStatus(
+        {
+          working: subject.activity === 'running',
+          compacting,
+          applyingCompaction,
+          approvalOpen: this.approvals.isActive(),
+          questionOpen: this.activeQuestions !== undefined,
+        },
+        subject.activity === 'running' || compacting || applyingCompaction,
+        {
+          queuedCount: this.queueItems.length,
+          taskCount: 0,
+          childAgentCount: 0,
+          todoCount: this.displayTodos().length,
+        },
+      )
+    }
     return deriveActivityStatus(
       {
         working: this.workingActive,
@@ -26435,7 +26695,7 @@ export class TuiApp {
     // display subject is published ADDITIVELY beside it.
     host.updateSession({
       planMode: this.planMode,
-      viewerMode: this.viewerMode !== undefined,
+      viewerMode: this.viewerMode !== undefined || this.sideMode !== undefined,
       // The BUSY flag is the machine fact the runner pushes (setBusy), NOT
       // the working-row indicator (which compaction also drives): the
       // extension snapshot must report the same busy truth the runner
@@ -26497,7 +26757,7 @@ export class TuiApp {
     const snapshot = this.statusStore.snapshot()
     const subject = snapshot.view.subject
     const presentation = this.displaySubjectPresentation
-    const childTitle = subject.kind === 'subagent'
+    const childTitle = (subject.kind === 'subagent' || subject.kind === 'side')
       && presentation !== undefined
       && presentation.sessionId === subject.id
       && presentation.title !== ''
@@ -26506,6 +26766,7 @@ export class TuiApp {
     const line = renderViewerSubjectBarLine({
       snapshot,
       ...childTitle === undefined ? {} : { childTitle },
+      ...subject.kind === 'side' ? { toggleKeyHint: this.keybindings.keyHint('app.side.toggle') } : {},
       width: Math.max(1, this.terminal.columns),
     })
     // The navigation hit cells come from the SAME formatting pass as the text
@@ -26892,6 +27153,13 @@ export class TuiApp {
     // through its own private path.
     if (!this.draftWriteAdmitted()) return
     this.invalidateDraftPreviewCaches()
+    if (this.sideMode !== undefined) {
+      this.sideDrafts.set(this.sideMode.sideSessionId, text)
+      this.setSeatSerializedInput(text)
+      this.editorSeatHolder.notifyChanged()
+      this.requestRender()
+      return
+    }
     const target = this.viewerMode
     if (target !== undefined && isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
       this.subagentDrafts.set(target.childSessionId, text)
@@ -27057,12 +27325,13 @@ export class TuiApp {
     // editor, `getDraft()` is the CHILD's draft and the main draft is the
     // parked slot this same owner keeps; the archive posture must not mistake
     // an empty child draft for an empty main A.
-    return this.viewerMode === undefined
+    return this.viewerMode === undefined && this.sideMode === undefined
       ? this.expandedSeatWireDraft()
       : (this.mainDraftBeforeViewer ?? '')
   }
 
   getDraft(): string {
+    if (this.sideMode !== undefined) return this.expandedSeatWireDraft()
     const target = this.viewerMode
     if (target === undefined) return this.expandedSeatWireDraft()
     if (isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) {
@@ -27077,8 +27346,8 @@ export class TuiApp {
    *  of them equally. */
   getAllLiveDrafts(): readonly string[] {
     const visible = this.getDraft()
-    const main = this.viewerMode !== undefined ? (this.mainDraftBeforeViewer ?? '') : ''
-    const drafts = [visible, main, ...this.subagentDrafts.values()]
+    const main = this.viewerMode !== undefined || this.sideMode !== undefined ? (this.mainDraftBeforeViewer ?? '') : ''
+    const drafts = [visible, main, ...this.subagentDrafts.values(), ...this.sideDrafts.values()]
     return drafts.filter(draft => draft !== '')
   }
 
@@ -27140,7 +27409,7 @@ export class TuiApp {
       // draft intact and does NOT fire a parent submit.
       return
     }
-    this.rememberInput(serialized)
+    if (this.sideMode === undefined) this.rememberInput(serialized)
     // The SCOPED bridge: reserve the submitted images BEFORE the clear (which
     // retires the seat's undo history) and release after the synchronous
     // submit dispatch. The business owner takes its own submission pin inside
@@ -27577,7 +27846,9 @@ export class TuiApp {
     // onChange converges the Store's undo leases for the removed image.
     if (editor.replaceTextUndoable === undefined) return
     editor.replaceTextUndoable(next, nextCursor)
-    if (this.viewerMode !== undefined
+    if (this.sideMode !== undefined) {
+      this.sideDrafts.set(this.sideMode.sideSessionId, this.expandedSeatWireDraft())
+    } else if (this.viewerMode !== undefined
       && isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) {
       this.subagentDrafts.set(this.viewerMode.childSessionId, this.expandedSeatWireDraft())
     }
@@ -27784,7 +28055,8 @@ export class TuiApp {
    * their existing semantics. */
   private currentFooterLayout(): FooterLayoutV1 {
     if (this.customFooterLayout !== undefined) return this.customFooterLayout
-    const viewing = this.statusStore.snapshot().view.subject.kind === 'subagent'
+    const subject = this.statusStore.snapshot().view.subject
+    const viewing = subject.kind === 'subagent' || subject.kind === 'side'
     return layoutForPreset(this.footerPreset, viewing)
   }
 
@@ -27800,7 +28072,7 @@ export class TuiApp {
     const leader = this.keybindings.leaderMachine()
     const instruction = resolveFooterInstruction({
       exitConfirmKeyLabel: this.exitConfirmTrigger?.label,
-      viewing: this.viewerMode !== undefined,
+      viewing: this.viewerMode !== undefined || this.sideMode !== undefined,
       leaderHint: leader !== undefined && leader.pending ? this.leaderHint(leader) : undefined,
     })
     if (this.commandRows !== undefined) {
@@ -27837,9 +28109,7 @@ export class TuiApp {
    *  actually changes, so an unrelated repaint does not invalidate a click
    *  that began on the same painted footer. */
   private commitFooterPendingProjection(projection: FooterPaintProjection): void {
-    const subjectKind: 'main' | 'subagent' = this.statusStore.snapshot().view.subject.kind === 'subagent'
-      ? 'subagent'
-      : 'main'
+    const subjectKind = this.statusStore.snapshot().view.subject.kind
     const key = `${subjectKind}\u0000${projection.text}\u0000${
       projection.hits.map(hit => `${hit.id}:${hit.placement}:${hit.row}:${hit.startCol}:${hit.endCol}`).join('|')}`
     if (key !== this.footerProjectionKey) {

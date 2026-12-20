@@ -66,6 +66,21 @@ import { SessionScopeSupersededError, type LiveSessionScope } from '../session/s
 import type { SessionSubject } from '../session/subject.ts'
 import { deliverBusy, executeHostCommandSubmission, pullBackQueue, steer, type PendingQueueRecall, type PromptAttemptHooks, type PromptSubmission, type PromptViewAck, type SteerSubmissionAgent, type SteerSubmissionDeps } from '../submission/runtime.ts'
 
+type SubmissionSideTarget = {
+  readonly sideSessionId: string
+  readonly parentSessionId: string
+  readonly viewerGeneration: number
+}
+
+function isSubmissionSideTarget(value: unknown): value is SubmissionSideTarget {
+  return typeof value === 'object' && value !== null
+    && typeof (value as { readonly sideSessionId?: unknown }).sideSessionId === 'string'
+    && typeof (value as { readonly parentSessionId?: unknown }).parentSessionId === 'string'
+    && typeof (value as { readonly viewerGeneration?: unknown }).viewerGeneration === 'number'
+}
+
+type DraftOrigin = SessionSubject | SubmissionSideTarget
+
 /** The minimal exact-Agent surface the submission path reads. */
 export interface SubmissionAgentLike {
   readonly status: string
@@ -224,6 +239,21 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   }
   /** The subagent viewer guard. */
   readonly viewer: { isViewing(): boolean }
+  /** The active fullscreen side-conversation surface (mutually exclusive with
+   *  viewer). Its methods are the side write fence and draft target. */
+  readonly sideSurface?: {
+    activeSideRef(): SubmissionSideTarget | undefined
+    isRefCurrent(ref: SubmissionSideTarget): boolean
+    captureLiveScope(): LiveSessionScope | undefined
+    isScopeCurrent(scope: LiveSessionScope): boolean
+    withSideWriter<T>(ref: SubmissionSideTarget, task: () => Promise<T> | T): Promise<T>
+    withScopeWriter<T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T>
+    read(): { readonly activity: 'idle' | 'running' } | undefined
+    captureOwnerToken(): object | undefined
+    isOwnerTokenCurrent(token: unknown): boolean
+    restoreDraft(ref: SubmissionSideTarget, text: string): 'merged-verbatim' | 'merged'
+    setDraft(ref: SubmissionSideTarget, text: string): void
+  }
   /** The client command-bridge read surface. */
   readonly extensions: SubmissionExtensionsDeps
   /** The client artifact-save owner. */
@@ -306,6 +336,7 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
    * one preparation authority per transport (never a Direct UserMessage into
    * the Remote serializer). */
   readonly prepareTransport?: (text: string, requestId: string) => Promise<unknown>
+  readonly prepareSideTransport?: (sideSessionId: string, text: string, requestId: string) => Promise<unknown>
   /** The owner-resolved per-Agent prompt admission window. */
   readonly direct: {
     withPromptAdmission<T>(agent: ExactAgent, hasImages: boolean, task: () => Promise<T>): Promise<T>
@@ -538,13 +569,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
      *  stricter identity check: the originating policy already took that
      *  verdict at enqueue/retirement (a stale restore a dropping renderer
      *  refuses never reaches the queue). */
-    readonly subject: SessionSubject | undefined
+    readonly subject: DraftOrigin | undefined
   }> = []
   /** R6-1B: the one policy read shared by the enqueue, the retirement filter
    *  and the replay: a replaced owner's draft is dropped ONLY on a renderer
    *  that drops stale drafts at the switch. */
-  const deferredRestoreRetained = (subject: SessionSubject | undefined): boolean =>
-    subject === undefined || deps.retainsStaleDraftRestore || !deps.ownerWasReplaced(subject)
+  const deferredRestoreRetained = (subject: DraftOrigin | undefined): boolean =>
+    subject === undefined || isSubmissionSideTarget(subject) || deps.retainsStaleDraftRestore || !deps.ownerWasReplaced(subject)
   const flushDeferredDraftRestores = (): void => {
     if (deferredDraftRestores.length === 0 || composerHoldActive()) return
     // R5-1: the splice happens only for entries the renderer can actually
@@ -554,7 +585,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     if (deps.app().draftWriteAccepted?.() === false) return
     const pending = deferredDraftRestores.splice(0)
     for (const entry of pending) {
-      deps.app().setEditorText?.(mergeDraft(deps.app().getDraft(), entry.text))
+      if (isSubmissionSideTarget(entry.subject)) deps.sideSurface?.restoreDraft(entry.subject, entry.text)
+      else deps.app().setEditorText?.(mergeDraft(deps.app().getDraft(), entry.text))
     }
   }
   /** Restore one submission's draft. `ownerRequestId` names the attempt that
@@ -563,9 +595,19 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
   const restoreSubmissionDraft = (
     draft: string,
     ownerRequestId?: string,
-    originSubject?: SessionSubject,
+    originSubject?: DraftOrigin,
   ): void => {
     if (deps.signal.aborted) return
+    const side = isSubmissionSideTarget(originSubject)
+      ? originSubject
+      : composerHold?.phase === 'sending' ? composerHold.side : undefined
+    const restoreDraft = (value: string): void => {
+      if (side !== undefined) {
+        deps.sideSurface?.restoreDraft(side, value)
+        return
+      }
+      deps.app().setEditorText(mergeDraft(deps.app().getDraft(), value))
+    }
     if (composerHold !== undefined && composerHold.phase === 'sending') {
       const own = ownerRequestId !== undefined && composerHold.submissionRequestId === ownerRequestId
       if (own) {
@@ -582,7 +624,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       }
       if (composerHold.submissionRequestId === undefined
         && composerHold.text === draft
-        && (composerHold.subject === undefined || deps.captureMatches(composerHold.subject))) {
+        && (composerHold.side !== undefined
+          ? deps.sideSurface?.isRefCurrent(composerHold.side) === true
+          : (composerHold.subject === undefined || deps.captureMatches(composerHold.subject)))) {
         return
       }
       // ANOTHER attempt owns the editor: never mutate it (its renderer would
@@ -597,7 +641,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       deferredDraftRestores.push({ text: draft, subject: originSubject })
       return
     }
-    deps.app().setEditorText(mergeDraft(deps.app().getDraft(), draft))
+    restoreDraft(draft)
   }
 
   // ── Local submit acknowledgement + latency timeline (app/submission/ack.ts /
@@ -629,9 +673,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
    */
   
   const acceptLocalSubmitAck = (): number => {
-    const detail: SubmitPendingDetail = deps.liveAgent()?.status === 'running' ? 'queued' : 'submit'
+    const side = deps.sideSurface?.activeSideRef()
+    const running = side !== undefined
+      ? deps.sideSurface?.read()?.activity === 'running'
+      : deps.liveAgent()?.status === 'running'
+    const detail: SubmitPendingDetail = running ? 'queued' : 'submit'
     const token = acceptSubmitAck(localSubmitAck, { detail, now: Date.now() })
-    submitLatencyTracker.accept(deps.liveAgent()?.session.id)
+    submitLatencyTracker.accept(side?.sideSessionId ?? deps.liveAgent()?.session.id)
     deps.app().setSubmitPending(detail)
     return token
    }
@@ -798,14 +846,15 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
 
   const restoreStaleDraft = (
     value: string,
-    capturedSubject: SessionSubject | undefined,
+    capturedSubject: DraftOrigin | undefined,
     ownerRequestId?: string,
   ): 'merged-verbatim' | 'merged' | 'dropped' => {
+    const side = isSubmissionSideTarget(capturedSubject) ? capturedSubject : undefined
     // RFL014 (reopened): the stale-subject suppression is decided FIRST. A
     // restore captured for a REPLACED owner never reaches the successor's
     // composer, not even through the foreign-hold deferral — the queue entry
     // keeps the CAPTURED subject (never the receiver's current owner).
-    if (!deps.retainsStaleDraftRestore && deps.ownerWasReplaced(capturedSubject)) {
+    if (side === undefined && !deps.retainsStaleDraftRestore && deps.ownerWasReplaced(capturedSubject as SessionSubject | undefined)) {
       return 'dropped'
     }
     if (composerHold !== undefined && composerHold.phase === 'sending') {
@@ -825,7 +874,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       }
       if (composerHold.submissionRequestId === undefined
         && composerHold.text === value
-        && (composerHold.subject === undefined || deps.captureMatches(composerHold.subject))) {
+        && (composerHold.side !== undefined
+          ? deps.sideSurface?.isRefCurrent(composerHold.side) === true
+          : (composerHold.subject === undefined || deps.captureMatches(composerHold.subject)))) {
         return 'merged-verbatim'
       }
       // ANOTHER attempt owns the editor (RFL015: this includes the stale
@@ -842,6 +893,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     if (deps.app().draftWriteAccepted?.() === false) {
       deferredDraftRestores.push({ text: value, subject: capturedSubject })
       return mergedStaleOutcomeFor(value)
+    }
+    if (side !== undefined) {
+      return deps.sideSurface?.restoreDraft(side, value) ?? 'dropped'
     }
     const merged = mergeDraft(deps.app().getDraft(), value)
     deps.app().setEditorText(merged)
@@ -904,15 +958,21 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       handToLegacyCommand: () => void
     },
   ): void => {
+    const side = deps.sideSurface?.activeSideRef()
     // Admission identity is captured synchronously, before this gesture
     // waits behind an earlier submit. A later session must never inherit
     // an old submission merely because the FIFO turn became available.
     // RBS-2: if a Remote first-owner activation is already in flight (even if
     // commit C just published the owner and hydrate/catalog are still pending),
     // join THAT exact attempt synchronously and never take the live fast path.
-    let capturedActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
-    const submittedAgent = capturedActivation !== undefined ? undefined : deps.liveAgent()
-    const submittedSubject = deps.ownership.captureSubject()
+    let capturedActivation = side === undefined
+      ? deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
+      : undefined
+    const submittedAgent = side !== undefined || capturedActivation !== undefined ? undefined : deps.liveAgent()
+    const submittedSubject: DraftOrigin | undefined = side ?? deps.ownership.captureSubject()
+    const subjectStillCurrent = (): boolean => side !== undefined
+      ? deps.sideSurface?.isRefCurrent(side) === true
+      : submittedAgent === undefined || deps.captureMatches(submittedSubject as SessionSubject | undefined)
     let activatedScope: LiveSessionScope | undefined
     let activationSuperseded = false
     let submitTurnTransferred = false
@@ -986,8 +1046,11 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // session — before the FIFO turn and the asynchronous admission. A
     // deferred start prepares it after the session materializes, below.
     let feedbackPrepared = false
-    if (ordinaryPromptAtSubmit && submittedAgent !== undefined && !deps.isCleanedUp()) {
-      prepareSubmissionFeedback(submittedAgent.status === 'running', submitAckToken)
+    if (ordinaryPromptAtSubmit && (submittedAgent !== undefined || side !== undefined) && !deps.isCleanedUp()) {
+      const running = side !== undefined
+        ? deps.sideSurface?.read()?.activity === 'running'
+        : submittedAgent!.status === 'running'
+      prepareSubmissionFeedback(running, submitAckToken)
       feedbackPrepared = true
     }
     // The CLIENT-LOCAL eligibility of the submitted line, captured with the
@@ -1123,7 +1186,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           // RBS-2: bind/start the ONE Remote first-owner activation SYNCHRONOUSLY
           // at reservation admission, before `await submitTurn.wait`, so a queued
           // no-owner submit cannot later adopt a different Workspace or Connection.
-          if (capturedActivation === undefined && submittedAgent === undefined && deps.session.activateFirstSession !== undefined) {
+          if (side === undefined && capturedActivation === undefined && submittedAgent === undefined && deps.session.activateFirstSession !== undefined) {
             capturedActivation = deps.session.activateFirstSession('input')
           }
           return () => {
@@ -1141,11 +1204,15 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       run: async () => {
         await submitTurn.wait
         if (deps.isCleanedUp()) return
+        if (side !== undefined) {
+          if (deps.sideSurface?.isRefCurrent(side) !== true) activationSuperseded = true
+        }
         // Resolve/create the Session through the deferred-start gate before
         // any write or command dispatch. The resolver still runs its exact
         // activation/ensureSession ordering; it carries no history identity.
         const resolveSession = async (): Promise<void> => {
-          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+          if (side !== undefined) return
+          if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject as SessionSubject | undefined)) {
             // The submitted Session A was replaced/cleared before this run
             // reached ensureSession: use the ORIGINAL stale restore/ack path,
             // never continue as a sessionless write under a successor.
@@ -1195,7 +1262,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // the no-agent early exit. A Session cleared in the resolve-return ->
         // continuation gap still takes the original stale restore/ack/hold
         // settlement instead of losing the text.
-        if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+        if (!subjectStillCurrent()) {
           activationSuperseded = true
         }
         if (activatedScope !== undefined && !deps.scope.isCurrent(activatedScope)) {
@@ -1227,7 +1294,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           activeHold?.reject()
           return
         }
-        if (submittedAgent !== undefined && !deps.captureMatches(submittedSubject)) {
+        if (side !== undefined
+          ? deps.sideSurface?.isRefCurrent(side) !== true
+          : submittedAgent !== undefined && !deps.captureMatches(submittedSubject as SessionSubject | undefined)) {
           // PR3-B §7.3 (round 10 F1): the controller's own async stale exit
           // takes the SAME two-fact policy as the submission runtime — the
           // captured subject's owner must have been genuinely REPLACED on a
@@ -1251,12 +1320,18 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // never target a session a switch already left behind (the async
       // admission below yields). ONE atomic scope capture: the same record
       // fences the write and admits it through `SessionRuntime.withWriter`.
-      const scope = activatedScope ?? deps.scope.captureLive()
+      const scope = activatedScope ?? (side !== undefined
+        ? deps.sideSurface?.captureLiveScope()
+        : deps.scope.captureLive())
       if (scope === undefined) throw new Error('a resolved live submission must carry a live session scope')
+      const scopeIsCurrent = (candidate: LiveSessionScope): boolean => side !== undefined
+        ? deps.sideSurface?.isRefCurrent(side) === true
+          && deps.sideSurface?.isScopeCurrent(candidate) === true
+        : deps.scope.isCurrent(candidate)
       // TOCTOU re-validation: the session must still be the exact one the
       // identity was captured from, or the submission is aborted for a
       // retry against the new session.
-      if (!deps.scope.isCurrent(scope)) {
+      if (!scopeIsCurrent(scope)) {
         // PR3-B §7.3 (round 10 F1): the scope-recheck stale exit takes the
         // SAME two-fact policy (the scope superseded because the OWNER was
         // replaced — the submission runtime's own `settleStaleSubmission`
@@ -1275,6 +1350,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             : 'the session changed while sending — the draft was cleared by the switch', 'error')
         return
       }
+      const sideAgent = side === undefined
+        ? undefined
+        : {
+            session: { id: side.sideSessionId, header: { cwd: undefined } },
+            status: deps.sideSurface?.read()?.activity === 'running' ? 'running' : 'idle',
+            options: {},
+          } as unknown as ExactAgent
       // From here on the CAPTURED agent is used — never the mutable
       // agentNow(): writing through a re-read closure variable could
       // target a session the identity check did not see (a switch
@@ -1286,7 +1368,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // instead of re-entering (the official command needs `/plan off`).
         const parsed = parseCommand(text)
         const toggled = parsed?.name === 'plan' && parsed.rawInput.trim() === ''
-          && deps.isPlanActive(agent) === true
+          && side === undefined && deps.isPlanActive(agent) === true
           ? '/plan off'
           : text
         // PR5 v2 §1C-7: the TUI-owned route is the classifier's
@@ -1328,13 +1410,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             return merged === value
           },
           restoreSubmissionDraft: (value, owner, subject) =>
-            restoreSubmissionDraft(value, owner, subject as SessionSubject | undefined),
+            restoreSubmissionDraft(value, owner, subject as DraftOrigin | undefined),
           consumeDraftAttachments: (value) => consumeDraftAttachments(value, deps.drafts.images, deps.drafts.files),
           pinDraftAttachments: (value) => pinDraftAttachments(value, deps.drafts.images, deps.drafts.files),
           settleLocalSubmission: () => settleLocalSubmission(),
           settleSubmitAck: (reason, options) => settleLocalSubmitAck(reason, options),
           notifySubmissionFailure: (error) => notifySubmissionFailure(error),
-          isScopeCurrent: (value) => deps.scope.isCurrent(value),
+          isScopeCurrent: (value) => scopeIsCurrent(value),
           refuseByTransitionFence: (value) => refuseByTransitionFence(
             value,
             () => deps.app().getDraft(),
@@ -1421,7 +1503,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                     && execution.result.kind === 'error'
                     && execution.result.text !== ''
                     && !deps.isCleanedUp()
-                    && deps.scope.isCurrent(scope)
+                    && scopeIsCurrent(scope)
                     && parsedAtSubmit !== undefined
                     && (TSP_B2A_RESULT_NOTICE_COMMANDS.has(parsedAtSubmit.name)
                       // UX PR2: the /keybindings conflicts degraded receipt is
@@ -1442,10 +1524,13 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
               // the caller-owned signal are re-checked before serialization,
               // after each staged file and immediately before dispatch, so a
               // replaced Session can never receive the command.
-              return deps.submissionRuntime.withWriter(scope, async () => {
+              const withTargetWriter = <T>(task: () => Promise<T> | T): Promise<T> => side === undefined
+                ? deps.submissionRuntime.withWriter(scope, task)
+                : deps.sideSurface!.withSideWriter(side, task)
+              return withTargetWriter(async () => {
                 const assertCurrent = (): void => {
                   commandSignal.throwIfAborted()
-                  if (!deps.scope.isCurrent(scope)) throw new SessionScopeSupersededError()
+                  if (!scopeIsCurrent(scope)) throw new SessionScopeSupersededError()
                 }
                 assertCurrent()
                 const attachments = hostAttachmentsDeclared
@@ -1484,7 +1569,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           readCommandDraftDisposition: (commandId) => deps.command.takeCommandDraftDisposition(commandId),
           shouldConsumeAdvertisedMiss,
           isIndeterminateSkillWrite: (error) => isIndeterminateSkillWrite(error),
-          startArtifactSave: (name) => deps.artifacts.start(name, agent),
+          startArtifactSave: (name) => deps.artifacts.start(name, sideAgent ?? agent),
           submitPrompt: (submission, options) => deps.submissionRuntime.submitPrompt(
             submission,
             {
@@ -1505,7 +1590,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 : {}),
             },
           ),
-          commandSessionId: () => agent.session.id,
+          commandSessionId: () => sideAgent?.session.id ?? agent.session.id,
           markTurnTransferred: () => { submitTurnTransferred = true },
           settleComposerHold: activeHold === undefined ? undefined : (outcome) => {
             if (outcome === 'unknown') activeHold.markUnknown()
@@ -1528,7 +1613,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           preparedCommandAttachments,
           // PR3-B §7.3 (F2): the subject pinned at the gesture's admission —
           // the fallback prompt's stale-restore discriminator.
-          staleSubject: submittedSubject,
+          ...(side === undefined ? {} : { side }),
+          staleSubject: side ?? submittedSubject,
         })
         return
       }
@@ -1733,17 +1819,30 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       handToLegacyCommand: () => void
     },
   ): void => {
+    const side = deps.sideSurface?.activeSideRef()
+    const sideAgent = side === undefined
+      ? undefined
+      : {
+          session: { id: side.sideSessionId },
+          status: deps.sideSurface?.read()?.activity === 'running' ? 'running' : 'idle',
+        } satisfies SteerSubmissionAgent
     // The submission runtime owns the gesture's pre-flight gate, FIFO turn,
     // deferred-start resolution, admission window and terminal ack/consume
     // settlement; the runner supplies the narrow TUI hooks.
     const steerDeps: SteerSubmissionDeps = {
       isDisposed: () => deps.isCleanedUp(),
       composerHeld: () => composerHoldActive(),
-      isViewing: () => deps.viewer.isViewing(),
-      currentAgent: () => deps.liveAgent() as unknown as SteerSubmissionAgent | undefined,
-      currentGeneration: () => deps.ownership.generation(),
-      captureOwnerToken: () => deps.ownership.captureSubject(),
-      isOwnerTokenCurrent: (token) => deps.captureMatches(token as SessionSubject | undefined),
+      isViewing: () => side === undefined && deps.viewer.isViewing(),
+      currentAgent: () => side !== undefined
+        ? (deps.sideSurface?.isRefCurrent(side) === true ? sideAgent : undefined)
+        : deps.liveAgent() as unknown as SteerSubmissionAgent | undefined,
+      currentGeneration: () => side !== undefined ? side.viewerGeneration : deps.ownership.generation(),
+      captureOwnerToken: () => side !== undefined
+        ? deps.sideSurface?.captureOwnerToken()
+        : deps.ownership.captureSubject(),
+      isOwnerTokenCurrent: (token) => side !== undefined
+        ? deps.sideSurface?.isOwnerTokenCurrent(token) === true
+        : deps.captureMatches(token as SessionSubject | undefined),
       readPendingInput: (sessionId) => deps.backend.pendingInputReader.snapshot(sessionId),
       draftHasAttachments: (value) => draftHasAttachments(value, deps.drafts.images, deps.drafts.files),
       draftHasImages: (value) => draftHasImages(value, deps.drafts.images),
@@ -1758,7 +1857,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
         // route through the same two-fact decision (see
         // `restoreStaleDraft` above). The owner id keeps a FOREIGN hold's
         // frozen document out of the restore.
-        restoreStaleDraft(value, capturedSubject as SessionSubject | undefined, ownerRequestId),
+        restoreStaleDraft(value, capturedSubject as DraftOrigin | undefined, ownerRequestId),
       notify: (message, kind) => {
         if (deps.isCleanedUp()) return
         deps.app().notify(message, kind)
@@ -1769,20 +1868,25 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       prepareSubmissionFeedback: ({ running, ackToken }) => prepareSubmissionFeedback(running, ackToken),
       takeSubmitTurn,
       pinDraftAttachments: (value) => pinDraftAttachments(value, deps.drafts.images, deps.drafts.files),
-      ensureSession: () => deps.session.ensureSession(),
-      ...(deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
-      ...(deps.session.capturePendingFirstActivation === undefined ? {} : { capturePendingFirstActivation: deps.session.capturePendingFirstActivation }),
-      isLiveScopeCurrent: (scope) => deps.scope.isCurrent(scope),
-      withPromptAdmission: (agent, hasImages, task) =>
-        deps.direct.withPromptAdmission(agent as unknown as ExactAgent, hasImages, task),
-      ...(deps.ackPromptView === undefined ? {} : { ackPromptView: deps.ackPromptView }),
-      prepareMessage: (value, requestId) => prepareMessage(value, requestId),
+      ensureSession: side !== undefined ? async () => {} : () => deps.session.ensureSession(),
+      ...(side !== undefined || deps.session.activateFirstSession === undefined ? {} : { activateFirstSession: deps.session.activateFirstSession }),
+      ...(side !== undefined || deps.session.capturePendingFirstActivation === undefined ? {} : { capturePendingFirstActivation: deps.session.capturePendingFirstActivation }),
+      ...(side !== undefined ? {} : { isLiveScopeCurrent: (scope: LiveSessionScope) => deps.scope.isCurrent(scope) }),
+      withPromptAdmission: side !== undefined
+        ? (_agent, _hasImages, task) => task()
+        : (agent, hasImages, task) => deps.direct.withPromptAdmission(agent as unknown as ExactAgent, hasImages, task),
+      ...(side !== undefined || deps.ackPromptView === undefined ? {} : { ackPromptView: deps.ackPromptView }),
+      prepareMessage: (value, requestId) => side !== undefined
+        ? deps.prepareSideTransport!(side.sideSessionId, value, requestId)
+        : prepareMessage(value, requestId),
       markDispatch: (sessionId) => submitLatencyTracker.mark(sessionId, 'dispatch'),
       restoreSubmissionDraft: (value, owner, subject) =>
-        restoreSubmissionDraft(value, owner, subject as SessionSubject | undefined),
+        restoreSubmissionDraft(value, owner, subject as DraftOrigin | undefined),
       notifySubmissionFailure: (error) => notifySubmissionFailure(error),
       consumeDraftAttachments: (value) => consumeDraftAttachments(value, deps.drafts.images, deps.drafts.files),
-      writerSection: withWriterSection,
+      writerSection: side !== undefined
+        ? (task) => deps.sideSurface!.withSideWriter(side, task)
+        : withWriterSection,
       pendingInputReader: deps.backend.pendingInputReader,
       writer: deps.backend.sessionWriter,
       diag: deps.diag,
@@ -1826,6 +1930,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     readonly id: string
     readonly text: string
     readonly subject: SessionSubject | undefined
+    readonly side: SubmissionSideTarget | undefined
     phase: 'sending' | 'settled'
     /** The gesture's submission request identity, bound by the dispatch the
      *  moment it is minted: the acceptance settles THIS renderer hold and
@@ -1866,6 +1971,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       id: `composer-${composerHoldSerial}-${randomUUID()}`,
       text,
       subject: deps.ownership.captureSubject(),
+      side: deps.sideSurface?.activeSideRef(),
       phase: 'sending',
       submissionRequestId: undefined,
     }
@@ -1888,7 +1994,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // hold opened before any subject existed (the deferred start's FIRST
     // prompt) belongs to the Session that same gesture created, so it is not
     // fenced by the adoption.
-    if (hold.subject === undefined || deps.captureMatches(hold.subject)) {
+    if (hold.side !== undefined
+      ? deps.sideSurface?.isRefCurrent(hold.side) === true
+      : hold.subject === undefined || deps.captureMatches(hold.subject)) {
       // Refresh the pending-input presentation from the acceptance authority
       // (the official snapshot / pending projection owns the optimistic echo).
       deps.surface.refreshPendingInput()
@@ -2001,6 +2109,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     // sites carry it into the write for the acceptance settlement.
     openedHold?: ComposerHold,
   ): void => {
+    const side = deps.sideSurface?.activeSideRef()
     // The routes that consume the draft through their OWN legacy contract
     // (the fork's clear, a command disposition, the shell flow) must first
     // retire a hold opened for this gesture: its lock would otherwise freeze
@@ -2135,6 +2244,35 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // asynchronous session creation: a later Host admission or settle must
       // never move the card to the transcript tail.
       const shellPlacement = deps.shell.capturePlacement()
+      if (side !== undefined) {
+        runOwned('user shell', async () => {
+          if (deps.sideSurface?.isRefCurrent(side) !== true) {
+            endShellWrite()
+            if (!lifetimeOwnsSurface()) return
+            deps.sideSurface?.restoreDraft(side, text)
+            settleLocalSubmitAck('user shell stale', { token: shellAckToken, terminal: true })
+            deps.app().notify('the side conversation changed before running the shell command — try again', 'error')
+            return
+          }
+          deps.shell.run(text, shellAckToken, endShellWrite, shellPlacement)
+        }, {
+          diag: deps.diag,
+          sessionId: () => side.sideSessionId,
+          onError: (error) => {
+            endShellWrite()
+            settleLocalSubmitAck('user shell failed', { token: shellAckToken, terminal: true })
+            deps.sideSurface?.restoreDraft(side, text)
+            notifySubmissionFailure(error)
+          },
+          onCancel: () => {
+            endShellWrite()
+            if (deps.isCleanedUp()) return
+            deps.sideSurface?.restoreDraft(side, text)
+            settleLocalSubmitAck('user shell cancelled', { token: shellAckToken, terminal: true })
+          },
+        })
+        return
+      }
       const shellActivation = deps.session.capturePendingFirstActivation?.({ joinedByInput: true })
         ?? (deps.liveAgent() === undefined ? deps.session.activateFirstSession?.('input') : undefined)
       // The exact live subject/scope accepted at THIS gesture. The
@@ -2390,9 +2528,16 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const needsBusyEnter = parsed === undefined
       || (parsed.name === 'skill' && (parsed.rawInput?.trim() ?? '') !== '')
       || !tuiLocalLine
+    const sideRunning = side !== undefined ? deps.sideSurface?.read()?.activity === 'running' : undefined
     const delivery: SubmitDelivery = request === 'explicit-queue'
       ? 'queue'
-      : resolveSubmitDelivery(parsed, deps.liveAgent()?.status === 'running', request, needsBusyEnter ? deps.tuiSettings?.get().busyEnter : undefined, tuiLocalLine)
+      : resolveSubmitDelivery(
+          parsed,
+          side !== undefined ? sideRunning === true : deps.liveAgent()?.status === 'running',
+          request,
+          needsBusyEnter ? deps.tuiSettings?.get().busyEnter : undefined,
+          tuiLocalLine,
+        )
     // NAMESPACE ORDER (DSH client command contribution parity):
     //   1. host command claim (the closed host catalog always wins);
     //   2. client command contribution (client-owned behavior);
@@ -2708,13 +2853,27 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // cannot mutate a hidden main or child queue. The submission runtime
       // owns the ordered removal + recalled-draft settlement; the runner
       // supplies the narrow queue/TUI hooks.
+      const side = deps.sideSurface?.activeSideRef()
+      const sideAgent = side === undefined ? undefined : { session: { id: side.sideSessionId } }
       pullBackQueue({
         isDisposed: () => deps.isCleanedUp(),
-        isViewing: () => deps.viewer.isViewing(),
-        currentAgent: () => deps.liveAgent(),
-        captureOwnerToken: () => deps.ownership.captureSubject(),
-        isOwnerTokenCurrent: (token) => deps.captureMatches(token as SessionSubject | undefined),
-        requireLiveScope: deps.scope.requireLive,
+        isViewing: () => side === undefined && deps.viewer.isViewing(),
+        currentAgent: () => side !== undefined
+          ? (deps.sideSurface?.isRefCurrent(side) === true ? sideAgent : undefined)
+          : deps.liveAgent(),
+        captureOwnerToken: () => side !== undefined
+          ? deps.sideSurface?.captureOwnerToken()
+          : deps.ownership.captureSubject(),
+        isOwnerTokenCurrent: (token) => side !== undefined
+          ? deps.sideSurface?.isOwnerTokenCurrent(token) === true
+          : deps.captureMatches(token as SessionSubject | undefined),
+        requireLiveScope: side !== undefined
+          ? () => {
+              const scope = deps.sideSurface?.captureLiveScope()
+              if (scope === undefined) throw new SessionScopeSupersededError()
+              return scope
+            }
+          : deps.scope.requireLive,
         readPullableQueue: (sessionId) => {
           const pending = deps.backend.pendingInputReader.snapshot(sessionId)
           if (pending === undefined) return undefined
@@ -2726,7 +2885,9 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             }))
         },
         isTransitionPending: () => deps.ownership.transitionPending(),
-        withWriter: (scope, task) => deps.submissionRuntime.withWriter(scope, task),
+        withWriter: (scope, task) => side !== undefined
+          ? deps.sideSurface!.withScopeWriter(scope, task)
+          : deps.submissionRuntime.withWriter(scope, task),
         updateQueue: (sessionId, messageId, operation) =>
           deps.backend.sessionWriter.updateQueue(sessionId, messageId, operation),
         deferQueueRecall: (recall) => deps.submissionRuntime.deferQueueRecall(recall),
@@ -2927,7 +3088,8 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
       // its subject did not exist when the attempt opened, so the new Session
       // is the one that gesture created.
       if (composerHold !== undefined && composerHold.phase === 'sending'
-        && composerHold.subject !== undefined && deps.ownerWasReplaced(composerHold.subject)) {
+        && ((composerHold.side !== undefined && deps.sideSurface?.isRefCurrent(composerHold.side) !== true)
+          || (composerHold.side === undefined && composerHold.subject !== undefined && deps.ownerWasReplaced(composerHold.subject)))) {
         retireComposerHold('disposed')
       }
     },

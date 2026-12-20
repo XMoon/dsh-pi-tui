@@ -19,7 +19,7 @@ export interface FooterCommandInputV1 {
     readonly focusedSeat: 'editor' | 'overlay' | 'editor-panel' | 'none'
   }
   readonly view: {
-    readonly subject: 'main' | 'subagent'
+    readonly subject: 'main' | 'subagent' | 'side'
   }
   readonly composition: StatusSnapshot['composition']
   readonly access: StatusSnapshot['access']
@@ -48,7 +48,7 @@ export function buildCommandInput(
       focusedSeat: snapshot.surface.focusedSeat,
     },
     view: {
-      subject: snapshot.view.subject.kind === 'subagent' ? 'subagent' : 'main',
+      subject: snapshot.view.subject.kind,
     },
     composition: snapshot.composition,
     access: snapshot.access,

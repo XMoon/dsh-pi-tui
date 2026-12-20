@@ -332,6 +332,14 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     configurable: false,
     availability: 'reserved',
   },
+  'app.side.toggle': {
+    id: 'app.side.toggle',
+    defaultKeys: ['alt+s'],
+    description: 'Toggle between the main conversation and the latest side conversation',
+    category: 'Session',
+    scope: 'global',
+    configurable: true,
+  },
 
   // ── Focused component: user-questions flow (plan §3.3) ────────────────
   'question.confirm': {

@@ -45,6 +45,8 @@ type ArtifactsCommandRunner = Pick<
   | 'requireLiveSessionScope'
   | 'sessionTransitionPending'
   | 'signal'
+  | 'activeSide'
+  | 'lastSideAssistantText'
 >
 
 export interface ArtifactsCommandDeps {
@@ -444,6 +446,19 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
       name: 'copy',
       description: 'Copy the last assistant message to the system clipboard (tmux-aware)',
       handler: async () => {
+        const activeSide = runner.activeSide?.()
+        if (activeSide !== undefined) {
+          const rawText = runner.lastSideAssistantText?.(activeSide)
+          if (rawText === undefined) return { kind: 'error', text: 'no assistant message yet' }
+          const text = stripActionCardFences(rawText)
+          if (text === '') return { kind: 'error', text: 'last assistant message has no text' }
+          const copied = await runner.copyToClipboard(text)
+          if (!copied) return { kind: 'error', text: 'failed to copy last assistant message' }
+          if (runner.activeSide?.()?.sideSessionId === activeSide.sideSessionId && !runner.signal.aborted) {
+            notifyOutcome('copied last assistant message')
+          }
+          return { kind: 'success', text: 'copied last assistant message' }
+        }
         const scope = await runner.requireLiveSessionScope()
         // The last assistant-message text comes from the exact owner the scope
         // pins (the facade throws on a stale scope, never a stale read).

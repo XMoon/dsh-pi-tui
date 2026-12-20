@@ -141,6 +141,7 @@ export const SESSION_NAVIGATION_COMMANDS = new Set([
  * reserved-name validation and the extension collision catalog only.
  */
 export const LOCAL_COMMANDS = new Set([
+  'side', 'back', 'main',
   'copy', 'display', 'exit', 'export', 'focus', 'footer', 'fork', 'attach', 'image', 'keybindings', 'kill', 'login', 'logout',
   'model', 'new', 'preset', 'plugins', 'quit', 'reload', 'rename', 'resume', 'rewind',
   'search', 'sessions', 'settings', 'skill', 'status', 'subagents', 'tasks',
