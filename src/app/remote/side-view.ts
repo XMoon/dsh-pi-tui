@@ -149,6 +149,7 @@ export function createRemoteSideViewSource<Event>(
         activity: sideActivity(current),
         cwd: options.sideCwd(sideId),
         revision: snapshot.revision,
+        hasMore: snapshot.hasMore,
       })
       const snapshot = hydrated(read, binding)
       let released = false
@@ -236,6 +237,7 @@ export function createRemoteSideViewSource<Event>(
       return {
         running: row.running,
         ...(row.origin === undefined ? {} : { origin: row.origin }),
+        ...(row.title === undefined ? {} : { title: row.title }),
       }
     },
     subscribeSessions(listener): () => void {

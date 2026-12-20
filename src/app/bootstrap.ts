@@ -684,6 +684,8 @@ export function applyRunnerWithRuntime(
         return {
           sessionId: side.id,
           current: workspaceArchiveRef?.archiveState(side.id) === 'current',
+          hasMore: side.hasMore,
+          ...(side.parentTitle === undefined ? {} : { parentTitle: side.parentTitle }),
         }
       },
       // TSP-7 PR-E: the LATE-BOUND narrow Permission UI seam (TSP only). A

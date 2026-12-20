@@ -209,7 +209,7 @@ import {
   type RoutedSessionEvent,
   type SurfaceEventRoutingSource,
 } from './event-routing.ts'
-import type { DisplayStatusFacts, SurfaceDisplaySeam, DisplayActivityFacts, DisplayWelcomeEligibility } from './display-seam.ts'
+import type { DisplayStatusFacts, SurfaceDisplaySeam, DisplayActivityFacts, DisplayWelcomeEligibility, TranscriptInheritedHistoryFacts } from './display-seam.ts'
 import { pituiDisplaySeam } from './display-seam-pitui.ts'
 import type { SurfaceExitChoiceSeam } from './exit-choice.ts'
 import type { ExitSessionActivity } from '../../domain/command/policy.ts'
@@ -1041,6 +1041,8 @@ export interface SurfaceRuntimeOptions {
   readonly sideTarget?: () => {
     readonly sessionId: string
     readonly current: boolean
+    readonly hasMore: boolean
+    readonly parentTitle?: string
   } | undefined
   /**
    * TSP-7 PR-E: the LATE-BOUND narrow Permission UI seam (TSP only). The
@@ -2618,7 +2620,24 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // The Welcome eligibility rides THIS selection: computed BEFORE the
     // commit, from the same instant as the subject/visual scoping.
     const welcomeEligibility = welcomeEligibilityFor(folder, groupedTurns.length)
-    displaySeam().setTranscript(projection.messages, activities, windowPresentation, streamingToolPreviews, (searchPresentation ?? searchBindingForRepaint)?.(), projectionTokenFor(folder), welcomeEligibility)
+    const side = options.sideTarget?.()
+    const isActiveSide = side !== undefined && routing().viewedChildId() === side.sessionId
+    let inheritedHistory: TranscriptInheritedHistoryFacts | undefined
+    if (isActiveSide && folder.hasInheritedBoundary()) {
+      const inheritedMessages = folder.inheritedMessages()
+      const inheritedCount = inheritedMessages.size
+      if (inheritedCount > 0 || side.hasMore) {
+        const firstOwnTurn = folder.firstOwnTurn()
+        inheritedHistory = {
+          inheritedMessages,
+          inheritedCount,
+          hasUnloadedOlder: side.hasMore,
+          ...(firstOwnTurn === undefined ? {} : { firstOwnTurn }),
+          ...(side.parentTitle === undefined ? {} : { parentTitle: side.parentTitle }),
+        }
+      }
+    }
+    displaySeam().setTranscript(projection.messages, activities, windowPresentation, streamingToolPreviews, (searchPresentation ?? searchBindingForRepaint)?.(), projectionTokenFor(folder), welcomeEligibility, inheritedHistory)
     if (target === undefined) return
     // setTranscript can SYNCHRONOUSLY run plugin/modal callbacks that hand the
     // session to another owner. The pre-commit derivation is then stale: clear
@@ -3113,12 +3132,17 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // new presentation to it directly — one rebuild, no re-window, no
     // remeasure. The bounds come from the CURRENT projected window, never
     // from the controller mode alone.
+    const expandedInherited = folder.isInheritedSearchMatch(match)
+      && mounted().revealInheritedHistoryForSearch()
     const snapshot = controller.snapshot()
-    const sameWindow = lastSearchFolder === folder
-      && searchBoundRevision === folder.searchRevision()
-      && snapshot.firstTurn !== undefined && snapshot.lastTurn !== undefined
+    const turnInCurrentWindow = snapshot.firstTurn !== undefined
+      && snapshot.lastTurn !== undefined
       && match.turn >= snapshot.firstTurn && match.turn <= snapshot.lastTurn
-    if (sameWindow) {
+    const canUseFastPath = !expandedInherited
+      && lastSearchFolder === folder
+      && searchBoundRevision === folder.searchRevision()
+      && turnInCurrentWindow
+    if (canUseFastPath) {
       const presentation = navigationSearchPresentation(match)
       searchProfiler.stage('search.presentation-commit')
       if (mounted().setTranscriptSearchPresentation(presentation)) searchProfiler.stage('search.rebuild')
@@ -3129,13 +3153,16 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       displaySeam().setSearchResult(navigationCurrent + 1, navigationTargets.length)
       return
     }
-    // Off-window: ONE fold snapshot (plan §19) — the anchored message window
+    // A match already inside the current window needs no history anchor — in
+    // particular an inherited match expanded above, or a first/reopened search
+    // whose bound revision is still stale, must keep the full latest window.
+    if (!turnInCurrentWindow) controller.anchorAt(match.turn)
+    // Anchored/off-window: ONE fold snapshot (plan §19) — the message window
     // and the activities come from the same folder call. Order is the
     // contract (plan §22): anchor the window FIRST, then repaint with the
     // presentation bound to THAT projection epoch (the target/weak-match
     // objects are in place before the single rebuild), and only THEN anchor
     // the exact rendered occurrence.
-    controller.anchorAt(match.turn)
     repaintTarget(
       folder,
       controller,
@@ -3158,8 +3185,23 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
 
   // Virtual history boundaries preserve the rendered overlap anchor;
   // paging changes only the presentation window, never the fold.
+  const pageOlderBlockedByInheritedFold = (folder: TranscriptFolder, controller: TranscriptWindowController): boolean => {
+    if (app?.isInheritedHistoryFoldedActive() !== true) return false
+    const firstOwnTurn = folder.firstOwnTurn()
+    if (firstOwnTurn === undefined) return true
+    const firstVisibleTurn = controller.snapshot().firstTurn
+    return firstVisibleTurn === undefined || firstVisibleTurn <= firstOwnTurn
+  }
+  const turnOlderBlockedByInheritedFold = (folder: TranscriptFolder, controller: TranscriptWindowController): boolean => {
+    if (app?.isInheritedHistoryFoldedActive() !== true) return false
+    const firstOwnTurn = folder.firstOwnTurn()
+    if (firstOwnTurn === undefined) return true
+    const lastVisibleTurn = controller.snapshot().lastTurn
+    return lastVisibleTurn === undefined || lastVisibleTurn <= firstOwnTurn
+  }
   const transcriptMoveOlder = (): boolean => {
     const controller = activeWindow()
+    if (pageOlderBlockedByInheritedFold(activeFolder(), controller)) return false
     // M3-4 PR2: a bounded reader window (Remote) may still have OFFICIAL
     // older history (`hasMore`). When the virtual window reaches its loaded
     // floor, ask the routing source's extension seam to load one official
@@ -3186,6 +3228,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     const live = mounted()
     if (!live.isFullscreen()) return false
     const controller = activeWindow()
+    if (turnOlderBlockedByInheritedFold(activeFolder(), controller)) return false
     if (!controller.turnOlder()) return false
     repaintTarget(activeFolder(), controller, activeStreamingToolPreviews(), searchBindingForRepaint)
     live.scrollToBottom({ disableFollow: true })

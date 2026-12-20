@@ -58,6 +58,8 @@ export interface AppActionHost {
   cyclePermission(): boolean
   /** Toggle between the main conversation and the latest side conversation. */
   sideToggle(): boolean
+  /** Toggle inherited history folding in the active side conversation. */
+  sideToggleInheritedHistory(): boolean
   /** Open the external editor with the current draft. */
   openExternalEditor(): boolean
   /** Paste media from the clipboard (false = no handler, fall through). */
@@ -137,6 +139,8 @@ export class AppActionDispatcher {
         return this.host.cyclePermission()
       case 'app.side.toggle':
         return this.host.sideToggle()
+      case 'app.side.toggleInheritedHistory':
+        return this.host.sideToggleInheritedHistory()
       case 'app.editor.external':
         return this.host.openExternalEditor()
       case 'app.clipboard.pasteMedia':

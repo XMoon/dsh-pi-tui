@@ -340,6 +340,14 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     scope: 'global',
     configurable: true,
   },
+  'app.side.toggleInheritedHistory': {
+    id: 'app.side.toggleInheritedHistory',
+    defaultKeys: ['alt+h'],
+    description: 'Toggle inherited history in the side conversation',
+    category: 'Session',
+    scope: 'global',
+    configurable: true,
+  },
 
   // ── Focused component: user-questions flow (plan §3.3) ────────────────
   'question.confirm': {

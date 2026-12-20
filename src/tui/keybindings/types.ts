@@ -86,6 +86,7 @@ export type AppKeybindingId =
   | 'app.model.open'
   // Companion conversations
   | 'app.side.toggle'
+  | 'app.side.toggleInheritedHistory'
   // Focused component: the user-questions flow (plan §3.3)
   | 'question.confirm'
   | 'question.cancel'

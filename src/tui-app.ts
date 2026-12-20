@@ -109,7 +109,6 @@ import {
   FocusLivePaddingComponent,
   Spacer,
   ThinkingCompactComponent,
-  TRANSCRIPT_RIGHT_GUTTER,
   TranscriptGutterComponent,
   UserBubbleComponent,
   transcriptContentWidth,
@@ -415,6 +414,7 @@ import { PendingContextComponent } from './tui/components/transcript/pending-con
 // existing row-type consumers source-compatible.
 import type { PendingContextRow, PendingInputPresentation, PendingTailRow, PendingUserRow, QueueItem } from './app/surface/pending-presentation.ts'
 export type { PendingInputPresentation, PendingPresentationInput, PendingPresentationRows, PendingContextRow, PendingTailRow, PendingUserRow, QueueItem } from './app/surface/pending-presentation.ts'
+import type { TranscriptInheritedHistoryFacts } from './app/surface/display-seam.ts'
 import { thinkingPreviewTail } from './tui/components/transcript/thinking-preview.ts'
 import { FocusTimingStore } from './tui/transcript/focus-timing.ts'
 import { WorkingIndicator, workingFramesFor } from './tui/components/working-indicator.ts'
@@ -1292,6 +1292,7 @@ export interface SideSurfaceTarget {
   readonly parentSessionId: string
   readonly sideSessionId: string
   readonly title?: string
+  readonly parentTitle?: string
 }
 
 // The submit-gesture contract stays on this facade (TS5 §11.3 packaging
@@ -2973,6 +2974,48 @@ type TranscriptRenderBlock = FocusProjectedBlock | TranscriptWorkBlock | Transcr
 } | {
   kind: 'pending-tail'
   item: PendingTailRow
+} | {
+  kind: 'inherited-history-fold'
+  sideSessionId: string
+  folded: boolean
+  inheritedCount: number
+  hasUnloadedOlder: boolean
+  parentTitle?: string
+}
+
+/** The single-line inherited-history fold banner for the active Side. */
+class InheritedHistoryFoldComponent implements Component {
+  private readonly block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>
+  private readonly keyHint: () => string
+
+  constructor(
+    block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>,
+    keyHint: () => string,
+  ) {
+    this.block = block
+    this.keyHint = keyHint
+  }
+
+  invalidate(): void {}
+
+  render(width: number): string[] {
+    const parentLabel = sanitizedPhysicalLine(this.block.parentTitle?.trim() || 'main')
+    const base = this.block.folded
+      ? this.block.hasUnloadedOlder
+        ? `▸ Forked from ${parentLabel} · earlier history hidden`
+        : `▸ Forked from ${parentLabel} · ${this.block.inheritedCount} inherited ${this.block.inheritedCount === 1 ? 'message' : 'messages'} hidden`
+      : `▾ Forked from ${parentLabel} · inherited history shown`
+    // The transcript width contract already delivered the usable content width
+    // (terminal columns minus the single right gutter).
+    const maxWidth = Math.max(1, width)
+    const hint = this.keyHint()
+    let text = base
+    if (hint !== '') {
+      const withHint = `${base} · ${hint}`
+      if (visibleWidth(withHint) <= maxWidth) text = withHint
+    }
+    return [color.textDim(truncateToWidth(text, maxWidth, '…'))]
+  }
 }
 
 type LocalShellPlacement = Omit<UserShellPresentationPlacement, 'acceptedOrder'>
@@ -3052,6 +3095,13 @@ function sameTranscriptBlockShape(left: TranscriptRenderBlock, right: Transcript
   }
   if (left.kind === 'pending-tail' && right.kind === 'pending-tail') {
     return pendingTailRowKey(left.item) === pendingTailRowKey(right.item)
+  }
+  if (left.kind === 'inherited-history-fold' && right.kind === 'inherited-history-fold') {
+    return left.sideSessionId === right.sideSessionId
+      && left.folded === right.folded
+      && left.inheritedCount === right.inheritedCount
+      && left.hasUnloadedOlder === right.hasUnloadedOlder
+      && left.parentTitle === right.parentTitle
   }
   return false
 }
@@ -3556,6 +3606,9 @@ type FullscreenRowEntry = {
   workOwner?: TranscriptMessage
   /** The stable disclosure identity of an ambient Context cluster (its owner). */
   clusterOwner?: TranscriptMessage
+  /** The active Side identity of the inherited-history fold banner. */
+  inheritedFoldSideId?: string
+  inheritedFolded?: boolean
   height: number
   /** Image UX PR2: every mounted image occurrence's painted geometry. */
   attachments: ReadonlyArray<TranscriptImageHit>
@@ -4186,6 +4239,12 @@ export class TuiApp {
   private optionalSeatRevision = 0
   /** The folded transcript; re-rendered into the messages view on change. */
   private messages: readonly TranscriptMessage[] = []
+  /** The raw transcript window as delivered by the runtime; `messages` is the
+   * active Side display projection of this same window. */
+  private rawTranscriptMessages: readonly TranscriptMessage[] = []
+  private inheritedHistoryFacts: TranscriptInheritedHistoryFacts | undefined
+  private inheritedHistoryFolded = false
+  private lastCommittedInheritedFolded = false
   /** Live-only tool-call previews; never part of the folded transcript or
    * Focus activity state. The runner replaces this snapshot on each coalesced
    * transcript repaint. */
@@ -8677,6 +8736,15 @@ export class TuiApp {
         this.events.onSideToggle?.()
         return true
       },
+      sideToggleInheritedHistory: () => {
+        if (!this.shouldShowInheritedFoldBanner()) return false
+        if (this.activeQuestions !== undefined || this.approvals.isActive()
+          || this.activeSaveLocation !== undefined || this.overlayBroker.hasFocusedOverlay()) {
+          return true
+        }
+        this.toggleInheritedHistoryFold()
+        return true
+      },
       openExternalEditor: () => {
         // External editor. An owned workflow routed through the host's
         // runOwned (diag attached by the runner): a spawn failure lands in
@@ -10484,9 +10552,78 @@ export class TuiApp {
    * so the gutter no longer repeats the key. */
   private refreshTranscriptWindowHint(): void {
     const window = this.transcriptWindow
-    this.transcriptWindowHint = window?.mode === 'history' && window.firstTurn !== undefined && window.lastTurn !== undefined
-      ? `History · turn ${window.firstTurn}–${window.lastTurn}`
-      : ''
+    if (window?.mode !== 'history' || window.firstTurn === undefined || window.lastTurn === undefined) {
+      this.transcriptWindowHint = ''
+      return
+    }
+    const firstOwnTurn = this.inheritedHistoryFacts?.firstOwnTurn
+    const visibleFirstTurn = this.isInheritedHistoryFoldedActive() && firstOwnTurn !== undefined
+      ? Math.max(window.firstTurn, firstOwnTurn)
+      : window.firstTurn
+    this.transcriptWindowHint = visibleFirstTurn > window.lastTurn
+      ? ''
+      : `History · turn ${visibleFirstTurn}–${window.lastTurn}`
+  }
+
+  private hasInheritedHistoryFacts(): boolean {
+    return this.inheritedHistoryFacts !== undefined
+      && (this.inheritedHistoryFacts.inheritedCount > 0 || this.inheritedHistoryFacts.hasUnloadedOlder)
+  }
+
+  isInheritedHistoryFoldedActive(): boolean {
+    return this.sideMode !== undefined && this.inheritedHistoryFolded && this.hasInheritedHistoryFacts()
+  }
+
+  /** Only flips the flag for the immediately following repaintTarget; never
+   * rebuilds messages or rewrites lastCommittedInheritedFolded here. */
+  revealInheritedHistoryForSearch(): boolean {
+    if (!this.isInheritedHistoryFoldedActive()) return false
+    this.inheritedHistoryFolded = false
+    return true
+  }
+
+  private shouldShowInheritedFoldBanner(): boolean {
+    if (this.sideMode === undefined || !this.hasInheritedHistoryFacts()) return false
+    if (this.inheritedHistoryFolded) {
+      const firstOwnTurn = this.inheritedHistoryFacts?.firstOwnTurn
+      const firstVisibleTurn = this.transcriptWindow?.firstTurn
+      return firstOwnTurn === undefined || firstVisibleTurn === undefined || firstVisibleTurn <= firstOwnTurn
+    }
+    return this.transcriptWindow?.hasOlder !== true
+  }
+
+  private computeDisplayedMessages(): readonly TranscriptMessage[] {
+    if (!this.isInheritedHistoryFoldedActive()) return this.rawTranscriptMessages
+    const inherited = this.inheritedHistoryFacts!.inheritedMessages
+    const raw = this.rawTranscriptMessages
+    let dropSummary = false
+    if (raw[0]?.kind === 'summary') {
+      const firstNonSummary = raw.find(message => message.kind !== 'summary')
+      dropSummary = firstNonSummary !== undefined && inherited.has(firstNonSummary)
+    }
+    return raw.filter((message, index) => !(dropSummary && index === 0) && !inherited.has(message))
+  }
+
+  private toggleInheritedHistoryFold(): void {
+    this.inheritedHistoryFolded = !this.inheritedHistoryFolded
+    this.lastCommittedInheritedFolded = this.isInheritedHistoryFoldedActive()
+    this.messages = this.computeDisplayedMessages()
+    this.refreshTranscriptWindowHint()
+    this.fullscreen?.resetTextSelection()
+    this.clearFocusLiveHeightState()
+    this.pruneTranscriptContainerDisclosuresToWindow()
+    this.rebuildMessages('other')
+    this.requestRender()
+  }
+
+  private inheritedHistoryFoldComponent(
+    block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>,
+    _width: number,
+  ): Component {
+    return new InheritedHistoryFoldComponent(
+      block,
+      () => this.keybindings.keyHint('app.side.toggleInheritedHistory'),
+    )
   }
 
   /**
@@ -10524,6 +10661,7 @@ export class TuiApp {
     window?: TranscriptWindowState & { firstTurn?: number; lastTurn?: number; hasOlder?: boolean; hasNewer?: boolean },
     streamingToolPreviews?: readonly StreamingToolPreview[],
     searchPresentation?: TranscriptSearchPresentation,
+    inheritedHistory?: TranscriptInheritedHistoryFacts,
   ): void {
     this.searchPresentationDiagnostics.transcriptSets += 1
     this.transcriptPresentationDiagnostics.setCalls += 1
@@ -10561,7 +10699,25 @@ export class TuiApp {
     // replacement moves it, and an in-place rewrite that keeps the same
     // descriptor is deliberately treated as the same corpus.
     if (windowChanged) this.fullscreen?.resetTextSelection()
-    this.messages = messages
+    const previousInherited = this.inheritedHistoryFacts
+    const inheritedChanged = previousInherited === undefined
+      ? inheritedHistory !== undefined
+      : inheritedHistory === undefined
+        || previousInherited.inheritedMessages !== inheritedHistory.inheritedMessages
+        || previousInherited.inheritedCount !== inheritedHistory.inheritedCount
+        || previousInherited.hasUnloadedOlder !== inheritedHistory.hasUnloadedOlder
+        || previousInherited.firstOwnTurn !== inheritedHistory.firstOwnTurn
+        || previousInherited.parentTitle !== inheritedHistory.parentTitle
+    this.rawTranscriptMessages = messages
+    this.inheritedHistoryFacts = inheritedHistory
+    const nextFoldedActive = this.isInheritedHistoryFoldedActive()
+    const inheritedFoldedChanged = this.lastCommittedInheritedFolded !== nextFoldedActive
+    this.lastCommittedInheritedFolded = nextFoldedActive
+    if (inheritedFoldedChanged) {
+      this.fullscreen?.resetTextSelection()
+      this.clearFocusLiveHeightState()
+    }
+    this.messages = this.computeDisplayedMessages()
     if (this.planReviewRevealPending && this.fullscreen === undefined) {
       const planState = this.activeQuestions
       if (planState === undefined || !this.questionFlowIsLive(planState) || !planState.flow.isPlanReviewFlow()) {
@@ -10579,7 +10735,7 @@ export class TuiApp {
     this.refreshTranscriptWindowHint()
     const windowHintChanged = previousWindowHint !== this.transcriptWindowHint
     // Workflow disclosure transitions fold BEFORE the presentation commit.
-    const workflowChanged = this.updateWorkflowDisclosure(messages)
+    const workflowChanged = this.updateWorkflowDisclosure(this.messages)
     if (workflowChanged) this.clearFocusLiveHeightState()
     // Search presentation is applied before deriving the visible blocks so the
     // commit remains one semantic presentation epoch.
@@ -10601,6 +10757,8 @@ export class TuiApp {
       || windowHintChanged
       || workflowChanged
       || searchChanged
+      || inheritedChanged
+      || inheritedFoldedChanged
     if (structural) {
       this.transcriptPresentationDiagnostics.structuralCommits += 1
       const reason: TranscriptRebuildReason = searchChanged
@@ -11729,10 +11887,20 @@ export class TuiApp {
   private localShellEntryInCurrentWindow(entry: LocalShellEntry): boolean {
     if (this.viewerMode !== undefined || !this.localShellEntryBelongsToCurrentSubject(entry)
       || entry.placement.target === 'deferred-to-latest') return false
-    if (entry.placement.target === 'beginning') return this.transcriptWindow?.hasOlder !== true
+    if (entry.placement.target === 'beginning') return this.beginningAnchorVisibleInCurrentWindow()
     if (entry.placement.anchor !== undefined && this.messages.includes(entry.placement.anchor)) return true
     return entry.placement.turn !== undefined
       && this.messages.some(message => 'turn' in message && message.turn === entry.placement.turn)
+  }
+
+  private beginningAnchorVisibleInCurrentWindow(): boolean {
+    if (this.transcriptWindow?.hasOlder !== true) return true
+    if (this.isInheritedHistoryFoldedActive()
+      && this.rawTranscriptMessages.some(message =>
+        message.kind !== 'summary' && this.inheritedHistoryFacts!.inheritedMessages.has(message))) {
+      return true
+    }
+    return false
   }
 
   /** Side local-shell cards belong only to their exact Side; Main cards carry
@@ -13050,6 +13218,7 @@ export class TuiApp {
       }
       if (block.kind === 'streaming-tool-previews') continue
       if (block.kind === 'pending-tail') continue
+      if (block.kind === 'inherited-history-fold') continue
       if (block.kind === 'work') {
         // A collapsed nested Work is still a durable turn row: its members are
         // inside the header block, not separate blocks.
@@ -13199,7 +13368,7 @@ export class TuiApp {
         // the Session's first turn. A mid/old history page or a later latest
         // window may still have older turns outside it, so the card must not
         // drift to the top of every page.
-        if (this.transcriptWindow?.hasOlder === true) continue
+        if (!this.beginningAnchorVisibleInCurrentWindow()) continue
         const summaryIndex = blocks.findIndex(block => block.kind === 'message' && block.message.kind === 'summary')
         insertionIndex = summaryIndex === 0 ? 1 : 0
       }
@@ -13232,6 +13401,17 @@ export class TuiApp {
       this.applyWorkPreparing(blocks, projectionExpanded)
     }
     this.interleaveLocalShellCards(blocks)
+    if (this.shouldShowInheritedFoldBanner()) {
+      const facts = this.inheritedHistoryFacts!
+      blocks.unshift({
+        kind: 'inherited-history-fold',
+        sideSessionId: this.sideMode!.sideSessionId,
+        folded: this.inheritedHistoryFolded,
+        inheritedCount: facts.inheritedCount,
+        hasUnloadedOlder: facts.hasUnloadedOlder,
+        ...(facts.parentTitle === undefined ? {} : { parentTitle: facts.parentTitle }),
+      })
+    }
     // The ONE ordered ephemeral pending tail sits at the LIVE conversation
     // tail, after durable content and local cards: user steering rows and
     // non-user context occurrences in the join's projection order. It is
@@ -13754,6 +13934,9 @@ export class TuiApp {
         ? this.pendingUserComponentFor(block.item.row)
         : this.pendingContextComponentFor(block.item.row)
     }
+    if (block.kind === 'inherited-history-fold') {
+      return this.inheritedHistoryFoldComponent(block, width)
+    }
     return this.componentForMessage(block.message, boundary, width, userBoundary)
   }
 
@@ -13949,6 +14132,7 @@ export class TuiApp {
     query: string,
   ): readonly AltScreenSearchMatch[] {
     if (entry.rendered.length === 0) return []
+    if (entry.block.kind === 'inherited-history-fold') return []
     if (entry.block.kind === 'message') {
       const messageEntry = this.messageComponents.get(entry.block.message)
       if (messageEntry?.component === entry.component) {
@@ -14937,6 +15121,7 @@ export class TuiApp {
     if (block.kind === 'activity') return block.activity.turn
     if (block.kind === 'streaming-tool-previews') return block.turn
     if (block.kind === 'pending-tail') return undefined
+    if (block.kind === 'inherited-history-fold') return undefined
     if (block.kind === 'work') return block.span.turn
     if (block.kind === 'context-cluster') return block.cluster.turn
     return 'turn' in block.message ? block.message.turn : undefined
@@ -15053,6 +15238,9 @@ export class TuiApp {
       ...(block.kind === 'pending-tail' ? { pendingKey: pendingTailRowKey(block.item) } : {}),
       ...(block.kind === 'work' ? { workOwner: block.span.owner } : {}),
       ...(block.kind === 'context-cluster' ? { clusterOwner: block.cluster.owner } : {}),
+      ...(block.kind === 'inherited-history-fold'
+        ? { inheritedFoldSideId: block.sideSessionId, inheritedFolded: block.folded }
+        : {}),
       ...(entry.containerPath === undefined ? {} : { containerPath: entry.containerPath }),
       height,
       attachments: entry.attachments,
@@ -15267,6 +15455,8 @@ export class TuiApp {
         component = previous.component
       } else if (block.kind === 'pending-tail' && previous.block.kind === 'pending-tail'
         && samePendingTailRow(block.item, previous.block.item)) {
+        component = previous.component
+      } else if (block.kind === 'inherited-history-fold' && previous.block.kind === 'inherited-history-fold') {
         component = previous.component
       } else {
         component = this.componentForTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width)
@@ -17153,6 +17343,9 @@ export class TuiApp {
       const hit = this.userDisclosureHitAt(entry, inMessage)
       return hit === undefined ? 'inert' : this.userDisclosureHitIdentity(hit)
     }
+    if (entry.inheritedFoldSideId !== undefined) {
+      return `inherited-fold:toggle:${entry.inheritedFoldSideId}:${entry.inheritedFolded === true ? 'folded' : 'expanded'}`
+    }
     // The blank-row escape hatch: the click collapses the NEAREST shared
     // semantic container of this row and the next VISIBLE row (the boundary
     // spacer is unclaimed → inert).
@@ -17305,7 +17498,7 @@ export class TuiApp {
    * ownerless rows). Shared by the paint-snapshot commit and the release-click
    * validation so both sides compute the EXACT same identity string. */
   private fullscreenRowOwnerId(
-    entry: { message?: TranscriptMessage; activity?: TurnActivity; pendingKey?: string; workOwner?: TranscriptMessage; clusterOwner?: TranscriptMessage },
+    entry: { message?: TranscriptMessage; activity?: TurnActivity; pendingKey?: string; workOwner?: TranscriptMessage; clusterOwner?: TranscriptMessage; inheritedFoldSideId?: string },
     entryIndex: number,
   ): string {
     return entry.message !== undefined
@@ -17318,7 +17511,9 @@ export class TuiApp {
             ? `work:${this.identityToken(entry.workOwner)}`
             : entry.clusterOwner !== undefined
               ? `cluster:${this.identityToken(entry.clusterOwner)}`
-              : `entry:${entryIndex}`
+              : entry.inheritedFoldSideId !== undefined
+                ? `inherited-fold:${entry.inheritedFoldSideId}`
+                : `entry:${entryIndex}`
   }
 
   /** Resolve a fullscreen physical row to a transcript cell (the entry
@@ -18262,6 +18457,12 @@ export class TuiApp {
     }
     this.fullscreenCellGesture = undefined
     {
+      if (entry.inheritedFoldSideId !== undefined) {
+        if (this.sideMode?.sideSessionId === entry.inheritedFoldSideId && this.shouldShowInheritedFoldBanner()) {
+          this.toggleInheritedHistoryFold()
+        }
+        return
+      }
       // The long-user disclosure targets are resolved FIRST (the bubble must
       // not fall through to a container owner). Only rows inside a hit range
       // act — the bubble BODY; every other row of the entry has an inert
@@ -19354,6 +19555,9 @@ export class TuiApp {
       if (leaving === undefined) return
       this.parkSideDraft(leaving.sideSessionId)
       this.sideMode = undefined
+      this.inheritedHistoryFolded = false
+      this.inheritedHistoryFacts = undefined
+      this.lastCommittedInheritedFolded = false
       this.clearActionCardSubjectState(true)
       this.viewerGeneration += 1
       const seat = this.seatEditor()
@@ -19383,6 +19587,16 @@ export class TuiApp {
       this.pendingTailRows = []
     }
     this.sideMode = mode
+    if (previous?.sideSessionId !== mode.sideSessionId) this.inheritedHistoryFolded = true
+    const nextMessages = this.computeDisplayedMessages()
+    this.lastCommittedInheritedFolded = this.isInheritedHistoryFoldedActive()
+    if (nextMessages !== this.messages) {
+      this.messages = nextMessages
+      this.refreshTranscriptWindowHint()
+      this.fullscreen?.resetTextSelection()
+      this.clearFocusLiveHeightState()
+      this.pruneTranscriptContainerDisclosuresToWindow()
+    }
     this.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
     this.rebuildMessages()
