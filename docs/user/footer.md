@@ -331,12 +331,15 @@ does not rewrite the saved Style.
 
 In the default PiTui **Fullscreen** surface, two builtin Footer placements are
 also navigation affordances while they are completely visible and owned by the
-main Session:
+displayed subject:
 
-- a click on the `model` placement opens the same model picker as `/model`;
+- a click on the `model` placement opens the same model picker as `/model`.
+  In a fullscreen side conversation this opens the picker for that Side Session
+  and writes its own model selection; the Main Session's pending selection and
+  welcome state stay untouched;
 - a click on the `tasks` placement opens the same Full Task Center as `/tasks`
   (not the Task Quick band — the `↓ view` hint keeps its own separate keyboard
-  meaning).
+  meaning). The `tasks` placement remains Main-only.
 
 The whole visible placement is the target, including a configured prefix or
 suffix. The Footer is otherwise unchanged: no new row, no background, hover,
@@ -346,10 +349,10 @@ A placement that the responsive rules dropped, compacted away or truncated is
 not clickable. Neither are separators, the right-alignment gap, the transient
 Host instruction row (never clickable), whole-footer command output, a custom
 or extension item (even one that spells the same words), the Regular/Main
-surface, or the Footer of a viewed child Session (its `model` describes the
-child, while `/model` writes the main Session). A blocking Question, Approval
-or Save prompt, an open picker/overlay, and the Task Quick band block Footer
-clicks while they are in front. A press whose frame changed before release
+surface, or the Footer of a viewed child Session (the read-only restriction
+applies only to the Subagent Viewer). A blocking Question, Approval or Save
+prompt, an open picker/overlay, and the Task Quick band block Footer clicks
+while they are in front. A press whose frame changed before release
 (resize, layout or subject switch, a repaint that moved the item) is dropped
 instead of acting on the new frame.
 
@@ -400,6 +403,27 @@ child Footer layouts KEEP their `model` placement: the same model may appear
 in both places, and that is intended. The bar and the footer read the same
 `StatusSnapshot.composition.model` (never a second model state, never the
 parent's model), while each applies its own degradation strategy.
+
+In a fullscreen side conversation the same pinned row carries the Side identity
+and its parent-main status instead of a child identity:
+
+```text
+‹ back · Side · Fix the flaky test · Main: ‣ Waiting · Alt+S
+```
+
+The segments join with ` · ` (dim): `‹ back` and `Side` (bold), the optional
+Side title, `Main: ‣ Waiting` (warning), `Main: ‣ Running` (primary, with the
+elapsed seconds while visible), or `Main: idle` (muted), and the dynamic
+`app.side.toggle` key hint (`Alt+S` by default). Clicking the painted `‹ back`
+cells or pressing `Alt+S` leaves the Side and returns to the parent main
+draft; `/back` (alias `/main`) is the typed equivalent. `Alt+S` also switches
+from Main back to the most recently active Side when one exists. A blocking
+modal, Question, Approval, Save prompt, or open overlay blocks the toggle and
+the `‹ back` click. On an idle Side, Esc (once or repeatedly) is a no-op and
+does not open Rewind or cancel background Main work; Esc still closes an open
+overlay first. Narrow widths shorten the title in the middle, then omit the
+hint/elapsed, then omit `Main: idle`; `Main: ‣ Waiting` is kept ahead of the
+title, down to the 44-column floor.
 
 ## Custom Text items
 
@@ -609,6 +633,12 @@ host
 `collaboration` currently carries only `plan`. For example, `workspace.cwd`
 is the current display subject's working directory, while
 `composition.model` describes the current model when known.
+
+`FooterCommandInputV1.view.subject` is one of `"main"`, `"subagent"`, or
+`"side"`. While a side conversation is displayed, `activity`, `workspace`,
+`composition`, `access`, and `usage` describe that Side Session (its own
+activity, compaction, and queued count); they never describe the hidden main
+Session.
 
 The payload deliberately contains no:
 

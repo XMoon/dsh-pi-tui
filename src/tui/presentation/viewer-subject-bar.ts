@@ -38,6 +38,12 @@ const RIGHT_SEPARATOR = '   '
 const GROUP_GAP_MIN_CELLS = 2
 /** The explicit unknown-model stand-in — never the parent's model. */
 const UNKNOWN_MODEL = 'model ?'
+/** The side-conversation identity label (bold textStrong). */
+const SIDE_LABEL = 'Side'
+/** The shared inline separator (design-language D4). */
+const DOT_SEPARATOR = ' · '
+/** The narrowest supported Side bar width (design-language floor). */
+const SIDE_BAR_NARROW_FLOOR = 44
 
 /** One rendered bar line plus the hit metadata of the SAME formatting pass. */
 export interface ViewerSubjectBarLine {
@@ -67,9 +73,18 @@ export interface ViewerSubjectBarLine {
 export function renderViewerSubjectBarLine(input: {
   snapshot: StatusSnapshot
   childTitle?: string
+  /** Dynamic key hint for `app.side.toggle` (defaults to the snapshot value). */
+  toggleKeyHint?: string
   width: number
 }): ViewerSubjectBarLine {
   const subject = input.snapshot.view.subject
+  if (subject.kind === 'side') {
+    return renderSideSubjectBarLine(
+      subject,
+      input.width,
+      input.toggleKeyHint ?? subject.toggleKeyHint ?? '',
+    )
+  }
   if (subject.kind !== 'subagent') return { text: '', navigationCells: 0 }
   const width = Number.isFinite(input.width) ? Math.max(1, Math.floor(input.width)) : 1
   // Every rendered text field is a Host projection string (external data):
@@ -162,9 +177,187 @@ export function renderViewerSubjectBarLine(input: {
 export function renderViewerSubjectBar(input: {
   snapshot: StatusSnapshot
   childTitle?: string
+  toggleKeyHint?: string
   width: number
 }): string {
   return renderViewerSubjectBarLine(input).text
+}
+
+/** Paint the side-conversation subject bar with the same source-of-truth
+ *  width ladder as its painted text. `Main: ‣ Waiting` outranks the side title;
+ *  the navigation cells are always the exact painted `‹ back` glyph width. */
+function renderSideSubjectBarLine(
+  subject: Extract<StatusSnapshot['view']['subject'], { readonly kind: 'side' }>,
+  rawWidth: number,
+  rawToggleKeyHint: string,
+): ViewerSubjectBarLine {
+  const width = Number.isFinite(rawWidth) ? Math.max(1, Math.floor(rawWidth)) : 1
+  const nav = color.textMuted(NAVIGATION_FULL)
+  const navWidth = visibleWidth(NAVIGATION_FULL)
+  const side = color.textStrong(SIDE_LABEL)
+  const sep = color.textDim(DOT_SEPARATOR)
+  const basePlain = `${NAVIGATION_FULL}${DOT_SEPARATOR}${SIDE_LABEL}`
+  const basePainted = `${nav}${sep}${side}`
+  const titleText = subject.title === undefined ? '' : sanitizedPhysicalLine(subject.title).trim()
+  const title = titleText === '' ? undefined : titleText
+  const hintText = sanitizedPhysicalLine(rawToggleKeyHint).trim()
+  const hint = hintText === '' ? undefined : hintText
+  const waiting = subject.mainActivity === 'waiting'
+  const running = subject.mainActivity === 'running'
+  const elapsed = running && subject.mainRunningElapsedMs !== undefined
+    && Number.isFinite(subject.mainRunningElapsedMs)
+    ? ` (${Math.max(0, Math.floor(subject.mainRunningElapsedMs / 1000))}s)`
+    : ''
+  const mainPlain = waiting
+    ? 'Main: ‣ Waiting'
+    : running
+      ? `Main: ‣ Running${elapsed}`
+      : 'Main: idle'
+  const mainPainted = waiting
+    ? color.warning(mainPlain)
+    : running
+      ? color.primary(mainPlain)
+      : color.textMuted(mainPlain)
+  const mainPlainCompact = waiting
+    ? 'Main: ‣ Waiting'
+    : running
+      ? 'Main: ‣ Running'
+      : 'Main: idle'
+  const mainPaintedCompact = waiting
+    ? color.warning(mainPlainCompact)
+    : running
+      ? color.primary(mainPlainCompact)
+      : color.textMuted(mainPlainCompact)
+  const hintPainted = hint === undefined ? '' : color.textDim(hint)
+  const titlePainted = (value: string): string => color.text(value)
+
+  const line = (plain: string, painted: string): ViewerSubjectBarLine => {
+    if (visibleWidth(plain) > width) return fallbackSideBar(basePlain, basePainted, width)
+    return { text: painted, navigationCells: navWidth }
+  }
+
+  // 1. Full width: title + elapsed main status + toggle key hint.
+  {
+    const parts = [basePlain]
+    const painted = [basePainted]
+    if (title !== undefined) {
+      parts.push(title)
+      painted.push(titlePainted(title))
+    }
+    parts.push(mainPlain)
+    painted.push(mainPainted)
+    if (hint !== undefined) {
+      parts.push(hint)
+      painted.push(hintPainted)
+    }
+    const plain = parts.join(DOT_SEPARATOR)
+    if (visibleWidth(plain) <= width) return { text: painted.join(sep), navigationCells: navWidth }
+  }
+
+  // 2. Drop the toggle hint and the running elapsed.
+  {
+    const parts = [basePlain]
+    const painted = [basePainted]
+    if (title !== undefined) {
+      parts.push(title)
+      painted.push(titlePainted(title))
+    }
+    parts.push(mainPlainCompact)
+    painted.push(mainPaintedCompact)
+    const plain = parts.join(DOT_SEPARATOR)
+    if (visibleWidth(plain) <= width) return { text: painted.join(sep), navigationCells: navWidth }
+  }
+
+  // At the narrow floor a long title is dropped before a short main status:
+  // the waiting/running line survives verbatim and an idle bar collapses to
+  // `‹ back · Side` without wrapping or truncating the navigation glyph.
+  if (width <= SIDE_BAR_NARROW_FLOOR) {
+    if (waiting || running) {
+      return line(
+        `${basePlain}${DOT_SEPARATOR}${mainPlainCompact}`,
+        `${basePainted}${sep}${mainPaintedCompact}`,
+      )
+    }
+    return line(basePlain, basePainted)
+  }
+
+  // 3. Shorten the title (middle ellipsis), keeping the main status intact.
+  if (title !== undefined) {
+    const fixed = visibleWidth(basePlain) + visibleWidth(DOT_SEPARATOR) * 2 + visibleWidth(mainPlainCompact)
+    const room = width - fixed
+    if (room >= 1) {
+      const shortened = elideMiddle(title, room)
+      if (shortened !== '') {
+        const plain = `${basePlain}${DOT_SEPARATOR}${shortened}${DOT_SEPARATOR}${mainPlainCompact}`
+        if (visibleWidth(plain) <= width) {
+          return {
+            text: `${basePainted}${sep}${titlePainted(shortened)}${sep}${mainPaintedCompact}`,
+            navigationCells: navWidth,
+          }
+        }
+      }
+    }
+  }
+
+  // 4. When main is idle, drop `Main: idle` before hiding the title.
+  if (!waiting && !running) {
+    if (title !== undefined) {
+      const full = `${basePlain}${DOT_SEPARATOR}${title}`
+      if (visibleWidth(full) <= width) {
+        return { text: `${basePainted}${sep}${titlePainted(title)}`, navigationCells: navWidth }
+      }
+      const room = width - visibleWidth(basePlain) - visibleWidth(DOT_SEPARATOR)
+      if (room >= 1) {
+        const shortened = elideMiddle(title, room)
+        if (shortened !== '') {
+          return { text: `${basePainted}${sep}${titlePainted(shortened)}`, navigationCells: navWidth }
+        }
+      }
+    }
+    return line(basePlain, basePainted)
+  }
+
+  // 5. Waiting/running stays visible: hide the title rather than the status.
+  return line(`${basePlain}${DOT_SEPARATOR}${mainPlainCompact}`, `${basePainted}${sep}${mainPaintedCompact}`)
+}
+
+/** Width-bounded fallback for an extreme terminal narrower than `‹ back · Side`. */
+function fallbackSideBar(basePlain: string, basePainted: string, width: number): ViewerSubjectBarLine {
+  if (width >= visibleWidth(basePlain)) return { text: basePainted, navigationCells: visibleWidth(NAVIGATION_FULL) }
+  const text = truncateToWidth(basePlain, width, '…')
+  const navWidth = visibleWidth(NAVIGATION_FULL)
+  const ellipsisWidth = visibleWidth('…')
+  return {
+    text,
+    navigationCells: ellipsisWidth < width ? Math.min(navWidth, visibleWidth(text)) : 0,
+  }
+}
+
+/** Middle-elide one sanitized single-line title to at most `width` cells. */
+function elideMiddle(text: string, width: number): string {
+  if (width <= 0) return ''
+  if (visibleWidth(text) <= width) return text
+  if (width === 1) return '…'
+  const chars = Array.from(text)
+  let left = 0
+  let right = chars.length
+  let prefix = ''
+  let suffix = ''
+  while (left < right) {
+    const takeLeft = visibleWidth(prefix + chars[left]!) + visibleWidth('…') + visibleWidth(suffix) <= width
+    if (takeLeft) {
+      prefix += chars[left]!
+      left += 1
+    }
+    if (left >= right) break
+    const takeRight = visibleWidth(prefix) + visibleWidth('…') + visibleWidth(chars[right - 1]! + suffix) <= width
+    if (takeRight) {
+      right -= 1
+      suffix = chars[right]! + suffix
+    }
+    if (!takeLeft && !takeRight) break
+  }
+  return `${prefix}…${suffix}`
 }
 
 /** The child identity text: label plus the optional title description. */

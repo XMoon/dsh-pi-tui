@@ -146,6 +146,11 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
     'the MAIN lifetime token is memoized in its own slot (a plain re-render reuses the SAME scope object)')
   assert.ok(scopeProvider.includes('imageScopeChild.key === key'),
     'the CHILD lifetime token is memoized in its own slot, so a child visit never re-mints the main token')
+  assert.ok(scopeProvider.includes('sideSurfaceRef?.read()'),
+    'the token follows the active Side before the viewed child')
+  assert.ok(scopeProvider.includes("side === undefined ? 'child' : 'side'")
+    && scopeProvider.includes('getViewerGeneration()'),
+    'a Side lifetime is keyed by its generation/session id, distinct from the child slot')
   // The loader itself must key bytes/in-flight/errors by the captured scope.
   const loader = readFileSync(new URL('../../src/client/media/image/loader.ts', import.meta.url), 'utf8')
   assert.ok(loader.includes('private scopeOf(scope: unknown): LoaderScope'),
@@ -201,6 +206,21 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
   )
   assert.ok(applicationRuntime.includes('expectedLifetime: RemoteTransportLifetime'),
     'the port contract REQUIRES the expected lifetime')
+})
+
+test('the permissionCycle authority binds the active Side scope, transport token, and Side writer', () => {
+  const cycle = span('permissionCycle: {', 'generation: () => ownership.generation()', bootstrapSource)
+  assert.ok(cycle.includes('captureLiveScope: () => activeSurfaceScope.capture()'),
+    'Shift+Tab captures the mounted Side scope before the main scope')
+  assert.ok(cycle.includes('isScopeCurrent: (scope) => activeSurfaceScope.isCurrent(scope)'),
+    'the Side scope currentness route is side-aware')
+  assert.ok(cycle.includes("kind: 'side'") && cycle.includes('side.sideSessionId'),
+    'the transport token is bound to the exact Side identity')
+  assert.ok(cycle.includes('if (sideSurfaceRef?.isActive() === true) return false'),
+    'a Main transport token is stale while a Side is displayed')
+  assert.ok(cycle.includes('resolveActiveSurfaceWriterTarget(')
+    && cycle.includes('sideSurfaceRef!.withSideWriter(side, () =>'),
+    'a Side permission apply runs through the Side writer fence')
 })
 
 /**

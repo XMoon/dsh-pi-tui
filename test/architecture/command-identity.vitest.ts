@@ -133,13 +133,13 @@ test('scope-bound WRITES refuse a stale scope BEFORE dispatching its sessionId',
   // asserted by ABSENCE (the old `agentForLiveScope(scope)` prerequisite was
   // the Remote-blocking bug this slice removes).
   const approval = writeSpan('setSessionApprovalPolicy', 'switchSession')
-  assert.ok(approval.includes('if (!deps.sessionScope.isCurrent(scope)) return'),
+  assert.ok(approval.includes('if (!commandScope.isCurrent(scope)) return'),
     'setSessionApprovalPolicy must REFUSE a stale scope explicitly (never retarget)')
   assert.ok(approval.includes('deps.backend.sessionPolicy.setApproval('),
     'setSessionApprovalPolicy dispatches the ONE SessionPolicyPort write')
   assert.ok(!approval.includes('agentForLiveScope(scope)'),
     'setSessionApprovalPolicy must NOT require a Direct agent (the Remote branch reaches the SAME semantic)')
-  assert.ok((approval.match(/deps\.sessionScope\.isCurrent\(scope\)/g) ?? []).length >= 2,
+  assert.ok((approval.match(/commandScope\.isCurrent\(scope\)/g) ?? []).length >= 2,
     'the async approval write re-checks the ORIGINAL scope after its await')
   assert.ok(!approval.includes('agentNow()'),
     'setSessionApprovalPolicy must not read the current attachment directly')
@@ -150,9 +150,9 @@ test('scope-bound WRITES refuse a stale scope BEFORE dispatching its sessionId',
   // itself part of the contract, asserted by ABSENCE (a re-introduced
   // `agentForLiveScope(scope)` would re-break the Remote `/yolo` path).
   const preset = writeSpan('applyPermissionPreset', 'setSessionApprovalPolicy')
-  assert.ok(preset.includes('if (!deps.sessionScope.isCurrent(scope)) return'),
+  assert.ok(preset.includes('if (!commandScope.isCurrent(scope)) return'),
     'applyPermissionPreset must REFUSE a stale scope explicitly (never retarget)')
-  assert.ok(preset.indexOf('scope.sessionId') > preset.indexOf('if (!deps.sessionScope.isCurrent(scope)) return'),
+  assert.ok(preset.indexOf('scope.sessionId') > preset.indexOf('if (!commandScope.isCurrent(scope)) return'),
     'applyPermissionPreset must guard before dispatching scope.sessionId')
   assert.ok(!preset.includes('agentForLiveScope(scope)'),
     'applyPermissionPreset must NOT require a Direct agent (§1D: transport-neutral ConfigPort dispatch)')
@@ -165,7 +165,7 @@ test('scope-bound WRITES refuse a stale scope BEFORE dispatching its sessionId',
     commandSurfaceSource.indexOf('setSessionApprovalPolicy: '),
   )
   assert.ok(
-    (permissionWrite.match(/deps\.sessionScope\.isCurrent\(scope\)/g) ?? []).length >= 2,
+    (permissionWrite.match(/commandScope\.isCurrent\(scope\)/g) ?? []).length >= 2,
     'the async write must re-check the ORIGINAL scope after its await',
   )
 })
@@ -205,7 +205,7 @@ test('a dispatched permission write keeps its settlement; the refusal text never
   )
   // Pre-dispatch staleness proves nothing ran; a dispatched write keeps what the
   // port settled (the two axes of `src/runtime/write-outcome.ts` stay independent).
-  assert.ok(provider.includes("if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }"),
+  assert.ok(provider.includes("if (!commandScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }"),
     'a stale scope before the dispatch is REFUSED (nothing ran)')
   assert.ok(provider.includes("return { ownership: 'superseded' as const, outcome }"),
     'a dispatched write PRESERVES its settlement when the surface moves on')

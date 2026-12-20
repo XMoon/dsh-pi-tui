@@ -780,6 +780,7 @@ test('the built-in command decomposition preserves the exact primary command set
     'skill', 'reload',
     'model',
     'new',
+    'side', 'back', 'main',
     'tasks', 'subagents',
     'queue',
     'schedule',

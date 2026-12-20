@@ -232,6 +232,52 @@ test('only queued occurrences are addressable: steering and context never enter 
   assert.equal(h.controller.view().count, 1)
 })
 
+test('a Side queue panel captures the Side session/scope, writes Side only, and retires on a subject switch', async () => {
+  const sideId = 'side-1'
+  const sideScope = { sessionId: sideId } as never
+  const sideToken = { owner: sideId }
+  let activeSessionId: string | undefined = sideId
+  const items = [item('side-q', [{ type: 'text', text: 'queued side input' }])]
+  const writes: Array<{ sessionId: string; id: string; kind: string }> = []
+  const writerScopes: string[] = []
+  const tasks: Promise<void>[] = []
+  const controller = new QueueManagerController({
+    reader: { snapshot: (id: string) => id === sideId ? { running: true, items } : { running: false, items: [] } },
+    writer: {
+      updateQueue: async (id: string, itemId: string, action: { kind: string }) => {
+        writes.push({ sessionId: id, id: itemId, kind: action.kind })
+        return { kind: 'committed' as const, value: undefined }
+      },
+    } as never,
+    captureSessionId: () => activeSessionId,
+    captureSubject: () => sideToken,
+    isSubjectCurrent: token => token === sideToken && activeSessionId === sideId,
+    captureScope: () => activeSessionId === sideId ? sideScope : undefined,
+    isScopeCurrent: scope => activeSessionId === sideId && scope === sideScope,
+    isViewing: () => false,
+    withWriter: async <T,>(scope: { sessionId?: string }, task: () => Promise<T> | T): Promise<T> => {
+      writerScopes.push(scope.sessionId ?? '')
+      return await task()
+    },
+    beginClientWrite: () => () => {},
+    runOwned: (_label, task) => { tasks.push(Promise.resolve(task())) },
+    refreshPendingInput: () => {},
+    notify: () => {},
+    textOf: content => queueTextOf(content as readonly ContentBlock[]),
+  })
+  controller.attach({ present: () => {}, retire: () => {} })
+  assert.deepEqual(controller.open(), { opened: true })
+  assert.equal(controller.view().rows[0]?.text, 'queued side input')
+  controller.startDelete()
+  controller.confirmDelete()
+  while (tasks.length > 0) await tasks.shift()
+  assert.deepEqual(writes, [{ sessionId: sideId, id: 'side-q', kind: 'remove' }])
+  assert.deepEqual(writerScopes, [sideId])
+  activeSessionId = 'main-1'
+  controller.retireIfStale()
+  assert.equal(controller.view().mode, 'closed', 'leaving the Side retires its queue panel')
+})
+
 test('an empty queue and an unavailable projection are different states', () => {
   const empty = harness({ items: [] })
   empty.controller.open()

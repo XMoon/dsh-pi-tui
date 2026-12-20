@@ -64,6 +64,8 @@ type ModelCommandRunner = Pick<
   | 'workspaceArchive'
   | 'viewedSubagent'
   | 'selectSubagentModel'
+  | 'activeSide'
+  | 'withSideWriter'
 >
 
 export interface ModelCommandDeps {
@@ -176,7 +178,8 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         }
         const models = runner.catalog.models
         if (!models.available()) return { kind: 'error', text: 'model service unavailable' }
-        const viewed = runner.viewedSubagent?.()
+        const activeSide = runner.activeSide?.()
+        const viewed = activeSide === undefined ? runner.viewedSubagent?.() : undefined
         if (viewed !== undefined && (viewed.mode !== 'continuable' || viewed.access !== 'interactive-direct-child')) {
           return { kind: 'error', text: 'Model selection is only available for continuable subagents' }
         }
@@ -193,10 +196,15 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // model write enters the writer section through the exact owner scope,
         // never a bare session id re-resolved after an await.
         const liveScope = runner.captureLiveSessionScope()
-        const ownerCurrent = (): boolean => runner.isSessionScopeCurrent(scope)
-          && (viewed === undefined
-            || (runner.viewedSubagent?.()?.childSessionId === viewed.childSessionId
-              && runner.viewedSubagent?.()?.viewerGeneration === viewed.viewerGeneration))
+        const ownerCurrent = (): boolean => activeSide !== undefined
+          ? !runner.signal.aborted
+            && runner.activeSide?.()?.sideSessionId === activeSide.sideSessionId
+            && runner.activeSide?.()?.viewerGeneration === activeSide.viewerGeneration
+            && (runner.workspaceArchive?.archiveState(activeSide.sideSessionId) ?? 'current') === 'current'
+          : runner.isSessionScopeCurrent(scope)
+            && (viewed === undefined
+              || (runner.viewedSubagent?.()?.childSessionId === viewed.childSessionId
+                && runner.viewedSubagent?.()?.viewerGeneration === viewed.viewerGeneration))
         /** Close the mounted presentation of THIS request (assigned right after
          *  the presenter opens it). A refusal that keeps the overlay covering the
          *  notice would hide the explanation; closing is presentation-only and
@@ -229,6 +237,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
             ...(next.reasoningEffort === undefined ? {} : { reasoningEffort: next.reasoningEffort }),
           }, runner.signal)
           if (token !== modelOperationToken) return 'superseded'
+          if (result === undefined) return 'superseded'
           if (!ownerCurrent() || result.ownership === 'superseded') return 'superseded'
           const outcome = result.outcome
           if (outcome.kind === 'committed') {
@@ -252,6 +261,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const apply = async (
           next: NonNullable<Parameters<TuiCommandRunner['setModelSelectionPending']>[0]>,
         ): Promise<ModelApplyOutcome> => {
+          if (activeSide !== undefined) return applyActiveSide(next)
           if (viewed !== undefined) return applyViewedSubagent(next)
           const liveSessionId = scope.sessionId
           if (liveSessionId === undefined || liveScope === undefined) return 'superseded'
@@ -326,6 +336,44 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
           return outcome.kind
         }
 
+        const applyActiveSide = async (
+          next: NonNullable<Parameters<TuiCommandRunner['setModelSelectionPending']>[0]>,
+        ): Promise<ModelApplyOutcome> => {
+          if (activeSide === undefined || runner.withSideWriter === undefined) return 'superseded'
+          const token = ++modelOperationToken
+          if (!ownerCurrent()) return 'superseded'
+          let result: Awaited<ReturnType<typeof models.selectSessionModel>> | undefined
+          try {
+            const settled = await runner.withSideWriter(
+              activeSide,
+              () => models.selectSessionModel(activeSide.sideSessionId, next, runner.signal),
+            )
+            if (settled === undefined) return 'superseded'
+            result = settled
+          } catch (error) {
+            if (token !== modelOperationToken) return 'superseded'
+            if (!ownerCurrent()) return 'superseded'
+            if (error instanceof SessionArchivedAdmissionError) {
+              presentation.notify(sessionArchivedAdmissionNotice(error), 'info')
+              runner.refreshStatus()
+              return 'cancelled'
+            }
+            if (!(error instanceof TransitionInProgressError)) {
+              presentation.notify(`model selection save: ${safeErrorMessage(error)}`, 'error')
+            }
+            runner.refreshStatus()
+            return error instanceof TransitionInProgressError ? 'cancelled' : 'indeterminate'
+          }
+          if (token !== modelOperationToken) return 'superseded'
+          if (!ownerCurrent() || result.ownership === 'superseded') return 'superseded'
+          const outcome = result.outcome
+          if (outcome.kind === 'rejected') presentation.notify(`model selection: ${outcome.error.message}`, 'error')
+          else if (outcome.kind === 'indeterminate') presentation.notify('model selection is indeterminate — the display reconciles from the Session; do not retry', 'error')
+          else if (outcome.kind === 'unsupported') presentation.notify(`model selection unsupported: ${outcome.reason}`, 'error')
+          runner.refreshStatus()
+          return outcome.kind
+        }
+
         if (presentationMode === 'quick' && presentation.openQuick === undefined) {
           return {
             kind: 'error',
@@ -348,7 +396,7 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         // can never read or write another owner; the Team write is admitted
         // through the SAME Session writer barrier as the model write and never
         // rides on a model `apply()`.
-        const teamModePort = viewed === undefined ? runner.teamMode : undefined
+        const teamModePort = viewed === undefined && activeSide === undefined ? runner.teamMode : undefined
         const teamControl: ModelPickerTeamControl | undefined = teamModePort === undefined ? undefined : {
           read: () => {
             if (!runner.isSessionScopeCurrent(scope)) {
@@ -520,9 +568,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
               if (picker.isDisposed()) return
               picker.setDirectory({
                 directory,
-                current: viewed === undefined
-                  ? models.sessionSelection(sessionId)
-                  : models.childSessionSelection(viewed.childSessionId),
+                current: activeSide !== undefined
+                  ? models.sessionSelection(activeSide.sideSessionId)
+                  : viewed === undefined
+                    ? models.sessionSelection(sessionId)
+                    : models.childSessionSelection(viewed.childSessionId),
               })
             },
             onError: (error) => {
@@ -639,6 +689,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const presentation = native ?? pituiPresetPresentation(app)
         const notify = presentation.notify
         const cardless = invocation.agent === undefined
+        if (runner.activeSide?.() !== undefined) {
+          const text = 'Agent preset switching is unavailable in a side conversation. Use /model to change the side model.'
+          if (cardless) notify(text, 'error')
+          return { kind: 'error', text }
+        }
         if (runner.currentSessionId === undefined) {
           const text = 'Select a workspace or session first (/sessions)'
           if (cardless && !invocation.signal.aborted && !runner.signal.aborted) notify(text, 'error')

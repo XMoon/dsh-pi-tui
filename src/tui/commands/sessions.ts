@@ -90,6 +90,10 @@ type SessionCommandRunner = Pick<
   | 'workspaceNextIntent'
   | 'updateWelcomeCard'
   | 'validateAutoWorkspace'
+  | 'activeSide'
+  | 'withSideWriter'
+  | 'sidechatControl'
+  | 'refreshStatus'
 >
 
 export interface SessionCommandDeps {
@@ -913,8 +917,19 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
   // title, including one the user pinned earlier. A blank session (no user
   // message yet) leaves the title untouched and informs the user.
   const titleHandler = async (invocation: CommandInvocation): Promise<CommandResult> => {
-    const scope = await runner.requireLiveSessionScope()
-    const current = (): boolean => !runner.signal.aborted && runner.isSessionScopeCurrent(scope)
+    const activeSide = runner.activeSide?.()
+    const scope = activeSide === undefined ? await runner.requireLiveSessionScope() : undefined
+    const current = (): boolean => activeSide !== undefined
+      ? !runner.signal.aborted
+        && runner.activeSide?.()?.sideSessionId === activeSide.sideSessionId
+        && runner.activeSide?.()?.viewerGeneration === activeSide.viewerGeneration
+        && (runner.workspaceArchive?.archiveState(activeSide.sideSessionId) ?? 'current') === 'current'
+      : scope !== undefined && runner.isSessionScopeCurrent(scope)
+    const withTitleWriter = async <T>(task: () => Promise<T> | T): Promise<T | undefined> => {
+      if (activeSide === undefined) return runner.withWriter(scope!, task)
+      if (runner.withSideWriter === undefined) return undefined
+      return runner.withSideWriter(activeSide, task)
+    }
     // NOTE (PR4-B2-A): these terminal error outcomes deliberately get NO extra
     // notice. Their existing owners are the Direct command card and — on the
     // sessionless local-command path — the controller's own error notice; a
@@ -934,9 +949,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // semantic writer. Both checks fence a delayed command result from a
       // session that has already been replaced.
       try {
-        const outcome = await runner.withWriter(scope, async () => {
+        const outcome = await withTitleWriter(async () => {
           if (!current()) return undefined
-          return runner.sessionWriter.rename(scope.sessionId, name)
+          return runner.sessionWriter.rename(scope?.sessionId ?? activeSide!.sideSessionId, name)
         })
         if (!current() || outcome === undefined) return stale()
         if (outcome.kind === 'committed') acceptedTitle = outcome.value.title
@@ -984,12 +999,13 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // text-bearing result's fallback where the official command-result card
       // does not carry it; on the TSP Direct mount the card IS the single owner.
       notifyTitleSuccess(`title set: ${acceptedTitle}`)
+      if (activeSide !== undefined) runner.refreshStatus()
       return { kind: 'success', text: `title set: ${acceptedTitle}` }
     }
     try {
-      const outcome = await runner.withWriter(scope, async () => {
+      const outcome = await withTitleWriter(async () => {
         if (!current()) return undefined
-        return runner.sessionWriter.refreshTitle(scope.sessionId, invocation.signal)
+        return runner.sessionWriter.refreshTitle(scope?.sessionId ?? activeSide!.sideSessionId, invocation.signal)
       })
       if (!current() || outcome === undefined) return stale()
       if (outcome.kind === 'unsupported') {
@@ -997,9 +1013,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       }
       if (outcome.title === undefined) {
         notify('no conversation yet — title left as-is', 'info')
+        if (activeSide !== undefined) runner.refreshStatus()
         return { kind: 'success' }
       }
       notify(`title regenerated: ${outcome.title}`, 'info')
+      if (activeSide !== undefined) runner.refreshStatus()
       return { kind: 'success' }
     } catch (error) {
       if (error instanceof SessionArchivedAdmissionError) {
@@ -1042,6 +1060,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       readonly directMatch?: boolean
     } = 'current',
   ): Promise<CommandResult> => {
+    if (runner.activeSide?.() !== undefined) {
+      runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+    }
     const settings = typeof options === 'string' ? { scope: options } : options
     const startupQuery = settings.initialQuery
     // A sessionless Browser's subject may name the launch Workspace only after
@@ -1077,7 +1098,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       name: 'sessions',
       description: 'List, search, and switch persisted sessions',
       input: { hint: '[query]' },
-      handler: (invocation) => openSessionsBody(invocation),
+      handler: (invocation) => {
+        if (runner.activeSide?.() !== undefined) {
+          runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+        }
+        return openSessionsBody(invocation)
+      },
       aliases: ['resume'],
       // /resume keeps its direct-resume fast path (exact id, a session-
       // prefixed prefix, or the short id prefix) — resolved against the ONE
@@ -1087,6 +1113,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // live search query (content search included). Never a second listing.
       aliasHandlers: {
         resume: async (invocation) => {
+          if (runner.activeSide?.() !== undefined) {
+            runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+          }
           const raw = invocation.rawInput.trim()
           // The ARGUMENT-FREE `/resume` is the same sessionless Browser entry
           // as `/sessions`: it must not capture a transient no-Current subject
@@ -1414,7 +1443,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
     registerOne({
       name: 'new',
       description: 'Start a fresh session in this workspace',
-      handler: () => runNewCommandWithRecovery(),
+      handler: () => {
+        if (runner.activeSide?.() !== undefined) {
+          runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+        }
+        return runNewCommandWithRecovery()
+      },
     })
   }
 
@@ -1427,7 +1461,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // /sessions and /resume (plan §8): the query is required (rejected
       // before the overlay opens), then becomes the picker's live filter and
       // feeds the debounced Host content search. There is no second picker.
-      handler: (invocation) => openSessionPicker(invocation, { header: 'search', requireQuery: true }),
+      handler: (invocation) => {
+        if (runner.activeSide?.() !== undefined) {
+          runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+        }
+        return openSessionPicker(invocation, { header: 'search', requireQuery: true })
+      },
     })
   }
 
@@ -1446,6 +1485,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       name: 'fork',
       description: 'Fork this session at the Host-selected latest completed prefix',
       handler: async () => {
+        if (runner.activeSide?.() !== undefined) {
+          return {
+            kind: 'error',
+            text: 'Fork is unavailable in a side conversation — return to the main conversation first.',
+          }
+        }
         // A sessionless-capable capture that never creates a Session: /fork
         // without a conversation refuses instead of starting one.
         const scope = runner.captureSessionScope()
@@ -1467,6 +1512,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       name: 'rewind',
       description: 'Fork this conversation from an earlier user turn (the workspace is not reverted)',
       handler: () => {
+        if (runner.activeSide?.() !== undefined) {
+          return {
+            kind: 'error',
+            text: 'Rewind is unavailable in a side conversation — return to the main conversation first.',
+          }
+        }
         // The SAME surface as the idle empty-editor double-Esc — one
         // implementation, two entries (plan §22). Sessionless it notifies
         // "no conversation to rewind" and never creates a session.

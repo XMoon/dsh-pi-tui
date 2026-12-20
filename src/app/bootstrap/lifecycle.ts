@@ -87,6 +87,12 @@ export interface SurfaceLifecycleDeps {
    *  teardown; late reads retain no surface listener. */
   readonly disposeModelDirectory?: () => void
   readonly disposeViewer: () => void
+  /** The active side-conversation view's synchronous close (live ingress
+   *  disposed before its retained Session reference release). */
+  readonly disposeSideSurface?: () => void
+  /** Bounded side-archive cleanup after the surface closed and before the
+   *  owned Session retirement starts (never truncating retirement). */
+  readonly cleanupBeforeRetirement?: () => Promise<void>
   readonly clearDraftImages: () => void
   readonly clearDraftFiles: () => void
   readonly disposeCommandCatalog: () => void
@@ -179,6 +185,8 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposeExitIntent,
     disposeModelDirectory = () => {},
     disposeViewer,
+    disposeSideSurface = () => {},
+    cleanupBeforeRetirement,
     clearDraftImages,
     clearDraftFiles,
     disposeCommandCatalog,
@@ -281,6 +289,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // follows this step. Late-bound (`viewerRef`): a startup failure can run
       // this cleanup before the viewer owner exists (TDZ guard).
       () => disposeViewer(),
+      () => disposeSideSurface(),
       // The pasted-image intake retires BEFORE its draft store: a pending
       // read must not stage bytes or replace a token after the stores go.
       () => disposePastedImageIntake(),
@@ -413,7 +422,16 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // unloading fiber or race it. The retirement's settlement is the
       // returned outcome; a disposal failure is recorded, never swapped
       // in front of a retirement failure.
-      const teardown = releaseSettled.then(() => retireOwnedSession())
+      const afterSurface = () => cleanupBeforeRetirement === undefined
+        ? Promise.resolve()
+        : Promise.resolve(cleanupBeforeRetirement()).catch(error => {
+            try {
+              diag.warn('side exit cleanup failed', { error: safeErrorMessage(error) })
+            } catch {
+              // No lower sink.
+            }
+          })
+      const teardown = releaseSettled.then(afterSurface).then(() => retireOwnedSession())
         .then(
           report => disposeSelectedTransport()
             .catch(error => { diag.warn('selected transport disposal failed', { error: safeErrorMessage(error) }) })

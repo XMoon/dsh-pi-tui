@@ -45,6 +45,8 @@ export interface UserShellPresentationPlacement {
   readonly turn: number | undefined
   readonly target: 'anchored' | 'deferred-to-latest' | 'beginning'
   readonly acceptedOrder: number
+  /** Set when this run was accepted from a side conversation composer. */
+  readonly sideSessionId?: string
 }
 
 /** Client-local Session-submission outcome shown on a retained `!` card. The
@@ -210,6 +212,9 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
 ): UserShellOwner {
   // Abort handle for the currently running Host user-shell run.
   let shellController: AbortController | undefined
+  /** The Session scope that admitted the current shell run (subject fence for
+   *  cancelRun/interrupt across Main ↔ Side). */
+  let shellScope: LiveSessionScope | undefined
 
   /** Read-only view of the one in-flight Host user-shell run. */
   const isRunning = (): boolean => shellController !== undefined
@@ -218,6 +223,8 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
   const cancelRun = (): boolean => {
     const controller = shellController
     if (controller === undefined) return false
+    const current = deps.captureLiveScope()
+    if (shellScope !== undefined && current !== undefined && shellScope.sessionId !== current.sessionId) return false
     controller.abort()
     return true
   }
@@ -299,6 +306,7 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
     }
     shellController?.abort()
     shellController = new AbortController()
+    shellScope = scope
     const localSignal = shellController.signal
     // The card reference this run owns: settling by identity keeps a
     // settled old run from overwriting a newer run's card (updateLastLocal
@@ -313,7 +321,10 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
     }, placement)
     /** Release the controller only when it still guards THIS run. */
     const releaseController = (): void => {
-      if (shellController?.signal === localSignal) shellController = undefined
+      if (shellController?.signal === localSignal) {
+        shellController = undefined
+        shellScope = undefined
+      }
     }
     /**
      * Submit the completed run to the session (context mode only):
@@ -484,6 +495,8 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
 
   const dispose = (): void => {
     shellController?.abort()
+    shellController = undefined
+    shellScope = undefined
   }
 
   return {

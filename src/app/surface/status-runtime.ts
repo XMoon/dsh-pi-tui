@@ -173,6 +173,21 @@ export interface StatusRuntimeDeps {
       readonly stats: StatsFolder
     } | undefined
   }
+  /** The active side conversation's read model (mutually exclusive with the
+   *  subagent viewer). Session-owned facts still come from
+   *  `sessionStatus(side.id)`. */
+  readonly side?: {
+    readonly read: () => {
+      readonly id: string
+      readonly parentSessionId: string
+      readonly activity: 'idle' | 'running'
+      readonly compactionPhase: 'idle' | 'summarizing' | 'applying'
+      readonly mainActivity: 'idle' | 'running' | 'waiting'
+      readonly mainRunningElapsedMs?: number
+      readonly queuedCount?: number
+      readonly stats: StatsFolder
+    } | undefined
+  }
   /** The diagnostics channel for OWNED async operations (the permission
    *  cycle's runOwned settlement; see docs/architecture/failure-model.md). */
   readonly diag: Diag
@@ -758,26 +773,40 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // supplies the child IDENTITY facts, never the Session facts). It
     // decides no writer authority and no child activity.
     const viewed = deps.viewer.read()
+    const side = deps.side?.read()
+    const secondary = side !== undefined ? side : viewed
     // ONE SessionStatus cut for the viewed child, taken in the SAME
     // synchronous step as the identity above: no later re-read can name a
     // different subject than the one whose facts are committed below. The
     // MAIN subject keeps its existing Agent/projection reads untouched (a
     // cheap refresh must not add a projection batch to the main hot path).
-    const childStatus = viewed === undefined ? undefined : deps.sessionStatus(viewed.id)
-    const displayView: ViewStatus = viewed === undefined
-      ? { subject: { kind: 'main' } }
-      : resolveDisplaySubject({
-          childSessionId: viewed.id,
-          label: viewed.label,
-          mode: viewed.mode,
-          activity: viewed.activity,
+    const childStatus = secondary === undefined ? undefined : deps.sessionStatus(secondary.id)
+    const displayView: ViewStatus = side !== undefined
+      ? resolveDisplaySubject(undefined, {
+          id: side.id,
+          parentSessionId: side.parentSessionId,
+          ...(childStatus?.title === undefined || childStatus.title === '' ? {} : { title: childStatus.title }),
+          activity: side.activity,
+          mainActivity: side.mainActivity,
+          ...(side.mainRunningElapsedMs === undefined ? {} : { mainRunningElapsedMs: side.mainRunningElapsedMs }),
+          ...(side.queuedCount === undefined ? {} : { queuedCount: side.queuedCount }),
+          compacting: side.compactionPhase === 'summarizing',
+          applyingCompaction: side.compactionPhase === 'applying',
         })
+      : viewed === undefined
+        ? { subject: { kind: 'main' } }
+        : resolveDisplaySubject({
+            childSessionId: viewed.id,
+            label: viewed.label,
+            mode: viewed.mode,
+            activity: viewed.activity,
+          })
     // The derivations mint fresh objects every call: only sections whose
     // CONTENT actually changed are committed — an identical refresh must
     // not churn the store's revision (the store compares by identity) nor
     // wake the command runner's refresh on every streaming event.
     const current = deps.surface.status.snapshot()
-    const composition = viewed === undefined
+    const composition = secondary === undefined
       ? deriveCompositionStatus()
       : childCompositionStatus(childStatus, deps.model.displayEffort)
     // The access section (permission preset / sandbox mode / approval
@@ -799,7 +828,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // child's subject, the main surface the main session's. A missing or
     // non-ready observation leaves those facts ABSENT (never a guessed
     // default), exactly like any other unavailable authority.
-    const policySubjectId = viewed === undefined ? deps.currentSessionId() : viewed.id
+    const policySubjectId = secondary === undefined ? deps.currentSessionId() : secondary.id
     // The previous DISPLAY SUBJECT's observation truth is retired when the
     // subject changes (viewer exit, session switch): a child's facts must never
     // linger as the main session's, nor vice versa.
@@ -820,7 +849,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     const approvalFact = policyFacts?.approval.state === 'ready'
       ? { policy: policyFacts.approval.effective }
       : undefined
-    if (viewed !== undefined) {
+    if (secondary !== undefined) {
       // M3-5 PR1 §9.4: the CHILD's access is the projection-authoritative
       // permission preset only — the parent's service-derived sandbox /
       // approval / permission never rides the child surface, and an absent
@@ -873,7 +902,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
         ...approvalFact === undefined ? {} : { approval: approvalFact },
       }
     }
-    const collaboration = viewed === undefined
+    const collaboration = secondary === undefined
       ? {
           plan: deps.remote !== undefined && deps.liveAgent() === undefined
             ? deriveRemotePlanStatus(deps.remote.plan(deps.currentSessionId()))
@@ -886,12 +915,12 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // every Remote LIVE Session (main AND child) carries a Host cwd that is
     // not one, so its branch is omitted; only a Remote Sessionless surface's
     // Client launch cwd keeps a local branch.
-    const displayCwd = viewed === undefined ? liveCwd : (childStatus?.cwd ?? '')
+    const displayCwd = secondary === undefined ? liveCwd : (childStatus?.cwd ?? '')
     // The DISPLAY SUBJECT's unknown effective directory is stated in words
     // (plan §B2 UI: 不可用状态有文字) — for the child viewer too, whose slot
     // must never be an empty line and must never borrow the parent's workspace.
     // A sessionless surface keeps its Client launch cwd.
-    const cwdUnavailable = viewed === undefined
+    const cwdUnavailable = secondary === undefined
       ? liveCwd === ''
         && (deps.liveAgent() !== undefined || deps.remote !== undefined)
         && deps.currentSessionId() !== undefined
@@ -901,7 +930,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // a read of this Client's .git/HEAD.
     const liveBranchIsClientLocal = deps.remote === undefined
       || deps.currentSessionId() === undefined
-    const displayBranchIsClientLocal = viewed === undefined
+    const displayBranchIsClientLocal = secondary === undefined
       ? liveBranchIsClientLocal
       : deps.remote === undefined
     const workspaceBase = deriveWorkspaceStatus(displayCwd, displayBranchIsClientLocal)
@@ -909,7 +938,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // The Remote branch's event window is BOUNDED: its fold cannot count the
     // session's lifetime tokens, so the official `tokenUsage` projection (and
     // the route's context capacity) own them there. Direct keeps the fold.
-    const remoteUsageFacts = viewed === undefined && deps.liveAgent() === undefined && deps.remote !== undefined
+    const remoteUsageFacts = secondary === undefined && deps.liveAgent() === undefined && deps.remote !== undefined
       ? (() => {
           const status = mainSessionStatus()
           // ALWAYS the override object on the Remote branch, even when a
@@ -927,11 +956,11 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // tokens/context are the official SessionStatus facts ONLY — an always-
     // present override object keeps the bounded fold from ever standing in
     // for a session total (M3-5 PR1 §9.5).
-    const subjectStats = viewed === undefined ? stats : viewed.stats.snapshot()
+    const subjectStats = secondary === undefined ? stats : secondary.stats.snapshot()
     const childContextTokens = childStatus?.context === undefined
       ? undefined
       : contextPressureOccupancy(childStatus.context)
-    const baseUsage = viewed === undefined
+    const baseUsage = secondary === undefined
       ? usageFromStats(
           subjectStats,
           contextTokens,
@@ -954,7 +983,7 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // never a bounded page window's re-fold, and an absent projection omits
     // the values instead of painting zeros.
     const derivedPerformance = derivePerformance(
-      viewed === undefined ? mainSessionStatus()?.performance : childStatus?.performance,
+      secondary === undefined ? mainSessionStatus()?.performance : childStatus?.performance,
     )
     const usage = {
       ...baseUsage,
@@ -984,12 +1013,12 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     // summary/panel, extension snapshot, /status). An absent child fact is
     // UNKNOWN here, never the parent's value. It travels in the SAME atomic
     // commit as the store patch below.
-    const presentation = viewed === undefined
+    const presentation = secondary === undefined
       ? undefined
       : {
           // The child IDENTITY is the Viewer/Subagent authority's fact (D2),
           // not a SessionStatus fact.
-          sessionId: viewed.id,
+          sessionId: secondary.id,
           workspaceRoot: workspace.cwd,
           // An absent child title is UNKNOWN (''), never the parent's title.
           title: childStatus?.title ?? '',

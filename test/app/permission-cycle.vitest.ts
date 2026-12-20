@@ -55,6 +55,8 @@ function harness(options: {
   readonly transportStaleAfterApply?: boolean
   /** The sync admission finds NO live scope (the sessionless surface). */
   readonly noScope?: boolean
+  /** The authority's active Session identity (a Side id when a Side is displayed). */
+  readonly targetSessionId?: string
 }) {
   const applied: Array<{ sessionId: string; presetId: string }> = []
   /** The EXACT signal argument each apply received (undefined when the
@@ -95,7 +97,7 @@ function harness(options: {
     permissionCycle: {
       captureLiveScope: () => options.noScope === true
         ? undefined
-        : ({ subject: {}, sessionId: 'session-a', generation: 1 }) as never,
+        : ({ subject: {}, sessionId: options.targetSessionId ?? 'session-a', generation: 1 }) as never,
       isScopeCurrent: () => scopeCurrent,
       captureTransportToken: () => ({ token: 'transport-identity' }),
       isTransportTokenCurrent: () => transportCurrent,
@@ -150,6 +152,14 @@ test('the cycle computes next from the projection current and dispatches EXACTLY
   assert.deepEqual(h.applySignals, [undefined], 'the gesture never invents its own cancellation lifetime')
   assert.deepEqual(h.notices.map(notice => notice.message), ['permission: workspace-write'],
     'the notice is the gesture feedback')
+})
+
+test('a Side permission cycle applies the Side session id through the Side authority scope', async () => {
+  const h = harness({ current: 'read-only', targetSessionId: 'side-1' })
+  h.runtime.cyclePermission()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(h.applied, [{ sessionId: 'side-1', presetId: 'workspace-write' }])
+  assert.deepEqual(h.notices.map(notice => notice.message), ['permission: workspace-write'])
 })
 
 test('the shared apply primitive still lets the cycle traverse a non-standard auto preset', async () => {

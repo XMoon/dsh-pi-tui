@@ -1,0 +1,769 @@
+import assert from 'node:assert/strict'
+import { test } from 'vitest'
+import {
+  createSideSurfaceController,
+  type SideSurfaceDeps,
+  type SideView,
+  type SideViewLiveSinks,
+  type SideViewSource,
+  type SideViewSnapshot,
+} from '../../src/app/surface/side-surface-runtime.ts'
+import { createRemoteSideViewSource } from '../../src/app/remote/side-view.ts'
+import { stripActionCardFences } from '../../src/tui/presentation/action-cards.ts'
+import type { RemoteLiveIngress, RemoteLiveIngressHydrate, RemoteLiveIngressSinks } from '../../src/app/remote/live-ingress.ts'
+import type { PresentationReadSnapshot } from '../../src/runtime/presentation-read-port.ts'
+import type { SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
+import type { SidechatArchiveUnusedOutcome, SidechatForkOutcome, SidechatPort, SideConversationsSnapshot } from '../../src/runtime/sidechat-port.ts'
+import type { WriteOutcome } from '../../src/runtime/session-writer-port.ts'
+import type { SessionScope, LiveSessionScope } from '../../src/app/session/scope.ts'
+import type { SurfaceRuntime } from '../../src/app/surface/runtime.ts'
+
+type Event = SessionPresentationEvent
+
+function durableTurn(text: string, turn = 0): Event[] {
+  let seq = turn * 10
+  return [
+    { type: 'turn/start', seq: seq++, time: seq, data: { turn } },
+    { type: 'user/message', seq: seq++, time: seq, data: { content: [{ type: 'text', text: 'question' }], source: { kind: 'user' } } },
+    {
+      type: 'assistant/message',
+      seq: seq++, time: seq,
+      data: {
+        turn, step: 0,
+        message: { id: `m${turn}`, role: 'assistant', content: [{ type: 'text', text }], source: { kind: 'assistant' } },
+      },
+    },
+    { type: 'turn/end', seq: seq++, time: seq, data: { turn, reason: { kind: 'completed' } } },
+  ] as unknown as Event[]
+}
+
+interface FakeApp {
+  sideMode: { parentSessionId: string; sideSessionId: string } | undefined
+  generation: number
+  visible: string
+  mainDraft: string
+  sideDrafts: Map<string, string>
+  setSideMode(mode: { parentSessionId: string; sideSessionId: string } | undefined, options?: { restoreMainDraft?: boolean }): void
+  getViewerGeneration(): number
+  appendToMainDraft(text: string): void
+  setSideDraft(sideSessionId: string, text: string): void
+  restoreSideDraft(sideSessionId: string, text: string): 'merged-verbatim' | 'merged'
+  getSideDraft(sideSessionId: string): string
+}
+
+function fakeApp(): FakeApp {
+  const app: FakeApp = {
+    sideMode: undefined,
+    generation: 0,
+    visible: 'main draft',
+    mainDraft: 'main draft',
+    sideDrafts: new Map(),
+    setSideMode(mode, options) {
+      app.generation += 1
+      if (mode === undefined) {
+        if (app.sideMode !== undefined) app.sideDrafts.set(app.sideMode.sideSessionId, app.visible)
+        app.sideMode = undefined
+        app.visible = options?.restoreMainDraft === false ? '' : app.mainDraft
+        return
+      }
+      if (app.sideMode === undefined) app.mainDraft = app.visible
+      app.sideMode = mode
+      app.visible = app.sideDrafts.get(mode.sideSessionId) ?? ''
+    },
+    getViewerGeneration: () => app.generation,
+    appendToMainDraft(text: string) {
+      app.mainDraft = app.mainDraft === '' ? text : `${app.mainDraft}\n\n${text}`
+    },
+    setSideDraft(sideSessionId, text) {
+      app.sideDrafts.set(sideSessionId, text)
+      if (app.sideMode?.sideSessionId === sideSessionId) app.visible = text
+    },
+    getSideDraft(sideSessionId) {
+      return app.sideMode?.sideSessionId === sideSessionId
+        ? app.visible
+        : (app.sideDrafts.get(sideSessionId) ?? '')
+    },
+    restoreSideDraft(sideSessionId, text) {
+      const current = app.getSideDraft(sideSessionId)
+      const merged = current === '' ? text : `${current}\n\n${text}`
+      app.sideDrafts.set(sideSessionId, merged)
+      if (app.sideMode?.sideSessionId === sideSessionId) app.visible = merged
+      return merged === text ? 'merged-verbatim' : 'merged'
+    },
+  }
+  return app
+}
+
+interface FixtureOptions {
+  readonly available?: boolean
+  readonly fork?: (parentSessionId: string) => Promise<SidechatForkOutcome>
+  readonly waitUntilListed?: (childSessionId: string) => Promise<'listed' | 'cancelled' | 'disconnected'>
+  readonly list?: SideConversationsSnapshot
+  readonly initialEvents?: Event[]
+  readonly rowFor?: (sessionId: string) => { origin?: 'subagent' | 'side' | 'rewind'; running: boolean } | undefined
+  readonly archiveUnused?: (sideSessionId: string, signal?: AbortSignal) => Promise<SidechatArchiveUnusedOutcome>
+  readonly preparePrompt?: (sessionId: string, text: string) => Promise<unknown>
+}
+
+function makeFixture(options: FixtureOptions = {}) {
+  const app = fakeApp()
+  const logs: string[] = []
+  const effects = {
+    routes: [] as Array<{ sessionId: string; event: Event }>,
+    refreshes: 0,
+    pendingRefreshes: 0,
+    withdrawals: 0,
+    notifications: [] as Array<{ text: string; kind?: 'info' | 'error' }>,
+    forks: [] as string[],
+    archives: [] as string[],
+    cancels: [] as string[],
+    prompts: [] as Array<{ sessionId: string; text: unknown; mode: string }>,
+    clipboard: [] as string[],
+    exitView: 0,
+    refreshProjections: [] as string[],
+    pins: [] as string[],
+    pinReleases: [] as string[],
+    loadsOlder: 0,
+    liveSinks: undefined as SideViewLiveSinks<Event> | undefined,
+    liveDisposed: 0,
+    refReleased: 0,
+    sideRows: new Map<string, { origin?: 'subagent' | 'side' | 'rewind'; running: boolean }>(),
+    archiveStates: new Map<string, 'current' | 'archived' | 'unknown'>(),
+    sidechatDisposed: 0,
+    viewerViewing: false,
+  }
+  const archiveListeners = new Set<() => void>()
+  const sessionListeners = new Set<() => void>()
+  const eligibilityListeners = new Set<() => void>()
+  let eligibility: Array<{ sessionId: string; live?: boolean }> = []
+  let currentParent = 'main-1'
+  let parentScopeCurrent = true
+  let running = false
+  let revision = 1
+  let durable = options.initialEvents ?? durableTurn('side answer')
+  let promptOutcome: WriteOutcome = { kind: 'committed', value: undefined }
+  let cancelOutcome: WriteOutcome = { kind: 'committed', value: undefined }
+  let archiveOutcome: SidechatArchiveUnusedOutcome = { kind: 'archived' }
+  let activePinRelease: (() => void) | undefined
+
+  const sideView: SideViewSource<Event> = {
+    async open(target): Promise<SideView<Event> | undefined> {
+      const snapshot: SideViewSnapshot<Event> = {
+        durableEvents: durable,
+        liveInputs: [],
+        activity: running ? 'running' : 'idle',
+        cwd: '/side',
+        revision,
+      }
+      return {
+        sideSessionId: target.sideSessionId,
+        parentSessionId: target.parentSessionId,
+        snapshot,
+        async rehydrate() {
+          return {
+            durableEvents: durable,
+            liveInputs: [],
+            activity: running ? 'running' : 'idle',
+            cwd: '/side',
+            revision,
+            commit: (write: () => void) => {
+              write()
+              return true
+            },
+          }
+        },
+        async loadOlder() { effects.loadsOlder += 1 },
+        currentActivity: () => running ? 'running' : 'idle',
+        subscribe(sinks) {
+          effects.liveSinks = sinks
+          return { dispose: () => { effects.liveDisposed += 1 } }
+        },
+        release() { effects.refReleased += 1 },
+      }
+    },
+    pinGeneration(sessionId) {
+      effects.pins.push(sessionId)
+      return { release: () => { effects.pinReleases.push(sessionId) } }
+    },
+    sessionRow(sessionId) {
+      if (options.rowFor !== undefined) return options.rowFor(sessionId)
+      return effects.sideRows.get(sessionId)
+    },
+    subscribeSessions(listener) {
+      sessionListeners.add(listener)
+      return () => { sessionListeners.delete(listener) }
+    },
+  }
+
+  const sidechat: SidechatPort = {
+    available: () => options.available ?? true,
+    fork: async (parentSessionId) => {
+      effects.forks.push(parentSessionId)
+      if (options.fork !== undefined) return options.fork(parentSessionId)
+      const id = `side-${effects.forks.length}`
+      effects.sideRows.set(id, { origin: 'side', running: false, ...(effects.sideRows.get(id) ?? {}) })
+      effects.archiveStates.set(id, 'current')
+      return { kind: 'forked', sessionId: id }
+    },
+    waitUntilListed: async (childSessionId) => {
+      if (options.waitUntilListed !== undefined) return options.waitUntilListed(childSessionId)
+      if (!effects.sideRows.has(childSessionId)) effects.sideRows.set(childSessionId, { origin: 'side', running: false })
+      if (!effects.archiveStates.has(childSessionId)) effects.archiveStates.set(childSessionId, 'current')
+      effects.sideRows.set(childSessionId, effects.sideRows.get(childSessionId)!)
+      return 'listed'
+    },
+    archiveUnused: async (sideSessionId, requestOptions) => {
+      effects.archives.push(sideSessionId)
+      if (options.archiveUnused !== undefined) return options.archiveUnused(sideSessionId, requestOptions?.signal)
+      return archiveOutcome
+    },
+    readSideConversations: () => options.list ?? { availability: 'ready', items: [] },
+    subscribeSideConversations: () => () => {},
+    refreshProjections: async (parentSessionId) => { effects.refreshProjections.push(parentSessionId) },
+    dispose: () => { effects.sidechatDisposed += 1 },
+  }
+
+  let controller: ReturnType<typeof createSideSurfaceController<Event>> | undefined
+  const surface = {
+    get app() { return app },
+    routeSessionEvent(session: { id: string }, event: Event) {
+      effects.routes.push({ sessionId: session.id, event })
+      const read = controller?.read()
+      if (read !== undefined && read.id === session.id) {
+        read.folder.apply([event])
+        read.stats.apply([event])
+      }
+    },
+    repaint: () => {},
+    withdrawReplacedPresentation: () => { effects.withdrawals += 1 },
+    refreshPendingInput: () => { effects.pendingRefreshes += 1 },
+  } as unknown as SurfaceRuntime<Event>
+
+  const deps: SideSurfaceDeps<Event> = {
+    surface,
+    diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} } as never,
+    isCleanedUp: () => false,
+    signal: new AbortController().signal,
+    sidechat,
+    sideView,
+    sessionWriter: {
+      prompt: async (sessionId, message, mode) => {
+        effects.prompts.push({ sessionId, text: message, mode })
+        return promptOutcome
+      },
+      updateQueue: async () => ({ kind: 'committed', value: undefined }),
+      cancel: async (sessionId) => { effects.cancels.push(sessionId); return cancelOutcome },
+      rename: async () => ({ kind: 'committed', value: { title: '' } }),
+      refreshTitle: async () => ({ kind: 'ok', title: undefined }),
+    },
+    pendingInputReader: {
+      snapshot: () => undefined,
+    } as never,
+    summaryKeys: () => [],
+    preparePrompt: async (sessionId, text) => options.preparePrompt !== undefined
+      ? await options.preparePrompt(sessionId, text)
+      : { text },
+    copyToClipboard: async text => { effects.clipboard.push(text); return true },
+    stripActionCardFences,
+    workspaceArchive: {
+      archiveState: sessionId => effects.archiveStates.get(sessionId) ?? 'current',
+      subscribe(listener) {
+        archiveListeners.add(listener)
+        return () => { archiveListeners.delete(listener) }
+      },
+    },
+    viewer: {
+      isViewing: () => effects.viewerViewing,
+      exitView: () => { effects.exitView += 1; effects.viewerViewing = false; return true },
+    },
+    parent: {
+      captureScope: () => ({ sessionId: currentParent }) as SessionScope,
+      isScopeCurrent: () => parentScopeCurrent,
+      currentSessionId: () => currentParent,
+      exists: sessionId => sessionId === 'main-1' || sessionId === currentParent,
+    },
+    refreshStatus: () => { effects.refreshes += 1 },
+    restoreMainTranscriptAnchor: () => {},
+    forwardedAnswerEligibility: () => eligibility,
+    subscribeForwardedAnswerEligibility: (listener) => {
+      eligibilityListeners.add(listener)
+      return () => { eligibilityListeners.delete(listener) }
+    },
+    notify: (text, kind) => { effects.notifications.push({ text, kind }) },
+    now: () => 1_000,
+  }
+  controller = createSideSurfaceController(deps)
+
+  return {
+    app,
+    effects,
+    controller,
+    deps,
+    logs,
+    setRunning(next: boolean) { running = next },
+    setDurable(next: Event[], nextRevision = revision) { durable = next; revision = nextRevision },
+    setPromptOutcome(outcome: WriteOutcome) { promptOutcome = outcome },
+    setCancelOutcome(outcome: WriteOutcome) { cancelOutcome = outcome },
+    setArchiveOutcome(outcome: SidechatArchiveUnusedOutcome) { archiveOutcome = outcome },
+    markArchive(sessionId: string, state: 'current' | 'archived' | 'unknown') {
+      effects.archiveStates.set(sessionId, state)
+      for (const listener of [...archiveListeners]) listener()
+    },
+    markRow(sessionId: string, row: { origin?: 'subagent' | 'side' | 'rewind'; running: boolean } | undefined) {
+      if (row === undefined) effects.sideRows.delete(sessionId)
+      else effects.sideRows.set(sessionId, row)
+    },
+    notifySessions() { for (const listener of [...sessionListeners]) listener() },
+    setEligibility(next: Array<{ sessionId: string; live?: boolean }>) {
+      eligibility = next
+      for (const listener of [...eligibilityListeners]) listener()
+    },
+    setParent(next: string) { currentParent = next },
+    setParentScopeCurrent(next: boolean) { parentScopeCurrent = next },
+    setRevision(next: number) { revision = next },
+    liveSinks: () => effects.liveSinks,
+    stashPinRelease(fn: () => void) { activePinRelease = fn },
+    get pinRelease() { return activePinRelease },
+  }
+}
+
+async function openSide(fixture: ReturnType<typeof makeFixture>, prompt?: string) {
+  const result = await fixture.controller.openNewSide(prompt)
+  assert.equal(result.kind, 'success', `openNewSide failed: ${JSON.stringify(result)}`)
+  const ref = fixture.controller.activeSideRef()
+  assert.ok(ref !== undefined)
+  return ref
+}
+
+test('side controller: forks, mounts, sends the first prompt, and restores failed/indeterminate prompts', async () => {
+  const fixture = makeFixture()
+  let subjectChanges = 0
+  fixture.controller.subscribeSubjectChange(() => { subjectChanges += 1 })
+  const ref = await openSide(fixture, 'first message')
+  assert.equal(fixture.effects.forks.length, 1)
+  assert.equal(fixture.effects.prompts[0]?.sessionId, ref.sideSessionId)
+  assert.equal(fixture.effects.prompts[0]?.mode, 'queue')
+  assert.equal(fixture.app.sideMode?.sideSessionId, ref.sideSessionId)
+  assert.equal((fixture.controller.read()?.folder.messages().length ?? 0) > 0, true)
+  assert.equal(subjectChanges, 1, 'mount publishes the subject change for interaction/exit waiters')
+  assert.equal(fixture.effects.withdrawals, 1, 'mount withdraws the replaced Main presentation first')
+  assert.equal((await fixture.controller.openNewSide()).kind, 'error')
+  assert.equal(fixture.effects.forks.length, 1)
+
+  fixture.controller.exitToMain()
+  assert.equal(subjectChanges, 2, 'exit publishes the subject change')
+  assert.equal(fixture.effects.withdrawals, 2, 'exit withdraws the Side presentation')
+  assert.equal(fixture.app.sideMode, undefined)
+  assert.equal(fixture.app.visible, 'main draft')
+  assert.equal(fixture.controller.isActive(), false)
+
+  // A second /side forks a fresh independent side (never reuses the first).
+  fixture.setPromptOutcome({ kind: 'rejected', error: { code: 'session/refused', message: 'no start' } })
+  const second = await fixture.controller.openNewSide('keep me')
+  assert.notEqual(second.kind, 'success')
+  assert.equal(fixture.effects.forks.length, 2)
+  assert.equal(fixture.controller.read()?.id, 'side-2')
+  assert.equal(fixture.app.getSideDraft('side-2'), 'keep me')
+
+  fixture.controller.exitToMain()
+  fixture.setPromptOutcome({ kind: 'indeterminate', error: { code: 'session/unknown', message: 'unknown' } })
+  const third = await fixture.controller.openNewSide('unknown prompt')
+  assert.equal(third.kind, 'error')
+  assert.equal(fixture.app.getSideDraft('side-3'), 'unknown prompt')
+  await fixture.controller.cleanupCreatedSidesOnExit()
+  assert.ok(!fixture.effects.archives.includes('side-3'), 'indeterminate first submit forbids archiveUnused')
+})
+
+test('side controller: unavailable plugin, fork refusals, and workspace-attach warning', async () => {
+  const unavailable = makeFixture({ available: false })
+  const denied = await unavailable.controller.openNewSide()
+  assert.equal(denied.kind, 'error')
+  assert.match(denied.text ?? '', /dsh plugin add @deepseek-ai\/dsh-client-ui-sidechat/)
+  assert.match(denied.text ?? '', /restart the Client/)
+
+  const refused = makeFixture({
+    fork: async () => ({ kind: 'no-started-turn', message: 'No started turn to fork.' }),
+  })
+  assert.deepEqual(await refused.controller.openNewSide(), { kind: 'error', text: 'No started turn to fork.' })
+
+  const attached = makeFixture({
+    fork: async () => ({ kind: 'forked-workspace-attach-failed', sessionId: 'side-attach', message: 'workspace missing' }),
+    initialEvents: durableTurn('hi'),
+  })
+  await openSide(attached)
+  assert.ok(attached.effects.notifications.some(n => n.text.includes('workspace missing')))
+  assert.equal(attached.controller.read()?.id, 'side-attach')
+})
+
+test('side controller: toggle, draft restore, quote, and archive cleanup', async () => {
+  const fixture = makeFixture({
+    initialEvents: durableTurn('Here is the answer\n\n```action-card\n{"x":1}\n```\n'),
+    archiveUnused: async () => ({ kind: 'kept' }),
+  })
+  const noSide = await fixture.controller.toggle()
+  assert.equal(noSide.kind, 'info')
+  assert.equal(fixture.effects.forks.length, 0, 'Alt+S without an active side must not fork')
+  const viewerFixture = makeFixture()
+  viewerFixture.effects.viewerViewing = true
+  assert.equal((await viewerFixture.controller.toggle()).kind, 'info')
+  assert.equal(viewerFixture.effects.exitView, 1, 'Alt+S leaves Subagent Viewer before main Side rule')
+
+  const ref = await openSide(fixture)
+  fixture.app.visible = 'side draft text'
+  const exiting = await fixture.controller.toggle()
+  assert.equal(exiting.kind, 'success')
+  assert.equal(fixture.app.visible, 'main draft')
+  assert.equal(fixture.app.getSideDraft(ref.sideSessionId), 'side draft text')
+  assert.ok(fixture.effects.archives.includes(ref.sideSessionId))
+  const reentered = await fixture.controller.toggle()
+  assert.equal(reentered.kind, 'success', 'the remembered Side re-enters without a new fork')
+  assert.equal(fixture.effects.forks.length, 1, 'remembered re-entry never forks')
+  assert.equal(fixture.controller.read()?.id, ref.sideSessionId)
+  fixture.controller.exitToMain()
+
+  // Quote the completed reply through the real controller.
+  const second = makeFixture({ initialEvents: durableTurn('Quoted reply\nmore') })
+  await openSide(second)
+  const quoted = await second.controller.quoteSideToMain()
+  assert.equal(quoted.kind, 'success')
+  assert.ok(second.app.mainDraft.includes('> Quoted reply'))
+  assert.ok(second.app.mainDraft.includes('> more'))
+  assert.ok(!second.app.mainDraft.includes('action-card'))
+  assert.equal(second.controller.isActive(), false)
+
+  // Archived parent falls back to the clipboard instead of touching Main.
+  const archivedParent = makeFixture({ initialEvents: durableTurn('Clipboard answer') })
+  await openSide(archivedParent)
+  archivedParent.markArchive('main-1', 'archived')
+  const fallback = await archivedParent.controller.quoteSideToMain()
+  assert.equal(fallback.kind, 'info')
+  assert.deepEqual(archivedParent.effects.clipboard, ['Clipboard answer'])
+  assert.equal(archivedParent.app.mainDraft, 'main draft')
+  assert.equal(archivedParent.controller.isActive(), true)
+
+  // Main quote is refused.
+  assert.equal((await makeFixture().controller.quoteSideToMain()).kind, 'error')
+})
+
+test('side controller: external archive auto-exits, live event fold and side stop idle proof', async () => {
+  const fixture = makeFixture({ initialEvents: durableTurn('initial') })
+  await openSide(fixture)
+  assert.deepEqual(await fixture.controller.interrupt(), { kind: 'committed', value: undefined })
+  assert.deepEqual(fixture.effects.cancels, ['side-1'])
+  const sinks = fixture.liveSinks()
+  assert.ok(sinks !== undefined)
+  const before = fixture.effects.refreshes
+  const compactionStart = { type: 'compaction/start', seq: 90, time: 90, data: { compactionId: 'c1' } } as unknown as Event
+  sinks.onDurableEvent(compactionStart)
+  assert.equal(fixture.controller.read()?.compactionPhase, 'summarizing')
+  assert.ok(fixture.effects.routes.some(route => route.event === compactionStart))
+  sinks.onSessionSnapshotChanged()
+  assert.ok(fixture.effects.refreshes > before)
+
+  fixture.setRunning(true)
+  fixture.setCancelOutcome({ kind: 'committed', value: undefined })
+  const ref = fixture.controller.activeSideRef()!
+  const stopPromise = fixture.controller.stopForExit(ref, new AbortController().signal)
+  await Promise.resolve()
+  fixture.setRunning(false)
+  sinks.onSessionSnapshotChanged()
+  assert.deepEqual(await stopPromise, { kind: 'stopped' })
+  assert.ok(fixture.effects.pins.includes(ref.sideSessionId))
+  assert.ok(fixture.effects.pinReleases.includes(ref.sideSessionId))
+
+  fixture.markArchive(ref.sideSessionId, 'archived')
+  assert.equal(fixture.controller.isActive(), false)
+  assert.ok(fixture.effects.notifications.some(n => n.text.includes('archived')))
+  assert.equal(fixture.app.visible, 'main draft')
+})
+
+test('side controller: a refold preserves the active history window anchor', async () => {
+  const initial = Array.from({ length: 25 }, (_, turn) => durableTurn(`answer ${turn}`, turn)).flat()
+  const fixture = makeFixture({ initialEvents: initial })
+  await openSide(fixture)
+  const read = fixture.controller.read()
+  assert.ok(read !== undefined)
+  const window = read.window
+  assert.equal(window.moveOlder(), true, 'the Side starts an older history page')
+  const anchored = window.state()
+  assert.equal(anchored.mode, 'history')
+  assert.ok(anchored.endTurn !== undefined)
+
+  const next = [
+    ...initial,
+    ...durableTurn('answer 25', 25),
+  ]
+  fixture.setDurable(next, 2)
+  const before = fixture.effects.refreshes
+  fixture.liveSinks()?.onWindowRefoldRequired()
+  const deadline = Date.now() + 1000
+  while (fixture.effects.refreshes <= before) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for Side refold')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(fixture.controller.read()?.window, window, 'the same window controller is updated in place')
+  assert.deepEqual(window.state(), anchored, 'refold keeps history mode and the endTurn anchor')
+  assert.equal(window.isLatest(), false)
+})
+
+test('side controller: exiting while the first prompt prepares cancels quietly and restores the Side draft', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const fixture = makeFixture({
+    preparePrompt: async (_sessionId, text) => {
+      entered()
+      await gate
+      return { text }
+    },
+  })
+  const opening = fixture.controller.openNewSide('keep first prompt')
+  await started
+  fixture.app.setSideDraft('side-1', 'existing ')
+  assert.equal(fixture.controller.exitToMain(), true)
+  release()
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  assert.equal(fixture.effects.prompts.length, 0, 'the stale first prompt never reaches the Side writer')
+  assert.equal(fixture.app.getSideDraft('side-1'), 'existing \n\nkeep first prompt',
+    'the submitted prompt restores onto the parked Side draft without overwriting it')
+  assert.deepEqual(fixture.effects.notifications, [], 'a user-initiated exit produces no spurious error toast')
+})
+
+test('side controller: cleanup is memoized, bounded, and runs archiveUnused concurrently', async () => {
+  const started: string[] = []
+  let sawSignal: AbortSignal | undefined
+  const fixture = makeFixture({
+    archiveUnused: async (id, signal) => {
+      started.push(id)
+      sawSignal = signal
+      await new Promise<void>((resolve) => {
+        signal?.addEventListener('abort', () => resolve(), { once: true })
+        if (signal?.aborted) resolve()
+      })
+      return { kind: 'cancelled' }
+    },
+  })
+  await openSide(fixture)
+  fixture.controller.exitToMain({ restoreMainDraft: false })
+  // pending archiveUnused from exit uses the live signal; first call starts it.
+  const start = Date.now()
+  const cleanup = fixture.controller.cleanupCreatedSidesOnExit()
+  assert.equal(fixture.controller.cleanupCreatedSidesOnExit(), cleanup, 'cleanup promise is memoized')
+  fixture.controller.dispose()
+  await cleanup
+  assert.ok(sawSignal !== undefined)
+  assert.ok(sawSignal?.aborted === true, 'the 1500ms cleanup budget aborts the archive call')
+  assert.ok(Date.now() - start <= 2500, 'cleanup is bounded')
+  assert.ok(started.includes('side-1'))
+})
+
+test('side controller: a fork resolving after teardown or dispose is still tracked and archived', async () => {
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for abandoned Side archive')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  let resolveTeardownFork!: (outcome: SidechatForkOutcome) => void
+  const teardownFixture = makeFixture({
+    fork: () => new Promise<SidechatForkOutcome>(resolve => { resolveTeardownFork = resolve }),
+  })
+  teardownFixture.markRow('side-abandoned-teardown', { origin: 'side', running: false })
+  teardownFixture.markArchive('side-abandoned-teardown', 'current')
+  const opening = teardownFixture.controller.openNewSide()
+  assert.equal(teardownFixture.effects.forks.length, 1)
+  teardownFixture.controller.teardownForSessionSwap()
+  resolveTeardownFork({ kind: 'forked', sessionId: 'side-abandoned-teardown' })
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  await waitFor(() => teardownFixture.effects.archives.includes('side-abandoned-teardown'))
+  assert.equal(teardownFixture.controller.isActive(), false)
+
+  let resolveDisposeFork!: (outcome: SidechatForkOutcome) => void
+  const disposeFixture = makeFixture({
+    fork: () => new Promise<SidechatForkOutcome>(resolve => { resolveDisposeFork = resolve }),
+  })
+  disposeFixture.markRow('side-abandoned-dispose', { origin: 'side', running: false })
+  disposeFixture.markArchive('side-abandoned-dispose', 'current')
+  const disposing = disposeFixture.controller.openNewSide()
+  assert.equal(disposeFixture.effects.forks.length, 1)
+  disposeFixture.controller.dispose()
+  resolveDisposeFork({ kind: 'forked', sessionId: 'side-abandoned-dispose' })
+  assert.deepEqual(await disposing, { kind: 'cancelled' })
+  await waitFor(() => disposeFixture.effects.archives.includes('side-abandoned-dispose'))
+  assert.equal(disposeFixture.controller.isActive(), false)
+})
+
+test('side controller: a fork abandoned by waitUntilListed throw or non-listed is archived', async () => {
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for abandoned Side archive')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const throwing = makeFixture({
+    fork: async () => ({ kind: 'forked', sessionId: 'side-wait-throw' }),
+    waitUntilListed: async () => { throw new Error('list failed') },
+  })
+  throwing.markRow('side-wait-throw', { origin: 'side', running: false })
+  throwing.markArchive('side-wait-throw', 'current')
+  assert.equal((await throwing.controller.openNewSide()).kind, 'error')
+  await waitFor(() => throwing.effects.archives.includes('side-wait-throw'))
+
+  const disconnected = makeFixture({
+    fork: async () => ({ kind: 'forked', sessionId: 'side-wait-disconnected' }),
+    waitUntilListed: async () => 'disconnected',
+  })
+  disconnected.markRow('side-wait-disconnected', { origin: 'side', running: false })
+  disconnected.markArchive('side-wait-disconnected', 'current')
+  assert.equal((await disconnected.controller.openNewSide()).kind, 'error')
+  await waitFor(() => disconnected.effects.archives.includes('side-wait-disconnected'))
+})
+
+test('Remote side view: companion reference, open-error release, live ingress, refold and release order', async () => {
+  const log: string[] = []
+  let readyResolve!: () => void
+  let readyPromise = new Promise<void>((resolve) => { readyResolve = resolve })
+  let openState: 'loading' | 'open' | 'error' = 'loading'
+  let binding = {
+    session: {
+      getSnapshot: () => ({ running: true, openState }),
+      subscribe: () => () => {},
+      projections: { faceOf: () => ({ subscribe: () => () => {} }) },
+    },
+    eventSource: { getSnapshot: () => ({ revision: 3 }) },
+  }
+  let bindingPresent = true
+  const sessions = {
+    binding: (id: string) => bindingPresent && id === 'side-1' ? binding : undefined,
+    list: {
+      getSnapshot: () => ({ byId: { 'side-1': { origin: 'side' as const, running: true } } }),
+      subscribe: () => () => {},
+    },
+    retain: (target: unknown, options: { signal?: AbortSignal }) => {
+      const id = typeof target === 'string' ? target : String((target as { sideSessionId?: string }).sideSessionId ?? '')
+      log.push(`retain:${id}:${options.signal === undefined ? 'no-signal' : 'signal'}`)
+      return {
+        sessionId: id,
+        binding,
+        ready: readyPromise,
+        release: () => log.push(`release:${id}`),
+      }
+    },
+  }
+  const ingest = {
+    subscribe(_sessionId: string, sinks: RemoteLiveIngressSinks, hydrate: RemoteLiveIngressHydrate | undefined) {
+      log.push(`subscribe:${String(hydrate?.revision)}`)
+      return {
+        dispose: () => log.push('live.dispose'),
+        acknowledgeWindowRefold: () => { log.push('ack'); return true },
+        refoldEligible: () => true,
+        sink: sinks,
+      }
+    },
+  } as unknown as RemoteLiveIngress & { last?: RemoteLiveIngressSinks }
+  let lastSinks: RemoteLiveIngressSinks | undefined
+  const originalSubscribe = ingest.subscribe.bind(ingest)
+  ;(ingest as { subscribe: typeof ingest.subscribe }).subscribe = (id, sinks, hydrate) => {
+    lastSinks = sinks
+    return originalSubscribe(id, sinks, hydrate)
+  }
+  const reads: string[] = []
+  const loadOlder: string[] = []
+  const source = createRemoteSideViewSource<Event>({
+    sessions,
+    reader: {
+      read: async (id: string): Promise<PresentationReadSnapshot | undefined> => {
+        reads.push(id)
+        return {
+          sessionId: id,
+          durableEvents: durableTurn('remote side') as never,
+          liveInputs: [],
+          revision: 3,
+          coverage: 'bounded',
+          hasMore: true,
+          loadingOlder: false,
+          openState: 'open',
+        }
+      },
+      loadOlder: async (id) => { loadOlder.push(id); return undefined },
+    },
+    liveIngress: ingest,
+    generation: (() => {
+      const stable = { id: 1 }
+      return { getSnapshot: () => stable, subscribe: () => () => {} }
+    })() as never,
+    sideCwd: id => `/side/${id}`,
+    asEvent: event => event as Event,
+  })
+  assert.equal(source.sessionRow('side-1')?.origin, 'side')
+  assert.equal(source.sessionRow('side-1')?.running, true)
+  assert.ok(source.subscribeSessions(() => {}) !== undefined)
+  const pin = source.pinGeneration('side-1')
+  assert.ok(pin !== undefined)
+  pin?.release()
+
+  log.length = 0
+  const openedPromise = source.open({
+    parentSessionId: 'main-1',
+    sideSessionId: 'side-1',
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(reads, [], 'open waits for reference.ready before reading')
+  assert.deepEqual(log, ['retain:side-1:signal'], 'acquires the companion reference with the caller signal')
+  openState = 'open'
+  readyResolve()
+  const view = await openedPromise
+  assert.ok(view !== undefined)
+  assert.equal(reads[0], 'side-1')
+  assert.equal(view?.snapshot.activity, 'running')
+  assert.equal(view?.snapshot.cwd, '/side/side-1')
+  const seen: string[] = []
+  const live = view?.subscribe({
+    onDurableEvent: event => { seen.push(`durable:${event.type}`) },
+    onLiveInput: () => { seen.push('live') },
+    onWindowRefoldRequired: () => { seen.push('refold') },
+    onSessionSnapshotChanged: () => { seen.push('snapshot') },
+    onProjectionsChanged: () => { seen.push('projections') },
+  })
+  assert.ok(live !== undefined)
+  assert.ok(lastSinks !== undefined)
+  lastSinks!.onDurableEvent('side-1', { type: 'turn/start', data: {} } as never)
+  assert.deepEqual(seen, ['durable:turn/start'])
+  await view?.loadOlder()
+  assert.deepEqual(loadOlder, ['side-1'])
+  const refold = await view?.rehydrate()
+  assert.ok(refold?.commit !== undefined)
+  const committed = refold!.commit!(() => { seen.push('commit') })
+  assert.equal(committed, true)
+  live!.dispose()
+  view!.release()
+  await view!.release()
+  assert.ok(log.indexOf('live.dispose') < log.indexOf('release:side-1'), 'live ingress is disposed before the reference release')
+
+  // An unobservable binding releases the acquired reference and returns undefined.
+  bindingPresent = false
+  const aborted = await source.open({
+    parentSessionId: 'main-1',
+    sideSessionId: 'side-1',
+    signal: new AbortController().signal,
+  })
+  assert.equal(aborted, undefined)
+  assert.equal(log.filter(item => item.startsWith('release:')).length >= 2, true)
+
+  // Open failure rejects after releasing the reference.
+  bindingPresent = true
+  readyPromise = Promise.resolve()
+  openState = 'error'
+  binding = {
+    ...binding,
+    session: { ...binding.session, getSnapshot: () => ({ running: false, openState: 'error' as const, openError: new Error('open failed') }) },
+  }
+  await assert.rejects(source.open({
+    parentSessionId: 'main-1',
+    sideSessionId: 'side-1',
+    signal: new AbortController().signal,
+  }), /open failed/)
+})

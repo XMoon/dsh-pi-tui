@@ -36,6 +36,7 @@
  */
 
 import type { LiveSessionScope, SessionScope } from '../session/scope.ts'
+import type { ExitIntentSideSnapshot } from './exit-facts.ts'
 import {
   classifyExitIntent,
   type ExitBackendKind,
@@ -83,9 +84,11 @@ export interface ExitIntentFacts {
     readonly shellRunning: boolean
     /** The Remote transport identity captured beside the scope (undefined on Direct). */
     readonly transportToken?: unknown
+    /** The active Side conversation's identity/running fact, when present. */
+    readonly side?: ExitIntentSideSnapshot
   }
   /** Whether a captured scope still pins the live owner AND its transport. */
-  isScopeCurrent(scope: SessionScope, transportToken: unknown): boolean
+  isScopeCurrent(scope: SessionScope, transportToken: unknown, side?: ExitIntentSideSnapshot): boolean
 }
 
 /** The narrow dependencies of the coordinator. */
@@ -106,7 +109,11 @@ export interface ExitIntentCoordinatorDeps {
    * wait for the SAME owner's authorized idle proof. Never resolves to
    * `stopped` on an ACK alone.
    */
-  readonly stopCurrentWork: (scope: LiveSessionScope, signal: AbortSignal) => Promise<StopCurrentWorkOutcome>
+  readonly stopCurrentWork: (
+    scope: LiveSessionScope,
+    signal: AbortSignal,
+    side?: ExitIntentSideSnapshot,
+  ) => Promise<StopCurrentWorkOutcome>
 }
 
 /** The coordinator surface consumed by the composition root and the input layers. */
@@ -125,6 +132,15 @@ export interface ExitIntentCoordinator {
   dispose(): void
 }
 
+/** Bind Side subject changes to stale-choice retirement. The caller owns the
+ *  returned unsubscribe and must invoke it during surface teardown. */
+export function bindSideExitRetirement(
+  side: { subscribeSubjectChange(listener: () => void): () => void },
+  exitIntent: Pick<ExitIntentCoordinator, 'retireIfStale'>,
+): () => void {
+  return side.subscribeSubjectChange(() => { exitIntent.retireIfStale() })
+}
+
 /** The frozen identity one open choice addresses. */
 interface CapturedChoice {
   readonly kind: ExitChoiceKind
@@ -132,6 +148,7 @@ interface CapturedChoice {
   readonly scope: SessionScope
   readonly live: LiveSessionScope | undefined
   readonly transportToken: unknown
+  readonly side?: ExitIntentSideSnapshot
 }
 
 /**
@@ -206,7 +223,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
   /** Whether the captured identity still owns the decision. */
   const identityCurrent = (identity: CapturedChoice): boolean =>
     deps.facts.currentBackend() === identity.backend
-    && deps.facts.isScopeCurrent(identity.scope, identity.transportToken)
+    && deps.facts.isScopeCurrent(identity.scope, identity.transportToken, identity.side)
 
   /**
    * Close the choice, then commit ONLY if the close did not hand the decision
@@ -283,7 +300,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
         closeChoice()
         return
       }
-      if (!deps.facts.isScopeCurrent(identity.scope, identity.transportToken)) {
+      if (!deps.facts.isScopeCurrent(identity.scope, identity.transportToken, identity.side)) {
         safeDiag('info', 'exit choice retired: the captured session scope is no longer current')
         closeChoice()
         return
@@ -306,7 +323,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       closeChoice()
       return
     }
-    if (!deps.facts.isScopeCurrent(identity.scope, identity.transportToken)) {
+    if (!deps.facts.isScopeCurrent(identity.scope, identity.transportToken, identity.side)) {
       safeDiag('info', 'exit choice retired: the captured session scope is no longer current')
       closeChoice()
       return
@@ -366,6 +383,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
       scope: facts.scope,
       live: facts.live,
       transportToken: facts.transportToken,
+      ...(facts.side === undefined ? {} : { side: facts.side }),
     }
     open = exitChoiceAsking(kind, select, dismiss, facts.shellRunning)
     seam.open(open)
@@ -387,7 +405,7 @@ export function createExitIntentCoordinator(deps: ExitIntentCoordinatorDeps): Ex
     // and the captured identity unchanged — otherwise zero Cancel, zero commit.
     if (disposed || open === undefined || stopWait !== controller || controller.signal.aborted) return
     if (!identityCurrent(identity)) return
-    const outcome = await deps.stopCurrentWork(live, controller.signal)
+    const outcome = await deps.stopCurrentWork(live, controller.signal, identity.side)
     // The choice (or the whole coordinator) was withdrawn while waiting: its
     // abort/settlement owns the state now, and no exit may be committed.
     if (disposed || stopWait !== controller) return

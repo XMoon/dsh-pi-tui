@@ -71,6 +71,7 @@ import type { SubmissionComposerPort } from '../submission/composer-port.ts'
 import type { ClientActions } from './client-actions.ts'
 import type { SettingsRuntime } from './settings-runtime.ts'
 import type { StatusRuntime } from './status-runtime.ts'
+import type { SideOperationResult } from './side-surface-runtime.ts'
 
 /** The live-agent surface the event adapter reads (identity only; the
  *  whole-log rewind authorities live in the injected rewind reads). */
@@ -195,6 +196,13 @@ export interface ApplicationEventsDeps {
   }
   /** A5b-1: the interactive subagent viewer owner. */
   readonly viewer: ApplicationEventsViewer
+  /** The fullscreen side-conversation owner (strictly exclusive with viewer). */
+  readonly sideSurface?: {
+    isActive(): boolean
+    activeSideSessionId(): string | undefined
+    exitToMain(options?: { readonly restoreMainDraft?: boolean }): boolean
+    toggle(): Promise<SideOperationResult>
+  }
   /** The mounted surface owner (app + focus/input reports + task browser). */
   readonly surface: ApplicationEventsSurface
   /** A5b-2: the status owner (footer/title refresh + permission cycle). */
@@ -293,6 +301,10 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
 
   const openRewindPicker = (): void => {
     const app = deps.surface.app
+    if (deps.sideSurface?.isActive()) {
+      app.notify('Rewind is unavailable in a side conversation — return to the main conversation first.', 'info')
+      return
+    }
     const source = deps.lifecycle.liveAgent()
     if (source === undefined) {
       app.notify('no conversation to rewind', 'info')
@@ -518,6 +530,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       const sessionId = deps.lifecycle.currentSessionId()
       const viewerGeneration = deps.surface.display.getViewerGeneration()
       const viewingChildId = deps.viewer.read()?.id
+      const activeSideId = deps.sideSurface?.activeSideSessionId()
       // The ownership generation is the AUTHORITY of this intent's currency;
       // the exact composer object pins the seat it may write. The session id is
       // a supplementary fence (never a substitute for the generation): a
@@ -528,6 +541,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         && deps.surface.composer === composer
         && deps.surface.display.getViewerGeneration() === viewerGeneration
         && deps.viewer.read()?.id === viewingChildId
+        && deps.sideSurface?.activeSideSessionId() === activeSideId
         && (viewingChildId === undefined
           || (deps.viewer.read()?.mode === 'continuable'
             && deps.viewer.read()?.access === 'interactive-direct-child'))
@@ -737,6 +751,19 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // P7d: a single Esc with no overlay up exits the subagent viewer instead of
     // arming the double-Esc cancel.
     onSingleEscape: () => deps.viewer.exitView(),
+    onViewerBack: () => {
+      if (deps.viewer.isViewing()) deps.viewer.exitView()
+      else if (deps.sideSurface?.isActive()) deps.sideSurface.exitToMain()
+    },
+    onSideToggle: () => {
+      if (deps.lifecycle.isCleanedUp() || deps.sideSurface === undefined) return
+      deps.lifecycle.runOwned('side toggle', async () => {
+        const result = await deps.sideSurface!.toggle()
+        if (result.text !== undefined && result.text !== '' && result.kind !== 'cancelled') {
+          deps.surface.app.notify(result.text, result.kind === 'error' ? 'error' : 'info')
+        }
+      })
+    },
     // Shift+Tab: cycle the permission preset through the composed table
     // (read-only → workspace-write → danger-full-access); the status owner owns
     // the switch + footer refresh.

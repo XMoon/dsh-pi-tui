@@ -41,6 +41,7 @@ import { CURRENT_STATUS_PROJECTION_KEYS } from '../../runtime/remote/session-rea
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 import { createRemoteLiveIngress, type RemoteLiveIngress } from './live-ingress.ts'
 import { createRemoteChildViewSource } from './child-view.ts'
+import { createRemoteSideViewSource } from './side-view.ts'
 import { createRemoteTerminalProgressSource } from './terminal-progress-source.ts'
 import {
   RemoteHistorySearchPort,
@@ -413,6 +414,19 @@ export function createRemotePresentationSource(
       // read exactly like it invalidates the main one).
       generation,
       childCwd: sessionId => {
+        const cwd = sessionReader.sessionStatus(sessionId)?.cwd
+        return typeof cwd === 'string' ? cwd : ''
+      },
+      asEvent: event => event as unknown as SessionPresentationEvent,
+    }),
+    // PR2: the side conversation's companion reference, hydrated through the
+    // SAME reader and live ingress as every other Remote surface.
+    sideView: createRemoteSideViewSource<SessionPresentationEvent>({
+      sessions,
+      reader: backendRuntime.semantics.presentationReader,
+      liveIngress,
+      generation,
+      sideCwd: sessionId => {
         const cwd = sessionReader.sessionStatus(sessionId)?.cwd
         return typeof cwd === 'string' ? cwd : ''
       },

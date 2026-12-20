@@ -459,7 +459,7 @@ const reasoningItem: FooterItemDefinition = {
   formats: ['plain'],
   defaultFormat: 'plain',
   render(snapshot: StatusSnapshot) {
-    if (snapshot.view.subject.kind !== 'main') return null
+    if (snapshot.view.subject.kind === 'subagent') return null
     const effort = snapshot.composition.model?.reasoningEffort
     if (effort === undefined) return null
     return { spans: [{ text: `@${sanitizedPhysicalLine(effort)}`, tone: 'textMuted' }] }
@@ -476,7 +476,7 @@ const sandboxModeItem: FooterItemDefinition = {
   formats: ['plain'],
   defaultFormat: 'plain',
   render(snapshot: StatusSnapshot, _ref, density) {
-    if (snapshot.view.subject.kind !== 'main') return null
+    if (snapshot.view.subject.kind === 'subagent') return null
     const mode = snapshot.access.sandbox?.mode
     if (mode === undefined) return null
     const tone = mode === 'danger-full-access' ? 'warning' : mode === 'read-only' ? 'textMuted' : 'text'
@@ -497,7 +497,7 @@ const approvalPolicyItem: FooterItemDefinition = {
   formats: ['plain'],
   defaultFormat: 'plain',
   render(snapshot: StatusSnapshot) {
-    if (snapshot.view.subject.kind !== 'main') return null
+    if (snapshot.view.subject.kind === 'subagent') return null
     const policy = snapshot.access.approval?.policy
     if (policy === undefined) return null
     return { spans: [{ text: policy, tone: policy === 'never' ? 'warning' : 'text' }] }
@@ -574,7 +574,7 @@ const runStateItem: FooterItemDefinition = {
   formats: ['plain'],
   defaultFormat: 'plain',
   render(snapshot: StatusSnapshot, _ref, density) {
-    if (snapshot.view.subject.kind !== 'main') return null
+    if (snapshot.view.subject.kind === 'subagent') return null
     const phase = snapshot.activity.phase
     if (phase === 'idle') return null
     const tone = phase === 'working' ? 'primary' : 'warning'
@@ -595,7 +595,7 @@ const queueItem: FooterItemDefinition = {
   formats: ['plain'],
   defaultFormat: 'plain',
   render(snapshot: StatusSnapshot, _ref, density) {
-    if (snapshot.view.subject.kind !== 'main') return null
+    if (snapshot.view.subject.kind === 'subagent') return null
     const count = snapshot.activity.queuedCount
     if (count <= 0) return null
     const text = density === 'compact' ? `q${count}` : `${count} queued`

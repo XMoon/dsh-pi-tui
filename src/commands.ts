@@ -105,6 +105,7 @@ import { registerTerminalsCommand } from './tui/commands/terminals.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type { TerminalPort } from './runtime/terminal-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
+import { createSideCommands } from './tui/commands/side.ts'
 import type { ModelPresentation } from './app/command/model-presentation.ts'
 import type { WebAccessPresentation } from './app/command/web-access-presentation.ts'
 import type { AcpAccessPresentation } from './app/command/acp-access-presentation.ts'
@@ -327,6 +328,30 @@ export interface TuiCommandRunner {  ctx: Context
     readonly access: import('./domain/task/browser.ts').ViewerAccess
     readonly viewerGeneration: number
   } | undefined
+  /** The active fullscreen side conversation target, read live for Side-scoped
+   *  commands and writer fences. */
+  readonly activeSide?: () => {
+    readonly sideSessionId: string
+    readonly parentSessionId: string
+    readonly viewerGeneration: number
+  } | undefined
+  /** Side-scoped writer admission (validates the exact mounted generation). */
+  withSideWriter?<T>(
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+    task: () => Promise<T> | T,
+  ): Promise<T | undefined>
+  /** Latest completed side assistant reply (already folded in memory). */
+  lastSideAssistantText?: (
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+  ) => string | undefined
+  /** Side conversation command/event entrypoints. */
+  readonly sidechatControl?: {
+    openNewSide(): Promise<CommandResult>
+    openNewSideWithPrompt(prompt: string): Promise<CommandResult>
+    exitSideToMain(options?: { readonly restoreMainDraft?: boolean }): CommandResult
+    quoteSideToMain(): Promise<CommandResult>
+    toggleSide(): Promise<CommandResult>
+  }
   /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
   selectSubagentModel?(
     request: import('./runtime/subagent-port.ts').SubagentSelectModelRequest,
@@ -586,7 +611,7 @@ export interface TuiCommandRunner {  ctx: Context
    * through the Remote serializer so a skill gesture is delivered identically
    * to a plain prompt.
    */
-  prepareTransportMessage(text: string, requestId: string): Promise<unknown>
+  prepareTransportMessage(text: string, requestId: string, sessionId?: string): Promise<unknown>
   /**
    * The live session's workspace (its header cwd), falling back to the
    * process cwd before any session exists. The editor autocomplete, the
@@ -1930,6 +1955,26 @@ export function registerTuiCommands(
       // `/name args` the wrapper was invoked with) always travel as the
       // original text, and the Host's pre-step loads and injects the body.
       const line = args.trim() === '' ? '/' + name : '/' + name + ' ' + args.trimStart()
+      // A Side-scoped skill failure restores into that Side's own parked draft
+      // slot even if the Side was archived/switched away meanwhile; it must
+      // never write the invocation into the replacement Main editor.
+      const sideAtStart = runner.activeSide?.()
+      const sideTarget = sideAtStart !== undefined && sideAtStart.sideSessionId === scope.sessionId
+        ? sideAtStart
+        : undefined
+      const restoreSkillLine = (): string => {
+        if (sideTarget !== undefined) {
+          const liveApp = runner.app
+          if (liveApp === undefined) return line
+          const merged = mergeDraft(liveApp.getSideDraft(sideTarget.sideSessionId), line)
+          liveApp.setSideDraft(sideTarget.sideSessionId, merged)
+          return merged
+        }
+        const liveApp = app as TuiApp
+        const merged = mergeDraft(liveApp.getDraft(), line)
+        liveApp.setEditorText(merged)
+        return merged
+      }
       // The skill invocation is an AGENT-FACING prompt: build its message
       // through the shared prepared-input pipeline so an image-bearing
       // `/skill [image #1 ...]` line is a real multimodal prompt, exactly
@@ -1965,7 +2010,7 @@ export function registerTuiCommands(
           > => {
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
-            deliveryMessage = await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`)
+            deliveryMessage = await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`, scope.sessionId)
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
             // Web parity (busyEnter): a skill invocation is an agent-facing
@@ -1991,16 +2036,12 @@ export function registerTuiCommands(
         if (error instanceof SessionArchivedAdmissionError) {
           // SB-3: nothing was written. Restore the exact invocation line and
           // state the archive fact; no retry is scheduled.
-          const liveApp = app as TuiApp
-          const merged = mergeDraft(liveApp.getDraft(), line)
-          liveApp.setEditorText(merged)
+          restoreSkillLine()
           recordCommandDraftDisposition(commandId, 'restored')
           return { kind: 'error', text: sessionArchivedAdmissionNotice(error) }
         }
         if (error instanceof TransitionInProgressError) {
-          const liveApp = app as TuiApp
-          const merged = mergeDraft(liveApp.getDraft(), line)
-          liveApp.setEditorText(merged)
+          const merged = restoreSkillLine()
           recordCommandDraftDisposition(commandId, 'restored')
           return { kind: 'error', text: merged === line
             ? 'a session transition is in progress — try again in a moment'
@@ -2308,6 +2349,10 @@ export function registerTuiCommands(
   modelCommands.registerYolo()
 
   modelCommands.registerPreset()
+
+  const sideCommands = createSideCommands({ runner, registerTuiCommand })
+  sideCommands.registerSide()
+  sideCommands.registerBack()
 
   sessionCommands.registerSearch()
 

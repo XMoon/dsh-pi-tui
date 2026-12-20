@@ -199,6 +199,8 @@ export interface ViewerRuntimeDeps<Event extends SessionPresentationEvent> {
   /** Start one detached viewer-owned async flow (the runner's ownership
    *  model: a bare fire-and-forget promise is forbidden). */
   readonly runDetached: (label: string, task: () => Promise<void>) => void
+  /** Retire the mutually exclusive side surface before a child viewer mounts. */
+  readonly beforeEnterView?: () => void
 }
 
 /** The subagent viewer as the rest of the application consumes it. */
@@ -411,6 +413,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     depth = 1,
   ): Promise<void> => {
     if (deps.isCleanedUp()) return
+    deps.beforeEnterView?.()
     // PR3-A capability gate at the REAL viewer admission point: a renderer
     // that cannot present the viewer (the read-only TSP mount) declines the
     // open with an OBSERVABLE notice instead of mounting into chrome that

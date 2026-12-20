@@ -45,6 +45,8 @@ type ArtifactsCommandRunner = Pick<
   | 'requireLiveSessionScope'
   | 'sessionTransitionPending'
   | 'signal'
+  | 'activeSide'
+  | 'lastSideAssistantText'
 >
 
 export interface ArtifactsCommandDeps {
@@ -303,7 +305,10 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
     // The composer-seat fence runs BESIDE the session-scope and transition
     // gates: a replaced seat must never receive this intake's token or notice,
     // even when the session itself did not move.
-    const seatCurrent = (): boolean => composerGetter() === composer
+    const displayGeneration = runner.app?.getViewerGeneration()
+    const displayCurrent = (): boolean => runner.app === undefined
+      || runner.app.getViewerGeneration() === displayGeneration
+    const seatCurrent = (): boolean => composerGetter() === composer && displayCurrent()
     const outcomeCurrent = (): boolean => seatCurrent() && runner.isSessionScopeCurrent(scope)
     // A sessionless-capable capture taken BEFORE the file IO: it stays current
     // only while the surface still has the same owner/generation — a first
@@ -377,9 +382,13 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
    */
   const inlineAttachmentStager = (): InlineAttachmentStager => (stake: InlineAttachmentStake): void => {
     const scope = runner.captureSessionScope()
+    const displayGeneration = runner.app?.getViewerGeneration()
+    const displayCurrent = (): boolean => runner.app === undefined
+      || runner.app.getViewerGeneration() === displayGeneration
+    const ownerCurrent = (): boolean => runner.isSessionScopeCurrent(scope) && displayCurrent()
     /** The intake may act only while the stake's seat is still the live one
      *  AND the session owner did not move. */
-    const stillOwned = (): boolean => stake.current() && runner.isSessionScopeCurrent(scope)
+    const stillOwned = (): boolean => stake.current() && ownerCurrent()
     detach('attachment intake', () => {
       runOwned('attachment intake', async () => {
         await runAttachmentIntake({
@@ -418,11 +427,14 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
               // The seat half of the fence stays where it belongs — BEFORE the
               // write (`commit()` above and `stake.current()` inside it) — so a
               // moved seat still cannot write or announce anything.
-              if (!runner.isSessionScopeCurrent(scope)) return
+              if (!ownerCurrent()) return
               stake.notify(message, kind)
             },
             explain: (message, kind) => {
-              if (!stake.current()) return
+              // A Session-owner invalidation inside the same displayed subject
+              // keeps the existing refusal explanation; only a real display-
+              // subject switch silences the old intake (never leaks a notice).
+              if (!stake.current() || !displayCurrent()) return
               stake.notify(message, kind)
             },
           },
@@ -444,6 +456,19 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
       name: 'copy',
       description: 'Copy the last assistant message to the system clipboard (tmux-aware)',
       handler: async () => {
+        const activeSide = runner.activeSide?.()
+        if (activeSide !== undefined) {
+          const rawText = runner.lastSideAssistantText?.(activeSide)
+          if (rawText === undefined) return { kind: 'error', text: 'no assistant message yet' }
+          const text = stripActionCardFences(rawText)
+          if (text === '') return { kind: 'error', text: 'last assistant message has no text' }
+          const copied = await runner.copyToClipboard(text)
+          if (!copied) return { kind: 'error', text: 'failed to copy last assistant message' }
+          if (runner.activeSide?.()?.sideSessionId === activeSide.sideSessionId && !runner.signal.aborted) {
+            notifyOutcome('copied last assistant message')
+          }
+          return { kind: 'success', text: 'copied last assistant message' }
+        }
         const scope = await runner.requireLiveSessionScope()
         // The last assistant-message text comes from the exact owner the scope
         // pins (the facade throws on a stale scope, never a stale read).

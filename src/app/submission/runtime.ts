@@ -76,6 +76,13 @@ export interface PromptSubmission {
    * direct/unit callers; the production caller always supplies it.
    */
   readonly staleSubject?: unknown
+  /** When present this prompt targets the active side conversation rather
+   *  than the main session. */
+  readonly side?: {
+    readonly sideSessionId: string
+    readonly parentSessionId: string
+    readonly viewerGeneration: number
+  }
 }
 
 /**
@@ -125,6 +132,12 @@ export type PromptViewAck =
 export interface SubmissionRuntimeSurface {
   /** `SessionRuntime.withWriter`: the scope-bound writer admission. */
   withWriter<T>(scope: LiveSessionScope, task: () => Promise<T> | T): Promise<T>
+  /** Side-conversation writer admission (mutually exclusive with the main
+   *  scope above). */
+  withSideWriter?<T>(
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+    task: () => Promise<T> | T,
+  ): Promise<T>
   /** The owner-resolved per-Agent prompt/image admission window (reads the
    *  CURRENT Direct attachment inside the held writer section). */
   withPromptAdmission<T>(scope: LiveSessionScope, line: string, task: () => Promise<T>): Promise<T>
@@ -136,6 +149,7 @@ export interface SubmissionRuntimeSurface {
   isDisposed(): boolean
   /** The scope authority's synchronous currentness read (the ORIGINAL fence). */
   isScopeCurrent(scope: LiveSessionScope): boolean
+  isSideCurrent?(side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number }): boolean
   /**
    * PR2: whether the CURRENT composer is held by a sending submission
    * attempt (the draft never left the editor). Every restore/merge site of a
@@ -187,6 +201,11 @@ export interface SubmissionRuntimeSurface {
   refuseByTransitionFence(text: string): void
   /** Prepare the outgoing message (image/file admission + canonicalization). */
   prepareMessage(text: string, requestId: string): Promise<PreparedMessage>
+  prepareSideMessage?(
+    side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+    text: string,
+    requestId: string,
+  ): Promise<PreparedMessage>
   /** The semantic session write. PR2: the optional acceptance callback is
    *  fired by the transport when the HOST accepted the message (Direct:
    *  synchronously after the Inbox insertion; Remote: the official
@@ -399,7 +418,21 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
     const endWrite = beginClientWrite()
     const { text, scope, requestId, ackToken } = submission
     let feedbackPrepared = submission.feedbackPrepared
-    const sessionId = scope.sessionId
+    const side = submission.side
+    const sessionId = side?.sideSessionId ?? scope.sessionId
+    const isTargetCurrent = (): boolean => side === undefined
+      ? surface.isScopeCurrent(scope)
+      : surface.isSideCurrent?.(side) === true
+    const withTargetWriter = async <T>(task: () => Promise<T> | T): Promise<T> => {
+      if (side === undefined) return surface.withWriter(scope, task)
+      if (surface.withSideWriter === undefined) throw new Error('side submission writer is unavailable')
+      return surface.withSideWriter(side, task)
+    }
+    const prepareTargetMessage = async (text: string, requestId: string): Promise<PreparedMessage> => {
+      if (side === undefined) return surface.prepareMessage(text, requestId)
+      if (surface.prepareSideMessage === undefined) throw new Error('side prompt preparation is unavailable')
+      return surface.prepareSideMessage(side, text, requestId)
+    }
     // PR2: the attempt settle gate — exactly one of the three hooks fires.
     const attempt = options?.attempt === undefined ? undefined : (() => {
       const hooks = options.attempt
@@ -441,20 +474,24 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
       // The WHOLE write (admission → capability → prepare → write → consume)
       // runs inside the operation barrier and, for an image-bearing draft,
       // inside the SAME per-Agent serialization window as a `/model` selection.
-      await surface.withWriter(scope, async () => {
+      await withTargetWriter(async () => {
         // M6 PR-C C3: the presence prerequisite. This Client must hold a
         // Host-ACKed view of the exact committed Session before it starts its
         // own new Turn; a refused/unconfirmed presence refuses the submission
         // truthfully and NEVER replays it. The stale-restore policy of a
         // superseded scope stays the ordinary fence's business.
-        if (surface.ackPromptView !== undefined) {
+        if (side === undefined && surface.ackPromptView !== undefined) {
           const ack = await surface.ackPromptView()
           if (ack.kind !== 'confirmed') {
             refuseForPresence(ack)
             return
           }
         }
-        return surface.withPromptAdmission(scope, text, async () => {
+        const runAdmission = async (task: () => Promise<void>): Promise<void> => {
+          if (side === undefined) return surface.withPromptAdmission(scope, text, task)
+          return task()
+        }
+        return runAdmission(async () => {
         // Prepare submission feedback before the first async admission await
         // when the gesture did not already prepare it synchronously (a
         // deferred start, or a line the final catalog resolved as an ordinary
@@ -463,12 +500,12 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
           surface.prepareSubmissionFeedback({ scope, ackToken })
           feedbackPrepared = true
         }
-        const message = await surface.prepareMessage(text, requestId)
+        const message = await prepareTargetMessage(text, requestId)
         if (surface.isDisposed()) return
         // Re-check the captured scope identity AFTER the async admission (the
         // guard-window rule, AGENTS.md). This is the site's ORIGINAL fence
         // moment — it must not move to the writer admission.
-        if (!surface.isScopeCurrent(scope)) {
+        if (!isTargetCurrent()) {
           settleStaleSubmission(submission, attempt)
           return
         }
@@ -477,7 +514,7 @@ export function bindSubmissionRuntime(deps: SubmissionRuntimeDeps): SubmissionRu
         // carried a display change or a transport rollover: the prompt may
         // only start its Turn on the CURRENT ACKed view. The fast path is
         // local (no wire call) while the committed view is still current.
-        if (surface.ackPromptView !== undefined) {
+        if (side === undefined && surface.ackPromptView !== undefined) {
           const ack = await surface.ackPromptView()
           if (ack.kind !== 'confirmed') {
             refuseForPresence(ack)
@@ -1720,6 +1757,11 @@ export interface HostCommandSubmissionInput {
   readonly text: string
   readonly toggled: string
   readonly scope: LiveSessionScope
+  readonly side?: {
+    readonly sideSessionId: string
+    readonly parentSessionId: string
+    readonly viewerGeneration: number
+  }
   readonly submitRequestId: string
   readonly submitAckToken: number
   readonly feedbackPrepared: boolean
@@ -1930,6 +1972,7 @@ export function executeHostCommandSubmission(
               run: (_text, releaseReservation) => deps.submitPrompt({
                 text,
                 scope,
+                ...(input.side === undefined ? {} : { side: input.side }),
                 requestId: submitRequestId,
                 ackToken: submitAckToken,
                 feedbackPrepared,

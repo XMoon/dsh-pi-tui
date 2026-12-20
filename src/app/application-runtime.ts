@@ -166,6 +166,8 @@ export interface RemoteApplicationSources {
   readonly task: RemoteTaskApplicationSource
   /** The M3-5 PR2 child-view source (retained child reference + read/ingress). */
   readonly childView: import('./surface/viewer-runtime.ts').ViewerChildSource<import('./surface/session-presentation.ts').SessionPresentationEvent>
+  /** The PR2 side-conversation view source (companion reference + read/ingress). */
+  readonly sideView: import('./surface/side-surface-runtime.ts').SideViewSource<import('./surface/session-presentation.ts').SessionPresentationEvent>
   /** The M3-5 PR2 durable image read of the OWNING presentation's retained
    *  Session (exact scoped lifetime, never an ambient "currently displayed"
    *  subject). */
