@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
+import { color } from '../../src/tui/theme/runtime.ts'
 import type { SessionHubOverlayOptions } from '../../src/tui/hub/types.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../src/app/surface/session-hub-presentation-port.ts'
@@ -221,6 +222,31 @@ test('header degradation handles narrow widths and double-digit counts without b
   const clipped = huge.overlay.render(30).map(strip)
   assert.ok(clipped.every(line => visibleWidth(line) <= 30), `forced header overflow stays within width:\n${clipped[0]}`)
   assert.ok(clipped[0]!.includes('[Work(12345)]') || clipped[0]!.includes('[Work(1234'), `active label/count survives overflow:\n${clipped[0]}`)
+})
+
+test('extreme narrow header keeps an active Side or Team tab styled and addressable', () => {
+  for (const [initialTab, activeLabel, width] of [
+    ['side', '[Side(1)]', 11],
+    ['team', '[Team(3)]', 12],
+  ] as const) {
+    const { overlay } = makeOverlay({
+      initialTab,
+      sidechatAvailable: true,
+      side: sideState([sideRow(0)]),
+      work: { items: [job()], team: teamPresentation() },
+    })
+    overlay.setLayout(width, 22, 20)
+    const raw = overlay.render(width)[0]!
+    assert.ok(raw.includes(color.textStrong(activeLabel, 'primary')),
+      `${initialTab}: the active label keeps the active primary ink:\n${JSON.stringify(raw)}`)
+    assert.equal(strip(raw).trim(), activeLabel, `${initialTab}: only the active label survives at this width`)
+    const x = 1
+    assert.equal(overlay.handleMouse(hubMouse('press', x, 0, width, 22))?.handled, true,
+      `${initialTab}: the active header span is pointer-addressable`)
+    assert.equal(overlay.handleMouse(hubMouse('click', x, 0, width, 22))?.handled, true,
+      `${initialTab}: the active header span accepts the matching release`)
+    assert.equal(overlay.getActiveTab(), initialTab)
+  }
 })
 
 test('unified 2-line Work rows render shared status words and never use forbidden glyphs', () => {
@@ -473,6 +499,21 @@ test('Team tab is read-only, renders 2-line rows and opens inline details only o
   overlay.handleInput('\r')
   const expanded = overlay.render(60).map(strip).join('\n')
   assert.ok(expanded.includes('desc: detail line') || expanded.includes('blocked by: t0'), `Enter expands inline details:\n${expanded}`)
+})
+
+test('Team search does not double-subtract its chrome from the height budget', () => {
+  const { overlay } = makeOverlay({
+    initialTab: 'team',
+    work: { items: [job()], team: teamPresentation() },
+  })
+  overlay.setLayout(60, 10, 80)
+  overlay.handleInput('/')
+  const lines = overlay.render(60).map(strip)
+  assert.ok(lines.length <= 10)
+  const view = lines.join('\n')
+  assert.ok(view.includes('/ search…'), `Team search row is painted:\n${view}`)
+  assert.ok(view.includes('Members') && view.includes('lead') && view.includes('reviewer'),
+    `two members plus search row exactly fill the 6-row body:\n${view}`)
 })
 
 test('content pointer changes republish view context for Work preview coordination', () => {

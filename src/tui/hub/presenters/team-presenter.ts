@@ -361,11 +361,11 @@ export class TeamPresenter implements HubTabPresenter {
     }
     let count = itemCount
     let candidate = build(count)
-    while (candidate.lines.length > available && count > 1) {
+    while (candidate.lines.length > maxRows && count > 1) {
       count -= 1
       candidate = build(count)
     }
-    if (candidate.lines.length > available) {
+    if (candidate.lines.length > maxRows) {
       const kept = this.minimalRows(width, maxRows)
       for (const row of kept) {
         lines.push(row.line)

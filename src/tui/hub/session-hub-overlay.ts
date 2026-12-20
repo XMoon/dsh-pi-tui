@@ -436,7 +436,7 @@ export class SessionHubOverlay implements Component, Focusable {
       let budget = width - activeWidth - sepWidth
       if (budget < others.length) {
         plain = truncateToWidth(activeLabel + sep + others.join(sep), width, '…')
-        labels = [activeLabel]
+        labels = tabs.map((_, index) => index === activeIndex ? activeLabel : '')
       } else {
         const truncated = others.map(() => '')
         const full = others.map(label => label)
