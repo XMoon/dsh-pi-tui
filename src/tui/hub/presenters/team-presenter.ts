@@ -399,7 +399,7 @@ export class TeamPresenter implements HubTabPresenter {
     const selected = teamRows.find(row => row.value === this.selectedValue)
     if (selected !== undefined) {
       const [main, sub] = this.rowLines(selected, true, safeWidth)
-      rows.push({ line: main, priority: 2, hit: { kind: 'item', value: selected.value } })
+      rows.push({ line: main, priority: 1, hit: { kind: 'item', value: selected.value } })
       rows.push({ line: sub, priority: 6, hit: { kind: 'item', value: selected.value } })
     } else {
       rows.push({ line: color.textDim(truncateToWidth(this.emptyText(), safeWidth, '…')), priority: 2 })
@@ -422,16 +422,6 @@ export class TeamPresenter implements HubTabPresenter {
   }
 
   actionBar(width: number, clickable: boolean): HubActionBar {
-    const segments: HubActionSegment[] = [
-      { text: '↑↓ select', priority: 80 },
-      { text: 'Esc close', priority: 1000, target: { id: 'close', role: 'secondary' } },
-    ]
-    if (!this.searchMode) {
-      if (!this.wide) segments.push({ text: 'Enter details', priority: 90 })
-      segments.push({ text: 'Tab switch', priority: 15 })
-    } else {
-      segments.splice(1, 0, { text: 'Esc back', priority: 1000, target: { id: 'search-back', role: 'secondary' } })
-    }
     if (this.searchMode) {
       return renderHubActionBar([
         { text: '↑↓ select', priority: 80 },
@@ -439,10 +429,15 @@ export class TeamPresenter implements HubTabPresenter {
         { text: 'Esc back', priority: 1000, target: { id: 'search-back', role: 'secondary' } },
       ], width, clickable)
     }
+    const segments: HubActionSegment[] = [{ text: '↑↓ select', priority: 80 }]
+    if (!this.wide) segments.push({ text: 'Enter details', priority: 90 })
+    if (this.host.tabSwitchAvailable?.() !== false) segments.push({ text: 'Tab switch', priority: 15 })
+    segments.push({ text: 'Esc close', priority: 1000, target: { id: 'close', role: 'secondary' } })
     return renderHubActionBar(segments, width, clickable)
   }
 
   isActionCurrent(target: HubActionTarget): boolean {
+    if (this.interactionCurrent?.() === false) return false
     if (target.id === 'close') return !this.searchMode && !this.disposed
     if (target.id === 'search-back') return this.searchMode
     return false
@@ -520,6 +515,7 @@ export class TeamPresenter implements HubTabPresenter {
 
   handleMouse(event: TuiMouseEvent, lineIndex: number): TuiMouseEventResult | undefined {
     if (this.disposed) return undefined
+    if (this.interactionCurrent?.() === false) return undefined
     if (event.width !== this.lastRenderWidth) return undefined
     const hit = this.hitMap[lineIndex]
     if (hit === undefined) return undefined
@@ -581,7 +577,7 @@ export class TeamPresenter implements HubTabPresenter {
   }
 
   blocksOutsideInput(): boolean {
-    return this.searchMode
+    return this.interactionCurrent?.() === false
   }
 
   invalidate(): void {

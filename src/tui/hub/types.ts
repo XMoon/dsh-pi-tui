@@ -83,7 +83,7 @@ export interface HubTabPresenter {
   activateAction(target: HubActionTarget): void
   /** Whether search/confirmation/rename/filter state locks Tab and switching. */
   locksTab(): boolean
-  /** Whether wheel and tab clicks are masked (confirmation, rename, busy). */
+  /** Whether wheel navigation is masked (confirmation, rename, busy, or stale). */
   blocksOutsideInput(): boolean
   getViewState(): TaskBrowserViewState
   visibleItems(): readonly TaskPanelItem[]
@@ -126,6 +126,7 @@ export type { SessionHubJobPreviewState, SessionHubSideRenameStart, SessionHubSi
 export interface HubWorkHost {
   readonly requestRender: () => void
   readonly mouseActionsEnabled: () => boolean
+  readonly tabSwitchAvailable?: () => boolean
   readonly onSelect: (value: string, options?: { readonly forceFullscreen?: boolean }) => void
   readonly onCancel: () => void
 }
@@ -133,6 +134,7 @@ export interface HubWorkHost {
 export interface HubSideHost {
   readonly requestRender: () => void
   readonly mouseActionsEnabled: () => boolean
+  readonly tabSwitchAvailable?: () => boolean
   readonly onCancel: () => void
   readonly onOpen?: (sessionId: string) => void
   readonly onNew?: () => void
@@ -149,6 +151,7 @@ export interface HubSideHost {
 export interface HubTeamHost {
   readonly requestRender: () => void
   readonly mouseActionsEnabled: () => boolean
+  readonly tabSwitchAvailable?: () => boolean
   readonly onCancel: () => void
 }
 

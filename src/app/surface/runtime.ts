@@ -3803,8 +3803,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       return task.hasTask(childId)
     },
     resetTasks() {
-      hubCoordinator?.resetSession()
-      task.resetTasks()
+      runSyncDisposalSteps('session hub reset and task reset', [
+        () => { hubCoordinator?.resetSession() },
+        () => { task.resetTasks() },
+      ])
     },
     openTasksBrowser(viewMode, scope, header) {
       task.openTasksBrowser(viewMode, scope, header)
@@ -3902,8 +3904,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       task.disposeJobObservation()
     },
     disposeTaskBrowser() {
-      hubCoordinator?.dispose()
-      task.disposeTaskBrowser()
+      runSyncDisposalSteps('task browser disposal', [
+        () => { hubCoordinator?.dispose() },
+        () => { task.disposeTaskBrowser() },
+      ])
     },
     start(deps) {
       if (disposed) throw new Error('the surface is already disposed')

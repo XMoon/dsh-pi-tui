@@ -993,6 +993,72 @@ test('a throwing browser hide cannot strand the reset mirrors or the dataset sco
   app.stop()
 })
 
+test('a throwing Hub cleanup cannot truncate the TaskRuntime reset or disposal', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const restoreTerminal = installVirtualProcessTerminal(vt)
+  const surface = mountImageLifecycleSurface()
+  const app = surface.app
+  startedApps.add(app)
+  let emptyTaskCommits = 0
+  const originalSetTasks = app.setTasks
+  app.setTasks = function (this: TuiApp, tasks: Parameters<typeof originalSetTasks>[0]): void {
+    if (tasks.length === 0) emptyTaskCommits += 1
+    originalSetTasks.call(this, tasks)
+  }
+  const subject = {} as SessionSubject
+  surface.attachSessionHub({
+    sidechat: {
+      available: () => true,
+      readSideConversations: () => ({ availability: 'ready', items: [] }),
+      subscribeSideConversations: () => () => {},
+      refreshProjections: async () => {},
+      fork: async () => { throw new Error('unused') },
+      waitUntilListed: async () => 'listed',
+      archiveUnused: async () => {},
+      dispose: () => {},
+    } as never,
+    sideSurface: () => undefined,
+    sessionArchiveAction: { renameAvailable: false } as never,
+    workspaceArchive: { snapshot: () => ({ state: 'ready', revision: 0 }) } as never,
+    jobObservation: { open: () => () => {}, stop: async () => ({ kind: 'requested' }) } as never,
+    ownership: {
+      currentSessionId: () => 'sess-main',
+      captureSubject: () => subject,
+      isSubjectCurrent: candidate => candidate === subject,
+    },
+    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+  })
+  try {
+    assert.deepEqual(surface.openSessionHub('side'), { kind: 'success' })
+    await vt.waitForRender()
+    assert.equal(app.overlayGraphState().handles, 1, 'the Side-only Hub is mounted')
+    const originalPanelDispose = SessionHubOverlay.prototype.dispose
+    SessionHubOverlay.prototype.dispose = function (): void {
+      originalPanelDispose.call(this)
+      throw new Error('hub dispose boom')
+    }
+    try {
+      const beforeReset = emptyTaskCommits
+      assert.throws(() => surface.resetTasks(), /hub dispose boom/)
+      assert.equal(emptyTaskCommits, beforeReset + 1,
+        'the TaskRuntime reset still commits its empty chrome after the Hub reset throws')
+      assert.equal(app.overlayGraphState().handles, 0, 'the Hub overlay is still retired')
+
+      assert.deepEqual(surface.openSessionHub('side'), { kind: 'success' })
+      await vt.waitForRender()
+      assert.equal(app.overlayGraphState().handles, 1)
+      assert.throws(() => surface.disposeTaskBrowser(), /hub dispose boom/)
+      assert.equal(app.overlayGraphState().handles, 0,
+        'the TaskRuntime disposal still runs after the Hub disposal throws')
+    } finally {
+      SessionHubOverlay.prototype.dispose = originalPanelDispose
+    }
+  } finally {
+    restoreTerminal()
+    surface.dispose()
+  }
+})
+
 test('TuiApp.dispose and the explicit observer release are order-independent and release once', async () => {
   // Order 1: the physical teardown finalizes the viewer first.
   {

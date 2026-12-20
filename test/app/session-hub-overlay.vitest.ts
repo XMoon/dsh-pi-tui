@@ -17,6 +17,31 @@ import type { SideConversationSummary } from '../../src/runtime/sidechat-port.ts
 const strip = (line: string): string => stripTerminalSequences(line)
 const overlays = new Set<SessionHubOverlay>()
 
+function hubMouse(
+  type: 'press' | 'click' | 'wheel',
+  x: number,
+  y: number,
+  width = 84,
+  height = 24,
+  wheelDelta?: number,
+): import('@xmoon76/pi-tui').TuiMouseEvent {
+  return {
+    type,
+    button: type === 'wheel' ? 'none' : 'left',
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...(type === 'click' ? { clickCount: 1 } : {}),
+    ...(type === 'wheel' ? { wheelDelta: wheelDelta ?? 1 } : {}),
+  }
+}
+
 afterEach(() => {
   for (const overlay of overlays) overlay.dispose()
   overlays.clear()
@@ -448,6 +473,208 @@ test('Team tab is read-only, renders 2-line rows and opens inline details only o
   overlay.handleInput('\r')
   const expanded = overlay.render(60).map(strip).join('\n')
   assert.ok(expanded.includes('desc: detail line') || expanded.includes('blocked by: t0'), `Enter expands inline details:\n${expanded}`)
+})
+
+test('content pointer changes republish view context for Work preview coordination', () => {
+  const contexts: Array<import('../../src/app/surface/session-hub-presentation-port.ts').SessionHubViewContext> = []
+  const { overlay } = makeOverlay({
+    work: {
+      items: [
+        job({ value: 'job:a', label: 'alpha' }),
+        job({ value: 'job:b', label: 'beta' }),
+        job({ value: 'job:c', label: 'gamma', type: 'subagent', source: 'subagent' }),
+      ],
+    },
+    onViewContextChange: context => { contexts.push(context) },
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.render(84)
+  contexts.length = 0
+  const lines = overlay.render(84).map(strip)
+  const rowB = lines.findIndex(line => line.includes('beta'))
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, rowB, 84, 24, 1))?.handled, true)
+  assert.equal(contexts.at(-1)?.selectedWorkValue, 'job:b',
+    'a content wheel selection republishes the selected Work row')
+
+  overlay.handleInput('f')
+  assert.equal(contexts.at(-1)?.workBlocksPreview, true,
+    'opening the filter publishes the blocked context')
+  overlay.render(84)
+  const filterLines = overlay.render(84).map(strip)
+  const filterRow = filterLines.findIndex(line => line.trimStart().startsWith('>'))
+  assert.ok(filterRow >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, filterRow, 84, 24, 1))?.handled, true,
+    'the filter list accepts wheel navigation')
+  overlay.handleInput('\x1b')
+  assert.equal(contexts.at(-1)?.workBlocksPreview, false,
+    'closing the filter republishes the unblocked context')
+})
+
+test('stale interactionCurrent rejects content, header and action-bar pointers', () => {
+  let alive = true
+  const { overlay } = makeOverlay({
+    work: {
+      items: [
+        job({ value: 'job:a', label: 'alpha' }),
+        subagent({ value: 'agent:x', label: 'beta' }),
+      ],
+      team: teamPresentation(),
+      interactionCurrent: () => alive,
+    },
+  })
+  overlay.setLayout(84, 24, 100)
+  let lines = overlay.render(84).map(strip)
+  const headerX = lines[0]!.indexOf('Team')
+  assert.ok(headerX >= 0)
+  alive = false
+  assert.equal(overlay.handleMouse(hubMouse('press', headerX, 0, 84, 24)), undefined,
+    'stale header press is refused')
+  assert.equal(overlay.handleMouse(hubMouse('click', headerX, 0, 84, 24)), undefined,
+    'stale header click is refused')
+  assert.equal(overlay.getActiveTab(), 'work', 'stale header click never switches the tab')
+  const actionRow = lines.length - 1
+  const actionX = lines[actionRow]!.indexOf('Esc close')
+  assert.ok(actionX >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('press', actionX, actionRow, 84, 24)), undefined,
+    'stale action-bar press is refused')
+  alive = true
+  overlay.handleInput('\t')
+  lines = overlay.render(84).map(strip)
+  const before = overlay.getViewState().selectedId
+  const teamRow = lines.findIndex(line => line.includes('reviewer'))
+  alive = false
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, teamRow, 84, 24, 1)), undefined,
+    'stale Team wheel is refused')
+  assert.equal(overlay.getViewState().selectedId, before, 'stale Team wheel never moves selection')
+
+  let filterAlive = true
+  const second = makeOverlay({
+    work: {
+      items: [job({ value: 'job:a', label: 'alpha', type: 'bash' }), job({ value: 'job:b', label: 'beta', type: 'subagent' })],
+      interactionCurrent: () => filterAlive,
+    },
+  })
+  second.overlay.setLayout(84, 24, 100)
+  second.overlay.handleInput('f')
+  const filterLines = second.overlay.render(84).map(strip)
+  const filterRow = filterLines.findIndex(line => line.trimStart().startsWith('>'))
+  filterAlive = false
+  assert.equal(second.overlay.handleMouse(hubMouse('wheel', 2, filterRow, 84, 24, 1)), undefined,
+    'stale filter wheel is refused')
+})
+
+test('search and filter wheels remain available when interactionCurrent is live', () => {
+  const { overlay } = makeOverlay({
+    work: {
+      items: [job({ value: 'job:1', label: 'one' }), job({ value: 'job:2', label: 'two' })],
+    },
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.handleInput('/')
+  let lines = overlay.render(84).map(strip)
+  const row2 = lines.findIndex(line => line.includes('two'))
+  assert.ok(row2 >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, row2, 84, 24, 1))?.handled, true)
+  assert.equal(overlay.getViewState().selectedId, 'job:2', 'Work search accepts wheel navigation')
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(84, 24, 100)
+  team.overlay.handleInput('/')
+  lines = team.overlay.render(84).map(strip)
+  const teamRow = lines.findIndex(line => line.includes('reviewer'))
+  assert.ok(lines.some(line => line.includes('> lead')))
+  assert.equal(team.overlay.handleMouse(hubMouse('wheel', 2, teamRow, 84, 24, 1))?.handled, true)
+  assert.ok(team.overlay.render(84).map(strip).some(line => /^\s*>\s+reviewer/u.test(line)),
+    'Team search accepts wheel navigation')
+
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0), sideRow(1)]),
+  })
+  side.overlay.setLayout(84, 24, 100)
+  side.overlay.handleInput('/')
+  lines = side.overlay.render(84).map(strip)
+  const sideRowIndex = lines.findIndex(line => line.includes('Side title 1'))
+  assert.equal(side.overlay.handleMouse(hubMouse('wheel', 2, sideRowIndex, 84, 24, 1))?.handled, true)
+  assert.ok(side.overlay.render(84).map(strip).some(line => line.includes('> Side title 1')),
+    'Side search accepts wheel navigation')
+})
+
+test('Action Bars keep Esc last and only advertise available tab switching', () => {
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(100, 26, 120)
+  let bar = team.overlay.render(100).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `wide Team bar ends with Esc close:\n${bar}`)
+  team.overlay.setLayout(60, 22, 64)
+  bar = team.overlay.render(60).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `narrow Team bar ends with Esc close:\n${bar}`)
+  team.overlay.handleInput('/')
+  bar = team.overlay.render(60).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc back'), `Team search bar ends with Esc back:\n${bar}`)
+
+  const workOnly = makeOverlay()
+  workOnly.overlay.setLayout(84, 24, 100)
+  bar = workOnly.overlay.render(84).map(strip).at(-1)!
+  assert.ok(!bar.includes('Tab switch'), `Work-only bar does not advertise Tab switch:\n${bar}`)
+  assert.ok(bar.trimEnd().endsWith('Esc close'))
+
+  const busy = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)], { busySessionId: 'side-0' }),
+  })
+  busy.overlay.setLayout(84, 24, 100)
+  bar = busy.overlay.render(84).map(strip).at(-1)!
+  assert.ok(!bar.includes('Tab switch') && !bar.includes('↑↓ select'),
+    `busy Side bar does not advertise locked actions:\n${bar}`)
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `busy Side bar keeps Esc close:\n${bar}`)
+})
+
+test('2-row fallback keeps the Action Bar through confirm, error notice and search states', () => {
+  const work = makeOverlay({ work: { items: [job({ label: 'Needle' })] } })
+  work.overlay.setLayout(40, 22, 44)
+  work.overlay.handleInput('s')
+  work.overlay.setLayout(40, 2, 44)
+  let lines = work.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle')), `confirm fallback keeps the selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('y confirm stop') && line.includes('Esc cancel')),
+    `confirm fallback keeps the confirm Action Bar:\n${lines.join('\n')}`)
+
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, { displayTitle: 'Needle side' })], { errorMessage: 'Archive unavailable — try again' }),
+    onSideArchive: (_id, settled) => settled('confirm'),
+  })
+  side.overlay.setLayout(40, 22, 44)
+  side.overlay.handleInput('a')
+  side.overlay.setLayout(40, 2, 44)
+  lines = side.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle side')), `archive fallback keeps selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('y confirm archive')),
+    `archive fallback keeps the confirm Action Bar:\n${lines.join('\n')}`)
+
+  const notice = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, { displayTitle: 'Needle side' })], { errorMessage: 'Archive unavailable — try again' }),
+  })
+  notice.overlay.setLayout(40, 2, 44)
+  lines = notice.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle side')), `notice fallback keeps selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('Esc close')),
+    `notice fallback keeps the Action Bar:\n${lines.join('\n')}`)
+
+  const search = makeOverlay()
+  search.overlay.setLayout(40, 22, 44)
+  search.overlay.handleInput('/')
+  search.overlay.handleInput('zz')
+  search.overlay.setLayout(40, 2, 44)
+  lines = search.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('zz')), `2-row search keeps the query row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('Esc back')),
+    `2-row search keeps the Action Bar:\n${lines.join('\n')}`)
 })
 
 test('dispose clears the elapsed tick and repeated dispose is idempotent', () => {

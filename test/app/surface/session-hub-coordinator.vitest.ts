@@ -477,6 +477,105 @@ test('narrow (<108 cols) Work never opens a Job preview stream', async () => {
   assert.ok(!h.vt.getViewport().join('\n').includes('Preview ·'), 'single column has no preview pane')
 })
 
+test('wide mouse wheel moves the single Job preview to the newly selected row', async () => {
+  const h = withHarness({
+    fullscreen: true,
+    columns: 140,
+    rows: 36,
+    jobs: [
+      { id: 'job-a', kind: 'bash', label: 'build-a', status: 'running', startedAt: Date.now() - 2_000 },
+      { id: 'job-b', kind: 'bash', label: 'build-b', status: 'running', startedAt: Date.now() - 1_000 },
+    ],
+  })
+  h.tasks.openTasksBrowser('full')
+  await waitFrame(h, frame => frame.includes('Preview · bash · build-a'), 'wide preview for the initially selected job')
+  await vi.waitFor(() => assert.equal(h.jobOpened.length, 1), { timeout: 1500 })
+  const first = h.jobOpened[0]!
+  assert.equal(first.jobId, 'job-a')
+  const viewportLines = h.vt.getViewport()
+  const row = viewportLines.findIndex(line => line.includes('build-b'))
+  assert.ok(row >= 0, 'the second Job row is painted')
+  const col = viewportLines[row]!.indexOf('build-b')
+  h.vt.sendInput(`\x1b[<65;${col + 1};${row + 1}M`)
+  await waitFrame(h, frame => frame.includes('Preview · bash · build-b'), 'wheel moves Work selection to job B')
+  await vi.waitFor(() => assert.equal(h.jobOpened.length, 2), { timeout: 1500 })
+  const second = h.jobOpened[1]!
+  assert.equal(second.jobId, 'job-b', 'the preview stream follows the pointer-selected Job')
+  assert.equal(first.closed, 1, 'the old stream is released before job B opens')
+  assert.equal(second.closed, 0)
+  h.jobOpened.length = 2
+  h.vt.sendInput('\x1b')
+  await waitFrame(h, frame => !frame.includes('Preview · bash · build-b'), 'Esc closes the hub')
+  assert.equal(second.closed, 1, 'the moved preview stream releases on close')
+})
+
+test('resetSession keeps a newer hub opened synchronously from the close callback', async () => {
+  const h = withHarness({ sideItems: [sideRow(0)] })
+  const originalOpen = h.app.openSessionHub
+  let armWrapper = true
+  let openedDuringClose = 0
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    const handle = originalOpen.call(this, options)
+    if (!armWrapper) return handle
+    armWrapper = false
+    return {
+      ...handle,
+      close: () => {
+        handle.close()
+        openedDuringClose += 1
+        assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+      },
+    }
+  }
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'first Side hub mounted')
+  const callsBefore = h.openSessionHubCalls()
+  h.coordinator.resetSession()
+  await h.vt.waitForRender()
+  assert.equal(openedDuringClose, 1)
+  assert.equal(h.openSessionHubCalls(), callsBefore + 1, 'the close callback opened one newer hub')
+  assert.equal(h.app.overlayGraphState().handles, 1, 'the newer hub survives the outer resetSession')
+  h.coordinator.openSideList()
+  await h.vt.waitForRender()
+  assert.equal(h.openSessionHubCalls(), callsBefore + 1, 'the newer hub is still tracked and reused')
+  assert.equal(h.app.overlayGraphState().handles, 1)
+  h.coordinator.dispose()
+  assert.equal(h.app.overlayGraphState().handles, 0, 'dispose releases the surviving newer hub')
+})
+
+test('openBrowser does not overwrite a newer hub opened from the previous close callback', async () => {
+  const h = withHarness({ sideItems: [sideRow(0)] })
+  const originalOpen = h.app.openSessionHub
+  let armWrapper = true
+  let reopened = 0
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    const handle = originalOpen.call(this, options)
+    if (!armWrapper) return handle
+    armWrapper = false
+    return {
+      ...handle,
+      close: () => {
+        handle.close()
+        reopened += 1
+        assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+      },
+    }
+  }
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'previous Side hub mounted')
+  const callsBefore = h.openSessionHubCalls()
+  h.tasks.openTasksBrowser('full')
+  await h.vt.waitForRender()
+  assert.equal(reopened, 1, 'the previous close callback mounted a newer Side hub')
+  assert.equal(h.openSessionHubCalls(), callsBefore + 1, 'the outer openBrowser did not mount another hub')
+  assert.equal(h.app.overlayGraphState().handles, 1, 'only the newer hub stays live')
+  assert.ok(h.vt.getViewport().join('\n').includes('[Side (1)]'),
+    'the newer Side hub remains the active surface')
+  h.coordinator.openSideList()
+  await h.vt.waitForRender()
+  assert.equal(h.openSessionHubCalls(), callsBefore + 1, 'the newer hub is tracked and reused')
+})
+
 test('Side rename uses title seed + admission fences; Enter commits, Esc cancels, close aborts in-flight', async () => {
   const h = withHarness({
     sideItems: [sideRow(0, { title: 'Durable title', displayTitle: 'Display label' })],

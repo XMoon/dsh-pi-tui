@@ -189,8 +189,12 @@ test('the extreme no-match grant keeps the message over the header', () => {
   panel.handleInput('zz')
   const lines = panel.render(40).map(strip)
   assert.ok(lines.length <= 2)
-  assert.ok(lines.join('\n').includes('no active tasks'))
   assert.ok(lines.some(line => line.includes('zz')))
+  assert.ok(lines.some(line => line.includes('Esc back')), `the 2-row search fallback reserves its Action Bar:\n${lines.join('\n')}`)
+  panel.setLayout(40, 3, 44)
+  const three = panel.render(40).map(strip)
+  assert.ok(three.join('\n').includes('no active tasks'), `the next row restores the message before the header:\n${three.join('\n')}`)
+  assert.ok(!three.join('\n').includes('[Work'), `the no-match message stays above the header:\n${three.join('\n')}`)
 })
 
 test('a 1-row search-mode grant paints only the search input and acks nothing', () => {

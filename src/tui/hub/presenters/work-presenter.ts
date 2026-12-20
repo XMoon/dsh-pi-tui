@@ -858,7 +858,7 @@ export class WorkPresenter implements HubTabPresenter {
     const selected = this.selectedItem()
     if (selected !== undefined) {
       const [mainLine, subLine] = this.itemRows(selected, true, safeWidth)
-      rows.push({ line: mainLine, priority: 2, hit: { kind: 'item', value: selected.value } })
+      rows.push({ line: mainLine, priority: 1, hit: { kind: 'item', value: selected.value } })
       // At extreme height keep the main row first; the sub-row is lowest priority.
       rows.push({ line: subLine, priority: 6, hit: { kind: 'item', value: selected.value } })
     } else if (this.filtered.length === 0) {
@@ -1032,7 +1032,7 @@ export class WorkPresenter implements HubTabPresenter {
       const key = componentKeymap.keyHint('tasks.jobs.toggleHistory').toLowerCase()
       add({ text: `${key} finished`, priority: 20, target: { id: 'toggle-history', role: 'secondary' } })
     }
-    add({ text: 'Tab switch', priority: 15 })
+    if (this.host.tabSwitchAvailable?.() !== false) add({ text: 'Tab switch', priority: 15 })
     add({ text: 'Esc close', priority: 1000, target: { id: 'close', role: 'secondary' } })
     return renderHubActionBar(segments, width, clickable)
   }
@@ -1352,6 +1352,7 @@ export class WorkPresenter implements HubTabPresenter {
 
   handleMouse(event: TuiMouseEvent, lineIndex: number): TuiMouseEventResult | undefined {
     if (this.disposed) return undefined
+    if (this.options.interactionCurrent?.() === false) return undefined
     if (event.width !== this.lastRenderWidth) return undefined
     const hit = this.hitMap[lineIndex]
     if (hit === undefined) return undefined
@@ -1538,7 +1539,7 @@ export class WorkPresenter implements HubTabPresenter {
   }
 
   blocksOutsideInput(): boolean {
-    return this.locksTab()
+    return this.pendingStopValue !== undefined || this.options.interactionCurrent?.() === false
   }
 
   invalidate(): void {

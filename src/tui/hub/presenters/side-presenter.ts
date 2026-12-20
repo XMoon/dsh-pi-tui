@@ -334,7 +334,7 @@ export class SidePresenter implements HubTabPresenter {
     const selected = this.selectedRow()
     if (selected !== undefined) {
       const [main, sub] = this.itemRows(selected, true, safeWidth, Date.now())
-      rows.push({ line: main, priority: 2, hit: { kind: 'item', value: selected.sessionId } })
+      rows.push({ line: main, priority: 1, hit: { kind: 'item', value: selected.sessionId } })
       rows.push({ line: sub, priority: 6, hit: { kind: 'item', value: selected.sessionId } })
     } else {
       const message = availabilityMessage(this.state)
@@ -393,41 +393,43 @@ export class SidePresenter implements HubTabPresenter {
         { text: 'Esc cancel', priority: 1000, target: { id: 'archive-cancel-esc', role: 'secondary' } },
       ], width, clickable)
     }
+    if (this.busy()) {
+      return renderHubActionBar([
+        { text: 'Esc close', priority: 1000 },
+      ], width, clickable)
+    }
     const selected = this.selectedRow()
-    const busy = this.busy()
     const segments: HubActionSegment[] = [
       {
         text: 'Enter open',
         priority: 90,
-        ...(selected === undefined || busy ? {} : { target: { id: 'open', value: selected.sessionId, role: 'primary' as const } }),
+        ...(selected === undefined ? {} : { target: { id: 'open', value: selected.sessionId, role: 'primary' as const } }),
       },
       {
         text: 'n new',
         priority: 85,
-        ...(busy ? {} : { target: { id: 'new', role: 'primary' as const } }),
+        target: { id: 'new', role: 'primary' as const },
       },
     ]
-    if (selected !== undefined && this.state.renameAvailable && !busy) {
+    if (selected !== undefined && this.state.renameAvailable) {
       segments.push({ text: 'r rename', priority: 70, target: { id: 'rename', value: selected.sessionId, role: 'secondary' } })
     }
-    if (selected !== undefined && !busy) {
+    if (selected !== undefined) {
       segments.push({ text: 'a archive', priority: 60, target: { id: 'archive', value: selected.sessionId, role: 'secondary' } })
     }
-    if (this.state.lastArchived !== undefined && !busy) {
+    if (this.state.lastArchived !== undefined) {
       segments.push({ text: 'u undo', priority: 55, target: { id: 'undo', role: 'secondary' } })
     }
-    if (selected !== undefined && !busy) {
+    if (selected !== undefined) {
       segments.push({ text: 'c copy ID', priority: 50, target: { id: 'copy', value: selected.sessionId, role: 'secondary' } })
     }
-    if (!busy) {
-      segments.push({ text: '/ search', priority: 40, target: { id: 'search', role: 'secondary' } })
-    }
+    segments.push({ text: '/ search', priority: 40, target: { id: 'search', role: 'secondary' } })
     segments.push({ text: '↑↓ select', priority: 30 })
-    segments.push({ text: 'Tab switch', priority: 15 })
+    if (this.host.tabSwitchAvailable?.() !== false) segments.push({ text: 'Tab switch', priority: 15 })
     segments.push({
       text: 'Esc close',
       priority: 1000,
-      ...(busy ? {} : { target: { id: 'close', role: 'secondary' as const } }),
+      target: { id: 'close', role: 'secondary' as const },
     })
     return renderHubActionBar(segments, width, clickable)
   }
@@ -525,7 +527,7 @@ export class SidePresenter implements HubTabPresenter {
   }
 
   blocksOutsideInput(): boolean {
-    return this.modal() || this.busy()
+    return this.renameMode || this.pendingArchiveSessionId !== undefined || this.busy()
   }
 
   private openSelected(): void {

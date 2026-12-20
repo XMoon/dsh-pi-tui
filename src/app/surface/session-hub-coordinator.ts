@@ -147,6 +147,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   let previewPaused = false
   let activeHub: HubLease | undefined
   let pendingAttachHub: HubLease | undefined
+  let mountSequence = 0
 
   const parentOf = (): string | undefined => {
     const side = deps.sideSurface()
@@ -434,13 +435,13 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       onSideArchiveCancel: (sessionId) => handleSideArchiveCancel(lease, sessionId),
       onSideUndo: () => handleSideUndo(lease),
     }
+    const myMountSequence = ++mountSequence
     const handle = deps.presentation.openSessionHub(openOptions)
     lease.handle = handle
-    if (lease.retired) {
+    if (lease.retired || mountSequence !== myMountSequence) {
       handle.close()
       return undefined
     }
-    if (activeHub !== undefined) activeHub = undefined
     activeHub = lease
     if (args.initialTab === 'side') {
       ensureSideSubscription(lease)
@@ -532,7 +533,16 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     }
     const previous = activeHub
     if (previous !== undefined && !previous.retired) {
+      const beforeClose = mountSequence
       previous.handle?.close()
+      if (mountSequence !== beforeClose) {
+        return {
+          close: () => {},
+          setItems: () => {},
+          setRefreshState: () => {},
+          setTeamPage: () => {},
+        }
+      }
     }
     const singleTabWork = options.singleTabWork === true
     const sideAvailable = !singleTabWork && deps.sidechat.available()
@@ -929,7 +939,9 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
           pushSideState(existing)
           return { kind: 'success' }
         }
+        const beforeClose = mountSequence
         existing.handle?.close()
+        if (mountSequence !== beforeClose) return { kind: 'success' }
       }
       const lease = mountHub({
         initialTab: 'side',
@@ -964,7 +976,6 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
         lease.handle?.close()
         if (!lease.retired) releaseLease(lease, 'external')
       }
-      activeHub = undefined
     },
     dispose() {
       if (disposed) return

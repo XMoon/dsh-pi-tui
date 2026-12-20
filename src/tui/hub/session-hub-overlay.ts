@@ -107,6 +107,7 @@ export class SessionHubOverlay implements Component, Focusable {
     const sideHost: HubSideHost = {
       requestRender: () => this.requestRender(),
       mouseActionsEnabled: () => this.options.mouseActionsEnabled(),
+      tabSwitchAvailable: () => this.visibleTabs().length > 1,
       onCancel: () => this.options.onCancel(),
       ...(this.options.onSideOpen === undefined ? {} : { onOpen: this.options.onSideOpen }),
       ...(this.options.onSideNew === undefined ? {} : { onNew: this.options.onSideNew }),
@@ -123,9 +124,12 @@ export class SessionHubOverlay implements Component, Focusable {
     const teamHost: HubTeamHost = {
       requestRender: () => this.requestRender(),
       mouseActionsEnabled: () => this.options.mouseActionsEnabled(),
+      tabSwitchAvailable: () => this.visibleTabs().length > 1,
       onCancel: () => this.options.onCancel(),
     }
-    this.teamPresenter = new TeamPresenter(teamHost, undefined)
+    this.teamPresenter = new TeamPresenter(teamHost, undefined, {
+      interactionCurrent: () => this.interactionsCurrent(),
+    })
     if (options.work !== undefined) this.installWork(options.work)
     if (options.side !== undefined) this.sidePresenter.setState(options.side)
     if (this.options.jobPreview !== undefined) this.workPresenter?.setJobPreview(this.options.jobPreview)
@@ -147,6 +151,7 @@ export class SessionHubOverlay implements Component, Focusable {
     const host: HubWorkHost = {
       requestRender: () => this.requestRender(),
       mouseActionsEnabled: () => this.options.mouseActionsEnabled(),
+      tabSwitchAvailable: () => this.visibleTabs().length > 1,
       onSelect: (value, selectOptions) => this.options.onSelect(value, selectOptions),
       onCancel: () => this.options.onCancel(),
     }
@@ -160,6 +165,10 @@ export class SessionHubOverlay implements Component, Focusable {
   private requestRender(): void {
     if (this.disposed) return
     this.options.requestRender()
+  }
+
+  private interactionsCurrent(): boolean {
+    return this.workOptions?.interactionCurrent?.() !== false
   }
 
   // ── Public handle surface ───────────────────────────────────────────────
@@ -634,7 +643,7 @@ export class SessionHubOverlay implements Component, Focusable {
       })
     }
     const bar = presenter.actionBar(width, clickable)
-    rows.push({ line: bar.line, priority: 3, hit: { kind: 'action', hits: bar.hits } })
+    rows.push({ line: bar.line, priority: maxRows >= 2 ? 0.5 : 3, hit: { kind: 'action', hits: bar.hits } })
     const indexed = rows.map((row, index) => ({ row, index }))
     indexed.sort((left, right) => left.row.priority - right.row.priority || left.index - right.index)
     const kept = new Set(indexed.slice(0, Math.max(1, maxRows)).map(entry => entry.index))
@@ -703,6 +712,7 @@ export class SessionHubOverlay implements Component, Focusable {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (this.disposed) return undefined
+    if (!this.interactionsCurrent()) return undefined
     if (this.lastRenderedWidth === 0 || event.width !== this.lastRenderedWidth) return undefined
     const hit = this.rowHits[event.y]
     if (hit === undefined) return undefined
@@ -727,7 +737,10 @@ export class SessionHubOverlay implements Component, Focusable {
       width,
     }
     const result = presenter.handleMouse(local, local.y)
-    if (result?.handled === true || result?.render === true) this.requestRender()
+    if (result?.handled === true || result?.render === true) {
+      this.emitViewContext(false)
+      this.requestRender()
+    }
     return result
   }
 
