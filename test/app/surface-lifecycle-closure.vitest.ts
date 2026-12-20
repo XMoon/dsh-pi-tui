@@ -1025,7 +1025,7 @@ test('a throwing Hub cleanup cannot truncate the TaskRuntime reset or disposal',
       currentSessionId: () => 'sess-main',
       captureSubject: () => subject,
       isSubjectCurrent: candidate => candidate === subject,
-    },
+    } as never,
     diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
   })
   try {
