@@ -39,7 +39,7 @@ import type { SessionSubject } from '../../../src/app/session/subject.ts'
 import type { TaskSubagentEntry } from '../../../src/runtime/task-read-port.ts'
 import type { TaskBrowserJobInput } from '../../../src/domain/task/browser.ts'
 import { ALREADY_IN_SIDE_MESSAGE, SIDE_PLUGIN_INSTALL_MESSAGE } from '../../../src/app/surface/side-surface-runtime.ts'
-import type { SessionHubSideViewState } from '../../../src/app/surface/session-hub-presentation-port.ts'
+import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../../src/app/surface/session-hub-presentation-port.ts'
 import type { TaskPanelItem } from '../../../src/app/surface/task-presentation.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
@@ -652,6 +652,46 @@ test('resetSession during presentation mount cancels the stale open and allows a
   assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
   await waitFrame(h, frame => frame.includes('[Side (1)]'), 'a fresh hub mounts after the reset')
   assert.equal(h.app.overlayGraphState().handles, 1)
+})
+
+test('Side rename start rejects a stale parent or busy lease before admitting an editor', async () => {
+  let current = 'main'
+  const h = withHarness({ sideItems: [sideRow(0)], currentSessionId: () => current })
+  const originalOpen = h.app.openSessionHub
+  let startRename: ((sessionId: string) => SessionHubSideRenameStart) | undefined
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    startRename = options.onSideRenameStart
+    return originalOpen.call(this, options)
+  }
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'Side hub mounted')
+  assert.ok(startRename !== undefined)
+  const before = h.renameRequests.length
+
+  current = 'main-other'
+  const stale = startRename!('side-0')
+  assert.equal(stale.kind, 'notice', 'a stale parent subject cannot open the rename editor')
+  assert.equal(h.renameRequests.length, before)
+
+  current = 'main'
+  const deferred = Promise.withResolvers<SelectedSessionTitleOutcome>()
+  h.setRenameHold({ promise: deferred.promise })
+  h.vt.sendInput('r')
+  await waitFrame(h, frame => frame.includes('Rename: Old 0'), 'rename editor opens for the edit')
+  h.vt.sendInput('X')
+  h.vt.sendInput('\r')
+  await vi.waitFor(() => assert.equal(h.renameRequests.length, before + 1))
+  const pending = h.renameRequests[before]!
+  const busy = startRename!('side-0')
+  assert.equal(busy.kind, 'notice', 'a busy lease rejects another rename admission')
+  assert.match((busy as { readonly notice: string }).notice, /still in progress/)
+  assert.equal(h.renameRequests.length, before + 1, 'no second rename request was admitted')
+  assert.equal(pending.signal?.aborted, false, 'the busy guard did not abort the active rename')
+  h.vt.sendInput('\x1b')
+  await waitFrame(h, frame => !frame.includes('[Side (1)]'), 'hub closes while rename is in flight')
+  assert.equal(pending.signal?.aborted, true, 'closing the hub still aborts the active rename')
+  deferred.resolve({ kind: 'committed', title: 'Late', seq: 1 })
+  await h.vt.waitForRender()
 })
 
 test('Side rename uses title seed + admission fences; Enter commits, Esc cancels, close aborts in-flight', async () => {

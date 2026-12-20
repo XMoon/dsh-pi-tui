@@ -649,7 +649,10 @@ export class SessionHubOverlay implements Component, Focusable {
     const kept = new Set(indexed.slice(0, Math.max(1, maxRows)).map(entry => entry.index))
     const finalRows = rows.filter((_, index) => kept.has(index))
     const lines = finalRows.map(row => truncateToWidth(row.line, width, '…'))
-    this.rowHits = finalRows.map(row => row.hit)
+    // The extreme fallback paints stand-alone rows without a presenter body
+    // render/hit map. Its content rows are keyboard-only; only header and
+    // Action Bar targets stay pointer-addressable.
+    this.rowHits = finalRows.map(row => row.hit.kind === 'content' ? { kind: 'inert' } : row.hit)
     this.contentTop = 0
     this.contentListWidth = width
     const actionIndex = finalRows.findIndex(row => row.hit.kind === 'action')

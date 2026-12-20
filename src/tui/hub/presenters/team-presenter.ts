@@ -421,6 +421,12 @@ export class TeamPresenter implements HubTabPresenter {
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 
+  noteMinimalPainted(_hits: readonly HubContentHit[]): void {
+    this.pressed = undefined
+    this.hitMap = []
+    this.lastRenderWidth = 0
+  }
+
   actionBar(width: number, clickable: boolean): HubActionBar {
     if (this.searchMode) {
       return renderHubActionBar([

@@ -889,6 +889,12 @@ export class WorkPresenter implements HubTabPresenter {
   }
 
   noteMinimalPainted(hits: readonly HubContentHit[]): void {
+    this.mousePressedValue = undefined
+    this.mousePressedSelectionOnly = false
+    this.historyPressed = undefined
+    this.filterPressed = undefined
+    this.hitMap = []
+    this.lastRenderWidth = 0
     const values = new Set(hits.filter(hit => hit.kind === 'item' && hit.value !== undefined).map(hit => hit.value!))
     const painted = this.filtered.filter(item => values.has(item.value))
     this.lastPaintedItems = painted

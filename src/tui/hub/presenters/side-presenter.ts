@@ -362,6 +362,12 @@ export class SidePresenter implements HubTabPresenter {
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 
+  noteMinimalPainted(_hits: readonly HubContentHit[]): void {
+    this.itemPressed = undefined
+    this.hitMap = []
+    this.lastRenderWidth = 0
+  }
+
   private searchBarSegments(): HubActionSegment[] {
     return [
       { text: 'Enter open', priority: 90 },

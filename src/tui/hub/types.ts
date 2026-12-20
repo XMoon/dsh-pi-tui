@@ -88,7 +88,10 @@ export interface HubTabPresenter {
   getViewState(): TaskBrowserViewState
   visibleItems(): readonly TaskPanelItem[]
   viewportItems(): readonly TaskPanelItem[]
-  /** Commit the minimal rows actually kept by the overlay's extreme fallback. */
+  /** Commit the minimal rows kept by the extreme fallback for painted-item
+   *  acknowledgement; the fallback's content rows are pointer-inert, so
+   *  presenters retire their normal body hit maps instead of leaving stale
+   *  entries addressable. */
   noteMinimalPainted?(hits: readonly HubContentHit[]): void
   invalidate(): void
   dispose(): void

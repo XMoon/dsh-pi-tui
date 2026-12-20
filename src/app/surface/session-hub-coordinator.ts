@@ -646,7 +646,12 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   }
 
   const handleSideRenameStart = (lease: HubLease, sessionId: string): SessionHubSideRenameStart => {
-    if (!isLeaseCurrent(lease)) return { kind: 'notice', notice: 'The Session Hub is no longer available.' }
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease)) {
+      return { kind: 'notice', notice: 'The Session Hub is no longer available.' }
+    }
+    if (lease.busySessionId !== undefined) {
+      return { kind: 'notice', notice: 'Another side conversation operation is still in progress.' }
+    }
     const row = lease.sideState.items.find(candidate => candidate.sessionId === sessionId)
     if (row === undefined) {
       const notice = 'The side conversation is no longer available.'

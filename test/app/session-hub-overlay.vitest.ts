@@ -677,6 +677,77 @@ test('2-row fallback keeps the Action Bar through confirm, error notice and sear
     `2-row search keeps the Action Bar:\n${lines.join('\n')}`)
 })
 
+test('minimal fallback makes content rows pointer-inert and retires stale presenter hit maps', () => {
+  const opened: string[] = []
+  const items = [
+    sideRow(0, { displayTitle: 'Side Alpha' }),
+    sideRow(1, { displayTitle: 'Side Beta' }),
+  ]
+  const { overlay, cancels } = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState(items),
+    onSideOpen: sessionId => { opened.push(sessionId) },
+  })
+  overlay.setLayout(120, 10, 140)
+  overlay.handleInput('\x1b[B') // select Side Beta
+  let lines = overlay.render(120).map(strip)
+  assert.ok(lines.some(line => line.includes('> Side Beta')), 'normal render selects Side Beta')
+
+  // The long error becomes visible notice lines; contentBudget < 1 enters
+  // renderMinimal without a normal presenter.render() of its own.
+  const longError = Array.from({ length: 60 }, (_, index) => `archive failed reason ${index}`).join(' ')
+  overlay.setSideState(sideState(items, { errorMessage: longError }))
+  lines = overlay.render(120).map(strip)
+  assert.ok(lines.length <= 10)
+  const selectedRow = lines.findIndex(line => line.includes('Side Beta'))
+  assert.ok(selectedRow >= 0, `minimal fallback keeps the selected Side row:\n${lines.join('\n')}`)
+  // Clicking the painted first row (header/notice/selected) can never
+  // dispatch a stale normal-body hit.
+  overlay.handleMouse(hubMouse('press', 2, 0, 120, 10))
+  overlay.handleMouse(hubMouse('click', 2, 0, 120, 10))
+  assert.deepEqual(opened, [])
+  assert.equal(overlay.handleMouse(hubMouse('press', 2, selectedRow, 120, 10)), undefined,
+    'the minimal selected row is pointer-inert')
+  assert.equal(overlay.handleMouse(hubMouse('click', 2, selectedRow, 120, 10)), undefined,
+    'the minimal selected row cannot dispatch an open')
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, selectedRow, 120, 10, 1)), undefined,
+    'the minimal selected row does not wheel through a stale hit map')
+  assert.deepEqual(opened, [], 'a stale presenter hit map cannot open a Side from minimal content')
+
+  // Header/Action Bar remain the real pointer targets in this fallback.
+  const barRow = lines.length - 1
+  const closeX = lines[barRow]!.indexOf('Esc close')
+  assert.ok(closeX >= 0, `minimal fallback keeps the Action Bar:\n${lines.join('\n')}`)
+  assert.equal(overlay.handleMouse(hubMouse('press', closeX, barRow, 120, 10))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', closeX, barRow, 120, 10))?.handled, true)
+  assert.equal(cancels.length, 1)
+
+  // Returning to the normal body rebuilds aligned hit maps at the new width.
+  overlay.setSideState(sideState(items))
+  lines = overlay.render(120).map(strip)
+  const betaRow = lines.findIndex(line => line.trimStart().startsWith('> Side Beta'))
+  assert.ok(betaRow >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('press', 2, betaRow, 120, 10))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', 2, betaRow, 120, 10))?.handled, true)
+  assert.deepEqual(opened, ['side-1'], 'the next normal render restores the aligned pointer route')
+
+  // Work and Team minimal rows share the same inactive content contract.
+  const work = makeOverlay()
+  work.overlay.setLayout(40, 2, 44)
+  const workLines = work.overlay.render(40).map(strip)
+  const workRow = workLines.findIndex(line => line.includes('build'))
+  assert.ok(workRow >= 0)
+  assert.equal(work.overlay.handleMouse(hubMouse('press', 2, workRow, 40, 2)), undefined)
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(60, 2, 64)
+  const teamLines = team.overlay.render(60).map(strip)
+  const teamRow = teamLines.findIndex(line => line.includes('lead'))
+  assert.ok(teamRow >= 0)
+  assert.equal(team.overlay.handleMouse(hubMouse('press', 2, teamRow, 60, 2)), undefined)
+})
+
 test('dispose clears the elapsed tick and repeated dispose is idempotent', () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   let renders = 0
