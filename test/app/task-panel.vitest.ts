@@ -17,15 +17,20 @@ import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import type { TeamBrowserPresentation, TeamMemberPresentation } from '../../src/app/surface/task-presentation-port.ts'
 import type { TeamBoardSnapshot, TeamBoardTask } from '../../src/runtime/team-board-read-port.ts'
 import { MARQUEE_STEP_MS } from '../../src/tui/components/marquee.ts'
-import { color, setTheme } from '../../src/tui/theme/runtime.ts'
+import { darkColors, lightColors } from '../../src/domain/display/theme.ts'
+import { color, currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
 
 const strip = (line: string): string => stripTerminalSequences(line)
 const overlays = new Set<SessionHubOverlay>()
+const initialPalette = currentPalette
 
 afterEach(() => {
   for (const overlay of overlays) overlay.dispose()
   overlays.clear()
   vi.useRealTimers()
+  if (initialPalette === darkColors) setTheme('dark')
+  else if (initialPalette === lightColors) setTheme('light')
+  else setTheme('custom', initialPalette)
 })
 
 const runningJob = (overrides: Partial<TaskPanelItem> = {}): TaskPanelItem => ({
@@ -288,7 +293,31 @@ test('search filters by label, status and group; restores selection on setItems'
   panel.handleInput('\x1b')
   assert.equal(panel.getFilter(), 'failed')
   panel.setItems([runningJob({ value: 'job:1', label: 'build' })])
-  assert.ok(panel.visibleItems().length <= 1)
+  assert.deepEqual(panel.visibleItems(), [], 'the kept query filters out the replacement running Job')
+  panel.setItems([runningJob({ value: 'job:3', label: 'build', status: 'failed', active: false })])
+  assert.deepEqual(panel.visibleItems().map(item => item.value), ['job:3'],
+    'a matching setItems row restores the filtered view')
+  assert.equal(panel.getViewState().selectedId, 'job:3', 'the matching row becomes selected')
+
+  const labelSearch = createPanel([
+    runningJob({ value: 'job:label', label: 'needle task' }),
+    runningJob({ value: 'job:other', label: 'other task' }),
+  ], 10, { enableSearch: true })
+  labelSearch.handleInput('/')
+  for (const char of 'needle') labelSearch.handleInput(char)
+  assert.deepEqual(labelSearch.visibleItems().map(item => item.value), ['job:label'],
+    'search matches a row by its label')
+  labelSearch.handleInput('\x1b')
+
+  const groupSearch = createPanel([
+    runningJob({ value: 'job:group', label: 'plain task', group: 'attention zone' }),
+    runningJob({ value: 'job:other', label: 'other task' }),
+  ], 10, { enableSearch: true })
+  groupSearch.handleInput('/')
+  for (const char of 'attention') groupSearch.handleInput(char)
+  assert.deepEqual(groupSearch.visibleItems().map(item => item.value), ['job:group'],
+    'search matches a row by its group')
+  groupSearch.handleInput('\x1b')
 })
 
 test('an untouched selection honors preferredValue; user-touched selection survives enrichment', () => {
@@ -374,7 +403,11 @@ test('a vanished active type snaps back to All and an explicit type counts as us
 })
 
 test('search input is editable with backspace and Kitty CSI-u navigation', () => {
-  const panel = createPanel([runningJob({ value: 'a', label: 'build' }), runningJob({ value: 'b', label: 'lint' })], 10, { enableSearch: true })
+  const selected: string[] = []
+  const panel = createPanel([
+    runningJob({ value: 'a', label: 'build' }),
+    runningJob({ value: 'b', label: 'lint' }),
+  ], 10, { enableSearch: true }, (value) => { selected.push(value); return 'keep-open' })
   panel.handleInput('/')
   panel.handleInput('b')
   panel.handleInput('u')
@@ -387,6 +420,7 @@ test('search input is editable with backspace and Kitty CSI-u navigation', () =>
   panel.handleInput('\x1b[27u') // CSI-u Esc exits search
   assert.equal(panel.getViewState().searchMode, false)
   panel.handleInput('\x1b[13u') // CSI-u Enter opens
+  assert.deepEqual(selected, ['a'], 'the CSI-u Enter opens the filtered selected row')
 })
 
 test('formatElapsed humanizes durations', () => {
@@ -732,6 +766,31 @@ test('painted tab labels switch pages; a truncated compact label drops its hit u
   panel.handleMouse(mouse('press', workX, 0, inner, 24))
   panel.handleMouse(mouse('click', workX, 0, inner, 24))
   assert.ok(panel.render(inner).map(strip).join('\n').includes('[Work'))
+
+  // Narrow the compact header until the inactive Team label is truncated:
+  // its painted cells no longer own a hit target, and widening restores it.
+  panel.setLayout(11, 22, 20)
+  const narrow = panel.render(11).map(strip)
+  assert.ok(narrow[0]!.includes('[Work(1)]') && narrow[0]!.includes('…'),
+    `the compact header truncates the inactive label:\n${narrow[0]}`)
+  const truncatedX = narrow[0]!.lastIndexOf('…')
+  assert.equal(panel.handleMouse(mouse('press', truncatedX, 0, 11, 22)), undefined,
+    'the truncated inactive label has no press target')
+  assert.equal(panel.handleMouse(mouse('click', truncatedX, 0, 11, 22)), undefined,
+    'the truncated inactive label has no click target')
+  assert.ok(panel.render(11).map(strip).join('\n').includes('[Work(1)]'),
+    'the truncated label never switches to Team')
+
+  panel.setLayout(30, 22, 60)
+  const restored = panel.render(30).map(strip)
+  assert.ok(restored[0]!.includes('[Work(1)] Team'), `widening restores the full label:\n${restored[0]}`)
+  const restoredX = restored[0]!.indexOf('Team')
+  assert.equal(panel.handleMouse(mouse('press', restoredX, 0, 30, 22))?.handled, true,
+    'the restored label owns a press target')
+  assert.equal(panel.handleMouse(mouse('click', restoredX, 0, 30, 22))?.handled, true,
+    'the restored label accepts the matching release')
+  assert.ok(panel.render(30).map(strip).join('\n').includes('[Team]'),
+    'the restored inactive label switches pages again')
 })
 
 test('Work Close / search Back / filter Cancel / Team close share the painted Esc targets', () => {
@@ -757,7 +816,7 @@ test('Work Close / search Back / filter Cancel / Team close share the painted Es
   assert.equal(cancels, 2, 'Team Esc close calls the same onCancel')
 })
 
-test('job history: h shows terminal Jobs, selects the first, and a settling Job cancels Stop', () => {
+test('job history: h shows terminal Jobs and a settling Job cancels Stop', () => {
   const stopped: string[] = []
   const panel = createPanel([runningJob({ value: 'job:live', label: 'live' }), doneJob({ value: 'job:old', label: 'old' })], 10, {
     enableSearch: true,
@@ -769,10 +828,15 @@ test('job history: h shows terminal Jobs, selects the first, and a settling Job 
   panel.handleInput('h')
   view = panel.render(100).map(strip).join('\n')
   assert.ok(view.includes('h to hide') && view.includes('‣ Done'))
+  panel.handleInput('s')
+  view = panel.render(100).map(strip).join('\n')
+  assert.ok(view.includes('y confirm stop') && view.includes('Stop live?'),
+    `the live Job Stop is armed before settlement:\n${view}`)
   panel.setItems([doneJob({ value: 'job:live', label: 'live' }), doneJob({ value: 'job:old', label: 'old' })])
   view = panel.render(100).map(strip).join('\n')
-  assert.ok(!view.includes('y confirm stop'))
-  assert.deepEqual(stopped, [])
+  assert.ok(!view.includes('y confirm stop'), 'settling the Job cancels its pending Stop')
+  panel.handleInput('y')
+  assert.deepEqual(stopped, [], 'the cancelled confirmation never dispatches onStop')
   // Search still reaches collapsed terminal Jobs and clearing restores the manual state.
   const second = createPanel([runningJob({ value: 'job:live', label: 'live' }), doneJob({ value: 'job:old', label: 'old' })], 10, { enableSearch: true })
   second.handleInput('/')

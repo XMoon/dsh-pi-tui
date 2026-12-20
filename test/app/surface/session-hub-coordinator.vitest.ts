@@ -675,6 +675,7 @@ test('Side rename start rejects a stale parent or busy lease before admitting an
 
   current = 'main'
   const deferred = Promise.withResolvers<SelectedSessionTitleOutcome>()
+  disposers.push(() => deferred.resolve({ kind: 'committed', title: 'Late', seq: 1 }))
   h.setRenameHold({ promise: deferred.promise })
   h.vt.sendInput('r')
   await waitFrame(h, frame => frame.includes('Rename: Old 0'), 'rename editor opens for the edit')
