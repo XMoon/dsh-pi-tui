@@ -358,6 +358,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     readonly workOnClose?: (state: TaskBrowserViewState) => void
     readonly workOnRetired?: (reason: string) => void
   }): HubLease | undefined => {
+    if (disposed) return undefined
     const parentSessionId = parentOf()
     if (parentSessionId === undefined) return undefined
     const parentSubject = deps.ownership.captureSubject()
@@ -438,7 +439,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     const myMountSequence = ++mountSequence
     const handle = deps.presentation.openSessionHub(openOptions)
     lease.handle = handle
-    if (lease.retired || mountSequence !== myMountSequence) {
+    if (lease.retired || disposed || mountSequence !== myMountSequence) {
       handle.close()
       return undefined
     }
@@ -535,7 +536,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     if (previous !== undefined && !previous.retired) {
       const beforeClose = mountSequence
       previous.handle?.close()
-      if (mountSequence !== beforeClose) {
+      if (disposed || mountSequence !== beforeClose) {
         return {
           close: () => {},
           setItems: () => {},
@@ -941,7 +942,9 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
         }
         const beforeClose = mountSequence
         existing.handle?.close()
-        if (mountSequence !== beforeClose) return { kind: 'success' }
+        if (disposed || mountSequence !== beforeClose) {
+          return { kind: 'error', text: 'Session Hub is unavailable.' }
+        }
       }
       const lease = mountHub({
         initialTab: 'side',
@@ -969,6 +972,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     },
     resetSession() {
       if (disposed) return
+      mountSequence += 1
       pendingAttachHub = undefined
       previewPaused = false
       const lease = activeHub
@@ -980,6 +984,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     dispose() {
       if (disposed) return
       disposed = true
+      mountSequence += 1
       pendingAttachHub = undefined
       const lease = activeHub
       activeHub = undefined

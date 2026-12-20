@@ -576,6 +576,84 @@ test('openBrowser does not overwrite a newer hub opened from the previous close 
   assert.equal(h.openSessionHubCalls(), callsBefore + 1, 'the newer hub is tracked and reused')
 })
 
+test('dispose during presentation mount closes the returned hub and rejects the open', () => {
+  const h = withHarness({ sideItems: [sideRow(0)] })
+  const originalOpen = h.app.openSessionHub
+  let closes = 0
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    const handle = originalOpen.call(this, options)
+    h.coordinator.dispose()
+    return {
+      ...handle,
+      close: () => {
+        closes += 1
+        handle.close()
+      },
+    }
+  }
+  assert.deepEqual(h.coordinator.openSideList(), {
+    kind: 'error',
+    text: 'Session Hub is unavailable.',
+  })
+  assert.equal(closes, 1, 'the stale mount handle is closed exactly once')
+  assert.equal(h.app.overlayGraphState().handles, 0, 'no overlay survives the teardown')
+})
+
+test('dispose during previous close aborts the outer openBrowser', async () => {
+  const h = withHarness({ sideItems: [sideRow(0)] })
+  const originalOpen = h.app.openSessionHub
+  let armWrapper = true
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    const handle = originalOpen.call(this, options)
+    if (!armWrapper) return handle
+    armWrapper = false
+    return {
+      ...handle,
+      close: () => {
+        handle.close()
+        h.coordinator.dispose()
+      },
+    }
+  }
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'previous Side hub mounted')
+  const callsBefore = h.openSessionHubCalls()
+  h.tasks.openTasksBrowser('full')
+  await h.vt.waitForRender()
+  assert.equal(h.openSessionHubCalls(), callsBefore, 'no second presentation mount runs after teardown')
+  assert.equal(h.app.overlayGraphState().handles, 0, 'no overlay survives the teardown')
+  assert.equal(h.coordinator.openSideList().kind, 'error')
+})
+
+test('resetSession during presentation mount cancels the stale open and allows a fresh hub', async () => {
+  const h = withHarness({ sideItems: [sideRow(0)] })
+  const originalOpen = h.app.openSessionHub
+  let armWrapper = true
+  let closes = 0
+  h.app.openSessionHub = function (this: TuiApp, options) {
+    const handle = originalOpen.call(this, options)
+    if (!armWrapper) return handle
+    armWrapper = false
+    h.coordinator.resetSession()
+    return {
+      ...handle,
+      close: () => {
+        closes += 1
+        handle.close()
+      },
+    }
+  }
+  assert.deepEqual(h.coordinator.openSideList(), {
+    kind: 'error',
+    text: 'Session Hub is unavailable.',
+  })
+  assert.equal(closes, 1, 'the reset stale mount is closed exactly once')
+  assert.equal(h.app.overlayGraphState().handles, 0, 'the reset cancelled hub is gone')
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'a fresh hub mounts after the reset')
+  assert.equal(h.app.overlayGraphState().handles, 1)
+})
+
 test('Side rename uses title seed + admission fences; Enter commits, Esc cancels, close aborts in-flight', async () => {
   const h = withHarness({
     sideItems: [sideRow(0, { title: 'Durable title', displayTitle: 'Display label' })],
