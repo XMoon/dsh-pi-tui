@@ -65,7 +65,6 @@ export function registerTerminalsCommand(deps: TerminalsCommandDeps): void {
           targetKey: `terminal:${sessionId}:${terminalId}`,
           slotClass: 'interactive',
           title: options?.title ?? 'Terminal',
-          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
           payload: { kind: 'terminal', sessionId, terminalId },
           openFullscreen: async () => {
             if (runner.currentSessionId !== sessionId) {

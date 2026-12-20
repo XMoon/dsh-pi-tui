@@ -41,7 +41,6 @@ import {
 export interface TerminalsAttachOptions {
   readonly forceFullscreen?: boolean
   readonly title?: string
-  readonly cwd?: string
 }
 
 export type TerminalsAttachOutcome =
@@ -425,7 +424,6 @@ export class TerminalsOverlay implements Component {
     host.runOwned('companion open terminal', () => host.attachTerminal(terminal.id, {
       ...(options?.forceFullscreen === true ? { forceFullscreen: true } : {}),
       title: terminal.title,
-      cwd: terminal.cwd,
     }), {
       onResult: (outcome) => {
         if (outcome.kind === 'fullscreen') host.notify(...attachNotice(terminal, outcome.outcome))

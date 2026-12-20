@@ -1115,7 +1115,6 @@ test('a split-capable terminals overlay advertises open right and fullscreen and
       options?: {
         readonly forceFullscreen?: boolean
         readonly title?: string
-        readonly cwd?: string
       },
     ) => {
       calls.push({ id, options })
@@ -1133,7 +1132,7 @@ test('a split-capable terminals overlay advertises open right and fullscreen and
     await vi.waitFor(() => assert.equal(calls.length, 1))
     assert.deepEqual(calls[0], {
       id: TERM_ID,
-      options: { title: 'Build', cwd: '/workspace' },
+      options: { title: 'Build' },
     })
     await vi.waitFor(() => assert.equal(port.watchSignals[0]!.aborted, true))
     assert.equal(notices.some(notice => /Detached from terminal|busy or disposed/u.test(notice.text)), false,
@@ -1145,7 +1144,7 @@ test('a split-capable terminals overlay advertises open right and fullscreen and
     await vi.waitFor(() => assert.equal(calls.length, 2))
     assert.deepEqual(calls[1], {
       id: TERM_ID,
-      options: { forceFullscreen: true, title: 'Build', cwd: '/workspace' },
+      options: { forceFullscreen: true, title: 'Build' },
     })
 
     await openOverlay(app, port, notices, attach, { canSplitRight: () => true })
@@ -1154,14 +1153,14 @@ test('a split-capable terminals overlay advertises open right and fullscreen and
     await vi.waitFor(() => assert.equal(calls.length, 3))
     assert.deepEqual(calls[2], {
       id: TERM_ID,
-      options: { forceFullscreen: true, title: 'Build', cwd: '/workspace' },
+      options: { forceFullscreen: true, title: 'Build' },
     })
   } finally {
     disposeMount(app)
   }
 })
 
-test('the /terminals command routes a split-capable terminal through companionRouter with forceFullscreen and title/cwd', async () => {
+test('the /terminals command routes a split-capable terminal through companionRouter with forceFullscreen and title but no Host cwd', async () => {
   const port = new TestTerminalPort()
   port.terminals = [terminalInfo({ title: 'Build', cwd: '/workspace' })]
   const { vt, app } = mount({ columns: 100, rows: 30, fullscreen: true })
@@ -1190,7 +1189,7 @@ test('the /terminals command routes a split-capable terminal through companionRo
     assert.equal(calls[0]!.spec.targetKey, 'terminal:session-1:term-1')
     assert.equal(calls[0]!.spec.slotClass, 'interactive')
     assert.equal(calls[0]!.spec.title, 'Build')
-    assert.equal(calls[0]!.spec.cwd, '/workspace')
+    assert.equal(Object.hasOwn(calls[0]!.spec, 'cwd'), false)
     assert.deepEqual(calls[0]!.spec.payload, { kind: 'terminal', sessionId: 'session-1', terminalId: TERM_ID })
     assert.equal(calls[0]!.options?.forceFullscreen, undefined)
 
@@ -1200,6 +1199,7 @@ test('the /terminals command routes a split-capable terminal through companionRo
     await vi.waitFor(() => assert.equal(calls.length, 2))
     assert.equal(calls[1]!.options?.forceFullscreen, true)
     assert.equal(calls[1]!.spec.targetKey, 'terminal:session-1:term-1')
+    assert.equal(Object.hasOwn(calls[1]!.spec, 'cwd'), false)
   } finally {
     disposeMount(app)
   }
