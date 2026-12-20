@@ -82,8 +82,9 @@ import { ImageLoadError } from '../domain/media/errors.ts'
 import { consumeDraftAttachments } from '../client/media/draft-attachments.ts'
 import { dshVersion } from '../client/launcher/version.ts'
 import { createExitController, formatDaemonDetachHint } from './bootstrap/exit.ts'
-import { createExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
-import { createExitIntentFacts } from './bootstrap/exit-facts.ts'
+import { bindSideExitRetirement, createExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
+import { createExitIntentFacts, createRemoteSideExitFacts } from './bootstrap/exit-facts.ts'
+import { createActiveSurfaceScope, resolveActiveSurfaceWriterTarget } from './bootstrap/active-surface-scope.ts'
 import { type SessionRetirementReport } from '../app/session/owner-access.ts'
 import { mergeDraft, refuseByTransitionFence } from './submission/steer.ts'
 import type {
@@ -1417,6 +1418,15 @@ export function applyRunnerWithRuntime(
     }
     let viewerRef: ViewerRuntime<SessionEvent> | undefined
     let sideSurfaceRef: SideSurfaceController<SessionEvent> | undefined
+    const activeSurfaceScope = createActiveSurfaceScope({
+      side: () => sideSurfaceRef,
+      mainScope: sessionScope,
+      requireMainLiveScope: requireLiveScope,
+      main: {
+        withWriter: (scope, task) => sessionRuntime.withWriter(scope, task),
+        interrupt: scope => sessionRuntime.interrupt(scope),
+      },
+    })
     const presentation = createSessionPresentation<SessionEvent>({
       surface,
       diag,
@@ -2869,10 +2879,8 @@ export function applyRunnerWithRuntime(
       isCleanedUp: () => cleanedUp,
       liveAgent: () => undefined,
       permissionCycle: {
-        captureLiveScope: () => sideSurfaceRef?.captureLiveScope() ?? sessionScope.captureLive(),
-        isScopeCurrent: (scope) => sideSurfaceRef?.ownsScope(scope) === true
-          ? sideSurfaceRef.isScopeCurrent(scope)
-          : sessionScope.isCurrent(scope),
+        captureLiveScope: () => activeSurfaceScope.capture(),
+        isScopeCurrent: (scope) => activeSurfaceScope.isCurrent(scope),
         captureTransportToken: () => {
           const side = sideSurfaceRef?.activeSideRef()
           if (side !== undefined) {
@@ -2905,6 +2913,7 @@ export function applyRunnerWithRuntime(
               )
           }
           if (captured.kind === 'main') {
+            if (sideSurfaceRef?.isActive() === true) return false
             return remoteSources.sessionFacts.isTransportTokenCurrent(
               ownership.currentSessionId() ?? '',
               captured.token,
@@ -2919,11 +2928,12 @@ export function applyRunnerWithRuntime(
         },
         presetNames: () => [...backend.config.permissions.presetNames()],
         apply: (sessionId, presetId, signal) => {
-          const side = sideSurfaceRef?.activeSideRef()
-          if (side === undefined && sessionId !== ownership.currentSessionId()) {
-            throw new SessionScopeSupersededError()
-          }
-          if (side !== undefined && side.sideSessionId === sessionId) {
+          const side = resolveActiveSurfaceWriterTarget(
+            sideSurfaceRef?.activeSideRef(),
+            sessionId,
+            ownership.currentSessionId(),
+          )
+          if (side !== undefined) {
             return sideSurfaceRef!.withSideWriter(side, () =>
               backend.config.permissions.applyPermissionPreset(
                 sessionId,
@@ -3143,21 +3153,17 @@ export function applyRunnerWithRuntime(
       liveAgent: () => undefined,
       ownership: { generation: () => ownership.generation() },
       session: {
-        withWriter: (scope, task) => sideSurfaceRef?.ownsScope(scope) === true
-          ? sideSurfaceRef.withScopeWriter(scope, task)
-          : sessionRuntime.withWriter(scope, task),
-        interrupt: (scope) => sideSurfaceRef?.ownsScope(scope) === true
-          ? sideSurfaceRef.interrupt()
-          : sessionRuntime.interrupt(scope),
+        withWriter: (scope, task) => activeSurfaceScope.withWriter(scope, task),
+        interrupt: scope => activeSurfaceScope.interrupt(scope),
       },
-      requireLiveScope,
-      captureLiveScope: () => sideSurfaceRef?.captureLiveScope() ?? sessionScope.captureLive(),
-      isLiveScopeCurrent: scope => sideSurfaceRef?.ownsScope(scope) === true
-        ? sideSurfaceRef.isScopeCurrent(scope)
-        : sessionScope.isCurrent(scope),
-      writerSection: (scope, task) => sideSurfaceRef?.ownsScope(scope) === true
-        ? sideSurfaceRef.withScopeWriter(scope, task)
-        : submission.withShellWriterSection(scope, task),
+      requireLiveScope: () => activeSurfaceScope.require(),
+      captureLiveScope: () => activeSurfaceScope.capture(),
+      isLiveScopeCurrent: scope => activeSurfaceScope.isCurrent(scope),
+      writerSection: (scope, task) => activeSurfaceScope.withWriter(
+        scope,
+        task,
+        () => submission.withShellWriterSection(scope, task),
+      ),
       writer: backend.sessionWriter,
       prepareTransportMessage: async (sessionId: string, text: string) => preparePrompt(sessionId, text, {
         images: { values: () => [] },
@@ -3395,29 +3401,13 @@ export function applyRunnerWithRuntime(
         isTransportTokenCurrent: (sessionId: string, token: unknown) =>
           remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
       },
-      side: {
-        capture: () => {
-          const ref = sideSurfaceRef?.activeSideRef()
-          if (ref === undefined) return undefined
-          const running = remoteSources.sessionFacts.running(ref.sideSessionId)
-            ?? (sideSurfaceRef?.read()?.activity === 'running')
-          return {
-            ref,
-            running,
-            transportToken: remoteSources.sessionFacts.captureTransportToken(ref.sideSessionId),
-          }
-        },
-        isCurrent: (snapshot) => {
-          const ref = sideSurfaceRef?.activeSideRef()
-          return ref !== undefined
-            && ref.sideSessionId === snapshot.ref.sideSessionId
-            && ref.viewerGeneration === snapshot.ref.viewerGeneration
-            && remoteSources.sessionFacts.isTransportTokenCurrent(
-              snapshot.ref.sideSessionId,
-              snapshot.transportToken,
-            ) === true
-        },
-      },
+      side: createRemoteSideExitFacts({
+        activeRef: () => sideSurfaceRef?.activeSideRef(),
+        running: sessionId => remoteSources.sessionFacts.running(sessionId),
+        captureTransportToken: sessionId => remoteSources.sessionFacts.captureTransportToken(sessionId),
+        isTransportTokenCurrent: (sessionId, token) =>
+          remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
+      }),
     })
     const exitIntent = createExitIntentCoordinator({
       diag,
@@ -3445,14 +3435,11 @@ export function applyRunnerWithRuntime(
     // never act on a subject the surface already left.
     {
       const unsubscribeExitIntent = ownership.subscribeScopeInvalidation(() => { exitIntent.retireIfStale() })
-      const unsubscribeSideExitIntent = sideSurfaceRef?.subscribeSubjectChange(() => { exitIntent.retireIfStale() })
       if (lifecycleController.signal.aborted) {
         unsubscribeExitIntent()
-        unsubscribeSideExitIntent?.()
       } else {
         ctx.effect(function* () {
           yield unsubscribeExitIntent
-          if (unsubscribeSideExitIntent !== undefined) yield unsubscribeSideExitIntent
         })
       }
     }
@@ -3528,6 +3515,16 @@ export function applyRunnerWithRuntime(
       }),
       notify: (text, kind) => surface.display.notify(text, kind),
     })
+    {
+      const unsubscribeSideExitIntent = bindSideExitRetirement(sideSurfaceRef, exitIntent)
+      if (lifecycleController.signal.aborted) {
+        unsubscribeSideExitIntent()
+      } else {
+        ctx.effect(function* () {
+          yield unsubscribeSideExitIntent
+        })
+      }
+    }
     const submission = createSubmissionController<Agent>({
       app: () => surface.composer,
       diag,
@@ -3696,14 +3693,10 @@ export function applyRunnerWithRuntime(
         if (sideSurfaceRef?.isActive() === true) return false
         return captureMatches(token as SessionSubject | undefined)
       },
-      captureScope: () => sideSurfaceRef?.captureLiveScope() ?? sessionScope.captureLive(),
-      isScopeCurrent: scope => sideSurfaceRef?.ownsScope(scope) === true
-        ? sideSurfaceRef.isScopeCurrent(scope)
-        : sessionScope.isCurrent(scope),
+      captureScope: () => activeSurfaceScope.capture(),
+      isScopeCurrent: scope => activeSurfaceScope.isCurrent(scope),
       isViewing: () => viewer.isViewing(),
-      withWriter: (scope, task) => sideSurfaceRef?.ownsScope(scope) === true
-        ? sideSurfaceRef.withScopeWriter(scope, task)
-        : sessionRuntime.withWriter(scope, task),
+      withWriter: (scope, task) => activeSurfaceScope.withWriter(scope, task),
       beginClientWrite: () => submission.beginClientWrite(),
       runOwned: (label, task) => { runOwned(label, task, { diag }) },
       refreshPendingInput: () => surface.refreshPendingInput(),

@@ -132,6 +132,15 @@ export interface ExitIntentCoordinator {
   dispose(): void
 }
 
+/** Bind Side subject changes to stale-choice retirement. The caller owns the
+ *  returned unsubscribe and must invoke it during surface teardown. */
+export function bindSideExitRetirement(
+  side: { subscribeSubjectChange(listener: () => void): () => void },
+  exitIntent: Pick<ExitIntentCoordinator, 'retireIfStale'>,
+): () => void {
+  return side.subscribeSubjectChange(() => { exitIntent.retireIfStale() })
+}
+
 /** The frozen identity one open choice addresses. */
 interface CapturedChoice {
   readonly kind: ExitChoiceKind

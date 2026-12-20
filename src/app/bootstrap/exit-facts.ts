@@ -55,6 +55,41 @@ export interface ExitIntentFactSources {
   }
 }
 
+/** The Remote Side identity/activity reads the exit facts capture. */
+export interface RemoteSideExitFactReads {
+  readonly activeRef: () => ExitIntentSideSnapshot['ref'] | undefined
+  /** The authoritative retained-binding running fact; `undefined` means
+   *  unobservable and must remain `undefined` (never a cached idle guess). */
+  readonly running: (sessionId: string) => boolean | undefined
+  readonly captureTransportToken: (sessionId: string) => unknown
+  readonly isTransportTokenCurrent: (sessionId: string, token: unknown) => boolean
+}
+
+/** Build the Side fact adapter for Remote exit intent without collapsing an
+ *  unobservable running bit into a local cached boolean. */
+export function createRemoteSideExitFacts(
+  reads: RemoteSideExitFactReads,
+): NonNullable<ExitIntentFactSources['side']> {
+  return {
+    capture: () => {
+      const ref = reads.activeRef()
+      if (ref === undefined) return undefined
+      return {
+        ref,
+        running: reads.running(ref.sideSessionId),
+        transportToken: reads.captureTransportToken(ref.sideSessionId),
+      }
+    },
+    isCurrent: (snapshot) => {
+      const ref = reads.activeRef()
+      return ref !== undefined
+        && ref.sideSessionId === snapshot.ref.sideSessionId
+        && ref.viewerGeneration === snapshot.ref.viewerGeneration
+        && reads.isTransportTokenCurrent(snapshot.ref.sideSessionId, snapshot.transportToken) === true
+    },
+  }
+}
+
 const SESSIONLESS_TRANSPORT_SENTINEL = ''
 
 /**

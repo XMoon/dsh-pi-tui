@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'vitest'
 import { createStatusRuntime, type StatusRuntimeDeps } from '../../src/app/surface/status-runtime.ts'
 import { createSideCommands } from '../../src/tui/commands/side.ts'
@@ -14,7 +15,8 @@ import { StatsFolder } from '../../src/domain/status/stats.ts'
 import type { SessionStatusProjection } from '../../src/runtime/session-reader-port.ts'
 import { renderViewerSubjectBar } from '../../src/tui/presentation/viewer-subject-bar.ts'
 import type { DisplaySubjectPresentation } from '../../src/tui-app.ts'
-import { createExitIntentFacts, type ExitIntentSideSnapshot } from '../../src/app/bootstrap/exit-facts.ts'
+import { createExitIntentFacts, createRemoteSideExitFacts, type ExitIntentSideSnapshot } from '../../src/app/bootstrap/exit-facts.ts'
+import { bindSideExitRetirement, createExitIntentCoordinator } from '../../src/app/bootstrap/exit-intent.ts'
 import { createSplitClientInteractionDelivery } from '../../src/app/remote-process/client-interaction-delivery.ts'
 
 function sideStats(): StatsFolder {
@@ -398,4 +400,103 @@ test('interaction delivery binds the Side session provider and wakes a held forw
   assert.equal(result.answers.length, 1)
   lifetime.abort()
   delivery.dispose()
+})
+
+test('Side subject changes retire an open Exit Choice; bootstrap binds after controller construction', () => {
+  const scope = { sessionId: 'main-1' } as never
+  let sideCurrent = true
+  let opened = 0
+  let closed = 0
+  let commits = 0
+  const facts = createExitIntentFacts({
+    backend: () => 'daemon',
+    scopes: { capture: () => scope, captureLive: () => scope, isCurrent: () => true },
+    admissionPending: () => false,
+    shellRunning: () => false,
+    remote: {
+      running: () => true,
+      captureTransportToken: () => 'main-token',
+      isTransportTokenCurrent: () => true,
+    },
+    side: createRemoteSideExitFacts({
+      activeRef: () => ({ sideSessionId: 'side-1', parentSessionId: 'main-1', viewerGeneration: 2 }),
+      running: () => true,
+      captureTransportToken: () => 'side-token',
+      isTransportTokenCurrent: () => sideCurrent,
+    }),
+  })
+  const coordinator = createExitIntentCoordinator({
+    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    facts,
+    commit: () => { commits += 1 },
+    presenter: () => ({
+      open: () => { opened += 1 },
+      update: () => {},
+      close: () => { closed += 1 },
+    }),
+    stopCurrentWork: async () => { throw new Error('Keep must not stop') },
+  })
+  coordinator.request('slash')
+  assert.equal(opened, 1, 'the busy exit request opens the Exit Choice')
+  let notifySubject: (() => void) | undefined
+  const unsubscribe = bindSideExitRetirement({
+    subscribeSubjectChange(listener) {
+      notifySubject = listener
+      return () => { notifySubject = undefined }
+    },
+  }, coordinator)
+  assert.ok(notifySubject !== undefined, 'the Side subscription is live')
+  sideCurrent = false
+  notifySubject()
+  assert.equal(closed, 1, 'a Side subject change retires the now-stale Exit Choice')
+  assert.equal(commits, 0, 'retirement commits no exit')
+  unsubscribe()
+  assert.equal(notifySubject, undefined)
+  coordinator.dispose()
+
+  const bootstrapSource = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
+  const constructedAt = bootstrapSource.indexOf('sideSurfaceRef = createSideSurfaceController<SessionEvent>(')
+  const subscribedAt = bootstrapSource.indexOf('bindSideExitRetirement(sideSurfaceRef, exitIntent)')
+  assert.ok(constructedAt > 0, 'the Side controller construction is present')
+  assert.ok(subscribedAt > constructedAt,
+    'the Side exit-retirement subscription runs after sideSurfaceRef is assigned')
+})
+
+test('an unobservable Side running bit stays undefined and yields exit activity unknown', () => {
+  let sideRunning: boolean | undefined = undefined
+  const side = createRemoteSideExitFacts({
+    activeRef: () => ({ sideSessionId: 'side-1', parentSessionId: 'main-1', viewerGeneration: 3 }),
+    running: () => sideRunning,
+    captureTransportToken: () => 'side-token',
+    isTransportTokenCurrent: () => true,
+  })
+  assert.equal(side.capture()?.running, undefined,
+    'the Remote side exit facts preserve an unobservable running bit (no cached idle fallback)')
+  const facts = createExitIntentFacts({
+    backend: () => 'daemon',
+    scopes: {
+      capture: () => ({ sessionId: 'main-1' }) as never,
+      captureLive: () => ({ sessionId: 'main-1' }) as never,
+      isCurrent: () => true,
+    },
+    admissionPending: () => false,
+    shellRunning: () => false,
+    remote: {
+      running: () => false,
+      captureTransportToken: () => 'main-token',
+      isTransportTokenCurrent: () => true,
+    },
+    side,
+  })
+  assert.equal(facts.capture().activity, 'unknown',
+    'unobservable Side running state refuses a silent idle exit')
+  sideRunning = false
+  assert.equal(facts.capture().activity, 'idle')
+  sideRunning = true
+  assert.equal(facts.capture().activity, 'working')
+  const bootstrapSource = readFileSync(new URL('../../src/app/bootstrap.ts', import.meta.url), 'utf8')
+  assert.ok(bootstrapSource.includes('side: createRemoteSideExitFacts({'),
+    'bootstrap must construct the Side exit facts through the preserving adapter')
+  assert.ok(!bootstrapSource.includes("?? (sideSurfaceRef?.read()?.activity === 'running')"),
+    'the cached presentation activity must never replace an unobservable running bit')
 })

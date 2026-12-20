@@ -210,14 +210,16 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
 
 test('the permissionCycle authority binds the active Side scope, transport token, and Side writer', () => {
   const cycle = span('permissionCycle: {', 'generation: () => ownership.generation()', bootstrapSource)
-  assert.ok(cycle.includes('sideSurfaceRef?.captureLiveScope() ?? sessionScope.captureLive()'),
+  assert.ok(cycle.includes('captureLiveScope: () => activeSurfaceScope.capture()'),
     'Shift+Tab captures the mounted Side scope before the main scope')
-  assert.ok(cycle.includes('sideSurfaceRef?.ownsScope(scope) === true')
-    && cycle.includes('sideSurfaceRef.isScopeCurrent(scope)'),
-  'the Side scope currentness route is side-aware')
+  assert.ok(cycle.includes('isScopeCurrent: (scope) => activeSurfaceScope.isCurrent(scope)'),
+    'the Side scope currentness route is side-aware')
   assert.ok(cycle.includes("kind: 'side'") && cycle.includes('side.sideSessionId'),
     'the transport token is bound to the exact Side identity')
-  assert.ok(cycle.includes('sideSurfaceRef!.withSideWriter(side, () =>'),
+  assert.ok(cycle.includes('if (sideSurfaceRef?.isActive() === true) return false'),
+    'a Main transport token is stale while a Side is displayed')
+  assert.ok(cycle.includes('resolveActiveSurfaceWriterTarget(')
+    && cycle.includes('sideSurfaceRef!.withSideWriter(side, () =>'),
     'a Side permission apply runs through the Side writer fence')
 })
 

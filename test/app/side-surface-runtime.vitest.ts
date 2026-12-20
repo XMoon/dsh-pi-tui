@@ -102,6 +102,7 @@ interface FixtureOptions {
   readonly initialEvents?: Event[]
   readonly rowFor?: (sessionId: string) => { origin?: 'subagent' | 'side' | 'rewind'; running: boolean } | undefined
   readonly archiveUnused?: (sideSessionId: string, signal?: AbortSignal) => Promise<SidechatArchiveUnusedOutcome>
+  readonly preparePrompt?: (sessionId: string, text: string) => Promise<unknown>
 }
 
 function makeFixture(options: FixtureOptions = {}) {
@@ -259,7 +260,9 @@ function makeFixture(options: FixtureOptions = {}) {
       snapshot: () => undefined,
     } as never,
     summaryKeys: () => [],
-    preparePrompt: async (_sessionId, text) => ({ text }),
+    preparePrompt: async (sessionId, text) => options.preparePrompt !== undefined
+      ? await options.preparePrompt(sessionId, text)
+      : { text },
     copyToClipboard: async text => { effects.clipboard.push(text); return true },
     stripActionCardFences,
     workspaceArchive: {
@@ -472,6 +475,59 @@ test('side controller: external archive auto-exits, live event fold and side sto
   assert.equal(fixture.controller.isActive(), false)
   assert.ok(fixture.effects.notifications.some(n => n.text.includes('archived')))
   assert.equal(fixture.app.visible, 'main draft')
+})
+
+test('side controller: a refold preserves the active history window anchor', async () => {
+  const initial = Array.from({ length: 25 }, (_, turn) => durableTurn(`answer ${turn}`, turn)).flat()
+  const fixture = makeFixture({ initialEvents: initial })
+  await openSide(fixture)
+  const read = fixture.controller.read()
+  assert.ok(read !== undefined)
+  const window = read.window
+  assert.equal(window.moveOlder(), true, 'the Side starts an older history page')
+  const anchored = window.state()
+  assert.equal(anchored.mode, 'history')
+  assert.ok(anchored.endTurn !== undefined)
+
+  const next = [
+    ...initial,
+    ...durableTurn('answer 25', 25),
+  ]
+  fixture.setDurable(next, 2)
+  const before = fixture.effects.refreshes
+  fixture.liveSinks()?.onWindowRefoldRequired()
+  const deadline = Date.now() + 1000
+  while (fixture.effects.refreshes <= before) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for Side refold')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(fixture.controller.read()?.window, window, 'the same window controller is updated in place')
+  assert.deepEqual(window.state(), anchored, 'refold keeps history mode and the endTurn anchor')
+  assert.equal(window.isLatest(), false)
+})
+
+test('side controller: exiting while the first prompt prepares cancels quietly and restores the Side draft', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const fixture = makeFixture({
+    preparePrompt: async (_sessionId, text) => {
+      entered()
+      await gate
+      return { text }
+    },
+  })
+  const opening = fixture.controller.openNewSide('keep first prompt')
+  await started
+  fixture.app.setSideDraft('side-1', 'existing ')
+  assert.equal(fixture.controller.exitToMain(), true)
+  release()
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  assert.equal(fixture.effects.prompts.length, 0, 'the stale first prompt never reaches the Side writer')
+  assert.equal(fixture.app.getSideDraft('side-1'), 'existing \n\nkeep first prompt',
+    'the submitted prompt restores onto the parked Side draft without overwriting it')
+  assert.deepEqual(fixture.effects.notifications, [], 'a user-initiated exit produces no spurious error toast')
 })
 
 test('side controller: cleanup is memoized, bounded, and runs archiveUnused concurrently', async () => {

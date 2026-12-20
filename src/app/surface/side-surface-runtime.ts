@@ -345,11 +345,10 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     for (const input of snapshot.liveInputs) {
       applyAssistantLiveInput(nextFolder, nextStats, nextPreviews, input, deps.summaryKeys)
     }
-    const nextWindow = newSideWindow(nextFolder)
     const bracket = compactionBracketFromLog(snapshot.durableEvents)
     const commitWrite = (): void => {
+      work.target.window.setTurns(nextFolder.groupedTurns())
       work.target.folder = nextFolder
-      work.target.window = nextWindow
       work.target.stats = nextStats
       work.target.previews = nextPreviews
       work.target.cwd = snapshot.cwd
@@ -585,6 +584,10 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       outcome = await withSideWriter(current.ref, () =>
         deps.sessionWriter.prompt(current.ref.sideSessionId, prepared, 'queue'))
     } catch (error) {
+      if (error instanceof SessionScopeSupersededError) {
+        deps.surface.app.restoreSideDraft(current.ref.sideSessionId, prompt)
+        return { kind: 'cancelled' }
+      }
       deps.surface.app.setSideDraft(current.ref.sideSessionId, prompt)
       const text = error instanceof SessionArchivedAdmissionError
         ? sessionArchivedAdmissionNotice(error)
