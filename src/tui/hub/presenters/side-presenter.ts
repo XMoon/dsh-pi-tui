@@ -8,7 +8,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/hub/presenters/side-presenter
  */
 
-import { Input, dispatchMouseEvent, matchesKey, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
+import { CURSOR_MARKER, Input, dispatchMouseEvent, matchesKey, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
 import type { TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { componentKeymap } from '../../keybindings/component-keymap.ts'
 import { color } from '../../theme/runtime.ts'
@@ -200,7 +200,11 @@ export class SidePresenter implements HubTabPresenter {
 
   private renderSearchRow(width: number): string {
     const value = this.searchQuery()
-    if (value === '') return color.textDim(' / search…')
+    if (value === '') {
+      return this.searchInput.focused
+        ? `${color.textDim(' ')}${CURSOR_MARKER}${color.textDim('/ search…')}`
+        : color.textDim(' / search…')
+    }
     const rendered = this.searchInput.render(Math.max(1, width - 2))[0] ?? ''
     const stripped = rendered.startsWith('> ') ? rendered.slice(2) : rendered
     return ` ${stripped}`

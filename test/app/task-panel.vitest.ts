@@ -463,9 +463,12 @@ test('only the complete Stop span is clickable and a pending other-row click onl
     mouseActionsEnabled: () => true,
     onStop: value => stopped.push(value),
   }, (value) => { selected.push(value); return 'keep-open' })
-  const inertHint = findText(panel, 'Enter open')
-  assert.equal(panel.handleMouse(mouse('press', inertHint.x, inertHint.row, 100, 24)), undefined,
-    'non-target hint text is inert')
+  const actionLines = panel.render(100).map(strip)
+  const actionRow = actionLines.findIndex(line => line.includes('Enter open'))
+  const separatorX = actionLines[actionRow]!.indexOf(' · ')
+  assert.ok(separatorX >= 0)
+  assert.equal(panel.handleMouse(mouse('press', separatorX + 1, actionRow, 100, 24)), undefined,
+    'the Action Bar separator is inert')
   assert.equal(clickPanelText(panel, 's stop'), true)
   assert.ok(panel.render(100).map(strip).join('\n').includes('y confirm stop'))
   const second = findText(panel, 'second task')

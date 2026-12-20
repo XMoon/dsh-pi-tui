@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
-import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
+import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
 import type { SessionHubOverlayOptions } from '../../src/tui/hub/types.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
@@ -629,6 +629,80 @@ test('Action Bars keep Esc last and only advertise available tab switching', () 
   assert.ok(!bar.includes('Tab switch') && !bar.includes('↑↓ select'),
     `busy Side bar does not advertise locked actions:\n${bar}`)
   assert.ok(bar.trimEnd().endsWith('Esc close'), `busy Side bar keeps Esc close:\n${bar}`)
+})
+
+test('non-split Work rows route the Enter open Action Bar click to the selected row', () => {
+  for (const canSplitRow of [undefined, () => false] as const) {
+    const { overlay, selected } = makeOverlay({
+      work: {
+        items: [job({ value: 'job:plain', label: 'plain job', canStop: true })],
+        ...(canSplitRow === undefined ? {} : { canSplitRow }),
+      },
+    })
+    overlay.setLayout(84, 24, 100)
+    const frame = overlay.render(84).map(strip)
+    const bar = frame.at(-1)!
+    assert.ok(bar.includes('Enter open'), `non-split bar advertises Enter open:\n${bar}`)
+    assert.ok(!bar.includes('Enter open right'), 'non-split bar never advertises split open')
+    const x = bar.indexOf('Enter open')
+    assert.equal(overlay.handleMouse(hubMouse('press', x, frame.length - 1, 84, 24))?.handled, true,
+      'Enter open press is admitted for a non-split row')
+    assert.equal(overlay.handleMouse(hubMouse('click', x, frame.length - 1, 84, 24))?.handled, true,
+      'Enter open click is admitted for a non-split row')
+    assert.deepEqual(selected, ['job:plain'], 'the click invokes onSelect with the painted selected value')
+  }
+})
+
+test('focused Work search emits the hardware cursor marker and releases it on exit', () => {
+  const { overlay } = makeOverlay()
+  overlay.setLayout(84, 24, 100)
+  overlay.focused = true
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'normal Work mode has no focused search Input')
+  overlay.handleInput('/')
+  assert.ok(overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'entering search through / focuses the search Input')
+  overlay.handleInput('\x1b')
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'exiting search releases the Input focus')
+
+  // The Action Bar search target shares the same focus transition.
+  overlay.focused = false
+  const normalLines = overlay.render(84).map(strip)
+  const bar = normalLines.at(-1)!
+  const x = bar.indexOf('/ search')
+  assert.ok(x >= 0)
+  overlay.handleMouse(hubMouse('press', x, normalLines.length - 1, 84, 24))
+  overlay.handleMouse(hubMouse('click', x, normalLines.length - 1, 84, 24))
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'an unfocused overlay never marks the freshly entered search')
+  overlay.focused = true
+  assert.ok(overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'later focus reaches the already-open search Input')
+  overlay.handleInput('\x1b')
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'exit through Esc clears the marker for a focused overlay')
+
+  // Side and Team share the same empty-query placeholder path.
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)]),
+  })
+  side.overlay.setLayout(84, 24, 100)
+  side.overlay.focused = true
+  side.overlay.handleInput('/')
+  assert.ok(side.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'focused Side search emits the marker')
+  side.overlay.handleInput('\x1b')
+  assert.ok(!side.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'Side exit releases the marker')
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(84, 24, 100)
+  team.overlay.focused = true
+  team.overlay.handleInput('/')
+  assert.ok(team.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'focused Team search emits the marker')
+  team.overlay.handleInput('\x1b')
+  assert.ok(!team.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'Team exit releases the marker')
 })
 
 test('2-row fallback keeps the Action Bar through confirm, error notice and search states', () => {

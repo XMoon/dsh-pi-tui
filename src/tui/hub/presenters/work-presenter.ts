@@ -9,7 +9,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/hub/presenters/work-presenter
  */
 
-import { Input, dispatchMouseEvent, matchesKey, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
+import { CURSOR_MARKER, Input, dispatchMouseEvent, matchesKey, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
 import type { TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { componentKeymap } from '../../keybindings/component-keymap.ts'
 import { formatKeyId } from '../../keybindings/hints.ts'
@@ -578,8 +578,16 @@ export class WorkPresenter implements HubTabPresenter {
 
   private renderSearchRow(width: number): { line: string; text: string } {
     const value = this.searchInput.getValue() ?? ''
+    if (value === '') {
+      const placeholder = ' / search…'
+      return {
+        line: this.searchInput.focused
+          ? `${color.textDim(' ')}${CURSOR_MARKER}${color.textDim('/ search…')}`
+          : color.textDim(placeholder),
+        text: placeholder,
+      }
+    }
     const stripped = searchRowText(this.searchInput, width)
-    if (value === '') return { line: color.textDim(' / search…'), text: ' / search…' }
     return { line: ` ${stripped}`, text: ` ${stripped}` }
   }
 
@@ -1047,6 +1055,8 @@ export class WorkPresenter implements HubTabPresenter {
     const selected = this.selectedItem()
     switch (target.id) {
       case 'open':
+        return !this.filterOpen && !this.searchMode && this.pendingStopValue === undefined
+          && selected !== undefined && selected.value === target.value
       case 'open-fullscreen':
         return !this.filterOpen && !this.searchMode && this.pendingStopValue === undefined
           && selected !== undefined && selected.value === target.value
@@ -1133,6 +1143,7 @@ export class WorkPresenter implements HubTabPresenter {
   private enterSearchMode(): void {
     if (!this.searchEnabled || this.searchMode) return
     this.searchMode = true
+    this.searchInput.focused = this._focused
     this.selectionTouched = true
     this.marquee.reset()
   }
@@ -1140,6 +1151,7 @@ export class WorkPresenter implements HubTabPresenter {
   private exitSearchMode(): void {
     if (!this.searchMode) return
     this.searchMode = false
+    this.searchInput.focused = false
     this.marquee.reset()
   }
 
