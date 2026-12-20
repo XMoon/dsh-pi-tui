@@ -788,7 +788,7 @@ test('the built-in command decomposition preserves the exact primary command set
     'yolo', 'preset',
     'search',
     'title', 'rename',
-    'copy', 'attach', 'image', 'view-image', 'export', 'transcript', 'deliverables', 'card', 'auto-resume', 'terminals',
+    'copy', 'attach', 'image', 'view-image', 'export', 'transcript', 'deliverables', 'card', 'auto-resume', 'terminals', 'term',
     'fork', 'rewind',
     'login', 'logout',
     'keybindings',
@@ -807,6 +807,13 @@ test('the built-in command decomposition preserves the exact primary command set
   // production classifier must not route it to the alias handler.
   assert.equal(runner.clientCommands.claimsLine({ name: 'status', rawInput: '' }), true)
   assert.equal(runner.clientCommands.claimsLine({ name: 'status', rawInput: 'x' }), false)
+  const terminals = runner.clientCommands.get('terminals')
+  const term = runner.clientCommands.get('term')
+  assert.ok(terminals?.handler !== undefined && term?.handler !== undefined)
+  assert.equal(term.handler, terminals.handler, '/term and /terminals share ONE handler')
+  assert.match(term.description ?? '', /alias of \/terminals/u)
+  assert.equal(LOCAL_COMMANDS.has('term'), true)
+  assert.equal(SESSIONLESS_COMMANDS.has('term'), true, 'the alias executes before a session exists')
   app.stop()
 })
 

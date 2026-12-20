@@ -22,6 +22,7 @@ import type {
   SessionHubJobPreviewState,
   SessionHubSideViewState,
   SessionHubTabId,
+  SessionHubTerminalsViewState,
   SessionHubViewContext,
   SessionHubWorkOpenOptions,
 } from '../../app/surface/session-hub-presentation-port.ts'
@@ -32,6 +33,7 @@ import type {
   HubPriorityRow,
   HubTabPresenter,
   HubTeamHost,
+  HubTerminalsHost,
   HubWorkHost,
   HubSideHost,
   SessionHubOverlayOptions,
@@ -39,6 +41,7 @@ import type {
 import { WorkPresenter } from './presenters/work-presenter.ts'
 import { SidePresenter } from './presenters/side-presenter.ts'
 import { TeamPresenter } from './presenters/team-presenter.ts'
+import { TerminalsPresenter } from './presenters/terminals-presenter.ts'
 
 type RowHit =
   | { readonly kind: 'header'; readonly spans: readonly { readonly tab: SessionHubTabId; readonly startCol: number; readonly endCol: number }[] }
@@ -72,6 +75,9 @@ export class SessionHubOverlay implements Component, Focusable {
   private teamValue: TeamBrowserPresentation | undefined = undefined
   private sideState: SessionHubSideViewState
   private sideChatAvailable: boolean
+  private terminalsState: SessionHubTerminalsViewState
+  private terminalsAvailable: boolean
+  private terminalsPresenter: TerminalsPresenter
   private singleTabWork: boolean
   private layoutWidth = 0
   private layoutMaxRows = Number.POSITIVE_INFINITY
@@ -102,6 +108,8 @@ export class SessionHubOverlay implements Component, Focusable {
     this.singleTabWork = options.singleTabWork === true || options.work?.singleTabWork === true
     this.sideState = options.side ?? { availability: 'unavailable', items: [], renameAvailable: false }
     this.sideChatAvailable = options.sidechatAvailable ?? this.sideState.availability !== 'unavailable'
+    this.terminalsAvailable = !this.singleTabWork && (options.terminalsAvailable ?? options.terminals !== undefined)
+    this.terminalsState = options.terminals ?? { loading: true, items: [], canSplitRight: false, busy: false }
     this.activeTab = options.initialTab ?? 'work'
 
     const sideHost: HubSideHost = {
@@ -130,6 +138,18 @@ export class SessionHubOverlay implements Component, Focusable {
     this.teamPresenter = new TeamPresenter(teamHost, undefined, {
       interactionCurrent: () => this.interactionsCurrent(),
     })
+    const terminalsHost: HubTerminalsHost = {
+      requestRender: () => this.requestRender(),
+      mouseActionsEnabled: () => this.options.mouseActionsEnabled(),
+      tabSwitchAvailable: () => this.visibleTabs().length > 1,
+      onCancel: () => this.options.onCancel(),
+      ...(this.options.onTerminalAttach === undefined ? {} : { onAttach: this.options.onTerminalAttach }),
+      ...(this.options.onTerminalCreate === undefined ? {} : { onCreate: this.options.onTerminalCreate }),
+      ...(this.options.onTerminalHandBack === undefined ? {} : { onHandBack: this.options.onTerminalHandBack }),
+      ...(this.options.onTerminalHandBackConfirm === undefined ? {} : { onHandBackConfirm: this.options.onTerminalHandBackConfirm }),
+      ...(this.options.onTerminalClose === undefined ? {} : { onClose: this.options.onTerminalClose }),
+    }
+    this.terminalsPresenter = new TerminalsPresenter(terminalsHost, this.terminalsState)
     if (options.work !== undefined) this.installWork(options.work)
     if (options.side !== undefined) this.sidePresenter.setState(options.side)
     if (this.options.jobPreview !== undefined) this.workPresenter?.setJobPreview(this.options.jobPreview)
@@ -236,6 +256,14 @@ export class SessionHubOverlay implements Component, Focusable {
     this.emitViewContext(true)
   }
 
+  setTerminalsState(state: SessionHubTerminalsViewState): void {
+    if (this.disposed) return
+    this.terminalsState = state
+    this.terminalsPresenter.setState(state)
+    this.requestRender()
+    this.emitViewContext(true)
+  }
+
   setJobPreview(state: SessionHubJobPreviewState | undefined): void {
     if (this.disposed) return
     this.workPresenter?.setJobPreview(state)
@@ -264,6 +292,7 @@ export class SessionHubOverlay implements Component, Focusable {
       this.invalidatePointer()
       this.workPresenter?.invalidate()
       this.sidePresenter.invalidate()
+      this.terminalsPresenter.invalidate()
       this.teamPresenter.invalidate()
       this.emitViewContext(false)
     }
@@ -313,6 +342,9 @@ export class SessionHubOverlay implements Component, Focusable {
     if (this.sideVisible()) {
       tabs.push({ id: 'side', label: 'Side', count: this.sideState.items.length })
     }
+    if (!this.singleTabWork && this.terminalsAvailable) {
+      tabs.push({ id: 'terminals', label: 'Terminals', count: this.terminalsState.items.length })
+    }
     if (!this.singleTabWork && this.teamValue !== undefined) {
       const snapshot = this.teamValue.snapshot
       const count = this.teamValue.members.length + (snapshot.kind === 'ready' ? snapshot.tasks.length : 0)
@@ -323,6 +355,7 @@ export class SessionHubOverlay implements Component, Focusable {
 
   private activePresenter(): HubTabPresenter {
     if (this.activeTab === 'side') return this.sidePresenter
+    if (this.activeTab === 'terminals') return this.terminalsPresenter
     if (this.activeTab === 'team') return this.teamPresenter
     return this.workPresenter ?? this.sidePresenter
   }
@@ -399,19 +432,21 @@ export class SessionHubOverlay implements Component, Focusable {
     const counts = tabs.map(tab => tab.count)
     const stage1 = width >= 80
     const stage2 = width >= 52
-    const stage3 = width >= 44
     const sep = stage1 ? '  ' : ' '
-    const spaceBeforeCount = stage2 || stage3
+    const spaceBeforeCount = stage2
+    const tabLabel = (tab: TabSpec): string => (!stage2 && tab.id === 'terminals' ? 'Term' : tab.label)
     const fullLabel = (tab: TabSpec, active: boolean): string => {
+      const label = tabLabel(tab)
       const countPart = tab.count > 0
         ? `${spaceBeforeCount ? ' ' : ''}(${tab.count})`
         : ''
-      return active ? `[${tab.label}${countPart}]` : `${tab.label}${countPart}`
+      return active ? `[${label}${countPart}]` : `${label}${countPart}`
     }
     const activeTabIndex = Math.max(0, tabs.findIndex(tab => tab.id === this.activeTab))
     const omitInactiveCounts = (): string[] => tabs.map((tab, index) => {
-      if (index !== activeTabIndex) return tab.label
-      return tab.count > 0 ? `[${tab.label}(${tab.count})]` : `[${tab.label}]`
+      const label = tabLabel(tab)
+      if (index !== activeTabIndex) return label
+      return tab.count > 0 ? `[${label}(${tab.count})]` : `[${label}]`
     })
     const activeIndex = Math.max(0, tabs.findIndex(tab => tab.id === this.activeTab))
     const plainLabels = tabs.map((tab, index) => fullLabel(tab, index === activeIndex))
@@ -470,7 +505,7 @@ export class SessionHubOverlay implements Component, Focusable {
       if (index === activeIndex) return false
       const tab = tabs[index]!
       const original = fullLabel(tab, false)
-      return label !== original && label !== tab.label
+      return label !== original && label !== tabLabel(tab)
     })
     // Build styled line and exact painted spans from the surviving plain text.
     let cursor = 0
@@ -671,6 +706,7 @@ export class SessionHubOverlay implements Component, Focusable {
     this.invalidatePointer()
     this.workPresenter?.invalidate()
     this.sidePresenter.invalidate()
+    this.terminalsPresenter.invalidate()
     this.teamPresenter.invalidate()
   }
 
@@ -825,6 +861,7 @@ export class SessionHubOverlay implements Component, Focusable {
     const focusable = (presenter: HubTabPresenter) => (presenter as unknown as { setFocused?: (value: boolean) => void }).setFocused?.(value)
     if (this.workPresenter !== undefined) focusable(this.workPresenter)
     focusable(this.sidePresenter)
+    focusable(this.terminalsPresenter)
     focusable(this.teamPresenter)
   }
 
@@ -836,6 +873,7 @@ export class SessionHubOverlay implements Component, Focusable {
     this.invalidatePointer()
     this.workPresenter?.dispose()
     this.sidePresenter?.dispose()
+    this.terminalsPresenter?.dispose()
     this.teamPresenter?.dispose()
   }
 }

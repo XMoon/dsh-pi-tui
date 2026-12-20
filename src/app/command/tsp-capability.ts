@@ -119,7 +119,7 @@ export const TSP_B2A_RESULT_NOTICE_COMMANDS: ReadonlySet<string> = new Set([
   'auto-resume',
   // `/terminals` is likewise a PiTui-only overlay entry; its error results
   // need the same card-less notice owner.
-  'terminals',
+  'terminals', 'term',
 ])
 
 /**

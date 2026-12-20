@@ -10,13 +10,17 @@
  * @module @xmoon76/dsh-pi-tui/app/surface/session-hub-coordinator
  */
 
+import { randomUUID } from 'node:crypto'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
+import type { WebTerminalId, WebTerminalInfo } from '@deepseek-ai/dsh-api-terminal-controller/types'
+import { sanitizeDisplayText } from '../../domain/display/terminal-text.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { runDetached, runOwned } from '../../runtime/process/tasks.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import type { SidechatPort, SideConversationSummary } from '../../runtime/sidechat-port.ts'
 import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
+import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import type { SessionSubject } from '../session/subject.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 import type {
@@ -39,6 +43,9 @@ import type {
   SessionHubSideRenameStart,
   SessionHubSideViewState,
   SessionHubTabId,
+  SessionHubTerminalAttachOutcome,
+  SessionHubTerminalAttachResult,
+  SessionHubTerminalsViewState,
   SessionHubViewContext,
   SessionHubWorkOpenOptions,
 } from './session-hub-presentation-port.ts'
@@ -80,6 +87,13 @@ export interface SessionHubCoordinatorDeps {
   readonly openTasksBrowser: () => void
   readonly sideToggleKeyHint: () => string | undefined
   readonly display: () => SessionHubDisplaySeam
+  readonly terminal?: TerminalPort
+  readonly canSplitRight?: () => boolean
+  readonly attachTerminal?: (
+    sessionId: string,
+    terminalId: WebTerminalId,
+    options?: { readonly forceFullscreen?: boolean; readonly title?: string },
+  ) => Promise<SessionHubTerminalAttachOutcome>
 }
 
 export interface SessionHubCoordinator {
@@ -87,6 +101,8 @@ export interface SessionHubCoordinator {
   asTaskCenterPresentation(base: TaskCenterPresentationPort): TaskCenterPresentationPort
   /** `/side list` entry. */
   openSideList(): CommandResult
+  /** `/terminals` entry. */
+  openTerminals(): CommandResult
   /** TaskRuntime's Job Inspector opened/closed notification. */
   setJobViewerOpen(open: boolean): void
   /** Session-generation reset / surface teardown entry points. */
@@ -137,10 +153,50 @@ interface HubLease {
     readonly displayTitle: string
   } | undefined
   readonly preview: PreviewState
+  readonly terminalAbort: AbortController
+  readonly terminalsAvailable: boolean
+  terminalWatchStarted: boolean
+  terminalBusy: boolean
+  terminalsState: SessionHubTerminalsViewState
   retired: boolean
 }
 
 const WAIT_FOR_JOB_PREVIEW_MS = 150
+const CREATE_TERMINAL_COLS = 80
+const CREATE_TERMINAL_ROWS = 24
+
+function terminalAttachNotice(
+  terminal: WebTerminalInfo,
+  outcome:
+    | { readonly ok: true; readonly value: SessionHubTerminalAttachResult }
+    | { readonly ok: false },
+): readonly [string, 'info' | 'error'] {
+  if (!outcome.ok) return ['The terminal surface is busy or disposed; attach was not started.', 'error']
+  const result = outcome.value
+  switch (result.reason) {
+    case 'not-tty':
+      return ['Attaching a terminal requires an interactive TTY.', 'error']
+    case 'detached': {
+      const info = result.info ?? terminal
+      if (info.origin === 'agent' && info.control === 'user') {
+        return ['Detached from terminal. Run /terminals to hand control back to the Agent.', 'info']
+      }
+      return ['Detached from terminal.', 'info']
+    }
+    case 'exited': {
+      if (result.info?.state === 'failed') {
+        const message = result.error ?? result.info.error ?? 'terminal process failed'
+        return [`Terminal failed: ${sanitizeDisplayText(message)}`, 'error']
+      }
+      const code = result.info?.exitCode
+      return [code === undefined || code === null ? 'Terminal exited.' : `Terminal exited (${code}).`, 'info']
+    }
+    case 'carrier-lost':
+      return [`Terminal connection lost: ${sanitizeDisplayText(result.error ?? 'carrier lost')}`, 'error']
+    case 'input-overflow':
+      return ['Terminal detached: input exceeded the Host flow-control window.', 'error']
+  }
+}
 
 export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): SessionHubCoordinator {
   let disposed = false
@@ -194,6 +250,203 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     if (!isLeaseCurrent(lease)) return
     lease.sideState = readSideState(lease)
     lease.handle?.setSideState(lease.sideState)
+  }
+
+  const pushTerminalsState = (lease: HubLease): void => {
+    if (!isLeaseCurrent(lease)) return
+    const state: SessionHubTerminalsViewState = {
+      ...lease.terminalsState,
+      canSplitRight: deps.canSplitRight?.() === true,
+    }
+    if (state.preferredTerminalId !== undefined
+      && state.items.some(item => item.id === state.preferredTerminalId)) {
+      lease.terminalsState = { ...state, preferredTerminalId: undefined }
+    }
+    lease.handle?.setTerminalsState(state)
+  }
+
+  const ensureTerminalsWatch = (lease: HubLease): void => {
+    const port = deps.terminal
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || !lease.terminalsAvailable
+      || lease.terminalWatchStarted || port === undefined) return
+    lease.terminalWatchStarted = true
+    const signal = lease.terminalAbort.signal
+    runOwned('terminals watch', async () => {
+      for await (const terminals of port.watch(lease.parentSessionId, signal)) {
+        if (!isLeaseCurrent(lease) || !parentCurrent(lease) || signal.aborted || deps.isCleanedUp()) return
+        lease.terminalsState = {
+          ...lease.terminalsState,
+          loading: false,
+          items: [...terminals],
+          failure: undefined,
+        }
+        pushTerminalsState(lease)
+      }
+    }, {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      isCancellation: () => !isLeaseCurrent(lease) || signal.aborted || deps.isCleanedUp(),
+      onError: (error) => {
+        if (!isLeaseCurrent(lease) || signal.aborted || deps.isCleanedUp()) return
+        lease.terminalsState = {
+          ...lease.terminalsState,
+          loading: false,
+          failure: `Terminal list unavailable: ${safeErrorMessage(error)}`,
+        }
+        pushTerminalsState(lease)
+      },
+    })
+  }
+
+  const runTerminalAction = <T>(
+    lease: HubLease,
+    label: string,
+    task: (signal: AbortSignal) => Promise<T>,
+    onSuccess: (value: T) => void,
+    onSettledAbortOrError?: () => void,
+  ): void => {
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalBusy || deps.terminal === undefined) return
+    lease.terminalBusy = true
+    lease.terminalsState = { ...lease.terminalsState, busy: true }
+    pushTerminalsState(lease)
+    const finish = (): void => {
+      lease.terminalBusy = false
+      if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return
+      lease.terminalsState = { ...lease.terminalsState, busy: false }
+      pushTerminalsState(lease)
+    }
+    runOwned(label, () => task(lease.terminalAbort.signal), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      isCancellation: () => !isLeaseCurrent(lease) || lease.terminalAbort.signal.aborted || deps.isCleanedUp(),
+      onResult: (value) => {
+        try {
+          if (isLeaseCurrent(lease) && !deps.isCleanedUp()) onSuccess(value)
+        } finally {
+          finish()
+        }
+      },
+      onCancel: () => {
+        try {
+          onSettledAbortOrError?.()
+        } finally {
+          finish()
+        }
+      },
+      onError: (error) => {
+        try {
+          if (!deps.isCleanedUp()) deps.notify(`${label} failed: ${safeErrorMessage(error)}`, 'error')
+          onSettledAbortOrError?.()
+        } finally {
+          finish()
+        }
+      },
+    })
+  }
+
+  const handleTerminalCreate = (lease: HubLease): void => {
+    const port = deps.terminal
+    if (port === undefined) return
+    runTerminalAction(lease, 'terminals create', async (signal) => {
+      const [environment, shells] = await Promise.all([
+        port.environment(lease.parentSessionId, signal),
+        port.shells(lease.parentSessionId, signal),
+      ])
+      const shellPath = shells[0]?.path
+      return port.create(lease.parentSessionId, {
+        id: randomUUID() as WebTerminalId,
+        cols: Math.min(CREATE_TERMINAL_COLS, environment.maxCols),
+        rows: Math.min(CREATE_TERMINAL_ROWS, environment.maxRows),
+        ...(shellPath === undefined ? {} : { shellPath }),
+      }, signal)
+    }, (created) => {
+      lease.terminalsState = { ...lease.terminalsState, preferredTerminalId: created.id }
+      pushTerminalsState(lease)
+    })
+  }
+
+  const notifyHandBackOutcome = (outcome: Awaited<ReturnType<TerminalPort['handBack']>>): void => {
+    if (outcome === 'returned') deps.notify('Terminal returned to the Agent.', 'info')
+    else deps.notify('This terminal cannot be handed back right now.', 'info')
+  }
+
+  const handleTerminalHandBack = (
+    lease: HubLease,
+    terminalId: WebTerminalId,
+    settled: (result: 'confirm' | 'handled') => void,
+  ): void => {
+    const port = deps.terminal
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalBusy || port === undefined) {
+      settled('handled')
+      return
+    }
+    runTerminalAction(lease, 'terminals hand back', signal => port.handBack(
+      lease.parentSessionId,
+      terminalId,
+      false,
+      signal,
+    ), (outcome) => {
+      if (outcome === 'needs-confirmation') {
+        settled('confirm')
+        return
+      }
+      notifyHandBackOutcome(outcome)
+      settled('handled')
+    }, () => {
+      settled('handled')
+    })
+  }
+
+  const handleTerminalHandBackConfirm = (lease: HubLease, terminalId: WebTerminalId): void => {
+    const port = deps.terminal
+    if (port === undefined) return
+    runTerminalAction(lease, 'terminals hand back', signal => port.handBack(
+      lease.parentSessionId,
+      terminalId,
+      true,
+      signal,
+    ), notifyHandBackOutcome)
+  }
+
+  const handleTerminalClose = (lease: HubLease, terminalId: WebTerminalId): void => {
+    const port = deps.terminal
+    if (port === undefined) return
+    runTerminalAction(lease, 'terminals close', signal => port.close(
+      lease.parentSessionId,
+      terminalId,
+      signal,
+    ), () => {
+      deps.notify('Terminal closed.', 'info')
+    })
+  }
+
+  const handleTerminalAttach = (
+    lease: HubLease,
+    terminalId: WebTerminalId,
+    options?: { readonly forceFullscreen?: boolean },
+  ): void => {
+    const attach = deps.attachTerminal
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalBusy || attach === undefined) return
+    const target = lease.terminalsState.items.find(candidate => candidate.id === terminalId)
+    if (target === undefined || target.state !== 'running') return
+    lease.terminalBusy = true
+    lease.handle?.close()
+    runOwned('companion open terminal', () => attach(lease.parentSessionId, terminalId, {
+      ...(options?.forceFullscreen === true ? { forceFullscreen: true } : {}),
+      title: target.title,
+    }), {
+      diag: deps.diag,
+      sessionId: () => lease.parentSessionId,
+      isCancellation: () => deps.isCleanedUp(),
+      onResult: (outcome) => {
+        if (deps.isCleanedUp()) return
+        if (outcome.kind === 'fullscreen') deps.notify(...terminalAttachNotice(target, outcome.outcome))
+      },
+      onError: (error) => {
+        if (deps.isCleanedUp()) return
+        deps.notify(`Terminal attach failed: ${safeErrorMessage(error)}`, 'error')
+      },
+    })
   }
 
   const releasePreview = (lease: HubLease): void => {
@@ -345,6 +598,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       () => closer?.(),
       () => sideUnsubscribe?.(),
       () => renameAbort?.abort(),
+      () => lease.terminalAbort.abort(),
       () => workOnRetired?.(reason),
     ])
   }
@@ -353,6 +607,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     readonly initialTab: SessionHubTabId
     readonly singleTabWork: boolean
     readonly sideAvailable: boolean
+    readonly terminalsAvailable: boolean
     readonly work?: SessionHubWorkOpenOptions
     readonly workOnSelect?: HubLease['workOnSelect']
     readonly workOnClose?: (state: TaskBrowserViewState) => void
@@ -386,6 +641,16 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       pendingRename: undefined,
       pendingArchive: undefined,
       preview: {},
+      terminalAbort: new AbortController(),
+      terminalsAvailable: args.terminalsAvailable,
+      terminalWatchStarted: false,
+      terminalBusy: false,
+      terminalsState: {
+        loading: true,
+        items: [],
+        canSplitRight: deps.canSplitRight?.() === true,
+        busy: false,
+      },
       retired: false,
     }
     lease.sideState = readSideState(lease)
@@ -393,6 +658,8 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       initialTab: args.initialTab,
       sidechatAvailable: args.sideAvailable,
       side: lease.sideState,
+      terminalsAvailable: args.terminalsAvailable,
+      terminals: lease.terminalsState,
       ...(args.work === undefined ? {} : { work: args.work }),
       onSelect: (value, options) => {
         if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return 'keep-open'
@@ -406,9 +673,11 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       },
       onViewContextChange: (context) => {
         if (!isLeaseCurrent(lease)) return
+        const previousTab = lease.activeTab
         lease.viewContext = context
         lease.activeTab = context.activeTab
         if (context.activeTab === 'side') ensureSideSubscription(lease)
+        if (context.activeTab === 'terminals') ensureTerminalsWatch(lease)
         if ((context.activeTab === 'work' || context.activeTab === 'team') && !lease.workAttached && !lease.workAttachInFlight) {
           lease.workAttachInFlight = true
           pendingAttachHub = lease
@@ -421,7 +690,16 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
             lease.workAttachInFlight = false
           }
           if (isLeaseCurrent(lease) && !lease.workAttached && lease.activeTab === 'work') {
-            lease.handle?.setActiveTab(lease.sideAvailable ? 'side' : 'work')
+            const fallback: SessionHubTabId = previousTab === 'side' && lease.sideAvailable
+              ? 'side'
+              : previousTab === 'terminals' && lease.terminalsAvailable
+                ? 'terminals'
+                : lease.sideAvailable
+                  ? 'side'
+                  : lease.terminalsAvailable
+                    ? 'terminals'
+                    : 'work'
+            lease.handle?.setActiveTab(fallback)
           }
         }
         schedulePreview(lease)
@@ -435,6 +713,11 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       onSideArchiveConfirm: (sessionId) => handleSideArchiveConfirm(lease, sessionId),
       onSideArchiveCancel: (sessionId) => handleSideArchiveCancel(lease, sessionId),
       onSideUndo: () => handleSideUndo(lease),
+      onTerminalAttach: (terminalId, attachOptions) => handleTerminalAttach(lease, terminalId, attachOptions),
+      onTerminalCreate: () => handleTerminalCreate(lease),
+      onTerminalHandBack: (terminalId, settled) => handleTerminalHandBack(lease, terminalId, settled),
+      onTerminalHandBackConfirm: (terminalId) => handleTerminalHandBackConfirm(lease, terminalId),
+      onTerminalClose: (terminalId) => handleTerminalClose(lease, terminalId),
     }
     const myMountSequence = ++mountSequence
     const handle = deps.presentation.openSessionHub(openOptions)
@@ -448,6 +731,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       ensureSideSubscription(lease)
       pushSideState(lease)
     }
+    if (args.initialTab === 'terminals') ensureTerminalsWatch(lease)
     handle.refreshViewContext()
     return lease
   }
@@ -547,11 +831,13 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     }
     const singleTabWork = options.singleTabWork === true
     const sideAvailable = !singleTabWork && deps.sidechat.available()
+    const terminalsAvailable = !singleTabWork && deps.terminal !== undefined && deps.attachTerminal !== undefined
     const work = workOptionsOf(items, options)
     const lease = mountHub({
       initialTab: 'work',
       singleTabWork,
       sideAvailable,
+      terminalsAvailable,
       work,
       workOnSelect: onSelect,
       workOnClose: onClose,
@@ -955,11 +1241,48 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
         initialTab: 'side',
         singleTabWork: false,
         sideAvailable: true,
+        terminalsAvailable: deps.terminal !== undefined && deps.attachTerminal !== undefined,
       })
       if (lease === undefined) return { kind: 'error', text: 'Session Hub is unavailable.' }
       ensureSideSubscription(lease)
       maybeRefreshProjections(lease)
       pushSideState(lease)
+      return { kind: 'success' }
+    },
+    openTerminals() {
+      if (disposed) return { kind: 'error', text: 'Session Hub is unavailable.' }
+      if (!deps.display().supportsTaskCenter) {
+        return { kind: 'error', text: 'Session Hub is unavailable in this renderer.' }
+      }
+      const parentSessionId = parentOf()
+      if (parentSessionId === undefined) {
+        deps.notify('No active session. Start or open a session before managing terminals.', 'info')
+        return { kind: 'success' }
+      }
+      if (deps.terminal === undefined || deps.attachTerminal === undefined) {
+        return { kind: 'error', text: 'Session Hub is unavailable.' }
+      }
+      const existing = activeHub
+      if (existing !== undefined && isLeaseCurrent(existing)) {
+        if (!existing.singleTabWork && existing.terminalsAvailable
+          && existing.parentSessionId === parentSessionId && parentCurrent(existing)) {
+          existing.handle?.setActiveTab('terminals')
+          ensureTerminalsWatch(existing)
+          return { kind: 'success' }
+        }
+        const beforeClose = mountSequence
+        existing.handle?.close()
+        if (disposed || mountSequence !== beforeClose) {
+          return { kind: 'error', text: 'Session Hub is unavailable.' }
+        }
+      }
+      const lease = mountHub({
+        initialTab: 'terminals',
+        singleTabWork: false,
+        sideAvailable: deps.sidechat.available(),
+        terminalsAvailable: true,
+      })
+      if (lease === undefined) return { kind: 'error', text: 'Session Hub is unavailable.' }
       return { kind: 'success' }
     },
     setJobViewerOpen(open) {

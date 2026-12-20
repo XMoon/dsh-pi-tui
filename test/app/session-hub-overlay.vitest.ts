@@ -7,11 +7,16 @@
 import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
+import type { WebTerminalId, WebTerminalInfo } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
 import { color } from '../../src/tui/theme/runtime.ts'
 import type { SessionHubOverlayOptions } from '../../src/tui/hub/types.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
-import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../src/app/surface/session-hub-presentation-port.ts'
+import type {
+  SessionHubSideRenameStart,
+  SessionHubSideViewState,
+  SessionHubTerminalsViewState,
+} from '../../src/app/surface/session-hub-presentation-port.ts'
 import type { TeamBrowserPresentation } from '../../src/app/surface/task-presentation-port.ts'
 import type { SideConversationSummary } from '../../src/runtime/sidechat-port.ts'
 
@@ -100,6 +105,29 @@ function sideState(items: SideConversationSummary[] = [], overrides: Partial<Ses
     renameAvailable: true,
     ...overrides,
   }
+}
+
+function terminalInfo(overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo {
+  return {
+    id: 'term-1' as WebTerminalId,
+    title: 'Build',
+    shell: { path: '/bin/sh', args: [], name: 'sh' },
+    cwd: '/workspace',
+    cols: 80,
+    rows: 24,
+    state: 'running',
+    exitCode: null,
+    origin: 'user',
+    control: 'user',
+    ...overrides,
+  }
+}
+
+function terminalsState(
+  items: readonly WebTerminalInfo[] = [terminalInfo()],
+  overrides: Partial<SessionHubTerminalsViewState> = {},
+): SessionHubTerminalsViewState {
+  return { loading: false, items, canSplitRight: false, busy: false, ...overrides }
 }
 
 function teamPresentation(): TeamBrowserPresentation {
@@ -205,13 +233,18 @@ test('header degradation handles narrow widths and double-digit counts without b
   const { overlay } = makeOverlay({
     side,
     work: { items: manyWork, team },
+    terminalsAvailable: true,
+    terminals: terminalsState([
+      terminalInfo({ id: 'term-a' as WebTerminalId }),
+      terminalInfo({ id: 'term-b' as WebTerminalId }),
+    ]),
   })
   overlay.setLayout(40, 22, 44)
   const narrow = overlay.render(40).map(strip)
   assert.ok(narrow.every(line => visibleWidth(line) <= 40), `44 columns never overflow:\n${narrow.join('\n')}`)
   const header = narrow[0]!
   assert.ok(header.includes('[Work(12)]'), `active count stays, compact brackets:\n${header}`)
-  assert.ok(header.includes('Side') && header.includes('Team'), `all tabs remain reachable:\n${header}`)
+  assert.ok(header.includes('Side') && header.includes('Term') && header.includes('Team'), `all tabs remain reachable:\n${header}`)
   assert.ok(visibleWidth(header) <= 40)
   // Force overflow: inactive counts are dropped first, then inactive labels truncate.
   const huge = makeOverlay({
@@ -222,6 +255,120 @@ test('header degradation handles narrow widths and double-digit counts without b
   const clipped = huge.overlay.render(30).map(strip)
   assert.ok(clipped.every(line => visibleWidth(line) <= 30), `forced header overflow stays within width:\n${clipped[0]}`)
   assert.ok(clipped[0]!.includes('[Work(12345)]') || clipped[0]!.includes('[Work(1234'), `active label/count survives overflow:\n${clipped[0]}`)
+})
+
+test('four-tab header degrades through 80/52/44 stages and initial terminals stays selected', () => {
+  const baseTeam = teamPresentation()
+  const team: TeamBrowserPresentation = {
+    ...baseTeam,
+    members: [
+      ...baseTeam.members,
+      { value: 'member:extra', id: 'extra', name: 'extra', activity: 'idle', kind: 'root', depth: 0 },
+    ],
+  }
+  const { overlay } = makeOverlay({
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)]),
+    terminalsAvailable: true,
+    terminals: terminalsState([
+      terminalInfo({ id: 'term-a' as WebTerminalId }),
+      terminalInfo({ id: 'term-b' as WebTerminalId }),
+    ]),
+    work: { items: [job(), job({ value: 'job:2', label: 'second' })], team },
+  })
+  overlay.setLayout(100, 26, 120)
+  const wide = overlay.render(100).map(strip)[0]!
+  for (const text of ['[Work (2)]', 'Side (1)', 'Terminals (2)', 'Team (4)', '2 running']) {
+    assert.ok(wide.includes(text), `wide header contains ${text}:\n${wide}`)
+  }
+  overlay.setLayout(70, 24, 100)
+  assert.equal(overlay.render(70).map(strip)[0], '[Work (2)] Side (1) Terminals (2) Team (4)')
+  overlay.setLayout(44, 24, 60)
+  assert.equal(overlay.render(44).map(strip)[0], '[Work(2)] Side(1) Term(2) Team(4)')
+
+  const initialized = makeOverlay({
+    initialTab: 'terminals',
+    terminalsAvailable: true,
+    terminals: terminalsState([terminalInfo()]),
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)]),
+  })
+  assert.equal(initialized.overlay.getActiveTab(), 'terminals', 'constructor does not fall back before terminals availability')
+  initialized.overlay.setLayout(84, 24, 100)
+  const view = initialized.overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('[Terminals (1)]'))
+  assert.ok(view.includes('Build'))
+})
+
+test('44-column double-digit overflow drops inactive counts yet keeps the painted Term tab clickable', () => {
+  const manySide = Array.from({ length: 12345 }, (_, index) => sideRow(index))
+  const manyTerminals = Array.from({ length: 12345 }, (_, index) => terminalInfo({ id: `term-${index}` as WebTerminalId }))
+  const manyMembers = Array.from({ length: 12345 }, (_, index) => ({
+    value: `member:${index}`,
+    id: `${index}`,
+    name: `m${index}`,
+    activity: 'idle' as const,
+    kind: 'root' as const,
+    depth: 0,
+  }))
+  const team: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [] },
+    members: manyMembers,
+  }
+  const { overlay } = makeOverlay({
+    sidechatAvailable: true,
+    side: sideState(manySide),
+    terminalsAvailable: true,
+    terminals: terminalsState(manyTerminals),
+    work: {
+      items: Array.from({ length: 12 }, (_, index) => job({ value: `job:${index}`, label: `job ${index}` })),
+      team,
+    },
+  })
+  overlay.setLayout(44, 22, 60)
+  const rows = overlay.render(44)
+  const header = strip(rows[0]!)
+  assert.ok(header.includes('[Work(12)]'), `active count survives:\n${header}`)
+  assert.ok(header.includes('Term') && !header.includes('Terminals'), `Term is the compact surviving label:\n${header}`)
+  assert.ok(visibleWidth(header) <= 44)
+  const termCol = visibleWidth(header.slice(0, header.indexOf('Term')))
+  assert.equal(overlay.handleMouse(hubMouse('press', termCol + 1, 0, 44, rows.length))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', termCol + 1, 0, 44, rows.length))?.handled, true)
+  assert.equal(overlay.getActiveTab(), 'terminals', 'the intact Term tab keeps its exact hit span')
+  const switched = strip(overlay.render(44)[0]!)
+  assert.ok(switched.includes('[Term(12345)]'), `terminal tab is active:\n${switched}`)
+})
+
+test('singleTabWork hides Terminals even when the initial tab is terminals', () => {
+  const { overlay } = makeOverlay({
+    singleTabWork: true,
+    initialTab: 'terminals',
+    terminalsAvailable: true,
+    terminals: terminalsState([terminalInfo()]),
+  })
+  assert.equal(overlay.getActiveTab(), 'work')
+  overlay.setLayout(84, 24, 100)
+  const view = overlay.render(84).map(strip).join('\n')
+  assert.ok(!view.includes('Terminals') && !view.includes('[Work'))
+})
+
+test('Terminals confirmation locks Tab switching on the shared Hub shell', () => {
+  const { overlay, cancels } = makeOverlay({
+    initialTab: 'terminals',
+    terminalsAvailable: true,
+    terminals: terminalsState([terminalInfo({ title: 'Build' })]),
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)]),
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.handleInput('x')
+  assert.ok(overlay.render(84).map(strip).join('\n').includes('Close "Build"?'))
+  overlay.handleInput('\t')
+  assert.equal(overlay.getActiveTab(), 'terminals', 'Tab stays locked while the close confirmation is open')
+  assert.ok(overlay.render(84).map(strip).join('\n').includes('Close "Build"?'))
+  overlay.handleInput('\x1b')
+  assert.equal(overlay.render(84).map(strip).join('\n').includes('Close "Build"?'), false)
+  assert.equal(cancels.length, 0, 'the first Esc cancels only the confirmation')
 })
 
 test('extreme narrow header keeps an active Side or Team tab styled and addressable', () => {
