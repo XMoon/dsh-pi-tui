@@ -2035,6 +2035,12 @@ export async function apply(ctx) {
   const record = (kind, fields = {}) => {
     appendFileSync(proof, `${JSON.stringify({ kind, scenario, time: Date.now(), pid: process.pid, ...fields })}\n`, { mode: 0o600 })
   }
+  const allocationRecordCount = () => {
+    const service = ctx.get('piTuiSessionAllocation')
+    return service !== undefined && typeof service.recordCount === 'function'
+      ? service.recordCount()
+      : undefined
+  }
 
   // Test-only lifecycle controls for the packed PR3A qualification. The smoke
   // writes immutable action files under its private work root; this fixture
@@ -3048,6 +3054,7 @@ export async function apply(ctx) {
       status: event.job?.status,
       cause: event.type === 'settled' ? event.cause : undefined,
       output,
+      allocationRecordCount: allocationRecordCount(),
     })
     if (startUnownedAfterRecord) startUnownedResourceJob()
   })
@@ -3151,13 +3158,19 @@ export async function apply(ctx) {
       callId,
       sessionId: request?.agent?.id === undefined ? undefined : String(request.agent.id),
       reason: request?.reason,
+      allocationRecordCount: allocationRecordCount(),
     })
     try {
       const outcome = await next()
-      record('approval-settled', { toolName: request?.toolName, callId, outcome })
+      record('approval-settled', { toolName: request?.toolName, callId, outcome, allocationRecordCount: allocationRecordCount() })
       return outcome
     } catch (error) {
-      record('approval-failed', { toolName: request?.toolName, callId, error: error instanceof Error ? error.message : String(error) })
+      record('approval-failed', {
+        toolName: request?.toolName,
+        callId,
+        error: error instanceof Error ? error.message : String(error),
+        allocationRecordCount: allocationRecordCount(),
+      })
       throw error
     }
   }, { prepend: true })

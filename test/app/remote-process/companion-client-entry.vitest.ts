@@ -696,4 +696,12 @@ test('companion-client-entry stays free of client-runtime and interaction-delive
   assert.equal(files.has('src/app/remote/client-runtime.ts'), false)
   assert.equal(files.has('src/app/remote-process/client-interaction-delivery.ts'), false)
   assert.equal(files.has('src/app/bootstrap.ts'), false)
+  assert.equal(files.has('src/app/remote-process/client-bootstrap.ts'), false)
+  assert.equal(files.has('src/runtime/remote/pi-tui-session-allocation-contract.ts'), false)
+  assert.equal(
+    [...files].filter(rel => rel.endsWith('.ts')).some(rel =>
+      /\.piTuiSessionAllocation\b|pi-tui-session-allocation-contract/u.test(readFileSync(join(ROOT, rel), 'utf8'))),
+    false,
+    'the companion static closure never imports or calls piTuiSessionAllocation',
+  )
 })
