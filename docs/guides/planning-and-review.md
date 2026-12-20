@@ -112,7 +112,7 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
 1. Pass the `AGENTS.md` read gate and execute [§7 `REVIEW_ROUND_GATE`](#7-review_round_gate-every-review-round) on **every** round (first, incremental, evidence-only, and final).
 2. Identify exact base and current `HEAD`. Read every changed hunk, surrounding code, real callers/callees, tests, and owning contracts. For incremental rounds compare last actually reviewed state → current `HEAD` (never an invented delta).
 3. Judge **necessity and accepted design first** (reopening plan/amendments and verifying proof feasibility), then correctness, system contracts, and acceptance. Reviewers own the facts and cost of requested changes — withdraw invalid demands rather than enforcing them.
-4. Before final approval, perform a **whole-PR independent issue-class second pass** beyond already-found roots (without expanding into unrelated subsystem audits).
+4. Before final approval, perform a **whole-PR independent issue-class second pass** beyond already-found roots (without expanding into unrelated subsystem audits). **Change perspective instead of repeating the first pass's forward contract walk**: audit every call site of helpers that collapse failure/timeout/preemption into weak returns (`[]`, `undefined`, `false`, `null`); run single-step fault injection on multi-step external calls; trace destructive target IDs (`close`/`kill`/`delete`/`replace`) backward to prove main-session or anchor IDs can never enter the target set; and walk concurrency interleavings (render/callbacks × `await` suspension points × live settings/host switches × `dispose`) plus failure branches absent from tests.
 
 ### Root expansion, self-challenge, and review-fix semantics
 
@@ -122,6 +122,8 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
 - **High-frequency authority/evidence traps to actively catch**:
   - `union contains name != owns name`
   - `failed operation != unsupported`
+  - `soft-fail [] / undefined / false != authoritative empty or absent` (never feed swallowed failures into write/delete/replace/set-diff logic, or fold internal preemption / epoch rollover — including A→B→A — into genuine absence)
+  - `all-green multi-step test != single-step failure safety` (inject failure, timeout, bad output, and cancellation at each sequential external step independently, and prove destructive target handles cannot alias main-session or anchor IDs)
   - `empty diff != authoritative no-op`
   - `numeric 0 != authoritative 0`
   - `connection generation != Session binding`
