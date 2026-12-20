@@ -23,8 +23,8 @@ import type {
 export function pituiDisplaySeam(app: TuiApp): SurfaceDisplaySeam {
   let lastNotice: DisplayDockNotice | undefined
   return {
-    setTranscript: (messages, activities, window, streamingToolPreviews, searchPresentation) =>
-      app.setTranscript(messages, activities, window, streamingToolPreviews, searchPresentation),
+    setTranscript: (messages, activities, window, streamingToolPreviews, searchPresentation, _source, _welcomeEligibility, inheritedHistory) =>
+      app.setTranscript(messages, activities, window, streamingToolPreviews, searchPresentation, inheritedHistory),
     commitDisplaySubject: (patch, legacyFacts, presentation) =>
       app.commitDisplaySubject(patch, legacyFacts, presentation),
     commitStatusFacts(facts: DisplayStatusFacts) {

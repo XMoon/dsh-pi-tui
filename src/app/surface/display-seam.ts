@@ -128,6 +128,16 @@ export interface DisplayWelcomeFacts {
  */
 export type DisplayWelcomeEligibility = 'sessionless' | 'blank-session' | 'hidden'
 
+/** Inherited-history display facts for the active Side's transcript projection. */
+export interface TranscriptInheritedHistoryFacts {
+  readonly inheritedMessages: ReadonlySet<TranscriptMessage>
+  readonly inheritedCount: number
+  readonly hasUnloadedOlder: boolean
+  /** First visible own turn after the inherited boundary (undefined when Side has no own turns yet). */
+  readonly firstOwnTurn?: number
+  readonly parentTitle?: string
+}
+
 /**
  * The renderer-facing display surface. Every member is a COMMIT of a fact the
  * application owner already derived; none of them queries the renderer back.
@@ -160,6 +170,12 @@ export interface SurfaceDisplaySeam {
      * consume it — its Welcome card keeps its long-standing owner.
      */
     welcomeEligibility?: DisplayWelcomeEligibility,
+    /**
+     * PiTui-only inherited-history fold facts for the active Side subject.
+     * Appended last so every existing seam implementation stays structurally
+     * compatible; TSP ignores it until its renderer adopts the fold UI.
+     */
+    inheritedHistory?: TranscriptInheritedHistoryFacts,
   ): void
 
   // ── Status facts and resets (session-presentation / event-routing owners) ──

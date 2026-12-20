@@ -97,6 +97,8 @@ import {
 import { windowMessages, type TranscriptWindow } from './window.ts'
 
 const PTC_PROGRAM_TOOLS: ReadonlySet<string> = new Set(PTC_PROGRAM_TOOL_NAMES)
+/** Shared empty result for a transcript with no inherited-history boundary. */
+const EMPTY_INHERITED_MESSAGES: ReadonlySet<TranscriptMessage> = new Set()
 /** The presentation-only sidecar store: keyed by row object identity, so a
  * merged read group's fresh card object simply gets its own entry. */
 const transcriptTimings = new WeakMap<TranscriptMessage, TranscriptTiming>()
@@ -980,6 +982,9 @@ export class TranscriptFolder {
   private hydrating = false
   private groupingDirty = false
 
+  /** Raw item index just after the LAST `session/end-seed { inherited: true }`. */
+  private inheritedEndRawIndex = 0
+  private cachedInheritedMessages: { readonly revision: number; readonly set: ReadonlySet<TranscriptMessage> } | undefined
   /** The incremental full-history search projection (stage D1): one entry
    * per raw item, index-aligned with {@link items}. Query-time cost is a
    * lightweight scan of normalized strings — never `messages()`, never a
@@ -2062,6 +2067,7 @@ export class TranscriptFolder {
   private buildDisplayGroups(start: number, end: number, absoluteCounts: boolean): void {
     let run: number[] = []
     let runTurn: number | undefined
+    let runInherited: boolean | undefined
     // `groupedToolCount` counts OUTPUT TOOL CARDS. The cold rebuild starts from
     // zero and therefore counts every card absolutely; a live re-group already
     // holds the per-row counts (appended with each tool item and split back by
@@ -2094,13 +2100,17 @@ export class TranscriptFolder {
         // Same turn → extend the run; a DIFFERENT turn closes the previous run
         // and STARTS a new one with this read (a turn/start emits no row, so
         // consecutive-turn reads are ordinary production input).
-        if (runTurn !== undefined && item.turn !== runTurn) flush()
+        const isInherited = index < this.inheritedEndRawIndex
+        if ((runTurn !== undefined && item.turn !== runTurn)
+          || (runInherited !== undefined && isInherited !== runInherited)) flush()
         run.push(index)
         runTurn = item.turn
+        runInherited = isInherited
         continue
       }
       flush()
       runTurn = undefined
+      runInherited = undefined
       // A not-yet-settled read and a non-read Tool are each their own output
       // card. The `groupable` guard narrows the negative branch, so read the
       // kind structurally instead of through the narrowed union.
@@ -2570,6 +2580,7 @@ export class TranscriptFolder {
     // read starts its OWN run instead of extending the previous turn's
     // group/singleton, so every span's count and timing stay attributable.
     if (previous.turn !== item.turn) return true
+    if ((previousIndex < this.inheritedEndRawIndex) !== (index < this.inheritedEndRawIndex)) return true
 
     const previousGroup = this.groupOf.get(previousIndex)
     if (previousGroup !== undefined) {
@@ -4424,6 +4435,70 @@ export class TranscriptFolder {
     return this.searchRevisionCounter
   }
 
+  /** Whether the log carries an inherited-history boundary. */
+  hasInheritedBoundary(): boolean {
+    return this.inheritedEndRawIndex > 0
+  }
+
+  /** The visible output cards strictly before the LAST inherited boundary. */
+  inheritedMessages(): ReadonlySet<TranscriptMessage> {
+    if (this.inheritedEndRawIndex === 0) return EMPTY_INHERITED_MESSAGES
+    const cached = this.cachedInheritedMessages
+    if (cached !== undefined && cached.revision === this.searchRevisionCounter) return cached.set
+    const set = new Set<TranscriptMessage>()
+    for (const index of this.displayOrderedRawIds()) {
+      if (index >= this.inheritedEndRawIndex) continue
+      const group = this.groupOf.get(index)
+      if (group !== undefined) {
+        const members = this.groupMembers.get(group)
+        if (members !== undefined && members[0] === index) set.add(group)
+        continue
+      }
+      const item = this.items[index]
+      if (item !== undefined && this.isVisible(item)) set.add(item)
+    }
+    if (cached !== undefined && cached.set.size === set.size && [...set].every(message => cached.set.has(message))) {
+      // Own-history streaming bumps the search revision without changing the
+      // inherited set; keep the reference stable so the display projection
+      // stays on its incremental path.
+      this.cachedInheritedMessages = { revision: this.searchRevisionCounter, set: cached.set }
+      return cached.set
+    }
+    this.cachedInheritedMessages = { revision: this.searchRevisionCounter, set }
+    return set
+  }
+
+  /** The visible inherited-output card count (grouped output, not raw items). */
+  inheritedEndMessageCount(): number {
+    return this.inheritedMessages().size
+  }
+
+  /** Whether one semantic search match belongs to inherited history. */
+  isInheritedSearchMatch(match: TranscriptSearchMatch): boolean {
+    return this.inheritedEndRawIndex > 0 && match.id < this.inheritedEndRawIndex
+  }
+
+  /** The first visible own turn after the inherited boundary. */
+  firstOwnTurn(): number | undefined {
+    if (this.inheritedEndRawIndex === 0) return undefined
+    for (const index of this.displayOrderedRawIds()) {
+      if (index < this.inheritedEndRawIndex) continue
+      const group = this.groupOf.get(index)
+      if (group !== undefined) {
+        const members = this.groupMembers.get(group)
+        if (members === undefined || members[0] !== index) continue
+        const turn = transcriptTurnOf(group)
+        if (turn !== undefined) return turn
+        continue
+      }
+      const item = this.items[index]
+      if (item === undefined || !this.isVisible(item)) continue
+      const turn = transcriptTurnOf(item)
+      if (turn !== undefined) return turn
+    }
+    return undefined
+  }
+
   /** Full-history transcript search over the lightweight projection — same
    * corpus and ORDER as the legacy full search (`messages()` + filter +
    * per-message lowercase), but never materializes the grouped transcript
@@ -4739,6 +4814,10 @@ export class TranscriptFolder {
           bumpTranscriptDisplayRevision(open)
         }
         this.compacting.delete(id)
+      }
+      if (data.inherited === true) {
+        this.inheritedEndRawIndex = this.items.length
+        this.cachedInheritedMessages = undefined
       }
       return
     }

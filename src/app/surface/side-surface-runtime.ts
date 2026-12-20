@@ -71,6 +71,7 @@ export interface SideViewSnapshot<Event> {
   readonly activity: 'idle' | 'running'
   readonly cwd: string
   readonly revision: number | undefined
+  readonly hasMore?: boolean
   /** S3-R0 last-moment commit closure (identity + revision proof). */
   readonly commit?: (write: () => void) => boolean
 }
@@ -101,6 +102,7 @@ export interface SideView<Event> {
 export interface SideSessionRowFacts {
   readonly origin?: 'subagent' | 'side' | 'rewind'
   readonly running: boolean
+  readonly title?: string
 }
 
 /** The branch-specific Side view source (Remote in production). */
@@ -120,6 +122,8 @@ export interface SideViewSource<Event> {
 export interface SideReadModel {
   readonly id: string
   readonly parentSessionId: string
+  readonly parentTitle?: string
+  readonly hasMore: boolean
   readonly activity: 'idle' | 'running'
   readonly compactionPhase: CompactionPhase
   readonly mainActivity: 'idle' | 'running' | 'waiting'
@@ -217,6 +221,7 @@ interface ActiveSideState<Event> {
   stats: StatsFolder
   previews: Map<string, StreamingToolPreview>
   activity: 'idle' | 'running'
+  hasMore: boolean
   cwd: string
   compactionPhase: CompactionPhase
   compactingId: string | undefined
@@ -295,9 +300,12 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     if (current === undefined) return undefined
     const mainActivity = parentActivity(current.ref.parentSessionId)
     const mainRunningElapsedMs = sampleParentRunning(current.ref.parentSessionId)
+    const parentTitle = deps.sideView.sessionRow(current.ref.parentSessionId)?.title
     return {
       id: current.ref.sideSessionId,
       parentSessionId: current.ref.parentSessionId,
+      ...(parentTitle === undefined ? {} : { parentTitle }),
+      hasMore: current.hasMore,
       activity: current.activity,
       compactionPhase: current.compactionPhase,
       mainActivity,
@@ -353,6 +361,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       work.target.previews = nextPreviews
       work.target.cwd = snapshot.cwd
       work.target.activity = snapshot.activity
+      work.target.hasMore = snapshot.hasMore === true
       work.target.compactionPhase = bracket.phase
       work.target.compactingId = bracket.id
     }
@@ -443,6 +452,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       stats,
       previews,
       activity: view.snapshot.activity,
+      hasMore: view.snapshot.hasMore === true,
       cwd: view.snapshot.cwd,
       compactionPhase: bracket.phase,
       compactingId: bracket.id,
@@ -451,7 +461,12 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     active = target
     deps.surface.withdrawReplacedPresentation()
     deps.surface.repaint()
-    deps.surface.app.setSideMode({ parentSessionId, sideSessionId: view.sideSessionId })
+    const parentTitle = deps.sideView.sessionRow(parentSessionId)?.title
+    deps.surface.app.setSideMode({
+      parentSessionId,
+      sideSessionId: view.sideSessionId,
+      ...(parentTitle === undefined ? {} : { parentTitle }),
+    })
     // A returning side gets a fresh viewer generation; publish the reference
     // with its real generation AFTER the app switch so async callers can pin
     // the exact mounted lifetime.
