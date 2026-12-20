@@ -16,11 +16,13 @@ This guide is the single owner for engineering investigation, executable plannin
 - **Research/design proposals are NOT production authorization.**
 - **Substantial plans fix**: exact repo/branch/SHA, DSH release or Source baseline and pinned versions, accepted contracts/amendments, goal/stage, prerequisites, `Must / Must-not / Deferred / Non-goals`, verified facts, fixed decisions, relevant authority/lifecycle/composition/locality, ordered semantic slices, behavioral acceptance + proof paths (per [./testing.md](./testing.md)), documentation disposition, and `STOP`/closure conditions. Never silently mix baselines.
 - **Behavioral acceptance** names: supported input, actual authority, observable outcome, proof type/owner, and relevant negative or recovery path (e.g., *a real Remote Settings write reaches Host authority, commits B, authoritative reread returns B, and Client reflects B; no optimistic success*).
+- **Verbatim source grounding**: every symbol, callback, and `file:line` cited in an executable plan MUST be read verbatim from the current baseline (no invented helpers or black-box routing phrases); trace each read, write, live-ingress, and teardown path to its concrete entry, writer fence, live data source, and disposal order.
 
 ### Context recovery and handoff
 
 - Recover only what is actually load-bearing: latest applicable handoff (if any), active accepted plan/amendments, actual `HEAD`/PR state, binding Owner decisions, and direct prerequisites' surviving contracts.
 - **Do not** recursively trawl closed stages, superseded plans, or historical logs by association. Identify the concrete current question first, read newly applicable originals in full, and stop once current goal, contracts, baseline, open obligations, and next action are clear.
+- **Post-compaction recovery**: treat a compaction summary strictly as an index, never as ground truth. Do **not** re-read already-completed/committed work (trust landed commits/artifacts to preserve context); perform targeted, minimal-slice verbatim reads only on currently unfinished work and exact `file:line` seams being edited or closed next, verifying no active module or constraint was dropped during compression.
 - A handoff states: active plan/ref, required references and why, actual progress (verified vs reported), open decisions/obligations, direct dependencies, and next action — using the existing carrier (PR/Issue/conversation), never a new ledger. Handoff is not Review or Stage Closure.
 
 ---
@@ -46,6 +48,7 @@ This guide is the single owner for engineering investigation, executable plannin
 
 - **One durable authority per fact.** For material state/capability, identify semantic, lifecycle, composition, durability, currentness, and presentation owners, locality (`CLIENT_LOCAL`, `HOST_OWNED`, `SPLIT`, `GENERATED_CLIENT_REMOTE`), real consumers, authoritative input provenance, and forbidden substitutes (unions, caches, summaries, projections).
 - **Shared primitives**: a shared primitive MUST answer the exact semantic question of **every** real caller, not merely centralize code. Trace source, semantic question, derived lookalikes, and all callers.
+- **Subject/mode expansion audit**: when adding a new display subject, secondary view, or mode, exhaustively enumerate callers (`verified/total`, never sample by feature keyword alone) across both explicit discriminators and implicit single-subject state (activity/busy/exit flags, factory-injected scopes/writer fences, and live ingress subscriptions).
 - **Business responsibility vs local handles**: across async admission, cancel, teardown, reconnect, generation changes, callbacks, or concurrent owners, separate business responsibility from local Promise/request, channel, and view. Specify single owner, admission + exact identity, live/terminal authority, ordering, currentness, non-terminal signals, unknown-state retention/refusal, and safe release/retry/reconnect/reattach.
 - **Terminal predicates**: a terminal predicate MUST prove business responsibility ended — local settlement, channel death, `idle`, or absence from a pending list can accompany claim, transfer, or replacement. Verify both **safety** (unproven work stays fenced) and **liveness** (proven terminal work recovers). **MUST NOT** add a second state machine, guessed timers, or speculative fallbacks; if official facts cannot distinguish outcomes, `STOP` for authority/Owner resolution.
 - **Event-driven decisions**: trace legitimate producers and sibling operations, emission ordering relative to mutation/claim, identity reuse, replacement/requeue/transfer, reentrancy, and correlated authoritative post-state. Microtasks/timers alone never prove termination; a missing official discriminator is a contract gap, not permission to invent provenance. Check symmetric entry/exit paths (subscribe/dispose, open/close, Off→On, disconnect/reconnect).
@@ -118,7 +121,7 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
 
 - **Root expansion**: every credible finding triggers checking the broken assumption/primitive across real inputs, callers, producers, sibling implementations, and symmetric transitions. Group manifestations by root cause; never prescribe one patch per branch.
 - **Self-challenge before publishing**: Is the failure real and reachable? Is the contract still necessary? Is there a simpler fix? Could existing proof already suffice? Would a conforming refactor fail? Could a broken implementation pass? Never hand unresolved design choices back to the Executor, and never demand runtime repro for every source-proven defect (nor waive required real verification).
-- **Review fix = new semantic delta**: a review fix is not privileged code. If it alters shared meaning, authority, identity, currentness, routing, lifecycle commit, or error taxonomy, reopen the new contract, audit all callers/siblings, invalidate bypassed prior evidence, and require appropriate requalification.
+- **Review fix = new semantic delta**: a review fix is not privileged code. If it alters shared meaning, authority, identity, currentness, routing, lifecycle commit, or error taxonomy, reopen the new contract, audit all callers/siblings, invalidate bypassed prior evidence, and require appropriate requalification. When fixing a point defect, sweep same-root-cause sibling consumers rather than patching only the cited call site.
 - **High-frequency authority/evidence traps to actively catch**:
   - `union contains name != owns name`
   - `failed operation != unsupported`
@@ -131,6 +134,8 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
   - `mocked core dependency unit test != real source → decision → sink proof`
   - `mise run check green != feature/runtime/release proof`
   - `green CI / merged PR != Stage Closure`
+  - `retained reference != live ingress subscription`
+  - `main-session activity/busy flag != displayed-subject activity`
 
 ### Finding severity, admission, and lifecycle
 
