@@ -127,6 +127,10 @@ const TUI_DEFAULTS = {
   notificationMethod: 'auto',
   terminalProgress: '9;4+7501',
   wheelScrollLines: '1',
+  companionOpenMode: 'auto',
+  companionHost: 'auto',
+  companionMinColumns: '120',
+  companionSplitPercent: '45',
 }
 
 function applyPath(target: Record<string, unknown>, path: readonly string[], value: unknown): void {
@@ -1488,6 +1492,44 @@ test('every terminalProgress mode round-trips through the Remote authority with 
   await resetSettings.replace({ ...resetSettings.get(), terminalProgress: '9;4+7501' })
   assert.deepEqual(reset.state.mutateCalls[resetMutates]?.ops, [{ op: 'unset', path: ['terminalProgress'] }],
     'restating the inherited value unsets the USER override instead of pinning it')
+})
+
+test('the four companion preferences round-trip path-scoped and unrelated writes never unset them', async () => {
+  const { port, state } = createBackend(current => {
+    current.namespaces.set(TUI_NS, { ns: TUI_NS, value: { ...TUI_DEFAULTS }, revision: 1 })
+  })
+  await port.describe()
+  const settings = port.tuiSettings
+  assert.ok(settings !== undefined)
+  const initial = settings.get()
+  assert.equal(initial.companionOpenMode, 'auto')
+  assert.equal(initial.companionHost, 'auto')
+  assert.equal(initial.companionMinColumns, '120')
+  assert.equal(initial.companionSplitPercent, '45')
+
+  const updates = [
+    ['companionOpenMode', 'split'],
+    ['companionHost', 'zellij'],
+    ['companionMinColumns', '150'],
+    ['companionSplitPercent', '60'],
+  ] as const
+  for (const [field, value] of updates) {
+    const mutatesBefore = state.mutateCalls.length
+    await settings.replace({ ...settings.get(), [field]: value })
+    assert.deepEqual(state.mutateCalls[mutatesBefore]?.ops, [{ op: 'set', path: [field], value }],
+      `${field} crosses as exactly one path-scoped set`)
+    assert.equal(settings.get()[field], value, `${field} reads back from the refreshed authority`)
+  }
+
+  const mutatesBefore = state.mutateCalls.length
+  await settings.replace({ ...settings.get(), theme: 'dark' })
+  assert.deepEqual(state.mutateCalls[mutatesBefore]?.ops, [{ op: 'set', path: ['theme'], value: 'dark' }],
+    'an unrelated field write leaves the saved companion preferences untouched')
+  const after = settings.get()
+  assert.equal(after.companionOpenMode, 'split')
+  assert.equal(after.companionHost, 'zellij')
+  assert.equal(after.companionMinColumns, '150')
+  assert.equal(after.companionSplitPercent, '60')
 })
 
 test('tuiSettings is undefined until the canonical preferences namespace is present', async () => {

@@ -98,26 +98,32 @@ function formFields(schema: unknown): readonly string[] {
   return Object.keys(root?.dict ?? {})
 }
 
-test('the canonical row is ACTIVE with a hidden auto page and the complete 21-field schema', async t => {
+test('the canonical row is ACTIVE with a hidden auto page and the complete 25-field schema', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const plane = await bootPlane(life, life.tempDir('prefs-default-'))
   const descriptor = descriptorOf(plane.ctx)
   assert.ok(descriptor !== undefined, 'the ACTIVE canonical row must project a Settings section')
   assert.equal(descriptor.autoGenerate, false, 'the row hides its auto-generated page')
   assert.equal(typeof descriptor.revision, 'number', 'the official revision fence is real')
-  assert.equal(Object.keys(descriptor.value ?? {}).length, 19,
-    'the effective projection carries the 19 always-defaulted fields (two raw fields stay absent)')
+  assert.equal(Object.keys(descriptor.value ?? {}).length, 23,
+    'the effective projection carries the 23 always-defaulted fields (two raw fields stay absent)')
   assert.equal((descriptor.value as { displayPreset?: string }).displayPreset, 'compact',
     'the real default profile resolves to Compact')
+  const effective = descriptor.value as Record<string, unknown>
+  assert.equal(effective.companionOpenMode, 'auto')
+  assert.equal(effective.companionHost, 'auto')
+  assert.equal(effective.companionMinColumns, '120')
+  assert.equal(effective.companionSplitPercent, '45')
   assert.deepEqual(descriptor.user, {}, 'the default profile owns no USER override')
   assert.deepEqual(formFields(descriptor.schema), [
     'theme', 'iconStyle', 'footer', 'footerFallbackMode', 'footerLayout',
     'footerCustomItems', 'footerCommand', 'fullscreen', 'busyEnter',
     'localShellSandbox', 'homeEndKeys', 'displayPreset', 'progressUpdates',
     'gitAttribution', 'responseStyle', 'notificationMode', 'notificationMethod',
-    'terminalProgress', 'wheelScrollLines', 'keybindings',
+    'terminalProgress', 'wheelScrollLines', 'companionOpenMode', 'companionHost',
+    'companionMinColumns', 'companionSplitPercent', 'keybindings',
     'legacySettingsMigrationVersion',
-  ], 'the form exposes the 20 preferences plus the internal marker')
+  ], 'the form exposes the 24 preferences plus the internal marker')
   assert.equal((plane.ctx as unknown as { piTuiPreferences?: unknown }).piTuiPreferences !== undefined, true,
     'the row publishes the canonical service')
 })

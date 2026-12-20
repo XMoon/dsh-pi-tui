@@ -99,6 +99,13 @@ export interface TuiSettingsDoc {
    * Session / Agent state; a future Remote adapter round-trips it like
    * every other TUI setting, with no dedicated RPC. */
   wheelScrollLines: string
+  /** Companion pane preferences (parsed by the application companion layer);
+   * optional in the DTO so existing test literals stay valid, always filled
+   * with the schema defaults by the Remote projection. */
+  companionOpenMode?: string
+  companionHost?: string
+  companionMinColumns?: string
+  companionSplitPercent?: string
   keybindings?: unknown
 }
 
