@@ -1517,7 +1517,9 @@ function createProfileOptionalRemoteFixture(profileDir: string, remoteSource?: s
 function createInstalledAnchorFixture(anchorRoot: string): string {
   const packageExports = new Map<string, Record<string, string>>()
   const addExport = (specifier: string, subpath: './client' | './remote'): void => {
-    const packageName = specifier.slice(0, -subpath.length)
+    const suffix = subpath.slice(1)
+    assert.ok(specifier.endsWith(suffix), `expected ${specifier} to end with ${suffix}`)
+    const packageName = specifier.slice(0, -suffix.length)
     const exports = packageExports.get(packageName) ?? {}
     exports[subpath] = subpath === './client' ? './client.mjs' : './remote.mjs'
     packageExports.set(packageName, exports)
@@ -1663,6 +1665,12 @@ test('the client domain mount resolves the current profile contribution in order
     profileDir: profileA,
   })
   const sourceCount = REMOTE_CONTRIBUTION_SPECIFIERS.length + OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS.length
+  assert.ok(
+    probeA.mounted.slice(0, sourceCount).every(contribution =>
+      contribution.descriptors.length > 0
+      && contribution.descriptors.every(descriptor => descriptor.id.endsWith('#fixture'))),
+    'every installed-anchor source contribution comes from the temporary fixture, never the repository node_modules',
+  )
   const fixtureIndex = probeA.mounted.findIndex(contribution =>
     contribution.descriptors.some(descriptor => descriptor.id === 'fixture#sidechat'))
   const piTuiIndex = probeA.mounted.findIndex(contribution => Object.is(contribution, PI_TUI_CLIENT_CONTRIBUTION))
