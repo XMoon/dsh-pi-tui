@@ -613,3 +613,92 @@ test('a committed human answer never escapes after its official generation is re
   await tick()
   delivery.dispose()
 })
+
+test('admitSession delegates non-target requests to next before eligibility or admission wait', async () => {
+  const seat = new EventSeat()
+  const delivery = createSplitClientInteractionDelivery({
+    remote: seat as unknown as SplitClientInteractionEventsSource,
+    sessions: { scopeOf: () => 'parent-session' },
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
+    admitSession: sessionId => sessionId === 'child-session',
+  })
+  const eligibilityChanges: number[] = []
+  delivery.subscribeEligibility(() => { eligibilityChanges.push(1) })
+  let questionNext = 0
+  let approvalNext = 0
+  const question = await seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'parent-q' } }, async () => {
+    questionNext += 1
+    return CANCEL
+  })
+  assert.deepEqual(question, CANCEL)
+  const approval = await seat.emitApproval({ toolName: 'bash', callId: 'parent-a' }, () => {
+    approvalNext += 1
+    return 'parent-next'
+  })
+  assert.equal(approval, 'parent-next')
+  assert.equal(questionNext, 1)
+  assert.equal(approvalNext, 1)
+  assert.deepEqual(eligibilityChanges, [], 'a delegated request never enters the local eligibility view')
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  delivery.dispose()
+})
+
+test('admitSession admits the locked target and holds it until its surface is attached', async () => {
+  const seat = new EventSeat()
+  const generation = { id: 1 }
+  const delivery = createSplitClientInteractionDelivery({
+    remote: seat as unknown as SplitClientInteractionEventsSource,
+    sessions: { scopeOf: () => 'child-session' },
+    generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+    admitSession: sessionId => sessionId === 'child-session',
+  })
+  delivery.bindCommittedSession(() => 'child-session', () => () => {})
+  let providerCalls = 0
+  let nextCalls = 0
+  const question = seat.emitQuestion({ questions: QUESTIONS, wait: { callId: 'child-q' } }, async () => {
+    nextCalls += 1
+    return CANCEL
+  })
+  await tick()
+  assert.deepEqual(delivery.currentEligibleRequests().map(token => [token.sessionId, token.kind]), [
+    ['child-session', 'question'],
+  ])
+  assert.equal(nextCalls, 0)
+  delivery.attachSurface(1, {
+    onQuestion: async request => {
+      providerCalls += 1
+      assert.equal(request.sessionId, 'child-session')
+      return PROCEED
+    },
+    onApproval: () => 'rejected',
+  })
+  assert.deepEqual(await question, PROCEED)
+  assert.equal(providerCalls, 1)
+  assert.equal(nextCalls, 0)
+  const approval = await seat.emitApproval({ toolName: 'bash', callId: 'child-a' }, async () => {
+    nextCalls += 1
+    return 'next'
+  })
+  assert.equal(approval, 'rejected')
+  assert.equal(nextCalls, 0)
+  delivery.dispose()
+})
+
+test('a readonly companion admitSession always delegates the target to next', async () => {
+  const seat = new EventSeat()
+  const delivery = createSplitClientInteractionDelivery({
+    remote: seat as unknown as SplitClientInteractionEventsSource,
+    sessions: { scopeOf: () => 'child-session' },
+    generation: { getSnapshot: () => ({ id: 1 }), subscribe: () => () => {} },
+    admitSession: () => false,
+  })
+  let nextCalls = 0
+  const approval = await seat.emitApproval({ toolName: 'bash', callId: 'child-a' }, () => {
+    nextCalls += 1
+    return 'next'
+  })
+  assert.equal(approval, 'next')
+  assert.equal(nextCalls, 1)
+  assert.deepEqual(delivery.currentEligibleRequests(), [])
+  delivery.dispose()
+})

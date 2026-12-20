@@ -223,6 +223,7 @@ function hostModulesSpy(
       }
     },
     PluginPackages: class {},
+    Loader: class Loader {},
   }
   return hostModules as never
 }
@@ -851,4 +852,66 @@ test('companion-client-entry stays free of client-runtime and interaction-delive
     false,
     'the companion static closure never imports or calls piTuiSessionAllocation',
   )
+})
+
+test('a subagent companion session branches before its signal listeners and rejects a non-TTY with one stderr line', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let stderr = ''
+  const before = {
+    sigterm: process.listeners('SIGTERM').length,
+    sigint: process.listeners('SIGINT').length,
+    sighup: process.listeners('SIGHUP').length,
+  }
+  const options = {
+    ...baseSessionOptions(f, {
+      kind: 'subagent',
+      parentSessionId: 'parent-1',
+      childSessionId: 'child-1',
+      mode: 'continuable',
+      depth: 1,
+    }, calls, stdin, async () => {
+      calls.push('bootstrap.load')
+      return {} as never
+    }),
+    stderr: { write: (text: string) => { stderr += text } },
+  }
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  const code = await runCompanionClientSession(options as never)
+  assert.equal(code, 1)
+  assert.equal(stderr, 'companion subagent view requires an interactive TTY\n')
+  assert.deepEqual(calls, [], 'the non-TTY guard runs before transport or profile work')
+  assert.equal(stdin.listenerCount(), 0)
+  assert.equal(process.listeners('SIGTERM').length, before.sigterm)
+  assert.equal(process.listeners('SIGINT').length, before.sigint)
+  assert.equal(process.listeners('SIGHUP').length, before.sighup)
+})
+
+test('the companion entry forwards profileDir and Loader into the subagent session runner', async (t) => {
+  const f = fixture(t)
+  const instanceId = randomUUID()
+  writeLiveRecord(f, instanceId)
+  mocked.authIdentity = record => record
+  let received: Record<string, unknown> | undefined
+  const { runCompanionLocalClientEntry } = await import('../../../src/app/remote-process/local-client-entry.ts')
+  const code = await runCompanionLocalClientEntry(payloadFor(f, instanceId, {
+    kind: 'subagent',
+    parentSessionId: 'parent-1',
+    childSessionId: 'child-1',
+    mode: 'continuable',
+    depth: 1,
+  }), {
+    env: {},
+    hostModules: hostModulesSpy(f, []),
+    packageRoot: f.packageRoot,
+    runCompanionSession: async (options) => {
+      received = options as unknown as Record<string, unknown>
+      return 0
+    },
+  })
+  assert.equal(code, 0)
+  assert.equal(received?.profileDir, f.profileDir)
+  assert.equal(typeof received?.Loader, 'function')
+  assert.equal((received?.payload as { target: { kind: string } }).target.kind, 'subagent')
 })

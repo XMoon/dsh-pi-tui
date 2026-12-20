@@ -543,11 +543,10 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     return taskSource
   }
   const companionRouter = (): CompanionOpenRouter => options.companionRouter ?? fullscreenOnlyCompanionRouter
-  /** Whether a browser row routes to the companion splittable Job path. */
-  const isSplittableJobRow = (value: string): boolean => {
+  /** Whether a browser row routes to a companion split path. */
+  const isSplittableTaskRow = (value: string): boolean => {
     const row = taskBrowserRows.find(candidate => candidate.value === value)
-    if (row === undefined || row.kind !== 'job') return false
-    return row.jobKind !== 'subagent' || taskCenter().subagentJobTranscriptId(row) === undefined
+    return row !== undefined && (row.kind === 'job' || row.kind === 'subagent')
   }
   /** The runner diagnostics channel for the owned async flows. */
   const taskDiag = (): Diag => {
@@ -996,16 +995,14 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
         // for a background ONE-SHOT delegation (the registry never
         // records continuable children): the transcript viewer opens
         // read-only. The parent is the job owner.
-        runOwned('subagent view from tasks', () => source.enterView(
-          childSessionId, row.label, 'one-shot', ownerSessionId, 'inactive',
-        ), {
-          diag: taskDiag(),
-          sessionId: () => ownerSessionId,
-          onError: (error) => {
-            if (options.isCleanedUp()) return
-            options.display().notify(`could not open the subagent view: ${safeErrorMessage(error)}`, 'error')
-          },
-        })
+        openSubagentTarget({
+          parentSessionId: ownerSessionId,
+          childSessionId,
+          label: row.label,
+          mode: 'one-shot',
+          activity: 'inactive',
+          depth: 1,
+        }, openOptions)
         // The transcript viewer is a session surface, not a Job child
         // overlay: it keeps its own Esc semantics (browser closed).
         return 'close'
@@ -1062,6 +1059,74 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
   }
 
   /**
+   * The ONE companion-aware subagent opener shared by the Task Center, Task
+   * Quick and Workflow member routes.
+   */
+  const openSubagentTarget = (
+    target: {
+      readonly parentSessionId: string
+      readonly childSessionId: string
+      readonly label?: string
+      readonly mode: 'one-shot' | 'continuable'
+      readonly activity: 'running' | 'inactive'
+      readonly depth?: number
+    },
+    openOptions?: { readonly forceFullscreen?: boolean },
+  ): void => {
+    const source = taskCenter()
+    const viewerSubject = source.captureSubject()
+    const ownerSessionId = source.sessionId()
+    const notifyError = (error: unknown): void => {
+      if (options.isCleanedUp() || !source.subjectMatches(viewerSubject)) return
+      options.display().notify(`could not open the subagent view: ${safeErrorMessage(error)}`, 'error')
+    }
+    const openFullscreen = async (): Promise<void> => {
+      if (options.isCleanedUp() || !source.subjectMatches(viewerSubject)) return
+      await source.enterView(
+        target.childSessionId,
+        target.label,
+        target.mode,
+        target.parentSessionId,
+        target.activity,
+        target.depth,
+      )
+    }
+    const router = companionRouter()
+    if (!router.canSplitRight() || openOptions?.forceFullscreen === true) {
+      runOwned('subagent view from tasks', openFullscreen, {
+        diag: taskDiag(),
+        sessionId: () => ownerSessionId,
+        onError: notifyError,
+      })
+      return
+    }
+    const theme = options.currentTheme?.()
+    const payload: CompanionTargetPayload = {
+      kind: 'subagent',
+      parentSessionId: target.parentSessionId,
+      childSessionId: target.childSessionId,
+      mode: target.mode,
+      ...(target.depth === undefined ? {} : { depth: target.depth }),
+      ...(target.label === undefined ? {} : { label: target.label }),
+      activity: target.activity,
+      ...(theme === 'dark' || theme === 'light' ? { theme } : {}),
+    }
+    const spec = {
+      targetKey: `subagent:${target.parentSessionId}:${target.childSessionId}`,
+      slotClass: target.depth === 1 && target.mode === 'continuable' ? 'interactive' as const : 'readonly-inspector' as const,
+      title: target.label ?? target.childSessionId,
+      payload,
+      openFullscreen,
+    }
+    runOwned('companion open subagent', () => router.open(spec, openOptions), {
+      diag: taskDiag(),
+      sessionId: () => ownerSessionId,
+      isCancellation,
+      onError: notifyError,
+    })
+  }
+
+  /**
    * The ONE typed selection router (Phase 3B/B4-B): resolve a stable row
    * value against an explicit authority row list and run the existing
    * open/reopen path. Full browser and on-demand Quick share this — never a
@@ -1107,16 +1172,14 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       // editor only at depth 1, one-shot → read-only, depth > 1 →
       // nested read-only), and the follow-up write path to the exact
       // parent.
-      runOwned('subagent view from tasks', () => source.enterView(
-        row.childId, row.label, row.mode, parentSessionId, row.activity, row.depth,
-      ), {
-        diag: taskDiag(),
-        sessionId: () => source.sessionId(),
-        onError: (error) => {
-          if (options.isCleanedUp()) return
-          options.display().notify(`could not open the subagent view: ${safeErrorMessage(error)}`, 'error')
-        },
-      })
+      openSubagentTarget({
+        parentSessionId,
+        childSessionId: row.childId,
+        label: row.label,
+        mode: row.mode,
+        activity: row.activity,
+        depth: row.depth,
+      }, openOptions)
       // The subagent transcript is a session/viewer surface, not a
       // child overlay of the browser: it REPLACES the Task Center and
       // keeps its own Esc semantics.
@@ -1391,7 +1454,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       },
       {
         header: header ?? 'Tasks',
-        canSplitRow: value => companionRouter().canSplitRight() && isSplittableJobRow(value),
+        canSplitRow: value => companionRouter().canSplitRight() && isSplittableTaskRow(value),
         enableSearch: true,
         mode: viewMode,
         openedFrom: 'command',
@@ -1524,20 +1587,13 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
           sessionId,
         )
         if (target === undefined) return
-        runOwned('workflow member view', () => source.enterView(
-          target.childSessionId,
-          target.label,
-          target.mode,
-          target.parentSessionId,
-          target.activity,
-          target.depth,
-        ), {
-          diag: taskDiag(),
-          sessionId: () => source.sessionId(),
-          onError: (error) => {
-            if (options.isCleanedUp()) return
-            options.display().notify(`could not open the subagent view: ${safeErrorMessage(error)}`, 'error')
-          },
+        openSubagentTarget({
+          parentSessionId: target.parentSessionId,
+          childSessionId: target.childSessionId,
+          label: target.label,
+          mode: target.mode,
+          activity: target.activity,
+          depth: target.depth,
         })
         return
       }

@@ -187,6 +187,9 @@ export interface ViewerRuntimeDeps<Event extends SessionPresentationEvent> {
   readonly currentSessionId: () => string | undefined
   /** The live parent session id of the current owner (the follow-up's fence). */
   readonly liveParentSessionId: () => string | undefined
+  /** The parent session id the viewed child belongs to when the surface is a
+   *  locked companion viewer (absent = the live main session owner). */
+  readonly viewerParentSessionId?: () => string | undefined
   /** The selected backend's child-view acquisition/hydration source. */
   readonly childView: ViewerChildSource<Event>
   /** Re-derive the footer/status projections after a viewer transition. */
@@ -256,6 +259,8 @@ export interface ViewerRuntime<Event extends SessionPresentationEvent> {
   extendViewedChildHistory(): Promise<void>
   /** Tear the viewer down at a session-generation bump (unconditional). */
   teardownForSessionSwap(): void
+  /** Observe viewer subject commits/clears (wake held interaction admission). */
+  subscribeSubjectChange(listener: () => void): () => void
   /**
    * Final teardown at surface/runner disposal (NO painting). Cancels an
    * in-flight open and drops a mounted viewer's live ingress + child
@@ -304,6 +309,18 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     viewAgent?: object
   } | undefined
 
+  const subjectListeners = new Set<() => void>()
+  const notifySubjectChange = (): void => {
+    for (const listener of [...subjectListeners]) {
+      try {
+        listener()
+      } catch {
+        // A subscriber invalidation listener must never break the viewer
+        // transition; the next subject change re-invalidates it.
+      }
+    }
+  }
+
   /** The acquired child view handle: the ONE lifetime owner of the child's
    *  Client generation (Remote) or live/cold session read (Direct). */
   let viewHandle: ViewerChildView<Event> | undefined
@@ -330,7 +347,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
       || current === undefined
       || current.mode !== 'continuable'
       || current.access !== 'interactive-direct-child'
-      || current.parentSessionId !== deps.currentSessionId()
+      || current.parentSessionId !== (deps.viewerParentSessionId ?? deps.currentSessionId)()
       || subject.session.id !== current.id) {
       queueAuthority = undefined
       return
@@ -587,6 +604,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
       // The queue pane follows the child only after the viewer and its exact
       // queue authority are both published.
       deps.surface.refreshPendingInput()
+      notifySubjectChange()
     } finally {
       if (openingViewer === opening) openingViewer = undefined
       if (openingAbort === openController) openingAbort = undefined
@@ -751,6 +769,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     // so the pop never loses an intentional history anchor.
     deps.restoreMainTranscriptAnchor()
     deps.surface.refreshPendingInput()
+    notifySubjectChange()
     return true
   }
 
@@ -972,6 +991,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
       deps.refreshStatus()
       deps.surface.repaint()
       deps.restoreMainTranscriptAnchor()
+      notifySubjectChange()
     })
   }
 
@@ -993,6 +1013,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     // The ingress goes down BEFORE the child generation is released (the source
     // also enforces that order internally).
     releaseViewHandle()
+    notifySubjectChange()
   }
 
   return {
@@ -1014,6 +1035,10 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     applyAssistantInput,
     extendViewedChildHistory,
     teardownForSessionSwap,
+    subscribeSubjectChange(listener) {
+      subjectListeners.add(listener)
+      return () => { subjectListeners.delete(listener) }
+    },
     dispose,
     isViewing,
   }

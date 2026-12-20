@@ -87,7 +87,7 @@ import { ImageLoadError } from '../domain/media/errors.ts'
 import { consumeDraftAttachments } from '../client/media/draft-attachments.ts'
 import { dshVersion } from '../client/launcher/version.ts'
 import { createExitController, formatDaemonDetachHint } from './bootstrap/exit.ts'
-import { bindSideExitRetirement, createExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
+import { bindSideExitRetirement, createExitIntentCoordinator, type ExitIntentCoordinator, type StopCurrentWorkOutcome } from './bootstrap/exit-intent.ts'
 import { createExitIntentFacts, createRemoteSideExitFacts } from './bootstrap/exit-facts.ts'
 import { createActiveSurfaceScope, resolveActiveSurfaceWriterTarget } from './bootstrap/active-surface-scope.ts'
 import { type SessionRetirementReport } from '../app/session/owner-access.ts'
@@ -386,6 +386,13 @@ export function applyRunnerWithRuntime(
     if (remoteSelection.kind !== 'remote' || remoteSelection.backend.kind !== 'remote') {
       throw new Error('tui-runner: the split Client runner requires the selected Remote application runtime')
     }
+    const companionSubagent = startupSettlement?.companionSubagent
+    const companionMode = companionSubagent !== undefined
+    const companionAccess = companionSubagent === undefined
+      ? undefined
+      : companionSubagent.depth === 1 && companionSubagent.mode === 'continuable'
+        ? 'interactive-direct-child' as const
+        : 'readonly' as const
     // The transition gate / operation barrier are declared BEFORE the
     // first Agent can exist so the retirement coordinator below (and the
     // fatal catch through retireOwnedSessionRef) is installed before any
@@ -466,7 +473,7 @@ export function applyRunnerWithRuntime(
     })
     const displayState: DisplayState = { preset: displayResolution.preset }
 
-    const promptPresence = override.promptPresence === undefined
+    const promptPresence = override.promptPresence === undefined || companionMode
       ? undefined
       : createPromptPresenceClient({
         capability: override.promptPresence,
@@ -576,7 +583,7 @@ export function applyRunnerWithRuntime(
      * The composition root (this function) is the ONLY creator: the Split Host
      * never imports or constructs a reporter.
      */
-    const herdrReporter = createHerdrReporter(process.env, false, diag)
+    const herdrReporter = companionMode ? undefined : createHerdrReporter(process.env, false, diag)
     if (herdrReporter !== undefined) {
       const resumeTarget: HerdrResumeTarget | undefined = profileDaemonAdmin === undefined
         ? undefined
@@ -593,7 +600,7 @@ export function applyRunnerWithRuntime(
       }, { once: true })
       observeCurrentSession()
     }
-    const clientProgramResume = startupSettlement?.programResume
+    const clientProgramResume = companionMode ? undefined : startupSettlement?.programResume
     const programResumeCapability: ProgramResumeCapability | undefined = clientProgramResume?.capability
     const programResumeWithdrawal: ProgramResumeWithdrawal | undefined = clientProgramResume?.withdrawal
     const programResumeReporter: ProgramResumeReporter | undefined = programResumeCapability !== undefined
@@ -635,6 +642,7 @@ export function applyRunnerWithRuntime(
    * the TSP branch always falls back to the unchanged fullscreen-only router.
    */
   const companionRouter = createGatedCompanionRouter(() => companionController, () => tspRendererActive)
+  let companionCommittedSessionId: (() => string | undefined) | undefined
   const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       // SB-3: late-bound Client-root archive fact (assigned right after the
@@ -650,7 +658,9 @@ export function applyRunnerWithRuntime(
       ...(herdrReporter === undefined ? {} : { onProgramStatus: status => herdrReporter.publish(status) }),
       mainProgressAuthority: 'host-snapshot',
       initialSearchCoverage: 'loaded-history',
-      committedSessionId: () => ownership.currentSessionId(),
+      committedSessionId: () => companionMode
+        ? companionCommittedSessionId?.()
+        : ownership.currentSessionId(),
       companionRouter,
       currentTheme: () => (app?.currentTheme() === 'light' ? 'light' : 'dark'),
       diag,
@@ -3411,6 +3421,7 @@ export function applyRunnerWithRuntime(
       cleanup: surfaceLifecycle.disposeSurface,
       hint: (message) => routeTerminalOutput(1, `\n${message}\n`, text => { process.stdout.write(text) }),
       resumeHint: () => {
+        if (companionMode) return undefined
         const sessionId = ownership.currentSessionId() ?? ''
         const profile = profileDaemonAdmin?.profile
         if (profile === undefined) {
@@ -3429,50 +3440,60 @@ export function applyRunnerWithRuntime(
       },
       exit,
     })
-    const exitFacts = createExitIntentFacts({
-      backend: () => 'daemon',
-      scopes: sessionScope,
-      admissionPending: () => submission.composerHoldActive(),
-      shellRunning: () => localShell.isRunning(),
-      remote: {
-        running: (sessionId: string) => remoteSources.sessionFacts.running(sessionId),
-        captureTransportToken: (sessionId: string) => remoteSources.sessionFacts.captureTransportToken(sessionId),
-        isTransportTokenCurrent: (sessionId: string, token: unknown) =>
-          remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
-      },
-      side: createRemoteSideExitFacts({
-        activeRef: () => sideSurfaceRef?.activeSideRef(),
-        running: sessionId => remoteSources.sessionFacts.running(sessionId),
-        captureTransportToken: sessionId => remoteSources.sessionFacts.captureTransportToken(sessionId),
-        isTransportTokenCurrent: (sessionId, token) =>
-          remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
-      }),
-    })
-    const exitIntent = createExitIntentCoordinator({
-      diag,
-      facts: exitFacts,
-      commit: ({ workStopped }) => {
-        exitWorkStopped = workStopped
-        programResumeReporter?.humanExit()
-        requestExit()
-      },
-      presenter: () => surface.exitChoice,
-      stopCurrentWork: async (scope, signal, side) => {
-        const outcomes = await Promise.all([
-          stopDaemonWorkForExit(scope, signal),
-          ...(side === undefined
-            ? []
-            : [sideSurfaceRef!.stopForExit(side.ref, signal)]),
-        ])
-        return outcomes.find(outcome => outcome.kind !== 'stopped')
-          ?? { kind: 'stopped' as const }
-      },
-    })
+    let exitIntent: ExitIntentCoordinator
+    if (companionMode) {
+      exitIntent = {
+        request: () => { requestExit() },
+        activity: () => 'idle',
+        retireIfStale: () => {},
+        dispose: () => {},
+      }
+    } else {
+      const exitFacts = createExitIntentFacts({
+        backend: () => 'daemon',
+        scopes: sessionScope,
+        admissionPending: () => submission.composerHoldActive(),
+        shellRunning: () => localShell.isRunning(),
+        remote: {
+          running: (sessionId: string) => remoteSources.sessionFacts.running(sessionId),
+          captureTransportToken: (sessionId: string) => remoteSources.sessionFacts.captureTransportToken(sessionId),
+          isTransportTokenCurrent: (sessionId: string, token: unknown) =>
+            remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
+        },
+        side: createRemoteSideExitFacts({
+          activeRef: () => sideSurfaceRef?.activeSideRef(),
+          running: sessionId => remoteSources.sessionFacts.running(sessionId),
+          captureTransportToken: sessionId => remoteSources.sessionFacts.captureTransportToken(sessionId),
+          isTransportTokenCurrent: (sessionId, token) =>
+            remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token) === true,
+        }),
+      })
+      exitIntent = createExitIntentCoordinator({
+        diag,
+        facts: exitFacts,
+        commit: ({ workStopped }) => {
+          exitWorkStopped = workStopped
+          programResumeReporter?.humanExit()
+          requestExit()
+        },
+        presenter: () => surface.exitChoice,
+        stopCurrentWork: async (scope, signal, side) => {
+          const outcomes = await Promise.all([
+            stopDaemonWorkForExit(scope, signal),
+            ...(side === undefined
+              ? []
+              : [sideSurfaceRef!.stopForExit(side.ref, signal)]),
+          ])
+          return outcomes.find(outcome => outcome.kind !== 'stopped')
+            ?? { kind: 'stopped' as const }
+        },
+      })
+    }
     exitIntentDisposeRef = () => { exitIntent.dispose() }
     // M6 UX PR1: a committed Session switch (A→B, A→B→A) retires an open
     // Client choice immediately with zero business action — the selection can
     // never act on a subject the surface already left.
-    {
+    if (!companionMode) {
       const unsubscribeExitIntent = ownership.subscribeScopeInvalidation(() => { exitIntent.retireIfStale() })
       if (lifecycleController.signal.aborted) {
         unsubscribeExitIntent()
@@ -3500,12 +3521,16 @@ export function applyRunnerWithRuntime(
     runnerDisposalRegistered = true
     const childView: ViewerChildSource<SessionEvent> =
       remoteSources.childView as unknown as ViewerChildSource<SessionEvent>
+    const viewerParentSessionId = companionSubagent === undefined
+      ? undefined
+      : () => companionSubagent.parentSessionId
     const viewer = createViewerRuntime<SessionEvent>({
       surface,
       isCleanedUp: () => cleanedUp,
       summaryKeys: toolSummaryKeys,
       currentSessionId: () => ownership.currentSessionId(),
-      liveParentSessionId: () => ownership.currentSessionId(),
+      liveParentSessionId: viewerParentSessionId ?? (() => ownership.currentSessionId()),
+      ...(viewerParentSessionId === undefined ? {} : { viewerParentSessionId }),
       childView,
       refreshStatus: () => status.refresh(),
       restoreMainTranscriptAnchor: () => presentation.restoreMainTranscriptAnchor(),
@@ -3518,6 +3543,13 @@ export function applyRunnerWithRuntime(
       },
     })
     viewerRef = viewer
+    if (companionMode) {
+      companionCommittedSessionId = companionAccess === 'interactive-direct-child'
+        ? () => viewer.read()?.id
+        : () => undefined
+    }
+    // A locked companion viewer owns no main or side conversation surface.
+    if (!companionMode) {
     sideSurfaceRef = createSideSurfaceController<SessionEvent>({
       surface,
       diag,
@@ -3563,6 +3595,7 @@ export function applyRunnerWithRuntime(
           yield unsubscribeSideExitIntent
         })
       }
+    }
     }
     const submission = createSubmissionController<Agent>({
       app: () => surface.composer,
@@ -3744,6 +3777,7 @@ export function applyRunnerWithRuntime(
     })
     surface.attachQueueManager(queueManager)
     applicationEvents = createApplicationEvents({
+      ...(companionMode ? { lockedViewer: true } : {}),
       archiveEligibility: (sessionId: string) => workspaceArchive.archiveState(sessionId),
       submission,
       queueManager: {
@@ -3781,7 +3815,7 @@ export function applyRunnerWithRuntime(
         },
         pendingInputReader: backend.pendingInputReader,
         writer: backend.sessionWriter,
-        writerSection: (task) => submission.withWriterSection(task),
+        writerSection: companionMode ? async task => await task() : (task) => submission.withWriterSection(task),
         subagent: backend.subagent,
         hostFile: backend.hostFile,
       },
@@ -3799,6 +3833,7 @@ export function applyRunnerWithRuntime(
         },
         generation: () => ownership.generation(),
         currentSessionId: () => ownership.currentSessionId(),
+        ...(viewerParentSessionId === undefined ? {} : { viewerParentSessionId }),
         navigationEpoch: () => ownership.navigationEpoch(),
         signal: () => lifecycleController.signal,
       },
@@ -3830,6 +3865,13 @@ export function applyRunnerWithRuntime(
       if (rendererTransferred || acquired === undefined) return
       await acquired.releaseUnmounted()
     }
+    if (companionMode) {
+      // A companion Subagent surface is PiTui-only and never selects TSP.
+      if (cleanedUp) {
+        settleSurfaceCancelled('cancelled before renderer acquisition')
+        return
+      }
+    } else {
     // An accepted cancellation has ALREADY completed its teardown transaction
     // (against the inert acquisition stage): this boot must never acquire the
     // tty afterwards — that would hand the renderer to an already-finished exit.
@@ -3950,6 +3992,7 @@ export function applyRunnerWithRuntime(
     // (`supportsLocalShellCards`, `supportsTuiBuiltinUi`) must report the TSP
     // renderer from the first bound key.
     tspRendererActive = rendererMount !== undefined
+    }
     // Split-Client PiTUI ONLY: bind the ROOT interaction delivery to this
     // application's ONE committed-Session authority. `rendererMount !==
     // undefined` is the TSP branch, whose native modal seat keeps its own
@@ -3959,8 +4002,11 @@ export function applyRunnerWithRuntime(
     const interactionDeliveryBinding = rendererMount === undefined
       && interactionDelivery !== undefined
       ? interactionDelivery.bindCommittedSession(
-          () => sideSurfaceRef?.activeSideSessionId() ?? ownership.currentSessionId(),
+          () => companionMode
+            ? (companionAccess === 'interactive-direct-child' ? viewer.read()?.id : undefined)
+            : sideSurfaceRef?.activeSideSessionId() ?? ownership.currentSessionId(),
           listener => {
+            if (companionMode) return viewer.subscribeSubjectChange(listener)
             const unsubscribeScope = ownership.subscribeScopeInvalidation(listener)
             const unsubscribeSide = sideSurfaceRef?.subscribeSubjectChange(listener)
             return () => {
@@ -4202,7 +4248,7 @@ export function applyRunnerWithRuntime(
       const unregister = startupSettlement.registerRecoveryFacts(captureClientRecovery)
       ctx.effect(() => unregister, 'tui-runner recovery facts')
     }
-    startupSettlement?.surfaceReady()
+    if (!companionMode) startupSettlement?.surfaceReady()
     // OSC 7577 starts only at the REAL mounted PiTUI boundary. The initial
     // sample covers a startup Resume that committed before this subscription;
     // the payload-less ownership notifications may be generation-only, so the
@@ -4272,6 +4318,10 @@ export function applyRunnerWithRuntime(
       // theme) are applied by their owner at this SAME startup position. They
       // are PiTui chrome; Tern owns the equivalent presentation natively.
       settings.applyBootDisplay()
+      if (companionSubagent?.theme === 'dark' || companionSubagent?.theme === 'light') {
+        app.trackTerminalTheme(false)
+        app.applyTheme(companionSubagent.theme, { value: companionSubagent.theme })
+      }
       settings.applyFooterSettings()
     }
     status.refreshTerminalTitle()
@@ -4458,16 +4508,16 @@ export function applyRunnerWithRuntime(
       diag,
       isCleanedUp: () => cleanedUp,
     })
-    surface.attachSessionHub({
-      sidechat: backend.sidechat,
-      sideSurface: () => sideSurfaceRef,
-      sessionArchiveAction,
-      workspaceArchive,
-      jobObservation: backend.jobObservation,
-      ownership,
-      diag,
-    })
-    {
+    if (!companionMode) {
+      surface.attachSessionHub({
+        sidechat: backend.sidechat,
+        sideSurface: () => sideSurfaceRef,
+        sessionArchiveAction,
+        workspaceArchive,
+        jobObservation: backend.jobObservation,
+        ownership,
+        diag,
+      })
       const disposeTaskSessions = remoteSources.task.subscribeSessions(() => surface.refreshAgents())
       lifecycleController.signal.addEventListener('abort', () => {
         disposeTaskSessions()
@@ -4593,6 +4643,7 @@ export function applyRunnerWithRuntime(
     const normalRemoteActivationEligible = startupSettlement?.normalPublicLaunch === true
       && configuredExactSessionId === undefined
       && sessionLaunch === undefined
+      && !companionMode
     const shouldActivateRemoteOnLaunch = normalRemoteActivationEligible
       && ownership.currentSessionId() === undefined
       && workspaceNextIntent.snapshot().intent !== undefined
@@ -4600,30 +4651,34 @@ export function applyRunnerWithRuntime(
     if (startupSessionId !== undefined) {
       await initRemoteLiveSurface(startupSessionId)
     } else {
-      surface.display.setWelcomeIdle(true)
+      if (!companionMode) surface.display.setWelcomeIdle(true)
       status.refresh()
       status.refreshTerminalTitle()
       status.refreshTerminalCwd()
-      if (!shouldActivateRemoteOnLaunch) {
+      if (!shouldActivateRemoteOnLaunch && !companionMode) {
         runDetached('first workspace preflight', async () => {
           await sessionRuntime.preflightWorkspace()
           status.updateWelcomeCard()
         }, { diag, sessionId: () => ownership.currentSessionId() })
       }
     }
-    command.register({})
-    disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
-      if (cleanedUp) return
-      status.refresh()
-      status.updateWelcomeCard()
-    }, (label, task) => {
-      runOwned(label, task, {
-        diag,
-        sessionId: () => ownership.currentSessionId(),
-        isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
-        onResult: () => {},
+    if (!companionMode) {
+      command.register({})
+      disposeModelDirectory = backend.catalog.models.subscribeDirectoryChanges?.(() => {
+        if (cleanedUp) return
+        status.refresh()
+        status.updateWelcomeCard()
+      }, (label, task) => {
+        runOwned(label, task, {
+          diag,
+          sessionId: () => ownership.currentSessionId(),
+          isCancellation: error => error instanceof SupersededReadError || lifecycleController.signal.aborted,
+          onResult: () => {},
+        })
       })
-    })
+    } else if (companionAccess === 'interactive-direct-child') {
+      command.registerCompanionModel()
+    }
     // PR-C (TSP-7): the `/model` UI entry is armed the moment its registration
     // settled and BEFORE `bindRendererInput()` (the end of this startup) can
     // deliver the first bound input. The entry runs the SAME registered
@@ -4688,7 +4743,7 @@ export function applyRunnerWithRuntime(
     // EXISTING registered `/sessions` Browser through the SAME command action.
     // No second listing, no Host cancel/answer, no fallback when the Host owns
     // the name (the command's own availability answers false).
-    if (interactionDelivery !== undefined && rendererMount === undefined) {
+    if (interactionDelivery !== undefined && rendererMount === undefined && !companionMode) {
       const delivery = interactionDelivery
       surface.setNoAnswerNavigation({
         available: () => command.sessionBrowserAvailable(),
@@ -4713,7 +4768,7 @@ export function applyRunnerWithRuntime(
     // registered command body with the frozen All initial browse scope. A TSP
     // mount (`rendererMount !== undefined`) has no TuiApp and keeps its native
     // input untouched.
-    if (rendererMount === undefined) {
+    if (rendererMount === undefined && !companionMode) {
       surface.setEditorWorkspaceEntry({
         available: () => command.sessionBrowserAvailable(),
         captureIsCurrent: () => {
@@ -4768,7 +4823,7 @@ export function applyRunnerWithRuntime(
     installRuntimeEventWiring({ ctx, direct: false, surface })
     const disposeCredentialSubscription = backend.config.credentials.onChanged(() => surface.routeProviderRefresh())
     lifecycleController.signal.addEventListener('abort', disposeCredentialSubscription, { once: true })
-    if (rendererMount === undefined && !lifecycleController.signal.aborted) {
+    if (rendererMount === undefined && !lifecycleController.signal.aborted && !companionMode) {
       const disposeAutoResumeNotices = observeAutoResumeNotices(backend.sessionAutoResume, {
         isOverlayOpen: () => surface.app.isAutoResumeOverlayOpen(),
         notify: (text, kind) => { surface.display.notify(text, kind) },
@@ -4808,6 +4863,21 @@ export function applyRunnerWithRuntime(
       lookupCallArgs: (callId) => presentation.toolArgs(callId),
       dangerCommand,
     })
+    if (companionSubagent !== undefined) {
+      await viewer.enterView(
+        companionSubagent.childSessionId,
+        companionSubagent.label,
+        companionSubagent.mode,
+        companionSubagent.parentSessionId,
+        companionSubagent.activity ?? 'inactive',
+        companionSubagent.depth,
+      )
+      if (cleanedUp || lifecycleController.signal.aborted) return
+      if (viewer.read()?.id !== companionSubagent.childSessionId) {
+        throw new Error(`tui-runner: companion subagent session ${companionSubagent.childSessionId} was not opened`)
+      }
+      startupSettlement?.surfaceReady()
+    }
   }
 
   /** Report a startup-root failure before the fatal lifecycle owns it: the

@@ -34,7 +34,7 @@ import type { SessionBrowserAnswerEligibility } from './command/session-browser-
 import type { DisplayPreset } from '../domain/display/preset.ts'
 import type { ClientHandoffRestoreMode } from '../runtime/session-lifecycle-port.ts'
 import type { ClientRecoveryCapture } from './remote-process/client-reload-safety.ts'
-import type { CompanionLaunchContext } from './companion/launch-payload.ts'
+import type { CompanionLaunchContext, CompanionLaunchTarget } from './companion/launch-payload.ts'
 
 /**
  * The `syncView` ACK the structural presence capability returns: the typed
@@ -581,6 +581,11 @@ export interface RunnerStartupSettlement {
    * transport; absent on Direct, TSP and fixture surfaces.
    */
   readonly companionLaunch?: CompanionLaunchContext
+  /**
+   * Companion Subagent only: the locked child viewer target. Absent on the
+   * ordinary main Client and every other companion tier.
+   */
+  readonly companionSubagent?: Extract<CompanionLaunchTarget, { readonly kind: 'subagent' }>
 }
 
 /** The neutral Session-scoped facts face. */

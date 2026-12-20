@@ -42,6 +42,17 @@ async function harness(options: {
   readonly jobKind?: string
   readonly jobStatus?: string
   readonly subagentChildSessionId?: string
+  readonly includeJob?: boolean
+  readonly descendants?: readonly {
+    readonly kind: 'child'
+    readonly id: string
+    readonly label?: string
+    readonly mode: 'one-shot' | 'continuable'
+    readonly activity: 'running' | 'inactive'
+    readonly hasChildren?: boolean
+    readonly parentId?: string
+    readonly depth: number
+  }[]
 }): Promise<{
   readonly app: TuiApp
   readonly vt: VirtualTerminal
@@ -64,14 +75,16 @@ async function harness(options: {
   const opened: Array<{ readonly sessionId: string | undefined; readonly jobId: string; closed: number }> = []
   const notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }> = []
   const enteredViews: unknown[] = []
-  const rows: TaskBrowserJobInput[] = [{
-    id: 'job-1',
-    kind: options.jobKind ?? 'bash',
-    label: 'bash · build',
-    status: options.jobStatus ?? 'running',
-    detail: 'compile step',
-    startedAt: Date.now() - 1_000,
-  }]
+  const rows: TaskBrowserJobInput[] = options.includeJob === false
+    ? []
+    : [{
+        id: 'job-1',
+        kind: options.jobKind ?? 'bash',
+        label: 'bash · build',
+        status: options.jobStatus ?? 'running',
+        detail: 'compile step',
+        startedAt: Date.now() - 1_000,
+      }]
   const jobObservation: JobObservationPort = {
     open(sessionId, jobId) {
       const record = { sessionId, jobId, closed: 0 }
@@ -94,6 +107,19 @@ async function harness(options: {
       list: () => rows,
       subscribe: () => () => {},
     },
+    ...(options.descendants === undefined ? {} : {
+      taskRead: {
+        currentKey: () => 'g1:sess-1',
+        currentSessionId: () => 'sess-1',
+        readTask: async () => ({
+          parentSessionId: 'sess-1',
+          parentAvailable: true,
+          descendants: options.descendants as never,
+          jobs: rows,
+        }),
+        activityOf: (childId: string) => options.descendants!.find(entry => entry.id === childId)?.activity,
+      },
+    }),
   }
   const tasks = createTaskRuntime({
     mounted: () => app,
@@ -115,7 +141,10 @@ async function harness(options: {
   })
   tasks.attachTasks(source, { diag, isCleanedUp: () => false })
   tasks.refreshTasks()
-  await vi.waitFor(() => { assert.ok(tasks.globalRows().length >= 1) })
+  if (options.descendants !== undefined) tasks.refreshAgents()
+  await vi.waitFor(() => {
+    assert.ok(tasks.globalRows().some(row => options.descendants === undefined ? row.kind === 'job' : row.kind === 'subagent'))
+  })
   return {
     app,
     vt,
@@ -210,12 +239,65 @@ test('forceFullscreen keeps the existing synchronous Job path and suppresses com
   assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
 })
 
-test('a subagent job row with a stable child session id stays non-splittable', async () => {
+test('Shift+F on a Task Center subagent row opens the fullscreen viewer instead of a companion split', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    includeJob: false,
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  h.tasks.openTasksBrowser('full')
+  await vi.waitFor(() => {
+    assert.ok(h.vt.getViewport().join('\n').includes('research'))
+  })
+  h.vt.sendInput('\x1b[102;2u')
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(calls.length, 0, 'Shift+F must not hand a forceFullscreen request to the split router')
+  assert.deepEqual(h.enteredViews[0], [
+    'child-1', 'research', 'continuable', 'sess-1', 'running', 1,
+  ])
+})
+
+test('Shift+F on a stable-child subagent Job row in Task Center opens fullscreen instead of a split', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router, jobKind: 'subagent', subagentChildSessionId: 'child-1' })
+  h.tasks.openTasksBrowser('full')
+  await vi.waitFor(() => {
+    assert.ok(h.vt.getViewport().join('\n').includes('bash · build'))
+  })
+  h.vt.sendInput('\x1b[102;2u')
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(calls.length, 0, 'Shift+F must not hand a forceFullscreen request to the split router')
+  assert.deepEqual(h.enteredViews[0], [
+    'child-1', 'bash · build', 'one-shot', 'sess-1', 'inactive', 1,
+  ])
+})
+
+test('a subagent job row with a stable child session id routes through the companion split opener', async () => {
   const { router, calls } = recordingRouter()
   const h = await harness({ router, jobKind: 'subagent', subagentChildSessionId: 'child-1' })
   assert.equal(h.tasks.openJobView('job-1'), 'close')
-  assert.equal(calls.length, 0, 'a stable child id keeps the existing transcript route')
-  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.spec.targetKey, 'subagent:sess-1:child-1')
+  assert.equal(calls[0]!.spec.slotClass, 'readonly-inspector')
+  assert.deepEqual(calls[0]!.spec.payload, {
+    kind: 'subagent',
+    parentSessionId: 'sess-1',
+    childSessionId: 'child-1',
+    mode: 'one-shot',
+    depth: 1,
+    label: 'bash · build',
+    activity: 'inactive',
+  })
+  assert.equal(h.enteredViews.length, 0)
   assert.equal(h.opened.length, 0)
 })
 
@@ -228,7 +310,7 @@ test('openQuickTaskItem routes a running Job through the same split companion ro
   assert.equal(calls[0]!.spec.payload.kind, 'job')
 })
 
-test('the Task Browser predicate hides split actions for a stable-child subagent Job and shows them for ordinary Jobs', async () => {
+test('the Task Browser predicate shows split actions for ordinary Jobs and stable-child subagent Jobs alike', async () => {
   const { router } = recordingRouter()
   const h = await harness({ router })
   h.tasks.openTasksBrowser('full')
@@ -243,8 +325,158 @@ test('the Task Browser predicate hides split actions for a stable-child subagent
   stable.tasks.openTasksBrowser('full')
   await stable.vt.waitForRender()
   const stableFrame = stable.vt.getViewport().join('\n')
-  assert.equal(stableFrame.includes('Open right ['), false)
-  assert.ok(stableFrame.includes('Enter open'), 'non-splittable row keeps the original copy')
+  assert.ok(stableFrame.includes('Enter open right'), `subagent Job row advertises Open right:\n${stableFrame}`)
+  assert.ok(stableFrame.includes('Shift+F fullscreen'), 'subagent Job row advertises Fullscreen')
+})
+
+test('Task Quick opens a continuable direct subagent row in the interactive slot with theme and target facts', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    currentTheme: () => 'light',
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  assert.equal(h.tasks.openQuickTaskItem('agent:child-1'), true)
+  assert.equal(calls.length, 1)
+  const { spec, options } = calls[0]!
+  assert.equal(options, undefined)
+  assert.equal(spec.targetKey, 'subagent:sess-1:child-1')
+  assert.equal(spec.slotClass, 'interactive')
+  assert.equal(spec.title, 'research')
+  assert.deepEqual(spec.payload, {
+    kind: 'subagent',
+    parentSessionId: 'sess-1',
+    childSessionId: 'child-1',
+    mode: 'continuable',
+    depth: 1,
+    label: 'research',
+    activity: 'running',
+    theme: 'light',
+  })
+  assert.equal(h.enteredViews.length, 0)
+})
+
+test('a nested or one-shot subagent row uses the readonly-inspector slot and falls back to enterView', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    descendants: [
+      {
+        kind: 'child',
+        id: 'child-nested',
+        label: 'nested',
+        mode: 'continuable',
+        activity: 'running',
+        parentId: 'sess-1',
+        depth: 2,
+      },
+      {
+        kind: 'child',
+        id: 'child-oneshot',
+        label: 'oneshot',
+        mode: 'one-shot',
+        activity: 'running',
+        parentId: 'sess-1',
+        depth: 1,
+      },
+    ],
+  })
+  assert.equal(h.tasks.openQuickTaskItem('agent:child-nested'), true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.spec.slotClass, 'readonly-inspector')
+  assert.deepEqual(calls[0]!.spec.payload, {
+    kind: 'subagent',
+    parentSessionId: 'sess-1',
+    childSessionId: 'child-nested',
+    mode: 'continuable',
+    depth: 2,
+    label: 'nested',
+    activity: 'running',
+  })
+  assert.equal(h.tasks.openQuickTaskItem('agent:child-oneshot'), true)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1]!.spec.slotClass, 'readonly-inspector')
+})
+
+test('a disabled split router opens the subagent directly in fullscreen', async () => {
+  const fallback = await harness({
+    router: { canSplitRight: () => false, open: async () => { throw new Error('must not route') } },
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  assert.equal(fallback.tasks.openQuickTaskItem('agent:child-1'), true)
+  await vi.waitFor(() => assert.equal(fallback.enteredViews.length, 1))
+  assert.deepEqual(fallback.enteredViews[0], [
+    'child-1', 'research', 'continuable', 'sess-1', 'running', 1,
+  ])
+})
+
+test('the companion subagent fullscreen fallback is fenced by the captured viewer subject', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'research',
+      mode: 'continuable',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  assert.equal(h.tasks.openQuickTaskItem('agent:child-1'), true)
+  const spec = calls[0]!.spec
+  h.setSubjectCurrent(false)
+  await spec.openFullscreen()
+  assert.equal(h.enteredViews.length, 0, 'a stale subject never opens the fallback viewer')
+  h.setSubjectCurrent(true)
+  await spec.openFullscreen()
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+})
+
+test('Workflow open-member routes a running direct member through the same companion opener', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({
+    router,
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'wf member',
+      mode: 'one-shot',
+      activity: 'running',
+      parentId: 'sess-1',
+      depth: 1,
+    }],
+  })
+  h.tasks.handleWorkflowAction({ kind: 'open-member', runId: 'run-1', seq: 1, childId: 'child-1' })
+  await vi.waitFor(() => assert.equal(calls.length, 1))
+  assert.equal(calls[0]!.spec.targetKey, 'subagent:sess-1:child-1')
+  assert.equal(calls[0]!.spec.slotClass, 'readonly-inspector')
+  assert.deepEqual(calls[0]!.spec.payload, {
+    kind: 'subagent',
+    parentSessionId: 'sess-1',
+    childSessionId: 'child-1',
+    mode: 'one-shot',
+    depth: 1,
+    label: 'wf member',
+    activity: 'running',
+  })
 })
 
 test('a TSP-gated router falls back to the fullscreen-only path while the renderer flag is active', async () => {

@@ -23,6 +23,10 @@ export type CompanionTargetPayload =
       readonly parentSessionId: string
       readonly childSessionId: string
       readonly mode: 'one-shot' | 'continuable' | 'unknown'
+      readonly depth?: number
+      readonly label?: string
+      readonly activity?: 'running' | 'inactive'
+      readonly theme?: 'dark' | 'light'
     }
   | { readonly kind: 'side'; readonly parentSessionId: string; readonly sideSessionId: string }
 
