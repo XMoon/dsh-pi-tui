@@ -2056,7 +2056,10 @@ async function runLocalClientEntryBody(
       startupAbort.signal.throwIfAborted()
       // 3. Mount the official Session Client (Agent resolver) and the other
       // Domain prerequisites while the event pump is still gated.
-      domainPrerequisites = await mountSurfaceClientDomainPrerequisites(clientContext, { dshAnchor: options.dshAnchor })
+      domainPrerequisites = await mountSurfaceClientDomainPrerequisites(clientContext, {
+        dshAnchor: options.dshAnchor,
+        profileDir,
+      })
       const remote = clientContext.get('remote') as unknown as import('./client-interaction-delivery.ts').SplitClientInteractionEventsSource | undefined
       if (remote === undefined) throw new Error('local client entry: the official Client Remote service did not install')
       const remoteService = clientContext.get('remote') as unknown as PeerRemoteService | undefined

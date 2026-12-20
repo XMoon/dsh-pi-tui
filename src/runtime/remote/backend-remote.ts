@@ -51,6 +51,7 @@ import type { TeamBoardReadPort } from '../team-board-read-port.ts'
 import type { McpServerPort } from '../mcp-server-port.ts'
 import type { CuaAccessPort } from '../cua-access-port.ts'
 import type { TerminalPort } from '../terminal-port.ts'
+import type { SidechatPort } from '../sidechat-port.ts'
 
 /** Every semantic port the Remote backend serves (one adapter each). */
 export interface RemoteBackendParts {
@@ -114,6 +115,8 @@ export interface RemoteBackendParts {
   readonly cuaAccess: CuaAccessPort
   /** The official generated `terminal` namespace adapter. */
   readonly terminal: TerminalPort
+  /** The optional generated `sidechat` namespace and projection adapter. */
+  readonly sidechat: SidechatPort
 }
 
 /** Assemble the experimental Remote `Backend` from its proven adapters. */

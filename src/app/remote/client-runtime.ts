@@ -25,6 +25,7 @@
 
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
@@ -443,6 +444,16 @@ export const OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS = [
   '@deepseek-ai/dsh-session-auto-resume/remote',
 ] as const
 
+/**
+ * Profile-installed optional `/remote` contributions (e.g. plugins installed
+ * via `dsh plugin add` under `<profileDir>/node_modules` rather than shipped
+ * in `@deepseek-ai/dsh`). Resolved per-profile and NEVER cached under
+ * `dshAnchor`.
+ */
+export const PROFILE_OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS = [
+  '@deepseek-ai/dsh-client-ui-sidechat/remote',
+] as const
+
 /** Validate one generated Remote contribution module namespace. */
 function requireRemoteContribution(specifier: string, contribution: unknown): TypertRemoteContribution {
   if (
@@ -467,11 +478,12 @@ function isOptionalContributionSkipError(error: unknown): boolean {
  * resolver. A genuinely absent optional package is skipped; a malformed
  * contribution or any other resolution error propagates fail-fast.
  */
-export async function resolveOptionalRemoteContributions(
+async function resolveOptionalContributionsFrom(
   requireFrom: NodeJS.Require,
+  specifiers: readonly string[],
 ): Promise<TypertRemoteContribution[]> {
   const contributions: TypertRemoteContribution[] = []
-  for (const specifier of OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS) {
+  for (const specifier of specifiers) {
     let resolved: string
     try {
       resolved = requireFrom.resolve(specifier)
@@ -483,6 +495,27 @@ export async function resolveOptionalRemoteContributions(
     contributions.push(requireRemoteContribution(specifier, namespace.default))
   }
   return contributions
+}
+
+export async function resolveOptionalRemoteContributions(
+  requireFrom: NodeJS.Require,
+): Promise<TypertRemoteContribution[]> {
+  return await resolveOptionalContributionsFrom(requireFrom, OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS)
+}
+
+/**
+ * Resolve the profile-installed optional `/remote` contributions through the
+ * given Profile's own module anchor. A missing profile path yields no
+ * contributions without guessing a cwd; only an absent package/subpath is
+ * skipped, while malformed packages or contributions fail fast.
+ */
+export async function resolveProfileOptionalRemoteContributions(
+  profileDir: string | undefined,
+  requireFactory: (anchor: string) => NodeJS.Require = createRequire,
+): Promise<TypertRemoteContribution[]> {
+  if (profileDir === undefined || profileDir.trim() === '') return []
+  const requireFromProfile = requireFactory(join(profileDir, 'package.json'))
+  return await resolveOptionalContributionsFrom(requireFromProfile, PROFILE_OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS)
 }
 
 /** The official Client-side modules and generated `/remote` contributions one
@@ -624,6 +657,8 @@ export interface MountRemoteClientDomainsOptions {
    * in-process composition reuses this process's captured official modules.
    */
   readonly dshAnchor?: string
+  /** Current Profile directory whose optional `/remote` plugins mount for this Client. */
+  readonly profileDir?: string
   /** Lifecycle signal for the initial-readiness wait. */
   readonly signal?: AbortSignal
 }
@@ -747,8 +782,15 @@ export async function mountRemoteClientDomainPrerequisites(
   }
 
   try {
+    const profileContributions = await resolveProfileOptionalRemoteContributions(options.profileDir)
     // The explicit generated `/remote` contributions in the frozen order.
     for (const contribution of source.contributions) {
+      state.contributionDisposers.push(await remote.$mount(contribution))
+    }
+    // Profile-installed optional contributions (resolved from this Profile's
+    // own anchor, never cached under `dshAnchor`) mount after the installed
+    // core set and before the private pi-tui contribution.
+    for (const contribution of profileContributions) {
       state.contributionDisposers.push(await remote.$mount(contribution))
     }
     // The private pi-tui contribution: mounted explicitly, AFTER the official

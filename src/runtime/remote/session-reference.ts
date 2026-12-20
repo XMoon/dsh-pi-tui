@@ -48,11 +48,13 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
     tuiOperation: unknown
     /** One TUI subagent child viewer's exact child Session generation. */
     tuiChildView: unknown
+    /** One TUI companion conversation view's exact Session generation (e.g. Side). */
+    tuiCompanionView: unknown
   }
 }
 
 /** The TUI-owned official reference sources. */
-export type TuiSessionReferenceSource = 'tuiMainView' | 'tuiOperation' | 'tuiChildView'
+export type TuiSessionReferenceSource = 'tuiMainView' | 'tuiOperation' | 'tuiChildView' | 'tuiCompanionView'
 
 /** Structural official `SessionReference` — no concrete implementation import. */
 export interface RemoteSessionReferenceLike {
@@ -129,6 +131,21 @@ export interface MainSurfaceReference {
   release(): void
 }
 
+/** One TUI-owned companion conversation view (e.g. Side): one exact Session
+ *  generation held until release. It is distinct from the main-surface owner
+ *  so a companion view never counts toward `tuiMainView` occupancy. */
+export interface CompanionViewReference {
+  readonly sessionId: string
+  /** Exact-generation token for the held binding (identity comparison only). */
+  readonly bindingIdentity: object
+  /** The official cancellable wait for the initial history open attempt. */
+  readonly ready: Promise<unknown>
+  /** Read the official open settlement of THIS exact generation. */
+  openState(): RemoteSessionOpenFacts
+  /** Release exactly once; idempotent afterwards. */
+  release(): void
+}
+
 /** One bounded operation's pin on an ALREADY-existing generation. */
 export interface PinnedGeneration<B extends object> {
   /** The borrowed binding, still live because this pin holds its generation. */
@@ -198,6 +215,52 @@ export function acquireMainSurfaceReference(
         : {}
     },
     release: (): void => { reference.release() },
+  }
+}
+
+/**
+ * Acquire ownership of one companion conversation view's exact Session
+ * generation (e.g. Side). The reference keeps the official event connection
+ * on by default — no facets are declared and `connection: false` is never
+ * passed — so the view opens its history window and live stream. It does not
+ * count toward the main-surface owner's `tuiMainView` occupancy.
+ *
+ * @param sessions - official Client sessions face.
+ * @param sessionId - Session identity to own.
+ * @param signal - optional view cancellation.
+ * @returns the owned companion-view reference handle.
+ */
+export function acquireCompanionViewReference(
+  sessions: RemoteRetainSource,
+  sessionId: string,
+  signal?: AbortSignal,
+): CompanionViewReference {
+  const reference = sessions.retain(sessionId, {
+    source: 'tuiCompanionView',
+    ...signal === undefined ? {} : { signal },
+  })
+  // Capture the exact binding object ONCE: the official getter refuses after
+  // release, and every fact this handle exposes must belong to the generation
+  // that was retained, never to a later same-id lookup.
+  const binding = reference.binding as object
+  let released = false
+  return {
+    sessionId,
+    bindingIdentity: binding,
+    ready: reference.ready,
+    openState: (): RemoteSessionOpenFacts => {
+      const session = (binding as {
+        readonly session?: { getSnapshot?: () => RemoteSessionOpenFacts }
+      }).session
+      return session !== undefined && typeof session.getSnapshot === 'function'
+        ? session.getSnapshot()
+        : {}
+    },
+    release: (): void => {
+      if (released) return
+      released = true
+      reference.release()
+    },
   }
 }
 
