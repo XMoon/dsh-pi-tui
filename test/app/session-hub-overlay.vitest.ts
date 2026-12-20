@@ -516,6 +516,34 @@ test('Team search does not double-subtract its chrome from the height budget', (
     `two members plus search row exactly fill the 6-row body:\n${view}`)
 })
 
+test('5-6 row Work bodies commit painted failure exposure and viewport items', () => {
+  for (const maxRows of [5, 6]) {
+    const exposed: string[][] = []
+    const { overlay } = makeOverlay({
+      work: {
+        items: [job({
+          value: 'job:failed', label: 'broken build', status: 'failed',
+          active: false, canStop: false, attention: true,
+        })],
+        onViewportExpose: ids => { exposed.push([...ids]) },
+      },
+    })
+    overlay.setLayout(80, maxRows, 100)
+    const folded = overlay.render(80).map(strip).join('\n')
+    assert.ok(!folded.includes('broken build'), `folded failure stays hidden:\n${folded}`)
+    assert.deepEqual(exposed, [])
+    assert.deepEqual(overlay.viewportItems(), [], 'the folded empty body paints no failure row')
+    overlay.handleInput('h')
+    const expanded = overlay.render(80).map(strip).join('\n')
+    assert.ok(expanded.includes('broken build'), `expanded failure row is painted in ${maxRows} rows:\n${expanded}`)
+    assert.deepEqual(overlay.viewportItems().map(item => item.value), ['job:failed'],
+      `only the actually painted failure row is reported at ${maxRows} rows`)
+    assert.deepEqual(exposed, [['job:failed']], `the painted failure is exposed once at ${maxRows} rows`)
+    overlay.render(80)
+    assert.equal(exposed.length, 1, `repeated repaint does not expose the failure again at ${maxRows} rows`)
+  }
+})
+
 test('content pointer changes republish view context for Work preview coordination', () => {
   const contexts: Array<import('../../src/app/surface/session-hub-presentation-port.ts').SessionHubViewContext> = []
   const { overlay } = makeOverlay({

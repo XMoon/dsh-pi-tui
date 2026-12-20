@@ -790,12 +790,15 @@ export class WorkPresenter implements HubTabPresenter {
     const available = maxRows - chromeCount
     if (available < 2) {
       const minimal = this.minimalRows(width, maxRows)
+      const paintedValues = new Set<string>()
       for (const row of minimal) {
         push(row.line, row.hit ?? { kind: 'inert' })
+        if (row.hit?.kind === 'item' && row.hit.value !== undefined) paintedValues.add(row.hit.value)
         if (row.hit?.kind === 'search') this.searchLineIndex = lines.length - 1
         if (row.hit?.kind === 'history') this.historyLineIndex = lines.length - 1
       }
       this.hitMap = hits
+      this.commitPainted(this.filtered.filter(item => paintedValues.has(item.value)))
       return { lines, hits }
     }
     const itemCount = Math.min(this.filtered.length, this.configuredMaxVisible, Math.floor(available / 2))
@@ -826,8 +829,7 @@ export class WorkPresenter implements HubTabPresenter {
     // Trim to the actual grant (defensive; normally exact).
     while (lines.length > maxRows) { lines.pop(); hits.pop() }
     this.hitMap = hits
-    this.lastPaintedItems = paintedItems
-    this.exposePainted(paintedItems)
+    this.commitPainted(paintedItems)
     return { lines, hits }
   }
 
@@ -896,6 +898,11 @@ export class WorkPresenter implements HubTabPresenter {
     if (fresh.length > 0) callback(fresh)
   }
 
+  private commitPainted(paintedItems: readonly TaskPanelItem[]): void {
+    this.lastPaintedItems = [...paintedItems]
+    this.exposePainted(paintedItems)
+  }
+
   noteMinimalPainted(hits: readonly HubContentHit[]): void {
     this.mousePressedValue = undefined
     this.mousePressedSelectionOnly = false
@@ -905,8 +912,7 @@ export class WorkPresenter implements HubTabPresenter {
     this.lastRenderWidth = 0
     const values = new Set(hits.filter(hit => hit.kind === 'item' && hit.value !== undefined).map(hit => hit.value!))
     const painted = this.filtered.filter(item => values.has(item.value))
-    this.lastPaintedItems = painted
-    this.exposePainted(painted)
+    this.commitPainted(painted)
   }
 
   preview(width: number, maxRows: number): HubPreview | undefined {

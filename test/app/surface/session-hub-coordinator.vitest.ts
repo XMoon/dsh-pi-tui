@@ -717,6 +717,7 @@ test('Side rename uses title seed + admission fences; Enter commits, Esc cancels
   assert.equal(h.renameRequests.length, 1)
   // In-flight rename aborts on hub close and late outcome is ignored.
   const deferred = Promise.withResolvers<SelectedSessionTitleOutcome>()
+  disposers.push(() => deferred.resolve({ kind: 'committed', title: 'Late', seq: 2 }))
   h.setRenameHold({ promise: deferred.promise })
   h.vt.sendInput('r')
   await waitFrame(h, frame => frame.includes('Rename:'), 'rename opens for abort case')
@@ -728,6 +729,7 @@ test('Side rename uses title seed + admission fences; Enter commits, Esc cancels
   await waitFrame(h, frame => !frame.includes('[Side (1)]'), 'Esc closes the hub while rename is in flight')
   assert.equal(h.renameRequests[1]!.signal?.aborted, true, 'pending rename AbortSignal is aborted on close')
   deferred.resolve({ kind: 'committed', title: 'Late', seq: 2 })
+  // bounded window to prove the settled late result publishes no notice
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(h.notices.filter(notice => notice.text === 'Session renamed').length, 1, 'late rename result publishes nothing')
 })
