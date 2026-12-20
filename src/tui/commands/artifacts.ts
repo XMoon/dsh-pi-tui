@@ -431,7 +431,10 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
               stake.notify(message, kind)
             },
             explain: (message, kind) => {
-              if (!stake.current() || !ownerCurrent()) return
+              // A Session-owner invalidation inside the same displayed subject
+              // keeps the existing refusal explanation; only a real display-
+              // subject switch silences the old intake (never leaks a notice).
+              if (!stake.current() || !displayCurrent()) return
               stake.notify(message, kind)
             },
           },
