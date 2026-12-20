@@ -168,6 +168,8 @@ export interface ApplicationEventsLifecycle {
   generation(): number
   /** The current owner session id. */
   currentSessionId(): string | undefined
+  /** The locked viewer's parent session id (companion Subagent only). */
+  viewerParentSessionId?(): string | undefined
   /** The current navigation epoch (the rewind picker fence). */
   navigationEpoch(): number
   /** The runner lifetime signal (viewer prompt cancellation). */
@@ -184,6 +186,8 @@ export interface ApplicationEventsOwner {
 
 /** The narrow capabilities the A5b-5 application-event owner consumes. */
 export interface ApplicationEventsDeps {
+  /** Locked companion viewer: Esc/back exit the process; parent actions are inert. */
+  readonly lockedViewer?: boolean
   /** SB-3: the Client-root archive fact for the viewer child dispatch, which
    *  bypasses the ordinary session writer barrier. Production supplies it. */
   readonly archiveEligibility?: (sessionId: string) => import('../../runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
@@ -485,6 +489,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
   let clipboardPasteTail: Promise<void> = Promise.resolve()
 
   const surfaceEvents: TuiAppEvents = {
+    ...(deps.lockedViewer === true ? { lockedViewer: true } : {}),
     // ONE submission entry: the request (the Enter gesture, the accelerated
     // chord, or the explicit queue action) rides along — the boundary resolves
     // its delivery mode.
@@ -750,8 +755,14 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // transcript.ts and the stepping policy in search-overlay.ts.
     // P7d: a single Esc with no overlay up exits the subagent viewer instead of
     // arming the double-Esc cancel.
-    onSingleEscape: () => deps.viewer.exitView(),
+    onSingleEscape: () => deps.lockedViewer === true
+      ? (deps.lifecycle.requestExit(), true)
+      : deps.viewer.exitView(),
     onViewerBack: () => {
+      if (deps.lockedViewer === true) {
+        deps.lifecycle.requestExit()
+        return
+      }
       if (deps.viewer.isViewing()) deps.viewer.exitView()
       else if (deps.sideSurface?.isActive()) deps.sideSurface.exitToMain()
     },
@@ -768,6 +779,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // (read-only → workspace-write → danger-full-access); the status owner owns
     // the switch + footer refresh.
     onCyclePermission: () => {
+      if (deps.lockedViewer === true) return
       deps.status.cyclePermission()
     },
     // Alt+↑: on the main surface, run the TUI-only recall-all extension: remove
@@ -807,7 +819,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
         || submittedView.id !== submit.childSessionId
         || submittedView.parentSessionId !== submit.parentSessionId
         || submittedView.access !== 'interactive-direct-child'
-        || deps.lifecycle.currentSessionId() !== submit.parentSessionId) {
+        || (deps.lifecycle.viewerParentSessionId?.() ?? deps.lifecycle.currentSessionId()) !== submit.parentSessionId) {
         app.restoreSubagentDraft(submit.childSessionId, submit.text)
         return
       }
@@ -846,7 +858,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
             && current.parentSessionId === submit.parentSessionId
             && current.mode === 'continuable'
             && current.access === 'interactive-direct-child'
-            && deps.lifecycle.currentSessionId() === submit.parentSessionId) {
+            && (deps.lifecycle.viewerParentSessionId?.() ?? deps.lifecycle.currentSessionId()) === submit.parentSessionId) {
             const merged = mergeDraft(app.getDraft(), text)
             app.setEditorText(merged)
             return merged === text

@@ -87,15 +87,45 @@ test('terminal and job payloads round-trip through compact unpadded base64url JS
     opening: { kind: 'bash', label: 'bash · build', status: 'running' },
     theme: 'dark',
   })
+
+  const subagent: CompanionLaunchPayloadV1 = payload({
+    kind: 'subagent',
+    parentSessionId: 'session-1',
+    childSessionId: 'child-1',
+    mode: 'continuable',
+    depth: 1,
+    label: 'research',
+    activity: 'running',
+    theme: 'light',
+  })
+  assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(subagent)), subagent)
 })
 
-test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
-  assert.equal(buildCompanionClientArgv(launch, spec({
+test('buildCompanionClientArgv defaults unknown subagent mode and invalid depth and passes optional fields', () => {
+  const argv = buildCompanionClientArgv(launch, spec({
+    kind: 'subagent',
+    parentSessionId: 'session-1',
+    childSessionId: 'child-1',
+    mode: 'unknown',
+    depth: 0,
+    label: '',
+    activity: 'inactive',
+    theme: 'light',
+  }))
+  assert.ok(argv !== undefined)
+  const decoded = decodeCompanionLaunchPayload(argv[4]!)
+  assert.deepEqual(decoded.target, {
     kind: 'subagent',
     parentSessionId: 'session-1',
     childSessionId: 'child-1',
     mode: 'one-shot',
-  })), undefined)
+    depth: 1,
+    activity: 'inactive',
+    theme: 'light',
+  })
+})
+
+test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
   assert.equal(buildCompanionClientArgv(launch, spec({
     kind: 'side',
     parentSessionId: 'session-1',
@@ -144,6 +174,14 @@ test('decode rejects invalid padding, non-canonical base64url, relative paths, u
     { ...terminal, target: { kind: 'terminal', sessionId: 's', terminalId: 't', extra: true } },
     { ...terminal, target: { kind: 'terminal', sessionId: 's' } },
     { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot' } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 0 } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1.5 } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'unknown', depth: 1 } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: '', childSessionId: 'c', mode: 'one-shot', depth: 1 } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, activity: 'idle' } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, theme: 'custom' } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, label: '' } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, extra: true } },
     { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x' } },
     { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', theme: 'custom' } },
     { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', opening: { kind: 'bash', label: 'x', status: 'running', extra: 1 } } },

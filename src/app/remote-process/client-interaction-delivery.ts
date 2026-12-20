@@ -105,6 +105,9 @@ export interface SplitClientInteractionDeliveryOptions {
   readonly remote: SplitClientInteractionEventsSource
   readonly sessions: SplitClientInteractionSessionsSource
   readonly generation: RemoteConnectionGenerationSource
+  /** Hard target-Session admission: a non-matching request immediately
+   *  delegates to the official Gateway waterfall, before any local wait. */
+  readonly admitSession?: (sessionId: string) => boolean
   /** SB-3: the Client-root archive fact. Late-bound by the Client composition
    *  (the root observation starts after this owner); absent = no archive
    *  feature, so the admission admits. */
@@ -487,6 +490,7 @@ export function createSplitClientInteractionDelivery(
     // whose owner cannot be resolved follows the official fail-closed path.
     const sessionId = options.sessions.scopeOf(this)
     if (sessionId === undefined) return next()
+    if (options.admitSession !== undefined && !options.admitSession(sessionId)) return next()
     const callId = request.wait?.callId
     const nextOnce = onceNext(next)
     const eligible = addEligible(
@@ -517,6 +521,7 @@ export function createSplitClientInteractionDelivery(
   ): Promise<unknown> {
     const sessionId = options.sessions.scopeOf(this)
     if (sessionId === undefined) return (next as () => unknown)()
+    if (options.admitSession !== undefined && !options.admitSession(sessionId)) return (next as () => unknown)()
     const nextOnce = onceNext(next as () => unknown)
     const eligible = addEligible(sessionId, 'approval', undefined, request.signal)
     const view: ApprovalRequestLike = {

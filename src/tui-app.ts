@@ -1446,6 +1446,9 @@ export interface TuiAppEventsBase {
   /** The user asked to quit after the TUI's same-key keyboard exit
    * confirmation; Ctrl+C additionally clears the draft on its first press. */
   onExit: () => void
+  /** Locked companion viewer: the effective exit chords detach the process
+   *  instead of being swallowed by the viewer's parent-action guard. */
+  lockedViewer?: boolean
   /**
    * M6 UX PR1: the LIVE authoritative activity of the exact current Session
    * for the keyboard exit rule. The default physical Ctrl+C clears an editable
@@ -7923,6 +7926,11 @@ export class TuiApp {
       // and discard any stale parent confirmation.
       this.clearExitConfirmation()
       const viewer = this.viewerMode
+      if (this.events.lockedViewer === true && this.keybindings.matches(data, 'app.exit.request')) {
+        this.lastEscapeAt = undefined
+        this.events.onExit()
+        return { consume: true }
+      }
       if (this.keybindings.matches(data, 'app.transcript.jumpLatest')) {
         const consumed = this.dispatchResolvedAction('app.transcript.jumpLatest', data)
         if (consumed) return { consume: true }

@@ -113,6 +113,18 @@ import {
   type SplitClientInteractionDeliveryOwner,
 } from './client-interaction-delivery.ts'
 import { createLocalClientSurfaceBridge } from './local-client-surface.ts'
+import {
+  assertInteractionStartupReady,
+  createInteractionStartupGate,
+  INTERACTION_STARTUP_GATE,
+  type InteractionStartupGate,
+} from './interaction-startup-gate.ts'
+export {
+  assertInteractionStartupReady,
+  createInteractionStartupGate,
+  INTERACTION_STARTUP_GATE,
+  type InteractionStartupGate,
+} from './interaction-startup-gate.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -437,9 +449,6 @@ export function surfaceStartupFacts(
       : {}),
   }
 }
-
-/** The single internal Loader builtin name of the interaction startup gate. */
-export const INTERACTION_STARTUP_GATE = 'pi-tui-interaction-startup-gate'
 
 /** One validated replacement Client package (a real installed/side-by-side root). */
 export interface ClientReexecTarget {
@@ -1277,43 +1286,6 @@ export function assertHandoffSignalExclusivity(mode: LocalClientEntryMode, expec
   }
 }
 
-/**
- * The ONE interaction startup gate entry: its async Loader plugin holds the
- * official Gateway's `loader.await()` until the official Session resolver and
- * the root interaction listeners exist. Settles once; a stop/failure rejects
- * the pending gate so the Gateway never starts after cancellation.
- */
-interface InteractionStartupGate {
-  readonly plugin: () => Promise<void>
-  readonly pending: boolean
-  release(): void
-  cancel(reason: unknown): void
-}
-
-export function createInteractionStartupGate(): InteractionStartupGate {
-  let resolveBarrier: (() => void) | undefined
-  let rejectBarrier: ((reason: unknown) => void) | undefined
-  let state: 'pending' | 'released' | 'cancelled' = 'pending'
-  const barrier = new Promise<void>((resolve, reject) => {
-    resolveBarrier = resolve
-    rejectBarrier = reject
-  })
-  return {
-    plugin: async () => { await barrier },
-    get pending(): boolean { return state === 'pending' },
-    release(): void {
-      if (state !== 'pending') return
-      state = 'released'
-      resolveBarrier?.()
-    },
-    cancel(reason: unknown): void {
-      if (state !== 'pending') return
-      state = 'cancelled'
-      rejectBarrier?.(reason)
-    },
-  }
-}
-
 /** The official Remote service subset the qualification Peer observes. */
 interface PeerRemoteService {
   readonly userQuestions?: {
@@ -1358,21 +1330,6 @@ interface PeerRemoteResult {
   readonly ok: boolean
   readonly value?: unknown
   readonly error?: { readonly code?: string; readonly message?: string }
-}
-
-/** Production fail-closed preflight for the interaction startup gate.
- *
- * The Gateway's event pump must not start merely because the Session plugin
- * mounted: the official `typert.contexts` Agent resolver is the exact target
- * every forwarded request needs. A missing resolver is a startup failure, not
- * a later `next()` fallback that would irreversibly settle a Host request.
- */
-export function assertInteractionStartupReady(
-  gate: { readonly pending: boolean },
-  agentResolver: unknown,
-): void {
-  if (!gate.pending) throw new Error('local client entry: the interaction startup gate failed before the transport install')
-  if (agentResolver === undefined) throw new Error('local client entry: the official Session Agent resolver did not install')
 }
 
 /** One pending forwarded interaction held by the non-TUI answering Peer. */
@@ -3747,7 +3704,7 @@ export interface CompanionLocalClientEntryDeps {
   readonly env?: NodeJS.ProcessEnv
   readonly hostModules?: Pick<
     OfficialClientHostModules,
-    'Context' | 'PluginPackages' | 'loadProfileDirectory' | 'createRuntimeResolution' | 'resolveProfileDir'
+    'Context' | 'PluginPackages' | 'Loader' | 'loadProfileDirectory' | 'createRuntimeResolution' | 'resolveProfileDir'
   >
   readonly packageRoot?: string
   /** Test/composition seam over the lazy session runner; production omits it. */
@@ -3822,6 +3779,8 @@ export async function runCompanionLocalClientEntry(
         diag,
         startupAbort,
         loadBootstrapModule,
+        profileDir,
+        Loader: hostModules.Loader,
       })
     } catch (error) {
       sessionFailure = error

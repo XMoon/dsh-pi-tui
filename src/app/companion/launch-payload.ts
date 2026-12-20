@@ -36,6 +36,16 @@ export type CompanionLaunchTarget =
       readonly opening?: CompanionLaunchTargetJobOpening
       readonly theme?: 'dark' | 'light'
     }
+  | {
+      readonly kind: 'subagent'
+      readonly parentSessionId: string
+      readonly childSessionId: string
+      readonly mode: 'one-shot' | 'continuable'
+      readonly depth: number
+      readonly label?: string
+      readonly activity?: 'running' | 'inactive'
+      readonly theme?: 'dark' | 'light'
+    }
 
 export interface CompanionLaunchPayloadV1 {
   readonly v: 1
@@ -121,6 +131,45 @@ function validateTarget(value: unknown): CompanionLaunchTarget {
       sessionId,
       jobId,
       ...(opening === undefined ? {} : { opening }),
+      ...(theme === undefined ? {} : { theme }),
+    }
+  }
+  if (value.kind === 'subagent') {
+    assertExactKeys(value, ['kind', 'parentSessionId', 'childSessionId', 'mode', 'depth'], ['label', 'activity', 'theme'], 'target')
+    const parentSessionId = requireStringField(value.parentSessionId, 'target.parentSessionId')
+    const childSessionId = requireStringField(value.childSessionId, 'target.childSessionId')
+    if (value.mode !== 'one-shot' && value.mode !== 'continuable') {
+      throw new Error('companion launch payload: target.mode must be "one-shot" or "continuable"')
+    }
+    if (typeof value.depth !== 'number' || !Number.isInteger(value.depth) || value.depth < 1) {
+      throw new Error('companion launch payload: target.depth must be a positive integer')
+    }
+    let label: string | undefined
+    if (Object.hasOwn(value, 'label')) {
+      label = requireStringField(value.label, 'target.label')
+    }
+    let activity: 'running' | 'inactive' | undefined
+    if (Object.hasOwn(value, 'activity')) {
+      if (value.activity !== 'running' && value.activity !== 'inactive') {
+        throw new Error('companion launch payload: target.activity must be "running" or "inactive"')
+      }
+      activity = value.activity
+    }
+    let theme: 'dark' | 'light' | undefined
+    if (Object.hasOwn(value, 'theme')) {
+      if (value.theme !== 'dark' && value.theme !== 'light') {
+        throw new Error('companion launch payload: target.theme must be "dark" or "light"')
+      }
+      theme = value.theme
+    }
+    return {
+      kind: 'subagent',
+      parentSessionId,
+      childSessionId,
+      mode: value.mode,
+      depth: value.depth,
+      ...(label === undefined ? {} : { label }),
+      ...(activity === undefined ? {} : { activity }),
       ...(theme === undefined ? {} : { theme }),
     }
   }
@@ -252,20 +301,20 @@ export function filterCompanionNodeExecArgv(execArgv: readonly string[]): string
 }
 
 /**
- * Build the companion Client argv for a splittable target. `subagent` / `side`
- * targets and payloads beyond the frozen ceiling fall outside this slice and
- * return `undefined` so the controller takes its fullscreen fallback.
+ * Build the companion Client argv for a splittable target. `side` targets and
+ * payloads beyond the frozen ceiling return `undefined` so the controller takes
+ * its fullscreen fallback.
  */
 export function buildCompanionClientArgv(
   launch: CompanionLaunchContext,
   spec: CompanionTargetSpec,
 ): readonly string[] | undefined {
   const target = spec.payload
-  if (target.kind !== 'terminal' && target.kind !== 'job') return undefined
+  if (target.kind !== 'terminal' && target.kind !== 'job' && target.kind !== 'subagent') return undefined
   try {
     const launchTarget: CompanionLaunchTarget = target.kind === 'terminal'
       ? { kind: 'terminal', sessionId: target.sessionId, terminalId: target.terminalId }
-      : {
+      : target.kind === 'job' ? {
           kind: 'job',
           sessionId: target.sessionId,
           jobId: target.jobId,
@@ -276,6 +325,16 @@ export function buildCompanionClientArgv(
               status: target.opening.status,
             },
           }),
+          ...(target.theme === undefined ? {} : { theme: target.theme }),
+        }
+      : {
+          kind: 'subagent',
+          parentSessionId: target.parentSessionId,
+          childSessionId: target.childSessionId,
+          mode: target.mode === 'continuable' ? 'continuable' : 'one-shot',
+          depth: Number.isInteger(target.depth) && (target.depth as number) >= 1 ? target.depth as number : 1,
+          ...(target.label === undefined || target.label === '' ? {} : { label: target.label }),
+          ...(target.activity === undefined ? {} : { activity: target.activity }),
           ...(target.theme === undefined ? {} : { theme: target.theme }),
         }
     const encoded = encodeCompanionLaunchPayload({

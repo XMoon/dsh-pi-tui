@@ -13,6 +13,7 @@
  */
 
 import type { Context, Fiber } from '@deepseek-ai/cordis'
+import type { Loader } from '@deepseek-ai/cordis-plugin-loader'
 import type { ClientRemote } from '@deepseek-ai/dsh-api-gateway/client'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { WebTerminalId } from '@deepseek-ai/dsh-api-terminal-controller/types'
@@ -25,11 +26,11 @@ import type { VerifiedLocalHost } from './local-discovery.ts'
 import type { LocalScopeIdentity } from './local-scope.ts'
 import type { CompanionLaunchPayloadV1 } from '../companion/launch-payload.ts'
 import {
-  COMPANION_TEARDOWN_DEADLINE_MS,
-  companionTeardownTimeout,
-  isCompanionTeardownTimeout,
+  combinePrimaryAndCleanup,
+  disposeStepsWithinDeadline,
 } from '../companion/teardown-deadline.ts'
-import { mergeCause } from '../remote/dispose-cause.ts'
+import type { RemoteApplicationOverride, RunnerStartupSettlement } from '../application-runtime.ts'
+import type { Config } from '../config/schema.ts'
 import {
   loadInstalledCompanionJobModules,
   loadInstalledCompanionTerminalRemote,
@@ -60,6 +61,12 @@ export interface CompanionJobHostRunOptions {
 export interface CompanionHostRunners {
   readonly runCompanionTerminalHost: (options: CompanionTerminalHostRunOptions) => Promise<number>
   readonly runCompanionJobHost: (options: CompanionJobHostRunOptions) => Promise<number>
+  readonly applyRunnerWithRuntime: (
+    ctx: Context,
+    config: Config,
+    override: RemoteApplicationOverride,
+    startupSettlement?: RunnerStartupSettlement,
+  ) => void
 }
 
 export interface CompanionSessionStdin {
@@ -78,48 +85,10 @@ export interface RunCompanionClientSessionOptions {
   readonly startupAbort: AbortController
   /** Loaded lazily only AFTER transport and the target domain are mounted. */
   readonly loadBootstrapModule: () => Promise<CompanionHostRunners>
+  readonly profileDir?: string
+  readonly Loader?: new (ctx: Context) => Loader
   /** Composition seam over `process.stdin`; production omits it. */
   readonly stdin?: CompanionSessionStdin
-}
-
-async function disposeStepsWithinDeadline(
-  steps: readonly (() => Promise<void> | void)[],
-  diag: Diag,
-): Promise<unknown | undefined> {
-  const errors: unknown[] = []
-  const work = (async (): Promise<unknown[]> => {
-    for (const step of steps) {
-      try {
-        await step()
-      } catch (error) {
-        errors.push(error)
-      }
-    }
-    return errors
-  })()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<'timeout'>(resolve => {
-    timer = setTimeout(() => resolve('timeout'), COMPANION_TEARDOWN_DEADLINE_MS)
-  })
-  const outcome = await Promise.race([work, timeout])
-  if (timer !== undefined) clearTimeout(timer)
-  if (outcome === 'timeout') {
-    diag.warn('companion client: teardown deadline exceeded', { deadlineMs: COMPANION_TEARDOWN_DEADLINE_MS })
-    return companionTeardownTimeout()
-  }
-  if (outcome.length === 0) return undefined
-  const first = outcome[0] instanceof Error ? outcome[0] : new Error(String(outcome[0]))
-  for (const extra of outcome.slice(1)) mergeCause(first, extra)
-  return first
-}
-
-function combinePrimaryAndCleanup(primary: unknown, cleanup: unknown): Error {
-  const failure = primary instanceof Error ? primary : new Error(String(primary))
-  const merged = mergeCause(failure, cleanup)
-  if (isCompanionTeardownTimeout(primary) || isCompanionTeardownTimeout(cleanup)) {
-    return Object.assign(merged, { companionTeardownTimedOut: true as const })
-  }
-  return merged
 }
 
 /**
@@ -130,6 +99,9 @@ function combinePrimaryAndCleanup(primary: unknown, cleanup: unknown): Error {
  */
 export async function runCompanionClientSession(options: RunCompanionClientSessionOptions): Promise<number> {
   const { payload, host, scope, context, diag, startupAbort } = options
+  if (payload.target.kind === 'subagent') {
+    return await (await import('./companion-subagent-entry.ts')).runCompanionSubagentSession(options)
+  }
   const stdin = options.stdin ?? (process.stdin as unknown as CompanionSessionStdin)
   const hostAbort = new AbortController()
   let fatalError: unknown
