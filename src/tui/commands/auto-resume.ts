@@ -24,6 +24,8 @@ import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 type AutoResumeCommandRunner = Pick<
   TuiCommandRunner,
   | 'sessionAutoResume'
+  | 'activeSide'
+  | 'sidechatControl'
   | 'diag'
   | 'currentSessionId'
   | 'signal'
@@ -54,6 +56,9 @@ export function registerAutoResumeCommand(deps: AutoResumeCommandDeps): void {
   }
 
   const openSession = (sessionId: string): void => {
+    if (runner.activeSide?.() !== undefined) {
+      runner.sidechatControl?.exitSideToMain({ restoreMainDraft: false })
+    }
     const scope = runner.captureSessionScope()
     runner.supersedeFirstActivation?.('navigation')
     app.closeAutoResumeOverlay()

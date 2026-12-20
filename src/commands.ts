@@ -611,7 +611,7 @@ export interface TuiCommandRunner {  ctx: Context
    * through the Remote serializer so a skill gesture is delivered identically
    * to a plain prompt.
    */
-  prepareTransportMessage(text: string, requestId: string): Promise<unknown>
+  prepareTransportMessage(text: string, requestId: string, sessionId?: string): Promise<unknown>
   /**
    * The live session's workspace (its header cwd), falling back to the
    * process cwd before any session exists. The editor autocomplete, the
@@ -1955,6 +1955,26 @@ export function registerTuiCommands(
       // `/name args` the wrapper was invoked with) always travel as the
       // original text, and the Host's pre-step loads and injects the body.
       const line = args.trim() === '' ? '/' + name : '/' + name + ' ' + args.trimStart()
+      // A Side-scoped skill failure restores into that Side's own parked draft
+      // slot even if the Side was archived/switched away meanwhile; it must
+      // never write the invocation into the replacement Main editor.
+      const sideAtStart = runner.activeSide?.()
+      const sideTarget = sideAtStart !== undefined && sideAtStart.sideSessionId === scope.sessionId
+        ? sideAtStart
+        : undefined
+      const restoreSkillLine = (): string => {
+        if (sideTarget !== undefined) {
+          const liveApp = runner.app
+          if (liveApp === undefined) return line
+          const merged = mergeDraft(liveApp.getSideDraft(sideTarget.sideSessionId), line)
+          liveApp.setSideDraft(sideTarget.sideSessionId, merged)
+          return merged
+        }
+        const liveApp = app as TuiApp
+        const merged = mergeDraft(liveApp.getDraft(), line)
+        liveApp.setEditorText(merged)
+        return merged
+      }
       // The skill invocation is an AGENT-FACING prompt: build its message
       // through the shared prepared-input pipeline so an image-bearing
       // `/skill [image #1 ...]` line is a real multimodal prompt, exactly
@@ -1990,7 +2010,7 @@ export function registerTuiCommands(
           > => {
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
-            deliveryMessage = await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`)
+            deliveryMessage = await runner.prepareTransportMessage(line, commandId ?? `skill-${name}`, scope.sessionId)
             skillSignal.throwIfAborted()
             if (!runner.isSessionScopeCurrent(scope)) return { kind: 'stale' }
             // Web parity (busyEnter): a skill invocation is an agent-facing
@@ -2016,16 +2036,12 @@ export function registerTuiCommands(
         if (error instanceof SessionArchivedAdmissionError) {
           // SB-3: nothing was written. Restore the exact invocation line and
           // state the archive fact; no retry is scheduled.
-          const liveApp = app as TuiApp
-          const merged = mergeDraft(liveApp.getDraft(), line)
-          liveApp.setEditorText(merged)
+          restoreSkillLine()
           recordCommandDraftDisposition(commandId, 'restored')
           return { kind: 'error', text: sessionArchivedAdmissionNotice(error) }
         }
         if (error instanceof TransitionInProgressError) {
-          const liveApp = app as TuiApp
-          const merged = mergeDraft(liveApp.getDraft(), line)
-          liveApp.setEditorText(merged)
+          const merged = restoreSkillLine()
           recordCommandDraftDisposition(commandId, 'restored')
           return { kind: 'error', text: merged === line
             ? 'a session transition is in progress — try again in a moment'

@@ -2531,6 +2531,18 @@ export function applyRunnerWithRuntime(
       notify: (text, kind) => surface.display.notify(text, kind),
       liveAgent: () => undefined,
       sessionScope,
+      sideScope: {
+        isActive: () => sideSurfaceRef?.isActive() === true,
+        captureLive: () => sideSurfaceRef?.captureLiveScope(),
+        ownsScope: scope => sideSurfaceRef?.ownsScope(scope as LiveSessionScope) === true,
+        isScopeCurrent: scope => sideSurfaceRef?.isScopeCurrent(scope as LiveSessionScope) === true,
+        withScopeWriter: (scope, task) => {
+          if (sideSurfaceRef?.ownsScope(scope as LiveSessionScope) !== true) {
+            return Promise.reject(new SessionScopeSupersededError())
+          }
+          return sideSurfaceRef.withScopeWriter(scope as LiveSessionScope, task)
+        },
+      },
       ownership,
       transition: {
         pending: () => ownership.gate.busy,
@@ -2540,6 +2552,8 @@ export function applyRunnerWithRuntime(
             : sessionRuntime.withNavigation(navigationScope, task),
       },
       prepareTransportMessage: (text: string, requestId: string) => prepareRemotePrompt(undefined, text, requestId),
+      prepareSideTransportMessage: (sideSessionId: string, text: string, requestId: string) =>
+        prepareRemotePrompt(sideSessionId, text, requestId),
       clientCommands: createClientCommandRegistry(parseCommand),
       remoteCommandSource: {
         readCommands: (sessionId, signal) => remoteSources.commandSource.readCommands(sessionId, signal),

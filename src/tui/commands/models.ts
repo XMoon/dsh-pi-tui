@@ -689,6 +689,11 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
         const presentation = native ?? pituiPresetPresentation(app)
         const notify = presentation.notify
         const cardless = invocation.agent === undefined
+        if (runner.activeSide?.() !== undefined) {
+          const text = 'Agent preset switching is unavailable in a side conversation. Use /model to change the side model.'
+          if (cardless) notify(text, 'error')
+          return { kind: 'error', text }
+        }
         if (runner.currentSessionId === undefined) {
           const text = 'Select a workspace or session first (/sessions)'
           if (cardless && !invocation.signal.aborted && !runner.signal.aborted) notify(text, 'error')

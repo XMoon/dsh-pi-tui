@@ -11725,11 +11725,22 @@ export class TuiApp {
   }
 
   private localShellEntryInCurrentWindow(entry: LocalShellEntry): boolean {
-    if (this.viewerMode !== undefined || this.sideMode !== undefined || entry.placement.target === 'deferred-to-latest') return false
+    if (this.viewerMode !== undefined || !this.localShellEntryBelongsToCurrentSubject(entry)
+      || entry.placement.target === 'deferred-to-latest') return false
     if (entry.placement.target === 'beginning') return this.transcriptWindow?.hasOlder !== true
     if (entry.placement.anchor !== undefined && this.messages.includes(entry.placement.anchor)) return true
     return entry.placement.turn !== undefined
       && this.messages.some(message => 'turn' in message && message.turn === entry.placement.turn)
+  }
+
+  /** Side local-shell cards belong only to their exact Side; Main cards carry
+   *  no sideSessionId. The displayed subject alone decides which card set may
+   *  materialize. */
+  private localShellEntryBelongsToCurrentSubject(entry: LocalShellEntry): boolean {
+    const entrySide = entry.placement.sideSessionId
+    return this.sideMode !== undefined
+      ? entrySide === this.sideMode.sideSessionId
+      : entrySide === undefined
   }
 
   /** Whether one per-card override row is MATERIALIZED on the current
@@ -13083,8 +13094,10 @@ export class TuiApp {
 
   /** Interleave Client-local cards only after canonical Work/Focus projection. */
   private interleaveLocalShellCards(blocks: TranscriptRenderBlock[]): void {
-    if (this.viewerMode !== undefined || this.sideMode !== undefined) return
-    const entries = [...this.localMessages].sort((left, right) => left.acceptedOrder - right.acceptedOrder)
+    if (this.viewerMode !== undefined) return
+    const entries = this.localMessages
+      .filter(entry => this.localShellEntryBelongsToCurrentSubject(entry))
+      .sort((left, right) => left.acceptedOrder - right.acceptedOrder)
     const latestSource = (): TranscriptMessage | undefined => {
       for (let index = this.messages.length - 1; index >= 0; index -= 1) {
         const candidate = this.messages[index]!
@@ -13128,6 +13141,7 @@ export class TuiApp {
           anchor,
           turn: anchor !== undefined && 'turn' in anchor ? anchor.turn : undefined,
           target: anchor === undefined ? 'beginning' : 'anchored',
+          ...(entry.placement.sideSessionId === undefined ? {} : { sideSessionId: entry.placement.sideSessionId }),
         }
       }
 

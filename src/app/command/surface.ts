@@ -33,7 +33,7 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { normalizeSkillInvocation } from '../../domain/command/policy.ts'
 import type { SurfaceCatalogSnapshot, SurfaceCommandSummary } from '../../domain/catalog/surface.ts'
 import type { SkillCatalogCapability } from '../../runtime/catalog-port.ts'
-import type { SessionScopeAuthority } from '../session/scope.ts'
+import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope, type SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionRuntime as ApplicationSessionRuntime } from '../session/runtime.ts'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshOutcome, type CatalogRefreshRequest, type CatalogRefreshSource } from './catalog-refresh.ts'
 import { registerTuiCommands, type ClientReloadCommandResult, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
@@ -48,7 +48,6 @@ import type { DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.t
 import { copyToClipboard } from '../../client/clipboard/copy.ts'
 import type { DisplayState } from '../../domain/display/preset.ts'
 import type { ModelSelectionValue } from '../../domain/session/model-selection.ts'
-import type { SessionScope } from '../session/scope.ts'
 import type { TuiApp } from '../../tui-app.ts'
 import type { CommandRuntime } from './runtime.ts'
 import type { ModelSelectionOwner, SelectionRef } from './model-selection.ts'
@@ -169,6 +168,19 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly liveAgent: () => ExactAgent | undefined
   /** The session scope authority (the ONLY currentness source). */
   readonly sessionScope: SessionScopeAuthority
+  /**
+   * The active fullscreen side-conversation scope authority. When supplied,
+   * every command-level scope capture and writer admission resolves to that
+   * exact mounted Side while it is displayed; a main scope is stale for the
+   * whole Side lifetime. Absent in compositions without Side Chat.
+   */
+  readonly sideScope?: {
+    readonly isActive: () => boolean
+    readonly captureLive: () => LiveSessionScope | undefined
+    readonly ownsScope: (scope: SessionScope) => boolean
+    readonly isScopeCurrent: (scope: SessionScope) => boolean
+    readonly withScopeWriter: <T>(scope: SessionScope, task: () => Promise<T> | T) => Promise<T>
+  }
   /** The ownership core (generation fence + session id). */
   readonly ownership: {
     readonly generation: () => number
@@ -213,6 +225,9 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   }
   /** The TRANSPORT-AWARE prepared-prompt builder. */
   readonly prepareTransportMessage: (text: string, requestId: string) => Promise<unknown>
+  /** The Side-targeted prepared-prompt builder (attachments/conversation
+   *  target pinned to the active Side Session). */
+  readonly prepareSideTransportMessage?: (sideSessionId: string, text: string, requestId: string) => Promise<unknown>
   /** The semantic catalog capability (live skills read + invalidation stream). */
   readonly catalog: CommandCatalogCapability
   /** Map one exact Agent onto the semantic catalog port's agent field. The
@@ -612,6 +627,21 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     if (runnerFacade === undefined) throw new Error('the command runner is not built')
     return runnerFacade
   }
+  const sideScope = deps.sideScope
+  // The command layer's ONE scope authority: while a Side is displayed, its
+  // mounted lifetime scope is the only current owner and every main capture is
+  // stale. The main authority remains unchanged whenever no Side is active.
+  const commandScope: SessionScopeAuthority = sideScope === undefined
+    ? deps.sessionScope
+    : {
+        capture: () => sideScope.captureLive() ?? deps.sessionScope.capture(),
+        captureLive: () => sideScope.captureLive() ?? deps.sessionScope.captureLive(),
+        isCurrent: (scope) => {
+          if (sideScope.ownsScope(scope)) return sideScope.isScopeCurrent(scope)
+          if (sideScope.isActive()) return false
+          return deps.sessionScope.isCurrent(scope)
+        },
+      }
   // M2: the plugin keybinding-sync unsubscribe slot is A4-5 surface-owned
   // (`surface.bindPluginKeybinds` / `surface.dispose`); the runner no longer
   // holds it.
@@ -1325,10 +1355,14 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
    *  reads it needs stay in the composition root (`deps.direct`). */
   const attachRuntime = (): void => {
     const runtime = bindCommandRuntime({
-      scope: deps.sessionScope,
+      scope: commandScope,
       session: {
         ensureSession: () => deps.session.ensureSession(),
-        withWriter: (scope, task) => deps.session.withWriter(scope, task),
+        withWriter: (scope, task) => {
+          if (sideScope?.ownsScope(scope) === true) return sideScope.withScopeWriter(scope, task)
+          if (sideScope?.isActive() === true) return Promise.reject(new SessionScopeSupersededError())
+          return deps.session.withWriter(scope, task)
+        },
       },
       skills: deps.catalog.skills,
       policy: deps.policy,
@@ -1380,6 +1414,19 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // skill execution, stats/read, catalog refresh, prompt admission and the
       // writer exposure) — the runner delegates these members to it.
       ...runtime,
+      // A Side is already a live Session with its own mounted scope: never run
+      // the main lazy-first-session activation for a Side-scoped command. A
+      // composition without Side keeps its supplied runtime implementation.
+      ...(sideScope === undefined ? {} : {
+        requireLiveSessionScope: async () => {
+          const side = sideScope.captureLive()
+          if (side !== undefined) return side
+          await deps.session.ensureSession()
+          const scope = commandScope.captureLive()
+          if (scope === undefined) throw new Error('session could not be created')
+          return scope
+        },
+      }),
       // Completion-notification preference setters (the /settings panel
       // writes): the controller applies the parsed value immediately and
       // the panel persists the raw string through the config port.
@@ -1499,13 +1546,18 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       insertIntoEditor: (text) => deps.app()?.insertIntoEditor(text),
       // The shared prepared-input pipeline (skills build their message
       // through this — review finding 4).
-      prepareTransportMessage: deps.prepareTransportMessage,
       // PR4 review round: the Remote branch's skill-gesture delivery must use
       // the transport-aware preparation (PreparedPrompt), exactly like an
-      // ordinary prompt; absent on Direct.
-      ...(deps.prepareTransportMessage === undefined ? {} : {
-        prepareTransportMessage: (text: string, requestId: string) => deps.prepareTransportMessage!(text, requestId),
-      }),
+      // ordinary prompt. A Side-scoped gesture pins the Side conversation id;
+      // every other scope keeps the main preparation path.
+      prepareTransportMessage: (text: string, requestId: string, sessionId?: string) => {
+        const activeSide = deps.activeSide?.()
+        if (sessionId !== undefined && activeSide?.sideSessionId === sessionId
+          && deps.prepareSideTransportMessage !== undefined) {
+          return deps.prepareSideTransportMessage(sessionId, text, requestId)
+        }
+        return deps.prepareTransportMessage(text, requestId)
+      },
       // M5: the extension registries (commands/themes/settings/autocomplete/
       // keybindings), when the extension service is mounted. The /settings
       // and /theme pickers read them; undefined degrades to the host-only
@@ -1527,9 +1579,10 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       /** The launch-time preset id the first Session composes on. */
       get effectivePresetId() { return deps.presets.launch },
       applyPermissionPreset: async (scope, presetId, presetSignal) => {
+        const isSide = sideScope?.ownsScope(scope) === true
         // A stale scope BEFORE the dispatch proves nothing ran: report `refused`
         // with the REAL stale reason.
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
+        if (!commandScope.isCurrent(scope)) return { ownership: 'refused' as const, reason: 'stale' as const }
         // SB-3: an archived/unprovable Session admits NO targeted Host write,
         // even though this bypasses the ordinary writer barrier. Preserve the
         // real archive view: a proven archive and an unprovable state are
@@ -1548,18 +1601,28 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // The official `/permission` command requires a live signal: an
         // explicit per-operation one is preferred, otherwise this command
         // surface's own lifetime signal applies (never an orphan controller).
-        const outcome = await deps.backend.config.permissions.applyPermissionPreset(
-          scope.sessionId,
-          presetId,
-          presetSignal ?? deps.signal,
-        )
+        let outcome
+        try {
+          const dispatch = () => deps.backend.config.permissions.applyPermissionPreset(
+            scope.sessionId,
+            presetId,
+            presetSignal ?? deps.signal,
+          )
+          outcome = isSide ? await sideScope!.withScopeWriter(scope, dispatch) : await dispatch()
+        } catch (error) {
+          if (error instanceof SessionScopeSupersededError) {
+            return { ownership: 'refused' as const, reason: 'stale' as const }
+          }
+          throw error
+        }
         // The operation WAS dispatched. Losing the surface after the fact must NOT
         // erase what the port settled (`src/runtime/write-outcome.ts`: ownership and
         // settlement are independent axes) — the caller may not claim "not applied".
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome }
+        if (!commandScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome }
         return { ownership: 'current' as const, outcome }
       },
       setSessionApprovalPolicy: async (scope, value, signal) => {
+        const isSide = sideScope?.ownsScope(scope) === true
         // M6-1 F8: the transport-neutral exact-Session approval write. A stale
         // scope BEFORE the dispatch proves nothing ran (`superseded`); a
         // dispatched write keeps whatever the port settled even when the
@@ -1567,7 +1630,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         // `src/runtime/write-outcome.ts`. No Direct-Agent prerequisite: the
         // Remote session reaches the SAME semantic through
         // `piTuiSessionPolicy/setApproval`.
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome: undefined }
+        if (!commandScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome: undefined }
         // SB-3: the same bypass admission as the permission preset, AFTER the
         // original scope check. The real archive view is preserved: a proven
         // archive and an unprovable state are distinct refusals.
@@ -1581,12 +1644,21 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
             },
           }
         }
-        const outcome = await deps.backend.sessionPolicy.setApproval(
-          scope.sessionId,
-          value,
-          signal ?? deps.signal,
-        )
-        if (!deps.sessionScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome }
+        let outcome
+        try {
+          const dispatch = () => deps.backend.sessionPolicy.setApproval(
+            scope.sessionId,
+            value,
+            signal ?? deps.signal,
+          )
+          outcome = isSide ? await sideScope!.withScopeWriter(scope, dispatch) : await dispatch()
+        } catch (error) {
+          if (error instanceof SessionScopeSupersededError) {
+            return { ownership: 'superseded' as const, outcome: undefined }
+          }
+          throw error
+        }
+        if (!commandScope.isCurrent(scope)) return { ownership: 'superseded' as const, outcome }
         return { ownership: 'current' as const, outcome }
       },
       switchSession: (sessionId, expectedScope) => deps.session.switchSession(sessionId, expectedScope),

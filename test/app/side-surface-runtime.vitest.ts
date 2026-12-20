@@ -97,6 +97,7 @@ function fakeApp(): FakeApp {
 interface FixtureOptions {
   readonly available?: boolean
   readonly fork?: (parentSessionId: string) => Promise<SidechatForkOutcome>
+  readonly waitUntilListed?: (childSessionId: string) => Promise<'listed' | 'cancelled' | 'disconnected'>
   readonly list?: SideConversationsSnapshot
   readonly initialEvents?: Event[]
   readonly rowFor?: (sessionId: string) => { origin?: 'subagent' | 'side' | 'rewind'; running: boolean } | undefined
@@ -114,6 +115,7 @@ function makeFixture(options: FixtureOptions = {}) {
     notifications: [] as Array<{ text: string; kind?: 'info' | 'error' }>,
     forks: [] as string[],
     archives: [] as string[],
+    cancels: [] as string[],
     prompts: [] as Array<{ sessionId: string; text: unknown; mode: string }>,
     clipboard: [] as string[],
     exitView: 0,
@@ -203,6 +205,7 @@ function makeFixture(options: FixtureOptions = {}) {
       return { kind: 'forked', sessionId: id }
     },
     waitUntilListed: async (childSessionId) => {
+      if (options.waitUntilListed !== undefined) return options.waitUntilListed(childSessionId)
       if (!effects.sideRows.has(childSessionId)) effects.sideRows.set(childSessionId, { origin: 'side', running: false })
       if (!effects.archiveStates.has(childSessionId)) effects.archiveStates.set(childSessionId, 'current')
       effects.sideRows.set(childSessionId, effects.sideRows.get(childSessionId)!)
@@ -248,7 +251,7 @@ function makeFixture(options: FixtureOptions = {}) {
         return promptOutcome
       },
       updateQueue: async () => ({ kind: 'committed', value: undefined }),
-      cancel: async () => cancelOutcome,
+      cancel: async (sessionId) => { effects.cancels.push(sessionId); return cancelOutcome },
       rename: async () => ({ kind: 'committed', value: { title: '' } }),
       refreshTitle: async () => ({ kind: 'ok', title: undefined }),
     },
@@ -331,16 +334,22 @@ async function openSide(fixture: ReturnType<typeof makeFixture>, prompt?: string
 
 test('side controller: forks, mounts, sends the first prompt, and restores failed/indeterminate prompts', async () => {
   const fixture = makeFixture()
+  let subjectChanges = 0
+  fixture.controller.subscribeSubjectChange(() => { subjectChanges += 1 })
   const ref = await openSide(fixture, 'first message')
   assert.equal(fixture.effects.forks.length, 1)
   assert.equal(fixture.effects.prompts[0]?.sessionId, ref.sideSessionId)
   assert.equal(fixture.effects.prompts[0]?.mode, 'queue')
   assert.equal(fixture.app.sideMode?.sideSessionId, ref.sideSessionId)
   assert.equal((fixture.controller.read()?.folder.messages().length ?? 0) > 0, true)
+  assert.equal(subjectChanges, 1, 'mount publishes the subject change for interaction/exit waiters')
+  assert.equal(fixture.effects.withdrawals, 1, 'mount withdraws the replaced Main presentation first')
   assert.equal((await fixture.controller.openNewSide()).kind, 'error')
   assert.equal(fixture.effects.forks.length, 1)
 
   fixture.controller.exitToMain()
+  assert.equal(subjectChanges, 2, 'exit publishes the subject change')
+  assert.equal(fixture.effects.withdrawals, 2, 'exit withdraws the Side presentation')
   assert.equal(fixture.app.sideMode, undefined)
   assert.equal(fixture.app.visible, 'main draft')
   assert.equal(fixture.controller.isActive(), false)
@@ -386,10 +395,15 @@ test('side controller: unavailable plugin, fork refusals, and workspace-attach w
 test('side controller: toggle, draft restore, quote, and archive cleanup', async () => {
   const fixture = makeFixture({
     initialEvents: durableTurn('Here is the answer\n\n```action-card\n{"x":1}\n```\n'),
+    archiveUnused: async () => ({ kind: 'kept' }),
   })
   const noSide = await fixture.controller.toggle()
   assert.equal(noSide.kind, 'info')
   assert.equal(fixture.effects.forks.length, 0, 'Alt+S without an active side must not fork')
+  const viewerFixture = makeFixture()
+  viewerFixture.effects.viewerViewing = true
+  assert.equal((await viewerFixture.controller.toggle()).kind, 'info')
+  assert.equal(viewerFixture.effects.exitView, 1, 'Alt+S leaves Subagent Viewer before main Side rule')
 
   const ref = await openSide(fixture)
   fixture.app.visible = 'side draft text'
@@ -398,8 +412,13 @@ test('side controller: toggle, draft restore, quote, and archive cleanup', async
   assert.equal(fixture.app.visible, 'main draft')
   assert.equal(fixture.app.getSideDraft(ref.sideSessionId), 'side draft text')
   assert.ok(fixture.effects.archives.includes(ref.sideSessionId))
+  const reentered = await fixture.controller.toggle()
+  assert.equal(reentered.kind, 'success', 'the remembered Side re-enters without a new fork')
+  assert.equal(fixture.effects.forks.length, 1, 'remembered re-entry never forks')
+  assert.equal(fixture.controller.read()?.id, ref.sideSessionId)
+  fixture.controller.exitToMain()
 
-  // Re-enter the remembered side (no new fork), then quote the completed reply.
+  // Quote the completed reply through the real controller.
   const second = makeFixture({ initialEvents: durableTurn('Quoted reply\nmore') })
   await openSide(second)
   const quoted = await second.controller.quoteSideToMain()
@@ -426,6 +445,8 @@ test('side controller: toggle, draft restore, quote, and archive cleanup', async
 test('side controller: external archive auto-exits, live event fold and side stop idle proof', async () => {
   const fixture = makeFixture({ initialEvents: durableTurn('initial') })
   await openSide(fixture)
+  assert.deepEqual(await fixture.controller.interrupt(), { kind: 'committed', value: undefined })
+  assert.deepEqual(fixture.effects.cancels, ['side-1'])
   const sinks = fixture.liveSinks()
   assert.ok(sinks !== undefined)
   const before = fixture.effects.refreshes
@@ -479,6 +500,70 @@ test('side controller: cleanup is memoized, bounded, and runs archiveUnused conc
   assert.ok(sawSignal?.aborted === true, 'the 1500ms cleanup budget aborts the archive call')
   assert.ok(Date.now() - start <= 2500, 'cleanup is bounded')
   assert.ok(started.includes('side-1'))
+})
+
+test('side controller: a fork resolving after teardown or dispose is still tracked and archived', async () => {
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for abandoned Side archive')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  let resolveTeardownFork!: (outcome: SidechatForkOutcome) => void
+  const teardownFixture = makeFixture({
+    fork: () => new Promise<SidechatForkOutcome>(resolve => { resolveTeardownFork = resolve }),
+  })
+  teardownFixture.markRow('side-abandoned-teardown', { origin: 'side', running: false })
+  teardownFixture.markArchive('side-abandoned-teardown', 'current')
+  const opening = teardownFixture.controller.openNewSide()
+  assert.equal(teardownFixture.effects.forks.length, 1)
+  teardownFixture.controller.teardownForSessionSwap()
+  resolveTeardownFork({ kind: 'forked', sessionId: 'side-abandoned-teardown' })
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  await waitFor(() => teardownFixture.effects.archives.includes('side-abandoned-teardown'))
+  assert.equal(teardownFixture.controller.isActive(), false)
+
+  let resolveDisposeFork!: (outcome: SidechatForkOutcome) => void
+  const disposeFixture = makeFixture({
+    fork: () => new Promise<SidechatForkOutcome>(resolve => { resolveDisposeFork = resolve }),
+  })
+  disposeFixture.markRow('side-abandoned-dispose', { origin: 'side', running: false })
+  disposeFixture.markArchive('side-abandoned-dispose', 'current')
+  const disposing = disposeFixture.controller.openNewSide()
+  assert.equal(disposeFixture.effects.forks.length, 1)
+  disposeFixture.controller.dispose()
+  resolveDisposeFork({ kind: 'forked', sessionId: 'side-abandoned-dispose' })
+  assert.deepEqual(await disposing, { kind: 'cancelled' })
+  await waitFor(() => disposeFixture.effects.archives.includes('side-abandoned-dispose'))
+  assert.equal(disposeFixture.controller.isActive(), false)
+})
+
+test('side controller: a fork abandoned by waitUntilListed throw or non-listed is archived', async () => {
+  const waitFor = async (predicate: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for abandoned Side archive')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const throwing = makeFixture({
+    fork: async () => ({ kind: 'forked', sessionId: 'side-wait-throw' }),
+    waitUntilListed: async () => { throw new Error('list failed') },
+  })
+  throwing.markRow('side-wait-throw', { origin: 'side', running: false })
+  throwing.markArchive('side-wait-throw', 'current')
+  assert.equal((await throwing.controller.openNewSide()).kind, 'error')
+  await waitFor(() => throwing.effects.archives.includes('side-wait-throw'))
+
+  const disconnected = makeFixture({
+    fork: async () => ({ kind: 'forked', sessionId: 'side-wait-disconnected' }),
+    waitUntilListed: async () => 'disconnected',
+  })
+  disconnected.markRow('side-wait-disconnected', { origin: 'side', running: false })
+  disconnected.markArchive('side-wait-disconnected', 'current')
+  assert.equal((await disconnected.controller.openNewSide()).kind, 'error')
+  await waitFor(() => disconnected.effects.archives.includes('side-wait-disconnected'))
 })
 
 test('Remote side view: companion reference, open-error release, live ingress, refold and release order', async () => {

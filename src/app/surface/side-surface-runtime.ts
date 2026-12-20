@@ -431,13 +431,14 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       parentSessionId,
       viewerGeneration: 0,
     })
-    const scope = { sessionId: view.sideSessionId } as unknown as LiveSessionScope
+    const subject = Object.freeze({ session: Object.freeze({ id: view.sideSessionId }) })
+    const scope = { sessionId: view.sideSessionId, subject } as unknown as LiveSessionScope
     const target: ActiveSideState<Event> = {
       ref: initialRef,
       parentScope,
       view,
       scope,
-      subject: Object.freeze({ session: Object.freeze({ id: view.sideSessionId }) }),
+      subject,
       folder,
       window,
       stats,
@@ -650,37 +651,47 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
         : 'The side conversation could not be started.'
       return { kind: 'error', text: message }
     }
+    const childId = outcome.sessionId
+    // The Host already created the Side when fork resolves: track it BEFORE
+    // any cancellation/currentness return so exit cleanup can never lose it.
+    createdSideIds.add(childId)
     if (!openAlive(op) || !isParentCurrent(parentScope, parentSessionId)) {
       finishOpen(op)
+      maybeArchiveUnused(childId)
       return { kind: 'cancelled' }
     }
-    const childId = outcome.sessionId
     const attachWarning = outcome.kind === 'forked-workspace-attach-failed' ? outcome.message : undefined
-    createdSideIds.add(childId)
     activeSideByParent.set(parentSessionId, childId)
     let listed: Awaited<ReturnType<SidechatPort['waitUntilListed']>>
     try {
       listed = await deps.sidechat.waitUntilListed(childId, signal)
     } catch (error) {
       finishOpen(op)
+      maybeArchiveUnused(childId)
       return { kind: 'error', text: `Could not start a side conversation: ${safeErrorMessage(error)}` }
     }
     if (!openAlive(op) || !isParentCurrent(parentScope, parentSessionId)) {
       finishOpen(op)
+      maybeArchiveUnused(childId)
       return { kind: 'cancelled' }
     }
     if (listed !== 'listed') {
       finishOpen(op)
+      maybeArchiveUnused(childId)
       return listed === 'cancelled'
         ? { kind: 'cancelled' }
         : { kind: 'error', text: 'The side conversation could not be listed — check the connection and try again.' }
     }
     if (active !== undefined) {
       finishOpen(op)
+      maybeArchiveUnused(childId)
       return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
     }
     const opened = await openSideView(parentSessionId, childId, parentScope, op)
-    if (opened.kind !== 'success') return opened
+    if (opened.kind !== 'success') {
+      maybeArchiveUnused(childId)
+      return opened
+    }
     if (attachWarning !== undefined && attachWarning !== '') {
       deps.notify(`Side conversation opened, but its workspace could not be attached: ${attachWarning}. You can still continue chatting.`, 'error')
     }
@@ -766,6 +777,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     // Commit the logical intent first: every synchronous callback below sees
     // the side surface already inactive.
     active = undefined
+    mainRunningSince = undefined
     refoldPending = undefined
     deps.surface.withdrawReplacedPresentation()
     deps.surface.app.setSideMode(undefined, { restoreMainDraft: options?.restoreMainDraft !== false })

@@ -15,6 +15,7 @@ import type { SessionStatusProjection } from '../../src/runtime/session-reader-p
 import { renderViewerSubjectBar } from '../../src/tui/presentation/viewer-subject-bar.ts'
 import type { DisplaySubjectPresentation } from '../../src/tui-app.ts'
 import { createExitIntentFacts, type ExitIntentSideSnapshot } from '../../src/app/bootstrap/exit-facts.ts'
+import { createSplitClientInteractionDelivery } from '../../src/app/remote-process/client-interaction-delivery.ts'
 
 function sideStats(): StatsFolder {
   const stats = new StatsFolder()
@@ -353,4 +354,48 @@ test('exit facts union Main and Side running; a stale Side identity retires the 
   sideCurrent = false
   assert.equal(facts.isScopeCurrent(captured.scope, captured.transportToken, captured.side), false,
     'a stale Side scope invalidates the captured exit choice')
+})
+
+test('interaction delivery binds the Side session provider and wakes a held forwarded question on subject change', async () => {
+  let committed = 'main-1'
+  let listener: (() => void) | undefined
+  let questionListener: ((request: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined
+  const delivery = createSplitClientInteractionDelivery({
+    remote: {
+      $on(event: string, handler: never) {
+        if (event === 'user-questions/request') questionListener = handler
+        return () => {}
+      },
+    } as never,
+    sessions: { scopeOf: (owner: unknown) => (owner as { sessionId?: string } | undefined)?.sessionId },
+    generation: { getSnapshot: () => 1 as never, subscribe: () => () => {} },
+    archiveEligibility: () => 'current',
+  })
+  delivery.bindCommittedSession(() => committed, (nextListener) => {
+    listener = nextListener
+    return () => {}
+  })
+  let presented = 0
+  delivery.attachSurface(1, {
+    onQuestion: async () => {
+      presented += 1
+      return { answers: [{ id: 'q1', selected: ['Proceed'] }] }
+    },
+    onApproval: async () => 'cancelled',
+  })
+  const lifetime = new AbortController()
+  const pending = questionListener!.call({ sessionId: 'side-1' }, {
+    sessionId: 'side-1', callId: 'c1', timed: false,
+    questions: [{ id: 'q1', question: 'Proceed?', options: [{ label: 'Proceed' }] }],
+    signal: lifetime.signal,
+  }, async () => ({ answers: [] }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(presented, 0, 'a Side question is held while Main is the committed subject')
+  committed = 'side-1'
+  listener?.()
+  const result = await pending as { answers: readonly unknown[] }
+  assert.equal(presented, 1, 'the Side subject-change wake presents the held question')
+  assert.equal(result.answers.length, 1)
+  lifetime.abort()
+  delivery.dispose()
 })

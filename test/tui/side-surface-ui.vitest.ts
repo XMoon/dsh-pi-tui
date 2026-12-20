@@ -89,6 +89,7 @@ function startSideApp(options: {
   readonly sessionActivity?: () => 'idle' | 'working' | 'unknown'
   readonly onFooterModelOpen?: () => void
   readonly footerModelAvailable?: () => boolean
+  readonly initialSide?: boolean
 } = {}): { vt: VirtualTerminal; app: TuiApp } {
   const vt = new VirtualTerminal(options.width ?? 100, options.height ?? 24)
   const app = new TuiApp(vt, {
@@ -106,8 +107,10 @@ function startSideApp(options: {
   })
   app.start()
   startedApps.add(app)
-  app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
-  commitSideSubject(app)
+  if (options.initialSide !== false) {
+    app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
+    commitSideSubject(app)
+  }
   return { vt, app }
 }
 
@@ -352,4 +355,92 @@ test('Side rejects Ctrl+R history search and Alt+S while an overlay is in front'
   vt.sendInput('\x1bs')
   await vt.waitForRender()
   assert.equal(toggles, 0, 'a frontmost overlay blocks the Side toggle key')
+})
+
+test('Side local shell cards show only in their own Side; Main never sees them and they return on re-entry', async () => {
+  const { vt, app } = startSideApp({ initialSide: false })
+  const mainTranscript = [{ kind: 'assistant', turn: 0, text: 'main answer' } as const]
+  const sideTranscript = [{ kind: 'assistant', turn: 0, text: 'side answer' } as const]
+  app.setTranscript([...mainTranscript])
+  await vt.waitForRender()
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!!main-only', result: 'main-output', status: 'ok',
+  })
+  await vt.waitForRender()
+  assert.ok(rows(vt).join('\n').includes('!!main-only'), 'precondition: the Main card shows in Main')
+
+  app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
+  app.setTranscript([...sideTranscript])
+  await vt.waitForRender()
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!side-only', result: 'side-output', status: 'ok',
+  })
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!!side-excluded', result: 'side-excluded-output', status: 'ok',
+  })
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!side-beginning', result: 'beginning-output', status: 'ok',
+  }, { anchor: undefined, turn: undefined, target: 'beginning', acceptedOrder: 990, sideSessionId: 'side-1' })
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!side-deferred', result: 'deferred-output', status: 'ok',
+  }, { anchor: undefined, turn: undefined, target: 'deferred-to-latest', acceptedOrder: 991, sideSessionId: 'side-1' })
+  await vt.waitForRender()
+  let view = rows(vt).join('\n')
+  assert.ok(view.includes('!side-only') && view.includes('side-output'), 'the Side own card is visible in Side')
+  assert.ok(view.includes('!!side-excluded') && view.includes('side-excluded-output'),
+    'the session-excluded !! card is visible in its Side')
+  assert.ok(view.includes('!side-beginning'), 'a beginning Side card is visible in Side')
+  assert.ok(view.includes('!side-deferred'), 'a deferred Side card is visible in Side')
+  assert.ok(!view.includes('!!main-only') && !view.includes('main-output'),
+    'Main local shell cards never leak into Side')
+
+  app.setSideMode(undefined)
+  app.setTranscript([...mainTranscript])
+  await vt.waitForRender()
+  view = rows(vt).join('\n')
+  assert.ok(view.includes('!!main-only') && view.includes('main-output'), 'the Main card returns on Main')
+  assert.ok(!view.includes('!side-only') && !view.includes('side-output'), 'Side A cards never leak into Main')
+  assert.ok(!view.includes('!side-beginning') && !view.includes('!side-deferred'),
+    `beginning/deferred Side cards also stay out of Main:\n${view}`)
+  assert.ok(!view.includes('!!side-excluded'), 'Side excluded cards also stay out of Main')
+
+  app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
+  app.setTranscript([...sideTranscript])
+  await vt.waitForRender()
+  view = rows(vt).join('\n')
+  assert.ok(view.includes('!side-only') && view.includes('!side-beginning') && view.includes('!side-deferred'),
+    'the Side cards return when the same Side is re-entered')
+
+  app.setSideMode(undefined)
+  app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-2' })
+  app.setTranscript([{ kind: 'assistant', turn: 0, text: 'side B answer' }])
+  await vt.waitForRender()
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: '!side-b-only', result: 'side-b-output', status: 'ok',
+  })
+  await vt.waitForRender()
+  view = rows(vt).join('\n')
+  assert.ok(view.includes('!side-b-only'), 'the second Side shows its own card')
+  assert.ok(!view.includes('!side-only') && !view.includes('!side-beginning') && !view.includes('!side-deferred'),
+    'Side A cards never leak into Side B')
+})
+
+test('a running Side local shell keeps the idle Side busy for Escape cancel', async () => {
+  let cancels = 0
+  const { vt, app } = startSideApp({ onCancel: () => { cancels += 1 } })
+  commitSideSubject(app, { activity: 'idle' })
+  app.pushLocalMessage({
+    kind: 'tool', turn: Number.POSITIVE_INFINITY, name: 'shell',
+    args: 'sleep 30', result: '', status: 'running',
+  })
+  await vt.waitForRender()
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(cancels, 1, 'running Side local shell is part of the displayed Side busy state')
 })
