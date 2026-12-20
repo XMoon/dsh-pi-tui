@@ -102,6 +102,18 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
     return parseLiveTerminalPanes(result.stdout) ?? []
   }
 
+  const requireLiveTerminalPanes = async (signal?: AbortSignal): Promise<LiveTerminalPane[]> => {
+    throwIfPaneAborted(signal)
+    const result = await run(['action', 'list-panes', '--json'], signal)
+    throwIfPaneAborted(signal)
+    if (result.timedOut || result.exitCode !== 0) throwCommandFailure(result, 'list-panes')
+    const panes = parseLiveTerminalPanes(result.stdout)
+    if (panes === undefined) {
+      throw new PaneHostError('zellij', 'invalid-output', 'zellij list-panes returned invalid JSON')
+    }
+    return panes
+  }
+
   return {
     id: 'zellij',
     tier: 'multiplexer',
@@ -142,7 +154,7 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
       const title = sanitizePaneTitle(request.title)
       const noFocus = probedSupportsNoFocus && !request.focus
       if (request.replacePaneId !== undefined) {
-        const before = await listAliveTerminalPanes(signal)
+        const before = await requireLiveTerminalPanes(signal)
         const beforeIds = new Set(before.map(pane => pane.paneId))
         const args = [
           'action', 'new-pane',
@@ -160,8 +172,11 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
         if (result.timedOut || result.exitCode !== 0) throwCommandFailure(result, 'new-pane')
         const directId = result.stdout.trim()
         if (/^terminal_\d+$/.test(directId)) return { host: 'zellij', paneId: directId }
-        const after = await listAliveTerminalPanes(signal)
-        const added = after.filter(pane => !beforeIds.has(pane.paneId))
+        const after = await requireLiveTerminalPanes(signal)
+        const added = after.filter(pane =>
+          !beforeIds.has(pane.paneId)
+          && pane.paneId !== request.anchorPaneId
+          && pane.paneId !== request.replacePaneId)
         if (added.length === 1) return { host: 'zellij', paneId: added[0]!.paneId }
         if (added.length > 1 && request.focus) {
           const focused = added.filter(pane => pane.isFocused)

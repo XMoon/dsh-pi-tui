@@ -311,6 +311,76 @@ test('zellij gates versions, propagates focus support and extracts in-place ids 
     '--cwd', '/work/x', '-n', 'JobOutput', '--close-on-exit', '--', 'node', 'job.mjs',
   ])
 
+  for (const [label, listResult, expectedCode] of [
+    ['nonzero before snapshot', fail(1, 'list failed'), 'command-failed'],
+    ['invalid before snapshot', ok('not-json'), 'invalid-output'],
+  ] as const) {
+    const beforeFailed = scripted(call => call.args[1] === 'new-pane' ? ok('terminal_9\n') : listResult)
+    const beforeFailedAdapter = createZellijPaneHostAdapter({
+      env: { ZELLIJ: '0', ZELLIJ_PANE_ID: '3' },
+      exec: beforeFailed.exec,
+    })
+    await expectHostError(beforeFailedAdapter.split({
+      anchorPaneId: 'terminal_3',
+      direction: 'right',
+      replacePaneId: 'terminal_5',
+      focus: true,
+      argv: ['node', 'job.mjs'],
+    }), 'zellij', expectedCode)
+    assert.equal(beforeFailed.calls.some(call => call.args[1] === 'new-pane'), false,
+      `${label}: destructive new-pane never runs without a before snapshot`)
+  }
+
+  let afterTimeoutCalls = 0
+  const afterTimeout = scripted(call => {
+    if (call.args[1] === 'list-panes') {
+      afterTimeoutCalls += 1
+      return afterTimeoutCalls === 1 ? ok(JSON.stringify(before)) : timed()
+    }
+    if (call.args[1] === 'new-pane') return ok('')
+    return ok()
+  })
+  const afterTimeoutAdapter = createZellijPaneHostAdapter({
+    env: { ZELLIJ: '0', ZELLIJ_PANE_ID: '3' },
+    exec: afterTimeout.exec,
+  })
+  await expectHostError(afterTimeoutAdapter.split({
+    anchorPaneId: 'terminal_3',
+    direction: 'right',
+    replacePaneId: 'terminal_5',
+    focus: true,
+    argv: ['node', 'job.mjs'],
+  }), 'zellij', 'timeout')
+
+  const missingAnchorBefore = [
+    { id: 5, is_plugin: false, exited: false, is_focused: false },
+  ]
+  const anchorSurvivesAfter = [
+    { id: 3, is_plugin: false, exited: false, is_focused: true },
+    { id: 9, is_plugin: false, exited: false, is_focused: false },
+    { id: 9, is_plugin: true, exited: false, is_focused: true },
+  ]
+  let anchorDiffCalls = 0
+  const anchorDiff = scripted(call => {
+    if (call.args[1] === 'list-panes') {
+      anchorDiffCalls += 1
+      return ok(JSON.stringify(anchorDiffCalls === 1 ? missingAnchorBefore : anchorSurvivesAfter))
+    }
+    if (call.args[1] === 'new-pane') return ok('')
+    return ok()
+  })
+  const anchorDiffAdapter = createZellijPaneHostAdapter({
+    env: { ZELLIJ: '0', ZELLIJ_PANE_ID: '3' },
+    exec: anchorDiff.exec,
+  })
+  assert.deepEqual(await anchorDiffAdapter.split({
+    anchorPaneId: 'terminal_3',
+    direction: 'right',
+    replacePaneId: 'terminal_5',
+    focus: true,
+    argv: ['node', 'job.mjs'],
+  }), { host: 'zellij', paneId: 'terminal_9' })
+
   const plain = scripted(call => call.args[1] === 'new-pane' ? ok('terminal_12\n') : ok(JSON.stringify(before)))
   const plainAdapter = createZellijPaneHostAdapter({ env: { ZELLIJ: '0', ZELLIJ_PANE_ID: '3' }, exec: plain.exec })
   const handle = await plainAdapter.split({

@@ -26,6 +26,7 @@ import type {
 import {
   parseCompanionSettings,
   type CompanionHostSetting,
+  type CompanionSettings,
 } from './settings.ts'
 
 export interface CompanionPaneControllerOptions {
@@ -67,6 +68,8 @@ type PaneFallbackReason = 'mode-fullscreen' | 'narrow' | 'no-host' | 'split-fail
 type PanePhaseOutcome =
   | { readonly result: CompanionOpenResult }
   | { readonly fallback: PaneFallbackReason }
+
+const MAX_COMPANION_PROBE_RETRIES = 3
 
 export function createCompanionPaneController(
   options: CompanionPaneControllerOptions,
@@ -189,23 +192,52 @@ export function createCompanionPaneController(
         if (disposed || lifecycleAbort.signal.aborted) {
           throw cancellationError('companion pane controller disposed')
         }
-        const liveSettings = parseCompanionSettings(tuiSettings?.get())
-        if (liveSettings.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
-        if (liveSettings.openMode === 'auto' && columns() < liveSettings.minColumns) {
-          return { fallback: 'narrow' }
-        }
+        let liveSettings = parseCompanionSettings(tuiSettings?.get())
         let resolved: ResolvedPaneHost | undefined
         try {
-          resolved = await ensureProbed(liveSettings.host)
-          if (disposed || lifecycleAbort.signal.aborted) {
-            throw cancellationError('companion pane controller disposed')
-          }
-          if (resolved === undefined) {
-            if (liveSettings.openMode === 'split') {
-              notify?.('No supported companion pane host available — opening fullscreen.', 'info')
+          const probe = await (async (): Promise<
+            | { readonly settings: CompanionSettings; readonly resolved: ResolvedPaneHost }
+            | { readonly fallback: PaneFallbackReason }
+          > => {
+            for (let attempt = 0; ; attempt += 1) {
+              if (disposed || lifecycleAbort.signal.aborted) {
+                throw cancellationError('companion pane controller disposed')
+              }
+              const settings = parseCompanionSettings(tuiSettings?.get())
+              if (settings.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
+              if (settings.openMode === 'auto' && columns() < settings.minColumns) {
+                return { fallback: 'narrow' }
+              }
+              const hostSetting = settings.host
+              const probePromise = ensureProbed(hostSetting)
+              const probeEpochAtRequest = probeEpoch
+              let attemptResolved = await probePromise
+              if (disposed || lifecycleAbort.signal.aborted) {
+                throw cancellationError('companion pane controller disposed')
+              }
+              const latest = parseCompanionSettings(tuiSettings?.get())
+              if (latest.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
+              if (latest.openMode === 'auto' && columns() < latest.minColumns) {
+                return { fallback: 'narrow' }
+              }
+              const hostChanged = latest.host !== hostSetting
+              const probeSuperseded = probeEpoch !== probeEpochAtRequest
+                || probedHostSetting !== hostSetting
+                || inFlightProbe !== undefined
+              if ((hostChanged || probeSuperseded) && attempt < MAX_COMPANION_PROBE_RETRIES) continue
+              if (hostChanged || probeSuperseded) attemptResolved = undefined
+              if (attemptResolved === undefined) {
+                if (latest.openMode === 'split') {
+                  notify?.('No supported companion pane host available — opening fullscreen.', 'info')
+                }
+                return { fallback: 'no-host' }
+              }
+              return { settings: latest, resolved: attemptResolved }
             }
-            return { fallback: 'no-host' }
-          }
+          })()
+          if ('fallback' in probe) return { fallback: probe.fallback }
+          liveSettings = probe.settings
+          resolved = probe.resolved
           const adapter = resolved.adapter
 
           for (const [key, entry] of entries) {

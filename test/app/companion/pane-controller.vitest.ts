@@ -268,6 +268,114 @@ test('switching companionHost aborts the old probe and discards its result by ep
   assert.equal(rex.calls.probe.length, 1)
 })
 
+test('changing companionHost while open awaits probing settles on the live host', async () => {
+  const oldGate = deferred<PaneHostProbeResult | undefined>()
+  const wez = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probeResult: probeFor('wezterm', 'terminal'),
+    probe: async () => await oldGate.promise,
+  })
+  const rex = createFakeHost({ id: 'rex', tier: 'terminal', probeResult: probeFor('rex', 'terminal') })
+  const harness = createHarness({
+    hosts: [wez, rex],
+    doc: { companionHost: 'wezterm', companionOpenMode: 'split' },
+  })
+  const openingSpec = makeSpec('job:switch-superseded')
+  const opening = harness.controller.open(openingSpec.spec)
+  await flushUntil(() => wez.calls.probe.length === 1)
+  harness.state.doc = docFor({ companionHost: 'rex', companionOpenMode: 'split' })
+  assert.equal(harness.controller.canSplitRight(), false)
+  await flushUntil(() => rex.calls.probe.length === 1)
+  oldGate.reject(cancellationError('superseded'))
+  assert.deepEqual(await opening, { kind: 'opened-pane', host: 'rex', paneId: 'rex-p1' })
+  assert.equal(wez.calls.split.length, 0)
+  assert.equal(rex.calls.split.length, 1)
+  assert.equal(openingSpec.fullscreenCalls(), 0)
+  assert.equal(harness.state.notifications.length, 0)
+
+  const staleGate = deferred<PaneHostProbeResult | undefined>()
+  const staleWez = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await staleGate.promise,
+  })
+  const liveRex = createFakeHost({ id: 'rex', tier: 'terminal', probeResult: probeFor('rex', 'terminal') })
+  const staleHarness = createHarness({
+    hosts: [staleWez, liveRex],
+    doc: { companionHost: 'wezterm', companionOpenMode: 'split' },
+  })
+  const staleSpec = makeSpec('job:switch-stale')
+  const staleOpening = staleHarness.controller.open(staleSpec.spec)
+  await flushUntil(() => staleWez.calls.probe.length === 1)
+  staleHarness.state.doc = docFor({ companionHost: 'rex', companionOpenMode: 'split' })
+  staleGate.resolve(probeFor('wezterm', 'terminal'))
+  assert.deepEqual(await staleOpening, { kind: 'opened-pane', host: 'rex', paneId: 'rex-p1' })
+  assert.equal(staleWez.calls.split.length, 0)
+  assert.equal(liveRex.calls.split.length, 1)
+  assert.equal(staleHarness.state.notifications.length, 0)
+
+  const abaGate = deferred<PaneHostProbeResult | undefined>()
+  let wezProbeCount = 0
+  const abaWez = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => {
+      wezProbeCount += 1
+      return wezProbeCount === 1 ? await abaGate.promise : probeFor('wezterm', 'terminal')
+    },
+  })
+  const abaRex = createFakeHost({ id: 'rex', tier: 'terminal', probeResult: probeFor('rex', 'terminal') })
+  const abaHarness = createHarness({
+    hosts: [abaWez, abaRex],
+    doc: { companionHost: 'wezterm', companionOpenMode: 'split' },
+  })
+  const abaSpec = makeSpec('job:switch-aba')
+  const abaOpening = abaHarness.controller.open(abaSpec.spec)
+  await flushUntil(() => wezProbeCount === 1)
+  abaHarness.state.doc = docFor({ companionHost: 'rex', companionOpenMode: 'split' })
+  abaHarness.controller.canSplitRight()
+  await flushUntil(() => abaRex.calls.probe.length === 1)
+  abaHarness.state.doc = docFor({ companionHost: 'wezterm', companionOpenMode: 'split' })
+  abaHarness.controller.canSplitRight()
+  await flushUntil(() => wezProbeCount === 2)
+  abaGate.reject(cancellationError('superseded twice'))
+  assert.deepEqual(await abaOpening, { kind: 'opened-pane', host: 'wezterm', paneId: 'wezterm-p1' })
+  assert.equal(abaRex.calls.split.length, 0)
+  assert.equal(abaHarness.state.notifications.length, 0)
+})
+
+test('mode and width changes while a probe is pending are re-read before splitting', async () => {
+  for (const label of ['fullscreen', 'narrow'] as const) {
+    const gate = deferred<PaneHostProbeResult | undefined>()
+    const host = createFakeHost({
+      id: 'wezterm',
+      tier: 'terminal',
+      probe: async () => await gate.promise,
+    })
+    const harness = createHarness({
+      hosts: [host],
+      doc: { companionOpenMode: 'auto', companionHost: 'wezterm' },
+      columns: 140,
+    })
+    const spec = makeSpec(`job:probe-${label}`)
+    const opening = harness.controller.open(spec.spec)
+    await flushUntil(() => host.calls.probe.length === 1)
+    if (label === 'fullscreen') {
+      harness.state.doc = docFor({ companionOpenMode: 'fullscreen', companionHost: 'wezterm' })
+    } else {
+      harness.state.columns = 100
+    }
+    gate.resolve(probeFor('wezterm', 'terminal'))
+    assert.deepEqual(await opening, {
+      kind: 'opened-fullscreen',
+      reason: label === 'fullscreen' ? 'mode-fullscreen' : 'narrow',
+    })
+    assert.equal(spec.fullscreenCalls(), 1)
+    assert.equal(host.calls.split.length, 0)
+  }
+})
+
 test('mode and width gate split versus fullscreen, and forceFullscreen bypasses probing', async () => {
   const host = createFakeHost({ id: 'wezterm', tier: 'terminal', probeResult: probeFor('wezterm', 'terminal') })
   const harness = createHarness({ hosts: [host], doc: { companionOpenMode: 'auto', companionMinColumns: '120' }, columns: 140 })
