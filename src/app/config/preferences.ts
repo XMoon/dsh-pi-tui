@@ -2,7 +2,7 @@
  * The canonical profile-owned TUI preference row
  * (`@xmoon76/dsh-pi-tui/preferences`).
  *
- * This row owns ONE durable fact set — the 20 live TUI preferences plus the
+ * This row owns ONE durable fact set — the 24 live TUI preferences plus the
  * Host migration marker — and publishes it as the `piTuiPreferences` Cordis
  * service. It is a CONFIG-ONLY carrier: it starts no TUI, Agent, Session,
  * Gateway, timer or watcher. Direct, a Split Host and (through their own

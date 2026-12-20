@@ -21,7 +21,7 @@ import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
 import { DEFAULT_DISPLAY_PRESET } from '../../domain/display/preset.ts'
 
-/** The 20 durable TUI preferences every backend shares. The names are the
+/** The 24 durable TUI preferences every backend shares. The names are the
  * persisted profile keys; the schema defines the defaults, validators
  * and shapes. */
 export const PREFERENCE_FIELDS: Readonly<Record<string, z>> = {
@@ -106,6 +106,14 @@ export const PREFERENCE_FIELDS: Readonly<Record<string, z>> = {
   terminalProgress: z.string().default('9;4+7501').volatile(),
   /** Fullscreen mouse-wheel step ('1' | '2' | '3' | '5' | '8'). */
   wheelScrollLines: z.string().default('1').volatile(),
+  /** Companion pane open policy ('auto' | 'split' | 'fullscreen'). */
+  companionOpenMode: z.string().default('auto').volatile(),
+  /** Companion pane host selection ('auto' or one supported host id). */
+  companionHost: z.string().default('auto').volatile(),
+  /** Minimum columns required for automatic companion split. */
+  companionMinColumns: z.string().default('120').volatile(),
+  /** Initial right-split size percentage for the companion pane. */
+  companionSplitPercent: z.string().default('45').volatile(),
   /** The user keybinding overrides as a whole-value RAW field. The
    * keybindings parser (src/tui/keybindings/config.ts) is the only
    * validation/parsing authority — the keybinding business schema
@@ -113,10 +121,10 @@ export const PREFERENCE_FIELDS: Readonly<Record<string, z>> = {
   keybindings: z.any().volatile(),
 }
 
-/** The 20 persisted preference field names, in schema order. */
+/** The 24 persisted preference field names, in schema order. */
 export const PREFERENCE_FIELD_NAMES: readonly string[] = Object.keys(PREFERENCE_FIELDS)
 
-/** The canonical `pi-tui-preferences` Config: the 20 shared preferences plus
+/** The canonical `pi-tui-preferences` Config: the 24 shared preferences plus
  * the Host-owned migration marker (`legacySettingsMigrationVersion`, default
  * 0, completion value 2). */
 export interface PreferencesConfig {
@@ -139,6 +147,10 @@ export interface PreferencesConfig {
   readonly notificationMethod: Volatile<string>
   readonly terminalProgress: Volatile<string>
   readonly wheelScrollLines: Volatile<string>
+  readonly companionOpenMode: Volatile<string>
+  readonly companionHost: Volatile<string>
+  readonly companionMinColumns: Volatile<string>
+  readonly companionSplitPercent: Volatile<string>
   readonly keybindings: Volatile<unknown>
   /** Internal one-shot Host migration marker: NEVER a product row, never a
    * behavior switch — it only keeps an already-migrated profile from
@@ -155,7 +167,7 @@ export const PreferencesConfig: z<PreferencesConfig> = z.object({
 }) as unknown as z<PreferencesConfig>
 
 /** The published root Config: the resumed session id, the internal test-only
- * status sink, the 20 preferences and the marker. `tui-app` declares it; the
+ * status sink, the 24 preferences and the marker. `tui-app` declares it; the
  * canonical preferences row declares only {@link PreferencesConfig}. */
 export interface Config extends PreferencesConfig {
   /** Resumed session id; a fresh session is created when absent. */

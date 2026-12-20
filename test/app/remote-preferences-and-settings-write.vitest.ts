@@ -33,6 +33,8 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import { mountRemoteRunner, mountedEditor } from '../support/runner-remote-presentation-fixture.ts'
 import { createRemoteApplicationHostFixture, waitFor } from '../support/remote-application-fixture.ts'
+import { createExperimentalRemoteRuntime } from '../support/m3-inprocess/runtime.ts'
+import { mountPreferencesSettingsPlane } from '../support/preferences-plane.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import * as piTuiHostRuntimeOwner from '../../src/app/host/pi-tui-host-runtime-owner.ts'
 import {
@@ -344,4 +346,70 @@ test('RemoteTuiSettingsConfig causally tags pre-dispatch failures and leaves pos
   } finally {
     config.dispose()
   }
+})
+
+test('the four companion preferences write through the real Host settings authority without collateral unsets', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await createRemoteApplicationHostFixture(life, 'remote-companion-prefs', {
+    withoutPreferences: true,
+    withoutHostRuntime: true,
+  })
+  const plane = await mountPreferencesSettingsPlane(host.ctx, join(host.workRoot, 'prefs'), {
+    resetUserDocument: true,
+  })
+  await host.ctx.plugin(piTuiHostRuntimeOwner)
+  const wire = await createExperimentalRemoteRuntime({
+    hostContext: host.ctx,
+    waitForHostPrerequisites: async () => {},
+  })
+  life.defer(() => wire.dispose())
+  const config = new RemoteConfigPort({
+    remote: wire.client.remote,
+    connection: { generation: wire.client.connection.generation },
+  } as never)
+  life.defer(() => config.dispose())
+  await config.describe()
+  assert.equal(config.configReadiness(), 'ready')
+  const settings = config.tuiSettings
+  assert.ok(settings !== undefined, 'the real Remote settings facade is available')
+  assert.equal(settings.get().companionOpenMode, 'auto')
+  assert.equal(settings.get().companionHost, 'auto')
+  assert.equal(settings.get().companionMinColumns, '120')
+  assert.equal(settings.get().companionSplitPercent, '45')
+
+  const descriptor = () => {
+    const row = host.ctx.get('settings')!.describe().find(entry => entry.ns === 'pi-tui-preferences')
+    assert.ok(row !== undefined)
+    return { effective: row.value as Record<string, unknown>, user: row.user as Record<string, unknown> }
+  }
+  for (const [field, value] of [
+    ['companionOpenMode', 'split'],
+    ['companionHost', 'tmux'],
+    ['companionMinColumns', '160'],
+    ['companionSplitPercent', '60'],
+  ] as const) {
+    await settings.replace({ ...settings.get(), [field]: value })
+    assert.equal(descriptor().effective[field], value, `${field} is authoritative on the Host`)
+    assert.equal(descriptor().user[field], value, `${field} is pinned in the USER layer`)
+    assert.equal((settings.get() as unknown as Record<string, unknown>)[field], value,
+      `${field} reads back through the Remote port`)
+  }
+
+  await settings.replace({ ...settings.get(), theme: 'dark' })
+  const after = descriptor()
+  for (const [field, value] of [
+    ['companionOpenMode', 'split'],
+    ['companionHost', 'tmux'],
+    ['companionMinColumns', '160'],
+    ['companionSplitPercent', '60'],
+  ] as const) {
+    assert.equal(after.user[field], value, `an unrelated theme write never unsets ${field}`)
+    assert.equal(after.effective[field], value)
+    assert.equal((settings.get() as unknown as Record<string, unknown>)[field], value)
+  }
+  const persisted = readFileSync(plane.patchPath, 'utf8')
+  assert.match(persisted, /companionOpenMode:\s*split/u)
+  assert.match(persisted, /companionHost:\s*tmux/u)
+  assert.match(persisted, /companionMinColumns:\s*['"]?160['"]?/u)
+  assert.match(persisted, /companionSplitPercent:\s*['"]?60['"]?/u)
 })

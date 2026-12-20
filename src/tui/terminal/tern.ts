@@ -15,15 +15,7 @@ import { pathToFileURL } from 'node:url'
 import type { TerminalProgressState } from '@xmoon76/pi-tui'
 import type { RunPhase } from '../../domain/status/types.ts'
 
-/**
- * Whether the terminal identifies itself as Tern. Matched case-insensitively
- * (`TERM_PROGRAM=tern`); every other program — and an absent one — is false.
- * The ONE Tern identity implementation, shared by the notification method
- * resolver and the terminal-cwd/progress projections.
- */
-export function isTernTerminal(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (env.TERM_PROGRAM ?? '').toLowerCase() === 'tern'
-}
+export { isTernTerminal } from '../../client/tern-identity.ts'
 
 /**
  * The OSC 7 sequence reporting `cwd` as the pane's current directory, or

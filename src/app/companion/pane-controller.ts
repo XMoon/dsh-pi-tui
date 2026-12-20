@@ -1,0 +1,419 @@
+/**
+ * Layer 2 companion-pane orchestration: single-flight host probing,
+ * mode/width gating, per-target in-flight deduplication, ordered pane
+ * placement, readonly-inspector slot replacement, and lock-free fullscreen
+ * fallback. Lifecycle cancellation is kept strictly separate from business
+ * fallback so `dispose()` never notifies or opens fullscreen.
+ *
+ * @module @xmoon76/dsh-pi-tui/app/companion/pane-controller
+ */
+
+import {
+  probePaneHost,
+  type ResolvedPaneHost,
+} from '../../client/companion-pane/registry.ts'
+import type { PaneHandle, PaneHostAdapter } from '../../client/companion-pane/types.ts'
+import type { TuiSettingsConfig } from '../../runtime/config-port.ts'
+import type { Diag } from '../../runtime/process/diagnostics.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { cancellationError, isCancellation, runDetached } from '../../runtime/process/tasks.ts'
+import type {
+  CompanionOpenResult,
+  CompanionOpenRouter,
+  CompanionSlotClass,
+  CompanionTargetSpec,
+} from './open-router.ts'
+import {
+  parseCompanionSettings,
+  type CompanionHostSetting,
+  type CompanionSettings,
+} from './settings.ts'
+
+export interface CompanionPaneControllerOptions {
+  readonly adapters: readonly PaneHostAdapter[]
+  readonly env: NodeJS.ProcessEnv
+  readonly columns: () => number
+  readonly tuiSettings?: TuiSettingsConfig
+  /** Layer 3 (or tests) injects the companion argv; fewer than two entries falls back. */
+  readonly buildArgv: (spec: CompanionTargetSpec) => readonly string[] | undefined
+  readonly diag: Diag
+  readonly notify?: (message: string, level: 'info' | 'warning' | 'error') => void
+}
+
+export interface CompanionPaneController extends CompanionOpenRouter {
+  warmProbe(hostOverride?: CompanionHostSetting): Promise<ResolvedPaneHost | undefined>
+  dispose(): void
+}
+
+interface TrackedPane {
+  readonly targetKey: string
+  readonly slotClass: CompanionSlotClass
+  readonly handle: PaneHandle
+}
+
+interface InFlightProbe {
+  readonly host: CompanionHostSetting
+  readonly epoch: number
+  readonly controller: AbortController
+  readonly promise: Promise<ResolvedPaneHost | undefined>
+}
+
+interface CachedProbe {
+  readonly host: CompanionHostSetting
+  readonly resolved: ResolvedPaneHost | undefined
+}
+
+type PaneFallbackReason = 'mode-fullscreen' | 'narrow' | 'no-host' | 'split-failed'
+
+type PanePhaseOutcome =
+  | { readonly result: CompanionOpenResult }
+  | { readonly fallback: PaneFallbackReason }
+
+const MAX_COMPANION_PROBE_RETRIES = 3
+
+export function createCompanionPaneController(
+  options: CompanionPaneControllerOptions,
+): CompanionPaneController {
+  const { adapters, env, columns, tuiSettings, buildArgv, diag, notify } = options
+
+  let disposed = false
+  const lifecycleAbort = new AbortController()
+  let probedHostSetting: CompanionHostSetting | undefined
+  let probeEpoch = 0
+  let inFlightProbe: InFlightProbe | undefined
+  let cachedProbe: CachedProbe | undefined
+  const entries = new Map<string, TrackedPane>()
+  const inFlightTargets = new Set<string>()
+  let paneChain: Promise<unknown> = Promise.resolve()
+
+  const clearInFlightProbe = (epoch: number): void => {
+    if (inFlightProbe?.epoch === epoch) inFlightProbe = undefined
+  }
+
+  const warmProbe = (hostOverride?: CompanionHostSetting): Promise<ResolvedPaneHost | undefined> => {
+    if (disposed) return Promise.resolve(undefined)
+    const targetHost = hostOverride ?? parseCompanionSettings(tuiSettings?.get()).host
+    if (inFlightProbe !== undefined && inFlightProbe.host === targetHost) {
+      return inFlightProbe.promise
+    }
+    if (inFlightProbe !== undefined) {
+      inFlightProbe.controller.abort()
+      inFlightProbe = undefined
+    }
+    probedHostSetting = targetHost
+    probeEpoch += 1
+    const epoch = probeEpoch
+    if (cachedProbe?.host !== targetHost) cachedProbe = undefined
+
+    const controller = new AbortController()
+    const onLifecycleAbort = (): void => { controller.abort() }
+    if (lifecycleAbort.signal.aborted) controller.abort()
+    else lifecycleAbort.signal.addEventListener('abort', onLifecycleAbort, { once: true })
+
+    const promise = (async (): Promise<ResolvedPaneHost | undefined> => {
+      try {
+        const resolved = await probePaneHost(adapters, env, targetHost, controller.signal)
+        if (disposed || controller.signal.aborted || epoch !== probeEpoch) {
+          if (epoch === probeEpoch) diag.debug('companion pane probe cancelled', { host: targetHost })
+          return undefined
+        }
+        if (epoch === probeEpoch) cachedProbe = { host: targetHost, resolved }
+        return resolved
+      } catch (error) {
+        if (epoch === probeEpoch) {
+          if (isCancellation(error) || controller.signal.aborted) {
+            diag.debug('companion pane probe cancelled', { host: targetHost })
+          } else {
+            diag.warn('companion pane probe failed', {
+              host: targetHost,
+              error: safeErrorMessage(error),
+            })
+          }
+        }
+        return undefined
+      } finally {
+        lifecycleAbort.signal.removeEventListener('abort', onLifecycleAbort)
+        clearInFlightProbe(epoch)
+      }
+    })()
+    inFlightProbe = { host: targetHost, epoch, controller, promise }
+    return promise
+  }
+
+  const ensureProbed = async (host: CompanionHostSetting): Promise<ResolvedPaneHost | undefined> => {
+    if (!disposed && cachedProbe !== undefined && cachedProbe.host === host && inFlightProbe === undefined) {
+      return cachedProbe.resolved
+    }
+    return await warmProbe(host)
+  }
+
+  const canSplitRight = (): boolean => {
+    if (disposed) return false
+    const settings = parseCompanionSettings(tuiSettings?.get())
+    if (settings.openMode === 'fullscreen') return false
+    if (settings.host !== probedHostSetting) {
+      runDetached('companion pane probe', () => warmProbe(settings.host), { diag })
+      return false
+    }
+    if (
+      inFlightProbe !== undefined
+      || cachedProbe?.host !== settings.host
+      || cachedProbe.resolved === undefined
+    ) return false
+    return settings.openMode === 'split'
+      || (settings.openMode === 'auto' && columns() >= settings.minColumns)
+  }
+
+  const open = async (
+    spec: CompanionTargetSpec,
+    openOptions?: { readonly forceFullscreen?: boolean },
+  ): Promise<CompanionOpenResult> => {
+    if (disposed || lifecycleAbort.signal.aborted) {
+      throw cancellationError('companion pane controller disposed')
+    }
+    if (inFlightTargets.has(spec.targetKey)) return { kind: 'deduped-in-flight' }
+    inFlightTargets.add(spec.targetKey)
+    try {
+      const initialSettings = parseCompanionSettings(tuiSettings?.get())
+      if (openOptions?.forceFullscreen === true) {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'forced' }
+      }
+      if (initialSettings.openMode === 'fullscreen') {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'mode-fullscreen' }
+      }
+      if (initialSettings.openMode === 'auto' && columns() < initialSettings.minColumns) {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'narrow' }
+      }
+
+      const panePhase = async (): Promise<PanePhaseOutcome> => {
+        if (disposed || lifecycleAbort.signal.aborted) {
+          throw cancellationError('companion pane controller disposed')
+        }
+        let liveSettings = parseCompanionSettings(tuiSettings?.get())
+        let resolved: ResolvedPaneHost | undefined
+        try {
+          const probe = await (async (): Promise<
+            | { readonly settings: CompanionSettings; readonly resolved: ResolvedPaneHost }
+            | { readonly fallback: PaneFallbackReason }
+          > => {
+            for (let attempt = 0; ; attempt += 1) {
+              if (disposed || lifecycleAbort.signal.aborted) {
+                throw cancellationError('companion pane controller disposed')
+              }
+              const settings = parseCompanionSettings(tuiSettings?.get())
+              if (settings.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
+              if (settings.openMode === 'auto' && columns() < settings.minColumns) {
+                return { fallback: 'narrow' }
+              }
+              const hostSetting = settings.host
+              const probePromise = ensureProbed(hostSetting)
+              const probeEpochAtRequest = probeEpoch
+              let attemptResolved = await probePromise
+              if (disposed || lifecycleAbort.signal.aborted) {
+                throw cancellationError('companion pane controller disposed')
+              }
+              const latest = parseCompanionSettings(tuiSettings?.get())
+              if (latest.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
+              if (latest.openMode === 'auto' && columns() < latest.minColumns) {
+                return { fallback: 'narrow' }
+              }
+              const hostChanged = latest.host !== hostSetting
+              const probeSuperseded = probeEpoch !== probeEpochAtRequest
+                || probedHostSetting !== hostSetting
+                || inFlightProbe !== undefined
+              if ((hostChanged || probeSuperseded) && attempt < MAX_COMPANION_PROBE_RETRIES) continue
+              if (hostChanged || probeSuperseded) attemptResolved = undefined
+              if (attemptResolved === undefined) {
+                if (latest.openMode === 'split') {
+                  notify?.('No supported companion pane host available — opening fullscreen.', 'info')
+                }
+                return { fallback: 'no-host' }
+              }
+              return { settings: latest, resolved: attemptResolved }
+            }
+          })()
+          if ('fallback' in probe) return { fallback: probe.fallback }
+          liveSettings = probe.settings
+          resolved = probe.resolved
+          const adapter = resolved.adapter
+
+          for (const [key, entry] of entries) {
+            if (entry.handle.host !== adapter.id) entries.delete(key)
+          }
+
+          const existing = entries.get(spec.targetKey)
+          if (existing !== undefined) {
+            const alive = await adapter.isAlive(existing.handle, lifecycleAbort.signal)
+            if (disposed || lifecycleAbort.signal.aborted) {
+              throw cancellationError('companion pane controller disposed')
+            }
+            if (alive) {
+              await adapter.focus(existing.handle, lifecycleAbort.signal)
+              if (disposed || lifecycleAbort.signal.aborted) {
+                throw cancellationError('companion pane controller disposed')
+              }
+              return {
+                result: {
+                  kind: 'focused-existing',
+                  host: existing.handle.host,
+                  paneId: existing.handle.paneId,
+                },
+              }
+            }
+            entries.delete(spec.targetKey)
+          }
+
+          const argv = buildArgv(spec)
+          if (argv === undefined || argv.length < 2) {
+            diag.warn('companion pane split skipped: invalid companion argv', {
+              host: adapter.id,
+              targetKey: spec.targetKey,
+            })
+            return { fallback: 'split-failed' }
+          }
+
+          const snapshot = [...entries.entries()]
+          const aliveFlags = await Promise.all(
+            snapshot.map(([, entry]) => adapter.isAlive(entry.handle, lifecycleAbort.signal)),
+          )
+          if (disposed || lifecycleAbort.signal.aborted) {
+            throw cancellationError('companion pane controller disposed')
+          }
+          for (let index = 0; index < snapshot.length; index += 1) {
+            if (aliveFlags[index] !== true) entries.delete(snapshot[index]![0])
+          }
+
+          if (spec.slotClass === 'readonly-inspector') {
+            const existingReadonlyEntry = [...entries.entries()]
+              .find(([, entry]) => entry.slotClass === 'readonly-inspector')
+            if (existingReadonlyEntry !== undefined) {
+              const [oldKey, existingReadonly] = existingReadonlyEntry
+              if (resolved.probe.capabilities.supportsInPlaceReplace) {
+                try {
+                  const handle = await adapter.split({
+                    anchorPaneId: resolved.probe.anchorPaneId,
+                    auxId: resolved.probe.auxId,
+                    direction: 'right',
+                    replacePaneId: existingReadonly.handle.paneId,
+                    cwd: spec.cwd,
+                    title: spec.title,
+                    focus: true,
+                    argv,
+                  }, lifecycleAbort.signal)
+                  if (disposed || lifecycleAbort.signal.aborted) {
+                    throw cancellationError('companion pane controller disposed')
+                  }
+                  entries.delete(oldKey)
+                  entries.set(spec.targetKey, {
+                    targetKey: spec.targetKey,
+                    slotClass: spec.slotClass,
+                    handle,
+                  })
+                  return {
+                    result: { kind: 'opened-pane', host: handle.host, paneId: handle.paneId },
+                  }
+                } catch (error) {
+                  if (disposed || lifecycleAbort.signal.aborted || isCancellation(error)) {
+                    throw isCancellation(error)
+                      ? error
+                      : cancellationError('companion pane controller disposed')
+                  }
+                  entries.delete(oldKey)
+                  throw error
+                }
+              }
+              try {
+                await adapter.close(existingReadonly.handle, lifecycleAbort.signal)
+              } catch (error) {
+                if (disposed || lifecycleAbort.signal.aborted || isCancellation(error)) {
+                  throw isCancellation(error)
+                    ? error
+                    : cancellationError('companion pane controller disposed')
+                }
+                diag.debug('companion pane close failed while replacing readonly pane', {
+                  host: adapter.id,
+                  error: safeErrorMessage(error),
+                })
+              }
+              entries.delete(oldKey)
+            }
+          }
+
+          let anchorPaneId: string
+          let direction: 'right' | 'down'
+          let sizePercent: number | undefined
+          if (entries.size === 0) {
+            anchorPaneId = resolved.probe.anchorPaneId
+            direction = 'right'
+            sizePercent = liveSettings.splitPercent
+          } else if (resolved.probe.capabilities.supportsSplitFromAnchor) {
+            const last = [...entries.values()][entries.size - 1]!
+            anchorPaneId = last.handle.paneId
+            direction = 'down'
+            sizePercent = undefined
+          } else {
+            anchorPaneId = resolved.probe.anchorPaneId
+            direction = 'right'
+            sizePercent = undefined
+          }
+          const handle = await adapter.split({
+            anchorPaneId,
+            auxId: resolved.probe.auxId,
+            direction,
+            sizePercent,
+            cwd: spec.cwd,
+            title: spec.title,
+            focus: true,
+            argv,
+          }, lifecycleAbort.signal)
+          if (disposed || lifecycleAbort.signal.aborted) {
+            throw cancellationError('companion pane controller disposed')
+          }
+          entries.set(spec.targetKey, { targetKey: spec.targetKey, slotClass: spec.slotClass, handle })
+          return {
+            result: { kind: 'opened-pane', host: handle.host, paneId: handle.paneId },
+          }
+        } catch (error) {
+          if (disposed || lifecycleAbort.signal.aborted || isCancellation(error)) {
+            throw isCancellation(error)
+              ? error
+              : cancellationError('companion pane controller disposed')
+          }
+          const host = resolved?.adapter.id ?? liveSettings.host
+          const reason = safeErrorMessage(error)
+          diag.warn('companion pane split failed; falling back to fullscreen', { host, reason })
+          notify?.(`Companion pane split failed (${reason}) — opening fullscreen.`, 'warning')
+          return { fallback: 'split-failed' }
+        }
+      }
+
+      const run = paneChain.then(() => panePhase())
+      paneChain = run.then(() => undefined, () => undefined)
+      const outcome = await run
+      if ('fallback' in outcome) {
+        if (disposed || lifecycleAbort.signal.aborted) {
+          throw cancellationError('companion pane controller disposed')
+        }
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: outcome.fallback }
+      }
+      return outcome.result
+    } finally {
+      inFlightTargets.delete(spec.targetKey)
+    }
+  }
+
+  const dispose = (): void => {
+    disposed = true
+    lifecycleAbort.abort()
+    inFlightProbe?.controller.abort()
+    inFlightProbe = undefined
+    cachedProbe = undefined
+    entries.clear()
+  }
+
+  return { canSplitRight, open, warmProbe, dispose }
+}

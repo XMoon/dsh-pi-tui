@@ -2,7 +2,7 @@
  * The Host-owned migration of the persisted TUI preferences into the
  * canonical `pi-tui-preferences` profile row (M6 PR-A).
  *
- * Sources, in precedence order, for every one of the 20 canonical fields:
+ * Sources, in precedence order, for every one of the 24 canonical fields:
  *
  * 1. the canonical profile USER field, when it is explicitly present;
  * 2. the legacy Direct (`tui-app`) or Split Host
