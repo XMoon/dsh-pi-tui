@@ -95,6 +95,8 @@ interface Harness {
   readonly store: DraftImageStore
   readonly generation: { value: number }
   readonly sessionId: { value: string | undefined }
+  readonly sideId: { value: string | undefined }
+  readonly displayGeneration: { value: number }
   setImageLimits(limits: Parameters<typeof checkImageLimits>[2] | undefined): void
   /** PR2/F2: flip the composer's submission hold for the next committed paste. */
   setComposerHold(active: boolean): void
@@ -116,6 +118,8 @@ function harness(options: {
   const seat: { current: RecordingComposer } = { current: recordingComposer() }
   const generation = { value: 1 }
   const sessionId: { value: string | undefined } = { value: 'session-a' }
+  const sideId: { value: string | undefined } = { value: undefined }
+  const displayGeneration = { value: 0 }
   const started: number[] = []
   const probes: Probe[] = []
   /** PR2/F2: the live submission-ownership fact the paste commit re-reads. */
@@ -132,6 +136,7 @@ function harness(options: {
       composerHoldActive: () => submitHold.active,
     } as unknown as ApplicationEventsDeps['submission'],
     viewer: { read: () => undefined } as unknown as ApplicationEventsDeps['viewer'],
+    sideSurface: { activeSideSessionId: () => sideId.value } as unknown as ApplicationEventsDeps['sideSurface'],
     status: {} as ApplicationEventsDeps['status'],
     settings: {} as ApplicationEventsDeps['settings'],
     rewind: {} as ApplicationEventsDeps['rewind'],
@@ -141,7 +146,7 @@ function harness(options: {
     surface: {
       get composer() { return seat.current },
       app: { getViewerGeneration: () => 0 },
-      display: { getViewerGeneration: () => 0 },
+      display: { getViewerGeneration: () => displayGeneration.value },
       handleTerminalFocus: () => {},
       noteUserInput: () => {},
       openTasksBrowser: () => {},
@@ -197,6 +202,8 @@ function harness(options: {
     store,
     generation,
     sessionId,
+    sideId,
+    displayGeneration,
     composer: seat.current,
     scriptProbe: () => {
       const scripted = probeOf()
@@ -632,4 +639,40 @@ test('a macOS confirmed-image write failure is classified by the REAL reader and
   }], 'the macOS write failure reaches the captured composer exactly once')
   assert.equal(h.store.size(), 0, 'no image draft is staged')
   assert.equal(h.composer.getDraft(), '', 'the editor is untouched')
+})
+
+test('Side Ctrl+V image paste lands while that Side and generation stay current', async () => {
+  const h = harness()
+  h.sideId.value = 'side-1'
+  h.displayGeneration.value = 4
+  const probe = h.scriptProbe()
+  h.paste()
+  await flush()
+  assert.deepEqual(h.started, [0])
+  probe.resolve({ kind: 'image', bytes: Buffer.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2 })
+  await h.drained()
+  assert.equal(h.store.size(), 1)
+  assert.equal(h.composer.inserts.length, 1)
+  assert.equal(h.composer.notices.length, 1)
+  h.dispose()
+})
+
+test('Side Ctrl+V paste is dropped when the Side id or display generation changes before commit', async () => {
+  for (const move of ['side-id', 'display-generation'] as const) {
+    const h = harness()
+    h.sideId.value = 'side-1'
+    h.displayGeneration.value = 4
+    const probe = h.scriptProbe()
+    h.paste()
+    await flush()
+    assert.deepEqual(h.started, [0], `${move}: the probe started for the original Side`)
+    if (move === 'side-id') h.sideId.value = 'side-2'
+    else h.displayGeneration.value = 5
+    probe.resolve({ kind: 'image', bytes: Buffer.from([1, 2, 3]), mediaType: 'image/png', width: 2, height: 2 })
+    await h.drained()
+    assert.equal(h.store.size(), 0, `${move}: no image draft for the stale paste`)
+    assert.deepEqual(h.composer.inserts, [], `${move}: no placeholder written`)
+    assert.deepEqual(h.composer.notices, [], `${move}: no stale success notice`)
+    h.dispose()
+  }
 })

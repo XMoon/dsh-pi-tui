@@ -19231,6 +19231,9 @@ export class TuiApp {
    * @param mode - the viewer target; `undefined` leaves the viewer.
    */
   setViewerMode(mode: SubagentViewerTarget | undefined): void {
+    if (mode !== undefined && this.sideMode !== undefined) {
+      throw new Error('the side conversation and subagent viewer are mutually exclusive')
+    }
     this.invalidateDraftPreviewCaches()
     // Viewer entry, exit, and child switches are focus/session transitions;
     // an armed parent exit confirmation must not survive them.
@@ -19338,6 +19341,9 @@ export class TuiApp {
     mode: SideSurfaceTarget | undefined,
     options?: { readonly restoreMainDraft?: boolean },
   ): void {
+    if (mode !== undefined && this.viewerMode !== undefined) {
+      throw new Error('the side conversation and subagent viewer are mutually exclusive')
+    }
     this.invalidateDraftPreviewCaches()
     this.clearExitConfirmation()
     this.keybindings.cancelLeader()

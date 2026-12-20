@@ -208,6 +208,19 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
     'the port contract REQUIRES the expected lifetime')
 })
 
+test('the permissionCycle authority binds the active Side scope, transport token, and Side writer', () => {
+  const cycle = span('permissionCycle: {', 'generation: () => ownership.generation()', bootstrapSource)
+  assert.ok(cycle.includes('sideSurfaceRef?.captureLiveScope() ?? sessionScope.captureLive()'),
+    'Shift+Tab captures the mounted Side scope before the main scope')
+  assert.ok(cycle.includes('sideSurfaceRef?.ownsScope(scope) === true')
+    && cycle.includes('sideSurfaceRef.isScopeCurrent(scope)'),
+  'the Side scope currentness route is side-aware')
+  assert.ok(cycle.includes("kind: 'side'") && cycle.includes('side.sideSessionId'),
+    'the transport token is bound to the exact Side identity')
+  assert.ok(cycle.includes('sideSurfaceRef!.withSideWriter(side, () =>'),
+    'a Side permission apply runs through the Side writer fence')
+})
+
 /**
  * M3-6 PR3: the child live-ingress disposer is fault-injected through the REAL
  * owner. The retained child binding must still be released exactly once, the

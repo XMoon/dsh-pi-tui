@@ -90,6 +90,7 @@ function startSideApp(options: {
   readonly onFooterModelOpen?: () => void
   readonly footerModelAvailable?: () => boolean
   readonly initialSide?: boolean
+  readonly onSteer?: (text: string) => void
 } = {}): { vt: VirtualTerminal; app: TuiApp } {
   const vt = new VirtualTerminal(options.width ?? 100, options.height ?? 24)
   const app = new TuiApp(vt, {
@@ -99,6 +100,7 @@ function startSideApp(options: {
     ...(options.onRewind === undefined ? {} : { onRewind: options.onRewind }),
     ...(options.onViewerBack === undefined ? {} : { onViewerBack: options.onViewerBack }),
     ...(options.onSideToggle === undefined ? {} : { onSideToggle: options.onSideToggle }),
+    ...(options.onSteer === undefined ? {} : { onSteer: options.onSteer }),
     ...(options.sessionActivity === undefined ? {} : { sessionActivity: options.sessionActivity }),
   }, {
     historySearchRead: {},
@@ -443,4 +445,47 @@ test('a running Side local shell keeps the idle Side busy for Escape cancel', as
   vt.sendInput('\x1b')
   await vt.waitForRender()
   assert.equal(cancels, 1, 'running Side local shell is part of the displayed Side busy state')
+})
+
+test('Side and Subagent Viewer are strictly mutually exclusive; Side allows parent Steer when busy', async () => {
+  const steered: string[] = []
+  const { vt, app } = startSideApp({ onSteer: text => { steered.push(text) } })
+  commitSideSubject(app, { activity: 'running' })
+  app.setEditorText('steer this side')
+  await vt.waitForRender()
+  vt.sendInput('\x13')
+  await vt.waitForRender()
+  assert.deepEqual(steered, ['steer this side'], 'Ctrl+S is live in a Side instead of being viewer-blocked')
+  assert.throws(() => {
+    app.setViewerMode({ parentSessionId: 'main-1', childSessionId: 'child-1', label: 'child', mode: 'one-shot', activity: 'inactive' })
+  }, /mutually exclusive/)
+  app.setSideMode(undefined)
+  app.setViewerMode({ parentSessionId: 'main-1', childSessionId: 'child-1', label: 'child', mode: 'one-shot', activity: 'inactive' })
+  assert.throws(() => {
+    app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
+  }, /mutually exclusive/)
+  app.setViewerMode(undefined)
+})
+
+test('an active Question modal blocks the Side back glyph and Alt+S', async () => {
+  let backs = 0
+  let toggles = 0
+  const { vt, app } = startSideApp({
+    onViewerBack: () => { backs += 1 },
+    onSideToggle: () => { toggles += 1 },
+  })
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'yes' }, { label: 'no' }] }]).catch(() => {})
+  await vt.waitForRender()
+  const view = rows(vt)
+  const barRow = view.findIndex(row => row.includes('‹ back'))
+  assert.ok(barRow >= 0, `the Side bar stays visible under the Question:\n${view.join('\n')}`)
+  vt.sendInput(`\x1b[<0;1;${barRow + 1}M`)
+  vt.sendInput(`\x1b[<0;1;${barRow + 1}m`)
+  await vt.waitForRender()
+  assert.equal(backs, 0, 'back glyph click is inert during the Question modal')
+  vt.sendInput('\x1bs')
+  await vt.waitForRender()
+  assert.equal(toggles, 0, 'Alt+S is inert during the Question modal')
 })

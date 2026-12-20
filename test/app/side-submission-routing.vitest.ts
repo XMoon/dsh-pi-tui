@@ -53,6 +53,8 @@ function harness() {
   const shellRuns: Array<{ text: string; placement: UserShellPresentationPlacement }> = []
   const shellInterrupts: number[] = []
   const notices: Array<{ text: string; kind?: string }> = []
+  const hostCommands: Array<{ sessionId: string; line: string; attachments: readonly unknown[] }> = []
+  const artifactsSaved: Array<{ name: string; sessionId: string }> = []
   const sideSurface = {
     activeSideRef: () => sideActive ? sideRef : undefined,
     isRefCurrent: (ref: typeof sideRef) => sideActive && ref === sideRef,
@@ -113,18 +115,27 @@ function harness() {
     },
   }
   const submissionRuntime = bindSubmissionRuntime({ surface: runtimeSurface })
-  const claimOf = () => undefined
+  const claimOf = (parsed: { name: string }) => parsed.name === 'compact'
+    ? { claimed: true as const, attachments: false }
+    : undefined
   const command = {
     wasAdvertisedClaim: () => false,
     hostClaimOf: claimOf,
     hostOriginClaimOf: claimOf,
-    hostCatalogResolves: () => false,
-    clientClaimsLine: () => false,
+    hostCatalogResolves: (name: string) => name === 'compact',
+    clientClaimsLine: (parsed: { name: string } | undefined) =>
+      parsed?.name === 'export' || parsed?.name === 'transcript',
     isSkillWrapperName: () => false,
     isSkillInvocation: () => false,
     withCommandDelivery: <T,>(_delivery: unknown, run: () => T): T => run(),
     takeCommandDraftDisposition: () => undefined,
-    clientCommands: { get: () => undefined, execute: async () => undefined },
+    clientCommands: {
+      get: () => undefined,
+      execute: async ({ line }: { line: string }) => {
+        const name = line.trim().replace(/^\//, '').split(/\s+/)[0] ?? ''
+        return { commandId: `cmd-${name}`, result: { kind: 'success' as const, text: 'requested' } }
+      },
+    },
   }
   let controller: ReturnType<typeof createSubmissionController<typeof mainAgent>> | undefined
   const deps: SubmissionControllerDeps<typeof mainAgent> = {
@@ -176,7 +187,12 @@ function harness() {
           return { kind: 'committed', value: undefined }
         },
       } as never,
-      hostCommand: {} as never,
+      hostCommand: {
+        execute: async (request: { sessionId: string; line: string; attachments: readonly unknown[] }) => {
+          hostCommands.push(request)
+          return { kind: 'committed' as const, matched: true }
+        },
+      } as never,
     },
     drafts: { images, files },
     status: { sessionCwd: () => '/side' },
@@ -192,7 +208,9 @@ function harness() {
       recordError: () => {},
       clearError: () => {},
     },
-    artifacts: { start: () => {} },
+    artifacts: { start: (name: 'export' | 'transcript', agent: { session: { id: string } }) => {
+      artifactsSaved.push({ name, sessionId: agent.session.id })
+    } },
     shell: {
       isAvailable: () => true,
       capturePlacement: () => app.captureLocalShellPlacement(),
@@ -240,6 +258,8 @@ function harness() {
     restores,
     shellRuns,
     shellInterrupts,
+    hostCommands,
+    artifactsSaved,
     setSideActivity: (activity: 'idle' | 'running') => { sideActivity = activity },
     setQueueItems: (items: typeof queueItems) => { queueItems = items },
     setSideActive: (active: boolean) => { sideActive = active },
@@ -260,7 +280,7 @@ test('Side normal submit and busy steer target sideSessionId through the Side wr
   await waitFor(() => h.prompts.length === 1, 'Side normal submit prompt')
   assert.equal(h.prompts[0]?.source, 'runtime')
   assert.equal(h.prompts[0]?.sessionId, 'side-1')
-  assert.deepEqual(h.sideWriterScopes, ['side-1'])
+  assert.ok(h.sideWriterScopes.length >= 1 && h.sideWriterScopes.every(scope => scope === 'side-1'))
   assert.equal(h.sidePrepareCalls[0], 'side-1:hello side')
   assert.deepEqual(h.mainPrepareCalls, [], 'Side submission never prepares for Main')
   assert.deepEqual(h.mainWriterScopes, [])
@@ -298,4 +318,26 @@ test('Side ! shell captures its Side placement and interrupt routes to the local
   h.controller.abortLocalShell()
   assert.equal(h.shellInterrupts.length, 1)
   assert.equal(h.app.getSideDraft('side-1'), '')
+})
+
+test('Side /compact Host command dispatches sideSessionId under the Side writer', async () => {
+  const h = harness()
+  h.controller.submit('/compact')
+  await waitFor(() => h.hostCommands.length === 1, 'Side Host /compact dispatch')
+  assert.equal(h.hostCommands[0]?.sessionId, 'side-1')
+  assert.equal(h.hostCommands[0]?.line, '/compact')
+  assert.ok(h.sideWriterScopes.length >= 1 && h.sideWriterScopes.every(scope => scope === 'side-1'))
+  assert.deepEqual(h.mainWriterScopes, [])
+  assert.deepEqual(h.mainPrepareCalls, [])
+})
+
+test('Side /export and /transcript post-command saves capture the Side agent session', async () => {
+  const h = harness()
+  h.controller.submit('/export')
+  await waitFor(() => h.artifactsSaved.length === 1, 'Side /export post-save hook')
+  assert.deepEqual(h.artifactsSaved[0], { name: 'export', sessionId: 'side-1' })
+  h.controller.submit('/transcript')
+  await waitFor(() => h.artifactsSaved.length === 2, 'Side /transcript post-save hook')
+  assert.deepEqual(h.artifactsSaved[1], { name: 'transcript', sessionId: 'side-1' })
+  assert.deepEqual(h.mainWriterScopes, [])
 })

@@ -55,6 +55,8 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
   const presetDefaults: string[] = []
   const renames: Array<{ sessionId: string; title: string }> = []
   const copied: string[] = []
+  const tasksOpened: string[] = []
+  let deliveredSnapshot: unknown
   const mainAuthority: SessionScopeAuthority = {
     capture: () => mainScope,
     captureLive: () => mainLive,
@@ -153,10 +155,10 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
       currentNotificationMethod: () => 'auto',
       setTerminalProgressMode: () => {},
       openJobView: () => {},
-      openTasksBrowser: () => {},
+      openTasksBrowser: (viewMode: string) => { tasksOpened.push(viewMode) },
       openScheduleWorkspace: () => ({ kind: 'success' }),
       composer: () => app,
-      deliveredFilesSnapshot: () => undefined,
+      deliveredFilesSnapshot: () => deliveredSnapshot,
       installTspCommandCompletions: () => {},
       installTspInlineAttachmentStager: () => {},
       tspCommandPickerCapabilities: () => ({}),
@@ -244,6 +246,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
       } as never,
       sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) } as never,
       sessionAutoResume: {} as never,
+      terminal: {} as never,
       pluginManager: { page: () => undefined } as never,
     } as never,
     session: {
@@ -324,6 +327,8 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     presetDefaults,
     renames,
     copied,
+    tasksOpened,
+    setDeliveredSnapshot: (snapshot: unknown) => { deliveredSnapshot = snapshot },
     setSideActive: (active: boolean) => { sideActive = active },
     switchSide: (sideSessionId: string | undefined) => {
       if (sideSessionId === undefined) {
@@ -525,4 +530,33 @@ test('Side /copy reads the latest Side assistant text and strips action-card fen
   assert.equal(result.kind, 'success', result.text)
   assert.deepEqual(h.copied, ['Side reply'])
   assert.deepEqual(h.mainWriterScopes, [])
+})
+
+test('/tasks stays a Side-local overlay opener and never writes Main', async () => {
+  const h = composeSideSurface()
+  const result = await handler(h.runner, 'tasks')({ rawInput: '' })
+  assert.equal(result.kind, 'success', result.text)
+  assert.deepEqual(h.tasksOpened, ['full'])
+  assert.deepEqual(h.mainWriterScopes, [])
+  assert.deepEqual(h.sideWriterScopes, [])
+})
+
+test('Side /deliverables and /terminals stay read/overlay routes and write no session', async () => {
+  const h = composeSideSurface()
+  const delivered: unknown[] = []
+  const terminals: unknown[] = []
+  h.setDeliveredSnapshot({ turns: [{ id: 't1' }] })
+  ;(h.app as unknown as { openDeliveredFiles: (snapshot: unknown) => void }).openDeliveredFiles = snapshot => {
+    delivered.push(snapshot)
+  }
+  ;(h.app as unknown as { openTerminalsOverlay: (options: unknown) => { kind: 'success' } }).openTerminalsOverlay = options => {
+    terminals.push(options)
+    return { kind: 'success' }
+  }
+  assert.equal((await handler(h.runner, 'deliverables')({ rawInput: '' })).kind, 'success')
+  assert.equal(delivered.length, 1)
+  assert.equal((await handler(h.runner, 'terminals')({ rawInput: '' })).kind, 'success')
+  assert.equal((terminals[0] as { sessionId?: string }).sessionId, 'main-1')
+  assert.deepEqual(h.mainWriterScopes, [])
+  assert.deepEqual(h.sideWriterScopes, [])
 })
