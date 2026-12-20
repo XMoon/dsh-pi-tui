@@ -34,6 +34,7 @@ import type { SessionBrowserAnswerEligibility } from './command/session-browser-
 import type { DisplayPreset } from '../domain/display/preset.ts'
 import type { ClientHandoffRestoreMode } from '../runtime/session-lifecycle-port.ts'
 import type { ClientRecoveryCapture } from './remote-process/client-reload-safety.ts'
+import type { CompanionLaunchContext } from './companion/launch-payload.ts'
 
 /**
  * The `syncView` ACK the structural presence capability returns: the typed
@@ -574,6 +575,12 @@ export interface RunnerStartupSettlement {
    * reexecs and same-process surface replacements.
    */
   readonly normalPublicLaunch?: boolean
+  /**
+   * Split-Client only: the narrow launch facts the mounted PiTui surface needs
+   * to build companion Client argv. Never carries the Host handle, Cookie or
+   * transport; absent on Direct, TSP and fixture surfaces.
+   */
+  readonly companionLaunch?: CompanionLaunchContext
 }
 
 /** The neutral Session-scoped facts face. */

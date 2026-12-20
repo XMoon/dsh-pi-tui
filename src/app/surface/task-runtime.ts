@@ -36,9 +36,14 @@ import type { SessionSubject } from '../session/subject.ts'
 import type { JobObservationPort, JobObservedSnapshot, JobStopOutcome } from '../../runtime/job-observation-port.ts'
 import type { SubagentInterruptOutcome } from '../../runtime/subagent-port.ts'
 import type { TeamBoardReadPort } from '../../runtime/team-board-read-port.ts'
-import { runOwned } from '../../runtime/process/tasks.ts'
+import { isCancellation, runOwned } from '../../runtime/process/tasks.ts'
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from '../../runtime/process/disposal.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import {
+  fullscreenOnlyCompanionRouter,
+  type CompanionOpenRouter,
+  type CompanionTargetPayload,
+} from '../companion/open-router.ts'
 
 /**
  * The roster-feed capability the Task Center consumes (A4-6, plan §15; M3-5
@@ -210,6 +215,10 @@ export interface TaskRuntimeOptions {
    * still not discard a Status fact its owner already proved.
    */
   readonly publishActivity: (facts: DisplayActivityFacts) => void
+  /** Split-Client companion-pane router (absent/default = fullscreen-only). */
+  readonly companionRouter?: CompanionOpenRouter
+  /** Current surface theme family captured into the companion Job payload. */
+  readonly currentTheme?: () => 'dark' | 'light' | undefined
   /**
    * A catalog row commit landed (the ONE `commitRows` entry, after the global
    * rows were replaced). The Agent Context identity enrichment re-resolves the
@@ -271,7 +280,7 @@ export interface TaskRuntime {
    */
   openQuickTaskItem(value: string): boolean
   /** Open one Job from the Task Browser (a subagent job may replace it). */
-  openJobView(jobId: string): 'close' | 'keep-open'
+  openJobView(jobId: string, options?: { readonly forceFullscreen?: boolean }): 'close' | 'keep-open'
   /** The Workflow card action sink (PR2 plan §9/§10/§14.5). */
   handleWorkflowAction(action: WorkflowAction): void
   /** Whether a Workflow-scoped browser can really open the Task Runtime now. */
@@ -530,6 +539,13 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
   const taskCenter = (): TaskSurfaceSource => {
     if (taskSource === undefined) throw new Error('the task center is not attached')
     return taskSource
+  }
+  const companionRouter = (): CompanionOpenRouter => options.companionRouter ?? fullscreenOnlyCompanionRouter
+  /** Whether a browser row routes to the companion splittable Job path. */
+  const isSplittableJobRow = (value: string): boolean => {
+    const row = taskBrowserRows.find(candidate => candidate.value === value)
+    if (row === undefined || row.kind !== 'job') return false
+    return row.jobKind !== 'subagent' || taskCenter().subagentJobTranscriptId(row) === undefined
   }
   /** The runner diagnostics channel for the owned async flows. */
   const taskDiag = (): Diag => {
@@ -950,7 +966,10 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
    * selecting browser: the transcript path REPLACES the Task Center
    * (`'close'`); a Job detail is a child overlay of it (`'keep-open'`).
    */
-  const openJobView = (jobId: string): 'close' | 'keep-open' => {
+  const openJobView = (
+    jobId: string,
+    openOptions?: { readonly forceFullscreen?: boolean },
+  ): 'close' | 'keep-open' => {
     const source = taskCenter()
     const ownerSessionId = source.sessionId()
     if (ownerSessionId === undefined) return 'keep-open'
@@ -984,11 +1003,51 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       // fallback and let /tasks (which owns child identities through
       // the merged browser) perform transcript selection; never substitute
       // label/order/time matching.
+    }
+    const router = companionRouter()
+    const willSplit = router.canSplitRight() && openOptions?.forceFullscreen !== true
+    if (!willSplit) {
       openJobStatusViewer(jobId, row)
       return 'keep-open'
     }
-    openJobStatusViewer(jobId, row)
-    return 'keep-open'
+    const viewerSubject = source.captureSubject()
+    const theme = options.currentTheme?.()
+    const payload: CompanionTargetPayload = {
+      kind: 'job',
+      sessionId: ownerSessionId,
+      jobId,
+      opening: {
+        kind: row.jobKind,
+        label: row.label,
+        status: row.status,
+      },
+      ...(theme === 'dark' || theme === 'light' ? { theme } : {}),
+    }
+    const spec = {
+      targetKey: `job:${ownerSessionId}:${jobId}`,
+      slotClass: 'readonly-inspector' as const,
+      title: row.label,
+      payload,
+      openFullscreen: async (): Promise<void> => {
+        if (options.isCleanedUp() || !source.subjectMatches(viewerSubject)) return
+        try {
+          openJobStatusViewer(jobId, row)
+        } catch (error) {
+          if (options.isCleanedUp() || !source.subjectMatches(viewerSubject)) return
+          options.display().notify(`Job view unavailable: ${safeErrorMessage(error)}`, 'info')
+        }
+      },
+    }
+    runOwned('companion open job', () => router.open(spec, openOptions), {
+      diag: taskDiag(),
+      sessionId: () => ownerSessionId,
+      isCancellation: error => isCancellation(error),
+      onError: (error) => {
+        if (options.isCleanedUp()) return
+        options.display().notify(`could not open the job view: ${safeErrorMessage(error)}`, 'error')
+      },
+    })
+    return 'close'
   }
 
   /**
@@ -1003,6 +1062,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
   const resolveTaskSelection = (
     value: string,
     authorityRows: readonly TaskBrowserRow[],
+    openOptions?: { readonly forceFullscreen?: boolean },
   ): 'close' | 'keep-open' => {
     if (options.isCleanedUp()) return 'close'
     const source = taskCenter()
@@ -1056,7 +1116,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     // the exact browser state on Esc. A job that has already vanished
     // simply opens nothing — the parent stays usable either way.
     if (row.kind !== 'job') return 'keep-open'
-    return source.rowSelectionDisposition(row, openJobView(row.jobId))
+    return source.rowSelectionDisposition(row, openJobView(row.jobId, openOptions))
   }
 
   /**
@@ -1174,11 +1234,14 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     } else {
       taskBrowserRows = buildTaskRows(jobSnapshots, [])
     }
-    const selectRow = (value: string): 'close' | 'keep-open' => {
+    const selectRow = (
+      value: string,
+      openOptions?: { readonly forceFullscreen?: boolean },
+    ): 'close' | 'keep-open' => {
       if (options.isCleanedUp()) return 'close'
       // The ONE typed selection router (B4-B): the same resolver the
       // on-demand Quick uses, over the CURRENT browser rows.
-      return resolveTaskSelection(value, taskBrowserRows)
+      return resolveTaskSelection(value, taskBrowserRows, openOptions)
     }
     const stopRow = (value: string): void => {
       if (options.isCleanedUp()) return
@@ -1279,9 +1342,9 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       // active-handle reference so a later runtime refresh cannot repaint
       // a closed browser, and resets the dataset scope (PR2 plan §10.8 —
       // the next ordinary Task Center must see the global dataset).
-      (value) => {
+      (value, selectOptions) => {
         if (options.isCleanedUp()) return 'close'
-        const disposition = selectRow(value)
+        const disposition = selectRow(value, selectOptions)
         if (disposition === 'keep-open') return 'keep-open'
         // A terminal navigation retires THIS browser's slot only while it is
         // still the current one: a reentrant open from the selection callback
@@ -1317,6 +1380,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       },
       {
         header: header ?? 'Tasks',
+        canSplitRow: value => companionRouter().canSplitRight() && isSplittableJobRow(value),
         enableSearch: true,
         mode: viewMode,
         openedFrom: 'command',
@@ -1750,8 +1814,8 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     openQuickTaskItem(value) {
       return openQuickTaskItem(value)
     },
-    openJobView(jobId) {
-      return openJobView(jobId)
+    openJobView(jobId, openOptions) {
+      return openJobView(jobId, openOptions)
     },
     handleWorkflowAction(action) {
       handleWorkflowAction(action)

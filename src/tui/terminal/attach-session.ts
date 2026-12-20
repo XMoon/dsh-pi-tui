@@ -52,6 +52,7 @@ export interface TerminalAttachOptions {
   readonly terminalId: WebTerminalId
   readonly stdin?: TerminalAttachInput
   readonly stdout?: TerminalAttachOutput
+  readonly signal?: AbortSignal
 }
 
 export type TerminalAttachReason = 'not-tty' | 'detached' | 'exited' | 'carrier-lost' | 'input-overflow'
@@ -272,6 +273,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   const stdin = options.stdin ?? process.stdin
   const stdout = options.stdout ?? process.stdout
   if (stdin.isTTY !== true || stdout.isTTY !== true) return { reason: 'not-tty' }
+  if (options.signal?.aborted) return { reason: 'detached' }
 
   const abort = new AbortController()
   const decoder = new StringDecoder('utf8')
@@ -304,6 +306,8 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     abort.abort()
     handle?.dispose()
   }
+  const onExternalAbort = (): void => { stop('detached') }
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true })
 
   const currentDimensions = (): AttachDimensions => {
     const raw = rawDimensionsOf(stdout)
@@ -667,6 +671,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   } catch (error) {
     if (outcomeReason === undefined) stop('carrier-lost', safeErrorMessage(error))
   } finally {
+    options.signal?.removeEventListener('abort', onExternalAbort)
     abort.abort()
     handle?.dispose()
     stdin.off('data', onData)

@@ -63,3 +63,22 @@ export function createFullscreenOnlyCompanionRouter(): CompanionOpenRouter {
 }
 
 export const fullscreenOnlyCompanionRouter: CompanionOpenRouter = createFullscreenOnlyCompanionRouter()
+
+/**
+ * Dynamically gate a companion router behind a live capability flag (for
+ * example the experimental TSP renderer). When blocked, or before the concrete
+ * controller exists, every open takes the fullscreen-only fallback and split
+ * capability reads false.
+ */
+export function createGatedCompanionRouter(
+  current: () => CompanionOpenRouter | undefined,
+  blocked: () => boolean,
+): CompanionOpenRouter {
+  return {
+    canSplitRight: () => !blocked() && current()?.canSplitRight() === true,
+    open: (spec, options) => {
+      if (blocked()) return fullscreenOnlyCompanionRouter.open(spec, options)
+      return (current() ?? fullscreenOnlyCompanionRouter).open(spec, options)
+    },
+  }
+}

@@ -177,6 +177,7 @@ export class AppActionDispatcher {
       case 'question.toggleSelection':
       case 'interaction.navigateWorkspace':
       case 'tasks.open':
+      case 'tasks.open.fullscreen':
       case 'tasks.search.enter':
       case 'tasks.search.exit':
       case 'tasks.scope.toggle':

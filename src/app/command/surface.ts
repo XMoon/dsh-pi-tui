@@ -57,6 +57,7 @@ import type { AcpAccessPresentation } from './acp-access-presentation.ts'
 import type { PresetPresentation } from './preset-presentation.ts'
 import type { SessionBrowserPresentation } from './session-browser-presentation.ts'
 import type { NotificationMethod, NotificationMode } from '../../domain/notification/settings.ts'
+import type { CompanionOpenRouter } from '../companion/open-router.ts'
 
 /** The catalog capability slice the command surface subscribes to. */
 export interface CommandCatalogCapability {
@@ -129,6 +130,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
    * presenter use their own seams, so no handler that dereferences this runs.
    */
   readonly app: () => TuiApp | undefined
+  /** Split-Client companion-pane router (absent/default = fullscreen-only). */
+  readonly companionRouter?: CompanionOpenRouter
   /** Only the Model presenter; never an alternate command executor. */
   readonly modelPresentation?: () => ModelPresentation | undefined
   /** Only the Preset presenter; never an alternate command executor. */
@@ -1201,6 +1204,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         deps.webPresentation?.(),
         // PO-5E: the same live read for the native `/acp` presenter.
         deps.acpPresentation?.(),
+        // Companion-pane routing for the PiTui-only `/terminals` overlay.
+        deps.companionRouter,
       )
       wasAdvertisedClaim = installed.wasAdvertised
       hostClaimOf = installed.hostClaimOf

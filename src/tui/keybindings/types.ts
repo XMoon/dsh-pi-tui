@@ -102,6 +102,7 @@ export type AppKeybindingId =
   | 'interaction.navigateWorkspace'
   // Focused component: the Task Center (plan §3.3/§29)
   | 'tasks.open'
+  | 'tasks.open.fullscreen'
   | 'tasks.search.enter'
   | 'tasks.search.exit'
   | 'tasks.scope.toggle'

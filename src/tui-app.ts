@@ -1916,6 +1916,8 @@ export interface TaskBrowserOptions {
   onRefresh?: () => void
   /** Confirmed Stop: emitted only after the S → Y confirmation chord. */
   onStop?: (value: string) => void
+  /** Per-row companion split capability for the selected Work Job row. */
+  canSplitRow?: (value: string) => boolean
   /** First-time viewport exposure of attention rows (the ack signal). */
   onViewportExpose?: (ids: readonly string[]) => void
   /**
@@ -29206,7 +29208,10 @@ export class TuiApp {
    */
   openTaskBrowser(
     items: readonly TaskPanelItem[],
-    onSelect: (value: string) => 'close' | 'keep-open',
+    onSelect: (
+      value: string,
+      options?: { readonly forceFullscreen?: boolean },
+    ) => 'close' | 'keep-open',
     onCancel: (state: TaskBrowserViewState) => void,
     options: TaskBrowserOptions,
   ): TaskBrowserHandle {
@@ -29247,6 +29252,7 @@ export class TuiApp {
         enableSearch: options.enableSearch,
         mouseActionsEnabled: () => this.fullscreen !== undefined,
         onStop: options.onStop,
+        ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
         onViewportExpose: options.onViewportExpose,
         onRefresh: options.onRefresh,
 
@@ -29264,13 +29270,13 @@ export class TuiApp {
         ...(options.team === undefined ? {} : { team: options.team }),
         ...(options.interactionCurrent === undefined ? {} : { interactionCurrent: options.interactionCurrent }),
       },
-      (value) => {
+      (value, selectOptions) => {
         // Run the selection FIRST: a child-detail selection opens its
         // overlay (which hides this browser through the stacking graph)
         // and only then reports its disposition. Closing before the
         // callback would destroy the parent state that `keep-open`
         // exists to preserve.
-        const disposition = onSelect(value)
+        const disposition = onSelect(value, selectOptions)
         if (disposition === 'close') requestClose('select')
       },
       () => {

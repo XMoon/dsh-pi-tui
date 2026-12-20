@@ -102,6 +102,7 @@ import { registerScheduleCommand } from './tui/commands/schedule.ts'
 import { registerQueueCommand } from './tui/commands/queue.ts'
 import { registerAutoResumeCommand } from './tui/commands/auto-resume.ts'
 import { registerTerminalsCommand } from './tui/commands/terminals.ts'
+import type { CompanionOpenRouter } from './app/companion/open-router.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type { TerminalPort } from './runtime/terminal-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
@@ -1101,6 +1102,8 @@ export function registerTuiCommands(
   webPresentation?: WebAccessPresentation,
   /** PO-5E: the mounted native `/acp` presenter, if any (same optional shape). */
   acpPresentation?: AcpAccessPresentation,
+  /** Split-Client companion-pane router for PiTui builtins (optional). */
+  companionRouter?: CompanionOpenRouter,
 ): {
   wasAdvertised(name: string): boolean
   /** The CURRENT host catalog's view of ONE parsed line (see
@@ -2434,6 +2437,7 @@ export function registerTuiCommands(
       runner,
       notify,
       registerTuiCommand,
+      ...(companionRouter === undefined ? {} : { companionRouter }),
     })
   }
 

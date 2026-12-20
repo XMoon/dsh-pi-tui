@@ -452,6 +452,14 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     scope: 'tasks',
     configurable: false,
   },
+  'tasks.open.fullscreen': {
+    id: 'tasks.open.fullscreen',
+    defaultKeys: ['shift+f'],
+    description: 'Open the selected task fullscreen',
+    category: 'Tasks',
+    scope: 'tasks',
+    configurable: false,
+  },
   'tasks.search.enter': {
     id: 'tasks.search.enter',
     defaultKeys: ['/'],

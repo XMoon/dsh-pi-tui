@@ -71,6 +71,8 @@ export interface TaskBrowserPresentationOpen {
   readonly groupLabels: true
   readonly onRefresh: () => void
   readonly onStop: (value: string) => void
+  /** Per-row companion split capability (Work Job rows only). */
+  readonly canSplitRow?: (value: string) => boolean
   readonly onViewportExpose: (ids: readonly string[]) => void
   readonly onRetired: (reason: string) => void
   /** FR2: the READ-ONLY Team page DTO. Absent = Work-only (a Child, a
@@ -105,7 +107,10 @@ export interface TaskJobBadge {
 export interface TaskCenterPresentationPort {
   openBrowser(
     items: readonly TaskPanelItem[],
-    onSelect: (value: string) => 'close' | 'keep-open',
+    onSelect: (
+      value: string,
+      options?: { readonly forceFullscreen?: boolean },
+    ) => 'close' | 'keep-open',
     onClose: () => void,
     options: TaskBrowserPresentationOpen,
   ): TaskBrowserPresentationHandle

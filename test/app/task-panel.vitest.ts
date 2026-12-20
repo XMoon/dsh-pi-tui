@@ -2919,3 +2919,92 @@ test('the header stays the honest roster count when history is hidden', () => {
   panel.handleInput('j')
   assert.ok(rendered().map(strip).join('\n').includes('3/3 shown'), 'expanding updates only the shown count')
 })
+
+test('a split-capable Job row advertises Open right and Fullscreen and reuses the same select router', () => {
+  const selected: Array<{ readonly value: string; readonly options: unknown }> = []
+  const panel = createPanel(
+    [runningJob(), doneJob()],
+    10,
+    {
+      mode: 'full',
+      header: 'tasks',
+      enableSearch: true,
+      mouseActionsEnabled: () => true,
+      canSplitRow: value => value === 'job:bash-1',
+    },
+    (value, options) => { selected.push({ value, options }) },
+    () => {},
+    () => {},
+  )
+  const fullscreenHint = componentKeymap.keyHint('tasks.open.fullscreen')
+  const frame = panel.render(100).map(strip).join('\n')
+  assert.ok(frame.includes('Open right [Enter]'), `split-capable action bar must advertise Open right:\n${frame}`)
+  assert.ok(frame.includes(`Fullscreen [${fullscreenHint}]`), `split-capable action bar must advertise Fullscreen:\n${frame}`)
+  assert.equal(frame.includes('Enter open'), false)
+
+  assert.equal(clickPanelText(panel, 'Open right ['), true)
+  assert.equal(clickPanelText(panel, 'Fullscreen ['), true)
+  panel.handleInput('F')
+  panel.handleInput('\x1b[102;2u')
+  panel.handleInput('\r')
+  assert.deepEqual(selected, [
+    { value: 'job:bash-1', options: undefined },
+    { value: 'job:bash-1', options: { forceFullscreen: true } },
+    { value: 'job:bash-1', options: { forceFullscreen: true } },
+    { value: 'job:bash-1', options: { forceFullscreen: true } },
+    { value: 'job:bash-1', options: undefined },
+  ])
+
+  panel.handleInput('\x1b[B')
+  const unsplittable = panel.render(100).map(strip).join('\n')
+  assert.ok(unsplittable.includes('Enter open'), 'an unsplittable row keeps the original Enter open copy')
+  assert.equal(unsplittable.includes('Open right ['), false)
+  assert.equal(unsplittable.includes('Fullscreen ['), false)
+  panel.dispose()
+})
+
+test('Shift+F is ignored in search mode, Team page, filter list and a pending Stop confirmation', () => {
+  const selected: string[] = []
+  const team: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [] },
+    members: [],
+  }
+  const panel = createPanel(
+    [runningJob({ canStop: true })],
+    10,
+    {
+      mode: 'full',
+      header: 'tasks',
+      enableSearch: true,
+      mouseActionsEnabled: () => true,
+      canSplitRow: () => true,
+      team,
+    },
+    value => { selected.push(value) },
+    () => {},
+    () => {},
+  )
+  panel.render(100)
+
+  panel.handleInput('/')
+  panel.handleInput('F')
+  assert.deepEqual(selected, [], 'search-mode input never triggers the fullscreen route')
+  panel.handleInput('\x1b')
+
+  panel.handleInput('f')
+  panel.render(100)
+  panel.handleInput('F')
+  assert.deepEqual(selected, [], 'the open filter list owns input')
+  panel.handleInput('\x1b')
+
+  panel.handleInput('s')
+  panel.render(100)
+  panel.handleInput('F')
+  assert.deepEqual(selected, [], 'a pending Stop confirmation blocks the fullscreen route')
+  panel.handleInput('\x1b')
+
+  panel.handleInput('\t')
+  panel.render(100)
+  panel.handleInput('F')
+  assert.deepEqual(selected, [], 'the Team page never triggers the Work fullscreen route')
+})

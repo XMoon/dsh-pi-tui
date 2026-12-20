@@ -22,25 +22,43 @@ import {
 import type { WebTerminalId, WebTerminalInfo } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import type { OwnedRunner } from '../../tui-app.ts'
 import type { TerminalPort } from '../../runtime/terminal-port.ts'
+import type { CompanionOpenResult } from '../../app/companion/open-router.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { TerminalAttachResult } from '../terminal/attach-session.ts'
 import { color } from '../theme/runtime.ts'
 import { sanitizeDisplaySegment, sanitizeDisplayText } from '../presentation/terminal-text.ts'
-import { TERMINAL_ATTACH_DETACH_LABEL } from '../keybindings/hints.ts'
+import {
+  TERMINAL_ATTACH_DETACH_LABEL,
+  TERMINAL_OPEN_FULLSCREEN_KEY,
+  TERMINAL_OPEN_FULLSCREEN_LABEL,
+} from '../keybindings/hints.ts'
 import {
   ACTION_BAR_SEPARATOR,
   layoutActionBarRow,
   type ActionBarSegment,
 } from '../presentation/action-bar.ts'
 
+export interface TerminalsAttachOptions {
+  readonly forceFullscreen?: boolean
+  readonly title?: string
+}
+
+export type TerminalsAttachOutcome =
+  | {
+      readonly kind: 'fullscreen'
+      readonly outcome: { readonly ok: true; readonly value: TerminalAttachResult } | { readonly ok: false }
+    }
+  | { readonly kind: 'pane'; readonly result: CompanionOpenResult }
+
 export interface TerminalsOverlayOpenOptions {
   readonly sessionId: string
   readonly port: TerminalPort
-  readonly attachTerminal: (terminalId: WebTerminalId) => Promise<
-    | { readonly ok: true; readonly value: TerminalAttachResult }
-    | { readonly ok: false }
-  >
+  readonly attachTerminal: (
+    terminalId: WebTerminalId,
+    options?: TerminalsAttachOptions,
+  ) => Promise<TerminalsAttachOutcome>
   readonly notify: (text: string, kind?: 'info' | 'error') => void
+  readonly canSplitRight?: () => boolean
 }
 
 export interface TerminalsOverlayOptions extends TerminalsOverlayOpenOptions {
@@ -53,7 +71,7 @@ type ConfirmState =
   | { readonly kind: 'close'; readonly terminalId: WebTerminalId }
   | { readonly kind: 'handBack'; readonly terminalId: WebTerminalId }
 
-type HitKind = 'terminal' | 'esc' | 'confirm-y' | 'confirm-n' | 'attach' | 'create' | 'handBack' | 'close'
+type HitKind = 'terminal' | 'esc' | 'confirm-y' | 'confirm-n' | 'attach' | 'attach-fullscreen' | 'create' | 'handBack' | 'close'
 
 interface PaintedHit {
   readonly row: number
@@ -207,6 +225,10 @@ export class TerminalsOverlay implements Component {
     const selected = this.selectedTerminal()
     if (matchesKey(data, 'enter') || matchesKey(data, 'a')) {
       if (selected !== undefined && selected.state === 'running') this.attach(selected)
+      return
+    }
+    if (selected !== undefined && selected.state === 'running' && matchesKey(data, TERMINAL_OPEN_FULLSCREEN_KEY)) {
+      this.attach(selected, { forceFullscreen: true })
       return
     }
     if (matchesKey(data, 'n')) {
@@ -394,14 +416,17 @@ export class TerminalsOverlay implements Component {
     })
   }
 
-  private attach(terminal: WebTerminalInfo): void {
+  private attach(terminal: WebTerminalInfo, options?: { readonly forceFullscreen?: boolean }): void {
     if (this.busy || this.disposed) return
     this.busy = true
     const host = this.host
     host.close()
-    host.runOwned('terminal attach', () => host.attachTerminal(terminal.id), {
+    host.runOwned('companion open terminal', () => host.attachTerminal(terminal.id, {
+      ...(options?.forceFullscreen === true ? { forceFullscreen: true } : {}),
+      title: terminal.title,
+    }), {
       onResult: (outcome) => {
-        host.notify(...attachNotice(terminal, outcome))
+        if (outcome.kind === 'fullscreen') host.notify(...attachNotice(terminal, outcome.outcome))
       },
       onError: (error) => {
         host.notify(`Terminal attach failed: ${sanitizeDisplayText(safeErrorMessage(error))}`, 'error')
@@ -471,6 +496,12 @@ export class TerminalsOverlay implements Component {
         if (this.busy || this.confirm !== undefined) return
         const selected = this.selectedTerminal()
         if (selected !== undefined && selected.state === 'running') this.attach(selected)
+        return
+      }
+      case 'attach-fullscreen': {
+        if (this.busy || this.confirm !== undefined) return
+        const selected = this.selectedTerminal()
+        if (selected !== undefined && selected.state === 'running') this.attach(selected, { forceFullscreen: true })
         return
       }
       case 'create':
@@ -665,7 +696,17 @@ export class TerminalsOverlay implements Component {
     const segments: TerminalActionSegment[] = []
     if (this.terminals.length > 1) segments.push({ text: '↑↓ move', priority: 1 })
     if (selected !== undefined && selected.state === 'running') {
-      segments.push({ text: 'Enter attach', priority: 5, short: 'Enter', hit: 'attach' })
+      if (this.host.canSplitRight?.() === true) {
+        segments.push({ text: 'Enter open right', priority: 5, short: 'Enter', hit: 'attach' })
+        segments.push({
+          text: `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`,
+          priority: 3,
+          short: TERMINAL_OPEN_FULLSCREEN_LABEL,
+          hit: 'attach-fullscreen',
+        })
+      } else {
+        segments.push({ text: 'Enter attach', priority: 5, short: 'Enter', hit: 'attach' })
+      }
     }
     segments.push({ text: 'n new', priority: 4, hit: 'create' })
     if (selected !== undefined && this.canHandBack(selected)) {
