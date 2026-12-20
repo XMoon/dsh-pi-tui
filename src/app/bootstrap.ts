@@ -34,6 +34,11 @@ import { QueueManagerController, queueManagerCommandResult } from './queue/manag
 import { createApplicationEvents, type ApplicationEventsOwner } from './surface/application-events.ts'
 import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
+import { createCompanionPaneController, type CompanionPaneController } from './companion/pane-controller.ts'
+import { createGatedCompanionRouter } from './companion/open-router.ts'
+import { buildCompanionClientArgv } from './companion/launch-payload.ts'
+import { createDefaultPaneHostAdapters } from '../client/companion-pane/registry.ts'
+import { createPaneExecFile } from '../client/companion-pane/exec.ts'
 import { createModelSelectionOwner } from './command/model-selection.ts'
 import { createCommandSurface, type CommandSurface } from './command/surface.ts'
 import { createClientReloadCommandRequest } from './command/client-reload.ts'
@@ -155,6 +160,14 @@ import type { Config } from './config/schema.ts'
  * composition helper, so the public root must not import it directly.
  */
 export { hostRunningProfile, type ProfileContextReadLike } from './bootstrap/profile.ts'
+export {
+  runCompanionTerminalHost,
+  type CompanionTerminalHostOptions,
+} from './bootstrap/companion-terminal-host.ts'
+export {
+  runCompanionJobHost,
+  type CompanionJobHostOptions,
+} from './bootstrap/companion-job-host.ts'
 
 /** The launcher's bounded exit request; the TUI invokes it after keyboard
  * confirmation. */
@@ -608,6 +621,13 @@ export function applyRunnerWithRuntime(
       || ownership.barrier.inTransition
       || sessionRuntime.hasPendingForks(),
   })
+  let companionController: CompanionPaneController | undefined
+  /**
+   * The one router injected into Surface/Command owners. It is constructed
+   * eagerly (zero I/O) and dynamically gated on the live TSP renderer flag:
+   * the TSP branch always falls back to the unchanged fullscreen-only router.
+   */
+  const companionRouter = createGatedCompanionRouter(() => companionController, () => tspRendererActive)
   const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       // SB-3: late-bound Client-root archive fact (assigned right after the
@@ -624,6 +644,8 @@ export function applyRunnerWithRuntime(
       mainProgressAuthority: 'host-snapshot',
       initialSearchCoverage: 'loaded-history',
       committedSessionId: () => ownership.currentSessionId(),
+      companionRouter,
+      currentTheme: () => (app?.currentTheme() === 'light' ? 'light' : 'dark'),
       diag,
       createPluginManagerPanel: createPluginManagerWorkspacePanel,
       onPluginInventoryCommitted: snapshot => {
@@ -686,6 +708,18 @@ export function applyRunnerWithRuntime(
       },
       tasksBrowserUiAvailable: () => tasksBrowserAvailableOwner?.() ?? false,
     })
+  if (startupSettlement?.companionLaunch !== undefined) {
+    const companionLaunch = startupSettlement.companionLaunch
+    companionController = createCompanionPaneController({
+      adapters: createDefaultPaneHostAdapters({ env: process.env, exec: createPaneExecFile() }),
+      env: process.env,
+      columns: () => app?.getTerminalWidth() ?? process.stdout.columns ?? 80,
+      tuiSettings,
+      buildArgv: spec => buildCompanionClientArgv(companionLaunch, spec),
+      diag,
+      notify: (message, level) => surface.display.notify(message, level === 'warning' ? 'info' : level),
+    })
+  }
 
     // The live Agent is declared before the TUI-facing facade so every read
     // after a transition follows the current Session rather than a startup
@@ -2431,6 +2465,7 @@ export function applyRunnerWithRuntime(
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({
       ctx,
       diag,
+      companionRouter,
       signal: lifecycleController.signal,
       app: () => app,
       modelPresentation: () => surface.modelPresentation,
@@ -3153,6 +3188,7 @@ export function applyRunnerWithRuntime(
       // ordered, non-truncating surface batch (before the mounted app dies).
       disposeHerdrReporter: () => { herdrReporter?.dispose() },
       disposeProgramResume: () => { programResumeReporter?.dispose() },
+      disposeCompanionController: () => { companionController?.dispose() },
       disposeRemoteProgressGeneration: retireRemoteProgressGeneration,
       retireOwnedSession: sessionRuntime.retireOwnedSession,
       disposeSelectedTransport,
@@ -3956,6 +3992,10 @@ export function applyRunnerWithRuntime(
     // the A0 audit classified them (display-preference chrome, never business
     // state: Tern owns its own theme, keymap and chrome).
     const tspRenderer = rendererMount !== undefined
+    if (!tspRenderer && companionController !== undefined) {
+      const controller = companionController
+      runDetached('companion host warm probe', () => controller.warmProbe(), { diag })
+    }
     if (!tspRenderer) {
       app = surface.app
       // Context identity (PiTui only): the readable display names of the

@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict'
+import { test } from 'vitest'
+import {
+  buildCompanionClientArgv,
+  COMPANION_LAUNCH_FLAG,
+  COMPANION_PAYLOAD_VERSION,
+  decodeCompanionLaunchPayload,
+  encodeCompanionLaunchPayload,
+  MAX_COMPANION_PAYLOAD_BYTES,
+  parseCompanionLaunchArgv,
+  scrubCompanionEnvironment,
+  type CompanionLaunchContext,
+  type CompanionLaunchPayloadV1,
+} from '../../../src/app/companion/launch-payload.ts'
+import type { CompanionTargetSpec } from '../../../src/app/companion/open-router.ts'
+
+const dshAnchor = '/opt/dsh/node_modules/@deepseek-ai/dsh/package.json'
+const dshHome = '/home/dev/.dsh'
+
+function payload(target: CompanionLaunchPayloadV1['target']): CompanionLaunchPayloadV1 {
+  return {
+    v: COMPANION_PAYLOAD_VERSION,
+    dshAnchor,
+    dshHome,
+    profile: 'pi-tui',
+    hostInstanceId: 'host-instance-1',
+    target,
+  }
+}
+
+const launch: CompanionLaunchContext = {
+  dshAnchor,
+  dshHome,
+  profile: 'pi-tui',
+  hostInstanceId: 'host-instance-1',
+  nodeExecPath: '/usr/bin/node',
+  nodeExecArgv: ['--no-warnings'],
+  clientEntryPath: '/opt/dsh-pi-tui/dist/local-client.mjs',
+}
+
+function spec(payload: CompanionTargetSpec['payload'], targetKey = 'job:s1:j1'): CompanionTargetSpec {
+  return {
+    targetKey,
+    slotClass: 'readonly-inspector',
+    title: 'Job output',
+    payload,
+    openFullscreen: async () => {},
+  }
+}
+
+test('terminal and job payloads round-trip through compact unpadded base64url JSON', () => {
+  const terminal: CompanionLaunchPayloadV1 = payload({
+    kind: 'terminal',
+    sessionId: 'session-1',
+    terminalId: 'terminal-1',
+  })
+  const encodedTerminal = encodeCompanionLaunchPayload(terminal)
+  assert.match(encodedTerminal, /^[A-Za-z0-9_-]+$/u)
+  assert.equal(encodedTerminal.includes('='), false)
+  assert.deepEqual(decodeCompanionLaunchPayload(encodedTerminal), terminal)
+
+  const job: CompanionLaunchPayloadV1 = payload({
+    kind: 'job',
+    sessionId: 'session-1',
+    jobId: 'job-1',
+    opening: { kind: 'bash', label: 'bash · build', status: 'running' },
+    theme: 'light',
+  })
+  assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(job)), job)
+
+  const argv = buildCompanionClientArgv(launch, spec({
+    kind: 'job',
+    sessionId: 'session-1',
+    jobId: 'job-1',
+    opening: { kind: 'bash', label: 'bash · build', status: 'running' },
+    theme: 'dark',
+  }))
+  assert.ok(argv !== undefined)
+  assert.deepEqual(argv.slice(0, 4), [launch.nodeExecPath, launch.nodeExecArgv[0], launch.clientEntryPath, COMPANION_LAUNCH_FLAG])
+  assert.equal(argv.length, 5)
+  const decoded = decodeCompanionLaunchPayload(argv[4]!)
+  assert.deepEqual(decoded.target, {
+    kind: 'job',
+    sessionId: 'session-1',
+    jobId: 'job-1',
+    opening: { kind: 'bash', label: 'bash · build', status: 'running' },
+    theme: 'dark',
+  })
+})
+
+test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
+  assert.equal(buildCompanionClientArgv(launch, spec({
+    kind: 'subagent',
+    parentSessionId: 'session-1',
+    childSessionId: 'child-1',
+    mode: 'one-shot',
+  })), undefined)
+  assert.equal(buildCompanionClientArgv(launch, spec({
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+  })), undefined)
+  assert.equal(buildCompanionClientArgv(launch, spec({
+    kind: 'job',
+    sessionId: 'session-1',
+    jobId: 'job-1',
+    opening: { kind: 'bash', label: 'x'.repeat(MAX_COMPANION_PAYLOAD_BYTES), status: 'running' },
+  })), undefined)
+})
+
+test('decode rejects invalid padding, non-canonical base64url, relative paths, unknown fields and unsupported targets', () => {
+  const terminal = payload({ kind: 'terminal', sessionId: 's', terminalId: 't' })
+  const encoded = encodeCompanionLaunchPayload(terminal)
+  assert.throws(() => decodeCompanionLaunchPayload(`${encoded}=`), /invalid unpadded base64url/u)
+  assert.throws(() => decodeCompanionLaunchPayload('***'), /invalid unpadded base64url/u)
+  assert.throws(() => decodeCompanionLaunchPayload('AB'), /non-canonical/u)
+
+  for (const bad of [
+    { ...terminal, dshAnchor: 'relative/package.json' },
+    { ...terminal, dshHome: 'relative/home' },
+    { ...terminal, profile: '' },
+    { ...terminal, profile: 'pi\0tui' },
+    { ...terminal, v: 2 },
+    { ...terminal, extra: true },
+    { ...terminal, target: { kind: 'terminal', sessionId: 's', terminalId: 't', extra: true } },
+    { ...terminal, target: { kind: 'terminal', sessionId: 's' } },
+    { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x' } },
+    { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', theme: 'custom' } },
+    { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', opening: { kind: 'bash', label: 'x', status: 'running', extra: 1 } } },
+  ]) {
+    const encodedBad = Buffer.from(JSON.stringify(bad), 'utf8').toString('base64url')
+    assert.throws(() => decodeCompanionLaunchPayload(encodedBad))
+  }
+})
+
+test('the 16 KiB decoded payload ceiling is enforced on both encode and decode', () => {
+  const oversized: CompanionLaunchPayloadV1 = payload({ kind: 'terminal', sessionId: 's', terminalId: 't' })
+  const huge = { ...oversized, profile: 'p'.repeat(MAX_COMPANION_PAYLOAD_BYTES + 1) }
+  assert.throws(() => encodeCompanionLaunchPayload(huge), /exceeds/u)
+  const raw = Buffer.from(JSON.stringify({ ...oversized, profile: 'p'.repeat(MAX_COMPANION_PAYLOAD_BYTES) }), 'utf8')
+  assert.ok(raw.byteLength > MAX_COMPANION_PAYLOAD_BYTES)
+  assert.throws(() => decodeCompanionLaunchPayload(raw.toString('base64url')), /exceeds|invalid unpadded base64url/u)
+})
+
+test('parseCompanionLaunchArgv accepts both flag spellings in bare and full process argv and rejects malformed arguments', () => {
+  assert.equal(parseCompanionLaunchArgv(['node', 'entry.mjs', '--other']), undefined)
+  assert.equal(parseCompanionLaunchArgv(['--companion-v1', 'abc']), 'abc')
+  assert.equal(parseCompanionLaunchArgv(['--companion-v1=abc']), 'abc')
+  assert.equal(parseCompanionLaunchArgv(['/usr/bin/node', 'dist/local-client.mjs', '--companion-v1', 'abc']), 'abc')
+  assert.equal(parseCompanionLaunchArgv(['node', 'entry.js', '--companion-v1=abc']), 'abc')
+
+  assert.throws(() => parseCompanionLaunchArgv(['node', 'entry.js', '--companion-v1']), /payload value/u)
+  assert.throws(() => parseCompanionLaunchArgv(['--companion-v1=']), /payload value/u)
+  assert.throws(() => parseCompanionLaunchArgv(['--companion-v1', 'a', '--companion-v1', 'b']), /only once/u)
+  assert.throws(() => parseCompanionLaunchArgv(['--companion-v1=a', '--companion-v1=b']), /only once/u)
+  assert.throws(() => parseCompanionLaunchArgv(['node', 'entry.js', '--companion-v1', 'abc', 'extra']), /positional/u)
+  assert.throws(() => parseCompanionLaunchArgv(['node', 'entry.js', 'extra', '--companion-v1', 'abc']), /positional/u)
+})
+
+test('scrubCompanionEnvironment strips inherited launcher/terminal prefixes and pins DSH_HOME', () => {
+  const env: NodeJS.ProcessEnv = {
+    PATH: '/bin',
+    HOME: '/home/dev',
+    SPLIT_PROCESS_PROFILE: 'pi-tui',
+    SPLIT_PROCESS_DSH_ANCHOR: '/anchor',
+    DSH_PI_TUI_RENDERER: 'tsp',
+    DSH_PI_TUI_LOG_LEVEL: 'debug',
+    OSC7577_TOKEN: 'secret',
+    OSC7577_HANDOFF: 'secret2',
+    DSH_HOME: '/old/home',
+  }
+  scrubCompanionEnvironment(env, dshHome)
+  assert.deepEqual(env, {
+    PATH: '/bin',
+    HOME: '/home/dev',
+    DSH_HOME: dshHome,
+  })
+})

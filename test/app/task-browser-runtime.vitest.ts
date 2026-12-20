@@ -718,7 +718,8 @@ test('review: every task-browser close path resets the dataset scope', () => {
   const open = taskSource.slice(taskSource.indexOf(marker), taskSource.indexOf('const handleWorkflowAction'))
   // Both close paths (row selection and Esc) must reset the scope so the
   // next ordinary Task Center sees the global dataset (plan §10.8).
-  const selectBlock = open.slice(open.indexOf('(value) => {'), open.indexOf('},', open.indexOf('(value) => {')) + 3)
+  const selectMarker = '(value, selectOptions) => {'
+  const selectBlock = open.slice(open.indexOf(selectMarker), open.indexOf('},', open.indexOf(selectMarker)) + 3)
   assert.ok(selectBlock.includes('resetTaskBrowserScope()'),
     'the selection close path must reset the dataset scope')
   assert.ok(selectBlock.includes('activeTaskBrowserToken = undefined'),

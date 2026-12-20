@@ -37,7 +37,8 @@ import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { canonicalFullSessionId } from '../../domain/session/browser.ts'
-import { abandonDiagnosticScope, acquireDiagnosticScope, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
+import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
+import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
   encodeProgramResumeHandoff,
@@ -63,6 +64,7 @@ import {
   type ClientFatalPhase,
 } from './client-fatal-diagnostics.ts'
 import {
+  inspectInstalledProfileScope,
   bindProfileKernelSeat,
   NO_PROCESS_SEAT,
   computeBuildId,
@@ -76,8 +78,12 @@ import {
   type ProcessSeat,
 } from './local-scope.ts'
 import {
+  assertClientHostCompatible,
+  authenticateLocalHost,
   ensureLocalHost,
+  inspectHostProcess,
   observeReplacementHost,
+  readLocalRecord,
   type LocalDiscoveryScope,
   type LocalInstanceRecord,
   type VerifiedLocalHost,
@@ -111,6 +117,13 @@ import { runDetached } from '../../runtime/process/tasks.ts'
 import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
+import {
+  decodeCompanionLaunchPayload,
+  parseCompanionLaunchArgv,
+  scrubCompanionEnvironment,
+  type CompanionLaunchPayloadV1,
+  type CompanionLaunchContext,
+} from '../companion/launch-payload.ts'
 
 /**
  * The Client process's OWN launch directory, captured ONCE at module start.
@@ -140,6 +153,7 @@ interface OfficialClientHostModules {
   readonly PluginPackages: abstract new (...args: never[]) => unknown
   readonly Loader: new (ctx: import('@deepseek-ai/cordis').Context) => import('@deepseek-ai/cordis-plugin-loader').Loader
   readonly loadProfile: (binName: string, name: string, installAnchor: string) => unknown
+  readonly loadProfileDirectory: (binName: string, profileDir: string, installAnchor: string) => unknown
   readonly createRuntimeResolution: (options: {
     installAnchor: string
     profile: unknown
@@ -162,6 +176,7 @@ async function loadOfficialClientHost(anchor: string): Promise<OfficialClientHos
     PluginPackages: appBoot.PluginPackages as OfficialClientHostModules['PluginPackages'],
     Loader: loaderModule.default as OfficialClientHostModules['Loader'],
     loadProfile: appBoot.loadProfile as OfficialClientHostModules['loadProfile'],
+    loadProfileDirectory: appBoot.loadProfileDirectory as OfficialClientHostModules['loadProfileDirectory'],
     createRuntimeResolution: appBoot.createRuntimeResolution as OfficialClientHostModules['createRuntimeResolution'],
     resolveDshHome: homePaths.resolveDshHome as OfficialClientHostModules['resolveDshHome'],
     resolveProfileDir: appBoot.resolveProfileDir as OfficialClientHostModules['resolveProfileDir'],
@@ -2652,7 +2667,7 @@ async function runLocalClientEntryBody(
       // revision's bridge. It must never point at a disposed revision's
       // callback after a same-process surface replacement.
       activeBridge = bridge
-      const { applyRunnerWithRuntime } = await import('../bootstrap.ts')
+      const { applyRunnerWithRuntime } = await loadBootstrapModule()
       // M6-1/F5-B: the ONE automatic Workspace eligibility check. It runs after
       // the official Host authentication and before this surface revision's
       // runner exists; the verdict only permits an AUTO host-path proposal (the
@@ -2668,6 +2683,18 @@ async function runLocalClientEntryBody(
       // The Workspace observation is a new network await. A stop/HMR that
       // aborted the startup while it ran must not mount this revision's runner.
       startupAbort.signal.throwIfAborted()
+      const distLocalClientEntry = join(packageRoot, 'dist', 'local-client.mjs')
+      const companionLaunch: CompanionLaunchContext = {
+        dshAnchor: options.dshAnchor,
+        dshHome,
+        profile: options.profile,
+        hostInstanceId: host.identity.instanceId,
+        nodeExecPath: process.execPath,
+        // A companion pane is an independent Client process: inherited
+        // inspector / profiler flags would contend on the same debug port.
+        nodeExecArgv: process.execArgv.filter(arg => !/^--(?:inspect|cpu-prof|heap-prof)/u.test(arg)),
+        clientEntryPath: existsSync(distLocalClientEntry) ? distLocalClientEntry : (invokedEntry ?? distLocalClientEntry),
+      }
       let runnerFiber: Fiber | undefined
       try {
         runnerFiber = clientContext.plugin(pluginContext => {
@@ -2701,6 +2728,7 @@ async function runLocalClientEntryBody(
             normalPublicLaunch: launchEnvelope !== undefined
               && expectedHostInstanceId === undefined
               && input.mountKind === 'initial',
+            companionLaunch,
           }, launchWorkspace)
         })
         await runnerFiber
@@ -3675,59 +3703,182 @@ function optionsFromEnvironment(): LocalClientEntryOptions {
   }
 }
 
-if (import.meta.main) {
+/**
+ * The ONE allowed lazy composition edge into `app/bootstrap.ts`. It appears
+ * after the official `PluginPackages` resolution mount in source order and is
+ * only called after `await packageFiber` in both the surface and companion
+ * paths.
+ */
+const loadBootstrapModule = () => import('../bootstrap.ts')
+
+export interface CompanionLocalClientEntryDeps {
+  readonly env?: NodeJS.ProcessEnv
+  readonly hostModules?: Pick<
+    OfficialClientHostModules,
+    'Context' | 'PluginPackages' | 'loadProfileDirectory' | 'createRuntimeResolution' | 'resolveProfileDir'
+  >
+  readonly packageRoot?: string
+}
+
+/**
+ * The companion Client entry body: read-only discovery/authentication FIRST,
+ * then read-only Profile load + `Context`/`PluginPackages`, then the dynamic
+ * `./companion-client-entry.ts` import (after `await packageFiber`). Only after
+ * transport and the target domain mount does the session lazily load the
+ * composition-zone host runners.
+ */
+export async function runCompanionLocalClientEntry(
+  payload: CompanionLaunchPayloadV1,
+  deps: CompanionLocalClientEntryDeps = {},
+): Promise<number> {
+  const env = deps.env ?? process.env
+  const hostModules = deps.hostModules ?? await loadOfficialClientHost(payload.dshAnchor)
+  const profileDir = hostModules.resolveProfileDir(payload.profile, payload.dshHome)
+  const invokedEntry = process.argv[1]
+  const packageRoot = deps.packageRoot ?? installedPackageRootFromEntry(
+    invokedEntry === undefined ? import.meta.url : pathToFileURL(invokedEntry).href,
+  )
+  const scope = inspectInstalledProfileScope({
+    dshHome: payload.dshHome,
+    profileDir,
+    packageRoot,
+    dshVersion: readInstalledDshVersion(payload.dshAnchor),
+  }, payload.dshAnchor)
+  const record = readLocalRecord(scope, payload.dshAnchor)
+  if (record === undefined) {
+    throw new Error('companion client: no local Host record exists for this profile scope')
+  }
+  if (record.instanceId !== payload.hostInstanceId) {
+    throw new Error('companion client: the local Host instance does not match the launch payload')
+  }
+  const readKernel = (pid: number) => readKernelProcess(pid, payload.dshAnchor)
+  if (inspectHostProcess(record, undefined, readKernel) !== 'alive') {
+    throw new Error('companion client: the recorded Host process is not alive')
+  }
+  assertClientHostCompatible(record, scope)
+  const startupAbort = new AbortController()
+  const host = await authenticateLocalHost(record, scope, startupAbort.signal, payload.dshAnchor)
+  if (host.identity.instanceId !== payload.hostInstanceId) {
+    throw new Error('companion client: the authenticated Host instance does not match the launch payload')
+  }
+
+  const loadedProfile = hostModules.loadProfileDirectory('companion-client', profileDir, payload.dshAnchor)
+  const resolution = await hostModules.createRuntimeResolution({
+    installAnchor: payload.dshAnchor,
+    profile: loadedProfile,
+  })
+  const context = new hostModules.Context()
+  const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+  const releaseScope = acquireDiagnosticScope('client', env)
   try {
-    await runLocalClientEntry(optionsFromEnvironment())
+    await context.plugin(hostModules.PluginPackages as never, { resolution } as never)
+    const { runCompanionClientSession } = await import('./companion-client-entry.ts')
+    return await runCompanionClientSession({
+      payload,
+      host,
+      scope,
+      context,
+      diag,
+      startupAbort,
+      loadBootstrapModule,
+    })
+  } finally {
+    try {
+      await context.fiber.dispose()
+    } finally {
+      diag.dispose()
+      releaseScope()
+    }
+  }
+}
+
+/**
+ * Decode, environment-sanitize and run one `--companion-v1` launch. All
+ * failures leave through the independent human-readable stderr line; this
+ * branch never enters the surface JSON failure path.
+ */
+export async function runCompanionClientLaunch(
+  encoded: string,
+  options: { readonly stderr?: { write(text: string): unknown }; readonly env?: NodeJS.ProcessEnv } = {},
+): Promise<number> {
+  const stderr = options.stderr ?? process.stderr
+  try {
+    const payload = decodeCompanionLaunchPayload(encoded)
+    scrubCompanionEnvironment(options.env ?? process.env, payload.dshHome)
+    return await runCompanionLocalClientEntry(payload, options.env === undefined ? {} : { env: options.env })
   } catch (error) {
-    const record = {
-      m4a0: 'failure',
-      processRole: 'client',
-      phase: 'startup',
-      pid: process.pid,
-      ...(error instanceof LocalScopeError ? { code: error.code } : {}),
-      error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
+    stderr.write(`companion client failed: ${safeErrorMessage(error)}\n`)
+    return 1
+  }
+}
+
+if (import.meta.main) {
+  let companionEncoded: string | undefined
+  let companionArgvError: unknown
+  try {
+    companionEncoded = parseCompanionLaunchArgv(process.argv)
+  } catch (error) {
+    companionArgvError = error
+  }
+  if (companionArgvError !== undefined) {
+    process.stderr.write(`companion client failed: ${safeErrorMessage(companionArgvError)}\n`)
+    process.exitCode = 1
+  } else if (companionEncoded !== undefined) {
+    process.exitCode = await runCompanionClientLaunch(companionEncoded)
+  } else {
+    try {
+      await runLocalClientEntry(optionsFromEnvironment())
+    } catch (error) {
+      const record = {
+        m4a0: 'failure',
+        processRole: 'client',
+        phase: 'startup',
+        pid: process.pid,
+        ...(error instanceof LocalScopeError ? { code: error.code } : {}),
+        error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
+      }
+      if (process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface') {
+        // Surface mode owns the tty: a launcher/startup failure is a human line
+        // on stderr plus ONE private Client artifact, never a JSON record on the
+        // terminal. This outer catch covers failures before the body try
+        // (environment/anchor/early assembly), so it owns the `pre-entry` phase
+        // even when no Client Context or record sink exists.
+        const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
+        const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
+        const handoffActive = handoff !== undefined && handoff !== '' && !startupHandoffRestoredInProcess
+        const confirmedHandoff = handoffActive && INSTANCE_ID_PATTERN.test(handoff)
+          && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
+        const exact = confirmedHandoff
+          && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
+          && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
+          ? process.env.SPLIT_PROCESS_CLIENT_SESSION
+          : undefined
+        const line = reportSurfaceClientFatal(
+          error,
+          process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
+          'pre-entry',
+          handoffActive,
+          process.env,
+          error,
+          {
+            target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
+            ...(exact === undefined ? {} : { strictTarget: true }),
+            ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
+              ? { handoffMode: 'host-replacement' as const }
+              : {}),
+            ...(!handoffActive
+              ? {}
+              : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
+            hostDiagnostics: isLocalScopeErrorValue(error),
+            hostRestartHint: false,
+          },
+        )
+        routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
+      } else {
+        writeEntryRecord(record)
+      }
+      process.exit(1)
     }
-    if (process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface') {
-      // Surface mode owns the tty: a launcher/startup failure is a human line
-      // on stderr plus ONE private Client artifact, never a JSON record on the
-      // terminal. This outer catch covers failures before the body try
-      // (environment/anchor/early assembly), so it owns the `pre-entry` phase
-      // even when no Client Context or record sink exists.
-      const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
-      const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
-      const handoffActive = handoff !== undefined && handoff !== '' && !startupHandoffRestoredInProcess
-      const confirmedHandoff = handoffActive && INSTANCE_ID_PATTERN.test(handoff)
-        && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
-      const exact = confirmedHandoff
-        && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
-        && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
-        ? process.env.SPLIT_PROCESS_CLIENT_SESSION
-        : undefined
-      const line = reportSurfaceClientFatal(
-        error,
-        process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
-        'pre-entry',
-        handoffActive,
-        process.env,
-        error,
-        {
-          target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
-          ...(exact === undefined ? {} : { strictTarget: true }),
-          ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
-            ? { handoffMode: 'host-replacement' as const }
-            : {}),
-          ...(!handoffActive
-            ? {}
-            : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
-          hostDiagnostics: isLocalScopeErrorValue(error),
-          hostRestartHint: false,
-        },
-      )
-      routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
-    } else {
-      writeEntryRecord(record)
-    }
-    process.exit(1)
   }
 }

@@ -111,6 +111,12 @@ export interface SurfaceLifecycleDeps {
    */
   readonly disposeProgramResume: () => void
   /**
+   * Release the Client-local companion pane controller (abort in-flight host
+   * probes/opens and clear the in-memory handle index). Per frozen decision D1
+   * this NEVER closes an already-open companion pane.
+   */
+  readonly disposeCompanionController?: () => void
+  /**
    * H1: release the official Connection-generation subscription that
    * re-establishes the ONE Remote progress watch after a transport rollover.
    * It is an independent ordered teardown step: a throwing real unsubscribe
@@ -188,6 +194,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposePastedImageIntake,
     disposeHerdrReporter,
     disposeProgramResume,
+    disposeCompanionController = () => {},
     disposeRemoteProgressGeneration,
     retireOwnedSession,
     disposeSelectedTransport,
@@ -318,6 +325,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       () => disposeHerdrReporter(),
       () => disposeProgramResume(),
       () => disposeRemoteProgressGeneration(),
+      () => disposeCompanionController(),
       // The mounted TuiApp, the plugin keybinding sync, the theme-unload hook
       // and the extension surface bridge are released by their surface owner
       // (A4): the runner steps around this call release only what the runner

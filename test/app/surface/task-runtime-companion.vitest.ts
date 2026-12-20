@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict'
+import { afterEach, test, vi } from 'vitest'
+import { TuiApp, type OwnedRunner } from '../../../src/tui-app.ts'
+import { VirtualTerminal } from '../../support/virtual-terminal.ts'
+import { createDiag } from '../../../src/runtime/process/diagnostics.ts'
+import { runOwned } from '../../../src/runtime/process/tasks.ts'
+import { displaySeamStub } from '../../support/display-seam-stub.ts'
+import {
+  createTaskRuntime,
+  type TaskRuntime,
+  type TaskSurfaceSource,
+} from '../../../src/app/surface/task-runtime.ts'
+import { pituiTaskCenterPresentation } from '../../../src/app/surface/task-presentation-pitui.ts'
+import type { TaskBrowserJobInput } from '../../../src/domain/task/browser.ts'
+import type { JobObservationPort } from '../../../src/runtime/job-observation-port.ts'
+import type { SessionSubject } from '../../../src/app/session/subject.ts'
+import { JobInspectorPanel } from '../../../src/tui/panels/job-inspector-panel.ts'
+import {
+  createGatedCompanionRouter,
+  type CompanionOpenRouter,
+  type CompanionTargetSpec,
+} from '../../../src/app/companion/open-router.ts'
+
+const apps: TuiApp[] = []
+afterEach(() => {
+  for (const app of apps.splice(0)) {
+    if (!app.isDisposed()) app.dispose()
+  }
+  vi.restoreAllMocks()
+})
+
+const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+
+interface RouteCall {
+  readonly spec: CompanionTargetSpec
+  readonly options: { readonly forceFullscreen?: boolean } | undefined
+}
+
+async function harness(options: {
+  readonly router: CompanionOpenRouter
+  readonly currentTheme?: () => 'dark' | 'light' | undefined
+  readonly jobKind?: string
+  readonly jobStatus?: string
+  readonly subagentChildSessionId?: string
+}): Promise<{
+  readonly app: TuiApp
+  readonly vt: VirtualTerminal
+  readonly tasks: TaskRuntime
+  readonly opened: Array<{ readonly sessionId: string | undefined; readonly jobId: string; closed: number }>
+  readonly notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }>
+  readonly enteredViews: unknown[]
+  readonly subject: SessionSubject
+  readonly setSubjectCurrent: (value: boolean) => void
+}> {
+  const vt = new VirtualTerminal(140, 36)
+  const owned: OwnedRunner = (label, task, settle) => runOwned(label, task, { ...settle, diag })
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {}, runOwned: owned }, {
+    displayState: { preset: 'full' },
+  })
+  app.start()
+  apps.push(app)
+  const subject = {} as SessionSubject
+  let subjectCurrent = true
+  const opened: Array<{ readonly sessionId: string | undefined; readonly jobId: string; closed: number }> = []
+  const notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }> = []
+  const enteredViews: unknown[] = []
+  const rows: TaskBrowserJobInput[] = [{
+    id: 'job-1',
+    kind: options.jobKind ?? 'bash',
+    label: 'bash · build',
+    status: options.jobStatus ?? 'running',
+    detail: 'compile step',
+    startedAt: Date.now() - 1_000,
+  }]
+  const jobObservation: JobObservationPort = {
+    open(sessionId, jobId) {
+      const record = { sessionId, jobId, closed: 0 }
+      opened.push(record)
+      return () => { record.closed += 1 }
+    },
+    stop: async () => ({ kind: 'requested' }),
+  }
+  const source: TaskSurfaceSource = {
+    sessionId: () => 'sess-1',
+    captureSubject: () => subject,
+    subjectMatches: candidate => subjectCurrent && candidate === subject,
+    enterView: async (...args: unknown[]) => { enteredViews.push(args) },
+    interruptSubagent: async () => ({ kind: 'committed' } as never),
+    rowSelectionDisposition: (row, jobDetail) => row === undefined || row.kind === 'job' ? jobDetail : 'close',
+    subagentJobTranscriptId: () => options.subagentChildSessionId,
+    subagentJobViewHint: status => status,
+    jobObservation,
+    jobs: {
+      list: () => rows,
+      subscribe: () => () => {},
+    },
+  }
+  const tasks = createTaskRuntime({
+    mounted: () => app,
+    display: () => displaySeamStub({
+      supportsTaskCenter: true,
+      notify: (text, kind) => { notices.push({ text, kind }) },
+    }),
+    presentation: () => pituiTaskCenterPresentation(app),
+    isCleanedUp: () => false,
+    attention: {
+      rows: () => [],
+      reconcile: () => {},
+      publish: () => {},
+      reopen: () => true,
+    },
+    publishActivity: () => {},
+    companionRouter: options.router,
+    ...(options.currentTheme === undefined ? {} : { currentTheme: options.currentTheme }),
+  })
+  tasks.attachTasks(source, { diag, isCleanedUp: () => false })
+  tasks.refreshTasks()
+  await vi.waitFor(() => { assert.ok(tasks.globalRows().length >= 1) })
+  return {
+    app,
+    vt,
+    tasks,
+    opened,
+    notices,
+    enteredViews,
+    subject,
+    setSubjectCurrent: (value: boolean) => { subjectCurrent = value },
+  }
+}
+
+function recordingRouter(canSplit = true): {
+  readonly router: CompanionOpenRouter
+  readonly calls: RouteCall[]
+} {
+  const calls: RouteCall[] = []
+  return {
+    calls,
+    router: {
+      canSplitRight: () => canSplit,
+      open: async (spec, openOptions) => {
+        calls.push({ spec, options: openOptions })
+        return { kind: 'opened-pane', host: 'tmux', paneId: '%1' }
+      },
+    },
+  }
+}
+
+test('openJobView takes the split path, returns close, and captures theme/opening into the job payload', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router, currentTheme: () => 'light' })
+  assert.equal(h.tasks.openJobView('job-1'), 'close')
+  assert.equal(calls.length, 1)
+  const { spec, options } = calls[0]!
+  assert.equal(options, undefined)
+  assert.equal(spec.targetKey, 'job:sess-1:job-1')
+  assert.equal(spec.slotClass, 'readonly-inspector')
+  assert.equal(spec.title, 'bash · build')
+  assert.deepEqual(spec.payload, {
+    kind: 'job',
+    sessionId: 'sess-1',
+    jobId: 'job-1',
+    opening: { kind: 'bash', label: 'bash · build', status: 'running' },
+    theme: 'light',
+  })
+  assert.equal(h.opened.length, 0, 'the split path does not open the local fullscreen inspector')
+})
+
+test('the split controller fallback enforces the subject fence and opens the fullscreen Job inspector', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router })
+  assert.equal(h.tasks.openJobView('job-1'), 'close')
+  const spec = calls[0]!.spec
+  h.setSubjectCurrent(false)
+  await spec.openFullscreen()
+  assert.equal(h.opened.length, 0, 'a stale subject never opens the fallback workspace')
+  h.setSubjectCurrent(true)
+  await spec.openFullscreen()
+  assert.equal(h.opened.length, 1)
+  await h.vt.waitForRender()
+  assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
+})
+
+test('a blocking workspace makes the async fullscreen fallback degrade to a concise info notice', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router })
+  const existing = h.app.openJobInspector({
+    initial: { opening: { jobId: 'job-0', kind: 'bash', label: 'other', status: 'running' } },
+    canStop: () => false,
+    onStop: () => {},
+    onClose: () => {},
+  })
+  try {
+    assert.equal(h.tasks.openJobView('job-1'), 'close')
+    await calls[0]!.spec.openFullscreen()
+    assert.equal(h.notices.length, 1)
+    assert.equal(h.notices[0]!.kind, 'info')
+    assert.match(h.notices[0]!.text, /^Job view unavailable:/u)
+  } finally {
+    existing.close()
+  }
+})
+
+test('forceFullscreen keeps the existing synchronous Job path and suppresses companion routing', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router })
+  assert.equal(h.tasks.openJobView('job-1', { forceFullscreen: true }), 'keep-open')
+  assert.equal(calls.length, 0)
+  assert.equal(h.opened.length, 1)
+  await h.vt.waitForRender()
+  assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
+})
+
+test('a subagent job row with a stable child session id stays non-splittable', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router, jobKind: 'subagent', subagentChildSessionId: 'child-1' })
+  assert.equal(h.tasks.openJobView('job-1'), 'close')
+  assert.equal(calls.length, 0, 'a stable child id keeps the existing transcript route')
+  await vi.waitFor(() => assert.equal(h.enteredViews.length, 1))
+  assert.equal(h.opened.length, 0)
+})
+
+test('openQuickTaskItem routes a running Job through the same split companion router', async () => {
+  const { router, calls } = recordingRouter()
+  const h = await harness({ router })
+  assert.equal(h.tasks.openQuickTaskItem('job:job-1'), true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.spec.targetKey, 'job:sess-1:job-1')
+  assert.equal(calls[0]!.spec.payload.kind, 'job')
+})
+
+test('the Task Browser predicate hides split actions for a stable-child subagent Job and shows them for ordinary Jobs', async () => {
+  const { router } = recordingRouter()
+  const h = await harness({ router })
+  h.tasks.openTasksBrowser('full')
+  await h.vt.waitForRender()
+  const frame = h.vt.getViewport().join('\n')
+  assert.ok(frame.includes('Enter open right'), `split-capable Job row advertises Open right:\n${frame}`)
+  assert.ok(frame.includes('Shift+F fullscreen'), 'split-capable Job row advertises Fullscreen')
+  h.tasks.disposeTaskBrowser()
+  h.app.dispose()
+
+  const stable = await harness({ router, jobKind: 'subagent', subagentChildSessionId: 'child-1' })
+  stable.tasks.openTasksBrowser('full')
+  await stable.vt.waitForRender()
+  const stableFrame = stable.vt.getViewport().join('\n')
+  assert.equal(stableFrame.includes('Open right ['), false)
+  assert.ok(stableFrame.includes('Enter open'), 'non-splittable row keeps the original copy')
+})
+
+test('a TSP-gated router falls back to the fullscreen-only path while the renderer flag is active', async () => {
+  const { router, calls } = recordingRouter()
+  let blocked = true
+  const gated = createGatedCompanionRouter(() => router, () => blocked)
+  assert.equal(gated.canSplitRight(), false)
+  const h = await harness({ router: gated })
+  assert.equal(h.tasks.openJobView('job-1'), 'keep-open')
+  assert.equal(calls.length, 0)
+  assert.equal(h.opened.length, 1)
+  await h.vt.waitForRender()
+  assert.ok(h.app.focusedComponentForTest() instanceof JobInspectorPanel)
+
+  let fullscreenCalls = 0
+  const spec: CompanionTargetSpec = {
+    targetKey: 'job:sess-1:job-1',
+    slotClass: 'readonly-inspector',
+    title: 'job',
+    payload: { kind: 'job', sessionId: 'sess-1', jobId: 'job-1' },
+    openFullscreen: async () => { fullscreenCalls += 1 },
+  }
+  const fallback = await gated.open(spec)
+  assert.equal(fallback.kind, 'opened-fullscreen')
+  assert.equal(fullscreenCalls, 1)
+  assert.equal(calls.length, 0, 'the blocked TSP renderer never reaches the companion controller')
+
+  blocked = false
+  assert.equal(gated.canSplitRight(), true)
+  const delegated = await gated.open(spec)
+  assert.deepEqual(delegated, { kind: 'opened-pane', host: 'tmux', paneId: '%1' })
+  assert.equal(calls.length, 1)
+  assert.equal(fullscreenCalls, 1, 'the unblocked controller owns the open')
+})

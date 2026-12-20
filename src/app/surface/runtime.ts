@@ -197,6 +197,7 @@ import {
   type TaskSurfaceRead,
   type TaskSurfaceSource,
 } from './task-runtime.ts'
+import type { CompanionOpenRouter } from '../companion/open-router.ts'
 import {
   createAgentContextIdentity,
   type AgentContextIdentity,
@@ -1066,6 +1067,10 @@ export interface SurfaceRuntimeOptions {
    *  (registered, not Host-owned) — the real business-entry fact the Welcome
    *  button paints, never the presence of a painted button. */
   readonly sessionBrowserAvailable?: () => boolean
+  /** Split-Client companion-pane router (absent/default = fullscreen-only). */
+  readonly companionRouter?: CompanionOpenRouter
+  /** Current surface theme family used as the companion Job's tone hint. */
+  readonly currentTheme?: () => 'dark' | 'light' | undefined
   /**
    * Mouse PR4: the LATE-BOUND UI entry into the registered `/tasks` command
    * (the TSP native Tasks status segment's only pointer entry). Same
@@ -1955,6 +1960,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   // controller stays with its own owner below).
   const task = createTaskRuntime({
     mounted: () => mounted(),
+    ...(options.companionRouter === undefined ? {} : { companionRouter: options.companionRouter }),
+    ...(options.currentTheme === undefined ? {} : { currentTheme: options.currentTheme }),
     display: () => displaySeam(),
     // B3-A1: the Task Center presentation sink is read LATE because this owner
     // is constructed before the renderer mount transfers the terminal. The

@@ -40,6 +40,8 @@ type TaskMouseAction =
   | 'team-close'
   | 'team-search-back'
   | 'filter-cancel'
+  | 'open'
+  | 'open-fullscreen'
 
 interface TaskMouseActionHit {
   action: TaskMouseAction
@@ -114,6 +116,8 @@ export interface TaskPanelOptions {
   enableSearch?: boolean
   /** Stop intent emitted only after its existing keyboard confirmation. */
   onStop?: (value: string) => void
+  /** Per-row companion split capability for the selected Work Job row. */
+  canSplitRow?: (value: string) => boolean
   /** Whether this browser is currently mounted inside the AltScreen pointer route. */
   mouseActionsEnabled?: () => boolean
   /**
@@ -221,7 +225,10 @@ export class TaskBrowserPanel implements Component, Focusable {
   private mousePressedAction: TaskMouseActionGesture | undefined
   /** FR2: the ONE captured last-painted pointer gesture (tab / team row / filter). */
   private fr2Pressed: Fr2Gesture | undefined
-  private readonly onSelect: (value: string) => void
+  private readonly onSelect: (
+    value: string,
+    options?: { readonly forceFullscreen?: boolean },
+  ) => void
   private readonly onCancel: () => void
   private readonly onStop: ((value: string) => void) | undefined
   private readonly onViewportExpose: ((ids: readonly string[]) => void) | undefined
@@ -266,7 +273,10 @@ export class TaskBrowserPanel implements Component, Focusable {
     items: readonly TaskPanelItem[],
     maxVisible: number,
     options: TaskPanelOptions,
-    onSelect: (value: string) => void,
+    onSelect: (
+      value: string,
+      options?: { readonly forceFullscreen?: boolean },
+    ) => void,
     onCancel: () => void,
     requestRender: () => void,
   ) {
@@ -1276,6 +1286,13 @@ export class TaskBrowserPanel implements Component, Focusable {
       return this.filterOpen && this.pendingStopValue === undefined && this.interactionCurrent?.() !== false
     }
     const selected = this.selectedItem()
+    if (target.action === 'open' || target.action === 'open-fullscreen') {
+      return this.pageView === 'work' && !this.filterOpen && !this.searchMode
+        && this.pendingStopValue === undefined && this.interactionCurrent?.() !== false
+        && target.pendingValue === undefined
+        && selected?.value === target.value
+        && this.options.canSplitRow?.(selected.value) === true
+    }
     if (target.action === 'stop') {
       return target.pendingValue === undefined
         && this.pendingStopValue === undefined
@@ -1291,10 +1308,10 @@ export class TaskBrowserPanel implements Component, Focusable {
     return target.pendingValue === target.value && this.pendingStopValue === target.value
   }
 
-  private openSelected(): void {
+  private openSelected(options?: { readonly forceFullscreen?: boolean }): void {
     const item = this.selectedItem()
     if (item === undefined) return
-    this.onSelect(item.value)
+    this.onSelect(item.value, options)
   }
 
   private requestStop(): void {
@@ -1434,6 +1451,19 @@ export class TaskBrowserPanel implements Component, Focusable {
 
     if (componentKeymap.matches(data, 'tasks.search.enter')) {
       this.enterSearchMode()
+      return
+    }
+    if (
+      this.pageView === 'work'
+      && !this.searchMode
+      && !this.filterOpen
+      && this.pendingStopValue === undefined
+      && componentKeymap.matches(data, 'tasks.open.fullscreen')
+    ) {
+      const selected = this.selectedItem()
+      if (selected !== undefined && this.options.canSplitRow?.(selected.value) === true) {
+        this.openSelected({ forceFullscreen: true })
+      }
       return
     }
     // Full Work Tracked only, after the four owning states above: `j` toggles
@@ -1731,6 +1761,8 @@ export class TaskBrowserPanel implements Component, Focusable {
     else if (action === 'work-close' || action === 'team-close') this.onCancel()
     else if (action === 'work-search-back') this.exitSearchMode()
     else if (action === 'team-search-back') this.exitTeamSearchMode()
+    else if (action === 'open') this.openSelected()
+    else if (action === 'open-fullscreen') this.openSelected({ forceFullscreen: true })
     else {
       this.filterOpen = false
       this.requestRender()
@@ -2553,10 +2585,25 @@ export class TaskBrowserPanel implements Component, Focusable {
         add({ text: 'Esc back', priority: 1000 })
       }
     } else {
-      add({ text: 'Enter open', priority: 90 })
+      const selected = this.selectedItem()
+      const canSplit = selected !== undefined && this.options.canSplitRow?.(selected.value) === true
+      if (canSplit) {
+        if (this.options.mouseActionsEnabled?.() === true) {
+          add({ text: `Open right [${componentKeymap.keyHint('tasks.open')}]`, priority: 90 }, {
+            action: 'open', value: selected!.value, pendingValue: undefined, role: 'primary',
+          })
+          add({ text: `Fullscreen [${componentKeymap.keyHint('tasks.open.fullscreen')}]`, priority: 65 }, {
+            action: 'open-fullscreen', value: selected!.value, pendingValue: undefined, role: 'secondary',
+          })
+        } else {
+          add({ text: `${componentKeymap.keyHint('tasks.open')} open right`, priority: 90 })
+          add({ text: `${componentKeymap.keyHint('tasks.open.fullscreen')} fullscreen`, priority: 65 })
+        }
+      } else {
+        add({ text: 'Enter open', priority: 90 })
+      }
       add({ text: '↑↓ select', priority: 80 })
       add({ text: '←→ tree', priority: 70 })
-      const selected = this.selectedItem()
       if (this.canStop(selected)) {
         if (this.options.mouseActionsEnabled?.() === true) {
           const key = componentKeymap.keysFor('tasks.stop')[0]

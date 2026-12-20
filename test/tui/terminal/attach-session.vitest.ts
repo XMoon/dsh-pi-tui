@@ -196,6 +196,7 @@ function createFixture(options: {
   readonly env?: Partial<TerminalEnvironment>
   readonly stdinTTY?: boolean
   readonly stdoutTTY?: boolean
+  readonly signal?: AbortSignal
 } = {}) {
   const stdin = new FakeStdin()
   const stdout = new FakeStdout(options.columns ?? 80, options.rows ?? 24)
@@ -227,6 +228,7 @@ function createFixture(options: {
     terminalId: TERMINAL_ID,
     stdin,
     stdout,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   })
   return {
     stdin,
@@ -856,4 +858,31 @@ test('non-TTY streams are refused before any escape sequence or raw-mode change'
   assert.deepEqual(await outFixture.result, { reason: 'not-tty' })
   assert.equal(outFixture.stdout.writes.length, 0)
   assert.equal(outFixture.attachCalls(), 0)
+})
+
+test('an external AbortSignal detaches and restores the terminal without closing the Host terminal', async () => {
+  const controller = new AbortController()
+  const fixture = await started({ signal: controller.signal })
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  assert.equal(fixture.stdin.rawMode, true)
+  controller.abort()
+  const result = await fixture.result
+  assert.equal(result.reason, 'detached')
+  assert.ok(stream.disposeCalls >= 1, 'the remote stream handle is disposed')
+  assert.equal(fixture.closeCalls(), 0, 'detaching never closes the Host PTY')
+  assertTerminalRestored(fixture)
+})
+
+test('a pre-aborted signal detaches before entering the alt screen or raw mode', async () => {
+  const controller = new AbortController()
+  controller.abort()
+  const fixture = createFixture({ signal: controller.signal })
+  const result: TerminalAttachResult = await fixture.result
+  assert.deepEqual(result, { reason: 'detached' })
+  assert.equal(fixture.stdout.writes.length, 0)
+  assert.deepEqual(fixture.stdin.setRawCalls, [])
+  assert.equal(fixture.attachCalls(), 0)
+  assert.equal(fixture.closeCalls(), 0)
 })

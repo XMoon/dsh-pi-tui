@@ -174,6 +174,17 @@ export function formatKeyId(key: KeyId): string {
 export const TERMINAL_ATTACH_DETACH_KEY: KeyId = 'ctrl+]'
 export const TERMINAL_ATTACH_DETACH_LABEL = formatKeyId(TERMINAL_ATTACH_DETACH_KEY)
 
+/**
+ * The fixed companion-pane chords owned by focused surfaces (no Host keymap
+ * action / remap exists): the Terminals overlay forces a fullscreen attach,
+ * while the standalone companion Job view uses its own find and close keys.
+ */
+export const TERMINAL_OPEN_FULLSCREEN_KEY: KeyId = 'shift+f'
+export const TERMINAL_OPEN_FULLSCREEN_LABEL = formatKeyId(TERMINAL_OPEN_FULLSCREEN_KEY)
+export const COMPANION_JOB_FIND_KEY: KeyId = 'ctrl+f'
+export const COMPANION_JOB_FIND_LABEL = formatKeyId(COMPANION_JOB_FIND_KEY)
+export const COMPANION_JOB_EXIT_KEY: KeyId = 'ctrl+c'
+
 /** Format a `<leader>X` sequence label (`<leader>t` → `Leader T`). */
 export function formatLeaderSequence(completingKey: KeyId): string {
   return `Leader ${formatKeyId(completingKey)}`

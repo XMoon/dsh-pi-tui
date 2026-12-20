@@ -227,6 +227,12 @@ export const SCOPED_STRING_ALLOWLIST: ReadonlyArray<{ readonly file: string; rea
   // attach bypasses the Host keymap, so the fixed chord id lives in the
   // key-label authority and all user-facing labels derive from it.
   { file: 'src/tui/keybindings/hints.ts', line: "export const TERMINAL_ATTACH_DETACH_KEY: KeyId = 'ctrl+]'" },
+  // (16) The focused companion surfaces' fixed chords (Slice 2): the
+  // Terminals overlay force-fullscreen key and the standalone companion Job
+  // view's find/exit keys are component-local (no Host keymap action).
+  { file: 'src/tui/keybindings/hints.ts', line: "export const TERMINAL_OPEN_FULLSCREEN_KEY: KeyId = 'shift+f'" },
+  { file: 'src/tui/keybindings/hints.ts', line: "export const COMPANION_JOB_FIND_KEY: KeyId = 'ctrl+f'" },
+  { file: 'src/tui/keybindings/hints.ts', line: "export const COMPANION_JOB_EXIT_KEY: KeyId = 'ctrl+c'" },
 ]
 
 /** One detected violation (a host chord or a hard-coded label). */

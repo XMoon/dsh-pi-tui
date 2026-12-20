@@ -26,10 +26,9 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
-import * as clientStore from '@deepseek-ai/dsh-client-store'
 import type * as typertRegistryClient from '@deepseek-ai/dsh-typert-registry/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
@@ -64,6 +63,22 @@ import type {
 import type { RemoteWorkspaceFollowFrameLike } from '../../runtime/remote/session-lifecycle-remote.ts'
 import type { RemoteConnectionGeneration } from '../../runtime/remote/session-reader-remote.ts'
 import { mergeCause } from './dispose-cause.ts'
+import {
+  CLIENT_PLATFORM_MODULES,
+  captureScopedClientBundleOnce,
+  createPlatformRequire,
+  createScopedClientModuleLoader,
+  installScopedModuleLoaderShim,
+  requireRemoteContribution,
+} from './client-module-loader.ts'
+
+export {
+  CLIENT_PLATFORM_MODULES,
+  createPlatformRequire,
+  createScopedClientModuleLoader,
+  installScopedModuleLoaderShim,
+  requireRemoteContribution,
+} from './client-module-loader.ts'
 
 export type { ActionCardsPort } from '../../runtime/action-cards-port.ts'
 
@@ -97,40 +112,8 @@ export const OFFICIAL_CLIENT_BUNDLES = [
   { specifier: '@deepseek-ai/dsh-api-job-controller/client', id: '@deepseek-ai/dsh-api-job-controller' },
 ] as const
 
-type ClientBundleId = (typeof OFFICIAL_CLIENT_BUNDLES)[number]['id']
-
-type ModuleFactory = (requireModule: (specifier: string) => unknown) => unknown
-type ModuleLoader = (registration: { id: string; factory: ModuleFactory }) => void
-
 /** Expected registration ids, in dependency order. */
-const EXPECTED_REGISTRATION_IDS: readonly ClientBundleId[] = OFFICIAL_CLIENT_BUNDLES.map(bundle => bundle.id)
-
-/**
- * The official web shell's platform static modules, which the browser-form
- * `/client` bundles resolve through the Loader's `require` (the published web
- * seed shares exactly these singletons). The Node Client shell is that shell:
- * it supplies the installed Harness-family `@deepseek-ai/dsh-client-store`
- * instance instead of relying on a transitive resolution from a bundle's own
- * package graph. `@deepseek-ai/cordis` is imported directly by this module and
- * therefore already resolves normally.
- */
-/** The ONE platform static module table the official `/client` bundle loader
- * receives. Exported only as a module-internal seam (never a package export)
- * so the L5 contract test can prove every factory sees the same namespace. */
-export const CLIENT_PLATFORM_MODULES: Readonly<Record<string, unknown>> = {
-  '@deepseek-ai/dsh-client-store': clientStore,
-}
-
-/** The loader's bare-dependency resolver: platform statics first, then the
- *  CALLER's installation resolver. The real Client passes the DSH anchor
- *  resolver so every non-platform dependency of a browser-form bundle also
- *  resolves from the anchored installation, never from an unrelated source
- *  tree. */
-function createPlatformRequire(fallback: (specifier: string) => unknown): (specifier: string) => unknown {
-  return specifier => Object.hasOwn(CLIENT_PLATFORM_MODULES, specifier)
-    ? CLIENT_PLATFORM_MODULES[specifier]
-    : fallback(specifier)
-}
+const EXPECTED_REGISTRATION_IDS: readonly string[] = OFFICIAL_CLIENT_BUNDLES.map(bundle => bundle.id)
 
 /** Process-wide single-flight capture; module code evaluates once per process. */
 let officialClientModulesPromise: Promise<OfficialClientModules> | undefined
@@ -156,180 +139,20 @@ export function loadOfficialClientModulesOnce(): Promise<OfficialClientModules> 
   return officialClientModulesPromise
 }
 
-/**
- * Exact scoped loader capture: install a temporary `window.__ModuleLoader__`,
- * dynamic-import the six bundles in dependency order, admit each bundle from
- * exactly the channel the published `./client` entry selected (loader
- * registration or standalone Node module — see {@link captureOfficialClientModules}),
- * freeze the module-export table, and restore the previous process state in
- * `finally` — before any Client Context exists.
- */
-/**
- * The exact scoped loader admission rules (module-internal seam, exercised by
- * the L5 loader-exactness test): reject an unknown registration id, a
- * duplicate id, a non-function factory, and a `/client` dependency requested
- * before its dependency-order capture; admit a directly imported Node bundle
- * for an id the loader did not register; report missing expected ids.
- */
-export function createScopedClientModuleLoader(
-  expectedIds: readonly string[],
-  /**
-   * The bare-specifier resolver a captured bundle uses for its non-`/client`
-   * dependencies. Defaults to this module's own installation; an installed
-   * Client process passes the resolver anchored at its real DSH installation
-   * so no source-tree copy can participate.
-   */
-  requireFrom: (specifier: string) => unknown = createRequire(import.meta.url),
-): {
-  load: ModuleLoader
-  requireModule: (specifier: string) => unknown
-  registeredIds(): readonly string[]
-  acceptImported(id: string, module: unknown): void
-  assertComplete(): void
-} {
-  const nodeRequire = requireFrom
-  const registrations = new Map<string, ModuleFactory>()
-  const captured = new Map<string, unknown>()
-
-  const requireModule = (specifier: string): unknown => {
-    if (specifier.endsWith('/client')) {
-      const id = specifier.slice(0, -'/client'.length)
-      const module = captured.get(id)
-      if (module === undefined) {
-        throw new Error(`official Client module ${specifier} was requested before ${id} was captured`)
-      }
-      return module
-    }
-    return nodeRequire(specifier)
-  }
-
-  const load: ModuleLoader = ({ id, factory }) => {
-    if (!expectedIds.includes(id)) {
-      throw new Error(`official Client bundle loader received an unexpected registration id: ${String(id)}`)
-    }
-    if (registrations.has(id)) {
-      throw new Error(`official Client bundle ${id} registered twice`)
-    }
-    if (typeof factory !== 'function') {
-      throw new Error(`official Client bundle ${id} registered a non-function factory`)
-    }
-    registrations.set(id, factory)
-    captured.set(id, factory(requireModule))
-  }
-
-  /**
-   * Admit one directly imported bundle whose `./client` entry did not register
-   * through the loader shim (the standalone Node variant). The module joins the
-   * SAME table {@link requireModule} resolves `/client` dependencies from, so a
-   * registering bundle can still depend on a Node-variant one. A bundle that did
-   * register is left to its own registration: the browser factory result is the
-   * authoritative module for that id.
-   * @param id - the bundle's registration id.
-   * @param module - the imported module namespace.
-   * @throws when the id is unexpected or already admitted by a direct import.
-   */
-  const acceptImported = (id: string, module: unknown): void => {
-    if (!expectedIds.includes(id)) {
-      throw new Error(`official Client bundle import produced an unexpected id: ${String(id)}`)
-    }
-    if (registrations.has(id)) return
-    if (captured.has(id)) {
-      throw new Error(`official Client bundle ${id} was imported as a Node module twice`)
-    }
-    captured.set(id, module)
-  }
-
-  return {
-    load,
-    requireModule,
-    registeredIds: () => [...registrations.keys()],
-    acceptImported,
-    assertComplete(): void {
-      for (const id of expectedIds) {
-        if (!captured.has(id)) {
-          throw new Error(`official Client bundle ${id} was neither registered through __ModuleLoader__ nor imported as a Node module`)
-        }
-      }
-    },
-  }
-}
-
-/**
- * Install the temporary `window.__ModuleLoader__` shim around exactly the six
- * bundle imports, preserving the exact previous process state: when
- * `globalThis.window` is absent, only the minimal temporary object is created
- * and deleted again; when a `window` own property already exists (including a
- * property whose value is `undefined`/`null`, and accessor descriptors), its
- * exact property descriptor is restored, and any pre-existing
- * `__ModuleLoader__` property descriptor on an existing window object is
- * preserved and restored verbatim.
- * @returns the restore function; it must run before any Client plugin executes
- * (and on every failure path).
- */
-export function installScopedModuleLoaderShim(load: ModuleLoader): () => void {
-  const globalScope = globalThis as Record<string, unknown>
-  const previousWindowDescriptor = Object.getOwnPropertyDescriptor(globalScope, 'window')
-  const previousWindowValue = previousWindowDescriptor?.value
-  const usableExistingWindow = (typeof previousWindowValue === 'object' && previousWindowValue !== null)
-    || typeof previousWindowValue === 'function'
-  let previousLoaderDescriptor: PropertyDescriptor | undefined
-
-  const install = (): void => {
-    if (usableExistingWindow) {
-      const existingWindow = previousWindowValue as Record<string, unknown>
-      previousLoaderDescriptor = Object.getOwnPropertyDescriptor(existingWindow, '__ModuleLoader__')
-      existingWindow.__ModuleLoader__ = { load }
-    } else {
-      Object.defineProperty(globalScope, 'window', {
-        configurable: true,
-        writable: true,
-        value: { __ModuleLoader__: { load } },
-      })
-    }
-  }
-  const restore = (): void => {
-    if (previousWindowDescriptor === undefined) {
-      delete globalScope.window
-      return
-    }
-    Object.defineProperty(globalScope, 'window', previousWindowDescriptor)
-    if (usableExistingWindow) {
-      const existingWindow = previousWindowValue as Record<string, unknown>
-      if (previousLoaderDescriptor === undefined) {
-        delete existingWindow.__ModuleLoader__
-      } else {
-        Object.defineProperty(existingWindow, '__ModuleLoader__', previousLoaderDescriptor)
-      }
-    }
-  }
-
-  install()
-  return restore
-}
-
 async function captureOfficialClientModules(): Promise<OfficialClientModules> {
-  const loader = createScopedClientModuleLoader(
-    EXPECTED_REGISTRATION_IDS,
-    createPlatformRequire(createRequire(import.meta.url)),
-  )
-
-  const restoreShim = installScopedModuleLoaderShim(loader.load)
-  try {
-    for (const bundle of OFFICIAL_CLIENT_BUNDLES) {
-      // Each published `./client` entry selects its own channel: the browser
-      // variant registers through the shim above, the standalone Node variant
-      // is admitted directly. `acceptImported` is a no-op for a bundle that
-      // registered itself.
-      loader.acceptImported(bundle.id, await import(bundle.specifier))
-    }
-    loader.assertComplete()
-  } finally {
-    restoreShim()
-  }
-
+  const anchor = fileURLToPath(import.meta.url)
+  const requireFrom = createRequire(import.meta.url)
   const captured = new Map<string, unknown>()
-  for (const id of EXPECTED_REGISTRATION_IDS) {
-    captured.set(id, loader.requireModule(`${id}/client`))
+  for (const bundle of OFFICIAL_CLIENT_BUNDLES) {
+    const module = await captureScopedClientBundleOnce({
+      anchor,
+      bundleId: bundle.id,
+      specifier: bundle.specifier,
+      expectedIds: EXPECTED_REGISTRATION_IDS,
+      accepted: [...captured.entries()].map(([id, capturedModule]) => ({ id, module: capturedModule })),
+      requireFromAnchor: requireFrom,
+    })
+    captured.set(bundle.id, module)
   }
   return freezeOfficialClientModules(captured)
 }
@@ -454,18 +277,6 @@ export const PROFILE_OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS = [
   '@deepseek-ai/dsh-client-ui-sidechat/remote',
 ] as const
 
-/** Validate one generated Remote contribution module namespace. */
-function requireRemoteContribution(specifier: string, contribution: unknown): TypertRemoteContribution {
-  if (
-    typeof contribution !== 'object'
-    || contribution === null
-    || !Array.isArray((contribution as { readonly descriptors?: unknown }).descriptors)
-  ) {
-    throw new Error(`remote client domains: installed ${specifier} is not a generated Remote contribution`)
-  }
-  return contribution as TypertRemoteContribution
-}
-
 /** Only an absent package or an absent subpath export is an optional skip. */
 function isOptionalContributionSkipError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) return false
@@ -530,30 +341,28 @@ interface InstalledClientDomainModules {
 const installedClientDomainModules = new Map<string, Promise<InstalledClientDomainModules>>()
 
 /** Capture the six official `/client` bundles through the installation anchor. */
-async function captureInstalledOfficialClientModules(requireFromAnchor: NodeJS.Require): Promise<OfficialClientModules> {
+async function captureInstalledOfficialClientModules(
+  anchor: string,
+  requireFromAnchor: NodeJS.Require,
+): Promise<OfficialClientModules> {
   // The bundle FILES and their non-platform dependencies resolve from the
   // installed DSH anchor. The browser-form bundles' platform statics come from
   // the seed above; resolving the remaining deps from the anchor keeps the
-  // whole captured module graph on that installation.
-  const loader = createScopedClientModuleLoader(
-    EXPECTED_REGISTRATION_IDS,
-    createPlatformRequire(requireFromAnchor),
-  )
-  const restoreShim = installScopedModuleLoaderShim(loader.load)
-  try {
-    for (const bundle of OFFICIAL_CLIENT_BUNDLES) {
-      // `resolve` runs the published package's Node condition set: the three
-      // packages with an explicit node/browser split return their standalone
-      // Node entry, the other three return the loader-registered bundle.
-      const resolved = requireFromAnchor.resolve(bundle.specifier)
-      loader.acceptImported(bundle.id, await import(pathToFileURL(resolved).href))
-    }
-    loader.assertComplete()
-  } finally {
-    restoreShim()
-  }
+  // whole captured module graph on that installation. The `(anchor, bundleId)`
+  // single-flight cache also lets a later companion Job load reuse the exact
+  // browser-factory exports instead of the empty ESM namespace.
   const captured = new Map<string, unknown>()
-  for (const id of EXPECTED_REGISTRATION_IDS) captured.set(id, loader.requireModule(`${id}/client`))
+  for (const bundle of OFFICIAL_CLIENT_BUNDLES) {
+    const module = await captureScopedClientBundleOnce({
+      anchor,
+      bundleId: bundle.id,
+      specifier: bundle.specifier,
+      expectedIds: EXPECTED_REGISTRATION_IDS,
+      accepted: [...captured.entries()].map(([id, capturedModule]) => ({ id, module: capturedModule })),
+      requireFromAnchor,
+    })
+    captured.set(bundle.id, module)
+  }
   return freezeOfficialClientModules(captured)
 }
 
@@ -565,7 +374,7 @@ async function captureInstalledOfficialClientModules(requireFromAnchor: NodeJS.R
  */
 async function captureInstalledClientDomainModules(anchor: string): Promise<InstalledClientDomainModules> {
   const requireFromAnchor = createRequire(anchor)
-  const modules = await captureInstalledOfficialClientModules(requireFromAnchor)
+  const modules = await captureInstalledOfficialClientModules(anchor, requireFromAnchor)
   const contributions: TypertRemoteContribution[] = []
   for (const specifier of REMOTE_CONTRIBUTION_SPECIFIERS) {
     const namespace = await import(pathToFileURL(requireFromAnchor.resolve(specifier)).href) as { readonly default?: unknown }

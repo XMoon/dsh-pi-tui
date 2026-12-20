@@ -18,7 +18,11 @@ import {
   registerTerminalsCommand,
   type TerminalsCommandDeps,
 } from '../../src/tui/commands/terminals.ts'
-import { TerminalsOverlay } from '../../src/tui/components/terminals-overlay.ts'
+import {
+  TerminalsOverlay,
+  type TerminalsOverlayOpenOptions,
+} from '../../src/tui/components/terminals-overlay.ts'
+import { TERMINAL_OPEN_FULLSCREEN_LABEL } from '../../src/tui/keybindings/hints.ts'
 import { color } from '../../src/tui/theme/runtime.ts'
 import type { TerminalAttachResult } from '../../src/tui/terminal/attach-session.ts'
 import type { TuiCommandSpec } from '../../src/commands.ts'
@@ -245,7 +249,7 @@ function directOverlay(port: TestTerminalPort): { readonly overlay: TerminalsOve
   const overlay = new TerminalsOverlay({
     sessionId: 'session-1',
     port,
-    attachTerminal: async () => ({ ok: false }),
+    attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }),
     notify: () => {},
     close: () => { closeCalls += 1 },
     requestRender: () => {},
@@ -349,6 +353,7 @@ function commandHarness(
   port: TestTerminalPort,
   currentSessionId: () => string | undefined,
   notify: (text: string, kind?: 'info' | 'error') => void,
+  companionRouter?: TerminalsCommandDeps['companionRouter'],
 ): TuiCommandSpec {
   let spec: TuiCommandSpec | undefined
   const runner = {
@@ -361,6 +366,7 @@ function commandHarness(
     app,
     runner,
     notify,
+    ...(companionRouter === undefined ? {} : { companionRouter }),
     registerTuiCommand: (next) => {
       spec = next
     },
@@ -373,16 +379,16 @@ async function openOverlay(
   app: TuiApp,
   port: TestTerminalPort,
   notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }>,
-  attachTerminal: (id: WebTerminalId) => Promise<
-    | { readonly ok: true; readonly value: TerminalAttachResult }
-    | { readonly ok: false }
-  > = async () => ({ ok: true, value: { reason: 'detached' } }),
+  attachTerminal: TerminalsOverlayOpenOptions['attachTerminal'] =
+    async () => ({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } }),
+  options: { readonly canSplitRight?: () => boolean } = {},
 ): Promise<void> {
   const result = app.openTerminalsOverlay({
     sessionId: 'session-1',
     port,
     attachTerminal,
     notify: (text, kind) => notices.push({ text, kind }),
+    ...options,
   })
   assert.deepEqual(result, { kind: 'success' })
 }
@@ -572,8 +578,8 @@ test('attach closes the overlay, hints hand back after agent takeover, and an at
     attachCalls += 1
     attachedId = id
     return {
-      ok: true,
-      value: { reason: 'detached', info: agentTerm },
+      kind: 'fullscreen',
+      outcome: { ok: true, value: { reason: 'detached', info: agentTerm } },
     }
   })
   await waitForText(vt, 'Agent term')
@@ -592,7 +598,10 @@ test('attach closes the overlay, hints hand back after agent takeover, and an at
   assert.equal(plainView(vt).includes('Agent term'), false)
 
   const gate = deferred<never>()
-  await openOverlay(app, port, notices, () => app.runExclusiveTerminal(() => gate.promise))
+  await openOverlay(app, port, notices, async () => ({
+    kind: 'fullscreen',
+    outcome: await app.runExclusiveTerminal(() => gate.promise),
+  }))
   await waitForText(vt, 'Agent term')
   vt.sendInput('\r')
   await vi.waitFor(() => {
@@ -943,7 +952,10 @@ test('pointer clicks on Enter attach and n new share attach ownership and select
       await openOverlay(app, port, notices, async (id) => {
         attachCalls += 1
         attachedId = id
-        return { ok: true, value: { reason: 'detached', info: port.terminals[0]! } }
+        return {
+          kind: 'fullscreen',
+          outcome: { ok: true, value: { reason: 'detached', info: port.terminals[0]! } },
+        }
       })
       await waitForText(vt, 'Enter attach')
       await clickViewportText(vt, 'Enter attach')
@@ -962,7 +974,7 @@ test('pointer clicks on Enter attach and n new share attach ownership and select
       let attachCalls = 0
       await openOverlay(app, port, notices, async () => {
         attachCalls += 1
-        return { ok: false }
+        return { kind: 'fullscreen', outcome: { ok: false } }
       })
       await waitForText(vt, 'No terminals in this session.')
       await clickViewportText(vt, 'n new')
@@ -1068,7 +1080,10 @@ test('pointer clicks hit both terminal rows, select on first click and attach on
     await openOverlay(app, port, notices, async (id) => {
       attachCalls += 1
       attachedId = id
-      return { ok: true, value: { reason: 'detached', info: port.terminals[1]! } }
+      return {
+        kind: 'fullscreen',
+        outcome: { ok: true, value: { reason: 'detached', info: port.terminals[1]! } },
+      }
     })
     await waitForText(vt, '/second')
     await vt.waitForRender()
@@ -1087,4 +1102,106 @@ test('pointer clicks hit both terminal rows, select on first click and attach on
   } finally {
     disposeMount(app)
   }
+})
+
+test('a split-capable terminals overlay advertises open right and fullscreen and routes both through the same attach admission', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build', cwd: '/workspace' })]
+  const { vt, app, notices } = mount({ columns: 100, rows: 30, fullscreen: true })
+  try {
+    const calls: Array<{ readonly id: WebTerminalId; readonly options: unknown }> = []
+    const attach = async (
+      id: WebTerminalId,
+      options?: {
+        readonly forceFullscreen?: boolean
+        readonly title?: string
+        readonly cwd?: string
+      },
+    ) => {
+      calls.push({ id, options })
+      return {
+        kind: 'pane' as const,
+        result: { kind: 'opened-pane' as const, host: 'tmux', paneId: '%1' },
+      }
+    }
+    await openOverlay(app, port, notices, attach, { canSplitRight: () => true })
+    await waitForText(vt, 'Enter open right')
+    await waitForText(vt, `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)
+    assert.equal(plainView(vt).includes('Enter attach'), false)
+
+    await clickViewportText(vt, 'Enter open right')
+    await vi.waitFor(() => assert.equal(calls.length, 1))
+    assert.deepEqual(calls[0], {
+      id: TERM_ID,
+      options: { title: 'Build', cwd: '/workspace' },
+    })
+    await vi.waitFor(() => assert.equal(port.watchSignals[0]!.aborted, true))
+    assert.equal(notices.some(notice => /Detached from terminal|busy or disposed/u.test(notice.text)), false,
+      'a pane result must not emit the fullscreen attach notice')
+
+    await openOverlay(app, port, notices, attach, { canSplitRight: () => true })
+    await waitForText(vt, `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)
+    await clickViewportText(vt, `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)
+    await vi.waitFor(() => assert.equal(calls.length, 2))
+    assert.deepEqual(calls[1], {
+      id: TERM_ID,
+      options: { forceFullscreen: true, title: 'Build', cwd: '/workspace' },
+    })
+
+    await openOverlay(app, port, notices, attach, { canSplitRight: () => true })
+    await waitForText(vt, `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)
+    vt.sendInput('F')
+    await vi.waitFor(() => assert.equal(calls.length, 3))
+    assert.deepEqual(calls[2], {
+      id: TERM_ID,
+      options: { forceFullscreen: true, title: 'Build', cwd: '/workspace' },
+    })
+  } finally {
+    disposeMount(app)
+  }
+})
+
+test('the /terminals command routes a split-capable terminal through companionRouter with forceFullscreen and title/cwd', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build', cwd: '/workspace' })]
+  const { vt, app } = mount({ columns: 100, rows: 30, fullscreen: true })
+  let activeSession: string | undefined = 'session-1'
+  const calls: Array<{
+    readonly spec: Parameters<NonNullable<TerminalsCommandDeps['companionRouter']>['open']>[0]
+    readonly options: Parameters<NonNullable<TerminalsCommandDeps['companionRouter']>['open']>[1]
+  }> = []
+  const router: NonNullable<TerminalsCommandDeps['companionRouter']> = {
+    canSplitRight: () => true,
+    open: async (spec, options) => {
+      calls.push({ spec, options })
+      return {
+        kind: 'opened-pane' as const,
+        host: 'tmux',
+        paneId: '%1',
+      }
+    },
+  }
+  const spec = commandHarness(app, port, () => activeSession, () => {}, router)
+  try {
+    assert.deepEqual(await spec.handler(invocation('')), { kind: 'success' })
+    await waitForText(vt, 'Enter open right')
+    await clickViewportText(vt, 'Enter open right')
+    await vi.waitFor(() => assert.equal(calls.length, 1))
+    assert.equal(calls[0]!.spec.targetKey, 'terminal:session-1:term-1')
+    assert.equal(calls[0]!.spec.slotClass, 'interactive')
+    assert.equal(calls[0]!.spec.title, 'Build')
+    assert.equal(calls[0]!.spec.cwd, '/workspace')
+    assert.deepEqual(calls[0]!.spec.payload, { kind: 'terminal', sessionId: 'session-1', terminalId: TERM_ID })
+    assert.equal(calls[0]!.options?.forceFullscreen, undefined)
+
+    assert.deepEqual(await spec.handler(invocation('')), { kind: 'success' })
+    await waitForText(vt, `${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)
+    vt.sendInput('F')
+    await vi.waitFor(() => assert.equal(calls.length, 2))
+    assert.equal(calls[1]!.options?.forceFullscreen, true)
+    assert.equal(calls[1]!.spec.targetKey, 'terminal:session-1:term-1')
+  } finally {
+    disposeMount(app)
+  }
+  activeSession = undefined
 })
