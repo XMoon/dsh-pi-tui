@@ -377,6 +377,7 @@ export class RemoteSidechatPort implements SidechatPort {
         status,
         ...attentionKind === undefined ? {} : { attentionKind },
         firstUseIndex: index,
+        ...row.formatStatus === undefined ? {} : { formatStatus: row.formatStatus },
       })
     }
     items.sort((left, right) =>

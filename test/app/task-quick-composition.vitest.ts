@@ -902,7 +902,7 @@ test('painting, resizing and wheeling the passive window acknowledge NOTHING', a
     await h.vt.waitForRender()
     h.tasks.openTasksBrowser('full')
     await h.vt.waitForRender()
-    h.vt.sendInput('j') // terminal Jobs are collapsed by default: open the history
+    h.vt.sendInput('h') // terminal Jobs are collapsed by default: open Finished
     await h.vt.waitForRender()
     assert.ok(calls >= 1, `opening the modal browser on the failure row must acknowledge:\n${view(h.vt)}`)
     assert.match(view(h.vt), /deploy[^\n]*Failed/i, 'acknowledging does not change the failed state')
@@ -1220,10 +1220,10 @@ test('the Full Task Center terminal-Job disclosure never leaks into the passive 
   // Open the Full browser, explicitly expand its terminal history, and close it.
   h.tasks.openTasksBrowser('full')
   await h.vt.waitForRender()
-  h.vt.sendInput('j')
+  h.vt.sendInput('h')
   await h.vt.waitForRender()
   const full = h.vt.getViewport().join('\n')
-  assert.ok(full.includes('Hide 1 past jobs [J]') && full.includes('old lint'),
+  assert.ok(full.includes('h to hide') && full.includes('old lint'),
     `the Full browser really expanded its own history:\n${full}`)
   h.vt.sendInput('\x1b')
   await h.vt.waitForRender()

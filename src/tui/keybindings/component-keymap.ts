@@ -1,7 +1,7 @@
 /**
  * The focused-component keymap (plan §3.3/§5 M5): a tiny read-only keymap
  * for components that own their input while focused (QuestionFlow,
- * TaskBrowserPanel). The component actions are non-configurable in the
+ * SessionHubOverlay). The component actions are non-configurable in the
  * first version, so the effective keys ARE the definition defaults — the
  * component never hard-codes a physical key, and a future M4 opening of
  * component actions only needs to swap this class for the full manager.

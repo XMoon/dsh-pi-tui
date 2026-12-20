@@ -355,7 +355,7 @@ function stopKey(app: MountedApp): string {
 /** Walk the REAL Full Task Center selection onto one row label (no shortcut). */
 async function selectTaskRow(fx: JobViewerFixture, label: string): Promise<void> {
   await waitFor(`the Task Center rendered ${label}`, () => fx.view().includes(label), 20_000)
-  const selectedIndex = () => fx.view().split('\n').findIndex(line => /│\s*→\s/u.test(line))
+  const selectedIndex = () => fx.view().split('\n').findIndex(line => /│\s*>\s/u.test(line))
   for (let step = 0; step <= 10; step += 1) {
     const rows = fx.view().split('\n')
     const selected = selectedIndex()
@@ -540,13 +540,13 @@ test('the REAL Job viewer observes the Remote stream, updates live without consu
   // The screen swap commits synchronously; wait for the repaint that reveals
   // the restored browser (the workspace owns the old frame until then). The
   // settled Job is collapsed behind the default history disclosure: open it.
-  await waitFor('the restored browser frame painted', () => view().includes('Show 1 jobs'), 10_000)
-  fx.fixture.vt.sendInput('j')
+  await waitFor('the restored browser frame painted', () => view().includes('h to show'), 10_000)
+  fx.fixture.vt.sendInput('h')
   await waitFor('the restored browser history painted', () => view().includes('bash · m3-5-pr3-build-one'), 10_000)
   assert.equal(app.overlayGraphState().handles, 1, 'the Task Browser survived the workspace round trip')
   const restored = view()
   assert.match(restored, /bash · m3-5-pr3-build-one/u, `the parent browser must be preserved:\n${restored}`)
-  assert.match(restored, /killed/u, `the restored browser row must show the converged status:\n${restored}`)
+  assert.match(restored, /Failed/u, `the restored browser row must show the converged status:\n${restored}`)
 }, 30_000)
 
 test('a SECOND real Job stops through the Task-Center row confirmation (the SAME semantic operation) and the Job-detail observer is released and re-acquired exactly once', async (t) => {
@@ -573,7 +573,7 @@ test('a SECOND real Job stops through the Task-Center row confirmation (the SAME
   // The production Remote runner opens this Task Browser on Regular/Main, so
   // its keyboard-only confirmation hint remains the existing chord text.
   await waitFor('the row stop confirmation rendered', () =>
-    /Y confirm stop · Esc cancel/u.test(view()), 10_000)
+    /y confirm stop · Esc cancel/u.test(view()), 10_000)
   fx.fixture.vt.sendInput('y')
   await waitFor('the row-confirmed Job converged to the terminal status', () =>
     fx.rosterStatus(target.id) === 'killed', 20_000)
@@ -584,8 +584,8 @@ test('a SECOND real Job stops through the Task-Center row confirmation (the SAME
   assert.equal(fx.hostKillCalls() - hostKillsBefore, 1,
     'exactly one Host kill admission must serve the row stop')
   assert.equal(fx.rosterStatus(control.id), 'running', 'the other Job must be untouched by the row stop')
-  fx.fixture.vt.sendInput('j') // the settled row is collapsed by default: open the history
-  await waitFor('the Task-Center row rendered the converged status', () => view().includes('killed'), 10_000)
+  fx.fixture.vt.sendInput('h') // the settled row is collapsed by default: open Finished
+  await waitFor('the Task-Center row rendered the converged status', () => view().includes('Failed'), 10_000)
 
   // ── Negative control 11(b): opening the detail acquires the observer, Esc
   // releases it, and returning to `/tasks` NEVER acquires a second observer.
@@ -607,8 +607,8 @@ test('a SECOND real Job stops through the Task-Center row confirmation (the SAME
   await waitFor('the Task Center closed', () => app.overlayGraphState().handles === 0, 10_000)
   submit(app, '/tasks')
   await waitFor('the Task Center re-opened', () => app.overlayGraphState().handles === 1, 10_000)
-  await waitFor('the re-opened Task Center rendered the default view', () => view().includes('jobs [J]'), 20_000)
-  fx.fixture.vt.sendInput('j') // terminal Job history is collapsed by default
+  await waitFor('the re-opened Task Center rendered the default view', () => view().includes('h to show'), 20_000)
+  fx.fixture.vt.sendInput('h') // terminal Job history is collapsed by default
   await waitFor('the re-opened Task Center rendered the rows', () => view().includes(JOB_TWO_LABEL), 20_000)
   assert.equal(fx.observeAcquires(), acquiresAtClose,
     'returning to /tasks must NOT create a second selected-Job observer')
@@ -730,7 +730,7 @@ test('negative control 11(a): a `kind:subagent` Job with NO stable child id stay
   // The panel's job label for a subagent-`kind` row carries the one-shot suffix.
   await selectTaskRow(fx, SUBAGENT_JOB_LABEL)
   await waitFor('the subagent Job rendered as a job row', () =>
-    new RegExp(`${SUBAGENT_JOB_LABEL} · one-shot`, 'u').test(view()), 20_000)
+    view().includes(SUBAGENT_JOB_LABEL) && /job · subagent · one-shot/u.test(view()), 20_000)
   const generationBefore = app.getViewerGeneration()
 
   fx.fixture.vt.sendInput('\r')
@@ -803,7 +803,7 @@ test('a main-Session switch with a Stop in flight drops the stale settlement and
   // Leave the Job workspace (the Task Browser is restored), then switch while
   // the Stop settlement is STILL in flight.
   fx.fixture.vt.sendInput('\x1b')
-  await waitFor('the Task Browser is restored', () => view().includes('↑↓ select'), 10_000)
+  await waitFor('the Task Browser is restored', () => view().includes('[Work') && view().includes('Esc close'), 10_000)
   submit(app, `/resume ${MAIN_B_ID}`)
   await waitFor('the replacement main session hydrated', () => view().includes('mainb answer 1'), 20_000)
   assert.equal(app.statusStore.snapshot().view?.subject?.kind, 'main',

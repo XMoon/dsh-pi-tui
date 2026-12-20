@@ -2569,6 +2569,7 @@ export function applyRunnerWithRuntime(
             ? { kind: 'error', text: 'Side conversations are unavailable.' }
             : await sideSurfaceRef.toggle(),
         ),
+        openSideList: () => surface.openSessionHub('side'),
       },
       selectSubagentModel: (request, signal) => backend.subagent.selectModel(request, signal),
       sessionBrowserView: () => sessionBrowserView,
@@ -4456,6 +4457,15 @@ export function applyRunnerWithRuntime(
     }, {
       diag,
       isCleanedUp: () => cleanedUp,
+    })
+    surface.attachSessionHub({
+      sidechat: backend.sidechat,
+      sideSurface: () => sideSurfaceRef,
+      sessionArchiveAction,
+      workspaceArchive,
+      jobObservation: backend.jobObservation,
+      ownership,
+      diag,
     })
     {
       const disposeTaskSessions = remoteSources.task.subscribeSessions(() => surface.refreshAgents())

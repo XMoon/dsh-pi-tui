@@ -1,0 +1,909 @@
+/**
+ * Session Hub thin overlay + Work/Side/Team presenters (PR4 visual and
+ * interaction contracts: responsive ladder, header degradation, 2-line rows,
+ * Finished folding, wide preview, pointer parity, modal locks and Side actions).
+ */
+
+import assert from 'node:assert/strict'
+import { afterEach, test, vi } from 'vitest'
+import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
+import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
+import { color } from '../../src/tui/theme/runtime.ts'
+import type { SessionHubOverlayOptions } from '../../src/tui/hub/types.ts'
+import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
+import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../src/app/surface/session-hub-presentation-port.ts'
+import type { TeamBrowserPresentation } from '../../src/app/surface/task-presentation-port.ts'
+import type { SideConversationSummary } from '../../src/runtime/sidechat-port.ts'
+
+const strip = (line: string): string => stripTerminalSequences(line)
+const overlays = new Set<SessionHubOverlay>()
+
+function hubMouse(
+  type: 'press' | 'click' | 'wheel',
+  x: number,
+  y: number,
+  width = 84,
+  height = 24,
+  wheelDelta?: number,
+): import('@xmoon76/pi-tui').TuiMouseEvent {
+  return {
+    type,
+    button: type === 'wheel' ? 'none' : 'left',
+    x,
+    y,
+    screenX: x,
+    screenY: y,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...(type === 'click' ? { clickCount: 1 } : {}),
+    ...(type === 'wheel' ? { wheelDelta: wheelDelta ?? 1 } : {}),
+  }
+}
+
+afterEach(() => {
+  for (const overlay of overlays) overlay.dispose()
+  overlays.clear()
+  vi.useRealTimers()
+})
+
+function job(overrides: Partial<TaskPanelItem> = {}): TaskPanelItem {
+  return {
+    value: 'job:1',
+    label: 'build',
+    status: 'running',
+    source: 'job',
+    type: 'bash',
+    startedAt: Date.now() - 2_000,
+    canStop: true,
+    group: 'jobs',
+    ...overrides,
+  }
+}
+
+function subagent(overrides: Partial<TaskPanelItem> = {}): TaskPanelItem {
+  return {
+    value: 'agent:1',
+    label: 'review',
+    status: 'running',
+    source: 'subagent',
+    type: 'subagent',
+    suffix: 'continuable',
+    active: true,
+    canStop: true,
+    group: 'subagents',
+    ...overrides,
+  }
+}
+
+function sideRow(index: number, overrides: Partial<SideConversationSummary> = {}): SideConversationSummary {
+  return {
+    sessionId: `side-${index}`,
+    parentSessionId: 'main',
+    title: `Title ${index}`,
+    displayTitle: `Side title ${index}`,
+    updatedAt: Date.now() - index * 60_000,
+    running: false,
+    status: 'idle',
+    firstUseIndex: index,
+    formatStatus: 'current',
+    ...overrides,
+  }
+}
+
+function sideState(items: SideConversationSummary[] = [], overrides: Partial<SessionHubSideViewState> = {}): SessionHubSideViewState {
+  return {
+    availability: 'ready',
+    items,
+    renameAvailable: true,
+    ...overrides,
+  }
+}
+
+function teamPresentation(): TeamBrowserPresentation {
+  return {
+    snapshot: {
+      kind: 'ready',
+      enabled: true,
+      tasks: [{
+        id: 't1',
+        revision: 1,
+        subject: 'Ship it',
+        description: 'detail line',
+        status: 'in_progress',
+        ready: false,
+        ownerName: 'alice',
+        blockedBy: ['t0'],
+        writeScopes: ['src/x'],
+        writeScopeWarnings: [],
+      }],
+    },
+    members: [
+      { value: 'member:root', id: 'root', name: 'lead', activity: 'running', kind: 'root', depth: 0 },
+      { value: 'member:child', id: 'child', name: 'reviewer', activity: 'inactive', kind: 'subagent', depth: 1 },
+    ],
+  }
+}
+
+function makeOverlay(options: Omit<Partial<SessionHubOverlayOptions>, 'work' | 'side'> & {
+  readonly work?: Partial<NonNullable<SessionHubOverlayOptions['work']>>
+  readonly side?: SessionHubSideViewState
+} = {}): {
+  readonly overlay: SessionHubOverlay
+  readonly selected: string[]
+  readonly stopped: string[]
+  readonly cancels: number[]
+} {
+  const selected: string[] = []
+  const stopped: string[] = []
+  const cancels: number[] = []
+  const overlay = new SessionHubOverlay({
+    requestRender: () => {},
+    mouseActionsEnabled: () => true,
+    onSelect: (value) => { selected.push(value); return 'keep-open' },
+    onCancel: () => { cancels.push(1) },
+    ...options,
+    work: {
+      items: options.work?.items ?? [job(), subagent()],
+      header: 'Tasks',
+      enableSearch: true,
+      onStop: (value) => { stopped.push(value) },
+      ...options.work,
+    },
+    ...(options.side === undefined ? {} : { side: options.side }),
+  })
+  overlays.add(overlay)
+  return { overlay, selected, stopped, cancels }
+}
+
+test('wide layout paints the 104x28 ladder with 2-cell gutter, no vertical bar and an inert preview', () => {
+  const { overlay } = makeOverlay()
+  overlay.setLayout(100, 26, 120)
+  const lines = overlay.render(100).map(strip)
+  const view = lines.join('\n')
+  assert.ok(view.includes('[Work (2)]'), `active Work tab and count:\n${view}`)
+  assert.ok(view.includes('Side') === false, 'no Side tab when sidechat is not available')
+  assert.ok(!view.includes('│'), `wide layout never draws a vertical column bar:\n${view}`)
+  assert.ok(view.includes('Preview · build'), `wide right preview shows the selected row:\n${view}`)
+  assert.equal(visibleWidth(lines[0]!), 100)
+  const content = lines.find(line => line.includes('Preview · build'))!
+  const previewCol = content.indexOf('Preview · build')
+  const leftPart = content.slice(0, previewCol)
+  assert.ok(leftPart.endsWith('  '), `two pure-space cells separate the columns: ${JSON.stringify(content)}`)
+  // Right preview is inert.
+  const previewRow = lines.findIndex(line => line.includes('Preview · build'))
+  const press = overlay.handleMouse({
+    type: 'press', button: 'left', x: previewCol + 2, y: previewRow,
+    screenX: 0, screenY: 0, width: 100, height: 24, shift: false, alt: false, ctrl: false,
+  })
+  assert.equal(press, undefined, 'right preview pane must be inert')
+})
+
+test('medium and narrow ladder widths stay single-column and fit the grant', () => {
+  const { overlay } = makeOverlay()
+  for (const [cols, inner, rows] of [[100, 84, 24], [80, 68, 24], [64, 60, 24], [50, 46, 24], [44, 40, 24]] as const) {
+    overlay.setLayout(inner, rows, cols)
+    const lines = overlay.render(inner).map(strip)
+    assert.ok(lines.every(line => visibleWidth(line) <= inner), `cols ${cols}: every row fits ${inner}`)
+    assert.ok(!lines.join('\n').includes('Preview ·'), `cols ${cols}: no wide preview in single column`)
+    assert.ok(lines.join('\n').includes('Esc close') || lines.join('\n').includes('Esc cancel'), `cols ${cols}: exit hint survives`)
+  }
+})
+
+test('header degradation handles narrow widths and double-digit counts without breaking the frame', () => {
+  const side = sideState(Array.from({ length: 11 }, (_, index) => sideRow(index, { status: 'attention' })))
+  const manyWork = Array.from({ length: 12 }, (_, index) => job({ value: `job:${index}`, label: `job ${index}` }))
+  const team: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: Array.from({ length: 21 }, (_, index) => ({
+      id: `t${index}`, revision: 1, subject: `task ${index}`, description: '', status: 'pending', ready: true,
+      blockedBy: [], writeScopes: [], writeScopeWarnings: [],
+    })) },
+    members: [{ value: 'member:root', id: 'root', name: 'lead', activity: 'running', kind: 'root', depth: 0 }],
+  }
+  const { overlay } = makeOverlay({
+    side,
+    work: { items: manyWork, team },
+  })
+  overlay.setLayout(40, 22, 44)
+  const narrow = overlay.render(40).map(strip)
+  assert.ok(narrow.every(line => visibleWidth(line) <= 40), `44 columns never overflow:\n${narrow.join('\n')}`)
+  const header = narrow[0]!
+  assert.ok(header.includes('[Work(12)]'), `active count stays, compact brackets:\n${header}`)
+  assert.ok(header.includes('Side') && header.includes('Team'), `all tabs remain reachable:\n${header}`)
+  assert.ok(visibleWidth(header) <= 40)
+  // Force overflow: inactive counts are dropped first, then inactive labels truncate.
+  const huge = makeOverlay({
+    side: sideState(Array.from({ length: 12345 }, (_, index) => sideRow(index))),
+    work: { items: Array.from({ length: 12345 }, (_, index) => job({ value: `job:${index}`, label: `job ${index}` })), team },
+  })
+  huge.overlay.setLayout(30, 22, 34)
+  const clipped = huge.overlay.render(30).map(strip)
+  assert.ok(clipped.every(line => visibleWidth(line) <= 30), `forced header overflow stays within width:\n${clipped[0]}`)
+  assert.ok(clipped[0]!.includes('[Work(12345)]') || clipped[0]!.includes('[Work(1234'), `active label/count survives overflow:\n${clipped[0]}`)
+})
+
+test('extreme narrow header keeps an active Side or Team tab styled and addressable', () => {
+  for (const [initialTab, activeLabel, width] of [
+    ['side', '[Side(1)]', 11],
+    ['team', '[Team(3)]', 12],
+  ] as const) {
+    const { overlay } = makeOverlay({
+      initialTab,
+      sidechatAvailable: true,
+      side: sideState([sideRow(0)]),
+      work: { items: [job()], team: teamPresentation() },
+    })
+    overlay.setLayout(width, 22, 20)
+    const raw = overlay.render(width)[0]!
+    assert.ok(raw.includes(color.textStrong(activeLabel, 'primary')),
+      `${initialTab}: the active label keeps the active primary ink:\n${JSON.stringify(raw)}`)
+    assert.equal(strip(raw).trim(), activeLabel, `${initialTab}: only the active label survives at this width`)
+    const x = 1
+    assert.equal(overlay.handleMouse(hubMouse('press', x, 0, width, 22))?.handled, true,
+      `${initialTab}: the active header span is pointer-addressable`)
+    assert.equal(overlay.handleMouse(hubMouse('click', x, 0, width, 22))?.handled, true,
+      `${initialTab}: the active header span accepts the matching release`)
+    assert.equal(overlay.getActiveTab(), initialTab)
+  }
+})
+
+test('unified 2-line Work rows render shared status words and never use forbidden glyphs', () => {
+  const items: TaskPanelItem[] = [
+    job({ value: 'job:run', label: 'live job', status: 'running' }),
+    job({ value: 'job:done', label: 'done job', status: 'completed', active: false, canStop: false }),
+    job({ value: 'job:cancel', label: 'cancel job', status: 'cancelled', active: false, canStop: false }),
+    job({ value: 'job:fail', label: 'failed job', status: 'failed', active: false, canStop: false }),
+    subagent({ value: 'agent:inactive', label: 'cold reviewer', status: 'inactive', active: false, canStop: false }),
+    { value: 'question:1', label: 'Choose region', status: 'awaiting answer', source: 'question', type: 'question', group: 'Needs attention' },
+  ]
+  const { overlay } = makeOverlay({ work: { items, enableSearch: false } })
+  overlay.setLayout(84, 24, 100)
+  let view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('‣ Running') && view.includes('‣ Waiting'), `active rows use shared marker:\n${view}`)
+  assert.ok(view.includes('live job') && view.includes('job · bash · 2s'), `subrow carries kind/elapsed:\n${view}`)
+  assert.ok(view.includes('Finished (4)'), `terminal rows fold into Finished:\n${view}`)
+  // Expand Finished to inspect Done/Cancelled/Failed rows.
+  overlay.handleInput('h')
+  view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('cold reviewer') && view.includes('subagent · continuable'), `subagent mode is on the subrow:\n${view}`)
+  for (const word of ['‣ Done', '‣ Cancelled', '‣ Failed', '‣ Inactive']) {
+    assert.ok(view.includes(word), `expanded finished rows show ${word}:\n${view}`)
+  }
+  for (const glyph of ['→', '●', '✓', '✕', '⊘']) {
+    assert.ok(!view.includes(glyph), `forbidden glyph ${glyph} must be absent:\n${view}`)
+  }
+})
+
+test('nested tree mixed state keeps a terminal parent branch active when a descendant is live', () => {
+  const items: TaskPanelItem[] = [
+    subagent({ value: 'agent:parent', label: 'parent', status: 'inactive', active: false, canStop: false, depth: 1, hasChildren: true }),
+    subagent({ value: 'agent:child', label: 'live child', status: 'running', active: true, canStop: true, depth: 2, parentId: 'agent:parent', hasChildren: false }),
+    subagent({ value: 'agent:dead', label: 'dead branch', status: 'inactive', active: false, canStop: false, depth: 1, hasChildren: false }),
+  ]
+  const { overlay } = makeOverlay({ work: { items, enableSearch: false } })
+  overlay.setLayout(84, 24, 100)
+  const view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('parent') && view.includes('live child'), `mixed branch stays in the active list:\n${view}`)
+  assert.ok(!view.includes('dead branch'), `fully terminal branch folds into Finished:\n${view}`)
+  assert.ok(view.includes('Finished (1)'), `Finished count excludes the mixed active branch:\n${view}`)
+  const childLine = overlay.render(84).map(strip).find(line => line.includes('live child'))!
+  const parentLine = overlay.render(84).map(strip).find(line => line.includes('parent'))!
+  assert.ok(childLine.indexOf('live child') > parentLine.indexOf('parent'), 'pre-order is preserved')
+  assert.ok(childLine.search(/\S/) > parentLine.search(/\S/), 'child indentation is preserved')
+})
+
+test('collapsed Finished shows unreviewed failures and clears only after the expanded row is painted', () => {
+  const exposed: string[] = []
+  const items = [
+    job({ value: 'job:live', label: 'live', status: 'running' }),
+    job({ value: 'job:bad', label: 'failed one', status: 'failed', active: false, canStop: false, attention: true }),
+  ]
+  const { overlay } = makeOverlay({ work: { items, enableSearch: false, onViewportExpose: ids => exposed.push(...ids) } })
+  overlay.setLayout(84, 24, 100)
+  let view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('Finished (1)') && view.includes('!1 unreviewed') && view.includes('h to show'), `collapsed control carries unreviewed count:\n${view}`)
+  assert.deepEqual(exposed, [], 'a folded failure is never acknowledged')
+  overlay.handleInput('h')
+  view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('failed one'), 'h expands Finished')
+  assert.deepEqual(exposed, ['job:bad'], 'the painted expanded row is exposed once')
+  overlay.setItems(items.map(item => item.value === 'job:bad' ? { ...item, attention: false } : item))
+  view = overlay.render(84).map(strip).join('\n')
+  assert.ok(!view.includes('!1 unreviewed'), 'the acknowledged failure leaves the control')
+})
+
+test('Job preview renders only the sanitized tail and preserves whitelisted SGR', () => {
+  const { overlay } = makeOverlay({
+    work: { items: [job({ value: 'job:1', label: 'build' })] },
+  })
+  overlay.setLayout(100, 26, 120)
+  overlay.setJobPreview({
+    jobId: '1',
+    kind: 'bash',
+    label: 'build',
+    status: 'running',
+    observed: {
+      jobId: 'job:1',
+      kind: 'bash',
+      label: 'build',
+      status: 'running',
+      text: 'old line\n\x1b[31mRED line\x1b[0m\n\x1b]52;c;BAD\x07tail line',
+      gapBefore: false,
+      settled: false,
+    },
+  })
+  const raw = overlay.render(100).join('\n')
+  assert.ok(raw.includes('\x1b[31mRED line'), 'whitelisted SGR survives sanitizeDisplayLog')
+  assert.ok(raw.includes('tail line'))
+  assert.ok(!raw.includes(']52;c;') && !raw.includes('BAD'), 'hostile OSC payload is stripped')
+})
+
+test('pointer actions require press→release parity on the same painted span and die on resize', () => {
+  const { overlay, stopped } = makeOverlay()
+  overlay.setLayout(84, 24, 100)
+  const frame = overlay.render(84).map(strip)
+  const barRow = frame.length - 1
+  const x = frame[barRow]!.indexOf('s stop') + 1
+  const mouse = (type: 'press' | 'click', width = 84, height = 24) => ({
+    type, button: 'left' as const, x, y: barRow, screenX: x, screenY: barRow,
+    width, height, shift: false, alt: false, ctrl: false,
+  })
+  assert.equal(overlay.handleMouse(mouse('press'))?.handled, true)
+  assert.equal(overlay.handleMouse(mouse('press'))?.handled, true)
+  assert.equal(overlay.handleMouse(mouse('click'))?.handled, true, 'press→release on the same span arms Stop')
+  assert.ok(overlay.render(84).map(strip).join('\n').includes('y confirm stop'), 'Stop enters the 2-line confirmation')
+  overlay.handleInput('y')
+  assert.deepEqual(stopped, ['job:1'])
+
+  const second = makeOverlay()
+  second.overlay.setLayout(84, 24, 100)
+  const frame2 = second.overlay.render(84).map(strip)
+  const row2 = frame2.length - 1
+  const x2 = frame2[row2]!.indexOf('s stop') + 1
+  const press2 = { type: 'press' as const, button: 'left' as const, x: x2, y: row2, screenX: x2, screenY: row2, width: 84, height: 24, shift: false, alt: false, ctrl: false }
+  const click2 = { ...press2, type: 'click' as const }
+  assert.equal(second.overlay.handleMouse(press2)?.handled, true)
+  second.overlay.setLayout(84, 25, 100)
+  assert.equal(second.overlay.handleMouse(click2), undefined, 'a layout change revokes the armed press')
+  assert.deepEqual(second.stopped, [])
+})
+
+test('confirmation, search and rename states lock Tab; the extreme fallback keeps selected row and Action Bar', () => {
+  const { overlay, stopped } = makeOverlay()
+  overlay.setLayout(40, 22, 44)
+  overlay.handleInput('/')
+  overlay.render(40)
+  overlay.handleInput('b')
+  overlay.handleInput('\t')
+  assert.equal(overlay.getFilter(), 'b', 'Tab is locked in search mode and never becomes query text')
+  overlay.handleInput('\x1b')
+  overlay.handleInput('s')
+  overlay.render(40)
+  overlay.handleInput('\t')
+  assert.ok(overlay.render(40).map(strip).join('\n').includes('y confirm stop'), 'Tab cannot switch during Stop confirmation')
+  overlay.handleInput('\x1b')
+
+  // Extreme height: search row has top priority and acknowledges nothing.
+  overlay.handleInput('/')
+  overlay.handleInput('zz')
+  overlay.setLayout(40, 1, 44)
+  const one = overlay.render(40).map(strip)
+  assert.equal(one.length, 1)
+  assert.ok(one[0]!.trim().includes('zz'), `1-row search keeps only the search input:\n${one.join('\n')}`)
+
+  overlay.handleInput('/') // re-enter search with the kept query
+  overlay.handleInput('\x7f')
+  overlay.handleInput('\x7f')
+  overlay.handleInput('\x7f')
+  overlay.handleInput('\x1b') // exit search with an empty query
+  // 2-row normal grant keeps selected main row + Action Bar.
+  overlay.setLayout(40, 2, 44)
+  const two = overlay.render(40).map(strip)
+  assert.ok(two.length <= 2)
+  assert.ok(two.some(line => line.includes('Esc close')), `2-row fallback keeps the Action Bar:\n${two.join('\n')}`)
+  assert.ok(two.some(line => line.includes('build')), `2-row fallback keeps the selected main row:\n${two.join('\n')}`)
+})
+
+test('Side tab preserves authoritative order, renders 2-line rows, renames inline and confirms running archive', () => {
+  const items = [
+    sideRow(0, { status: 'attention', attentionKind: 'approval', displayTitle: 'Needs approval' }),
+    sideRow(1, { status: 'running', running: true, displayTitle: 'Working side' }),
+    sideRow(2, { status: 'idle', displayTitle: 'Quiet side' }),
+  ]
+  const calls: string[] = []
+  let renameResult: SessionHubSideRenameStart = { kind: 'edit', sessionId: 'side-0', initialTitle: 'Title 0' }
+  const { overlay } = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState(items, { parentTitle: 'Main parent', activeSideSessionId: 'side-1' }),
+    onSideOpen: id => calls.push(`open:${id}`),
+    onSideNew: () => calls.push('new'),
+    onSideRenameStart: () => renameResult,
+    onSideRenameCommit: (id, title) => calls.push(`rename:${id}:${title}`),
+    onSideRenameCancel: id => calls.push(`rename-cancel:${id}`),
+    onSideArchive: (id, settled) => {
+      calls.push(`archive:${id}`)
+      settled('confirm')
+    },
+    onSideArchiveConfirm: id => calls.push(`archive-confirm:${id}`),
+    onSideArchiveCancel: id => calls.push(`archive-cancel:${id}`),
+    onSideCopy: id => calls.push(`copy:${id}`),
+    onSideUndo: () => calls.push('undo'),
+  })
+  overlay.setLayout(100, 26, 120)
+  const view = overlay.render(100).map(strip).join('\n')
+  assert.ok(view.includes('[Side (3)]'), `Side tab is active with its count:\n${view}`)
+  assert.ok(view.indexOf('Needs approval') < view.indexOf('Working side') && view.indexOf('Working side') < view.indexOf('Quiet side'),
+    `authoritative order is consumed verbatim:\n${view}`)
+  assert.ok(view.includes('‣ Waiting') && view.includes('‣ Running') && view.includes('‣ Idle'), `Side status words:\n${view}`)
+  assert.ok(view.includes('Waiting approval') && view.includes('· Idle'), `Side subrows:\n${view}`)
+  assert.ok(view.includes('Preview · Needs approval') && view.includes('Source: Main parent'), `Side wide preview:\n${view}`)
+
+  // Rename inline with the durable title seed.
+  overlay.handleInput('r')
+  let renaming = overlay.render(100).map(strip).join('\n')
+  assert.ok(renaming.includes('Title 0'), `rename input starts from row.title:\n${renaming}`)
+  overlay.handleInput('X')
+  overlay.handleInput('\t')
+  assert.ok(overlay.render(100).map(strip).join('\n').includes('[Side (3)]'), 'Tab stays locked while renaming')
+  overlay.handleInput('\r')
+  assert.deepEqual(calls, ['rename:side-0:Title 0X'])
+
+  // Archive flow: callback opens the 2-line confirm; y confirms the same session.
+  overlay.handleInput('a')
+  const confirming = overlay.render(100).map(strip).join('\n')
+  assert.ok(confirming.includes('Archive Needs approval?'), `confirmation names the target:\n${confirming}`)
+  assert.ok(confirming.includes('y confirm archive') && confirming.includes('Esc cancel'), `confirmation bar:\n${confirming}`)
+  overlay.handleInput('y')
+  assert.ok(calls.includes('archive:side-0') && calls.includes('archive-confirm:side-0'))
+
+  overlay.handleInput('c')
+  assert.ok(calls.includes('copy:side-0'))
+  overlay.handleInput('n')
+  assert.ok(calls.includes('new'))
+})
+
+test('Side rename admission notice keeps the list and busy lock masks Tab/wheel', () => {
+  const items = [sideRow(0), sideRow(1)]
+  let start: SessionHubSideRenameStart = { kind: 'notice', notice: 'Rename unavailable — open this session to complete migration' }
+  const { overlay } = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState(items, { busySessionId: 'side-0' }),
+    onSideRenameStart: () => start,
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.handleInput('\t')
+  assert.ok(!overlay.render(84).map(strip).join('\n').includes('[Work'), 'busy locks Tab switching')
+  overlay.setSideState(sideState(items))
+  overlay.handleInput('r')
+  start = { kind: 'notice', notice: 'x' }
+  const view = overlay.render(84).map(strip).join('\n')
+  assert.ok(view.includes('[Side (2)]'))
+})
+
+test('Team tab is read-only, renders 2-line rows and opens inline details only on narrow layouts', () => {
+  const { overlay } = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  overlay.setLayout(100, 26, 120)
+  let view = overlay.render(100).map(strip).join('\n')
+  assert.ok(view.includes('[Team (3)]'), `Team tab active with members+tasks count:\n${view}`)
+  assert.ok(view.includes('reviewer') && view.includes('Inactive') && view.includes('Ship it') && view.includes('In Progress'),
+    `Team rows render shared status words:\n${view}`)
+  assert.ok(view.includes('Preview · lead') || view.includes('Preview · reviewer') || view.includes('Preview · Ship it'), `wide right detail:\n${view}`)
+  // Narrow: Enter reveals the selected task detail inline.
+  overlay.setLayout(60, 22, 64)
+  overlay.handleInput('\x1b[B')
+  overlay.handleInput('\x1b[B') // lead -> reviewer -> Ship it
+  overlay.handleInput('\r')
+  const expanded = overlay.render(60).map(strip).join('\n')
+  assert.ok(expanded.includes('desc: detail line') || expanded.includes('blocked by: t0'), `Enter expands inline details:\n${expanded}`)
+})
+
+test('Team search does not double-subtract its chrome from the height budget', () => {
+  const { overlay } = makeOverlay({
+    initialTab: 'team',
+    work: { items: [job()], team: teamPresentation() },
+  })
+  overlay.setLayout(60, 10, 80)
+  overlay.handleInput('/')
+  const lines = overlay.render(60).map(strip)
+  assert.ok(lines.length <= 10)
+  const view = lines.join('\n')
+  assert.ok(view.includes('/ search…'), `Team search row is painted:\n${view}`)
+  assert.ok(view.includes('Members') && view.includes('lead') && view.includes('reviewer'),
+    `two members plus search row exactly fill the 6-row body:\n${view}`)
+})
+
+test('5-6 row Work bodies commit painted failure exposure and viewport items', () => {
+  for (const maxRows of [5, 6]) {
+    const exposed: string[][] = []
+    const { overlay } = makeOverlay({
+      work: {
+        items: [job({
+          value: 'job:failed', label: 'broken build', status: 'failed',
+          active: false, canStop: false, attention: true,
+        })],
+        onViewportExpose: ids => { exposed.push([...ids]) },
+      },
+    })
+    overlay.setLayout(80, maxRows, 100)
+    const folded = overlay.render(80).map(strip).join('\n')
+    assert.ok(!folded.includes('broken build'), `folded failure stays hidden:\n${folded}`)
+    assert.deepEqual(exposed, [])
+    assert.deepEqual(overlay.viewportItems(), [], 'the folded empty body paints no failure row')
+    overlay.handleInput('h')
+    const expanded = overlay.render(80).map(strip).join('\n')
+    assert.ok(expanded.includes('broken build'), `expanded failure row is painted in ${maxRows} rows:\n${expanded}`)
+    assert.deepEqual(overlay.viewportItems().map(item => item.value), ['job:failed'],
+      `only the actually painted failure row is reported at ${maxRows} rows`)
+    assert.deepEqual(exposed, [['job:failed']], `the painted failure is exposed once at ${maxRows} rows`)
+    overlay.render(80)
+    assert.equal(exposed.length, 1, `repeated repaint does not expose the failure again at ${maxRows} rows`)
+  }
+})
+
+test('content pointer changes republish view context for Work preview coordination', () => {
+  const contexts: Array<import('../../src/app/surface/session-hub-presentation-port.ts').SessionHubViewContext> = []
+  const { overlay } = makeOverlay({
+    work: {
+      items: [
+        job({ value: 'job:a', label: 'alpha' }),
+        job({ value: 'job:b', label: 'beta' }),
+        job({ value: 'job:c', label: 'gamma', type: 'subagent', source: 'subagent' }),
+      ],
+    },
+    onViewContextChange: context => { contexts.push(context) },
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.render(84)
+  contexts.length = 0
+  const lines = overlay.render(84).map(strip)
+  const rowB = lines.findIndex(line => line.includes('beta'))
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, rowB, 84, 24, 1))?.handled, true)
+  assert.equal(contexts.at(-1)?.selectedWorkValue, 'job:b',
+    'a content wheel selection republishes the selected Work row')
+
+  overlay.handleInput('f')
+  assert.equal(contexts.at(-1)?.workBlocksPreview, true,
+    'opening the filter publishes the blocked context')
+  overlay.render(84)
+  const filterLines = overlay.render(84).map(strip)
+  const filterRow = filterLines.findIndex(line => line.trimStart().startsWith('>'))
+  assert.ok(filterRow >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, filterRow, 84, 24, 1))?.handled, true,
+    'the filter list accepts wheel navigation')
+  overlay.handleInput('\x1b')
+  assert.equal(contexts.at(-1)?.workBlocksPreview, false,
+    'closing the filter republishes the unblocked context')
+})
+
+test('stale interactionCurrent rejects content, header and action-bar pointers', () => {
+  let alive = true
+  const { overlay } = makeOverlay({
+    work: {
+      items: [
+        job({ value: 'job:a', label: 'alpha' }),
+        subagent({ value: 'agent:x', label: 'beta' }),
+      ],
+      team: teamPresentation(),
+      interactionCurrent: () => alive,
+    },
+  })
+  overlay.setLayout(84, 24, 100)
+  let lines = overlay.render(84).map(strip)
+  const headerX = lines[0]!.indexOf('Team')
+  assert.ok(headerX >= 0)
+  alive = false
+  assert.equal(overlay.handleMouse(hubMouse('press', headerX, 0, 84, 24)), undefined,
+    'stale header press is refused')
+  assert.equal(overlay.handleMouse(hubMouse('click', headerX, 0, 84, 24)), undefined,
+    'stale header click is refused')
+  assert.equal(overlay.getActiveTab(), 'work', 'stale header click never switches the tab')
+  const actionRow = lines.length - 1
+  const actionX = lines[actionRow]!.indexOf('Esc close')
+  assert.ok(actionX >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('press', actionX, actionRow, 84, 24)), undefined,
+    'stale action-bar press is refused')
+  alive = true
+  overlay.handleInput('\t')
+  lines = overlay.render(84).map(strip)
+  const before = overlay.getViewState().selectedId
+  const teamRow = lines.findIndex(line => line.includes('reviewer'))
+  alive = false
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, teamRow, 84, 24, 1)), undefined,
+    'stale Team wheel is refused')
+  assert.equal(overlay.getViewState().selectedId, before, 'stale Team wheel never moves selection')
+
+  let filterAlive = true
+  const second = makeOverlay({
+    work: {
+      items: [job({ value: 'job:a', label: 'alpha', type: 'bash' }), job({ value: 'job:b', label: 'beta', type: 'subagent' })],
+      interactionCurrent: () => filterAlive,
+    },
+  })
+  second.overlay.setLayout(84, 24, 100)
+  second.overlay.handleInput('f')
+  const filterLines = second.overlay.render(84).map(strip)
+  const filterRow = filterLines.findIndex(line => line.trimStart().startsWith('>'))
+  filterAlive = false
+  assert.equal(second.overlay.handleMouse(hubMouse('wheel', 2, filterRow, 84, 24, 1)), undefined,
+    'stale filter wheel is refused')
+})
+
+test('search and filter wheels remain available when interactionCurrent is live', () => {
+  const { overlay } = makeOverlay({
+    work: {
+      items: [job({ value: 'job:1', label: 'one' }), job({ value: 'job:2', label: 'two' })],
+    },
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.handleInput('/')
+  let lines = overlay.render(84).map(strip)
+  const row2 = lines.findIndex(line => line.includes('two'))
+  assert.ok(row2 >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, row2, 84, 24, 1))?.handled, true)
+  assert.equal(overlay.getViewState().selectedId, 'job:2', 'Work search accepts wheel navigation')
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(84, 24, 100)
+  team.overlay.handleInput('/')
+  lines = team.overlay.render(84).map(strip)
+  const teamRow = lines.findIndex(line => line.includes('reviewer'))
+  assert.ok(lines.some(line => line.includes('> lead')))
+  assert.equal(team.overlay.handleMouse(hubMouse('wheel', 2, teamRow, 84, 24, 1))?.handled, true)
+  assert.ok(team.overlay.render(84).map(strip).some(line => /^\s*>\s+reviewer/u.test(line)),
+    'Team search accepts wheel navigation')
+
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0), sideRow(1)]),
+  })
+  side.overlay.setLayout(84, 24, 100)
+  side.overlay.handleInput('/')
+  lines = side.overlay.render(84).map(strip)
+  const sideRowIndex = lines.findIndex(line => line.includes('Side title 1'))
+  assert.equal(side.overlay.handleMouse(hubMouse('wheel', 2, sideRowIndex, 84, 24, 1))?.handled, true)
+  assert.ok(side.overlay.render(84).map(strip).some(line => line.includes('> Side title 1')),
+    'Side search accepts wheel navigation')
+})
+
+test('Action Bars keep Esc last and only advertise available tab switching', () => {
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(100, 26, 120)
+  let bar = team.overlay.render(100).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `wide Team bar ends with Esc close:\n${bar}`)
+  team.overlay.setLayout(60, 22, 64)
+  bar = team.overlay.render(60).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `narrow Team bar ends with Esc close:\n${bar}`)
+  team.overlay.handleInput('/')
+  bar = team.overlay.render(60).map(strip).at(-1)!
+  assert.ok(bar.trimEnd().endsWith('Esc back'), `Team search bar ends with Esc back:\n${bar}`)
+
+  const workOnly = makeOverlay()
+  workOnly.overlay.setLayout(84, 24, 100)
+  bar = workOnly.overlay.render(84).map(strip).at(-1)!
+  assert.ok(!bar.includes('Tab switch'), `Work-only bar does not advertise Tab switch:\n${bar}`)
+  assert.ok(bar.trimEnd().endsWith('Esc close'))
+
+  const busy = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)], { busySessionId: 'side-0' }),
+  })
+  busy.overlay.setLayout(84, 24, 100)
+  bar = busy.overlay.render(84).map(strip).at(-1)!
+  assert.ok(!bar.includes('Tab switch') && !bar.includes('↑↓ select'),
+    `busy Side bar does not advertise locked actions:\n${bar}`)
+  assert.ok(bar.trimEnd().endsWith('Esc close'), `busy Side bar keeps Esc close:\n${bar}`)
+})
+
+test('non-split Work rows route the Enter open Action Bar click to the selected row', () => {
+  for (const canSplitRow of [undefined, () => false] as const) {
+    const { overlay, selected } = makeOverlay({
+      work: {
+        items: [job({ value: 'job:plain', label: 'plain job', canStop: true })],
+        ...(canSplitRow === undefined ? {} : { canSplitRow }),
+      },
+    })
+    overlay.setLayout(84, 24, 100)
+    const frame = overlay.render(84).map(strip)
+    const bar = frame.at(-1)!
+    assert.ok(bar.includes('Enter open'), `non-split bar advertises Enter open:\n${bar}`)
+    assert.ok(!bar.includes('Enter open right'), 'non-split bar never advertises split open')
+    const x = bar.indexOf('Enter open')
+    assert.equal(overlay.handleMouse(hubMouse('press', x, frame.length - 1, 84, 24))?.handled, true,
+      'Enter open press is admitted for a non-split row')
+    assert.equal(overlay.handleMouse(hubMouse('click', x, frame.length - 1, 84, 24))?.handled, true,
+      'Enter open click is admitted for a non-split row')
+    assert.deepEqual(selected, ['job:plain'], 'the click invokes onSelect with the painted selected value')
+  }
+})
+
+test('focused Work search emits the hardware cursor marker and releases it on exit', () => {
+  const { overlay } = makeOverlay()
+  overlay.setLayout(84, 24, 100)
+  overlay.focused = true
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'normal Work mode has no focused search Input')
+  overlay.handleInput('/')
+  assert.ok(overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'entering search through / focuses the search Input')
+  overlay.handleInput('\x1b')
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'exiting search releases the Input focus')
+
+  // The Action Bar search target shares the same focus transition.
+  overlay.focused = false
+  const normalLines = overlay.render(84).map(strip)
+  const bar = normalLines.at(-1)!
+  const x = bar.indexOf('/ search')
+  assert.ok(x >= 0)
+  overlay.handleMouse(hubMouse('press', x, normalLines.length - 1, 84, 24))
+  overlay.handleMouse(hubMouse('click', x, normalLines.length - 1, 84, 24))
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'an unfocused overlay never marks the freshly entered search')
+  overlay.focused = true
+  assert.ok(overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'later focus reaches the already-open search Input')
+  overlay.handleInput('\x1b')
+  assert.ok(!overlay.render(84).join('\n').includes(CURSOR_MARKER),
+    'exit through Esc clears the marker for a focused overlay')
+
+  // Side and Team share the same empty-query placeholder path.
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0)]),
+  })
+  side.overlay.setLayout(84, 24, 100)
+  side.overlay.focused = true
+  side.overlay.handleInput('/')
+  assert.ok(side.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'focused Side search emits the marker')
+  side.overlay.handleInput('\x1b')
+  assert.ok(!side.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'Side exit releases the marker')
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(84, 24, 100)
+  team.overlay.focused = true
+  team.overlay.handleInput('/')
+  assert.ok(team.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'focused Team search emits the marker')
+  team.overlay.handleInput('\x1b')
+  assert.ok(!team.overlay.render(84).join('\n').includes(CURSOR_MARKER), 'Team exit releases the marker')
+})
+
+test('2-row fallback keeps the Action Bar through confirm, error notice and search states', () => {
+  const work = makeOverlay({ work: { items: [job({ label: 'Needle' })] } })
+  work.overlay.setLayout(40, 22, 44)
+  work.overlay.handleInput('s')
+  work.overlay.setLayout(40, 2, 44)
+  let lines = work.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle')), `confirm fallback keeps the selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('y confirm stop') && line.includes('Esc cancel')),
+    `confirm fallback keeps the confirm Action Bar:\n${lines.join('\n')}`)
+
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, { displayTitle: 'Needle side' })], { errorMessage: 'Archive unavailable — try again' }),
+    onSideArchive: (_id, settled) => settled('confirm'),
+  })
+  side.overlay.setLayout(40, 22, 44)
+  side.overlay.handleInput('a')
+  side.overlay.setLayout(40, 2, 44)
+  lines = side.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle side')), `archive fallback keeps selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('y confirm archive')),
+    `archive fallback keeps the confirm Action Bar:\n${lines.join('\n')}`)
+
+  const notice = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, { displayTitle: 'Needle side' })], { errorMessage: 'Archive unavailable — try again' }),
+  })
+  notice.overlay.setLayout(40, 2, 44)
+  lines = notice.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('Needle side')), `notice fallback keeps selected row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('Esc close')),
+    `notice fallback keeps the Action Bar:\n${lines.join('\n')}`)
+
+  const search = makeOverlay()
+  search.overlay.setLayout(40, 22, 44)
+  search.overlay.handleInput('/')
+  search.overlay.handleInput('zz')
+  search.overlay.setLayout(40, 2, 44)
+  lines = search.overlay.render(40).map(strip)
+  assert.ok(lines.some(line => line.includes('zz')), `2-row search keeps the query row:\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('Esc back')),
+    `2-row search keeps the Action Bar:\n${lines.join('\n')}`)
+})
+
+test('minimal fallback makes content rows pointer-inert and retires stale presenter hit maps', () => {
+  const opened: string[] = []
+  const items = [
+    sideRow(0, { displayTitle: 'Side Alpha' }),
+    sideRow(1, { displayTitle: 'Side Beta' }),
+  ]
+  const { overlay, cancels } = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState(items),
+    onSideOpen: sessionId => { opened.push(sessionId) },
+  })
+  overlay.setLayout(120, 10, 140)
+  overlay.handleInput('\x1b[B') // select Side Beta
+  let lines = overlay.render(120).map(strip)
+  assert.ok(lines.some(line => line.includes('> Side Beta')), 'normal render selects Side Beta')
+
+  // The long error becomes visible notice lines; contentBudget < 1 enters
+  // renderMinimal without a normal presenter.render() of its own.
+  const longError = Array.from({ length: 60 }, (_, index) => `archive failed reason ${index}`).join(' ')
+  overlay.setSideState(sideState(items, { errorMessage: longError }))
+  lines = overlay.render(120).map(strip)
+  assert.ok(lines.length <= 10)
+  const selectedRow = lines.findIndex(line => line.includes('Side Beta'))
+  assert.ok(selectedRow >= 0, `minimal fallback keeps the selected Side row:\n${lines.join('\n')}`)
+  // Clicking the painted first row (header/notice/selected) can never
+  // dispatch a stale normal-body hit.
+  overlay.handleMouse(hubMouse('press', 2, 0, 120, 10))
+  overlay.handleMouse(hubMouse('click', 2, 0, 120, 10))
+  assert.deepEqual(opened, [])
+  assert.equal(overlay.handleMouse(hubMouse('press', 2, selectedRow, 120, 10)), undefined,
+    'the minimal selected row is pointer-inert')
+  assert.equal(overlay.handleMouse(hubMouse('click', 2, selectedRow, 120, 10)), undefined,
+    'the minimal selected row cannot dispatch an open')
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, selectedRow, 120, 10, 1)), undefined,
+    'the minimal selected row does not wheel through a stale hit map')
+  assert.deepEqual(opened, [], 'a stale presenter hit map cannot open a Side from minimal content')
+
+  // Header/Action Bar remain the real pointer targets in this fallback.
+  const barRow = lines.length - 1
+  const closeX = lines[barRow]!.indexOf('Esc close')
+  assert.ok(closeX >= 0, `minimal fallback keeps the Action Bar:\n${lines.join('\n')}`)
+  assert.equal(overlay.handleMouse(hubMouse('press', closeX, barRow, 120, 10))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', closeX, barRow, 120, 10))?.handled, true)
+  assert.equal(cancels.length, 1)
+
+  // Returning to the normal body rebuilds aligned hit maps at the new width.
+  overlay.setSideState(sideState(items))
+  lines = overlay.render(120).map(strip)
+  const betaRow = lines.findIndex(line => line.trimStart().startsWith('> Side Beta'))
+  assert.ok(betaRow >= 0)
+  assert.equal(overlay.handleMouse(hubMouse('press', 2, betaRow, 120, 10))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', 2, betaRow, 120, 10))?.handled, true)
+  assert.deepEqual(opened, ['side-1'], 'the next normal render restores the aligned pointer route')
+
+  // Work and Team minimal rows share the same inactive content contract.
+  const work = makeOverlay()
+  work.overlay.setLayout(40, 2, 44)
+  const workLines = work.overlay.render(40).map(strip)
+  const workRow = workLines.findIndex(line => line.includes('build'))
+  assert.ok(workRow >= 0)
+  assert.equal(work.overlay.handleMouse(hubMouse('press', 2, workRow, 40, 2)), undefined)
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(60, 2, 64)
+  const teamLines = team.overlay.render(60).map(strip)
+  const teamRow = teamLines.findIndex(line => line.includes('lead'))
+  assert.ok(teamRow >= 0)
+  assert.equal(team.overlay.handleMouse(hubMouse('press', 2, teamRow, 60, 2)), undefined)
+})
+
+test('dispose clears the elapsed tick and repeated dispose is idempotent', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  let renders = 0
+  const { overlay } = makeOverlay({
+    requestRender: () => { renders += 1 },
+    work: { items: [job({ startedAt: Date.now() - 1_000 })] },
+  })
+  overlay.setLayout(84, 24, 100)
+  overlay.render(84)
+  vi.advanceTimersByTime(1000)
+  assert.equal(renders, 1, 'live elapsed ticks request one repaint')
+  overlay.dispose()
+  overlay.dispose()
+  vi.advanceTimersByTime(5000)
+  assert.equal(renders, 1, 'dispose stops the tick')
+})

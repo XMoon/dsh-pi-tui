@@ -1,10 +1,69 @@
+/**
+ * Full Session Hub presentation and interaction over supplied runtime rows.
+ * Catalog and business routing have their own evidence.
+ */
+
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
-import { TaskBrowserPanel } from '../../src/tui/panels/task-panel.ts'
+import { SessionHubOverlay } from '../../src/tui/hub/session-hub-overlay.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 
-const job = (value: string, status = 'running'): TaskPanelItem => ({
+const strip = (line: string): string => stripTerminalSequences(line)
+const overlays = new Set<SessionHubOverlay>()
+afterEach(() => {
+  for (const overlay of overlays) overlay.dispose()
+  overlays.clear()
+})
+
+interface LegacyOptions {
+  readonly header?: string
+  readonly enableSearch?: boolean
+  readonly onStop?: (value: string) => void
+  readonly onViewportExpose?: (ids: readonly string[]) => void
+  readonly refreshError?: string
+  readonly noMatchText?: string
+  readonly initialTypeFilter?: string | null
+  readonly mouseActionsEnabled?: () => boolean
+  readonly marqueeNow?: () => number
+  readonly singleTabWork?: boolean
+  readonly canSplitRow?: (value: string) => boolean
+  readonly team?: never
+}
+
+function createPanel(
+  items: readonly TaskPanelItem[],
+  maxVisible: number,
+  options: LegacyOptions,
+  onSelect: (value: string) => 'close' | 'keep-open' = () => 'keep-open',
+  onCancel: () => void = () => {},
+): SessionHubOverlay {
+  const overlay = new SessionHubOverlay({
+    requestRender: () => {},
+    mouseActionsEnabled: options.mouseActionsEnabled ?? (() => true),
+    onSelect,
+    onCancel,
+    work: {
+      items,
+      header: options.header ?? 'Tasks',
+      enableSearch: options.enableSearch ?? true,
+      maxVisible,
+      noMatchText: options.noMatchText ?? 'no active tasks',
+      ...(options.initialTypeFilter === undefined ? {} : { typeFilter: options.initialTypeFilter }),
+      ...(options.onStop === undefined ? {} : { onStop: options.onStop }),
+      ...(options.onViewportExpose === undefined ? {} : { onViewportExpose: options.onViewportExpose }),
+      ...(options.refreshError === undefined ? {} : { refreshError: options.refreshError }),
+      ...(options.marqueeNow === undefined ? {} : { marqueeNow: options.marqueeNow }),
+      ...(options.singleTabWork === true ? { singleTabWork: true } : {}),
+      ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
+    },
+  })
+  overlays.add(overlay)
+  overlay.setMaxRows(24)
+  return overlay
+}
+
+const job = (value: string, status = 'running', overrides: Partial<TaskPanelItem> = {}): TaskPanelItem => ({
   value,
   label: value,
   status,
@@ -14,29 +73,30 @@ const job = (value: string, status = 'running'): TaskPanelItem => ({
   canStop: status === 'running' || status === 'stopping',
   startedAt: Date.now(),
   group: 'jobs',
+  ...overrides,
 })
 
-test('Task Center stop is capability-gated and confirmed', () => {
+const agentRow = (value: string): TaskPanelItem => ({
+  value, label: value, status: 'running', active: true,
+  source: 'subagent', type: 'subagent', group: 'subagents', canStop: true,
+})
+
+test('Session Hub stop is capability-gated and confirmed', () => {
   const actions: Array<[string, string]> = []
-  const panel = new TaskBrowserPanel([job('running'), job('done', 'completed')], 10, {
-    mode: 'full',
-    enableSearch: true,
+  const panel = createPanel([job('running'), job('done', 'completed')], 10, {
     header: 'Tasks',
-    onStop: (value) => actions.push([value, 'stop']),
-  }, () => {}, () => {}, () => {})
+    onStop: value => actions.push([value, 'stop']),
+  })
   panel.handleInput('S')
   assert.deepEqual(actions, [])
-  assert.match(panel.render(100).join('\n'), /confirm stop/i)
+  assert.match(panel.render(100).map(strip).join('\n'), /confirm stop/i)
   panel.handleInput('y')
   assert.deepEqual(actions, [['running', 'stop']])
-  panel.dispose()
 })
 
 test('explicit search mode: Esc exits search first, a second Esc closes the panel', () => {
   let cancelled = 0
-  const panel = new TaskBrowserPanel([job('running')], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => { cancelled += 1 }, () => {})
+  const panel = createPanel([job('running')], 10, { header: 'Tasks' }, () => 'keep-open', () => { cancelled += 1 })
   panel.handleInput('/')
   panel.handleInput('s')
   assert.equal(panel.getFilter(), 's')
@@ -46,70 +106,56 @@ test('explicit search mode: Esc exits search first, a second Esc closes the pane
   panel.render(100)
   panel.handleInput('\x1b')
   assert.equal(cancelled, 1, 'second Esc (navigation mode) closes the panel')
-  panel.dispose()
 })
 
-test('responsive widths: list-only, inline detail, and two-column detail pane', () => {
+test('responsive ladder: single-column list without preview, wide two-column preview with pure gutter', () => {
   const items: TaskPanelItem[] = [
     { ...job('job:1'), label: 'build', detail: 'compile step' },
-    { value: 'agent:a', label: 'planner', status: 'running', active: true, source: 'subagent', type: 'subagent', depth: 1, group: 'subagents', canStop: true },
+    agentRow('agent:a'),
   ]
-  for (const width of [60, 80, 100, 120, 160]) {
-    const panel = new TaskBrowserPanel(items, 10, {
-      mode: 'full', enableSearch: true, header: 'Tasks', groupLabels: true,
-    }, () => {}, () => {}, () => {})
-    const lines = panel.render(width)
-    assert.ok(lines.length > 0, `width ${width} must render`)
-    const plain = lines.join('\n')
-    if (width < 70) {
-      assert.ok(!plain.includes('Selected'), `width ${width}: list-only, no detail pane`)
-      assert.ok(!plain.includes('compile step'), `width ${width}: no inline detail below 70`)
-    } else if (width < 110) {
-      assert.ok(/kind\s+bash/.test(plain), `width ${width}: inline detail appears 70-109`)
-      assert.ok(/status\s+running/.test(plain), `width ${width}: inline detail carries status`)
-      assert.ok(!plain.includes('│ Selected'), `width ${width}: no two-column pane below 110`)
-    } else {
-      assert.ok(plain.includes('Selected'), `width ${width}: detail pane appears at 110+`)
-      assert.ok(plain.includes('│'), `width ${width}: pane separator rendered`)
-      assert.ok(plain.includes('kind      bash'), `width ${width}: job detail pane fields`)
-    }
-    panel.dispose()
+  for (const [cols, inner] of [[60, 60], [80, 68], [100, 84]] as const) {
+    const panel = createPanel(items, 10, { header: 'Tasks' })
+    panel.setLayout(inner, 22, cols)
+    const plain = panel.render(inner).map(strip).join('\n')
+    assert.ok(plain.includes('build'), `cols ${cols}: list renders`)
+    assert.ok(!plain.includes('Preview ·'), `cols ${cols}: no detail pane in single column`)
   }
+  const wide = createPanel(items, 10, { header: 'Tasks' })
+  wide.setLayout(100, 26, 120)
+  const frame = wide.render(100).map(strip)
+  const plain = frame.join('\n')
+  assert.ok(plain.includes('Preview · build'), `wide layout renders the right detail pane:\n${plain}`)
+  assert.ok(plain.includes('Kind: bash') && plain.includes('Detail: compile step'), `detail fields are painted:\n${plain}`)
+  assert.ok(!plain.includes('│'), 'wide columns use a 2-cell space gutter, never a vertical bar')
+  const content = frame.find(line => line.includes('Preview · build'))!
+  assert.ok(content.slice(0, content.indexOf('Preview · build')).endsWith('  '), 'the gutter is exactly two spaces')
 })
 
 test('a stale restored type filter snaps to All instead of a dead view', () => {
-  const panel = new TaskBrowserPanel([job('running')], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks', initialTypeFilter: 'pwsh',
-  }, () => {}, () => {}, () => {})
-  const plain = panel.render(80).join('\n').replace(/\x1b\[[0-9;]*m/g, '')
-  assert.ok(plain.includes('build') || plain.includes('running'), `restored type must not hide rows:\n${plain}`)
+  const panel = createPanel([job('running')], 10, { header: 'Tasks', initialTypeFilter: 'pwsh' })
+  const plain = panel.render(100).map(strip).join('\n')
+  assert.equal(panel.getViewState().typeFilter, null)
   assert.ok(!plain.includes('[pwsh]'), `vanished type must not stay active:\n${plain}`)
-  panel.dispose()
+  assert.ok(plain.includes('running'))
 })
 
 test('scrolling new attention rows into view exposes them exactly once', () => {
-  // 20 failures in an 8-row viewport: the FIRST frame exposes the top 8,
-  // scrolling exposes the next rows — each row exactly once, and rows
-  // that scroll back out are never re-exposed.
   const failures: TaskPanelItem[] = Array.from({ length: 20 }, (_, i) => ({
     value: `job:f${i}`, label: `failure ${i}`, status: 'failed', active: false, attention: true,
-    source: 'job', type: 'bash', startedAt: Date.now(), group: 'jobs',
+    source: 'job', type: 'bash', startedAt: Date.now(), group: 'jobs', canStop: false,
   }))
   const exposed: string[] = []
-  const panel = new TaskBrowserPanel(failures, 8, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
+  const panel = createPanel(failures, 8, {
+    header: 'Tasks',
     onViewportExpose: ids => exposed.push(...ids),
-  }, () => {}, () => {}, () => {})
-  panel.handleInput('j') // explicit history disclosure: terminal Jobs are hidden by default
-  // The projection contains all failures; only the painted viewport exposes them.
+  })
+  panel.setLayout(80, 21, 100)
+  panel.handleInput('h') // explicit Finished disclosure expands terminal Jobs
   panel.render(80)
   assert.equal(panel.visibleItems().length, 20)
   assert.deepEqual(panel.viewportItems().map(item => item.value),
     Array.from({ length: 8 }, (_, i) => `job:f${i}`))
   assert.deepEqual(exposed, Array.from({ length: 8 }, (_, i) => `job:f${i}`))
-  // Scroll down row by row (the scroll window overlaps by maxVisible-1,
-  // so every cursor step admits exactly one NEW row into the viewport):
-  // each newly visible failure is exposed exactly once.
   for (let step = 0; step < 12; step += 1) {
     panel.handleInput('\x1b[B')
     panel.render(80)
@@ -117,92 +163,71 @@ test('scrolling new attention rows into view exposes them exactly once', () => {
   assert.deepEqual(exposed,
     [...Array.from({ length: 8 }, (_, i) => `job:f${i}`), ...Array.from({ length: 5 }, (_, i) => `job:f${i + 8}`)],
     'rows entering the viewport are exposed exactly once, in order')
-  // Scroll back to the top: previously-seen rows are never re-exposed.
   for (let step = 0; step < 12; step += 1) {
     panel.handleInput('\x1b[A')
     panel.render(80)
   }
   assert.equal(exposed.length, 13, 'no re-exposure of already-seen rows')
-  panel.dispose()
 })
 
 test('a stable id re-entering failure is exposed again', () => {
-  // The runtime supports stable-id reuse: when the same job id exits the
-  // failure set and later re-enters it, that is a NEW attention event.
-  // The panel's seen-set must forget the old exposure accordingly.
   const exposed: string[] = []
-  const panel = new TaskBrowserPanel([
-    { ...job('job:j1'), status: 'failed', active: false, attention: true },
+  const panel = createPanel([
+    { ...job('job:j1'), status: 'failed', active: false, attention: true, canStop: false },
   ], 8, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
+    header: 'Tasks',
     onViewportExpose: ids => exposed.push(...ids),
-  }, () => {}, () => {}, () => {})
-  panel.handleInput('j') // explicit history disclosure: terminal Jobs are hidden by default
+  })
+  panel.handleInput('h')
   panel.render(80)
   assert.deepEqual(exposed, ['job:j1'], 'first failure is exposed once')
-  // The job leaves the failure set (e.g. it is retried and now runs).
   panel.setItems([{ ...job('job:j1') }])
   panel.render(80)
   assert.equal(exposed.length, 1, 'while not failing, no exposure happens')
-  // The SAME id fails again: a fresh attention event must re-expose it.
   panel.setItems([
-    { ...job('job:j1'), status: 'failed', active: false, attention: true },
+    { ...job('job:j1'), status: 'failed', active: false, attention: true, canStop: false },
   ])
-  panel.handleInput('j') // no terminal Job survived the running refresh: re-open history
+  panel.handleInput('h') // no terminal Job survived the running refresh: re-open history
   panel.render(80)
   assert.deepEqual(exposed, ['job:j1', 'job:j1'],
     'the second failure of the same id must be exposed again (the runtime treats it as new)')
-  panel.dispose()
 })
 
 test('search mode renders its own hint — query actions, never the task actions', () => {
-  const panel = new TaskBrowserPanel([
+  const panel = createPanel([
     { ...job('stop-me'), label: 'build' },
-    { ...job('job:2'), status: 'completed' },
-  ], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => {}, () => {})
+    { ...job('job:2', 'completed') },
+  ], 10, { header: 'Tasks' })
+  panel.setLayout(84, 24, 100)
   panel.handleInput('/')
-  const view = panel.render(100).map(stripTerminalSequences).join('\n')
-  // D8 keeps the real Escape outcome last and highest-priority; low-priority
-  // query help drops before it when the one-line hint is constrained.
-  const searchHint = 'Enter open · ↑↓ select · ←→ edit · type to filter · Esc back'
-  assert.ok(view.includes(searchHint), `search-mode hint must advertise the query actions:\n${view}`)
-  for (const stale of ['A scope', 'N next running', 'S stop', 'R refresh', '←→ tree']) {
+  const view = panel.render(84).map(strip).join('\n')
+  assert.ok(view.includes('type to filter'), `search-mode hint advertises typing:\n${view}`)
+  assert.ok(view.includes('Esc back'), `search-mode hint keeps Esc back last:\n${view}`)
+  for (const stale of ['a scope', 'N next running', 's stop', 'r refresh', 'left/right tree']) {
     assert.ok(!view.includes(stale), `search-mode hint must not advertise '${stale}':\n${view}`)
   }
-  panel.dispose()
 })
 
 test('search-mode hint keeps Esc back visible at 80 columns', () => {
-  const panel = new TaskBrowserPanel([job('build')], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => {}, () => {})
+  const panel = createPanel([job('build')], 10, { header: 'Tasks' })
+  panel.setLayout(68, 22, 80)
   panel.handleInput('/')
-  const view = panel.render(80).join('\n')
-  const hintRow = view.split('\n').find(line => line.includes('type to filter'))
+  const view = panel.render(68).map(strip).join('\n')
+  const hintRow = view.split('\n').find(line => line.includes('Esc back'))
   assert.ok(hintRow !== undefined, `search hint missing at 80 cols:\n${view}`)
-  assert.ok(hintRow.includes('Esc back'), `Esc back must survive the 80-column hint:\n${view}`)
-  // The retired reverse type cycle must never reappear in the hint.
-  assert.ok(!hintRow.includes('Shift+Tab'), `the retired reverse type cycle must not reappear:\n${view}`)
-  // The ordinary task actions stay out of search mode here too.
-  assert.ok(!view.includes('A scope') && !view.includes('S stop'), `no task actions in search mode:\n${view}`)
-  panel.dispose()
+  assert.ok(!hintRow.includes('Shift+Tab'), 'the retired reverse type cycle must not reappear')
+  assert.ok(!view.includes('a scope') && !view.includes('s stop'), 'no task actions in search mode')
 })
 
-test('search mode: A/S/R/N are query text, ←→ edit the query (never tree actions)', () => {
+test('search mode: A/S/R/N are query text, left/right edit the query (never tree actions)', () => {
   const stopped: string[] = []
-  const panel = new TaskBrowserPanel([job('stop-me')], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks', onStop: value => stopped.push(value),
-  }, () => {}, () => {}, () => {})
+  const panel = createPanel([job('stop-me')], 10, { header: 'Tasks', onStop: value => stopped.push(value) })
   panel.handleInput('/')
-  // Every ordinary task action letter is a query character in search mode.
   for (const key of ['A', 'S', 'R', 'N', 's', 'a', 'n', 'r']) panel.handleInput(key)
   assert.equal(panel.getFilter(), 'ASRNsanr')
   assert.deepEqual(stopped, [], 'search input never invokes Stop')
   assert.deepEqual(panel.visibleItems(), [],
     'a non-matching query filters the list (no task action side effects)')
-  // ←→ edit the query text (cursor movement), never tree expand/collapse.
   panel.handleInput('\x1b[D') // Left
   panel.handleInput('X')
   assert.equal(panel.getFilter(), 'ASRNsanXr', 'Left + X must insert before the last character')
@@ -210,149 +235,108 @@ test('search mode: A/S/R/N are query text, ←→ edit the query (never tree act
   panel.handleInput('\x1b[C') // Right — moves the cursor, no tree action
   assert.equal(panel.getFilter(), 'ASRNsanXr', 'Right must not alter the query')
   assert.deepEqual(panel.visibleItems(), expandedBefore, 'Right must not expand/collapse rows')
-  // Esc still exits search mode (query kept) and the normal task hint
-  // returns (the search-mode hint is gone).
   panel.handleInput('\x1b')
-  const afterEsc = panel.render(100).join('\n')
-  assert.ok(!afterEsc.includes('type to filter · Esc back'), `first Esc must leave search mode:\n${afterEsc}`)
-  assert.ok(afterEsc.includes('a scope'), `normal task actions return after Esc:\n${afterEsc}`)
-  panel.dispose()
+  const afterEsc = panel.render(100).map(strip).join('\n')
+  assert.ok(!afterEsc.includes('type to filter · Esc back') && !afterEsc.includes('type to filter'), `first Esc must leave search mode:\n${afterEsc}`)
+  assert.ok(afterEsc.includes('Esc close'), `normal task actions return after Esc:\n${afterEsc}`)
 })
 
-// ── Quick / Full keyboard contract (0.1.6 UX fix) ──────────────────────────
-
-const agentRow = (value: string): TaskPanelItem => ({
-  value, label: value, status: 'running', active: true,
-  source: 'subagent', type: 'subagent', group: 'subagents',
-})
-
-test('Full Task Center: N / Shift+N / T have no effect (removed actions)', () => {
-  const panel = new TaskBrowserPanel(
+test('Full Session Hub: N / Shift+N / T have no effect (removed actions)', () => {
+  const panel = createPanel(
     [{ ...job('job:done', 'completed') }, job('job:r1'), job('job:r2')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks' },
-    () => {}, () => {}, () => {})
-  panel.handleInput('j') // the settled row is hidden by default: open its history group
-  assert.equal(panel.getViewState().selectedId, 'job:done')
+    { header: 'Tasks' })
+  panel.handleInput('h') // the settled row folds by default: open Finished
+  assert.equal(panel.getViewState().selectedId, 'job:r1')
   panel.handleInput('n')
-  assert.equal(panel.getViewState().selectedId, 'job:done', 'N must not jump to running rows')
+  assert.equal(panel.getViewState().selectedId, 'job:r1', 'N must not jump to running rows')
   panel.handleInput('N')
-  assert.equal(panel.getViewState().selectedId, 'job:done', 'Shift+N must not jump between running rows')
+  assert.equal(panel.getViewState().selectedId, 'job:r1', 'Shift+N must not jump between running rows')
   panel.handleInput('t')
   assert.equal(panel.getViewState().mode, 'full', 'T must not change the view mode')
   assert.equal(panel.getFilter(), '', 'T must not become search text in normal mode')
-  panel.dispose()
 })
 
-test('Full Task Center: the f list applies types and Tab no longer cycles them', () => {
-  const panel = new TaskBrowserPanel([job('job:a'), agentRow('agent:c')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks' }, () => {}, () => {}, () => {})
+test('the f list applies types and Tab no longer cycles them', () => {
+  const panel = createPanel([job('job:a'), agentRow('agent:c')], 10, { header: 'Tasks' })
   assert.equal(panel.getViewState().typeFilter, null)
-  // Tab without a Team page is inert: it must not touch the type filter.
   panel.handleInput('\t')
   assert.equal(panel.getViewState().typeFilter, null, 'Tab must not cycle the type filter')
   panel.handleInput('\x1b[Z')
   assert.equal(panel.getViewState().typeFilter, null, 'Shift+Tab must not cycle the type filter')
-  // The explicit f list applies a type (candidates: All, bash, subagent).
   panel.handleInput('f'); panel.handleInput('\x1b[B'); panel.handleInput('\r')
   assert.equal(panel.getViewState().typeFilter, 'bash')
   panel.handleInput('f'); panel.handleInput('\x1b[B'); panel.handleInput('\r')
   assert.equal(panel.getViewState().typeFilter, 'subagent')
   panel.handleInput('f'); panel.handleInput('\x1b[A'); panel.handleInput('\x1b[A'); panel.handleInput('\r')
   assert.equal(panel.getViewState().typeFilter, null, 'the f list can return to All')
-  panel.dispose()
 })
 
 test('Full search mode: Tab does not append to the query and never becomes query text', () => {
-  const panel = new TaskBrowserPanel([job('build-1'), agentRow('agent:c')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks' }, () => {}, () => {}, () => {})
+  const panel = createPanel([job('build-1'), agentRow('agent:c')], 10, { header: 'Tasks' })
   panel.handleInput('/')
   panel.handleInput('b')
   panel.handleInput('u')
   assert.equal(panel.getFilter(), 'bu')
-  // Without a Team page, Tab/Shift+Tab switch nothing and MUST NOT become query
-  // text or leave search mode.
+  panel.handleInput('\t')
   panel.handleInput('\x1b[Z')
   assert.equal(panel.getFilter(), 'bu', 'the query must be preserved')
-  assert.equal(panel.getViewState().searchMode, true, 'Shift+Tab must not leave search mode')
-  assert.equal(panel.getViewState().typeFilter, null, 'Shift+Tab must not cycle the type filter')
-  panel.dispose()
+  assert.equal(panel.getViewState().searchMode, true, 'Tab must not leave search mode')
+  assert.equal(panel.getViewState().typeFilter, null, 'Tab must not cycle the type filter')
 })
 
-test('Full Task Center hint advertises the management verbs without N/T/R', () => {
-  const panel = new TaskBrowserPanel([job('job:a')], 10,
-    { mode: 'full', enableSearch: true, header: 'Tasks', mouseActionsEnabled: () => true }, () => {}, () => {}, () => {})
-  const view = panel.render(100).map(stripTerminalSequences).join('\n')
-  for (const verb of ['/ search', 'a scope', 'Stop [', 'Close [Esc]']) {
+test('Full Session Hub hint advertises the management verbs without N/T/R', () => {
+  const panel = createPanel([
+    job('job:a'),
+    job('job:done', 'completed'),
+  ], 10, { header: 'Tasks', mouseActionsEnabled: () => true })
+  const view = panel.render(100).map(strip).join('\n')
+  for (const verb of ['/ search', 'f type', 's stop', 'h finished', 'Esc close']) {
     assert.ok(view.includes(verb), `Full hint must advertise '${verb}':\n${view}`)
   }
-  for (const stale of ['N next running', 'T Task Center', 'R refresh']) {
+  for (const stale of ['N next running', 'T Task Center', 'R refresh', 'a scope']) {
     assert.ok(!view.includes(stale), `Full hint must not advertise '${stale}':\n${view}`)
   }
-  panel.dispose()
 })
 
 // ── Host-text terminal display safety (independent fix PR) ─────────────────
-//
-// A Task Center row is a projection of arbitrary Host/external text (a Job or
-// Subagent label, a parent label, a Job detail, an Error.message). The panel
-// is the LAST boundary before the terminal, so every dynamic text must be
-// projected to one SAFE physical row there — before the theme's color.* is
-// applied, so legitimate SGR survives.
 
-/** The task's verified hostile fixture: an OSC 52 clipboard write (with a
- *  base64 payload), readable text, and a CSI erase. */
 const HOSTILE = '\x1b]52;c;UFdORUQ=\x07echo ok\x1b[2J'
 
 const hostileFree = (text: string): boolean =>
   !text.includes(']52;c;') && !text.includes('UFdORUQ=') && !text.includes('\x1b[2J')
 
-test('a hostile Job label is projected to one safe row in the list, the detail and the Stop confirmation', () => {
+test('a hostile Job label is projected to one safe row in the list, preview and Stop confirmation', () => {
   const item: TaskPanelItem = { ...job('job:hostile'), label: `bash · ${HOSTILE}` }
   let stopped: string | undefined
-  const panel = new TaskBrowserPanel([item], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
+  const panel = createPanel([item], 10, {
+    header: 'Tasks',
     onStop: value => { stopped = value },
-  }, () => {}, () => {}, () => {})
-
-  for (const width of [60, 80, 100, 120, 160]) {
+  })
+  for (const width of [60, 80, 100]) {
+    panel.setLayout(width, 22, 100)
     const lines = panel.render(width)
     const plain = lines.join('\n')
     assert.ok(hostileFree(plain), `width ${width}: no Host OSC/CSI/payload may reach the frame:\n${plain}`)
     assert.ok(plain.includes('echo ok'), `width ${width}: the readable label content stays visible:\n${plain}`)
-    // One returned element is one physical terminal row: a CR/LF here would
-    // wrap past the row budget and the mouse hit map.
     assert.ok(lines.every(line => !line.includes('\n') && !line.includes('\r')),
       `width ${width}: every rendered element is exactly one physical row`)
-    // A long hostile label is still truncated to the row budget on a narrow
-    // terminal (the sanitize step must not defeat the width contract).
-    const labelRow = lines.find(line => line.includes('echo ok'))
-    assert.ok(labelRow !== undefined, `width ${width}: the label row must render`)
-    assert.ok(visibleWidth(labelRow) <= width,
-      `width ${width}: the label row overflows its budget: ${JSON.stringify(labelRow)}`)
   }
-
-  // The S → Y confirmation embeds the label on the detail pane: it must show
-  // the readable text and still Stop the RAW row identity.
-  panel.handleInput('S')
-  const confirm = panel.render(120).join('\n')
-  assert.match(confirm, /Stop bash · echo ok\?/, `the confirmation must carry the sanitized label:\n${confirm}`)
-  assert.ok(hostileFree(confirm), 'the confirmation carries no Host sequence')
+  panel.setLayout(100, 26, 120)
+  const wide = panel.render(100)
+  assert.ok(hostileFree(wide.join('\n')))
+  assert.ok(wide.map(strip).join('\n').includes('Preview · bash · echo ok'), 'the wide preview is sanitized')
+  panel.handleInput('s')
+  const confirm = panel.render(100).join('\n')
+  assert.ok(hostileFree(confirm), `the Stop confirmation is sanitized:\n${confirm}`)
+  assert.ok(confirm.includes('Stop bash · echo ok'), 'the confirmation names the sanitized label')
   panel.handleInput('y')
-  assert.equal(stopped, 'job:hostile', 'Stop still targets the raw row identity, never the display text')
-  assert.ok(item.label.includes('\x1b]52;c;'), 'the runtime row label is never rewritten')
-  panel.dispose()
+  assert.equal(stopped, 'job:hostile')
 })
 
 test('a long hostile-bearing label is really truncated to a narrow grant, still safely', () => {
-  // 50 readable cells + a sentinel + the hostile sequence: at 60 columns the
-  // row must actually DROP the tail (proving truncation really ran), while
-  // never emitting the Host bytes; at 160 columns the same label is long
-  // enough to fit, so the narrow case is not a short-label no-op.
   const item: TaskPanelItem = { ...job('job:long'), label: `bash · ${'x'.repeat(50)}SENTINEL${HOSTILE}` }
-  const panel = new TaskBrowserPanel([item], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks', marqueeNow: () => 0,
-  }, () => {}, () => {}, () => {})
-
+  const panel = createPanel([item], 10, { header: 'Tasks' })
+  panel.setLayout(60, 22, 100)
   const narrow = panel.render(60)
   const narrowRow = narrow.find(line => line.includes('xxxx'))
   assert.ok(narrowRow !== undefined, `the long row must paint:\n${narrow.join('\n')}`)
@@ -368,54 +352,43 @@ test('a long hostile-bearing label is really truncated to a narrow grant, still 
     `the same label must be long enough to fit a wide grant:\n${wide.join('\n')}`)
   assert.ok(wide.join('\n').includes('echo ok'), 'the wide grant shows the readable hostile-fixture text')
   assert.ok(hostileFree(wide.join('\n')), 'the wide grant is safe too')
-  panel.dispose()
 })
 
 test('the projection preserves ordinary text, one-row geometry and theme ANSI', () => {
   const item: TaskPanelItem = { ...job('job:plain'), label: 'bash · 构建 🚀 done' }
-  const panel = new TaskBrowserPanel([item], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => {}, () => {})
+  const panel = createPanel([item], 10, { header: 'Tasks' })
   const lines = panel.render(100)
   const plain = lines.join('\n')
   assert.ok(plain.includes('构建 🚀 done'), `ordinary CJK/emoji must survive verbatim:\n${plain}`)
   assert.ok(lines.every(line => !line.includes('\n') && !line.includes('\r')), 'no element carries a row break')
-  // The theme's own ANSI is applied AFTER the Host-text projection, so a
-  // legal SGR color must never be stripped with the Host's sequences.
   assert.ok(lines.some(line => /\x1b\[/.test(line)), 'theme SGR codes must survive')
-  panel.dispose()
 
-  // A CR/LF (or tab) inside a dynamic label never adds a physical row.
   const multiline: TaskPanelItem = { ...job('job:ml'), label: 'alpha\r\nbeta\ngamma' }
-  const two = new TaskBrowserPanel([multiline], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks',
-  }, () => {}, () => {}, () => {})
+  const two = createPanel([multiline], 10, { header: 'Tasks' })
   const rendered = two.render(100)
   assert.ok(rendered.every(line => !line.includes('\n') && !line.includes('\r')),
     'CR/LF must not leak a physical row break')
   assert.ok(rendered.join('\n').includes('alpha beta gamma'),
     `the whole label stays visible on one row:\n${rendered.join('\n')}`)
   assert.ok(multiline.label.includes('\r\n'), 'the raw item label keeps its CR/LF')
-  two.dispose()
 })
 
-test('the Task Center chrome (header, refresh banner, no-match text) is projected too', () => {
-  const listed = new TaskBrowserPanel([{ ...job('job:a'), label: 'bash · build' }], 10, {
-    mode: 'full', enableSearch: true, header: `Tasks · ${HOSTILE}`,
+test('the Session Hub chrome (header, refresh banner, no-match text) is projected too', () => {
+  const listed = createPanel([{ ...job('job:a'), label: 'bash · build' }], 10, {
+    header: `Tasks · ${HOSTILE}`,
     refreshError: `catalog failed · ${HOSTILE}`,
-  }, () => {}, () => {}, () => {})
-  const listedView = listed.render(120).join('\n')
+    singleTabWork: true,
+  })
+  const listedView = listed.render(100).join('\n')
   assert.ok(hostileFree(listedView), `chrome must not carry a Host sequence:\n${listedView}`)
   assert.ok(listedView.includes('Tasks · echo ok'), 'the header keeps its readable content')
   assert.ok(listedView.includes('catalog failed · echo ok'), 'the refresh banner keeps its readable content')
-  listed.dispose()
 
-  // Empty list: the caller's no-match text is the dynamic row.
-  const empty = new TaskBrowserPanel([], 10, {
-    mode: 'full', enableSearch: true, header: 'Tasks', noMatchText: `nothing · ${HOSTILE}`,
-  }, () => {}, () => {}, () => {})
-  const emptyView = empty.render(120).join('\n')
+  const empty = createPanel([], 10, {
+    header: 'Tasks',
+    noMatchText: `nothing · ${HOSTILE}`,
+  })
+  const emptyView = empty.render(100).join('\n')
   assert.ok(hostileFree(emptyView), `the no-match row must not carry a Host sequence:\n${emptyView}`)
   assert.ok(emptyView.includes('nothing · echo ok'), 'the no-match text keeps its readable content')
-  empty.dispose()
 })

@@ -81,6 +81,10 @@ export const SESSIONLESS_COMMANDS = new Set([
   // `/terminals` opens the PiTui Session terminal manager overlay. With no
   // active Session it answers a notice and never creates one just to say so.
   'terminals',
+  // `/side` (including `/side list` and `/side quote`) is a PiTui local entry
+  // with its own live-session guards: it must answer sessionlessly instead of
+  // creating an empty Session just to report there is none.
+  'side',
 ])
 
 /**

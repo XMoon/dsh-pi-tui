@@ -10,6 +10,8 @@
  * @module @xmoon76/dsh-pi-tui/runtime/sidechat-port
  */
 
+import type { SelectedSessionTitleFormat } from './selected-session-title-port.ts'
+
 export type SideConversationStatus = 'attention' | 'running' | 'idle'
 export type SideConversationAttentionKind = 'approval' | 'question' | 'plan-review'
 
@@ -26,6 +28,8 @@ export interface SideConversationSummary {
   readonly attentionKind?: SideConversationAttentionKind
   /** First-use index from Host `sideConversations` projection (deterministic tie-breaker). */
   readonly firstUseIndex: number
+  /** Official on-disk title format fact carried by the accepted Session row. */
+  readonly formatStatus?: SelectedSessionTitleFormat
 }
 
 export type SideConversationsAvailability =

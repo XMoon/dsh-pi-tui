@@ -139,12 +139,19 @@ test('reserved Session and Model actions remain unavailable to user configuratio
   }
 })
 
-test('tasks.jobs.toggleHistory is the ONE focused, non-configurable j disclosure action', () => {
+test('tasks.jobs.toggleHistory is the ONE focused, non-configurable h Finished disclosure action', () => {
   const definition = APP_KEYBINDINGS['tasks.jobs.toggleHistory']
   assert.equal(definition.id, 'tasks.jobs.toggleHistory')
-  assert.deepEqual(definition.defaultKeys, ['j'])
+  assert.deepEqual(definition.defaultKeys, ['h'])
   assert.equal(definition.scope, 'tasks')
   assert.equal(definition.configurable, false)
   assert.ok(NON_CONFIGURABLE_ACTIONS.has('tasks.jobs.toggleHistory'))
-  assert.equal(componentKeymap.keyHint('tasks.jobs.toggleHistory'), 'J', 'the panel control derives its key badge from the one keymap')
+  assert.equal(componentKeymap.keyHint('tasks.jobs.toggleHistory'), 'H', 'the panel control derives its key badge from the one keymap')
+})
+
+test('tasks.scope.toggle is reserved with no default key (Finished replaces the old scope chip)', () => {
+  const definition = APP_KEYBINDINGS['tasks.scope.toggle']
+  assert.equal(definition.availability, 'reserved')
+  assert.deepEqual(definition.defaultKeys, [])
+  assert.equal(definition.configurable, false)
 })

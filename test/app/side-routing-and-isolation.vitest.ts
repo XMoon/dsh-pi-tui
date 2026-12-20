@@ -284,6 +284,7 @@ test('/side list is informational and /side, /back/mains route through the side 
       exitSideToMain: () => { calls.push('exit'); return { kind: 'success' as const } },
       quoteSideToMain: async () => { calls.push('quote'); return { kind: 'success' as const } },
       toggleSide: async () => { calls.push('toggle'); return { kind: 'success' as const } },
+      openSideList: () => { calls.push('list'); return { kind: 'success' as const, text: 'listed' } },
     },
   }
   const registerTuiCommand = (def: { name: string; handler: (inv: never) => unknown; aliases?: string[] }) => {
@@ -298,8 +299,9 @@ test('/side list is informational and /side, /back/mains route through the side 
   const invoke = (name: string, rawInput = '') => (registered.get(name)!.handler({ rawInput, commandId: 'x' } as never) as Promise<{ kind: string; text?: string }>)
   const listed = await invoke('side', 'list')
   assert.equal(listed.kind, 'success')
-  assert.match(listed.text ?? '', /Session Hub/)
-  assert.deepEqual(calls, [], 'list never forks or opens')
+  assert.equal(listed.text, 'listed')
+  assert.deepEqual(calls, ['list'], 'list routes through the Hub entry only and never forks or opens')
+  calls.length = 0
   await invoke('side', '')
   await invoke('side', 'hello side')
   await invoke('side', 'quote')

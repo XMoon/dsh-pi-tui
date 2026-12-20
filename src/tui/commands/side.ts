@@ -39,10 +39,7 @@ export function createSideCommands(deps: SideCommandDeps): {
         }
         const raw = invocation.rawInput.trim()
         if (raw === 'list') {
-          return {
-            kind: 'success',
-            text: 'Side list is not available yet — the Session Hub overlay will add it in a later update.',
-          }
+          return control.openSideList()
         }
         if (raw === 'quote') {
           return control.quoteSideToMain()

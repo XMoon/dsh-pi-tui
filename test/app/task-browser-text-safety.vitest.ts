@@ -198,7 +198,7 @@ async function openBrowserAndStop(harness: Harness): Promise<void> {
   harness.tasks.openTasksBrowser('full')
   await harness.vt.waitForRender()
   harness.vt.sendInput('S')
-  await waitForFrame(() => harness.vt.getViewport().join('\n'), frame => frame.includes('Y confirm stop'), () => harness.vt.waitForRender(), 'the Stop confirmation is armed')
+  await waitForFrame(() => harness.vt.getViewport().join('\n'), frame => frame.includes('y confirm stop'), () => harness.vt.waitForRender(), 'the Stop confirmation is armed')
   harness.vt.sendInput('y')
   await vi.waitFor(() => assert.equal(harness.notices.length, 1))
   await harness.vt.waitForRender()
@@ -272,13 +272,13 @@ test('Fullscreen SGR Stop and Confirm reach the original TaskRuntime sink once',
   harness.tasks.openTasksBrowser('full')
   await harness.vt.waitForRender()
 
-  await clickFullscreenAction(harness.vt, 'Stop [')
+  await clickFullscreenAction(harness.vt, 's stop')
   assert.deepEqual(harness.observation.stops, [], 'Stop only opens the existing pending state')
-  await clickFullscreenAction(harness.vt, 'Cancel [Esc]')
+  await clickFullscreenAction(harness.vt, 'Esc cancel')
   assert.deepEqual(harness.observation.stops, [], 'mouse Cancel never reaches the Observation sink')
 
-  await clickFullscreenAction(harness.vt, 'Stop [')
-  await clickFullscreenAction(harness.vt, 'Confirm stop [Y]')
+  await clickFullscreenAction(harness.vt, 's stop')
+  await clickFullscreenAction(harness.vt, 'y confirm stop')
   await vi.waitFor(() => assert.equal(harness.notices.length, 1))
   await harness.vt.waitForRender()
   assert.deepEqual(harness.observation.stops, ['job-a'], 'Confirm dispatches the original Stop exactly once')
@@ -366,10 +366,10 @@ test('a superseded parent subject never dispatches the selected child Stop', asy
   await harness.vt.waitForRender()
   harness.tasks.openTasksBrowser('full')
   await harness.vt.waitForRender()
-  await clickFullscreenAction(harness.vt, 'Stop [')
+  await clickFullscreenAction(harness.vt, 's stop')
   // The owner generation moves between arming and confirming the Stop.
   current = false
-  await clickFullscreenAction(harness.vt, 'Confirm stop [Y]')
+  await clickFullscreenAction(harness.vt, 'y confirm stop')
   await harness.vt.waitForRender()
   assert.deepEqual([...harness.interrupts], [],
     'a superseded parent subject must never dispatch the selected child Stop')

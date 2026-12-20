@@ -1,9 +1,9 @@
 /**
  * Fullscreen pointer route: the mounted `TuiApp` + `VirtualTerminal`
- * SGR mouse path through the REAL Task Center overlay and `TaskBrowserPanel`.
+ * SGR mouse path through the REAL Task Center overlay and `SessionHubOverlay`.
  * Proves a press→repaint→release sequence still commits the pressed Team task
  * (the last-painted gesture identity survives the press-triggered repaint), and
- * the exits close through the painted `Close [Esc]` spans.
+ * the exits close through the painted `Esc close` spans.
  *
  * @module @xmoon76/dsh-pi-tui/task-center-pointer.vitest
  */
@@ -149,7 +149,7 @@ async function startTasks(
   app.setFullscreen(true)
   await vt.waitForRender()
   tasks.openTasksBrowser('full')
-  await waitFrame(vt, frame => frame.includes('Close [Esc]'), 'the Task Center is mounted')
+  await waitFrame(vt, frame => frame.includes('Esc close'), 'the Task Center is mounted')
   return { vt, app, tasks }
 }
 
@@ -185,13 +185,13 @@ test('real Fullscreen SGR press → repaint → release expands the pressed Team
   app.stop()
 })
 
-test('real Fullscreen SGR clicks close the Work and Team Task Center through Close [Esc]', async () => {
+test('real Fullscreen SGR clicks close the Work and Team Task Center through Esc close', async () => {
   const { vt, app, tasks } = await startTasks()
   const work = vt.getViewport().join('\n')
-  assert.ok(work.includes('Close [Esc]'), `the Work bar paints its close span:\n${work}`)
-  await clickText(vt, 'Close [Esc]')
+  assert.ok(work.includes('Esc close'), `the Work bar paints its close span:\n${work}`)
+  await clickText(vt, 'Esc close')
   const closedWork = vt.getViewport().join('\n')
-  assert.ok(!closedWork.includes('Ship it') && !closedWork.includes('[Work]'),
+  assert.ok(!closedWork.includes('Ship it') && !closedWork.includes('[Work'),
     `the Work close span dismisses the Task Center:\n${closedWork}`)
   // Reopen through the real runtime entry, switch to Team, and close it through
   // the SAME painted span.
@@ -200,10 +200,10 @@ test('real Fullscreen SGR clicks close the Work and Team Task Center through Clo
   vt.sendInput('\t')
   await vt.waitForRender()
   const team = vt.getViewport().join('\n')
-  assert.ok(team.includes('Members') && team.includes('Close [Esc]'), `the Team bar paints its close span:\n${team}`)
-  await clickText(vt, 'Close [Esc]')
+  assert.ok(team.includes('Members') && team.includes('Esc close'), `the Team bar paints its close span:\n${team}`)
+  await clickText(vt, 'Esc close')
   const closedTeam = vt.getViewport().join('\n')
-  assert.ok(!closedTeam.includes('Ship it') && !closedTeam.includes('Members') && !closedTeam.includes('[Team]'),
+  assert.ok(!closedTeam.includes('Ship it') && !closedTeam.includes('Members') && !closedTeam.includes('[Team'),
     `the Team close span dismisses the Task Center:\n${closedTeam}`)
   app.stop()
 })
@@ -215,17 +215,20 @@ test('real Fullscreen Tracked Work paints every retained settled Subagent branch
     { kind: 'child', id: 'leaf', label: 'nested leaf', mode: 'one-shot', activity: 'inactive', hasChildren: false, parentId: 'c', depth: 3 },
   ]
   const { vt, app } = await startTasks(descendants)
+  const collapsed = vt.getViewport().join('\n')
+  assert.ok(collapsed.includes('Finished (3)'), `settled subagent branches fold into Finished:\n${collapsed}`)
+  assert.ok(!collapsed.includes('parent'), 'collapsed Finished hides the settled branch')
+  vt.sendInput('h')
+  await vt.waitForRender()
   const viewport = vt.getViewport()
   const joined = viewport.join('\n')
-  assert.ok(joined.includes('── Subagents / transcripts ──'), `the subagents group is painted:\n${joined}`)
-  assert.ok(!joined.includes('── Jobs'), `no Jobs group exists without Job rows:\n${joined}`)
-  const parentIndex = viewport.findIndex(line => line.includes('parent · continuable'))
-  const childIndex = viewport.findIndex(line => line.includes('child · one-shot'))
-  const leafIndex = viewport.findIndex(line => line.includes('nested leaf · one-shot'))
+  const parentIndex = viewport.findIndex(line => line.includes('parent') && !line.includes('subagent ·'))
+  const childIndex = viewport.findIndex(line => line.includes('child') && !line.includes('subagent ·'))
+  const leafIndex = viewport.findIndex(line => line.includes('nested leaf') && !line.includes('subagent ·'))
   assert.ok(parentIndex >= 0 && childIndex > parentIndex && leafIndex > childIndex,
     `the settled tree paints in catalog pre-order:\n${joined}`)
-  assert.ok(viewport[parentIndex]!.includes('· continuable'), `the parent keeps its mode suffix:\n${viewport[parentIndex]}`)
-  assert.ok(viewport[childIndex]!.includes('· one-shot'), `the nested child keeps its mode suffix:\n${viewport[childIndex]}`)
+  assert.ok(viewport[parentIndex + 1]!.includes('subagent · continuable'), `the parent keeps its mode subrow:\n${viewport[parentIndex + 1]}`)
+  assert.ok(viewport[childIndex + 1]!.includes('subagent · one-shot'), `the nested child keeps its mode subrow:\n${viewport[childIndex + 1]}`)
   app.stop()
 })
 
@@ -244,14 +247,14 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
   const { vt, app } = await startTasks([], source)
 
   const collapsed = vt.getViewport().join('\n')
-  assert.ok(collapsed.includes('Show 2 past jobs [J]'), `the fixed Show entry must paint:\n${collapsed}`)
+  assert.ok(collapsed.includes('Finished (2)') && collapsed.includes('h to show'), `the fixed Finished entry must paint:\n${collapsed}`)
   assert.ok(!collapsed.includes('bash · lint') && !collapsed.includes('bash · failed'),
     'terminal Job rows are NOT painted by default')
   assert.ok(collapsed.includes('!1 unreviewed'), 'the collapsed control surfaces unacknowledged failure attention')
 
-  await clickText(vt, 'Show 2 past jobs')
+  await clickText(vt, 'h to show')
   const expanded = vt.getViewport().join('\n')
-  assert.ok(expanded.includes('Hide 2 past jobs [J]'), `the real SGR release expands history:\n${expanded}`)
+  assert.ok(expanded.includes('h to hide'), `the real SGR release expands history:\n${expanded}`)
   assert.ok(expanded.includes('bash · lint') && expanded.includes('bash · failed'))
 
   await clickText(vt, 'bash · failed')
@@ -263,15 +266,15 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
   await clickText(vt, 'Back [Esc]') // the Job Action Bar's own complete Esc span
   await vt.waitForRender()
   const back = vt.getViewport().join('\n')
-  assert.ok(back.includes('Hide 2 past jobs [J]'), `Esc returns to the SAME expanded browser:\n${back}`)
+  assert.ok(back.includes('h to hide'), `Esc returns to the SAME expanded browser:\n${back}`)
   assert.ok(back.includes('bash · lint') && back.includes('bash · failed'))
 
-  await clickText(vt, 'Hide 2 past jobs')
+  await clickText(vt, 'h to hide')
   const hidden = vt.getViewport().join('\n')
-  assert.ok(hidden.includes('Show 2 past jobs [J]'), `the real Hide span collapses history:\n${hidden}`)
+  assert.ok(hidden.includes('h to show'), `the real Finished span collapses history:\n${hidden}`)
   assert.ok(!hidden.includes('bash · lint') && !hidden.includes('bash · failed'))
-  await clickText(vt, 'Close [Esc]')
-  assert.ok(!vt.getViewport().join('\n').includes('[TRACKED]'), 'the painted Close span dismisses the browser')
+  await clickText(vt, 'Esc close')
+  assert.ok(!vt.getViewport().join('\n').includes('[Work'), 'the painted close span dismisses the browser')
   await vi.waitFor(() => assert.deepEqual(observation.closes, ['job-3'], 'the Job observer is released exactly once'))
   app.stop()
 })
@@ -279,14 +282,14 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
 test('real Fullscreen 80x10: the painted Work/Team Header labels switch pages in both directions', async () => {
   const { vt, app } = await startTasks([], undefined, 80, 10)
   const before = vt.getViewport().join('\n')
-  assert.ok(before.includes('[Work]') && before.includes('Team'),
+  assert.ok(before.includes('[Work') && before.includes('Team'),
     `the short grant must paint both tabs before a pointer claim:\n${before}`)
   await clickText(vt, 'Team')
   const team = vt.getViewport().join('\n')
-  assert.ok(team.includes('[Team]'), `the painted Team label switches pages:\n${team}`)
+  assert.ok(team.includes('[Team'), `the painted Team label switches pages:\n${team}`)
   await clickText(vt, 'Work')
   const work = vt.getViewport().join('\n')
-  assert.ok(work.includes('[Work]'), `the painted Work label switches back:\n${work}`)
+  assert.ok(work.includes('[Work'), `the painted Work label switches back:\n${work}`)
   app.stop()
 })
 
@@ -295,12 +298,12 @@ test('real Fullscreen 80x10: the painted filter Cancel closes the filter without
   vt.sendInput('f')
   await vt.waitForRender()
   const filter = vt.getViewport().join('\n')
-  assert.ok(filter.includes('Type filter') && filter.includes('Cancel [Esc]'),
+  assert.ok(filter.includes('Type filter') && filter.includes('Esc cancel'),
     `the real short filter grant must paint the complete cancel span:\n${filter}`)
-  await clickText(vt, 'Cancel [Esc]')
+  await clickText(vt, 'Esc cancel')
   const after = vt.getViewport().join('\n')
   assert.ok(!after.includes('Type filter'), `the painted Cancel closes only the filter:\n${after}`)
-  assert.ok(after.includes('[Work]'), 'the Task Center remains open')
+  assert.ok(after.includes('[Work'), 'the Task Center remains open')
   app.stop()
 })
 
@@ -320,11 +323,11 @@ test('real Fullscreen failure attention stays pending until the expanded Job row
   for (const listener of roster.listeners) listener({ type: 'changed' })
   await waitFrame(vt, frame => frame.includes('!1 unreviewed') && frame.includes('! 1 failed'), 'failed row remains unreviewed while history is collapsed')
   const pending = vt.getViewport().join('\n')
-  assert.ok(pending.includes('Show 1 jobs [J]') && pending.includes('!1 unreviewed'),
+  assert.ok(pending.includes('h to show') && pending.includes('!1 unreviewed'),
     `the failure is summarised on the control:\n${pending}`)
   assert.ok(pending.includes('! 1 failed'), 'the footer failure summary is still armed before any row is painted')
 
-  await clickText(vt, 'Show 1 jobs')
+  await clickText(vt, 'h to show')
   await waitFrame(vt, frame => frame.includes('bash · failed') && !frame.includes('! 1 failed'), 'the expanded painted row acknowledges failure')
   const painted = vt.getViewport().join('\n')
   assert.ok(painted.includes('bash · failed'), 'the expanded row is painted')
@@ -334,9 +337,9 @@ test('real Fullscreen failure attention stays pending until the expanded Job row
   // Collapsing and re-opening the acknowledged history never re-arms the
   // failure attention; an asynchronous roster update keeps the SAME id
   // acknowledged too.
-  vt.sendInput('j')
+  vt.sendInput('h')
   await vt.waitForRender()
-  vt.sendInput('j')
+  vt.sendInput('h')
   await vt.waitForRender()
   assert.ok(vt.getViewport().join('\n').includes('bash · failed'), 'the history re-opens')
   assert.ok(!vt.getViewport().join('\n').includes('! 1 failed'), 'an acknowledged row is not a new attention event')
@@ -382,7 +385,8 @@ test('task browser keeps the selected row and hint visible after a height shrink
   assert.ok(view.includes('Esc close'), `task hint must remain visible after shrink:\n${view}`)
   vt.sendInput('/')
   await vt.waitForRender()
-  assert.ok(vt.getViewport().join('\n').includes(' / search…'))
+  const searching = vt.getViewport().join('\n')
+  assert.ok(searching.includes(' / search…'), `search mode paints the input row:\n${searching}`)
   vt.resize(80, 8)
   await vt.waitForRender()
   assert.ok(vt.getViewport().join('\n').includes('task 17'))
@@ -424,7 +428,7 @@ test('Quick Tasks: S then a single Esc returns to the editor (original regressio
     'Esc cancels the armed chord')
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(!vt.getViewport().map(strip).join('\n').includes('Tasks [TRACKED]'),
+  assert.ok(!vt.getViewport().map(strip).join('\n').includes('[Work'),
     'the second Esc closes the browser')
   vt.sendInput('Z')
   await vt.waitForRender()
@@ -460,7 +464,6 @@ test('openTaskBrowser repaints a subagent row in place on runtime re-projection 
   await vt.waitForRender()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+$/, '')
   let view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('running'), `running row missing:\n${view}`)
   assert.ok(view.includes('‣ Running'), `a running row must paint the shared marker and word:\n${view}`)
   // The child's driver goes idle: the runtime-only commit re-projects
   // the row (SAME value, new status) — this is exactly what the runner's
@@ -477,10 +480,12 @@ test('openTaskBrowser repaints a subagent row in place on runtime re-projection 
   }])
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('inactive'), `the row must repaint to inactive in place:\n${view}`)
-  assert.ok(!view.includes('running'), `the old status word must be gone:\n${view}`)
+  assert.ok(view.includes('Finished (1)'), `the now-terminal row folds into Finished:\n${view}`)
+  vt.sendInput('h')
+  await vt.waitForRender()
+  view = vt.getViewport().map(strip).join('\n')
   assert.ok(view.includes('‣ Inactive'), `an idle row must paint the shared marker and word:\n${view}`)
   assert.ok(!view.includes('‣ Running'), `the old status marker/word must be gone:\n${view}`)
-  assert.ok(view.includes('tasks · subagents'), `the browser must stay open:\n${view}`)
+  assert.ok(view.includes('[Work'), `the browser must stay open:\n${view}`)
   app.stop()
 })

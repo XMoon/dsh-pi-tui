@@ -233,9 +233,9 @@ interface PendingOpen {
   abort: AbortController
 }
 
-const SIDE_PLUGIN_INSTALL_MESSAGE =
+export const SIDE_PLUGIN_INSTALL_MESSAGE =
   'Side conversations are unavailable. Install the side chat plugin with "dsh plugin add @deepseek-ai/dsh-client-ui-sidechat", then restart the Client to load it.'
-const ALREADY_IN_SIDE_MESSAGE =
+export const ALREADY_IN_SIDE_MESSAGE =
   'Already in a side conversation; side conversations cannot be nested. Use Alt+S or /back to return to main.'
 const ARCHIVE_TIMEOUT_MS = 1500
 const SIDE_VIEW_LOAD_MESSAGE =

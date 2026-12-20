@@ -93,7 +93,7 @@ test('non-Direct application owners importing app/direct OR runtime/direct are r
 test('presentation/adjacent modules importing Direct wiring are rejected (enumeration-free)', () => {
   for (const file of [
     'tui-app.ts',
-    'task-panel.ts',
+    'tui/hub/session-hub-overlay.ts',
     'plugin-manager/panel.ts',
     'transcript.ts',
     'tui/transcript/tool-presentation.ts',
@@ -971,7 +971,7 @@ test('app owners must not import the TUI implementation layer (TS4 §11/§12)', 
   // and injected narrow factories. Type-only imports count.
   const cases = [
     ['app/surface/plugin-manager-runtime.ts', '../../tui/plugin-manager/panel.ts', 'tui/plugin-manager/panel.ts'],
-    ['app/surface/task-runtime.ts', '../../tui/panels/task-panel.ts', 'tui/panels/task-panel.ts'],
+    ['app/surface/session-hub-coordinator.ts', '../../tui/hub/session-hub-overlay.ts', 'tui/hub/session-hub-overlay.ts'],
     ['app/session/runtime.ts', '../../tui/pickers/model-picker.ts', 'tui/pickers/model-picker.ts'],
     // TS8-D: the compact token formatter is terminal presentation; an
     // app/surface owner consumes the semantic usage facts, never this module.

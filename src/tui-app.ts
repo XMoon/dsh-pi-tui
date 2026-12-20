@@ -177,7 +177,15 @@ import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environmen
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
 import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
 import { ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
-import { TaskBrowserPanel } from './tui/panels/task-panel.ts'
+import { SessionHubOverlay } from './tui/hub/session-hub-overlay.ts'
+import type {
+  SessionHubHandle,
+  SessionHubJobPreviewState,
+  SessionHubOpenOptions,
+  SessionHubSideViewState,
+  SessionHubTabId,
+  SessionHubWorkOpenOptions,
+} from './app/surface/session-hub-presentation-port.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
 import { JobInspectorPanel, type JobCopyUnavailable } from './tui/panels/job-inspector-panel.ts'
 import {
@@ -1884,6 +1892,68 @@ export interface PickerOptions {
  */
 type TaskBrowserCloseReason = 'cancel' | 'select' | 'external'
 
+interface SessionHubOverlayRecord {
+  readonly component: SessionHubOverlay
+  frame: ResponsiveOverlayFrame
+  frameToken: { active: boolean }
+  readonly handle: OverlayHandle
+  readonly screen: TuiMainScreen | TuiAltScreen
+  readonly options: SessionHubOpenOptions
+  geometryKey: string
+  readonly retireOnce: (reason: TaskBrowserCloseReason) => void
+}
+
+/** Frame-owned content proxy: a suppressed geometry rebind disposes the old
+ *  frame without releasing the shared overlay the new frame still owns. */
+class SessionHubOwnedContent implements Component, Focusable {
+  private disposed = false
+  private readonly overlay: SessionHubOverlay
+  private readonly token: { active: boolean }
+
+  constructor(overlay: SessionHubOverlay, token: { active: boolean }) {
+    this.overlay = overlay
+    this.token = token
+  }
+
+  dispose(): void {
+    if (!this.token.active || this.disposed) return
+    this.disposed = true
+    this.overlay.dispose()
+  }
+
+  render(width: number): string[] {
+    return this.overlay.render(width)
+  }
+
+  invalidate(): void {
+    this.overlay.invalidate()
+  }
+
+  handleInput(data: string): void {
+    this.overlay.handleInput(data)
+  }
+
+  handleMouse(event: Parameters<SessionHubOverlay['handleMouse']>[0]): ReturnType<SessionHubOverlay['handleMouse']> {
+    return this.overlay.handleMouse(event)
+  }
+
+  get focused(): boolean {
+    return this.overlay.focused
+  }
+
+  set focused(value: boolean) {
+    this.overlay.focused = value
+  }
+
+  get wantsKeyRelease(): boolean | undefined {
+    return undefined
+  }
+
+  get capturesViewportInput(): boolean | undefined {
+    return undefined
+  }
+}
+
 /** Options for {@link TuiApp.openTaskBrowser}. */
 export interface TaskBrowserOptions {
   /** Show explicit `/` search mode when true. */
@@ -1936,6 +2006,8 @@ export interface TaskBrowserOptions {
   /** FR2: physical pointer final admission (captured subject / browser token /
    *  non-cleanup), read by the tab/filter/Team hit paths. */
   interactionCurrent?: () => boolean
+  /** Workflow-scoped browser: render only the Work tab and lock Tab. */
+  readonly singleTabWork?: boolean
 }
 
 /** Live control of an open picker. */
@@ -4854,6 +4926,8 @@ export class TuiApp {
   private terminalsOverlayComponent: TerminalsOverlay | undefined
   private terminalsOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
   private terminalsOverlayGeometryKey: string | undefined
+  /** Live Session Hub physical projections (normally at most one). */
+  private readonly sessionHubRecords = new Set<SessionHubOverlayRecord>()
   /** The Host preview read capability resolver (PR2), if any. */
   private readonly deliveredFilePreview:
     | ((snapshot: DeliveredFilesSnapshot) => DeliveredFilePreviewCapability | undefined)
@@ -5767,6 +5841,7 @@ export class TuiApp {
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
         this.syncTerminalsOverlayGeometry()
+        this.syncSessionHubOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -26417,10 +26492,11 @@ export class TuiApp {
         this.lastFooterGeometry = { surface, width, height, total: available }
         this.renderFooter()
       }
-      this.syncDeliveredFilesOverlayGeometry()
-      this.syncActionCardOverlayGeometry()
-      this.syncAutoResumeOverlayGeometry()
-      this.syncTerminalsOverlayGeometry()
+        this.syncDeliveredFilesOverlayGeometry()
+        this.syncActionCardOverlayGeometry()
+        this.syncAutoResumeOverlayGeometry()
+        this.syncTerminalsOverlayGeometry()
+        this.syncSessionHubOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -29420,6 +29496,240 @@ export class TuiApp {
    * @returns a handle to close the browser or replace its rows (e.g. when
    * jobs change while it is open).
    */
+  /** Geometry of one Session Hub projection (D10 four-step ladder unless overridden). */
+  private sessionHubGeometry(options: SessionHubOpenOptions): { readonly width: number; readonly maxHeight: number; readonly key: string } {
+    const columns = Math.max(1, Math.floor(this.terminal.columns))
+    const rows = Math.max(1, Math.floor(this.terminal.rows))
+    const resolve = (value: number | `${number}%` | undefined, dimension: number, fallback: () => number): number => {
+      if (value === undefined) return Math.max(1, fallback())
+      if (typeof value === 'number') {
+        if (!Number.isFinite(value)) return Math.max(1, fallback())
+        return Math.max(1, Math.min(dimension, Math.floor(value)))
+      }
+      const percentage = parseFloat(value)
+      if (!Number.isFinite(percentage)) return Math.max(1, fallback())
+      return Math.max(1, Math.min(dimension, Math.floor((dimension * percentage) / 100)))
+    }
+    const widthAvail = options.width === undefined ? columns : Math.max(1, columns - 2)
+    const maxHeightAvail = options.maxHeight === undefined ? rows : Math.max(1, rows - 2)
+    const width = resolve(options.width, widthAvail, () =>
+      columns >= 108
+        ? Math.min(104, Math.max(1, columns - 4))
+        : columns >= 92 ? 88
+          : columns >= 72 ? 72
+            : columns >= 64 ? 64
+              : columns)
+    const maxHeight = resolve(options.maxHeight, maxHeightAvail, () =>
+      columns >= 108
+        ? Math.min(28, Math.max(1, rows - 2))
+        : Math.min(24, Math.max(1, rows - 2)))
+    return { width, maxHeight, key: `${width}:${maxHeight}` }
+  }
+
+  private createSessionHubFrame(
+    overlay: SessionHubOverlay,
+    options: SessionHubOpenOptions,
+    token: { active: boolean },
+    onDispose: () => void,
+  ): ResponsiveOverlayFrame {
+    const content = new SessionHubOwnedContent(overlay, token)
+    return new ResponsiveOverlayFrame(
+      content,
+      () => {
+        const geometry = this.sessionHubGeometry(options)
+        return {
+          width: geometry.width,
+          maxHeight: geometry.maxHeight,
+          key: `${this.terminal.columns}:${this.terminal.rows}:${geometry.width}:${geometry.maxHeight}`,
+        }
+      },
+      (geometry) => {
+        overlay.setLayout(
+          Math.max(1, Math.floor(geometry.width) - 4),
+          Math.max(1, Math.floor(geometry.maxHeight) - 2),
+          Math.max(1, Math.floor(this.terminal.columns)),
+        )
+      },
+      () => { if (token.active) onDispose() },
+    )
+  }
+
+  private syncSessionHubOverlayGeometry(): void {
+    for (const record of [...this.sessionHubRecords]) {
+      if (record.screen !== this.activeScreen) continue
+      const geometry = this.sessionHubGeometry(record.options)
+      if (geometry.key === record.geometryKey) continue
+      if (record.handle.isHidden() || !this.overlayBroker.isFrontmostVisible(record.handle)) continue
+      record.geometryKey = geometry.key
+      record.frameToken.active = false
+      const token = { active: true }
+      const frame = this.createSessionHubFrame(record.component, record.options, token, () => record.retireOnce('external'))
+      record.frame = frame
+      record.frameToken = token
+      const wasFocused = record.handle.isFocused()
+      const previous = this.overlayBroker.rawOf(record.handle)
+      const raw = record.screen.showOverlay(frame, {
+        width: geometry.width,
+        maxHeight: geometry.maxHeight,
+        disposeOnHide: true,
+        initialFocus: false,
+      })
+      this.overlayBroker.rebind(record.handle, raw)
+      if (wasFocused) raw.focus({ preserveOrder: true })
+      previous?.hide()
+    }
+  }
+
+  /**
+   * Open the Session Hub overlay (PR4). `openTaskBrowser` remains the thin
+   * legacy forwarding wrapper (`initialTab: 'work'`, `sidechatAvailable: false`).
+   */
+  openSessionHub(options: SessionHubOpenOptions): SessionHubHandle {
+    if (this.disposed) {
+      const work = options.work
+      const fallbackState = (): TaskBrowserViewState => ({
+        mode: 'full',
+        openedFrom: 'command',
+        scope: work?.scope ?? 'all',
+        typeFilter: work?.typeFilter ?? null,
+        searchMode: false,
+        searchQuery: '',
+        selectedId: work?.selectedId ?? work?.preferredValue ?? null,
+        expandedIds: new Set(work?.expandedIds ?? []),
+        collapsedIds: new Set(work?.collapsedIds ?? []),
+      })
+      return {
+        close: () => {},
+        setItems: () => {},
+        setRefreshState: () => {},
+        setTeamPage: () => {},
+        setSideState: () => {},
+        setJobPreview: () => {},
+        setActiveTab: () => {},
+        getActiveTab: () => options.initialTab ?? 'work',
+        setWorkBinding: () => {},
+        refreshViewContext: () => {},
+        getViewState: fallbackState,
+        visibleItems: () => [],
+        viewportItems: () => [],
+      }
+    }
+    const geometry = this.sessionHubGeometry(options)
+    const screen = this.activeScreen
+    let overlay!: SessionHubOverlay
+    let handle: OverlayHandle | undefined
+    let closing = false
+    let retired = false
+    const recordHolder: { record?: SessionHubOverlayRecord } = {}
+    const retireOnce = (reason: TaskBrowserCloseReason): void => {
+      if (retired) return
+      retired = true
+      const record = recordHolder.record
+      if (record !== undefined) {
+        this.sessionHubRecords.delete(record)
+        this.overlayRemounts.delete(record.handle)
+      }
+      options.onRetired?.(reason)
+    }
+    let requestClose: (reason: TaskBrowserCloseReason) => void = () => {}
+    const copySessionId = (sessionId: string): void => {
+      const copy = this.copySelection
+      const runner = this.events.runOwned
+      if (copy === undefined || runner === undefined || retired || this.disposed) {
+        if (!retired && !this.disposed) this.notify('Copy failed', 'error')
+        return
+      }
+      runner('session id copy', () => copy(sessionId), {
+        onResult: (ok) => {
+          if (retired || this.disposed) return
+          this.notify(ok ? 'Session ID copied' : 'Copy failed', ok ? 'info' : 'error')
+        },
+        onError: () => {
+          if (retired || this.disposed) return
+          this.notify('Copy failed', 'error')
+        },
+      })
+    }
+    const overlayOptions = {
+      requestRender: () => this.requestRender(),
+      mouseActionsEnabled: () => this.fullscreen !== undefined,
+      onSelect: (value: string, selectOptions?: { readonly forceFullscreen?: boolean }): void => {
+        const disposition = options.onSelect(value, selectOptions)
+        if (disposition === 'close') requestClose('select')
+      },
+      onCancel: (): void => {
+        const state = overlay.getViewState()
+        requestClose('cancel')
+        options.onCancel(state)
+      },
+      ...(options.initialTab === undefined ? {} : { initialTab: options.initialTab }),
+      ...(options.work === undefined ? {} : { work: options.work }),
+      ...(options.work?.header === undefined ? {} : { header: options.work.header }),
+      ...(options.work?.singleTabWork === true ? { singleTabWork: true } : {}),
+      ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
+      ...(options.side === undefined ? {} : { side: options.side }),
+      ...(options.onViewContextChange === undefined ? {} : { onViewContextChange: options.onViewContextChange }),
+      ...(options.onSideOpen === undefined ? {} : { onSideOpen: options.onSideOpen }),
+      ...(options.onSideNew === undefined ? {} : { onSideNew: options.onSideNew }),
+      ...(options.onSideRenameStart === undefined ? {} : { onSideRenameStart: options.onSideRenameStart }),
+      ...(options.onSideRenameCommit === undefined ? {} : { onSideRenameCommit: options.onSideRenameCommit }),
+      ...(options.onSideRenameCancel === undefined ? {} : { onSideRenameCancel: options.onSideRenameCancel }),
+      ...(options.onSideArchive === undefined ? {} : { onSideArchive: options.onSideArchive }),
+      ...(options.onSideArchiveConfirm === undefined ? {} : { onSideArchiveConfirm: options.onSideArchiveConfirm }),
+      ...(options.onSideArchiveCancel === undefined ? {} : { onSideArchiveCancel: options.onSideArchiveCancel }),
+      ...(options.onSideUndo === undefined ? {} : { onSideUndo: options.onSideUndo }),
+      onSideCopy: copySessionId,
+    }
+    overlay = new SessionHubOverlay(overlayOptions)
+    const frameToken = { active: true }
+    const frame = this.createSessionHubFrame(overlay, options, frameToken, () => retireOnce('external'))
+    requestClose = (reason: TaskBrowserCloseReason): void => {
+      if (closing || retired) return
+      closing = true
+      runSyncDisposalSteps('session hub close', [
+        () => retireOnce(reason),
+        () => handle?.hide(),
+      ])
+    }
+    handle = this.showOverlayOnHost(frame, { width: geometry.width, maxHeight: geometry.maxHeight })
+    const record: SessionHubOverlayRecord = {
+      component: overlay,
+      frame,
+      frameToken,
+      handle,
+      screen,
+      options,
+      geometryKey: geometry.key,
+      retireOnce,
+    }
+    recordHolder.record = record
+    if (retired) {
+      handle.hide()
+    } else {
+      this.sessionHubRecords.add(record)
+      this.requestRender()
+    }
+    return {
+      close: () => requestClose('external'),
+      setItems: (items, preferredValue) => overlay.setItems(items, preferredValue),
+      setRefreshState: (state, error) => overlay.setRefreshState(state, error),
+      setTeamPage: value => overlay.setTeamPage(value),
+      setSideState: state => overlay.setSideState(state),
+      setJobPreview: state => overlay.setJobPreview(state),
+      setActiveTab: tab => overlay.setActiveTab(tab),
+      getActiveTab: () => overlay.getActiveTab(),
+      setWorkBinding: work => overlay.setWorkBinding(work),
+      refreshViewContext: () => overlay.refreshViewContext(),
+      getViewState: () => overlay.getViewState(),
+      visibleItems: () => overlay.visibleItems(),
+      viewportItems: () => overlay.viewportItems(),
+    }
+  }
+
+  /**
+   * Legacy Task Center entry: a thin forwarding wrapper over `openSessionHub`
+   * with `initialTab: 'work'` and `sidechatAvailable: false`.
+   */
   openTaskBrowser(
     items: readonly TaskPanelItem[],
     onSelect: (
@@ -29429,156 +29739,39 @@ export class TuiApp {
     onCancel: (state: TaskBrowserViewState) => void,
     options: TaskBrowserOptions,
   ): TaskBrowserHandle {
-    // A finally-disposed surface must not mint the panel's 1s elapsed
-    // tick: the inert overlay handle would never dispose the panel, so
-    // the unref'd interval would keep firing into the dead panel.
-    if (this.disposed) {
-      return { close: () => {}, setItems: () => {}, setRefreshState: () => {}, getViewState: () => ({
-        mode: options.mode,
-        openedFrom: options.openedFrom ?? 'command',
-        scope: options.scope ?? 'all',
-        typeFilter: options.typeFilter ?? null,
-        searchMode: false,
-        searchQuery: '',
-        selectedId: options.selectedId ?? options.preferredValue ?? null,
-        expandedIds: new Set(options.expandedIds ?? []),
-        collapsedIds: new Set(options.collapsedIds ?? []),
-      }), visibleItems: () => [], viewportItems: () => [] }
+    const work: SessionHubWorkOpenOptions = {
+      items,
+      ...(options.header === undefined ? {} : { header: options.header }),
+      ...(options.noMatchText === undefined ? {} : { noMatchText: options.noMatchText }),
+      ...(options.enableSearch === undefined ? {} : { enableSearch: options.enableSearch }),
+      ...(options.maxVisible === undefined ? {} : { maxVisible: options.maxVisible }),
+      ...(options.scope === undefined ? {} : { scope: options.scope }),
+      ...(options.typeFilter === undefined ? {} : { typeFilter: options.typeFilter }),
+      ...(options.expandedIds === undefined ? {} : { expandedIds: options.expandedIds }),
+      ...(options.collapsedIds === undefined ? {} : { collapsedIds: options.collapsedIds }),
+      ...(options.selectedId === undefined ? {} : { selectedId: options.selectedId }),
+      ...(options.preferredValue === undefined ? {} : { preferredValue: options.preferredValue }),
+      ...(options.loading === undefined ? {} : { loading: options.loading }),
+      ...(options.refreshError === undefined ? {} : { refreshError: options.refreshError }),
+      ...(options.groupLabels === undefined ? {} : { groupLabels: options.groupLabels }),
+      ...(options.onRefresh === undefined ? {} : { onRefresh: options.onRefresh }),
+      ...(options.onStop === undefined ? {} : { onStop: options.onStop }),
+      ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
+      ...(options.onViewportExpose === undefined ? {} : { onViewportExpose: options.onViewportExpose }),
+      ...(options.team === undefined ? {} : { team: options.team }),
+      ...(options.interactionCurrent === undefined ? {} : { interactionCurrent: options.interactionCurrent }),
+      singleTabWork: options.singleTabWork === true,
     }
-    // ONE per-open retire owner: every terminal closure funnels here, so the
-    // owner is notified exactly once whether the browser died through
-    // `requestClose` or through a physical disposal (a fullscreen screen swap,
-    // `TuiApp.dispose`, a broker detach) that never reached the returned
-    // closer. A mere SUPPRESSION (a Job detail hiding its parent) never
-    // reaches it — the parent instance survives and must keep its state.
-    let retired = false
-    const retireOnce = (reason: TaskBrowserCloseReason): void => {
-      if (retired) return
-      retired = true                 // precommit BEFORE the owner callback
-      options.onRetired?.(reason)
-    }
-    const panel = new TaskBrowserPanel(
-      items.map(item => ({ ...item })),
-      options.maxVisible ?? 10,
-      {
-        header: options.header,
-        noMatchText: options.noMatchText,
-        enableSearch: options.enableSearch,
-        mouseActionsEnabled: () => this.fullscreen !== undefined,
-        onStop: options.onStop,
-        ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
-        onViewportExpose: options.onViewportExpose,
-        onRefresh: options.onRefresh,
-
-        mode: options.mode,
-        openedFrom: options.openedFrom,
-        initialScope: options.scope,
-        initialTypeFilter: options.typeFilter,
-        initialExpandedIds: options.expandedIds,
-        initialCollapsedIds: options.collapsedIds,
-        initialSelectedId: options.selectedId,
-        initialPreferredValue: options.preferredValue,
-        loading: options.loading,
-        refreshError: options.refreshError,
-        groupLabels: options.groupLabels,
-        ...(options.team === undefined ? {} : { team: options.team }),
-        ...(options.interactionCurrent === undefined ? {} : { interactionCurrent: options.interactionCurrent }),
-      },
-      (value, selectOptions) => {
-        // Run the selection FIRST: a child-detail selection opens its
-        // overlay (which hides this browser through the stacking graph)
-        // and only then reports its disposition. Closing before the
-        // callback would destroy the parent state that `keep-open`
-        // exists to preserve.
-        const disposition = onSelect(value, selectOptions)
-        if (disposition === 'close') requestClose('select')
-      },
-      () => {
-        // Capture the view state BEFORE the frame is disposed: the panel is
-        // gone by the time `onCancel` runs (embedder/test snapshot — the
-        // Quick→Full restore consumer retired with the modal Quick, B4-B).
-        const state = panel.getViewState()
-        requestClose('cancel')
-        onCancel(state)
-      },
-      () => this.requestRender(),
-    )
-    // Sizing contract (TaskBrowserOptions.width/maxHeight accept numbers
-    // AND percentages; an EXPLICIT option always wins, exactly like the
-    // pre-Task-Center mount: `options.width ?? (mode==='full' ? '100%' :
-    // 72)`). The responsive frame's geometry resolver mirrors the fork's
-    // parseSizeValue rules — a percentage resolves against the terminal
-    // dimension, then everything clamps to the margin-inset available
-    // area (full mode keeps the 1-cell margin).
-    const fullMode = options.mode === 'full'
-    // A non-finite numeric option (NaN) falls back to the mode default —
-    // the fork would otherwise resolve the geometry to NaN (review NIT).
-    const widthOption = typeof options.width === 'number' && !Number.isFinite(options.width)
-      ? undefined
-      : options.width
-    const maxHeightOption = typeof options.maxHeight === 'number' && !Number.isFinite(options.maxHeight)
-      ? undefined
-      : options.maxHeight
-    const overlayWidth: number | `${number}%` = widthOption ?? (fullMode ? '100%' : 72)
-    const overlayMaxHeight: number | `${number}%` = maxHeightOption ?? (fullMode ? '100%' : 16)
-    const resolveSize = (value: number | `${number}%`, dimension: number, avail: number): number => {
-      const pixels = typeof value === 'number' ? value : Math.floor((dimension * parseFloat(value)) / 100)
-      return Math.max(1, Math.min(pixels, avail))
-    }
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const marginInset = fullMode ? 2 : 0
-      const availWidth = Math.max(1, this.terminal.columns - marginInset)
-      const availHeight = Math.max(1, this.terminal.rows - marginInset)
-      const width = resolveSize(overlayWidth, this.terminal.columns, availWidth)
-      const maxHeight = resolveSize(overlayMaxHeight, this.terminal.rows, availHeight)
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    const frame = new ResponsiveOverlayFrame(panel, geometryOf, geometry => {
-      panel.setMaxRows(Math.max(1, geometry.maxHeight - 2))
-    }, () => retireOnce('external'))
-    const handle = this.showOverlayOnHost(frame, {
-      width: overlayWidth,
-      maxHeight: overlayMaxHeight,
-      margin: fullMode ? 1 : undefined,
+    return this.openSessionHub({
+      initialTab: 'work',
+      sidechatAvailable: false,
+      work,
+      ...(options.width === undefined ? {} : { width: options.width }),
+      ...(options.maxHeight === undefined ? {} : { maxHeight: options.maxHeight }),
+      onSelect,
+      onCancel,
+      ...(options.onRetired === undefined ? {} : { onRetired: options.onRetired }),
     })
-    // One close path: notify the owner and hide the overlay (the owning
-    // FocusForwardingFrame + disposeOnHide release the panel's 1s elapsed
-    // tick — no manual dispose here, X007). `requestClose` is a `let`
-    // declared before the panel callbacks above reference it; it is assigned
-    // here, after `handle` exists. The callbacks only fire on later user
-    // input, so the late assignment is safe.
-    let closing = false
-    let requestClose: (reason: TaskBrowserCloseReason) => void = () => {}
-    requestClose = (reason: TaskBrowserCloseReason): void => {
-      if (closing || retired) return
-      closing = true
-      // The owner closure runs BEFORE the physical parent hide: the Job child
-      // overlay lives under this browser's logical slot and must be released
-      // while the parent is still alive. Both obligations are independent — a
-      // throwing owner release must not strand the physical hide.
-      runSyncDisposalSteps('task browser close', [
-        () => retireOnce(reason),
-        () => handle.hide(),
-      ])
-    }
-    return {
-      close: () => requestClose('external'),
-      setItems: (next: readonly TaskPanelItem[], preferredValue?: string) => {
-        panel.setItems(next.map(item => ({ ...item })), preferredValue)
-        this.requestRender()
-      },
-      setRefreshState: (state, error) => {
-        panel.setRefreshState(state, error)
-        this.requestRender()
-      },
-      setTeamPage: (value: TeamBrowserPresentation | undefined) => {
-        panel.setTeamPage(value)
-        this.requestRender()
-      },
-      getViewState: () => panel.getViewState(),
-      visibleItems: () => panel.visibleItems(),
-      viewportItems: () => panel.viewportItems(),
-    }
   }
 
   /**
