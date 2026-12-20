@@ -109,7 +109,6 @@ import {
   FocusLivePaddingComponent,
   Spacer,
   ThinkingCompactComponent,
-  TRANSCRIPT_RIGHT_GUTTER,
   TranscriptGutterComponent,
   UserBubbleComponent,
   transcriptContentWidth,
@@ -2985,29 +2984,28 @@ type TranscriptRenderBlock = FocusProjectedBlock | TranscriptWorkBlock | Transcr
 /** The single-line inherited-history fold banner for the active Side. */
 class InheritedHistoryFoldComponent implements Component {
   private readonly block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>
-  private readonly fallbackParentTitle: string | undefined
   private readonly keyHint: () => string
 
   constructor(
     block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>,
-    fallbackParentTitle: string | undefined,
     keyHint: () => string,
   ) {
     this.block = block
-    this.fallbackParentTitle = fallbackParentTitle
     this.keyHint = keyHint
   }
 
   invalidate(): void {}
 
   render(width: number): string[] {
-    const parentLabel = sanitizedPhysicalLine((this.block.parentTitle ?? this.fallbackParentTitle)?.trim() || 'main')
+    const parentLabel = sanitizedPhysicalLine(this.block.parentTitle?.trim() || 'main')
     const base = this.block.folded
       ? this.block.hasUnloadedOlder
         ? `▸ Forked from ${parentLabel} · earlier history hidden`
         : `▸ Forked from ${parentLabel} · ${this.block.inheritedCount} inherited ${this.block.inheritedCount === 1 ? 'message' : 'messages'} hidden`
       : `▾ Forked from ${parentLabel} · inherited history shown`
-    const maxWidth = Math.max(1, width - TRANSCRIPT_RIGHT_GUTTER)
+    // The transcript width contract already delivered the usable content width
+    // (terminal columns minus the single right gutter).
+    const maxWidth = Math.max(1, width)
     const hint = this.keyHint()
     let text = base
     if (hint !== '') {
@@ -10622,7 +10620,6 @@ export class TuiApp {
   ): Component {
     return new InheritedHistoryFoldComponent(
       block,
-      this.sideMode?.parentTitle,
       () => this.keybindings.keyHint('app.side.toggleInheritedHistory'),
     )
   }

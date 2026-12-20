@@ -428,15 +428,20 @@ test('the side controller publishes the parent title and refreshes hasMore on re
     },
     release: () => {},
   }
+  let parentTitle: string | undefined = 'Parent title'
+  let sessionsListener: (() => void) | undefined
   const sideView: SideViewSource<SessionEvent> = {
     open: async () => view,
     pinGeneration: () => ({ release: () => {} }),
     sessionRow: (id) => id === 'main-1'
-      ? { origin: 'side', running: false, title: 'Parent title' }
+      ? { origin: 'side', running: false, ...(parentTitle === undefined ? {} : { title: parentTitle }) }
       : id === 'side-1'
         ? { origin: 'side', running: false, title: 'Side title' }
         : undefined,
-    subscribeSessions: () => () => {},
+    subscribeSessions: (listener) => {
+      sessionsListener = listener
+      return () => { sessionsListener = undefined }
+    },
   }
   let sideMode: { parentSessionId: string; sideSessionId: string; parentTitle?: string } | undefined
   const app = {
@@ -446,10 +451,11 @@ test('the side controller publishes the parent title and refreshes hasMore on re
       sideMode = mode
     },
   }
+  let repaints = 0
   const surface = {
     app,
     routeSessionEvent: () => {},
-    repaint: () => {},
+    repaint: () => { repaints += 1 },
     withdrawReplacedPresentation: () => {},
     refreshPendingInput: () => {},
   } as unknown as SurfaceRuntime<SessionEvent>
@@ -502,6 +508,19 @@ test('the side controller publishes the parent title and refreshes hasMore on re
   assert.equal(sideMode?.parentTitle, 'Parent title')
   assert.equal(controller.read()?.parentTitle, 'Parent title')
   assert.equal(controller.read()?.hasMore, true)
+
+  repaints = 0
+  parentTitle = 'Renamed parent'
+  sessionsListener?.()
+  assert.equal(repaints, 1, 'a live parent-title change repaints the Side projection')
+  assert.equal(controller.read()?.parentTitle, 'Renamed parent')
+  parentTitle = undefined
+  sessionsListener?.()
+  assert.equal(repaints, 2, 'clearing the parent title also repaints the Side projection')
+  assert.equal(controller.read()?.parentTitle, undefined)
+  parentTitle = 'Parent title'
+  sessionsListener?.()
+  assert.equal(repaints, 3)
 
   refoldSnapshot = {
     durableEvents: events,

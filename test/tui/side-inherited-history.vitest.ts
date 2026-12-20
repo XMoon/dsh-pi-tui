@@ -182,18 +182,35 @@ test('entering a Side folds inherited history on the first frame across presets 
     'leaving the Side restores Main with no fold banner or Side leakage')
 
   disposeStartedApps()
+  const longTitle = 'Parent project with a deliberately long descriptive title'
   for (const width of [44, 60, 80, 120]) {
     const narrow = startApp(width, 30)
-    narrow.app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1', parentTitle: 'Parent project' })
-    publish(narrow.app, folder, { parentTitle: 'Parent project' })
+    narrow.app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1', parentTitle: longTitle })
+    publish(narrow.app, folder, { parentTitle: longTitle })
     await narrow.vt.waitForRender()
     const banner = rows(narrow.vt).find(row => row.includes('Forked from'))
     assert.ok(banner !== undefined, `${width}: banner is painted`)
     assert.ok(visibleWidth(banner) <= width - TRANSCRIPT_RIGHT_GUTTER,
       `${width}: banner respects the transcript right gutter: ${banner}`)
+    if (width <= 80) {
+      assert.equal(visibleWidth(banner), width - TRANSCRIPT_RIGHT_GUTTER,
+        `${width}: the banner uses the exact usable content width, without double-subtracting the gutter`)
+    } else {
+      assert.ok(banner.includes('Alt+H'), `${width}: the key hint fits in the usable content width`)
+    }
     for (const row of rows(narrow.vt)) assert.ok(visibleWidth(row) <= width, `${width}: row overflows: ${row}`)
     disposeStartedApps()
   }
+
+  const hintApp = startApp(68, 30)
+  hintApp.app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1', parentTitle: 'Parent project' })
+  publish(hintApp.app, folder, { parentTitle: 'Parent project' })
+  await hintApp.vt.waitForRender()
+  const hintBanner = rows(hintApp.vt).find(row => row.includes('Forked from'))
+  assert.ok(hintBanner?.includes('Alt+H'),
+    `the 68-column usable width must keep the Alt+H hint: ${hintBanner}`)
+  assert.equal(visibleWidth(hintBanner!), 68 - TRANSCRIPT_RIGHT_GUTTER)
+  disposeStartedApps()
 
   const plainFolder = buildFolder(0, 1)
   const plain = startApp()
@@ -201,6 +218,26 @@ test('entering a Side folds inherited history on the first frame across presets 
   publish(plain.app, plainFolder)
   await plain.vt.waitForRender()
   assert.ok(!rows(plain.vt).join('\n').includes('Forked from'), 'a transcript without inherited facts paints no banner')
+})
+
+test('the fold banner follows the live parent title and falls back to main when cleared', async () => {
+  const folder = buildFolder(1, 1)
+  const { vt, app } = startApp()
+  app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1', parentTitle: 'Stale title' })
+  publish(app, folder, { parentTitle: 'Fresh title' })
+  await vt.waitForRender()
+  assert.ok(rows(vt).join('\n').includes('▸ Forked from Fresh title · 2 inherited messages hidden'))
+
+  publish(app, folder, {})
+  await vt.waitForRender()
+  let view = rows(vt).join('\n')
+  assert.ok(view.includes('▸ Forked from main · 2 inherited messages hidden'), view)
+  assert.ok(!view.includes('Stale title'), 'a cleared parent title must not fall back to the mount-time title')
+
+  publish(app, folder, { parentTitle: 'Later title' })
+  await vt.waitForRender()
+  view = rows(vt).join('\n')
+  assert.ok(view.includes('▸ Forked from Later title · 2 inherited messages hidden'), view)
 })
 
 test('a long Side hides the fold banner mid-own-history, clamps the hint, and keeps streaming incremental', async () => {
@@ -393,4 +430,64 @@ test('View Find searches only mounted visible rows and never matches the folded 
   assert.ok(!rows(vt).join('\n').includes('INHERITED_NEEDLE_1'),
     'View Find never expands folded inherited history')
   app.setRenderedViewSearchQuery('')
+})
+
+test('a fold press is dropped when resize, modal, overlay, or Side exit intervenes before release', async () => {
+  const folder = buildFolder(2, 2, { inheritedPrefix: 'INHERITED_HIDDEN', ownPrefix: 'OWN_VISIBLE' })
+  const startFolded = async () => {
+    const harness = startApp()
+    harness.app.setFullscreen(true)
+    harness.app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1', parentTitle: 'Parent' })
+    publish(harness.app, folder, { parentTitle: 'Parent' })
+    await harness.vt.waitForRender()
+    const bannerRow = rows(harness.vt).findIndex(row => row.includes('Forked from'))
+    assert.ok(bannerRow >= 0, rows(harness.vt).join('\n'))
+    return { ...harness, bannerRow }
+  }
+  const expectFolded = async (vt: VirtualTerminal, label: string): Promise<void> => {
+    await vt.waitForRender()
+    const view = rows(vt).join('\n')
+    assert.ok(view.includes('4 inherited messages hidden'), `${label}: the stale press must not expand\n${view}`)
+    assert.ok(!view.includes('INHERITED_HIDDEN_1'), `${label}: inherited rows stay hidden`)
+  }
+
+  let harness = await startFolded()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}M`)
+  harness.vt.resize(90, 30)
+  await harness.vt.waitForRender()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}m`)
+  await expectFolded(harness.vt, 'resize')
+  disposeStartedApps()
+
+  harness = await startFolded()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}M`)
+  harness.app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'yes' }] }]).catch(() => {})
+  await harness.vt.waitForRender()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}m`)
+  await expectFolded(harness.vt, 'modal')
+  disposeStartedApps()
+
+  harness = await startFolded()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}M`)
+  harness.app.openSettings([{ id: 'a', label: 'alpha', currentValue: '', values: ['✓'] }], () => {}, () => {})
+  await harness.vt.waitForRender()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}m`)
+  await expectFolded(harness.vt, 'overlay')
+  disposeStartedApps()
+
+  harness = await startFolded()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}M`)
+  harness.app.setSideMode(undefined)
+  harness.app.setTranscript(
+    [{ kind: 'user', turn: 0, text: 'MAIN_ONLY' }],
+    new Map(),
+    { mode: 'latest', firstTurn: 0, lastTurn: 0, hasOlder: false, hasNewer: false },
+  )
+  await harness.vt.waitForRender()
+  harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}m`)
+  await harness.vt.waitForRender()
+  const mainView = rows(harness.vt).join('\n')
+  assert.ok(mainView.includes('MAIN_ONLY'))
+  assert.ok(!mainView.includes('Forked from'), 'Side exit before release must not act on Main')
+  disposeStartedApps()
 })
