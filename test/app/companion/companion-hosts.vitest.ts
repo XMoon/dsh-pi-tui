@@ -228,11 +228,16 @@ test('companion job host paints the observed Job, disposes its panel/observer on
   })
   await waitForJobText(vt, 'bash · build')
   assert.match(vt.getViewport().join('\n'), /retained output line/u)
+  const stopBoundary = vt.writes.length
   vt.sendInput('\x03')
   assert.equal(await pending, 0)
   assert.equal(state.closed, 1)
   assert.equal(disposeSpy.mock.calls.length, 1)
   assert.equal(stdin.count(), 0, 'stdin end/close listeners are removed on exit')
+  const stopOutput = vt.writes.slice(stopBoundary).join('')
+  assert.ok(stopOutput.includes('\x1b[?1049l'), 'the alt screen exits')
+  assert.equal(stopOutput.includes('Close [Esc]'), false, 'the stopped Job chrome is not replayed onto the main screen')
+  assert.equal(stopOutput.includes('bash · build'), false, 'the stopped Job frame is not replayed onto the main screen')
 })
 
 test('companion job host exits on TTY EOF and signal abort with the same idempotent cleanup', async () => {
@@ -283,4 +288,34 @@ test('companion job host refuses a non-TTY with one stderr line and never opens 
   assert.equal(stderr, 'companion job view requires an interactive TTY\n')
   assert.equal(opened.mock.calls.length, 0)
   assert.equal(state.closed, 0)
+})
+
+test('companion job host uses the observed Job label for Stop notices when the opening label is absent', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const stdin = new JobStdin()
+  let stopCalls = 0
+  const port: JobObservationPort = {
+    open(_sessionId, _jobId, listener) {
+      listener(snapshot({ label: 'bash · observed' }))
+      return () => {}
+    },
+    async stop() {
+      stopCalls += 1
+      return { kind: 'requested' }
+    },
+  }
+  const pending = runCompanionJobHost({
+    sessionId: 'session-1',
+    jobId: 'job-1',
+    jobObservation: port,
+    terminal: vt,
+    isTTY: true,
+    stdin,
+  })
+  await waitForJobText(vt, 'bash · observed')
+  vt.sendInput('s')
+  await waitForJobText(vt, 'stopping bash · observed')
+  assert.equal(stopCalls, 1)
+  vt.sendInput('\x03')
+  assert.equal(await pending, 0)
 })

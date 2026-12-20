@@ -6,6 +6,7 @@ import {
   COMPANION_PAYLOAD_VERSION,
   decodeCompanionLaunchPayload,
   encodeCompanionLaunchPayload,
+  filterCompanionNodeExecArgv,
   MAX_COMPANION_PAYLOAD_BYTES,
   parseCompanionLaunchArgv,
   scrubCompanionEnvironment,
@@ -106,6 +107,24 @@ test('buildCompanionClientArgv rejects unsupported target kinds and oversized pa
     jobId: 'job-1',
     opening: { kind: 'bash', label: 'x'.repeat(MAX_COMPANION_PAYLOAD_BYTES), status: 'running' },
   })), undefined)
+})
+
+test('filterCompanionNodeExecArgv strips inspector/profiler flags with both equals and separate values', () => {
+  assert.deepEqual(
+    filterCompanionNodeExecArgv([
+      '--inspect=9229',
+      '--inspect-port',
+      '9230',
+      '--cpu-prof-dir',
+      '/private/prof',
+      '--heap-prof-dir=/private/heap',
+      '--inspect-brk',
+      '--trace-warnings',
+      '--no-warnings',
+    ]),
+    ['--trace-warnings', '--no-warnings'],
+  )
+  assert.deepEqual(filterCompanionNodeExecArgv(['--cpu-prof', '--heap-prof', '--no-warnings']), ['--no-warnings'])
 })
 
 test('decode rejects invalid padding, non-canonical base64url, relative paths, unknown fields and unsupported targets', () => {

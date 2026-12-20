@@ -125,7 +125,7 @@ export async function runCompanionJobHost(options: CompanionJobHostOptions): Pro
     canStop: () => isActiveJobStatus(state.observed?.status ?? state.opening.status),
     onStop: () => {
       if (closed || !isActiveJobStatus(state.observed?.status ?? state.opening.status)) return
-      const label = state.opening.label
+      const label = state.observed?.label || state.opening.label
       runOwned('companion job stop', () => options.jobObservation.stop(options.sessionId, options.jobId), {
         diag,
         sessionId: () => options.sessionId,
@@ -210,7 +210,7 @@ export async function runCompanionJobHost(options: CompanionJobHostOptions): Pro
       closeObserver()
     } finally {
       try {
-        if (started) screen.stop()
+        if (started) screen.stop({ preserveScreen: true })
       } finally {
         panel.dispose()
         if (noticeTimer !== undefined) {

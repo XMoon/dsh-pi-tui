@@ -231,6 +231,27 @@ export function scrubCompanionEnvironment(env: NodeJS.ProcessEnv, dshHome: strin
 }
 
 /**
+ * Strip inherited inspector/profiler options from the parent's Node execArgv.
+ * Two-token value forms (for example `--inspect-port 9229` or
+ * `--cpu-prof-dir /dir`) must drop their following value as well or Node
+ * would treat that value as the companion script path.
+ */
+export function filterCompanionNodeExecArgv(execArgv: readonly string[]): string[] {
+  const kept: string[] = []
+  for (let index = 0; index < execArgv.length; index += 1) {
+    const argument = execArgv[index]!
+    if (!/^--(?:inspect|cpu-prof|heap-prof)/u.test(argument)) {
+      kept.push(argument)
+      continue
+    }
+    if (!argument.includes('=') && index + 1 < execArgv.length && !execArgv[index + 1]!.startsWith('-')) {
+      index += 1
+    }
+  }
+  return kept
+}
+
+/**
  * Build the companion Client argv for a splittable target. `subagent` / `side`
  * targets and payloads beyond the frozen ceiling fall outside this slice and
  * return `undefined` so the controller takes its fullscreen fallback.

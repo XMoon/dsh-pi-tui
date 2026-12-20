@@ -32,7 +32,7 @@ import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, ope
 import { win32PrivateDirectorySafe, win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import { createRequire } from 'node:module'
 import { constants as osConstants, homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
@@ -119,11 +119,17 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
 import {
   decodeCompanionLaunchPayload,
+  filterCompanionNodeExecArgv,
   parseCompanionLaunchArgv,
   scrubCompanionEnvironment,
   type CompanionLaunchPayloadV1,
   type CompanionLaunchContext,
 } from '../companion/launch-payload.ts'
+import {
+  COMPANION_TEARDOWN_DEADLINE_MS,
+  companionTeardownTimeout,
+  isCompanionTeardownTimeout,
+} from '../companion/teardown-deadline.ts'
 
 /**
  * The Client process's OWN launch directory, captured ONCE at module start.
@@ -2692,8 +2698,10 @@ async function runLocalClientEntryBody(
         nodeExecPath: process.execPath,
         // A companion pane is an independent Client process: inherited
         // inspector / profiler flags would contend on the same debug port.
-        nodeExecArgv: process.execArgv.filter(arg => !/^--(?:inspect|cpu-prof|heap-prof)/u.test(arg)),
-        clientEntryPath: existsSync(distLocalClientEntry) ? distLocalClientEntry : (invokedEntry ?? distLocalClientEntry),
+        nodeExecArgv: filterCompanionNodeExecArgv(process.execArgv),
+        clientEntryPath: existsSync(distLocalClientEntry)
+          ? distLocalClientEntry
+          : resolve(invokedEntry ?? distLocalClientEntry),
       }
       let runnerFiber: Fiber | undefined
       try {
@@ -3711,6 +3719,30 @@ function optionsFromEnvironment(): LocalClientEntryOptions {
  */
 const loadBootstrapModule = () => import('../bootstrap.ts')
 
+async function disposeCompanionContextWithinDeadline(
+  context: Context,
+  diag: ReturnType<typeof createDiag>,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const timeout = new Promise<'timeout'>(resolveTimeout => {
+      timer = setTimeout(() => resolveTimeout('timeout'), COMPANION_TEARDOWN_DEADLINE_MS)
+    })
+    const outcome = await Promise.race([
+      context.fiber.dispose().then(() => 'disposed' as const),
+      timeout,
+    ])
+    if (outcome === 'timeout') {
+      diag.warn('companion client: teardown deadline exceeded', {
+        deadlineMs: COMPANION_TEARDOWN_DEADLINE_MS,
+      })
+      throw companionTeardownTimeout()
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 export interface CompanionLocalClientEntryDeps {
   readonly env?: NodeJS.ProcessEnv
   readonly hostModules?: Pick<
@@ -3718,6 +3750,10 @@ export interface CompanionLocalClientEntryDeps {
     'Context' | 'PluginPackages' | 'loadProfileDirectory' | 'createRuntimeResolution' | 'resolveProfileDir'
   >
   readonly packageRoot?: string
+  /** Test/composition seam over the lazy session runner; production omits it. */
+  readonly runCompanionSession?: (
+    options: import('./companion-client-entry.ts').RunCompanionClientSessionOptions,
+  ) => Promise<number>
 }
 
 /**
@@ -3770,26 +3806,55 @@ export async function runCompanionLocalClientEntry(
   const context = new hostModules.Context()
   const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
   const releaseScope = acquireDiagnosticScope('client', env)
+  let sessionFailure: unknown
+  let cleanupFailure: unknown
+  let exitCode = 1
   try {
-    await context.plugin(hostModules.PluginPackages as never, { resolution } as never)
-    const { runCompanionClientSession } = await import('./companion-client-entry.ts')
-    return await runCompanionClientSession({
-      payload,
-      host,
-      scope,
-      context,
-      diag,
-      startupAbort,
-      loadBootstrapModule,
-    })
+    try {
+      await context.plugin(hostModules.PluginPackages as never, { resolution } as never)
+      const runCompanionClientSession = deps.runCompanionSession
+        ?? (await import('./companion-client-entry.ts')).runCompanionClientSession
+      exitCode = await runCompanionClientSession({
+        payload,
+        host,
+        scope,
+        context,
+        diag,
+        startupAbort,
+        loadBootstrapModule,
+      })
+    } catch (error) {
+      sessionFailure = error
+    }
   } finally {
     try {
-      await context.fiber.dispose()
+      if (!isCompanionTeardownTimeout(sessionFailure)) {
+        try {
+          await disposeCompanionContextWithinDeadline(context, diag)
+        } catch (error) {
+          cleanupFailure = error
+        }
+      }
     } finally {
       diag.dispose()
       releaseScope()
     }
   }
+  if (sessionFailure !== undefined && cleanupFailure !== undefined) {
+    const failure = sessionFailure instanceof Error ? sessionFailure : new Error(String(sessionFailure))
+    const merged = mergeCause(failure, cleanupFailure)
+    if (isCompanionTeardownTimeout(sessionFailure) || isCompanionTeardownTimeout(cleanupFailure)) {
+      throw Object.assign(merged, { companionTeardownTimedOut: true as const })
+    }
+    throw merged
+  }
+  if (sessionFailure !== undefined) throw sessionFailure
+  if (cleanupFailure !== undefined) throw cleanupFailure
+  return exitCode
+}
+
+function singleLineCompanionError(error: unknown): string {
+  return safeErrorMessage(error).replace(/[\r\n]+/gu, ' ').trim()
 }
 
 /**
@@ -3799,15 +3864,24 @@ export async function runCompanionLocalClientEntry(
  */
 export async function runCompanionClientLaunch(
   encoded: string,
-  options: { readonly stderr?: { write(text: string): unknown }; readonly env?: NodeJS.ProcessEnv } = {},
+  options: {
+    readonly stderr?: { write(text: string): unknown }
+    readonly env?: NodeJS.ProcessEnv
+    readonly deps?: CompanionLocalClientEntryDeps
+    readonly onTeardownTimeout?: () => void
+  } = {},
 ): Promise<number> {
   const stderr = options.stderr ?? process.stderr
   try {
     const payload = decodeCompanionLaunchPayload(encoded)
     scrubCompanionEnvironment(options.env ?? process.env, payload.dshHome)
-    return await runCompanionLocalClientEntry(payload, options.env === undefined ? {} : { env: options.env })
+    return await runCompanionLocalClientEntry(payload, {
+      ...(options.deps ?? {}),
+      ...(options.env === undefined ? {} : { env: options.env }),
+    })
   } catch (error) {
-    stderr.write(`companion client failed: ${safeErrorMessage(error)}\n`)
+    stderr.write(`companion client failed: ${singleLineCompanionError(error)}\n`)
+    if (isCompanionTeardownTimeout(error)) options.onTeardownTimeout?.()
     return 1
   }
 }
@@ -3821,10 +3895,16 @@ if (import.meta.main) {
     companionArgvError = error
   }
   if (companionArgvError !== undefined) {
-    process.stderr.write(`companion client failed: ${safeErrorMessage(companionArgvError)}\n`)
+    process.stderr.write(`companion client failed: ${singleLineCompanionError(companionArgvError)}\n`)
     process.exitCode = 1
   } else if (companionEncoded !== undefined) {
-    process.exitCode = await runCompanionClientLaunch(companionEncoded)
+    process.exitCode = await runCompanionClientLaunch(companionEncoded, {
+      onTeardownTimeout: () => {
+        abandonDiagnosticScope()
+        process.stdin.pause()
+        setImmediate(() => { process.exit(1) })
+      },
+    })
   } else {
     try {
       await runLocalClientEntry(optionsFromEnvironment())

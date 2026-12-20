@@ -24,14 +24,17 @@ import { RemoteTerminalPort } from '../../runtime/remote/terminal-remote.ts'
 import type { VerifiedLocalHost } from './local-discovery.ts'
 import type { LocalScopeIdentity } from './local-scope.ts'
 import type { CompanionLaunchPayloadV1 } from '../companion/launch-payload.ts'
+import {
+  COMPANION_TEARDOWN_DEADLINE_MS,
+  companionTeardownTimeout,
+  isCompanionTeardownTimeout,
+} from '../companion/teardown-deadline.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import {
   loadInstalledCompanionJobModules,
   loadInstalledCompanionTerminalRemote,
 } from '../remote/companion-client-runtime.ts'
 import { startLocalTransport, type LocalClientTransport } from './local-transport.ts'
-
-const TEARDOWN_DEADLINE_MS = 10_000
 
 export interface CompanionTerminalHostRunOptions {
   readonly port: RemoteTerminalPort
@@ -96,13 +99,13 @@ async function disposeStepsWithinDeadline(
   })()
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<'timeout'>(resolve => {
-    timer = setTimeout(() => resolve('timeout'), TEARDOWN_DEADLINE_MS)
+    timer = setTimeout(() => resolve('timeout'), COMPANION_TEARDOWN_DEADLINE_MS)
   })
   const outcome = await Promise.race([work, timeout])
   if (timer !== undefined) clearTimeout(timer)
   if (outcome === 'timeout') {
-    diag.warn('companion client: teardown deadline exceeded', { deadlineMs: TEARDOWN_DEADLINE_MS })
-    return new Error('companion client: teardown deadline exceeded')
+    diag.warn('companion client: teardown deadline exceeded', { deadlineMs: COMPANION_TEARDOWN_DEADLINE_MS })
+    return companionTeardownTimeout()
   }
   if (outcome.length === 0) return undefined
   const first = outcome[0] instanceof Error ? outcome[0] : new Error(String(outcome[0]))
@@ -112,7 +115,11 @@ async function disposeStepsWithinDeadline(
 
 function combinePrimaryAndCleanup(primary: unknown, cleanup: unknown): Error {
   const failure = primary instanceof Error ? primary : new Error(String(primary))
-  return mergeCause(failure, cleanup)
+  const merged = mergeCause(failure, cleanup)
+  if (isCompanionTeardownTimeout(primary) || isCompanionTeardownTimeout(cleanup)) {
+    return Object.assign(merged, { companionTeardownTimedOut: true as const })
+  }
+  return merged
 }
 
 /**
@@ -197,7 +204,7 @@ export async function runCompanionClientSession(options: RunCompanionClientSessi
         signal: hostAbort.signal,
       })
     }
-    if (fatalError !== undefined) exitCode = 1
+    if (fatalError !== undefined) throw fatalError
   } catch (error) {
     if (hostAbort.signal.aborted && fatalError === undefined) {
       exitCode = 0

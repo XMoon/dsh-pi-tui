@@ -1205,3 +1205,40 @@ test('the /terminals command routes a split-capable terminal through companionRo
   }
   activeSession = undefined
 })
+
+test('the /terminals async fullscreen fallback skips attach when the active session changed in flight', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build', cwd: '/workspace' })]
+  const { vt, app } = mount({ columns: 100, rows: 30, fullscreen: true })
+  let activeSession: string | undefined = 'session-1'
+  let opens = 0
+  let fallbackFinished!: () => void
+  const finished = new Promise<void>(resolve => { fallbackFinished = resolve })
+  const notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }> = []
+  const router: NonNullable<TerminalsCommandDeps['companionRouter']> = {
+    canSplitRight: () => true,
+    open: async (spec) => {
+      opens += 1
+      activeSession = 'session-2'
+      await spec.openFullscreen()
+      fallbackFinished()
+      return { kind: 'opened-fullscreen' as const, reason: 'split-failed' as const }
+    },
+  }
+  const exclusive = vi.spyOn(app, 'runExclusiveTerminal')
+  const spec = commandHarness(app, port, () => activeSession, (text, kind) => {
+    notices.push({ text, kind })
+  }, router)
+  try {
+    assert.deepEqual(await spec.handler(invocation('')), { kind: 'success' })
+    await waitForText(vt, 'Enter open right')
+    await clickViewportText(vt, 'Enter open right')
+    await finished
+    await vi.waitFor(() => assert.equal(opens, 1))
+    assert.equal(exclusive.mock.calls.length, 0, 'the stale session fallback must not attach its terminal')
+    assert.equal(notices.length, 0, 'the fenced fallback emits no stale terminal notice')
+  } finally {
+    disposeMount(app)
+  }
+  activeSession = undefined
+})

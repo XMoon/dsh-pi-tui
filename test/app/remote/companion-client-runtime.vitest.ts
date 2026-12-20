@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'vitest'
 // @ts-expect-error -- the architecture gate is an untyped .mjs script.
 import { parseImportSpecifiers, parseValueDynamicImports, resolveRelativeImport, staticImportCandidates } from '../../../scripts/application-architecture-gate.mjs'
-import { mountRemoteClientDomainPrerequisites } from '../../../src/app/remote/client-runtime.ts'
+import { loadOfficialClientModulesOnce, mountRemoteClientDomainPrerequisites } from '../../../src/app/remote/client-runtime.ts'
 import {
   loadInstalledCompanionJobModules,
   loadInstalledCompanionTerminalRemote,
 } from '../../../src/app/remote/companion-client-runtime.ts'
+import { captureScopedClientBundleOnce } from '../../../src/app/remote/client-module-loader.ts'
+import { testLifecycle } from '../../support/temp-lifecycle.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const anchor = realpathSync(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-api-session-controller/package.json'))
@@ -74,7 +77,7 @@ function fakeContext(): {
   return { context, mounted }
 }
 
-test('full and companion module loading share the (realpath(anchor), bundleId) capture cache', async () => {
+test('full and companion module loading share the resolved-file capture cache across anchors', async () => {
   const first = await loadInstalledCompanionJobModules(anchor)
   assert.equal(typeof first.client.apply, 'function')
   assert.ok(Array.isArray(first.client.inject))
@@ -96,6 +99,11 @@ test('full and companion module loading share the (realpath(anchor), bundleId) c
   const afterFull = await loadInstalledCompanionJobModules(anchor)
   assert.ok(Object.is(first, afterFull))
   assert.equal(typeof afterFull.client.apply, 'function')
+
+  // The full runtime's source anchor is a different path from the installed
+  // package.json anchor, but both resolve the SAME physical browser bundle.
+  const sourceFull = await loadOfficialClientModulesOnce()
+  assert.equal(typeof sourceFull.jobs?.apply, 'function')
 })
 
 test('the companion terminal remote loads from the same installed anchor single-flight', async () => {
@@ -128,4 +136,81 @@ test('the standalone companion hosts never reach app/remote or the bundled clien
     assert.equal(closure.bare.has('@deepseek-ai/dsh-client-store'), false,
       `${hostFile} must not import the bundled Store`)
   }
+})
+
+test('captureScopedClientBundleOnce keys by resolved module file and serializes distinct concurrent captures', async (t) => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-companion-loader-')
+  const idA = `synthetic-a-${randomUUID()}`
+  const idB = `synthetic-b-${randomUUID()}`
+  const fileA = join(root, 'a.mjs')
+  const fileB = join(root, 'b.mjs')
+  const anchorA = join(root, 'anchor-a.json')
+  const anchorB = join(root, 'anchor-b.json')
+  const bundle = (id: string, delayMs: number): string => [
+    `await new Promise(resolve => setTimeout(resolve, ${String(delayMs)}))`,
+    `globalThis.window.__ModuleLoader__.load({ id: ${JSON.stringify(id)}, factory: () => ({ id: ${JSON.stringify(id)}, apply() {}, inject: [] }) })`,
+  ].join('\n')
+  writeFileSync(fileA, `${bundle(idA, 0)}\n`, { mode: 0o600 })
+  writeFileSync(fileB, `${bundle(idB, 0)}\n`, { mode: 0o600 })
+  writeFileSync(anchorA, '{}\n', { mode: 0o600 })
+  writeFileSync(anchorB, '{}\n', { mode: 0o600 })
+  const resolved = new Map([
+    [`${idA}/client`, fileA],
+    [`${idB}/client`, fileB],
+  ])
+  const requireFromAnchor = {
+    resolve: (specifier: string): string => {
+      const target = resolved.get(specifier)
+      if (target === undefined) throw new Error(`unexpected synthetic Client specifier ${specifier}`)
+      return target
+    },
+  } as unknown as NodeJS.Require
+  const initialWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+
+  const first = await captureScopedClientBundleOnce({
+    anchor: anchorA,
+    bundleId: idA,
+    specifier: `${idA}/client`,
+    expectedIds: [idA],
+    requireFromAnchor,
+  }) as { readonly id: string }
+  const second = await captureScopedClientBundleOnce({
+    anchor: anchorB,
+    bundleId: idA,
+    specifier: `${idA}/client`,
+    expectedIds: [idA],
+    requireFromAnchor,
+  }) as { readonly id: string }
+  assert.equal(first.id, idA)
+  assert.ok(Object.is(first, second), 'two anchors resolving the same physical bundle share one capture')
+
+  // Distinct delayed bundles would interleave their global shim installs and
+  // imports without the serialization queue.
+  const idC = `synthetic-c-${randomUUID()}`
+  const idD = `synthetic-d-${randomUUID()}`
+  const fileC = join(root, 'c.mjs')
+  const fileD = join(root, 'd.mjs')
+  writeFileSync(fileC, `${bundle(idC, 40)}\n`, { mode: 0o600 })
+  writeFileSync(fileD, `${bundle(idD, 120)}\n`, { mode: 0o600 })
+  resolved.set(`${idC}/client`, fileC)
+  resolved.set(`${idD}/client`, fileD)
+  const [third, fourth] = await Promise.all([
+    captureScopedClientBundleOnce({
+      anchor: anchorA,
+      bundleId: idC,
+      specifier: `${idC}/client`,
+      expectedIds: [idC],
+      requireFromAnchor,
+    }) as Promise<{ readonly id: string }>,
+    captureScopedClientBundleOnce({
+      anchor: anchorB,
+      bundleId: idD,
+      specifier: `${idD}/client`,
+      expectedIds: [idD],
+      requireFromAnchor,
+    }) as Promise<{ readonly id: string }>,
+  ])
+  assert.equal(third.id, idC)
+  assert.equal(fourth.id, idD)
+  assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'window'), initialWindow)
 })

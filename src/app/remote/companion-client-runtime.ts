@@ -3,8 +3,8 @@
  *
  * This module deliberately never imports `client-runtime.ts` or any of the 21
  * generated `/remote` contributions. It reuses only the shared loader
- * primitives and the `(realpath(anchor), bundleId)` single-flight bundle
- * capture from `client-module-loader.ts`, then loads exactly the one target
+ * primitives and the resolved-file single-flight bundle capture from
+ * `client-module-loader.ts`, then loads exactly the one target
  * domain the companion process needs.
  *
  * @module app/remote/companion-client-runtime

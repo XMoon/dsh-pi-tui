@@ -6,9 +6,11 @@
  * `window.__ModuleLoader__.load(...)` bundles (or standalone Node ESM variants
  * selected by condition). This module owns the scoped loader shim, the exact
  * platform static module table, generated `/remote` contribution validation,
- * and a process-wide `(realpath(anchor), bundleId)` single-flight capture cache
- * so evaluating a browser-form bundle once per process can never capture an
- * empty namespace on a later load.
+ * and a process-wide `(realpath(resolved bundle file), bundleId)` single-flight
+ * capture cache so evaluating a browser-form bundle once per process can never
+ * capture an empty namespace on a later load, even through a different caller
+ * anchor. Captures are serialized because the temporary
+ * `window.__ModuleLoader__` shim is process-global across `await import(...)`.
  *
  * @module app/remote/client-module-loader
  */
@@ -210,34 +212,45 @@ export interface ScopedClientBundleCaptureOptions {
   readonly requireFromAnchor: NodeJS.Require
 }
 
-/** Process-wide single-flight captures keyed by `(realpath(anchor), bundleId)`.
- * A rejection stays cached: ESM evaluates each bundle at most once per process,
- * so a retry cannot re-run the registration and must fail fast. */
+/** Process-wide single-flight captures keyed by
+ * `(realpath(resolved module file), bundleId)`. A rejection stays cached: ESM
+ * evaluates each bundle at most once per process, so a retry cannot re-run the
+ * registration and must fail fast. */
 const scopedClientBundleCaptures = new Map<string, Promise<unknown>>()
+let scopedClientBundleCaptureQueue: Promise<void> = Promise.resolve()
+
+function enqueueScopedClientBundleCapture<T>(capture: () => Promise<T>): Promise<T> {
+  const pending = scopedClientBundleCaptureQueue.then(capture, capture)
+  scopedClientBundleCaptureQueue = pending.then(() => undefined, () => undefined)
+  return pending
+}
 
 /**
  * Capture one `/client` bundle's authoritative plugin module exports through a
  * fresh scoped loader shim, admitting already-captured Node-variant
- * dependencies first. The result is cached by `(realpath(anchor), bundleId)`,
- * so a later load (in either the full Client runtime or the companion Client
- * runtime) reuses the original browser-factory exports instead of capturing the
- * empty ESM namespace of an already-evaluated browser bundle.
+ * dependencies first. The result is cached by
+ * `(realpath(resolved module file), bundleId)`, so a later load (in either the
+ * full Client runtime or the companion Client runtime, even through another
+ * anchor that resolves the same physical module) reuses the original
+ * browser-factory exports instead of capturing the empty ESM namespace of an
+ * already-evaluated browser bundle.
  */
 export function captureScopedClientBundleOnce(
   options: ScopedClientBundleCaptureOptions,
 ): Promise<unknown> {
-  const anchor = realpathSync(options.anchor)
-  const key = `${anchor}\u0000${options.bundleId}`
+  const resolved = realpathSync(options.requireFromAnchor.resolve(options.specifier))
+  const key = `${resolved}\u0000${options.bundleId}`
   let pending = scopedClientBundleCaptures.get(key)
   if (pending === undefined) {
-    pending = captureScopedClientBundle({ ...options, anchor })
+    pending = enqueueScopedClientBundleCapture(() => captureScopedClientBundle(options, resolved))
     scopedClientBundleCaptures.set(key, pending)
   }
   return pending
 }
 
 async function captureScopedClientBundle(
-  options: ScopedClientBundleCaptureOptions & { readonly anchor: string },
+  options: ScopedClientBundleCaptureOptions,
+  resolved: string,
 ): Promise<unknown> {
   const loader = createScopedClientModuleLoader(
     options.expectedIds,
@@ -248,7 +261,6 @@ async function captureScopedClientBundle(
   }
   const restoreShim = installScopedModuleLoaderShim(loader.load)
   try {
-    const resolved = options.requireFromAnchor.resolve(options.specifier)
     const imported = await import(pathToFileURL(resolved).href)
     const registered = loader.registeredIds().includes(options.bundleId)
     if (!registered && (typeof imported !== 'object' || imported === null || Object.keys(imported).length === 0)) {

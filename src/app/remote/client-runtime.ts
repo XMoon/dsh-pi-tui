@@ -348,7 +348,7 @@ async function captureInstalledOfficialClientModules(
   // The bundle FILES and their non-platform dependencies resolve from the
   // installed DSH anchor. The browser-form bundles' platform statics come from
   // the seed above; resolving the remaining deps from the anchor keeps the
-  // whole captured module graph on that installation. The `(anchor, bundleId)`
+  // whole captured module graph on that installation. The resolved-file
   // single-flight cache also lets a later companion Job load reuse the exact
   // browser-factory exports instead of the empty ESM namespace.
   const captured = new Map<string, unknown>()

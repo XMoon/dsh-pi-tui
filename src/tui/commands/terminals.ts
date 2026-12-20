@@ -15,7 +15,10 @@ import type { RegisterTuiCommand, TuiCommandRunner } from '../../commands.ts'
 import type { TuiApp } from '../../tui-app.ts'
 import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import { runTerminalAttach } from '../terminal/attach-session.ts'
-import type { TerminalsOverlayOpenOptions } from '../components/terminals-overlay.ts'
+import type {
+  TerminalsAttachOutcome,
+  TerminalsOverlayOpenOptions,
+} from '../components/terminals-overlay.ts'
 import {
   fullscreenOnlyCompanionRouter,
   type CompanionOpenRouter,
@@ -50,10 +53,14 @@ export function registerTerminalsCommand(deps: TerminalsCommandDeps): void {
         return { kind: 'success' }
       }
       const attachTerminal: TerminalsOverlayOpenOptions['attachTerminal'] = async (terminalId, options) => {
+        if (runner.currentSessionId !== sessionId) {
+          return { kind: 'pane', result: { kind: 'deduped-in-flight' } }
+        }
         let fullscreenOutcome:
           | { readonly ok: true; readonly value: Awaited<ReturnType<typeof runTerminalAttach>> }
           | { readonly ok: false }
           | undefined
+        let skippedStale = false
         const spec: CompanionTargetSpec = {
           targetKey: `terminal:${sessionId}:${terminalId}`,
           slotClass: 'interactive',
@@ -61,11 +68,18 @@ export function registerTerminalsCommand(deps: TerminalsCommandDeps): void {
           ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
           payload: { kind: 'terminal', sessionId, terminalId },
           openFullscreen: async () => {
+            if (runner.currentSessionId !== sessionId) {
+              skippedStale = true
+              return
+            }
             fullscreenOutcome = await app.runExclusiveTerminal(() =>
               runTerminalAttach({ port, sessionId, terminalId }))
           },
         }
         const result = await router.open(spec, { forceFullscreen: options?.forceFullscreen })
+        if (skippedStale) {
+          return { kind: 'pane', result: { kind: 'deduped-in-flight' } } satisfies TerminalsAttachOutcome
+        }
         if (result.kind === 'opened-fullscreen') {
           if (fullscreenOutcome === undefined) {
             throw new Error('companion terminal opened fullscreen without attaching')

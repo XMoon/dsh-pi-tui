@@ -22,6 +22,10 @@ import {
 import { parseImportSpecifiers, resolveRelativeImport, staticImportCandidates } from '../../../scripts/application-architecture-gate.mjs'
 import { testLifecycle } from '../../support/temp-lifecycle.ts'
 import { installDarwinKoffiFixture } from '../../support/darwin-koffi-fixture.ts'
+import {
+  companionTeardownTimeout,
+  isCompanionTeardownTimeout,
+} from '../../../src/app/companion/teardown-deadline.ts'
 
 vi.mock('../../../src/app/bootstrap.ts', () => {
   throw new Error('bootstrap module loaded before authentication')
@@ -191,7 +195,11 @@ function writeLiveRecord(f: Fixture, instanceId: string): void {
   writeLocalRecord(scope, record)
 }
 
-function hostModulesSpy(f: Fixture, calls: string[]) {
+function hostModulesSpy(
+  f: Fixture,
+  calls: string[],
+  options: { readonly disposeContext?: () => Promise<void> } = {},
+) {
   const hostModules = {
     resolveProfileDir: () => f.profileDir,
     loadProfileDirectory: () => {
@@ -204,7 +212,7 @@ function hostModulesSpy(f: Fixture, calls: string[]) {
     },
     Context: class {
       readonly fiber = {
-        dispose: async () => { calls.push('context.dispose') },
+        dispose: options.disposeContext ?? (async () => { calls.push('context.dispose') }),
       }
       constructor() {
         calls.push('Context')
@@ -368,7 +376,7 @@ class FakeStdin {
   pause(): void { this.paused += 1 }
 }
 
-function fakeTransport(calls: string[], onDispose?: () => void) {
+function fakeTransport(calls: string[], onDispose?: () => void | Promise<void>) {
   return {
     connection: {
       generation: {
@@ -381,7 +389,7 @@ function fakeTransport(calls: string[], onDispose?: () => void) {
     dropWebSocketsForQualification: () => {},
     dispose: async () => {
       calls.push('transport.dispose')
-      onDispose?.()
+      await onDispose?.()
     },
   } as unknown as import('../../../src/app/remote-process/local-transport.ts').LocalClientTransport
 }
@@ -668,10 +676,149 @@ test('a transport fatal aborts the host, returns exit code 1, and tears down in 
   const pending = runCompanionClientSession(options)
   await hostStarted
   transportOptions.onFatal?.(new Error('transport lost'))
-  assert.equal(await pending, 1)
+  await assert.rejects(pending, error => error instanceof Error && error.message === 'transport lost')
   assert.ok(calls.includes('host.run'))
   assert.equal(calls.filter(call => call === 'transport.dispose').length, 1)
   assert.equal(stdin.listenerCount(), 0)
+})
+
+test('a hung transport teardown rejects at the 10s deadline, removes listeners and carries the timeout marker', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let disposeStarted!: () => void
+  const disposeGate = new Promise<void>(resolve => { disposeStarted = resolve })
+  mocked.startTransport = async () => {
+    calls.push('transport.start')
+    return fakeTransport(calls, async () => {
+      disposeStarted()
+      await new Promise<never>(() => {})
+    })
+  }
+  const options = baseSessionOptions(f, {
+    kind: 'terminal',
+    sessionId: 'session-1',
+    terminalId: 'terminal-1',
+  }, calls, stdin, async () => {
+    calls.push('bootstrap.load')
+    return {
+      runCompanionTerminalHost: async () => {
+        calls.push('host.run')
+        return 0
+      },
+      runCompanionJobHost: async () => { throw new Error('job host must not run') },
+    }
+  })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+    const pending = runCompanionClientSession(options)
+    await disposeGate
+    let settled = false
+    pending.then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(9_999)
+    assert.equal(settled, false, 'teardown must remain live before the deadline')
+    await vi.advanceTimersByTimeAsync(1)
+    await assert.rejects(pending, error =>
+      isCompanionTeardownTimeout(error)
+      && error instanceof Error
+      && error.message === 'companion client: teardown deadline exceeded')
+    assert.equal(calls.filter(call => call === 'transport.dispose').length, 1)
+    assert.equal(stdin.paused, 1)
+    assert.equal(stdin.listenerCount(), 0)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('the companion entry bounds a hung Context disposal at the 10s deadline and marks the timeout', async (t) => {
+  const f = fixture(t)
+  const instanceId = randomUUID()
+  writeLiveRecord(f, instanceId)
+  mocked.authIdentity = record => record
+  const calls: string[] = []
+  let disposeCalls = 0
+  let disposeStarted!: () => void
+  const disposeGate = new Promise<void>(resolve => { disposeStarted = resolve })
+  const hostModules = hostModulesSpy(f, calls, {
+    disposeContext: async () => {
+      disposeCalls += 1
+      disposeStarted()
+      await new Promise<never>(() => {})
+    },
+  })
+  const payload = payloadFor(f, instanceId)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const { runCompanionLocalClientEntry } = await import('../../../src/app/remote-process/local-client-entry.ts')
+    const pending = runCompanionLocalClientEntry(payload, {
+      env: {},
+      hostModules,
+      packageRoot: f.packageRoot,
+      runCompanionSession: async () => 0,
+    })
+    await disposeGate
+    let settled = false
+    pending.then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(9_999)
+    assert.equal(settled, false, 'Context disposal must remain live before the deadline')
+    await vi.advanceTimersByTimeAsync(1)
+    await assert.rejects(pending, error =>
+      isCompanionTeardownTimeout(error) && error instanceof Error
+      && error.message === 'companion client: teardown deadline exceeded')
+    assert.equal(disposeCalls, 1)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('a session teardown timeout skips an already-hung Context disposal and reaches the force-exit callback', async (t) => {
+  const f = fixture(t)
+  const instanceId = randomUUID()
+  writeLiveRecord(f, instanceId)
+  mocked.authIdentity = record => record
+  const calls: string[] = []
+  let disposeCalls = 0
+  const hostModules = hostModulesSpy(f, calls, {
+    disposeContext: async () => {
+      disposeCalls += 1
+      await new Promise<never>(() => {})
+    },
+  })
+  const payload = payloadFor(f, instanceId)
+  const timeout = companionTeardownTimeout('companion client: teardown deadline exceeded\nsecond line')
+  const { runCompanionLocalClientEntry, runCompanionClientLaunch } = await import('../../../src/app/remote-process/local-client-entry.ts')
+  await assert.rejects(
+    () => runCompanionLocalClientEntry(payload, {
+      env: {},
+      hostModules,
+      packageRoot: f.packageRoot,
+      runCompanionSession: async () => { throw timeout },
+    }),
+    error => error === timeout && isCompanionTeardownTimeout(error),
+  )
+  assert.equal(disposeCalls, 0, 'the entry must not await the Context fiber already known to be stuck')
+
+  let stderr = ''
+  let forceExitCalls = 0
+  const { encodeCompanionLaunchPayload } = await import('../../../src/app/companion/launch-payload.ts')
+  const code = await runCompanionClientLaunch(encodeCompanionLaunchPayload(payload), {
+    env: {},
+    stderr: { write: (text: string) => { stderr += text } },
+    deps: {
+      hostModules,
+      packageRoot: f.packageRoot,
+      runCompanionSession: async () => { throw timeout },
+    },
+    onTeardownTimeout: () => { forceExitCalls += 1 },
+  })
+  assert.equal(code, 1)
+  assert.equal(forceExitCalls, 1)
+  assert.equal(stderr.split('\n').filter(Boolean).length, 1)
+  assert.match(stderr, /^companion client failed: companion client: teardown deadline exceeded second line\n$/u)
+  assert.equal(disposeCalls, 0)
 })
 
 test('companion-client-entry stays free of client-runtime and interaction-delivery imports', () => {
