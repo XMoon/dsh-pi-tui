@@ -32,6 +32,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 
@@ -40,6 +41,24 @@ import type { CommandDefinition, CommandInvocation, CommandResult } from '@deeps
 export interface ClientCommandExecution {
   readonly commandId: string
   readonly result: CommandResult
+  /** Whether this exact execution already emitted an error notice itself. */
+  readonly errorNotified?: boolean
+}
+
+interface ClientCommandNoticeReceipt {
+  errorNotified: boolean
+}
+
+const activeClientCommandNotice = new AsyncLocalStorage<ClientCommandNoticeReceipt>()
+
+/**
+ * Attribute one error notice to the currently running Client command
+ * execution, if any. Background work outside that execution has no receipt
+ * and is therefore never mistaken for the command's own notification.
+ */
+export function recordClientCommandErrorNotice(): void {
+  const receipt = activeClientCommandNotice.getStore()
+  if (receipt !== undefined) receipt.errorNotified = true
 }
 
 /** The definition shape a Client-owned command registers. */
@@ -122,8 +141,12 @@ export function createClientCommandRegistry(parse: (line: string) => { name: str
         attachments: [],
         signal,
       }
-      const result = await definition.handler(invocation as unknown as CommandInvocation)
-      return { commandId, result }
+      const receipt: ClientCommandNoticeReceipt = { errorNotified: false }
+      const result = await activeClientCommandNotice.run(
+        receipt,
+        () => definition.handler(invocation as unknown as CommandInvocation),
+      )
+      return { commandId, result, errorNotified: receipt.errorNotified }
     },
   }
 }

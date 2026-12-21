@@ -56,17 +56,6 @@ export interface SubmissionComposerPort {
   readonly draftWriteAccepted?: () => boolean
   /** One transient user-facing notice (`TuiApp.notify`). */
   notify(message: string, kind?: 'info' | 'error'): void
-  /**
-   * Monotonic error-notice cursor captured before a card-less Client command
-   * runs so `SubmissionController` can tell whether the handler already
-   * emitted the same error notice itself (zero missed errors, zero duplicates).
-   */
-  errorNoticeCursor?(): number
-  /**
-   * Whether an `'error'` notice with exact `text` was emitted after `cursor`
-   * on this mounted surface's notice sink.
-   */
-  hasErrorNoticeSince?(cursor: number, text: string): boolean
   /** Show/clear the local submit-ack row (`TuiApp.setSubmitPending`). */
   setSubmitPending(detail: SubmitPendingDetail | undefined): void
   /**

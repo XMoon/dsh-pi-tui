@@ -30,6 +30,7 @@ import { createSessionPresentation } from './surface/session-presentation.ts'
 import { createStatusRuntime, type StatusRuntime } from './surface/status-runtime.ts'
 import {
   createSideSurfaceController,
+  mapSideCommandResult,
   type SideOperationResult,
   type SideSurfaceController,
 } from './surface/side-surface-runtime.ts'
@@ -2370,15 +2371,11 @@ export function applyRunnerWithRuntime(
     // without a creation-order cycle (the status runtime is constructed
     // after this block).
     let statusRuntimeRef: StatusRuntime | undefined
-    const sideCommandResult = (result: SideOperationResult): import('@deepseek-ai/dsh-commands').CommandResult => {
-      if (result.kind === 'error') {
-        return { kind: 'error', text: result.text ?? 'Side conversation failed.' }
-      }
-      if (!companionMode && result.kind === 'info' && result.text !== undefined && result.text !== '') {
-        surface.display.notify(result.text, 'info')
-      }
-      return { kind: 'success', ...(result.text === undefined || result.text === '' ? {} : { text: result.text }) }
-    }
+    const sideCommandResult = (result: SideOperationResult): import('@deepseek-ai/dsh-commands').CommandResult =>
+      mapSideCommandResult(
+        result,
+        companionMode ? undefined : text => { surface.display.notify(text, 'info') },
+      )
     const sessionPolicyObservation = createSessionPolicyObservation({
       read: (sessionId, signal) => backend.sessionPolicy.read(sessionId, signal),
       generation: (): object | undefined =>

@@ -23,7 +23,7 @@ import type { RegisterTuiCommand } from '../../src/commands.ts'
 import { createSideCommands, LOCKED_SIDE_SCOPE_MESSAGE } from '../../src/tui/commands/side.ts'
 import { registerActionCardsCommand } from '../../src/tui/commands/action-cards.ts'
 import { registerScheduleCommand } from '../../src/tui/commands/schedule.ts'
-import { SIDE_PLUGIN_INSTALL_MESSAGE } from '../../src/app/surface/side-surface-runtime.ts'
+import { mapSideCommandResult, SIDE_PLUGIN_INSTALL_MESSAGE } from '../../src/app/surface/side-surface-runtime.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { ScriptedTern, openSession } from '../support/tern-tsp-live-mount-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
@@ -59,8 +59,10 @@ class MinimalComposer implements SubmissionComposerPort {
   setSubmitPending(): void {}
 }
 
-function mountTuiApp(): TuiApp {
-  const app = new TuiApp(new VirtualTerminal(100, 24), { onSubmit: () => {}, onExit: () => {} })
+function mountTuiApp(options: { readonly notifyDurationMs?: number } = {}): TuiApp {
+  const app = new TuiApp(new VirtualTerminal(100, 24), { onSubmit: () => {}, onExit: () => {} }, {
+    ...(options.notifyDurationMs === undefined ? {} : { notifyDurationMs: options.notifyDurationMs }),
+  })
   app.start()
   startedApps.add(app)
   return app
@@ -244,7 +246,7 @@ test('a self-notified exact error is delivered once and a later command still fa
   harness.restore()
 })
 
-test('background concurrent errors do not mask a different card-less command error', async () => {
+test('background concurrent errors with the same text do not mask a card-less command error', async () => {
   const app = mountTuiApp()
   const harness = createHarness(app)
   const entered = deferred<void>()
@@ -259,13 +261,41 @@ test('background concurrent errors do not mask a different card-less command err
   })
   harness.controller.submit('/async-fail')
   await entered.promise
-  harness.composer.notify('background failure', 'error')
-  release.resolve({ kind: 'error', text: 'command failure' })
+  harness.composer.notify('shared failure', 'error')
+  release.resolve({ kind: 'error', text: 'shared failure' })
   await waitUntil('both error notices', () => harness.notices.length === 2)
   assert.deepEqual(harness.notices, [
-    { text: 'background failure', kind: 'error' },
-    { text: 'command failure', kind: 'error' },
+    { text: 'shared failure', kind: 'error' },
+    { text: 'shared failure', kind: 'error' },
   ])
+  harness.restore()
+})
+
+test('a self-notified command stays deduplicated after overwrite, flood and auto-clear', async () => {
+  const app = mountTuiApp({ notifyDurationMs: 1 })
+  const harness = createHarness(app)
+  const entered = deferred<void>()
+  const release = deferred<CommandResult>()
+  harness.registry.register({
+    name: 'self-flood',
+    description: 'Self-notify and flood',
+    handler: async () => {
+      const result: CommandResult = { kind: 'error', text: 'original refusal' }
+      harness.composer.notify(result.text, 'error')
+      for (let index = 0; index < 20; index += 1) {
+        harness.composer.notify(`flood notice ${index}`, 'error')
+      }
+      entered.resolve()
+      return await release.promise
+    },
+  })
+  harness.controller.submit('/self-flood')
+  await entered.promise
+  await waitUntil('the transient notice auto-clear', () => app.notifyTextForTest() === '')
+  release.resolve({ kind: 'error', text: 'original refusal' })
+  await settleWorks(harness)
+  assert.equal(harness.notices.filter(notice => notice.text === 'original refusal').length, 1)
+  assert.equal(harness.notices.length, 21)
   harness.restore()
 })
 
@@ -309,7 +339,7 @@ test('a stale session scope suppresses a late card-less command error', async ()
   harness.restore()
 })
 
-test('a minimal composer without notice cursors still receives the returned error', async () => {
+test('a minimal composer still receives the returned error without extra interface members', async () => {
   const composer = new MinimalComposer()
   const harness = createHarness(composer)
   harness.registry.register({
@@ -398,7 +428,23 @@ test('/schedule with arguments reaches its rejection through the real command re
   harness.restore()
 })
 
-test('the TSP composer port provides the same cursor deduplication contract', async () => {
+test('side info results notify once only when the composition supplies the normal-mode notifier', () => {
+  const info = { kind: 'info' as const, text: 'The main conversation is archived or unavailable — the side reply was copied to the clipboard.' }
+  const normalNotices: string[] = []
+  assert.deepEqual(mapSideCommandResult(info, text => { normalNotices.push(text) }), {
+    kind: 'success',
+    text: info.text,
+  })
+  assert.deepEqual(normalNotices, [info.text])
+
+  assert.deepEqual(mapSideCommandResult(info), { kind: 'success', text: info.text })
+  assert.deepEqual(mapSideCommandResult({ kind: 'error' }), {
+    kind: 'error',
+    text: 'Side conversation failed.',
+  })
+})
+
+test('the TSP composer port provides the same fail-loud and execution-scoped dedup contract', async () => {
   const tern = new ScriptedTern()
   const session = await openSession(tern)
   const renderer = mountTspRenderer(session, {
@@ -419,17 +465,38 @@ test('the TSP composer port provides the same cursor deduplication contract', as
       handler: () => {
         const result: CommandResult = { kind: 'error', text: 'tsp reported' }
         renderer.composer.notify(result.text, 'error')
+        for (let index = 0; index < 20; index += 1) {
+          renderer.composer.notify(`tsp flood notice ${index}`, 'error')
+        }
         return result
+      },
+    })
+    const entered = deferred<void>()
+    const release = deferred<CommandResult>()
+    harness.registry.register({
+      name: 'tsp-async-fail',
+      description: 'TSP async failure',
+      handler: async () => {
+        entered.resolve()
+        return await release.promise
       },
     })
     harness.controller.submit('/tsp-probe-fail')
     await waitUntil('the TSP probe failure', () => harness.notices.length === 1)
     harness.controller.submit('/tsp-self-notify')
-    await waitUntil('the TSP self-notify failure', () => harness.notices.length === 2)
+    await waitUntil('the TSP self-notify and floods', () => harness.notices.length === 22)
     await settleWorks(harness)
-    assert.deepEqual(harness.notices, [
-      { text: 'tsp failure', kind: 'error' },
-      { text: 'tsp reported', kind: 'error' },
+    assert.equal(harness.notices.filter(notice => notice.text === 'tsp reported').length, 1)
+    assert.equal(harness.notices[0]?.text, 'tsp failure')
+
+    harness.controller.submit('/tsp-async-fail')
+    await entered.promise
+    renderer.composer.notify('shared TSP failure', 'error')
+    release.resolve({ kind: 'error', text: 'shared TSP failure' })
+    await waitUntil('both shared TSP notices', () => harness.notices.length === 24)
+    assert.deepEqual(harness.notices.slice(-2), [
+      { text: 'shared TSP failure', kind: 'error' },
+      { text: 'shared TSP failure', kind: 'error' },
     ])
     harness.restore()
   } finally {

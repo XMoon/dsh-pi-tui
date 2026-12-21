@@ -1491,22 +1491,17 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 // Card-less Client commands append no `command/run` transcript
                 // card, so every non-empty `CommandResult.error` must reach the
                 // mounted surface's notice sink by default (fail-loud). Handlers
-                // that already emitted the exact error text via
-                // `notify(..., 'error')` during this execution are deduplicated
-                // against the sink's own monotonic cursor rather than a fragile
-                // command-name allowlist.
-                const errorCursor = deps.app().errorNoticeCursor?.()
+                // that already emitted an error notice during THIS execution
+                // are deduplicated by the registry's execution-scoped receipt,
+                // never by notice text or a command-name allowlist.
                 return deps.command.clientCommands.execute({ line: commandLine, signal: commandSignal }).then((execution) => {
                   if (execution !== undefined
                     && execution.result.kind === 'error'
                     && execution.result.text !== ''
+                    && execution.errorNotified !== true
                     && !deps.isCleanedUp()
                     && scopeIsCurrent(scope)) {
-                    const alreadyNotified = errorCursor !== undefined
-                      && deps.app().hasErrorNoticeSince?.(errorCursor, execution.result.text) === true
-                    if (!alreadyNotified) {
-                      deps.app().notify(execution.result.text, 'error')
-                    }
+                    deps.app().notify(execution.result.text, 'error')
                   }
                   return execution === undefined
                     ? { kind: 'committed', matched: false } as const

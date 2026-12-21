@@ -208,6 +208,7 @@ import type {
   SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
 import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
+import { recordClientCommandErrorNotice } from './app/command/client-command-registry.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
@@ -4820,12 +4821,6 @@ export class TuiApp {
   /** Styling of the current notify line: info (default) is dim with a ℹ,
    * errors are red with a ✗. */
   private notifyKind: 'error' | 'info' = 'info'
-  /** Monotonic error-notice sequence for card-less command error deduplication. */
-  private errorNoticeSeq = 0
-  /** Bounded recent error notices; text equality only correlates this window. */
-  private readonly recentErrorNotices: Array<{ readonly seq: number; readonly text: string }> = []
-  /** How many recent error notices are retained for command settlement dedup. */
-  private static readonly ERROR_NOTICE_HISTORY_LIMIT = 16
   /** The pending auto-clear for {@link notifyText}, while one is armed. */
   private notifyTimer: NodeJS.Timeout | undefined
   /** How long a notify line stays before it auto-clears, in ms. */
@@ -19237,11 +19232,7 @@ export class TuiApp {
     // arm a new auto-clear timer (or repaint) after `dispose()` retired the
     // one it owned. Old-generation callbacks are benign no-ops.
     if (this.disposed) return
-    if (kind === 'error') {
-      this.errorNoticeSeq += 1
-      this.recentErrorNotices.push({ seq: this.errorNoticeSeq, text })
-      if (this.recentErrorNotices.length > TuiApp.ERROR_NOTICE_HISTORY_LIMIT) this.recentErrorNotices.shift()
-    }
+    if (kind === 'error') recordClientCommandErrorNotice()
     this.notifyText = text
     this.notifyKind = kind
     if (this.notifyTimer !== undefined) clearTimeout(this.notifyTimer)
@@ -19251,16 +19242,6 @@ export class TuiApp {
       this.rebuildMessages()
     }, this.notifyDurationMs)
     this.rebuildMessages()
-  }
-
-  /** Cursor captured before a card-less Client command runs. */
-  errorNoticeCursor(): number {
-    return this.errorNoticeSeq
-  }
-
-  /** Whether an exact error notice was emitted after the captured cursor. */
-  hasErrorNoticeSince(cursor: number, text: string): boolean {
-    return this.recentErrorNotices.some(entry => entry.seq > cursor && entry.text === text)
   }
 
   /** Clear the transient notify line and its pending auto-clear timer.

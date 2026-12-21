@@ -18,6 +18,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import type { AssistantLiveInput } from '../../runtime/assistant-stream-port.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -64,6 +65,21 @@ export interface ActiveSideRef {
 export interface SideOperationResult {
   readonly kind: 'success' | 'info' | 'error' | 'cancelled'
   readonly text?: string
+}
+
+/** Map one Side operation outcome onto the command result vocabulary, with
+ *  normal-mode info notices explicitly owned at the composition boundary. */
+export function mapSideCommandResult(
+  result: SideOperationResult,
+  notifyInfo?: (text: string) => void,
+): CommandResult {
+  if (result.kind === 'error') {
+    return { kind: 'error', text: result.text ?? 'Side conversation failed.' }
+  }
+  if (result.kind === 'info' && result.text !== undefined && result.text !== '') {
+    notifyInfo?.(result.text)
+  }
+  return { kind: 'success', ...(result.text === undefined || result.text === '' ? {} : { text: result.text }) }
 }
 
 /** One side snapshot read from the retained Remote view. */
