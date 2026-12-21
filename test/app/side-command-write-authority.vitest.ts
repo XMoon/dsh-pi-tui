@@ -56,6 +56,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
   const renames: Array<{ sessionId: string; title: string }> = []
   const copied: string[] = []
   const tasksOpened: string[] = []
+  const terminalsOpened: number[] = []
   let deliveredSnapshot: unknown
   const mainAuthority: SessionScopeAuthority = {
     capture: () => mainScope,
@@ -102,6 +103,10 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     diag,
     signal: new AbortController().signal,
     app: () => app,
+    openTerminalsHub: () => {
+      terminalsOpened.push(1)
+      return { kind: 'success' as const }
+    },
     notify: () => {},
     liveAgent: () => undefined,
     sessionScope: mainAuthority,
@@ -328,6 +333,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     renames,
     copied,
     tasksOpened,
+    terminalsOpened,
     setDeliveredSnapshot: (snapshot: unknown) => { deliveredSnapshot = snapshot },
     setSideActive: (active: boolean) => { sideActive = active },
     switchSide: (sideSessionId: string | undefined) => {
@@ -544,19 +550,21 @@ test('/tasks stays a Side-local overlay opener and never writes Main', async () 
 test('Side /deliverables and /terminals stay read/overlay routes and write no session', async () => {
   const h = composeSideSurface()
   const delivered: unknown[] = []
-  const terminals: unknown[] = []
   h.setDeliveredSnapshot({ turns: [{ id: 't1' }] })
   ;(h.app as unknown as { openDeliveredFiles: (snapshot: unknown) => void }).openDeliveredFiles = snapshot => {
     delivered.push(snapshot)
   }
-  ;(h.app as unknown as { openTerminalsOverlay: (options: unknown) => { kind: 'success' } }).openTerminalsOverlay = options => {
-    terminals.push(options)
-    return { kind: 'success' }
-  }
   assert.equal((await handler(h.runner, 'deliverables')({ rawInput: '' })).kind, 'success')
   assert.equal(delivered.length, 1)
+  const openedBefore = h.terminalsOpened.length
   assert.equal((await handler(h.runner, 'terminals')({ rawInput: '' })).kind, 'success')
-  assert.equal((terminals[0] as { sessionId?: string }).sessionId, 'main-1')
+  assert.equal((await handler(h.runner, 'term')({ rawInput: '' })).kind, 'success')
+  assert.equal(h.terminalsOpened.length, openedBefore + 2, '/terminals and /term both reach openTerminalsHub')
+  assert.deepEqual(await handler(h.runner, 'term')({ rawInput: ' now' }), {
+    kind: 'error',
+    text: '/terminals does not take arguments.',
+  })
+  assert.equal(h.terminalsOpened.length, openedBefore + 2, 'argument refusal never opens the Hub')
   assert.deepEqual(h.mainWriterScopes, [])
   assert.deepEqual(h.sideWriterScopes, [])
 })

@@ -41,6 +41,7 @@ import type { AdvancedInteractiveComponent } from '../../src/extension/advanced-
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
 import type { SessionSubject } from '../../src/app/session/subject.ts'
 import type { JobObservedSnapshot, JobObservationPort, JobStopOutcome } from '../../src/runtime/job-observation-port.ts'
+import type { TerminalPort } from '../../src/runtime/terminal-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { createSurfaceRuntime, type SurfaceMountDeps, type SurfaceRendererMount } from '../../src/app/surface/runtime.ts'
 import { createPluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/workspace.ts'
@@ -1053,6 +1054,97 @@ test('a throwing Hub cleanup cannot truncate the TaskRuntime reset or disposal',
     } finally {
       SessionHubOverlay.prototype.dispose = originalPanelDispose
     }
+  } finally {
+    restoreTerminal()
+    surface.dispose()
+  }
+})
+
+test('surface.openSessionHub terminals aborts TerminalPort.watch on resetSession and disposal', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const restoreTerminal = installVirtualProcessTerminal(vt)
+  const surface = mountImageLifecycleSurface()
+  const app = surface.app
+  startedApps.add(app)
+  const signals: AbortSignal[] = []
+  let watchClosed = 0
+  const terminal: TerminalPort = {
+    watch(_sessionId: string, signal: AbortSignal) {
+      signals.push(signal)
+      return {
+        [Symbol.asyncIterator]: async function* () {
+          try {
+            while (!signal.aborted) {
+              yield []
+              await new Promise<void>((resolve) => {
+                if (signal.aborted) {
+                  resolve()
+                  return
+                }
+                const wake = (): void => {
+                  signal.removeEventListener('abort', wake)
+                  resolve()
+                }
+                signal.addEventListener('abort', wake, { once: true })
+              })
+            }
+          } finally {
+            watchClosed += 1
+          }
+        },
+      }
+    },
+    environment: async () => { throw new Error('unused') },
+    shells: async () => [],
+    list: async () => [],
+    create: async () => { throw new Error('unused') },
+    attach: () => { throw new Error('unused') },
+    handBack: async () => 'returned',
+    close: async () => {},
+    dispose: () => {},
+  }
+  const subject = {} as SessionSubject
+  surface.attachSessionHub({
+    sidechat: {
+      available: () => true,
+      readSideConversations: () => ({ availability: 'ready', items: [] }),
+      subscribeSideConversations: () => () => {},
+      refreshProjections: async () => {},
+      fork: async () => { throw new Error('unused') },
+      waitUntilListed: async () => 'listed',
+      archiveUnused: async () => {},
+      dispose: () => {},
+    } as never,
+    sideSurface: () => undefined,
+    sessionArchiveAction: { renameAvailable: false } as never,
+    workspaceArchive: { snapshot: () => ({ state: 'ready', revision: 0 }) } as never,
+    jobObservation: { open: () => () => {}, stop: async () => ({ kind: 'requested' }) } as never,
+    ownership: {
+      currentSessionId: () => 'sess-main',
+      captureSubject: () => subject,
+      isSubjectCurrent: (candidate: SessionSubject) => candidate === subject,
+    } as never,
+    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    terminal,
+    canSplitRight: () => false,
+    attachTerminal: async () => ({ kind: 'pane', result: { kind: 'deduped-in-flight' } }),
+  })
+  try {
+    assert.deepEqual(surface.openSessionHub('terminals'), { kind: 'success' })
+    await vi.waitFor(() => assert.equal(signals.length, 1))
+    assert.equal(app.overlayGraphState().handles, 1)
+    assert.equal(signals[0]!.aborted, false)
+    surface.resetTasks()
+    assert.equal(signals[0]!.aborted, true, 'resetSession aborts the terminal watch stream')
+    await vi.waitFor(() => assert.equal(app.overlayGraphState().handles, 0))
+    await vi.waitFor(() => assert.equal(watchClosed, 1))
+
+    assert.deepEqual(surface.openSessionHub('terminals'), { kind: 'success' })
+    await vi.waitFor(() => assert.equal(signals.length, 2))
+    assert.equal(signals[1]!.aborted, false)
+    surface.dispose()
+    assert.equal(signals[1]!.aborted, true, 'surface disposal aborts the terminal watch stream')
+    await vi.waitFor(() => assert.equal(watchClosed, 2))
   } finally {
     restoreTerminal()
     surface.dispose()

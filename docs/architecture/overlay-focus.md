@@ -36,7 +36,7 @@ Verify whenever touching overlays, focus, fullscreen mode, or workspace leases:
 - [ ] Reentrant `open`/`close`/`replace` inside callbacks leaves the newest logical intent in charge and physical focus aligned with `focusedSeat`.
 - [ ] Stale `focusRevision` release cannot steal focus from a newly opened overlay or composer.
 - [ ] Blocking modal absorbs all non-permitted keys (`Enter`, `Esc`, arrows, typing) with zero leak to composer/transcript.
-- [ ] Closing any overlay or workspace lease restores focus cleanly to the composer (or underlying paused owner, e.g. Job Workspace → Session Hub) with no dead keyboard state.
+- [ ] Closing any overlay or workspace lease restores focus cleanly to the composer (or underlying paused owner, e.g. Job Workspace → Session Hub) with no dead keyboard state; the Session Hub's Work / Side / Terminals / Team tabs share that single lease.
 - [ ] **Fullscreen pointer-journey coverage gate**: Fullscreen mouse press/drag/release/click/wheel paths validate live painted geometry and reject shifted targets after repaint or resize.
 - [ ] `Alt+W` peek/navigation does not submit, cancel, or lose pending modal answers.
 - [ ] Switching sessions or disposing the surface tears down active optional tenants and invalidates pending captures.
@@ -55,6 +55,8 @@ Verify whenever touching overlays, focus, fullscreen mode, or workspace leases:
   3. **Image Viewer**
   4. **Session Workspace**
   5. **Schedule Workspace**
+
+Terminals is a Session Hub tab inside that single lease (never an independent `TerminalsOverlay`); a fullscreen Attach releases the Hub lease before entering `runExclusiveTerminal`.
 
 ## 10. Optional Seat Tenants (§11)
 

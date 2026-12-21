@@ -4,6 +4,14 @@
 
 import assert from 'node:assert/strict'
 import { afterEach, test, vi } from 'vitest'
+import type {
+  TerminalCreateRequest,
+  TerminalEnvironment,
+  TerminalHandBackOutcome,
+  TerminalShell,
+  WebTerminalId,
+  WebTerminalInfo,
+} from '@deepseek-ai/dsh-api-terminal-controller/types'
 import { TuiApp, type OwnedRunner } from '../../../src/tui-app.ts'
 import { VirtualTerminal } from '../../support/virtual-terminal.ts'
 import { waitForFrame } from '../../support/frame-wait.ts'
@@ -14,6 +22,7 @@ import { pituiTaskCenterPresentation } from '../../../src/app/surface/task-prese
 import { pituiSessionHubPresentation } from '../../../src/app/surface/session-hub-presentation-pitui.ts'
 import {
   createSessionHubCoordinator,
+  type SessionHubCoordinatorDeps,
   type SessionHubCoordinator,
   type SessionHubSideSurface,
   type SessionHubOwnership,
@@ -40,9 +49,165 @@ import type { TaskSubagentEntry } from '../../../src/runtime/task-read-port.ts'
 import type { TaskBrowserJobInput } from '../../../src/domain/task/browser.ts'
 import { ALREADY_IN_SIDE_MESSAGE, SIDE_PLUGIN_INSTALL_MESSAGE } from '../../../src/app/surface/side-surface-runtime.ts'
 import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../../src/app/surface/session-hub-presentation-port.ts'
+import type {
+  SessionHubOpenOptions,
+  SessionHubTerminalAttachOutcome,
+} from '../../../src/app/surface/session-hub-presentation-port.ts'
 import type { TaskPanelItem } from '../../../src/app/surface/task-presentation.ts'
+import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
+import { TERMINAL_OPEN_FULLSCREEN_LABEL } from '../../../src/tui/keybindings/hints.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+
+const TERM_ID = 'term-1' as WebTerminalId
+const AGENT_ID = 'term-agent' as WebTerminalId
+
+function terminalInfo(overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo {
+  return {
+    id: TERM_ID,
+    title: 'Build',
+    shell: { path: '/bin/sh', args: [], name: 'sh' },
+    cwd: '/workspace',
+    cols: 80,
+    rows: 24,
+    state: 'running',
+    exitCode: null,
+    origin: 'user',
+    control: 'user',
+    ...overrides,
+  }
+}
+
+class TestTerminalPort implements TerminalPort {
+  terminals: WebTerminalInfo[] = []
+  availableShells: readonly TerminalShell[] = [{ path: '/bin/zsh', args: [], name: 'zsh' }]
+  watchCalls = 0
+  watchSessionIds: string[] = []
+  watchSignals: AbortSignal[] = []
+  watchClosed = 0
+  watchFailure: Error | undefined
+  environmentCalls = 0
+  shellsCalls = 0
+  maxCols = 120
+  maxRows = 40
+  createCalls: TerminalCreateRequest[] = []
+  createFailure: Error | undefined
+  createWait: Promise<void> | undefined
+  handBackCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId; readonly confirmed: boolean }> = []
+  handBackOutcomes: TerminalHandBackOutcome[] = ['returned']
+  handBackFailure: Error | undefined
+  handBackWait: Promise<void> | undefined
+  closeCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId }> = []
+  closeFailure: Error | undefined
+  closeWait: Promise<void> | undefined
+  private watchVersion = 0
+  private readonly watchWaiters = new Set<() => void>()
+
+  async environment(): Promise<TerminalEnvironment> {
+    this.environmentCalls += 1
+    return {
+      cwd: '/workspace',
+      maxInputBytes: 4096,
+      maxBufferedBytes: 8192,
+      maxCols: this.maxCols,
+      maxRows: this.maxRows,
+      scrollback: 1000,
+    }
+  }
+
+  async shells(): Promise<readonly TerminalShell[]> {
+    this.shellsCalls += 1
+    return this.availableShells
+  }
+
+  async list(): Promise<readonly WebTerminalInfo[]> {
+    return this.terminals
+  }
+
+  async create(_sessionId: string, request: TerminalCreateRequest): Promise<WebTerminalInfo> {
+    this.createCalls.push(request)
+    if (this.createWait !== undefined) await this.createWait
+    if (this.createFailure !== undefined) throw this.createFailure
+    const created: WebTerminalInfo = {
+      id: request.id,
+      title: `New terminal ${this.createCalls.length}`,
+      shell: { path: request.shellPath ?? '/bin/sh', args: [], name: 'shell' },
+      cwd: '/workspace',
+      cols: request.cols,
+      rows: request.rows,
+      state: 'running',
+      exitCode: null,
+      origin: 'user',
+      control: 'user',
+    }
+    this.publish([...this.terminals, created])
+    return created
+  }
+
+  watch(sessionId: string, signal: AbortSignal): AsyncIterable<readonly WebTerminalInfo[]> {
+    this.watchCalls += 1
+    this.watchSessionIds.push(sessionId)
+    this.watchSignals.push(signal)
+    const port = this
+    return {
+      [Symbol.asyncIterator]: async function* () {
+        try {
+          let version = port.watchVersion
+          while (!signal.aborted) {
+            if (port.watchFailure !== undefined) throw port.watchFailure
+            yield port.terminals
+            await port.waitForWatchChange(version, signal)
+            version = port.watchVersion
+          }
+        } finally {
+          port.watchClosed += 1
+        }
+      },
+    }
+  }
+
+  publish(terminals: WebTerminalInfo[]): void {
+    this.terminals = terminals
+    this.watchVersion += 1
+    for (const wake of [...this.watchWaiters]) wake()
+  }
+
+  attach(): never {
+    throw new Error('attach is supplied through the Session Hub attach callback')
+  }
+
+  async handBack(
+    sessionId: string,
+    terminalId: WebTerminalId,
+    confirmed: boolean,
+  ): Promise<TerminalHandBackOutcome> {
+    this.handBackCalls.push({ sessionId, terminalId, confirmed })
+    if (this.handBackWait !== undefined) await this.handBackWait
+    if (this.handBackFailure !== undefined) throw this.handBackFailure
+    return this.handBackOutcomes.shift() ?? 'returned'
+  }
+
+  async close(sessionId: string, terminalId: WebTerminalId): Promise<void> {
+    this.closeCalls.push({ sessionId, terminalId })
+    if (this.closeWait !== undefined) await this.closeWait
+    if (this.closeFailure !== undefined) throw this.closeFailure
+  }
+
+  dispose(): void {}
+
+  private waitForWatchChange(version: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.watchVersion !== version) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const wake = (): void => {
+        this.watchWaiters.delete(wake)
+        signal.removeEventListener('abort', wake)
+        resolve()
+      }
+      this.watchWaiters.add(wake)
+      signal.addEventListener('abort', wake, { once: true })
+    })
+  }
+}
 
 class FakeSidechat implements SidechatPort {
   availableFlag = true
@@ -98,6 +263,10 @@ interface HarnessOptions {
   readonly copy?: (text: string) => Promise<boolean>
   readonly holdingRename?: { promise: Promise<SelectedSessionTitleOutcome>; signal?: AbortSignal }
   readonly onArchiveMutation?: (sessionId: string, stop?: boolean) => void
+  readonly terminal?: TestTerminalPort
+  readonly attachTerminal?: SessionHubCoordinatorDeps['attachTerminal']
+  readonly canSplitRight?: () => boolean
+  readonly failWorkAttach?: boolean
 }
 
 interface Harness {
@@ -121,6 +290,8 @@ interface Harness {
   readonly revision: { value: number }
   readonly setRenameOutcome: (outcome: SelectedSessionTitleOutcome) => void
   readonly setRenameHold: (hold: { promise: Promise<SelectedSessionTitleOutcome>; signal?: AbortSignal } | undefined) => void
+  readonly invalidateSubject: () => void
+  readonly terminal: TestTerminalPort | undefined
   readonly disposeAll: () => void
 }
 
@@ -247,11 +418,19 @@ function harness(options: HarnessOptions = {}): Harness {
     currentRename: async () => ({ kind: 'unavailable', message: 'unused' }),
     diag,
   })
-  const subject = {} as SessionSubject
+  let subject = {} as SessionSubject
+  let subjectCurrent = true
+  const captureSubject = (): SessionSubject => {
+    if (!subjectCurrent) {
+      subject = {} as SessionSubject
+      subjectCurrent = true
+    }
+    return subject
+  }
   const ownership: SessionHubOwnership = {
     currentSessionId,
-    captureSubject: () => subject,
-    isSubjectCurrent: candidate => candidate === subject,
+    captureSubject,
+    isSubjectCurrent: candidate => candidate === subject && subjectCurrent,
   }
   let openTasksBrowserCalls = 0
   const jobOpened: Harness['jobOpened'] = []
@@ -282,10 +461,14 @@ function harness(options: HarnessOptions = {}): Harness {
     notify: (text, kind) => { notices.push({ text, kind }) },
     openTasksBrowser: () => {
       openTasksBrowserCalls += 1
+      if (options.failWorkAttach === true) throw new Error('work attach failed')
       tasks.openTasksBrowser('full')
     },
     sideToggleKeyHint: () => 'Alt+S',
     display: () => ({ supportsTaskCenter: options.supportTaskCenter ?? true }),
+    ...(options.terminal === undefined ? {} : { terminal: options.terminal }),
+    ...(options.canSplitRight === undefined ? {} : { canSplitRight: options.canSplitRight }),
+    ...(options.attachTerminal === undefined ? {} : { attachTerminal: options.attachTerminal }),
   })
   const jobs: TaskBrowserJobInput[] = options.jobs ?? [
     { id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2_000 },
@@ -294,7 +477,7 @@ function harness(options: HarnessOptions = {}): Harness {
   const descendants = options.descendants ?? []
   const source: TaskSurfaceSource = {
     sessionId: currentSessionId,
-    captureSubject: () => subject,
+    captureSubject: () => captureSubject(),
     subjectMatches: candidate => candidate === subject,
     enterView: async () => {},
     interruptSubagent: async () => ({ kind: 'committed' } as never),
@@ -358,6 +541,8 @@ function harness(options: HarnessOptions = {}): Harness {
     revision,
     setRenameOutcome: outcome => { renameOutcome = outcome },
     setRenameHold: hold => { renameHold = hold },
+    invalidateSubject: () => { subjectCurrent = false },
+    terminal: options.terminal,
     disposeAll: () => {
       tasks.disposeTaskBrowser()
       coordinator.dispose()
@@ -827,4 +1012,604 @@ test('resetSession and dispose release a Side-only hub once and late callbacks c
   h.coordinator.dispose()
   h.tasks.resetTasks()
   assert.equal(h.app.overlayGraphState().handles, 0)
+})
+
+const dedupedAttach: SessionHubCoordinatorDeps['attachTerminal'] = async () => ({
+  kind: 'pane',
+  result: { kind: 'deduped-in-flight' },
+})
+
+test('/terminals without a live session notifies info without mounting a Hub or creating a session', () => {
+  const port = new TestTerminalPort()
+  let attachCalls = 0
+  const h = withHarness({
+    currentSessionId: () => undefined,
+    terminal: port,
+    attachTerminal: async () => {
+      attachCalls += 1
+      return { kind: 'pane', result: { kind: 'deduped-in-flight' } }
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  assert.ok(h.notices.some(notice =>
+    notice.text === 'No active session. Start or open a session before managing terminals.'
+    && notice.kind === 'info'))
+  assert.equal(h.openSessionHubCalls(), 0)
+  assert.equal(port.watchCalls, 0)
+  assert.equal(attachCalls, 0)
+})
+
+test('openTerminals anchors its watch stream to the active Side parent session', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const activeSide = { sideSessionId: 'side-a', parentSessionId: 'main-1', viewerGeneration: 1 }
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: dedupedAttach,
+    activeSide,
+    currentSessionId: () => 'side-a',
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('Build'), 'terminals mount under side parent')
+  assert.deepEqual(port.watchSessionIds, ['main-1'])
+  assert.equal(port.watchCalls, 1)
+  assert.equal(h.openSessionHubCalls(), 1)
+})
+
+test('from /tasks Terminals watches lazily, keeps the stream across tabs and aborts once on close', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: dedupedAttach,
+    sideItems: [sideRow(0)],
+  })
+  let retired = 0
+  let abortedInRetire = false
+  const originalOpen = h.app.openSessionHub
+  h.app.openSessionHub = function (this: TuiApp, openOptions: SessionHubOpenOptions) {
+    return originalOpen.call(this, {
+      ...openOptions,
+      onRetired: (reason) => {
+        openOptions.onRetired?.(reason)
+        retired += 1
+        abortedInRetire = port.watchSignals[0]?.aborted === true
+      },
+    })
+  }
+  h.tasks.openTasksBrowser('full')
+  await waitFrame(h, frame => frame.includes('[Work (1)]'), 'work hub mounted')
+  assert.equal(port.watchCalls, 0, '/tasks never eagerly subscribes to terminals')
+  h.vt.sendInput('\t')
+  await waitFrame(h, frame => frame.includes('[Side (1)]'), 'switch to Side')
+  h.vt.sendInput('\t')
+  await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('Build'), 'Terminals lazy watch')
+  assert.equal(port.watchCalls, 1)
+  assert.equal(port.watchSessionIds[0], 'main')
+  const signal = port.watchSignals[0]!
+  h.vt.sendInput('\t')
+  await waitFrame(h, frame => frame.includes('[Team'), 'leave Terminals for Team')
+  h.vt.sendInput('\t')
+  await waitFrame(h, frame => frame.includes('[Work (1)]'), 'leave Team for Work')
+  assert.equal(port.watchCalls, 1, 'leaving Terminals reuses the subscription')
+  assert.equal(signal.aborted, false, 'the watch stream stays alive inside the lease')
+  h.vt.sendInput('\x1b')
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  assert.equal(retired, 1, 'closing the Hub fires onRetired once')
+  assert.equal(signal.aborted, true, 'closing the Hub aborts terminalAbort')
+  assert.equal(abortedInRetire, true, 'the abort runs synchronously inside releaseLease')
+  await vi.waitFor(() => assert.equal(port.watchClosed, 1))
+})
+
+test('a failed lazy Work attach from /side list falls back to Side instead of Terminals', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: dedupedAttach,
+    sideItems: [sideRow(0)],
+    failWorkAttach: true,
+  })
+  assert.deepEqual(h.coordinator.openSideList(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Side (1)]') && frame.includes('Display 0'), 'Side hub mounted')
+  h.vt.sendInput('\x1b[Z')
+  await vi.waitFor(() => assert.equal(h.openTasksBrowserCalls(), 1))
+  await h.vt.waitForRender()
+  const view = h.vt.getViewport().join('\n')
+  assert.ok(view.includes('[Side (1)]'), `Side remains the active tab:\n${view}`)
+  assert.equal(view.includes('[Terminals'), false, 'the fallback never jumps to Terminals')
+  assert.equal(view.includes('[Work'), false)
+  assert.equal(port.watchCalls, 0)
+})
+
+test('openTerminals replaces a single-tab Work hub with a Terminals hub', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: dedupedAttach,
+    descendants: [{
+      kind: 'child',
+      id: 'child-1',
+      label: 'reviewer',
+      mode: 'continuable',
+      activity: 'running',
+      hasChildren: false,
+      parentId: '',
+      depth: 1,
+    }],
+  })
+  h.tasks.handleWorkflowAction({ kind: 'open-run-agents', runId: 'r1', name: 'wf', childIds: ['child-1'] })
+  await waitFrame(h, frame => frame.includes('Workflow · wf · 1 agent'), 'workflow single-tab hub mounted')
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('Build'), 'terminals replaces the single-tab hub')
+  assert.equal(h.app.overlayGraphState().handles, 1)
+  assert.equal(port.watchCalls, 1)
+})
+
+test('openTerminals remounts under a different parent session', async () => {
+  let current = 'main'
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({
+    currentSessionId: () => current,
+    terminal: port,
+    attachTerminal: dedupedAttach,
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'first parent terminals')
+  assert.deepEqual(port.watchSessionIds, ['main'])
+  const firstSignal = port.watchSignals[0]!
+  current = 'main-2'
+  port.publish([terminalInfo({ id: 'term-2' as WebTerminalId, title: 'Other' })])
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Other'), 'second parent terminals')
+  assert.equal(port.watchCalls, 2)
+  assert.deepEqual(port.watchSessionIds, ['main', 'main-2'])
+  assert.equal(firstSignal.aborted, true)
+  assert.equal(h.app.overlayGraphState().handles, 1)
+})
+
+test('openTerminals remounts when the existing parent subject is stale', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminals mounted')
+  assert.equal(port.watchCalls, 1)
+  const firstSignal = port.watchSignals[0]!
+  h.invalidateSubject()
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await vi.waitFor(() => assert.equal(port.watchCalls, 2))
+  assert.equal(firstSignal.aborted, true)
+  assert.equal(port.watchSignals[1]!.aborted, false)
+  assert.equal(h.app.overlayGraphState().handles, 1)
+})
+
+test('watch failures render inline while write failures notify without overwriting the failure or locking busy', async () => {
+  const port = new TestTerminalPort()
+  port.watchFailure = new Error('watch boom')
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Terminal list unavailable: watch boom'), 'inline watch failure')
+  assert.equal(h.notices.some(notice => notice.text.includes('Terminal list unavailable')), false)
+  port.createFailure = new Error('create boom')
+  h.vt.sendInput('n')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'terminals create failed: create boom' && notice.kind === 'error')))
+  await h.vt.waitForRender()
+  assert.ok(h.vt.getViewport().join('\n').includes('Terminal list unavailable: watch boom'),
+    'a write failure never overwrites the watch failure')
+  port.createFailure = undefined
+  h.vt.sendInput('n')
+  await vi.waitFor(() => assert.equal(port.createCalls.length, 2))
+})
+
+test('close failures notify and unlock busy through result, error and cancellation paths', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo()]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('x close'), 'terminal row mounted')
+  port.closeFailure = new Error('close boom')
+  h.vt.sendInput('x')
+  await waitFrame(h, frame => frame.includes('Close "Build"?'), 'close confirmation')
+  h.vt.sendInput('y')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'terminals close failed: close boom' && notice.kind === 'error')))
+  await h.vt.waitForRender()
+  let view = h.vt.getViewport().join('\n')
+  assert.ok(view.includes('Build') && view.includes('x close'), 'error unlocks the action bar')
+  assert.equal(view.includes('Terminal list unavailable:'), false)
+
+  port.closeFailure = undefined
+  h.vt.sendInput('x')
+  await waitFrame(h, frame => frame.includes('Close "Build"?'), 'second close confirmation')
+  h.vt.sendInput('y')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'Terminal closed.' && notice.kind === 'info')))
+  assert.equal(port.closeCalls.length, 2)
+  await h.vt.waitForRender()
+  assert.ok(h.vt.getViewport().join('\n').includes('x close'), 'result unlocks the action bar')
+
+  port.closeFailure = Object.assign(new Error('cancelled close'), { name: 'AbortError' })
+  const noticesBefore = h.notices.length
+  h.vt.sendInput('x')
+  await waitFrame(h, frame => frame.includes('Close "Build"?'), 'third close confirmation')
+  h.vt.sendInput('y')
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('x close'), 'cancellation unlocks the action bar')
+  assert.equal(h.notices.slice(noticesBefore).some(notice => notice.text.includes('terminals close failed')), false)
+  h.vt.sendInput('n')
+  await vi.waitFor(() => assert.equal(port.createCalls.length, 1))
+})
+
+test('hand back confirms and reports outcomes while abort/error paths always settle as handled', async () => {
+  const port = new TestTerminalPort()
+  const agentTerm = terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })
+  port.terminals = [agentTerm]
+  port.handBackOutcomes = ['needs-confirmation', 'returned']
+  let handBackHandler: SessionHubOpenOptions['onTerminalHandBack'] | undefined
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  const originalOpen = h.app.openSessionHub
+  h.app.openSessionHub = function (this: TuiApp, openOptions: SessionHubOpenOptions) {
+    handBackHandler = openOptions.onTerminalHandBack
+    return originalOpen.call(this, openOptions)
+  }
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Agent term'), 'agent terminal listed')
+  h.vt.sendInput('h')
+  await waitFrame(h, frame => frame.includes('Hand back "Agent term" to the Agent?'), 'hand-back confirmation')
+  assert.deepEqual(port.handBackCalls[0], { sessionId: 'main', terminalId: AGENT_ID, confirmed: false })
+  h.vt.sendInput('y')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'Terminal returned to the Agent.' && notice.kind === 'info')))
+  assert.deepEqual(port.handBackCalls[1], { sessionId: 'main', terminalId: AGENT_ID, confirmed: true })
+  assert.ok(handBackHandler !== undefined)
+
+  port.handBackOutcomes = ['returned']
+  port.handBackFailure = new Error('hand back boom')
+  const settled: string[] = []
+  handBackHandler!(AGENT_ID, result => { settled.push(result) })
+  await vi.waitFor(() => assert.deepEqual(settled, ['handled']))
+  assert.ok(h.notices.some(notice =>
+    notice.text === 'terminals hand back failed: hand back boom' && notice.kind === 'error'))
+
+  const gate = Promise.withResolvers<void>()
+  port.handBackWait = gate.promise
+  port.handBackFailure = new Error('late failure')
+  try {
+    handBackHandler!(AGENT_ID, result => { settled.push(result) })
+    await vi.waitFor(() => assert.equal(port.handBackCalls.length, 4))
+    h.vt.sendInput('\x1b')
+    await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  } finally {
+    gate.resolve()
+  }
+  await vi.waitFor(() => assert.deepEqual(settled, ['handled', 'handled']))
+})
+
+test('creating a terminal clamps to Host limits and selects the newly created terminal', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ id: TERM_ID, title: 'Build' })]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('> Build'), 'existing terminal selected')
+  h.vt.sendInput('n')
+  await waitFrame(h, frame => frame.includes('[Terminals (2)]') && frame.includes('> New terminal 1'), 'new terminal selected')
+  assert.equal(port.createCalls.length, 1)
+  assert.equal(port.createCalls[0]!.shellPath, '/bin/zsh')
+  assert.equal(port.createCalls[0]!.cols, 80)
+  assert.equal(port.createCalls[0]!.rows, 24)
+  assert.equal(typeof port.createCalls[0]!.id, 'string')
+
+  port.availableShells = []
+  port.maxCols = 40
+  port.maxRows = 10
+  h.vt.sendInput('n')
+  await waitFrame(h, frame => frame.includes('[Terminals (3)]') && frame.includes('> New terminal 2'), 'second terminal selected')
+  assert.equal(port.createCalls.length, 2)
+  assert.equal('shellPath' in port.createCalls[1]!, false, 'an empty shell list omits shellPath')
+  assert.equal(port.createCalls[1]!.cols, 40)
+  assert.equal(port.createCalls[1]!.rows, 10)
+  assert.notEqual(port.createCalls[1]!.id, port.createCalls[0]!.id)
+})
+
+test('Attach closes the Hub before dispatching split via CompanionOpenRouter without a fake failure notice', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build', cwd: '/workspace' })]
+  const attachCalls: Array<{
+    readonly sessionId: string
+    readonly terminalId: WebTerminalId
+    readonly options?: { readonly forceFullscreen?: boolean; readonly title?: string }
+  }> = []
+  const h = withHarness({
+    fullscreen: true,
+    canSplitRight: () => true,
+    terminal: port,
+    attachTerminal: async (sessionId, terminalId, options) => {
+      attachCalls.push({ sessionId, terminalId, ...(options === undefined ? {} : { options }) })
+      return { kind: 'pane', result: { kind: 'opened-pane', host: 'tmux', paneId: '%1' } }
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  const signal = port.watchSignals[0]!
+  h.vt.sendInput('\r')
+  await vi.waitFor(() => assert.equal(attachCalls.length, 1))
+  assert.deepEqual(attachCalls[0], {
+    sessionId: 'main',
+    terminalId: TERM_ID,
+    options: { title: 'Build' },
+  })
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  assert.equal(signal.aborted, true, 'Hub lease closed before dispatching the attach')
+  assert.equal(h.notices.some(notice => /Detached from terminal|busy or disposed|Terminal attach failed/u.test(notice.text)), false,
+    'a pane result never fabricates a fullscreen failure notice')
+
+  await h.vt.waitForRender()
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('Build'), 'terminals reopened')
+  h.vt.sendInput('F')
+  await vi.waitFor(() => assert.equal(attachCalls.length, 2))
+  assert.deepEqual(attachCalls[1], {
+    sessionId: 'main',
+    terminalId: TERM_ID,
+    options: { forceFullscreen: true, title: 'Build' },
+  })
+})
+
+test('terminal split capability is read live without a watch state push', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  let canSplit = false
+  const attachCalls: Array<{
+    readonly sessionId: string
+    readonly terminalId: WebTerminalId
+    readonly options?: { readonly forceFullscreen?: boolean; readonly title?: string }
+  }> = []
+  const h = withHarness({
+    terminal: port,
+    canSplitRight: () => canSplit,
+    attachTerminal: async (sessionId, terminalId, options) => {
+      attachCalls.push({ sessionId, terminalId, ...(options === undefined ? {} : { options }) })
+      return { kind: 'pane', result: { kind: 'deduped-in-flight' } }
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('Enter attach') && !frame.includes('Enter open right'),
+    'fullscreen-only action bar')
+  canSplit = true
+  h.vt.sendInput('\x1b[B')
+  await waitFrame(h, frame => frame.includes('Enter open right') && frame.includes(`${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`),
+    'widening the live capability updates the action bar without a watch push')
+  assert.equal(port.watchCalls, 1, 'no second watch subscription was created')
+  h.vt.sendInput('F')
+  await vi.waitFor(() => assert.equal(attachCalls.length, 1))
+  assert.deepEqual(attachCalls[0], {
+    sessionId: 'main',
+    terminalId: TERM_ID,
+    options: { forceFullscreen: true, title: 'Build' },
+  })
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  await h.vt.waitForRender()
+
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('Enter open right'), 'reopened while split-capable')
+  canSplit = false
+  h.vt.sendInput('\x1b[B')
+  await waitFrame(h, frame => frame.includes('Enter attach') && !frame.includes('Enter open right'),
+    'narrowing the live capability removes the split action without a watch push')
+  h.vt.sendInput('F')
+  await h.vt.waitForRender()
+  assert.equal(attachCalls.length, 1, 'Shift+F is rejected again while split is unavailable')
+})
+
+test('a rejected attachTerminal reports the failure notice and closes the Hub', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: async () => {
+      throw new Error('attach boom')
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  h.vt.sendInput('\r')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'Terminal attach failed: attach boom' && notice.kind === 'error')))
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  assert.equal(h.notices.some(notice => /Detached from terminal|busy or disposed/u.test(notice.text)), false)
+})
+
+for (const lifecycle of ['resetSession', 'dispose'] as const) {
+  for (const settlement of ['reject', 'resolve'] as const) {
+    test(`a late attach ${settlement} after ${lifecycle} emits no notice`, async () => {
+      const port = new TestTerminalPort()
+      port.terminals = [terminalInfo({ title: 'Build' })]
+      const pending = Promise.withResolvers<SessionHubTerminalAttachOutcome>()
+      let attachCalls = 0
+      const h = withHarness({
+        terminal: port,
+        attachTerminal: async () => {
+          attachCalls += 1
+          return pending.promise
+        },
+      })
+      assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+      await waitFrame(h, frame => frame.includes('Build'), 'terminal listed before attach')
+      h.vt.sendInput('\r')
+      await vi.waitFor(() => assert.equal(attachCalls, 1))
+      await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+      const before = h.notices.length
+      if (lifecycle === 'resetSession') h.coordinator.resetSession()
+      else h.coordinator.dispose()
+      if (settlement === 'reject') pending.reject(new Error('late attach failure'))
+      else pending.resolve({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+      // Bounded window: the late settlement must emit no notice once the lease generation ended.
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(h.notices.length, before)
+    })
+  }
+}
+
+for (const settlement of ['reject', 'resolve'] as const) {
+  test(`an in-flight attach still notifies after a new Hub mounts (${settlement})`, async () => {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({ title: 'Build' })]
+    const pending = Promise.withResolvers<SessionHubTerminalAttachOutcome>()
+    let attachCalls = 0
+    const h = withHarness({
+      terminal: port,
+      attachTerminal: async () => {
+        attachCalls += 1
+        return pending.promise
+      },
+    })
+    assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+    await waitFrame(h, frame => frame.includes('Build'), 'terminal listed before attach')
+    h.vt.sendInput('\r')
+    await vi.waitFor(() => assert.equal(attachCalls, 1))
+    await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+    assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+    await waitFrame(h, frame => frame.includes('Build') && frame.includes('[Terminals (1)]'), 'reopened Hub while attach is in flight')
+    if (settlement === 'reject') {
+      pending.reject(new Error('late attach failure'))
+      await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+        notice.text === 'Terminal attach failed: late attach failure' && notice.kind === 'error')))
+    } else {
+      pending.resolve({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+      await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+        notice.text === 'Detached from terminal.' && notice.kind === 'info')))
+    }
+  })
+}
+
+test('a watch error after the parent subject becomes stale keeps the frame and emits no notice', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  const before = h.notices.length
+  h.invalidateSubject()
+  port.watchFailure = new Error('late watch failure')
+  port.publish([terminalInfo({ title: 'Changed' })])
+  await vi.waitFor(() => assert.equal(port.watchClosed, 1))
+  await h.vt.waitForRender()
+  const view = h.vt.getViewport().join('\n')
+  assert.equal(view.includes('Terminal list unavailable: late watch failure'), false)
+  assert.ok(view.includes('Build'))
+  assert.equal(h.notices.length, before)
+})
+
+test('an in-flight close error after the parent subject becomes stale neither notifies nor unlocks the bar', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  const gate = Promise.withResolvers<void>()
+  port.closeWait = gate.promise
+  h.vt.sendInput('x')
+  await waitFrame(h, frame => frame.includes('Close "Build"?'), 'close confirmation')
+  h.vt.sendInput('y')
+  await waitFrame(h, frame => frame.includes('Esc close') && !frame.includes('x close'), 'close action busy')
+  const before = h.notices.length
+  try {
+    h.invalidateSubject()
+    gate.reject(new Error('late close boom'))
+    // Bounded window: the stale completion must not notify or repaint the unlocked bar.
+    await new Promise(resolve => setTimeout(resolve, 20))
+  } finally {
+    gate.resolve()
+  }
+  await h.vt.waitForRender()
+  const view = h.vt.getViewport().join('\n')
+  assert.equal(h.notices.length, before)
+  assert.ok(view.includes('Esc close') && !view.includes('x close'))
+})
+
+test('an in-flight hand back resolving after the parent subject becomes stale settles handled without notifying', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })]
+  port.handBackOutcomes = ['returned']
+  let handBackHandler: SessionHubOpenOptions['onTerminalHandBack'] | undefined
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  const originalOpen = h.app.openSessionHub
+  h.app.openSessionHub = function (this: TuiApp, openOptions: SessionHubOpenOptions) {
+    handBackHandler = openOptions.onTerminalHandBack
+    return originalOpen.call(this, openOptions)
+  }
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Agent term'), 'agent terminal listed')
+  assert.ok(handBackHandler !== undefined)
+  const gate = Promise.withResolvers<void>()
+  port.handBackWait = gate.promise
+  const settled: string[] = []
+  try {
+    handBackHandler!(AGENT_ID, result => { settled.push(result) })
+    await vi.waitFor(() => assert.equal(port.handBackCalls.length, 1))
+    h.invalidateSubject()
+    gate.resolve()
+    await vi.waitFor(() => assert.deepEqual(settled, ['handled']))
+  } finally {
+    gate.resolve()
+  }
+  await h.vt.waitForRender()
+  assert.equal(h.notices.some(notice => notice.text === 'Terminal returned to the Agent.'), false)
+})
+
+test('fullscreen Attach reports every attachNotice branch and sanitizes hostile failures', async () => {
+  const port = new TestTerminalPort()
+  const build = terminalInfo({ title: 'Build' })
+  port.terminals = [build]
+  let outcome: Awaited<ReturnType<NonNullable<SessionHubCoordinatorDeps['attachTerminal']>>> = {
+    kind: 'fullscreen',
+    outcome: { ok: false },
+  }
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: async () => outcome,
+  })
+  const cases: Array<{
+    readonly next: typeof outcome
+    readonly text: string
+    readonly kind: 'info' | 'error'
+  }> = [
+    { next: { kind: 'fullscreen', outcome: { ok: false } }, text: 'The terminal surface is busy or disposed; attach was not started.', kind: 'error' },
+    { next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'not-tty' } } }, text: 'Attaching a terminal requires an interactive TTY.', kind: 'error' },
+    { next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } }, text: 'Detached from terminal.', kind: 'info' },
+    {
+      next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached', info: { ...build, origin: 'agent', control: 'user' } } } },
+      text: 'Detached from terminal. Run /terminals to hand control back to the Agent.',
+      kind: 'info',
+    },
+    { next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'exited', info: { ...build, state: 'exited', exitCode: 3 } } } }, text: 'Terminal exited (3).', kind: 'info' },
+    { next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'exited', info: { ...build, state: 'exited', exitCode: null } } } }, text: 'Terminal exited.', kind: 'info' },
+    {
+      next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'exited', info: { ...build, state: 'failed', exitCode: 1 }, error: 'failed \x1b[31mred\x1b[0m' } } },
+      text: 'Terminal failed: failed red',
+      kind: 'error',
+    },
+    {
+      next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'carrier-lost', error: 'carrier \x07boom' } } },
+      text: 'Terminal connection lost: carrier boom',
+      kind: 'error',
+    },
+    { next: { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'input-overflow' } } }, text: 'Terminal detached: input exceeded the Host flow-control window.', kind: 'error' },
+  ]
+  for (const entry of cases) {
+    outcome = entry.next
+    if (h.app.overlayGraphState().handles === 0) {
+      assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+    }
+    await waitFrame(h, frame => frame.includes('[Terminals (1)]') && frame.includes('Build'), 'terminals for attach branch')
+    const before = h.notices.length
+    h.vt.sendInput('\r')
+    await vi.waitFor(() => assert.ok(h.notices.length > before))
+    assert.deepEqual(h.notices.at(-1), { text: entry.text, kind: entry.kind })
+    await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+    await h.vt.waitForRender()
+  }
 })

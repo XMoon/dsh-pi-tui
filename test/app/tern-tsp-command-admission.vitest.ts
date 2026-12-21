@@ -55,8 +55,8 @@ test('card-less error ownership includes the explicit extra routes without admit
   // Sibling commands own their own refusal presentation; an extra name here
   // can duplicate it, while an omitted owner can swallow a returned error.
   assert.deepEqual([...TSP_B2A_RESULT_NOTICE_COMMANDS].sort(),
-    [...TSP_SUPPORTED_TUI_BUILTINS, 'sessions', 'resume', 'search', 'logout', 'reload-client', 'queue', 'skill', 'auto-resume', 'terminals'].sort())
-  for (const name of ['skill', 'reload-client']) {
+    [...TSP_SUPPORTED_TUI_BUILTINS, 'sessions', 'resume', 'search', 'logout', 'reload-client', 'queue', 'skill', 'auto-resume', 'terminals', 'term'].sort())
+  for (const name of ['skill', 'reload-client', 'term']) {
     assert.deepEqual(bare(classify({ tuiCommand: true }), name), { kind: 'unsupported' })
   }
 })

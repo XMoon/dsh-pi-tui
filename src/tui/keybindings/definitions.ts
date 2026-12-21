@@ -455,7 +455,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.open': {
     id: 'tasks.open',
     defaultKeys: ['enter'],
-    description: 'Open the selected Work, Side, or Team row',
+    description: 'Open the selected Work, Side, Terminal, or Team row',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -463,7 +463,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.open.fullscreen': {
     id: 'tasks.open.fullscreen',
     defaultKeys: ['shift+f'],
-    description: 'Open the selected Work Job fullscreen',
+    description: 'Open the selected Work Job or Terminal fullscreen',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -496,7 +496,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.tab.next': {
     id: 'tasks.tab.next',
     defaultKeys: ['tab'],
-    description: 'Switch to the next Session Hub tab (Work, Side, Team)',
+    description: 'Switch to the next Session Hub tab (Work, Side, Terminals, Team)',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
@@ -504,7 +504,7 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
   'tasks.tab.previous': {
     id: 'tasks.tab.previous',
     defaultKeys: ['shift+tab'],
-    description: 'Switch to the previous Session Hub tab (Work, Side, Team)',
+    description: 'Switch to the previous Session Hub tab (Work, Side, Terminals, Team)',
     category: 'Tasks',
     scope: 'tasks',
     configurable: false,
