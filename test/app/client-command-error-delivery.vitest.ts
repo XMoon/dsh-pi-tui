@@ -22,6 +22,7 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { RegisterTuiCommand } from '../../src/commands.ts'
 import { createSideCommands, LOCKED_SIDE_SCOPE_MESSAGE } from '../../src/tui/commands/side.ts'
 import { registerActionCardsCommand } from '../../src/tui/commands/action-cards.ts'
+import { registerScheduleCommand } from '../../src/tui/commands/schedule.ts'
 import { SIDE_PLUGIN_INSTALL_MESSAGE } from '../../src/app/surface/side-surface-runtime.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { ScriptedTern, openSession } from '../support/tern-tsp-live-mount-fixture.ts'
@@ -381,6 +382,19 @@ test('locked companion /side failure is notified once through the command and se
   await waitUntil('the locked companion refusal', () => harness.notices.length === 1)
   await settleWorks(harness)
   assert.deepEqual(harness.notices, [{ text: LOCKED_SIDE_SCOPE_MESSAGE, kind: 'error' }])
+  harness.restore()
+})
+
+test('/schedule with arguments reaches its rejection through the real command registry route', async () => {
+  const app = mountTuiApp()
+  const harness = createHarness(app)
+  registerScheduleCommand({
+    openScheduleWorkspace: () => ({ kind: 'success' }),
+    registerTuiCommand: registerTuiCommand(harness.registry),
+  })
+  harness.controller.submit('/schedule build')
+  await waitUntil('the schedule argument rejection', () => harness.notices.length === 1)
+  assert.deepEqual(harness.notices, [{ text: '/schedule does not take arguments.', kind: 'error' }])
   harness.restore()
 })
 
