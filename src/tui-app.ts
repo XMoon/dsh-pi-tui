@@ -19232,7 +19232,7 @@ export class TuiApp {
     // arm a new auto-clear timer (or repaint) after `dispose()` retired the
     // one it owned. Old-generation callbacks are benign no-ops.
     if (this.disposed) return
-    if (kind === 'error') recordClientCommandErrorNotice()
+    if (kind === 'error') recordClientCommandErrorNotice(text)
     this.notifyText = text
     this.notifyKind = kind
     if (this.notifyTimer !== undefined) clearTimeout(this.notifyTimer)

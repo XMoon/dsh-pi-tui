@@ -299,6 +299,31 @@ test('a self-notified command stays deduplicated after overwrite, flood and auto
   harness.restore()
 })
 
+test('a warning and a later distinct returned error in one execution are both delivered', async () => {
+  const app = mountTuiApp()
+  const harness = createHarness(app)
+  harness.registry.register({
+    name: 'warning-then-error',
+    description: 'Emits a warning then returns a different error',
+    handler: async () => {
+      harness.composer.notify('attach warning', 'error')
+      await Promise.resolve().then(() => {
+        harness.composer.notify('descendant warning', 'error')
+      })
+      return { kind: 'error', text: 'first prompt failed' }
+    },
+  })
+  harness.controller.submit('/warning-then-error')
+  await waitUntil('all distinct errors', () => harness.notices.length === 3)
+  await settleWorks(harness)
+  assert.deepEqual(harness.notices, [
+    { text: 'attach warning', kind: 'error' },
+    { text: 'descendant warning', kind: 'error' },
+    { text: 'first prompt failed', kind: 'error' },
+  ])
+  harness.restore()
+})
+
 test('an earlier identical notice outside the execution window does not deduplicate a command error', async () => {
   const app = mountTuiApp()
   const harness = createHarness(app)

@@ -46,19 +46,21 @@ export interface ClientCommandExecution {
 }
 
 interface ClientCommandNoticeReceipt {
-  errorNotified: boolean
+  readonly errorTexts: Set<string>
+  settled: boolean
 }
 
 const activeClientCommandNotice = new AsyncLocalStorage<ClientCommandNoticeReceipt>()
 
 /**
  * Attribute one error notice to the currently running Client command
- * execution, if any. Background work outside that execution has no receipt
- * and is therefore never mistaken for the command's own notification.
+ * execution, if any. Only the exact returned error outcome that this
+ * execution actually notified is deduplicated; other failures remain visible,
+ * and background work outside the execution has no receipt at all.
  */
-export function recordClientCommandErrorNotice(): void {
+export function recordClientCommandErrorNotice(text: string): void {
   const receipt = activeClientCommandNotice.getStore()
-  if (receipt !== undefined) receipt.errorNotified = true
+  if (receipt !== undefined && !receipt.settled) receipt.errorTexts.add(text)
 }
 
 /** The definition shape a Client-owned command registers. */
@@ -141,12 +143,20 @@ export function createClientCommandRegistry(parse: (line: string) => { name: str
         attachments: [],
         signal,
       }
-      const receipt: ClientCommandNoticeReceipt = { errorNotified: false }
-      const result = await activeClientCommandNotice.run(
-        receipt,
-        () => definition.handler(invocation as unknown as CommandInvocation),
-      )
-      return { commandId, result, errorNotified: receipt.errorNotified }
+      const receipt: ClientCommandNoticeReceipt = { errorTexts: new Set(), settled: false }
+      try {
+        const result = await activeClientCommandNotice.run(
+          receipt,
+          () => definition.handler(invocation as unknown as CommandInvocation),
+        )
+        return {
+          commandId,
+          result,
+          errorNotified: result.kind === 'error' && receipt.errorTexts.has(result.text),
+        }
+      } finally {
+        receipt.settled = true
+      }
     },
   }
 }

@@ -4485,7 +4485,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     },
     notify(text, kind = 'info') {
       if (disposed) return
-      if (kind === 'error') recordClientCommandErrorNotice()
+      if (kind === 'error') recordClientCommandErrorNotice(text)
       noticeSeq += 1
       dock.notices = [...dock.notices.slice(-(NOTICE_LIMIT - 1)), { id: `n${noticeSeq}`, text, kind }]
       render()
