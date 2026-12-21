@@ -367,6 +367,38 @@ test('a remapped interrupt (ctrl+x) keeps its semantic behavior', async () => {
   app.stop()
 })
 
+test('a remapped interrupt cancels busy activity before the viewer single-Escape exit hook', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const cancels: string[] = []
+  let singleEscapes = 0
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+    onCancel: () => { cancels.push('cancel') },
+    onSingleEscape: () => {
+      singleEscapes += 1
+      return true
+    },
+  })
+  app.start()
+  startedApps.add(app)
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.agent.interrupt': 'ctrl+x' }))
+  app.setBusy(true)
+  await vt.waitForRender()
+  vt.sendInput('\x18')
+  await vt.waitForRender()
+  assert.deepEqual(cancels, ['cancel'], 'busy cancel owns the remapped interrupt gesture')
+  assert.equal(singleEscapes, 0, 'busy cancel never invokes the viewer exit hook')
+
+  app.setBusy(false)
+  await vt.waitForRender()
+  vt.sendInput('\x18')
+  await vt.waitForRender()
+  assert.equal(singleEscapes, 1, 'idle remapped interrupt still reaches the viewer exit hook')
+  assert.deepEqual(cancels, ['cancel'], 'idle single-Escape hook does not cancel the agent')
+  app.stop()
+})
+
 // ── 4.10 viewer stale double-Esc ──────────────────────────────────────────
 
 test('a real armed window is disarmed by the viewer-close Esc', async () => {

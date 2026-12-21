@@ -149,6 +149,23 @@ test('buildCompanionClientArgv defaults unknown subagent mode and invalid depth 
   })
 })
 
+test('buildCompanionClientArgv omits an empty optional Side title instead of rejecting the launch', () => {
+  const argv = buildCompanionClientArgv(launch, spec({
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    title: '',
+    theme: 'dark',
+  }, 'side:session-1:side-1'))
+  assert.ok(argv !== undefined)
+  assert.deepEqual(decodeCompanionLaunchPayload(argv[4]!).target, {
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    theme: 'dark',
+  })
+})
+
 test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
   assert.equal(buildCompanionClientArgv(launch, spec({
     kind: 'future',

@@ -348,7 +348,7 @@ export function buildCompanionClientArgv(
           kind: 'side',
           parentSessionId: target.parentSessionId,
           sideSessionId: target.sideSessionId,
-          ...(target.title === undefined ? {} : { title: target.title }),
+          ...(target.title === undefined || target.title === '' ? {} : { title: target.title }),
           ...(target.theme === undefined ? {} : { theme: target.theme }),
         }
       : target.kind === 'job' ? {

@@ -8420,10 +8420,21 @@ export class TuiApp {
 
   private handleInterruptAction(data: string): TuiInputListenerResult | undefined {
     this.clearExitConfirmation()
+    const busy = this.isDisplayedSubjectBusy()
     // A side conversation owns Esc while idle: single or repeated Esc is a
     // no-op (never the parent's double-Esc rewind/cancel).
-    if (this.sideMode !== undefined && this.events.lockedViewer !== true && !this.isDisplayedSubjectBusy()) {
+    if (this.sideMode !== undefined && this.events.lockedViewer !== true && !busy) {
       this.lastEscapeAt = undefined
+      return { consume: true }
+    }
+    // pi parity: a SINGLE Esc while the agent is busy stops the current
+    // activity (turn, tool run, compaction) — partial content stays on
+    // screen. Busy cancel is Host-owned session control and keeps priority
+    // over every single-Escape viewer hook, including a remapped interrupt
+    // key that enters this semantic core without the physical-Escape seams.
+    if (busy) {
+      this.lastEscapeAt = undefined
+      this.events.onCancel?.()
       return { consume: true }
     }
     // The host may consume the first Esc (runner-owned modes like the
@@ -8433,18 +8444,6 @@ export class TuiApp {
     // leave a stale cancel armed for an unrelated later press).
     if (this.events.onSingleEscape?.() === true) {
       this.lastEscapeAt = undefined
-      return { consume: true }
-    }
-    // pi parity: a SINGLE Esc while the agent is busy stops the current
-    // activity (turn, tool run, compaction) — partial content stays on
-    // screen. Idle keeps the double-Esc cancel. The busy cancel is
-    // Host-owned session control and keeps its priority over BOTH the
-    // shell-mode exit below and a replacement editor's own Esc state
-    // machine (a busy Esc must stop the agent, never vanish into a
-    // plugin's modal handling).
-    if (this.isDisplayedSubjectBusy()) {
-      this.lastEscapeAt = undefined
-      this.events.onCancel?.()
       return { consume: true }
     }
     const now = Date.now()
