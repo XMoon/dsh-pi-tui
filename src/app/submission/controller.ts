@@ -46,7 +46,7 @@ import { resolveSubmitDelivery } from './command-policy.ts'
 import { isIndeterminateSkillWrite, type HostCommandClaim, type SubmitDelivery } from '../../commands.ts'
 import { TUI_PRESET_COMMAND_DEFINITION_ID } from '../command/preset-presentation.ts'
 import type { ClientCommandRegistry } from '../command/client-command-registry.ts'
-import { TRANSCRIPT_SAVE_UNAVAILABLE_TEXT, TSP_B2A_RESULT_NOTICE_COMMANDS, tspBuiltinAvailability } from '../command/tsp-capability.ts'
+import { TRANSCRIPT_SAVE_UNAVAILABLE_TEXT, tspBuiltinAvailability } from '../command/tsp-capability.ts'
 import type { TuiLocalCommandHandler } from '../../extension/public-types.ts'
 import type { HostCommandOutcome, HostCommandPort } from '../../runtime/host-command-port.ts'
 import type { HostFilePort } from '../../runtime/host-file-port.ts'
@@ -1488,33 +1488,25 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
                 return Promise.resolve({ kind: 'committed', matched: false } as HostCommandOutcome)
               }
               if (tuiOwnedCommand) {
-                // F1/F4: THIS branch is the card-less route. The Client command
-                // registry appends no `command/run` row, so nothing renders the
-                // handler's `CommandResult.text` — publish a returned error once,
-                // HERE, where the route is already decided. The owner is never
-                // re-derived at settlement (the Host-origin catalog is live and
-                // may have changed mid-flight). Scope: the B2-A notice set, so
-                // sibling TUI commands keep their own refusal notices.
+                // Card-less Client commands append no `command/run` transcript
+                // card, so every non-empty `CommandResult.error` must reach the
+                // mounted surface's notice sink by default (fail-loud). Handlers
+                // that already emitted the exact error text via
+                // `notify(..., 'error')` during this execution are deduplicated
+                // against the sink's own monotonic cursor rather than a fragile
+                // command-name allowlist.
+                const errorCursor = deps.app().errorNoticeCursor?.()
                 return deps.command.clientCommands.execute({ line: commandLine, signal: commandSignal }).then((execution) => {
-                  // F5: the Client execution can outlive the Session it was
-                  // admitted against (an async /resume can publish the
-                  // replacement while the handler is still running), so the
-                  // notice is fenced by the SAME captured scope the settlement
-                  // uses — a replaced owner must not receive the old result.
                   if (execution !== undefined
                     && execution.result.kind === 'error'
                     && execution.result.text !== ''
                     && !deps.isCleanedUp()
-                    && scopeIsCurrent(scope)
-                    && parsedAtSubmit !== undefined
-                    && (TSP_B2A_RESULT_NOTICE_COMMANDS.has(parsedAtSubmit.name)
-                      // UX PR2: the /keybindings conflicts degraded receipt is
-                      // path-specific (its reload/reset siblings own their own
-                      // notices), so it joins this sink by its exact receipt
-                      // prefix instead of the global name set.
-                      || (parsedAtSubmit.name === 'keybindings'
-                        && execution.result.text.startsWith('Could not open Keyboard shortcuts:')))) {
-                    deps.app().notify(execution.result.text, 'error')
+                    && scopeIsCurrent(scope)) {
+                    const alreadyNotified = errorCursor !== undefined
+                      && deps.app().hasErrorNoticeSince?.(errorCursor, execution.result.text) === true
+                    if (!alreadyNotified) {
+                      deps.app().notify(execution.result.text, 'error')
+                    }
                   }
                   return execution === undefined
                     ? { kind: 'committed', matched: false } as const

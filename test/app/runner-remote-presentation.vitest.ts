@@ -72,6 +72,7 @@ import type { ClientReloadRequestResult } from '../../src/app/application-runtim
 import type { LaunchWorkspaceVerdict } from '../../src/app/remote-process/local-workspace-equivalence.ts'
 import type { ScheduleCatalogEntry } from '../../src/runtime/schedule-port.ts'
 import { SessionTransitionGate } from '../../src/app/session/transition-gate.ts'
+import { SIDE_PLUGIN_INSTALL_MESSAGE } from '../../src/app/surface/side-surface-runtime.ts'
 import { SESSION_WRITER_HELD_GUIDANCE } from '../../src/runtime/remote/write-failure.ts'
 import { waitFor } from '../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
@@ -3287,4 +3288,25 @@ test('a stale first-submit Workspace refusal after an ordinary Browser Add keeps
     .filter(text => text.includes(promptText)).length, 1,
   'the deliberate retry delivers the original prompt exactly once')
   assert.equal(workspaceOpens, 1, 'no stale second chooser ever opens')
+})
+
+test('card-less Remote /back reports main state and /side reports the missing plugin', { timeout: 90_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'side-command-notice-preset'
+  const host = await mountRemotePresentationHost(life, presetId)
+  await host.harness.create(SessionId('side-notice-session'), undefined, { cwd: host.anchorDir })
+  const fixture = await mountRemoteRunner(life, {
+    host,
+    presetId,
+    resumeSessionId: 'side-notice-session',
+  })
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/back')
+  editor.submitDraft()
+  await waitFor('the main conversation info notice', () =>
+    editor.notifyTextForTest() === 'Already in the main conversation', 20_000)
+  editor.setDraft('/side')
+  editor.submitDraft()
+  await waitFor('the missing sidechat plugin notice', () =>
+    editor.notifyTextForTest() === SIDE_PLUGIN_INSTALL_MESSAGE, 20_000)
 })

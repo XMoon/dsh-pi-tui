@@ -17,11 +17,13 @@ import {
   SESSIONLESS_COMMANDS,
 } from '../../src/domain/command/policy.ts'
 import {
-  TSP_B2A_RESULT_NOTICE_COMMANDS,
   TSP_SUPPORTED_TUI_BUILTINS,
   tspBuiltinAvailability,
 } from '../../src/app/command/tsp-capability.ts'
 import { observeAutoResumeNotices } from '../../src/app/auto-resume-notice.ts'
+import type { PluginManagerPort, PluginManagerSnapshot } from '../../src/runtime/plugin-manager-port.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { mountRemoteRunner, mountedEditor } from '../support/runner-remote-presentation-fixture.ts'
 
 const startedApps = new Set<TuiApp>()
 afterEach(() => {
@@ -236,10 +238,9 @@ function commandHarness(port: TestSessionAutoResumePort, app: TuiApp, options: {
   return { spec, notices, scopes, superseded, switches }
 }
 
-test('/auto-resume is sessionless/local/notice-owned and handles arguments, unavailable, empty and hot-enable', async () => {
+test('/auto-resume is sessionless/local and handles arguments, unavailable, empty and hot-enable', async () => {
   assert.equal(SESSIONLESS_COMMANDS.has('auto-resume'), true)
   assert.equal(LOCAL_COMMANDS.has('auto-resume'), true)
-  assert.equal(TSP_B2A_RESULT_NOTICE_COMMANDS.has('auto-resume'), true)
   assert.equal(TSP_SUPPORTED_TUI_BUILTINS.has('auto-resume'), false)
   assert.deepEqual(
     tspBuiltinAvailability({ kind: 'client-command', source: 'tui' }, 'auto-resume', {}, ''),
@@ -626,4 +627,74 @@ test('observer suppresses a false to true notice while the overlay is already op
   } finally {
     dispose()
   }
+})
+
+function pluginManagerPort(): PluginManagerPort {
+  const snapshot: PluginManagerSnapshot = {
+    bundles: [{
+      name: 'probe-bundle',
+      title: 'Probe Bundle',
+      official: false,
+      availability: 'profile',
+      installed: true,
+      enabled: true,
+      optional: false,
+      removable: false,
+      rows: [],
+      overrides: [],
+    }],
+    plugins: [],
+    registries: { registry: null, fallbackRegistries: [], resolved: null },
+    exemptions: [],
+    exemptionWarnings: [],
+  }
+  return {
+    snapshot: async () => snapshot,
+    subscribeInstall: () => () => {},
+    subscribeUpdate: () => () => {},
+    subscribeInvalidation: () => () => {},
+  } as unknown as PluginManagerPort
+}
+
+test('plugin inventory commit refreshes an unavailable auto-resume port through the runner', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const autoResume = new TestSessionAutoResumePort({ availability: 'unavailable' })
+  const fixture = await mountRemoteRunner(life, {
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const backend = aggregate.selected.backend as {
+        sessionAutoResume: SessionAutoResumePort
+        pluginManager: PluginManagerPort
+      }
+      backend.sessionAutoResume = autoResume
+      backend.pluginManager = pluginManagerPort()
+    },
+  })
+  assert.equal(autoResume.refreshCalls, 0)
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/plugins')
+  editor.submitDraft()
+  await waitFor('the committed Plugins inventory', () => fixture.vt.getViewport().join('\n').includes('Probe Bundle'), 20_000)
+  await waitFor('the auto-resume plugin-inventory refresh', () => autoResume.refreshCalls === 1, 20_000)
+  assert.equal(autoResume.lastRefreshSignal?.aborted, false)
+})
+
+test('plugin inventory commit does not refresh an already available auto-resume port', { timeout: 60_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const autoResume = new TestSessionAutoResumePort({ availability: 'available', view: autoView() })
+  const fixture = await mountRemoteRunner(life, {
+    beforeRunnerMount: (_presentation, aggregate) => {
+      const backend = aggregate.selected.backend as {
+        sessionAutoResume: SessionAutoResumePort
+        pluginManager: PluginManagerPort
+      }
+      backend.sessionAutoResume = autoResume
+      backend.pluginManager = pluginManagerPort()
+    },
+  })
+  const editor = mountedEditor(fixture)
+  editor.setDraft('/plugins')
+  editor.submitDraft()
+  await waitFor('the committed Plugins inventory', () => fixture.vt.getViewport().join('\n').includes('Probe Bundle'), 20_000)
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.equal(autoResume.refreshCalls, 0)
 })

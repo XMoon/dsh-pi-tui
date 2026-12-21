@@ -810,6 +810,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   let fatalExitRequested = false
   /** Monotonic renderer-local identities (notices; scope epochs). */
   let noticeSeq = 0
+  let errorNoticeSeq = 0
+  const recentErrorNotices: Array<{ readonly seq: number; readonly text: string }> = []
+  const ERROR_NOTICE_HISTORY_LIMIT = 16
   let scopeEpoch = 0
 
   /**
@@ -4484,6 +4487,11 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     },
     notify(text, kind = 'info') {
       if (disposed) return
+      if (kind === 'error') {
+        errorNoticeSeq += 1
+        recentErrorNotices.push({ seq: errorNoticeSeq, text })
+        if (recentErrorNotices.length > ERROR_NOTICE_HISTORY_LIMIT) recentErrorNotices.shift()
+      }
       noticeSeq += 1
       dock.notices = [...dock.notices.slice(-(NOTICE_LIMIT - 1)), { id: `n${noticeSeq}`, text, kind }]
       render()
@@ -6298,6 +6306,8 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     setEditorText: (text) => { if (!composerHeld()) composer.setEditorText(text) },
     insertIntoEditor: (text) => { if (!composerHeld()) composer.insertIntoEditor(text) },
     notify: (message, kind) => { composer.notify(message, kind) },
+    errorNoticeCursor: () => errorNoticeSeq,
+    hasErrorNoticeSince: (cursor, text) => recentErrorNotices.some(entry => entry.seq > cursor && entry.text === text),
     setSubmitPending: (detail) => { composer.setSubmitPending(detail) },
     // PR2: the ONE renderer-owned hold of this mount. The application opens it
     // synchronously BEFORE the dispatch and settles it at the write's Host
