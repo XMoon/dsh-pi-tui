@@ -6,6 +6,7 @@
  */
 
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
+import type { WebTerminalId } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import type { ActionBarSegment } from '../presentation/action-bar.ts'
 import type { TaskPanelItem } from '../../app/surface/task-presentation.ts'
 import type { TaskBrowserViewState } from '../../app/surface/task-runtime.ts'
@@ -14,6 +15,7 @@ import type {
   SessionHubSideRenameStart,
   SessionHubSideViewState,
   SessionHubTabId,
+  SessionHubTerminalsViewState,
   SessionHubWorkOpenOptions,
 } from '../../app/surface/session-hub-presentation-port.ts'
 
@@ -121,11 +123,24 @@ export interface SessionHubOverlayOptions {
   readonly onSideArchiveCancel?: (sessionId: string) => void
   readonly onSideUndo?: () => void
   readonly onSideCopy?: (sessionId: string) => void
+  readonly terminalsAvailable?: boolean
+  readonly terminals?: SessionHubTerminalsViewState
+  readonly canSplitRight?: () => boolean
+  readonly onTerminalAttach?: (terminalId: WebTerminalId, options?: { readonly forceFullscreen?: boolean }) => void
+  readonly onTerminalCreate?: () => void
+  readonly onTerminalHandBack?: (terminalId: WebTerminalId, settled: (result: 'confirm' | 'handled') => void) => void
+  readonly onTerminalHandBackConfirm?: (terminalId: WebTerminalId) => void
+  readonly onTerminalClose?: (terminalId: WebTerminalId) => void
   readonly jobPreview?: SessionHubJobPreviewState
   readonly side?: SessionHubSideViewState
 }
 
-export type { SessionHubJobPreviewState, SessionHubSideRenameStart, SessionHubSideViewState }
+export type {
+  SessionHubJobPreviewState,
+  SessionHubSideRenameStart,
+  SessionHubSideViewState,
+  SessionHubTerminalsViewState,
+}
 
 export interface HubWorkHost {
   readonly requestRender: () => void
@@ -158,6 +173,19 @@ export interface HubTeamHost {
   readonly mouseActionsEnabled: () => boolean
   readonly tabSwitchAvailable?: () => boolean
   readonly onCancel: () => void
+}
+
+export interface HubTerminalsHost {
+  readonly requestRender: () => void
+  readonly mouseActionsEnabled: () => boolean
+  readonly tabSwitchAvailable?: () => boolean
+  readonly canSplitRight?: () => boolean
+  readonly onCancel: () => void
+  readonly onAttach?: (terminalId: WebTerminalId, options?: { readonly forceFullscreen?: boolean }) => void
+  readonly onCreate?: () => void
+  readonly onHandBack?: (terminalId: WebTerminalId, settled: (result: 'confirm' | 'handled') => void) => void
+  readonly onHandBackConfirm?: (terminalId: WebTerminalId) => void
+  readonly onClose?: (terminalId: WebTerminalId) => void
 }
 
 export type HubFocusableComponent = Component & { focused: boolean }

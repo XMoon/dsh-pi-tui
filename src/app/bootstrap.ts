@@ -42,6 +42,8 @@ import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
 import { createCompanionPaneController, type CompanionPaneController } from './companion/pane-controller.ts'
 import { createGatedCompanionRouter } from './companion/open-router.ts'
+import { runTerminalAttach } from '../tui/terminal/attach-session.ts'
+import { createSessionHubTerminalAttach } from './bootstrap/companion-terminal-host.ts'
 import { buildCompanionClientArgv } from './companion/launch-payload.ts'
 import { createDefaultPaneHostAdapters } from '../client/companion-pane/registry.ts'
 import { createPaneExecFile } from '../client/companion-pane/exec.ts'
@@ -2518,9 +2520,9 @@ export function applyRunnerWithRuntime(
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({
       ctx,
       diag,
-      companionRouter,
       signal: lifecycleController.signal,
       app: () => app,
+      openTerminalsHub: () => surface.openSessionHub('terminals'),
       modelPresentation: () => surface.modelPresentation,
       // M5-W PR-C: the mounted native `/web` presenter (absent on PiTui and on
       // a TSP pane that did not negotiate its kinds).
@@ -4541,6 +4543,8 @@ export function applyRunnerWithRuntime(
       isCleanedUp: () => cleanedUp,
     })
     if (!companionMode) {
+      const activeParentSessionId = (): string | undefined =>
+        sideSurfaceRef?.activeSideRef()?.parentSessionId ?? ownership.currentSessionId()
       surface.attachSessionHub({
         sidechat: backend.sidechat,
         sideSurface: () => sideSurfaceRef,
@@ -4549,6 +4553,18 @@ export function applyRunnerWithRuntime(
         jobObservation: backend.jobObservation,
         ownership,
         diag,
+        terminal: backend.terminal,
+        canSplitRight: () => companionRouter.canSplitRight(),
+        attachTerminal: createSessionHubTerminalAttach({
+          activeParentSessionId,
+          runExclusive: run => surface.app.runExclusiveTerminal(run),
+          runAttach: (sessionId, terminalId) => runTerminalAttach({
+            port: backend.terminal,
+            sessionId,
+            terminalId,
+          }),
+          router: companionRouter,
+        }),
       })
       const disposeTaskSessions = remoteSources.task.subscribeSessions(() => surface.refreshAgents())
       lifecycleController.signal.addEventListener('abort', () => {

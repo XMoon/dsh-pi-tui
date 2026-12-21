@@ -235,7 +235,6 @@ import {
   type ActionCardOverlayInitial,
 } from './tui/commands/action-cards.ts'
 import { SessionAutoResumeOverlay } from './tui/auto-resume/overlay.ts'
-import { TerminalsOverlay, type TerminalsOverlayOpenOptions } from './tui/components/terminals-overlay.ts'
 import type { ActionCardsPort } from './runtime/action-cards-port.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type {
@@ -4923,12 +4922,6 @@ export class TuiApp {
   private autoResumeOverlayComponent: SessionAutoResumeOverlay | undefined
   private autoResumeOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
   private autoResumeOverlayGeometryKey: string | undefined
-  /** The ONE `/terminals` overlay lease. */
-  private terminalsOverlay: OverlayHandle | undefined
-  private terminalsOverlayFrame: ResponsiveOverlayFrame | undefined
-  private terminalsOverlayComponent: TerminalsOverlay | undefined
-  private terminalsOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
-  private terminalsOverlayGeometryKey: string | undefined
   /** Live Session Hub physical projections (normally at most one). */
   private readonly sessionHubRecords = new Set<SessionHubOverlayRecord>()
   /** The Host preview read capability resolver (PR2), if any. */
@@ -5843,7 +5836,6 @@ export class TuiApp {
         this.syncDeliveredFilesOverlayGeometry()
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
-        this.syncTerminalsOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
@@ -7215,7 +7207,6 @@ export class TuiApp {
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
       () => this.closeAutoResumeOverlay(),
-      () => this.closeTerminalsOverlay(),
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
       // released FIRST — through the SAME close path Esc uses, so its owner
       // notification still runs exactly once, its temporary alt screen never
@@ -23928,127 +23919,6 @@ export class TuiApp {
     component?.dispose()
   }
 
-  // ── Session terminals overlay (Phase 3B PR3) ────────────────────────────
-
-  private terminalsOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
-    const columns = Math.max(1, Math.floor(this.terminal.columns))
-    const rows = Math.max(1, Math.floor(this.terminal.rows))
-    const width = columns >= 88 ? 88 : columns >= 72 ? 72 : columns >= 64 ? 64 : columns
-    const maxHeight = Math.min(28, Math.max(1, rows - 2))
-    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
-  }
-
-  private createTerminalsFrame(component: TerminalsOverlay): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      component,
-      () => {
-        const geometry = this.terminalsOverlayGeometry()
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  private syncTerminalsOverlayGeometry(): void {
-    const component = this.terminalsOverlayComponent
-    const handle = this.terminalsOverlay
-    const screen = this.terminalsOverlayScreen
-    if (component === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = this.terminalsOverlayGeometry()
-    if (geometry.key === this.terminalsOverlayGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.terminalsOverlayGeometryKey = geometry.key
-    const frame = this.createTerminalsFrame(component)
-    this.terminalsOverlayFrame = frame
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
-  }
-
-  openTerminalsOverlay(options: TerminalsOverlayOpenOptions): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
-    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    const runOwned = this.events.runOwned
-    if (runOwned === undefined) {
-      return { kind: 'error', text: 'Terminals is unavailable: the owned-task runner is not wired.' }
-    }
-    if (this.terminalsOverlayComponent !== undefined) this.closeTerminalsOverlay()
-    const component = new TerminalsOverlay({
-      ...options,
-      close: () => { this.closeTerminalsOverlay() },
-      requestRender: () => { this.requestRender() },
-      runOwned,
-    })
-    const frame = this.createTerminalsFrame(component)
-    const geometry = this.terminalsOverlayGeometry()
-    this.terminalsOverlayComponent = component
-    this.terminalsOverlayFrame = frame
-    this.terminalsOverlayScreen = this.activeScreen
-    this.terminalsOverlayGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.terminalsOverlayComponent !== component) return
-            const nextFrame = this.createTerminalsFrame(component)
-            this.terminalsOverlayFrame = nextFrame
-            this.terminalsOverlayScreen = this.activeScreen
-            const live = this.terminalsOverlayGeometry()
-            this.terminalsOverlayGeometryKey = live.key
-            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.terminalsOverlayComponent === component) {
-        this.terminalsOverlay = undefined
-        this.terminalsOverlayFrame = undefined
-        this.terminalsOverlayComponent = undefined
-        this.terminalsOverlayScreen = undefined
-        this.terminalsOverlayGeometryKey = undefined
-      }
-      component.dispose()
-      return { kind: 'error', text: `Could not open Terminals: ${safeErrorMessage(error)}` }
-    }
-    if (this.terminalsOverlayComponent !== component) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return { kind: 'success' }
-    }
-    this.terminalsOverlay = handle
-    this.requestRender()
-    return { kind: 'success' }
-  }
-
-  closeTerminalsOverlay(): void {
-    const overlay = this.terminalsOverlay
-    const component = this.terminalsOverlayComponent
-    const screen = this.terminalsOverlayScreen
-    if (screen !== undefined && screen === this.activeScreen) {
-      this.fullscreen?.resetTextSelection()
-    }
-    this.terminalsOverlay = undefined
-    this.terminalsOverlayFrame = undefined
-    this.terminalsOverlayComponent = undefined
-    this.terminalsOverlayScreen = undefined
-    this.terminalsOverlayGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    component?.dispose()
-  }
-
   private resolveActionCardCommandTarget(cardId?: string): {
     readonly entries: readonly ActionCardOverlayEntry[]
     readonly entry?: ActionCardOverlayEntry
@@ -26521,7 +26391,6 @@ export class TuiApp {
         this.syncDeliveredFilesOverlayGeometry()
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
-        this.syncTerminalsOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
@@ -29630,6 +29499,7 @@ export class TuiApp {
         setRefreshState: () => {},
         setTeamPage: () => {},
         setSideState: () => {},
+        setTerminalsState: () => {},
         setJobPreview: () => {},
         setActiveTab: () => {},
         getActiveTab: () => options.initialTab ?? 'work',
@@ -29694,6 +29564,9 @@ export class TuiApp {
       ...(options.work?.singleTabWork === true ? { singleTabWork: true } : {}),
       ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
       ...(options.side === undefined ? {} : { side: options.side }),
+      ...(options.terminalsAvailable === undefined ? {} : { terminalsAvailable: options.terminalsAvailable }),
+      ...(options.terminals === undefined ? {} : { terminals: options.terminals }),
+      ...(options.canSplitRight === undefined ? {} : { canSplitRight: options.canSplitRight }),
       ...(options.onViewContextChange === undefined ? {} : { onViewContextChange: options.onViewContextChange }),
       ...(options.onSideOpen === undefined ? {} : {
         onSideOpen: (sessionId: string, selectOptions?: { readonly forceFullscreen?: boolean }) => {
@@ -29710,6 +29583,11 @@ export class TuiApp {
       ...(options.onSideArchiveCancel === undefined ? {} : { onSideArchiveCancel: options.onSideArchiveCancel }),
       ...(options.onSideUndo === undefined ? {} : { onSideUndo: options.onSideUndo }),
       onSideCopy: copySessionId,
+      ...(options.onTerminalAttach === undefined ? {} : { onTerminalAttach: options.onTerminalAttach }),
+      ...(options.onTerminalCreate === undefined ? {} : { onTerminalCreate: options.onTerminalCreate }),
+      ...(options.onTerminalHandBack === undefined ? {} : { onTerminalHandBack: options.onTerminalHandBack }),
+      ...(options.onTerminalHandBackConfirm === undefined ? {} : { onTerminalHandBackConfirm: options.onTerminalHandBackConfirm }),
+      ...(options.onTerminalClose === undefined ? {} : { onTerminalClose: options.onTerminalClose }),
     }
     overlay = new SessionHubOverlay(overlayOptions)
     const frameToken = { active: true }
@@ -29746,6 +29624,7 @@ export class TuiApp {
       setRefreshState: (state, error) => overlay.setRefreshState(state, error),
       setTeamPage: value => overlay.setTeamPage(value),
       setSideState: state => overlay.setSideState(state),
+      setTerminalsState: state => overlay.setTerminalsState(state),
       setJobPreview: state => overlay.setJobPreview(state),
       setActiveTab: tab => overlay.setActiveTab(tab),
       getActiveTab: () => overlay.getActiveTab(),
@@ -29796,6 +29675,7 @@ export class TuiApp {
     return this.openSessionHub({
       initialTab: 'work',
       sidechatAvailable: false,
+      terminalsAvailable: false,
       work,
       ...(options.width === undefined ? {} : { width: options.width }),
       ...(options.maxHeight === undefined ? {} : { maxHeight: options.maxHeight }),

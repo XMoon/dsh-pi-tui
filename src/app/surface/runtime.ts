@@ -220,10 +220,12 @@ import { pituiSessionHubPresentation } from './session-hub-presentation-pitui.ts
 import {
   createSessionHubCoordinator,
   type SessionHubCoordinator,
+  type SessionHubCoordinatorDeps,
   type SessionHubSideSurface,
 } from './session-hub-coordinator.ts'
 import type { SidechatPort } from '../../runtime/sidechat-port.ts'
 import type { JobObservationPort } from '../../runtime/job-observation-port.ts'
+import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import type { WorkspaceArchiveObservation } from '../session/workspace-archive-observation.ts'
 import type { SessionArchiveActionOwner } from '../command/session-archive-action.ts'
 import type { SessionOwnershipCore } from '../session/ownership-core.ts'
@@ -238,6 +240,9 @@ export interface SurfaceSessionHubDeps {
   readonly jobObservation: JobObservationPort
   readonly ownership: SessionOwnershipCore
   readonly diag: Diag
+  readonly terminal?: TerminalPort
+  readonly canSplitRight?: () => boolean
+  readonly attachTerminal?: SessionHubCoordinatorDeps['attachTerminal']
 }
 
 // The moved public/internal surface types stay importable from this exact path
@@ -1311,8 +1316,8 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    * presentation in place. TSP renderer mounts never call this.
    */
   attachSessionHub(deps: SurfaceSessionHubDeps): void
-  /** `/side list` entry exposed to the command surface. */
-  openSessionHub(initialTab: 'side'): CommandResult
+  /** `/side list` and `/terminals` entries exposed to the command surface. */
+  openSessionHub(initialTab: 'side' | 'terminals'): CommandResult
   /**
    * Acquire the Agent Context identity enrichment: the ONE short-lived owner
    * of the CURRENT display subject's readable relay/settled sender names. It
@@ -3752,15 +3757,18 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         ...(options.companionRouter === undefined ? {} : {
           canSplitSide: () => options.companionRouter!.canSplitRight(),
         }),
+        ...(deps.terminal === undefined ? {} : { terminal: deps.terminal }),
+        ...(deps.canSplitRight === undefined ? {} : { canSplitRight: deps.canSplitRight }),
+        ...(deps.attachTerminal === undefined ? {} : { attachTerminal: deps.attachTerminal }),
       })
       taskPresentation = hubCoordinator.asTaskCenterPresentation(base)
     },
     openSessionHub(initialTab) {
-      if (initialTab !== 'side') return { kind: 'error', text: 'Session Hub is unavailable.' }
       if (hubCoordinator === undefined) {
         return { kind: 'error', text: 'Session Hub is unavailable in this renderer.' }
       }
-      return hubCoordinator.openSideList()
+      if (initialTab === 'side') return hubCoordinator.openSideList()
+      return hubCoordinator.openTerminals()
     },
     attachAgentContextIdentity(source) {
       if (agentContextIdentity !== undefined) {

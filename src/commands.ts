@@ -102,7 +102,6 @@ import { registerScheduleCommand } from './tui/commands/schedule.ts'
 import { registerQueueCommand } from './tui/commands/queue.ts'
 import { registerAutoResumeCommand } from './tui/commands/auto-resume.ts'
 import { registerTerminalsCommand } from './tui/commands/terminals.ts'
-import type { CompanionOpenRouter } from './app/companion/open-router.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type { TerminalPort } from './runtime/terminal-port.ts'
 import { createModelCommands } from './tui/commands/models.ts'
@@ -354,6 +353,8 @@ export interface TuiCommandRunner {  ctx: Context
     toggleSide(): Promise<CommandResult>
     openSideList(): CommandResult
   }
+  /** `/terminals` and its `/term` alias entry into the Session Hub. */
+  readonly openTerminalsHub?: () => CommandResult
   /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
   selectSubagentModel?(
     request: import('./runtime/subagent-port.ts').SubagentSelectModelRequest,
@@ -1204,8 +1205,6 @@ export function registerTuiCommands(
   webPresentation?: WebAccessPresentation,
   /** PO-5E: the mounted native `/acp` presenter, if any (same optional shape). */
   acpPresentation?: AcpAccessPresentation,
-  /** Split-Client companion-pane router for PiTui builtins (optional). */
-  companionRouter?: CompanionOpenRouter,
 ): {
   wasAdvertised(name: string): boolean
   /** The CURRENT host catalog's view of ONE parsed line (see
@@ -2521,11 +2520,8 @@ export function registerTuiCommands(
   // the shared Host terminal controller semantic port.
   if (app !== undefined) {
     registerTerminalsCommand({
-      app: app as TuiApp,
-      runner,
-      notify,
+      openTerminals: () => runner.openTerminalsHub?.() ?? { kind: 'error', text: 'Session Hub is unavailable.' },
       registerTuiCommand,
-      ...(companionRouter === undefined ? {} : { companionRouter }),
     })
   }
 

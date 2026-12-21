@@ -13,13 +13,13 @@ import { color } from '../theme/runtime.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow } from '../presentation/action-bar.ts'
 import type { HubActionBar, HubActionHit, HubActionSegment } from './types.ts'
 
-function paintHubSegment(segment: HubActionSegment): string {
-  if (segment.target === undefined) return color.textMuted(segment.text)
+function paintHubSegment(segment: HubActionSegment, text: string): string {
+  if (segment.target === undefined) return color.textMuted(text)
   const ink = segment.target.role === 'primary' ? color.text : color.textDim
-  const space = segment.text.indexOf(' ')
-  if (space <= 0) return ink(segment.text)
-  const key = segment.text.slice(0, space)
-  const verb = segment.text.slice(space + 1)
+  const space = text.indexOf(' ')
+  if (space <= 0) return ink(text)
+  const key = text.slice(0, space)
+  const verb = text.slice(space + 1)
   return `${color.textMuted(key)} ${ink(verb)}`
 }
 
@@ -52,7 +52,7 @@ export function renderHubActionBar(
         endCol: span.endCol + 2,
       })
     }
-    return paintHubSegment(segment)
+    return paintHubSegment(segment, span.text)
   })
   const segmentWidth = layout.spans.reduce((sum, span) => sum + visibleWidth(span.text), 0)
     + Math.max(0, layout.spans.length - 1) * visibleWidth(ACTION_BAR_SEPARATOR)
