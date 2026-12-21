@@ -49,7 +49,10 @@ import type { TaskSubagentEntry } from '../../../src/runtime/task-read-port.ts'
 import type { TaskBrowserJobInput } from '../../../src/domain/task/browser.ts'
 import { ALREADY_IN_SIDE_MESSAGE, SIDE_PLUGIN_INSTALL_MESSAGE } from '../../../src/app/surface/side-surface-runtime.ts'
 import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../../src/app/surface/session-hub-presentation-port.ts'
-import type { SessionHubOpenOptions } from '../../../src/app/surface/session-hub-presentation-port.ts'
+import type {
+  SessionHubOpenOptions,
+  SessionHubTerminalAttachOutcome,
+} from '../../../src/app/surface/session-hub-presentation-port.ts'
 import type { TaskPanelItem } from '../../../src/app/surface/task-presentation.ts'
 import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
 import { TERMINAL_OPEN_FULLSCREEN_LABEL } from '../../../src/tui/keybindings/hints.ts'
@@ -149,9 +152,9 @@ class TestTerminalPort implements TerminalPort {
     return {
       [Symbol.asyncIterator]: async function* () {
         try {
-          if (port.watchFailure !== undefined) throw port.watchFailure
           let version = port.watchVersion
           while (!signal.aborted) {
+            if (port.watchFailure !== undefined) throw port.watchFailure
             yield port.terminals
             await port.waitForWatchChange(version, signal)
             version = port.watchVersion
@@ -1274,11 +1277,14 @@ test('hand back confirms and reports outcomes while abort/error paths always set
   const gate = Promise.withResolvers<void>()
   port.handBackWait = gate.promise
   port.handBackFailure = new Error('late failure')
-  handBackHandler!(AGENT_ID, result => { settled.push(result) })
-  await vi.waitFor(() => assert.equal(port.handBackCalls.length, 4))
-  h.vt.sendInput('\x1b')
-  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
-  gate.resolve()
+  try {
+    handBackHandler!(AGENT_ID, result => { settled.push(result) })
+    await vi.waitFor(() => assert.equal(port.handBackCalls.length, 4))
+    h.vt.sendInput('\x1b')
+    await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  } finally {
+    gate.resolve()
+  }
   await vi.waitFor(() => assert.deepEqual(settled, ['handled', 'handled']))
 })
 
@@ -1414,6 +1420,112 @@ test('a rejected attachTerminal reports the failure notice and closes the Hub', 
     notice.text === 'Terminal attach failed: attach boom' && notice.kind === 'error')))
   await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
   assert.equal(h.notices.some(notice => /Detached from terminal|busy or disposed/u.test(notice.text)), false)
+})
+
+for (const lifecycle of ['resetSession', 'dispose'] as const) {
+  for (const settlement of ['reject', 'resolve'] as const) {
+    test(`a late attach ${settlement} after ${lifecycle} emits no notice`, async () => {
+      const port = new TestTerminalPort()
+      port.terminals = [terminalInfo({ title: 'Build' })]
+      const pending = Promise.withResolvers<SessionHubTerminalAttachOutcome>()
+      let attachCalls = 0
+      const h = withHarness({
+        terminal: port,
+        attachTerminal: async () => {
+          attachCalls += 1
+          return pending.promise
+        },
+      })
+      assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+      await waitFrame(h, frame => frame.includes('Build'), 'terminal listed before attach')
+      h.vt.sendInput('\r')
+      await vi.waitFor(() => assert.equal(attachCalls, 1))
+      await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+      const before = h.notices.length
+      if (lifecycle === 'resetSession') h.coordinator.resetSession()
+      else h.coordinator.dispose()
+      if (settlement === 'reject') pending.reject(new Error('late attach failure'))
+      else pending.resolve({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+      // Bounded window: the late settlement must emit no notice once the lease generation ended.
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(h.notices.length, before)
+    })
+  }
+}
+
+test('a watch error after the parent subject becomes stale keeps the frame and emits no notice', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  const before = h.notices.length
+  h.invalidateSubject()
+  port.watchFailure = new Error('late watch failure')
+  port.publish([terminalInfo({ title: 'Changed' })])
+  await vi.waitFor(() => assert.equal(port.watchClosed, 1))
+  await h.vt.waitForRender()
+  const view = h.vt.getViewport().join('\n')
+  assert.equal(view.includes('Terminal list unavailable: late watch failure'), false)
+  assert.ok(view.includes('Build'))
+  assert.equal(h.notices.length, before)
+})
+
+test('an in-flight close error after the parent subject becomes stale neither notifies nor unlocks the bar', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  const gate = Promise.withResolvers<void>()
+  port.closeWait = gate.promise
+  h.vt.sendInput('x')
+  await waitFrame(h, frame => frame.includes('Close "Build"?'), 'close confirmation')
+  h.vt.sendInput('y')
+  await waitFrame(h, frame => frame.includes('Esc close') && !frame.includes('x close'), 'close action busy')
+  const before = h.notices.length
+  try {
+    h.invalidateSubject()
+    gate.reject(new Error('late close boom'))
+    // Bounded window: the stale completion must not notify or repaint the unlocked bar.
+    await new Promise(resolve => setTimeout(resolve, 20))
+  } finally {
+    gate.resolve()
+  }
+  await h.vt.waitForRender()
+  const view = h.vt.getViewport().join('\n')
+  assert.equal(h.notices.length, before)
+  assert.ok(view.includes('Esc close') && !view.includes('x close'))
+})
+
+test('an in-flight hand back resolving after the parent subject becomes stale settles handled without notifying', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })]
+  port.handBackOutcomes = ['returned']
+  let handBackHandler: SessionHubOpenOptions['onTerminalHandBack'] | undefined
+  const h = withHarness({ terminal: port, attachTerminal: dedupedAttach })
+  const originalOpen = h.app.openSessionHub
+  h.app.openSessionHub = function (this: TuiApp, openOptions: SessionHubOpenOptions) {
+    handBackHandler = openOptions.onTerminalHandBack
+    return originalOpen.call(this, openOptions)
+  }
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Agent term'), 'agent terminal listed')
+  assert.ok(handBackHandler !== undefined)
+  const gate = Promise.withResolvers<void>()
+  port.handBackWait = gate.promise
+  const settled: string[] = []
+  try {
+    handBackHandler!(AGENT_ID, result => { settled.push(result) })
+    await vi.waitFor(() => assert.equal(port.handBackCalls.length, 1))
+    h.invalidateSubject()
+    gate.resolve()
+    await vi.waitFor(() => assert.deepEqual(settled, ['handled']))
+  } finally {
+    gate.resolve()
+  }
+  await h.vt.waitForRender()
+  assert.equal(h.notices.some(notice => notice.text === 'Terminal returned to the Agent.'), false)
 })
 
 test('fullscreen Attach reports every attachNotice branch and sanitizes hostile failures', async () => {

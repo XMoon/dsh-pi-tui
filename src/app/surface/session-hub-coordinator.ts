@@ -253,7 +253,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   }
 
   const pushTerminalsState = (lease: HubLease): void => {
-    if (!isLeaseCurrent(lease)) return
+    if (!isLeaseCurrent(lease) || !parentCurrent(lease)) return
     const state: SessionHubTerminalsViewState = {
       ...lease.terminalsState,
       canSplitRight: deps.canSplitRight?.() === true,
@@ -285,9 +285,9 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     }, {
       diag: deps.diag,
       sessionId: () => lease.parentSessionId,
-      isCancellation: () => !isLeaseCurrent(lease) || signal.aborted || deps.isCleanedUp(),
+      isCancellation: () => !isLeaseCurrent(lease) || !parentCurrent(lease) || signal.aborted || deps.isCleanedUp(),
       onError: (error) => {
-        if (!isLeaseCurrent(lease) || signal.aborted || deps.isCleanedUp()) return
+        if (!isLeaseCurrent(lease) || !parentCurrent(lease) || signal.aborted || deps.isCleanedUp()) return
         lease.terminalsState = {
           ...lease.terminalsState,
           loading: false,
@@ -311,17 +311,18 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     pushTerminalsState(lease)
     const finish = (): void => {
       lease.terminalBusy = false
-      if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return
+      if (!isLeaseCurrent(lease) || !parentCurrent(lease) || deps.isCleanedUp()) return
       lease.terminalsState = { ...lease.terminalsState, busy: false }
       pushTerminalsState(lease)
     }
     runOwned(label, () => task(lease.terminalAbort.signal), {
       diag: deps.diag,
       sessionId: () => lease.parentSessionId,
-      isCancellation: () => !isLeaseCurrent(lease) || lease.terminalAbort.signal.aborted || deps.isCleanedUp(),
+      isCancellation: () => !isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalAbort.signal.aborted || deps.isCleanedUp(),
       onResult: (value) => {
         try {
-          if (isLeaseCurrent(lease) && !deps.isCleanedUp()) onSuccess(value)
+          if (isLeaseCurrent(lease) && parentCurrent(lease) && !deps.isCleanedUp()) onSuccess(value)
+          else onSettledAbortOrError?.()
         } finally {
           finish()
         }
@@ -335,7 +336,9 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       },
       onError: (error) => {
         try {
-          if (!deps.isCleanedUp()) deps.notify(`${label} failed: ${safeErrorMessage(error)}`, 'error')
+          if (isLeaseCurrent(lease) && parentCurrent(lease) && !deps.isCleanedUp()) {
+            deps.notify(`${label} failed: ${safeErrorMessage(error)}`, 'error')
+          }
           onSettledAbortOrError?.()
         } finally {
           finish()
@@ -429,21 +432,24 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalBusy || attach === undefined) return
     const target = lease.terminalsState.items.find(candidate => candidate.id === terminalId)
     if (target === undefined || target.state !== 'running') return
+    const attachGeneration = mountSequence
     lease.terminalBusy = true
     lease.handle?.close()
+    const attachCurrent = (): boolean =>
+      mountSequence === attachGeneration && parentCurrent(lease)
     runOwned('companion open terminal', () => attach(lease.parentSessionId, terminalId, {
       ...(options?.forceFullscreen === true ? { forceFullscreen: true } : {}),
       title: target.title,
     }), {
       diag: deps.diag,
       sessionId: () => lease.parentSessionId,
-      isCancellation: () => deps.isCleanedUp(),
+      isCancellation: () => !attachCurrent(),
       onResult: (outcome) => {
-        if (deps.isCleanedUp()) return
+        if (!attachCurrent()) return
         if (outcome.kind === 'fullscreen') deps.notify(...terminalAttachNotice(target, outcome.outcome))
       },
       onError: (error) => {
-        if (deps.isCleanedUp()) return
+        if (!attachCurrent()) return
         deps.notify(`Terminal attach failed: ${safeErrorMessage(error)}`, 'error')
       },
     })
