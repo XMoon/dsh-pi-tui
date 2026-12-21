@@ -68,4 +68,6 @@ Lightweight composer-adjacent tenants (such as `Ctrl+R` History Search) attach a
 
 Task Quick is a lightweight composer accessory band, not a modal overlay or workspace lease:
 - Any blocking owner (modal, workspace lease, or session switch) terminates it immediately.
+- Its rows unify Work, active Side conversations and on-demand running Terminals (a single `TerminalPort.list()` probe while needed; never a standing `TerminalPort.watch()`); leaving Quick, Side/Viewer switches, session resets or intervening input while probing abort the in-flight probe and discard temporary terminal rows.
+- Footer `tasks` counts and the `↓ view` hint stay Work-only; Quick aggregation never changes that accounting.
 - It never hijacks composer ownership permanently or creates a second task state store.

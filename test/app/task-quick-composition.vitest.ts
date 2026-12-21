@@ -50,6 +50,7 @@ import { currentPalette, setTheme } from '../../src/tui/theme/runtime.ts'
 import { lightColors } from '../../src/domain/display/theme.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
@@ -135,6 +136,10 @@ async function startQuick(options: {
    *  `SurfaceHost`, so the accessory's coexistence with the public slot is
    *  witnessed on the painted frame. */
   widgetBelow?: string
+  /** Optional typed Quick routes for mixed-list pointer witnesses. */
+  withFullAction?: boolean
+  onQuickTaskSelect?: (value: string) => boolean
+  onQuickTaskOpenFull?: () => void
 }): Promise<QuickHarness> {
   const columns = options.cols ?? 120
   const terminalRows = options.rows ?? 40
@@ -142,7 +147,13 @@ async function startQuick(options: {
   let app!: TuiApp
   const ledger = options.widgetBelow === undefined ? undefined : new ExtensionLedger(() => {})
   const host = ledger === undefined ? undefined : new SurfaceHost(ledger, () => app.requestRender())
-  app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, host === undefined ? {} : { extensionHost: host })
+  app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    ...(host === undefined ? {} : { extensionHost: host }),
+    ...(options.onQuickTaskSelect === undefined ? {} : { onQuickTaskSelect: options.onQuickTaskSelect }),
+    ...(options.withFullAction === true
+      ? { onQuickTaskOpenFull: options.onQuickTaskOpenFull ?? (() => {}) }
+      : {}),
+  })
   app.start()
   startedApps.add(app)
   if (host !== undefined && ledger !== undefined && options.widgetBelow !== undefined) {
@@ -1236,4 +1247,110 @@ test('the Full Task Center terminal-Job disclosure never leaks into the passive 
   assert.ok(after.includes('build'))
   assert.ok(!after.includes('old lint'), `the Quick window never inherits the Full history choice:\n${after}`)
   h.app.stop()
+})
+
+const MIXED_QUICK_ITEMS: readonly TaskPanelItem[] = [
+  { value: 'job:j1', label: 'build project', suffix: 'bash', status: 'running', source: 'job', active: true, canOpen: true },
+  { value: 'side:s1', label: 'Review plan', suffix: 'side', status: 'awaiting approval', source: 'side', attention: true, canOpen: true, canStop: false },
+  { value: 'terminal:t1', label: 'Shell Build', suffix: 'terminal', status: 'running', source: 'terminal', active: true, canOpen: true, canStop: false },
+]
+const QUICK_SIZES = [[120, 40], [88, 28], [72, 24], [44, 16]] as const
+
+test('mixed Work/Side/Terminal Quick rows and the Hub tail fit and stay reachable at four sizes', async () => {
+  for (const [cols, rows] of QUICK_SIZES) {
+    const h = await startQuick({
+      cols, rows, taskRead: false, withFullAction: true,
+      roster: [job('j1', 'build project', 'running')],
+    })
+    h.app.setQuickTaskItems(MIXED_QUICK_ITEMS)
+    await h.vt.waitForRender()
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), true, `${cols}x${rows}: Quick admits the mixed list`)
+    const collected = new Set<string>()
+    const record = (): void => {
+      const lines = rawView(h.vt)
+      assert.ok(lines.every(line => visibleWidth(line) <= cols),
+        `${cols}x${rows}: every painted row fits the width:\n${lines.join('\n')}`)
+      for (const line of lines) {
+        const item = (line.includes('build project') || line.includes('Review plan') || line.includes('Shell Build'))
+          && line.includes('‣ ')
+        if (item || line.includes('Open Session Hub…')) collected.add(line)
+      }
+    }
+    record()
+    for (let step = 0; step < 8; step += 1) {
+      h.vt.sendInput('\x1b[B')
+      await h.vt.waitForRender()
+      record()
+    }
+    const joined = [...collected].join('\n')
+    assert.ok(joined.includes('build project') && joined.includes('· bash') && joined.includes('‣ Running'),
+      `${cols}x${rows}: Work row visible:\n${joined}`)
+    assert.ok(joined.includes('Review plan') && joined.includes('· side') && joined.includes('‣ Awaiting approval'),
+      `${cols}x${rows}: Side row keeps suffix/status:\n${joined}`)
+    assert.ok(joined.includes('Shell Build') && joined.includes('· terminal') && joined.includes('‣ Running'),
+      `${cols}x${rows}: Terminal row keeps suffix/status:\n${joined}`)
+    assert.ok(joined.includes('Open Session Hub…'), `${cols}x${rows}: Hub tail action stays whole:\n${joined}`)
+    h.app.dispose()
+  }
+})
+
+test('mixed fullscreen Quick scrolls, routes same-row clicks and opens the Hub tail at four sizes', async () => {
+  for (const [cols, rows] of QUICK_SIZES) {
+    const selectedValues: string[] = []
+    let fullOpens = 0
+    const h = await startQuick({
+      cols, rows, taskRead: false, withFullAction: true,
+      roster: [job('j1', 'build project', 'running')],
+      onQuickTaskSelect: value => { selectedValues.push(value); return true },
+      onQuickTaskOpenFull: () => { fullOpens += 1 },
+    })
+    h.app.setQuickTaskItems(MIXED_QUICK_ITEMS)
+    h.app.setFullscreen(true)
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), true, `${cols}x${rows}: fullscreen Quick opens`)
+    const firstRow = rawView(h.vt).findIndex(line => line.includes('build project') && line.includes('‣'))
+    assert.ok(firstRow >= 0, `${cols}x${rows}: the Work row paints:\n${view(h.vt)}`)
+    h.vt.sendInput(`\x1b[<0;5;${firstRow + 1}M`)
+    h.vt.sendInput(`\x1b[<0;5;${firstRow + 1}m`)
+    await h.vt.waitForRender()
+    assert.deepEqual(selectedValues, ['job:j1'], `${cols}x${rows}: same-row click routes the Work identity`)
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+
+    h.vt.sendInput('\x1b[B')
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    const bandRow = rawView(h.vt).findIndex(line => line.includes('build project') && line.includes('‣'))
+    assert.ok(bandRow >= 0)
+    h.vt.sendInput(`\x1b[<65;5;${bandRow + 1}M`)
+    await h.vt.waitForRender()
+    await h.vt.waitForRender()
+    assert.ok(rawView(h.vt).every(line => visibleWidth(line) <= cols), `${cols}x${rows}: wheel keeps the frame bounded`)
+
+    for (let step = 0; step < 8; step += 1) {
+      if (rawView(h.vt).some(line => line.includes('Open Session Hub…'))) break
+      h.vt.sendInput('\x1b[B')
+      await h.vt.waitForRender()
+    }
+    let actionRow = rawView(h.vt).findIndex(line => line.includes('Open Session Hub…'))
+    assert.ok(actionRow >= 0, `${cols}x${rows}: scrolling reaches the Hub tail:\n${view(h.vt)}`)
+    for (let step = 0; step < 8 && !rawView(h.vt)[actionRow]!.includes('> ➜ Open Session Hub…'); step += 1) {
+      h.vt.sendInput('\x1b[B')
+      await h.vt.waitForRender()
+      actionRow = rawView(h.vt).findIndex(line => line.includes('Open Session Hub…'))
+      assert.ok(actionRow >= 0)
+    }
+    h.vt.sendInput(`\x1b[<0;5;${actionRow + 1}M`)
+    h.vt.sendInput(`\x1b[<0;5;${actionRow + 1}m`)
+    await h.vt.waitForRender()
+    assert.equal(fullOpens, 1, `${cols}x${rows}: clicking the Hub tail opens it once`)
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    h.app.dispose()
+  }
 })

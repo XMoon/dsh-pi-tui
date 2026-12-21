@@ -104,6 +104,16 @@ export interface SessionHubCoordinatorDeps {
 export interface SessionHubCoordinator {
   /** Wrap the base PiTui presentation; only `openBrowser` is intercepted. */
   asTaskCenterPresentation(base: TaskCenterPresentationPort): TaskCenterPresentationPort
+  /** Resync the Quick Side subscription and projection for the current parent. */
+  syncQuickSession(): void
+  /** Whether the on-demand single `TerminalPort.list()` probe is admissible. */
+  canProbeQuickTerminals(): boolean
+  /** Trigger or join one in-flight, abortable `TerminalPort.list()` probe. */
+  probeQuickTerminals(mode: 'active' | 'probe', onSettled?: (found: boolean) => void): void
+  /** Abort any in-flight probe and discard temporary terminal rows. */
+  clearQuickTerminals(): void
+  /** Unified Quick selection dispatch; `false` hands Work rows to TaskRuntime. */
+  openQuickItem(value: string): boolean
   /** `/side list` entry. */
   openSideList(): CommandResult
   /** `/terminals` entry. */
@@ -120,6 +130,59 @@ interface PreviewState {
   closer?: () => void
   key?: string
   state?: SessionHubJobPreviewState
+}
+
+interface QuickTerminalProbe {
+  readonly seq: number
+  readonly parentSessionId: string
+  readonly sessionGeneration: number
+  readonly abort: AbortController
+  onSettled: ((found: boolean) => void) | undefined
+}
+
+function sideQuickStatus(item: SideConversationSummary): string {
+  if (item.status !== 'attention') return 'running'
+  switch (item.attentionKind) {
+    case 'question': return 'awaiting answer'
+    case 'approval': return 'awaiting approval'
+    case 'plan-review': return 'plan review'
+    default: return 'attention'
+  }
+}
+
+function projectQuickHubItems(
+  workItems: readonly TaskPanelItem[],
+  sides: readonly SideConversationSummary[],
+  terminals: readonly WebTerminalInfo[],
+): TaskPanelItem[] {
+  const items = [...workItems]
+  for (const item of sides) {
+    if (item.status !== 'attention' && item.status !== 'running') continue
+    items.push({
+      value: `side:${item.sessionId}`,
+      label: item.displayTitle,
+      suffix: 'side',
+      status: sideQuickStatus(item),
+      source: 'side',
+      active: item.status === 'running',
+      attention: item.status === 'attention',
+      canOpen: true,
+      canStop: false,
+    })
+  }
+  for (const info of terminals) {
+    items.push({
+      value: `terminal:${info.id}`,
+      label: sanitizeDisplayText(info.title).trim() || 'Untitled terminal',
+      suffix: 'terminal',
+      status: 'running',
+      source: 'terminal',
+      active: true,
+      canOpen: true,
+      canStop: false,
+    })
+  }
+  return items
 }
 
 interface HubLease {
@@ -211,11 +274,260 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   let mountSequence = 0
   // Fences in-flight terminal attaches across session reset/dispose; Hub remounts keep them valid.
   let sessionGeneration = 0
+  let quickPresentationSink: TaskCenterPresentationPort | undefined
+  let lastWorkQuickItems: TaskPanelItem[] = []
+  let activeQuickTerminals: readonly WebTerminalInfo[] = []
+  let quickSideSubscription: { readonly parentSessionId: string; readonly unsubscribe: () => void } | undefined
+  let quickTerminalProbeSeq = 0
+  let quickTerminalProbe: QuickTerminalProbe | undefined
 
   const parentOf = (): string | undefined => {
     const side = deps.sideSurface()
     const active = side?.activeSideRef()
     return active?.parentSessionId ?? deps.ownership.currentSessionId()
+  }
+
+  const settleQuickTerminalProbe = (probe: QuickTerminalProbe, found: boolean): void => {
+    const onSettled = probe.onSettled
+    if (onSettled === undefined) return
+    probe.onSettled = undefined
+    onSettled(found)
+  }
+
+  const releaseQuickSideSubscription = (): void => {
+    const subscription = quickSideSubscription
+    quickSideSubscription = undefined
+    subscription?.unsubscribe()
+  }
+
+  const publishMergedQuickItems = (): void => {
+    if (disposed || deps.isCleanedUp() || quickPresentationSink === undefined) return
+    const parentId = parentOf()
+    if (parentId === undefined) {
+      quickPresentationSink.setQuickTaskItems([...lastWorkQuickItems])
+      return
+    }
+    let sides: readonly SideConversationSummary[] = []
+    if (deps.sidechat.available()) {
+      const snapshot = deps.sidechat.readSideConversations(parentId)
+      if (snapshot.availability === 'ready') sides = snapshot.items
+    }
+    quickPresentationSink.setQuickTaskItems(projectQuickHubItems(lastWorkQuickItems, sides, activeQuickTerminals))
+  }
+
+  const syncQuickSideSubscription = (): void => {
+    const parentId = parentOf()
+    if (!deps.sidechat.available() || parentId === undefined || disposed || deps.isCleanedUp()) {
+      releaseQuickSideSubscription()
+      return
+    }
+    if (quickSideSubscription?.parentSessionId === parentId) return
+    releaseQuickSideSubscription()
+    const unsubscribe = deps.sidechat.subscribeSideConversations(parentId, () => {
+      if (disposed || deps.isCleanedUp() || parentOf() !== parentId) return
+      publishMergedQuickItems()
+    })
+    quickSideSubscription = { parentSessionId: parentId, unsubscribe }
+  }
+
+  const syncQuickSession = (): void => {
+    if (disposed || deps.isCleanedUp()) return
+    syncQuickSideSubscription()
+    publishMergedQuickItems()
+  }
+
+  const canProbeQuickTerminals = (): boolean =>
+    !disposed
+    && !deps.isCleanedUp()
+    && deps.display().supportsTaskCenter
+    && deps.terminal !== undefined
+    && deps.attachTerminal !== undefined
+    && parentOf() !== undefined
+
+  const probeQuickTerminals = (mode: 'active' | 'probe', onSettled?: (found: boolean) => void): void => {
+    if (!canProbeQuickTerminals()) {
+      onSettled?.(false)
+      return
+    }
+    const parentSessionId = parentOf()!
+    const parentSubject = deps.ownership.captureSubject()
+    const probeGeneration = sessionGeneration
+    const existing = quickTerminalProbe
+    if (existing !== undefined
+      && existing.parentSessionId === parentSessionId
+      && existing.sessionGeneration === probeGeneration) {
+      if (mode === 'active') {
+        settleQuickTerminalProbe(existing, false)
+        return
+      }
+      if (onSettled !== undefined) {
+        const previous = existing.onSettled
+        existing.onSettled = undefined
+        previous?.(false)
+        existing.onSettled = onSettled
+      }
+      return
+    }
+    if (existing !== undefined) {
+      quickTerminalProbe = undefined
+      settleQuickTerminalProbe(existing, false)
+      existing.abort.abort()
+    }
+    const abort = new AbortController()
+    const seq = ++quickTerminalProbeSeq
+    const probe: QuickTerminalProbe = {
+      seq,
+      parentSessionId,
+      sessionGeneration: probeGeneration,
+      abort,
+      onSettled,
+    }
+    quickTerminalProbe = probe
+    const probeCurrent = (): boolean =>
+      !disposed
+      && !deps.isCleanedUp()
+      && !abort.signal.aborted
+      && sessionGeneration === probeGeneration
+      && quickTerminalProbeSeq === seq
+      && parentOf() === parentSessionId
+      && (parentSubject === undefined || deps.ownership.isSubjectCurrent(parentSubject))
+    runOwned('quick terminals list', () => deps.terminal!.list(parentSessionId, abort.signal), {
+      diag: deps.diag,
+      sessionId: () => parentSessionId,
+      isCancellation: () => disposed || deps.isCleanedUp() || abort.signal.aborted
+        || sessionGeneration !== probeGeneration || quickTerminalProbeSeq !== seq,
+      onResult: (terminals) => {
+        if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
+        if (!probeCurrent()) {
+          settleQuickTerminalProbe(probe, false)
+          return
+        }
+        const running = terminals.filter(info => info.state === 'running')
+        if (running.length === 0) {
+          if (activeQuickTerminals.length > 0) {
+            activeQuickTerminals = []
+            publishMergedQuickItems()
+          }
+          settleQuickTerminalProbe(probe, false)
+          return
+        }
+        activeQuickTerminals = running
+        publishMergedQuickItems()
+        settleQuickTerminalProbe(probe, probeCurrent())
+      },
+      onCancel: () => {
+        if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
+        settleQuickTerminalProbe(probe, false)
+      },
+      onError: (error) => {
+        if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
+        deps.diag.debug('quick terminals list unavailable', { error: safeErrorMessage(error) })
+        settleQuickTerminalProbe(probe, false)
+      },
+    })
+  }
+
+  const clearQuickTerminals = (): void => {
+    quickTerminalProbeSeq += 1
+    const probe = quickTerminalProbe
+    quickTerminalProbe = undefined
+    if (probe !== undefined) {
+      probe.abort.abort()
+      settleQuickTerminalProbe(probe, false)
+    }
+    if (activeQuickTerminals.length > 0) {
+      activeQuickTerminals = []
+      publishMergedQuickItems()
+    }
+  }
+
+  const openQuickItem = (value: string): boolean => {
+    if (disposed || deps.isCleanedUp() || !deps.display().supportsTaskCenter) return false
+    if (value.startsWith('side:')) {
+      const sideSessionId = value.slice('side:'.length)
+      const parentSessionId = parentOf()
+      if (parentSessionId === undefined || !deps.sidechat.available()) return true
+      const snapshot = deps.sidechat.readSideConversations(parentSessionId)
+      if (snapshot.availability !== 'ready') return true
+      const target = snapshot.items.find(item => item.sessionId === sideSessionId)
+      if (target === undefined || (target.status !== 'attention' && target.status !== 'running')) return true
+      const surface = deps.sideSurface()
+      if (surface === undefined) {
+        deps.notify('Side conversations are unavailable.', 'error')
+        return true
+      }
+      if (surface.activeSideRef()?.sideSessionId === sideSessionId) return true
+      const openGeneration = sessionGeneration
+      const parentSubject = deps.ownership.captureSubject()
+      const wasInSide = surface.activeSideRef() !== undefined
+      const openCurrent = (): boolean =>
+        !disposed
+        && !deps.isCleanedUp()
+        && sessionGeneration === openGeneration
+        && parentOf() === parentSessionId
+        && (parentSubject === undefined || deps.ownership.isSubjectCurrent(parentSubject))
+      runOwned('side quick open conversation', (): Promise<SessionHubSideOperationResult> => {
+        if (wasInSide) {
+          if (deps.sideSurface()?.activeSideRef() !== undefined) {
+            deps.sideSurface()?.exitToMain({ restoreMainDraft: true })
+          }
+        }
+        const currentSurface = deps.sideSurface()
+        if (currentSurface === undefined) {
+          return Promise.resolve({ kind: 'error' as const, text: 'Side conversations are unavailable.' })
+        }
+        return currentSurface.openExistingSide(parentSessionId, sideSessionId)
+      }, {
+        diag: deps.diag,
+        sessionId: () => parentSessionId,
+        onResult: (result) => {
+          if (!openCurrent()) return
+          if (result.kind === 'error') deps.notify(result.text ?? 'Could not open the side conversation.', 'error')
+          else if (result.kind === 'info' && result.text !== undefined) deps.notify(result.text, 'info')
+        },
+        onError: (error) => {
+          if (!openCurrent()) return
+          deps.notify(`Could not open the side conversation: ${safeErrorMessage(error)}`, 'error')
+        },
+      })
+      return true
+    }
+    if (value.startsWith('terminal:')) {
+      const terminalId = value.slice('terminal:'.length) as WebTerminalId
+      const target = activeQuickTerminals.find(info => info.id === terminalId && info.state === 'running')
+      const parentSessionId = parentOf()
+      const attach = deps.attachTerminal
+      if (target === undefined || parentSessionId === undefined || attach === undefined) {
+        activeQuickTerminals = []
+        publishMergedQuickItems()
+        return true
+      }
+      activeQuickTerminals = []
+      publishMergedQuickItems()
+      const attachGeneration = sessionGeneration
+      const parentSubject = deps.ownership.captureSubject()
+      const attachCurrent = (): boolean =>
+        !disposed
+        && !deps.isCleanedUp()
+        && sessionGeneration === attachGeneration
+        && parentOf() === parentSessionId
+        && (parentSubject === undefined || deps.ownership.isSubjectCurrent(parentSubject))
+      runOwned('companion open terminal', () => attach(parentSessionId, terminalId, { title: target.title }), {
+        diag: deps.diag,
+        sessionId: () => parentSessionId,
+        isCancellation: () => !attachCurrent(),
+        onResult: (outcome) => {
+          if (!attachCurrent()) return
+          if (outcome.kind === 'fullscreen') deps.notify(...terminalAttachNotice(target, outcome.outcome))
+        },
+        onError: (error) => {
+          if (!attachCurrent()) return
+          deps.notify(`Terminal attach failed: ${safeErrorMessage(error)}`, 'error')
+        },
+      })
+      return true
+    }
+    return false
   }
 
   const isLeaseCurrent = (lease: HubLease): boolean =>
@@ -1223,11 +1535,23 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
 
   return {
     asTaskCenterPresentation(base) {
+      quickPresentationSink = base
       return {
         ...base,
         openBrowser,
+        setQuickTaskItems: (items) => {
+          if (disposed) return
+          lastWorkQuickItems = [...items]
+          syncQuickSideSubscription()
+          publishMergedQuickItems()
+        },
       }
     },
+    syncQuickSession,
+    canProbeQuickTerminals,
+    probeQuickTerminals,
+    clearQuickTerminals,
+    openQuickItem,
     openSideList() {
       if (disposed) return { kind: 'error', text: 'Session Hub is unavailable.' }
       if (!deps.display().supportsTaskCenter) {
@@ -1323,6 +1647,17 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       sessionGeneration += 1
       pendingAttachHub = undefined
       previewPaused = false
+      quickTerminalProbeSeq += 1
+      const probe = quickTerminalProbe
+      quickTerminalProbe = undefined
+      if (probe !== undefined) {
+        probe.abort.abort()
+        settleQuickTerminalProbe(probe, false)
+      }
+      activeQuickTerminals = []
+      lastWorkQuickItems = []
+      releaseQuickSideSubscription()
+      if (quickPresentationSink !== undefined) quickPresentationSink.setQuickTaskItems([])
       const lease = activeHub
       if (lease !== undefined && !lease.retired) {
         lease.handle?.close()
@@ -1335,6 +1670,16 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       mountSequence += 1
       sessionGeneration += 1
       pendingAttachHub = undefined
+      quickTerminalProbeSeq += 1
+      const probe = quickTerminalProbe
+      quickTerminalProbe = undefined
+      if (probe !== undefined) {
+        probe.abort.abort()
+        settleQuickTerminalProbe(probe, false)
+      }
+      activeQuickTerminals = []
+      lastWorkQuickItems = []
+      releaseQuickSideSubscription()
       const lease = activeHub
       activeHub = undefined
       if (lease !== undefined) {

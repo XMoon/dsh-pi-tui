@@ -22,7 +22,7 @@ import type { TuiMouseEvent } from '@xmoon76/pi-tui'
 import { TaskQuickAccessory, TASK_QUICK_MAX_ROWS, planTaskQuickLayout, type TaskQuickLayout } from '../../src/tui/panels/task-quick-accessory.ts'
 import { quickTaskProjection } from '../../src/app/surface/task-runtime.ts'
 import { buildTaskRows } from '../../src/domain/task/browser.ts'
-import { color } from '../../src/tui/theme/runtime.ts'
+import { color, taskStatusColor, taskStatusWord } from '../../src/tui/theme/runtime.ts'
 import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import type { QuestionAttentionRow } from '../../src/app/surface/question-controller.ts'
 
@@ -139,7 +139,7 @@ test('the Full action is omitted without its callback', () => {
   const h = harness()
   focus(h, [item('job:a'), item('job:b')])
   const rows = h.accessory.render(80).map(strip)
-  assert.ok(!rows.some(row => row.includes('Open Task Center…')))
+  assert.ok(!rows.some(row => row.includes('Open Session Hub…')))
   h.accessory.handleInput('\x1b[B')
   h.accessory.handleInput('\x1b[B')
   h.accessory.handleInput('\x1b[B')
@@ -155,8 +155,8 @@ test('the typed Full action follows all real tasks and never enters task selecti
   for (let index = 0; index < tasks.length; index += 1) h.accessory.handleInput('\x1b[B')
 
   const rows = h.accessory.render(80).map(strip)
-  const actionRow = rows.find(row => row.includes('Open Task Center…'))
-  assert.ok(actionRow?.startsWith('> ➜ Open Task Center…'), `the last navigation target is selected:
+  const actionRow = rows.find(row => row.includes('Open Session Hub…'))
+  assert.ok(actionRow?.startsWith('> ➜ Open Session Hub…'), `the last navigation target is selected:
 ${rows.join('\n')}`)
   assert.equal(h.accessory.selected, undefined, 'the Full action is not exposed as a TaskPanelItem value')
   assert.deepEqual(h.activations(), [], 'navigating to the action cannot produce a fake task selection')
@@ -178,8 +178,8 @@ test('PageDown uses the painted navigation window, including the action target',
   assert.equal(h.accessory.selected, 'job:d', 'the first page advances by three painted navigation rows')
   h.accessory.handleInput('\x1b[6~')
   assert.equal(h.accessory.selected, undefined, 'the next page clamps to the appended Full action')
-  const actionRow = h.accessory.render(80).map(strip).find(row => row.includes('Open Task Center…'))
-  assert.ok(actionRow?.startsWith('> ➜ Open Task Center…'))
+  const actionRow = h.accessory.render(80).map(strip).find(row => row.includes('Open Session Hub…'))
+  assert.ok(actionRow?.startsWith('> ➜ Open Session Hub…'))
 })
 
 test('open-full selection survives task insertion, reorder and status refresh', () => {
@@ -194,8 +194,8 @@ test('open-full selection survives task insertion, reorder and status refresh', 
   ])
   assert.equal(h.accessory.selected, undefined, 'a surviving typed action remains selected after N changes')
   const rows = h.accessory.render(80).map(strip)
-  const actionRow = rows.find(row => row.includes('Open Task Center…'))
-  assert.ok(actionRow?.startsWith('> ➜ Open Task Center…'))
+  const actionRow = rows.find(row => row.includes('Open Session Hub…'))
+  assert.ok(actionRow?.startsWith('> ➜ Open Session Hub…'))
   assert.equal(h.accessory.getItems().length, 4)
   assert.match(rows[1]!, /showing 3-4\/4$/, 'the header still counts visible real task rows only')
 
@@ -215,12 +215,12 @@ test('wheel reaches the action window without changing Enter before repaint', ()
 
   const scrolled = h.accessory.render(80).map(strip)
   assert.match(scrolled[1]!, /showing 4-5\/5$/, 'the task range ignores the visible action tail')
-  assert.ok(scrolled.some(row => row.includes('➜ Open Task Center…')), 'wheel scrolling reaches the action row')
+  assert.ok(scrolled.some(row => row.includes('➜ Open Session Hub…')), 'wheel scrolling reaches the action row')
   assert.equal(h.accessory.selected, 'job:d', 'wheel paint clamps selection to the new visible task edge')
   h.accessory.handleInput('\x1b[B')
   h.accessory.handleInput('\x1b[B')
-  const selectedAction = h.accessory.render(80).map(strip).find(row => row.includes('Open Task Center…'))
-  assert.ok(selectedAction?.startsWith('> ➜ Open Task Center…'))
+  const selectedAction = h.accessory.render(80).map(strip).find(row => row.includes('Open Session Hub…'))
+  assert.ok(selectedAction?.startsWith('> ➜ Open Session Hub…'))
 
   const pending = harness({ openFull: true })
   focus(pending, [item('job:a'), item('job:b'), item('job:c'), item('job:d'), item('job:e')])
@@ -238,18 +238,18 @@ test('the Full action keeps the real-task range and renders one clipped physical
     const before = h.accessory.render(cols)
     const plainBefore = before.map(strip)
     assert.match(plainBefore[1]!, /^Task Quick\s+showing 1-1\/1$/, 'the action is excluded from N')
-    const unselected = before.find(row => strip(row).includes('Open Task Center…'))!
-    assert.ok(strip(unselected).startsWith('  ➜ Open Task Center…'))
+    const unselected = before.find(row => strip(row).includes('Open Session Hub…'))!
+    assert.ok(strip(unselected).startsWith('  ➜ Open Session Hub…'))
     assert.ok(unselected.includes(color.textMuted('➜ ')), 'the arrow remains textMuted')
-    assert.ok(unselected.includes(color.textMuted('Open Task Center…')), 'the unselected label is textMuted')
+    assert.ok(unselected.includes(color.textMuted('Open Session Hub…')), 'the unselected label is textMuted')
     assert.equal(visibleWidth(unselected), cols)
     assert.equal(visibleWidth('➜'), 1)
 
     h.accessory.handleInput('\x1b[B')
-    const selected = h.accessory.render(cols).find(row => strip(row).includes('Open Task Center…'))!
-    assert.ok(strip(selected).startsWith('> ➜ Open Task Center…'))
+    const selected = h.accessory.render(cols).find(row => strip(row).includes('Open Session Hub…'))!
+    assert.ok(strip(selected).startsWith('> ➜ Open Session Hub…'))
     assert.ok(selected.includes(color.textMuted('➜ ')), 'selection does not recolor the arrow')
-    assert.ok(selected.includes(color.textStrong('Open Task Center…')), 'the selected label is textStrong')
+    assert.ok(selected.includes(color.textStrong('Open Session Hub…')), 'the selected label is textStrong')
     assert.equal(visibleWidth(selected), cols)
   }
 })
@@ -264,8 +264,69 @@ test('an action-only visible window has no fabricated task position', () => {
   assert.equal(rows.length, 2)
   assert.equal(rows[0]!.trimEnd(), 'Task Quick')
   assert.ok(!rows[0]!.includes('showing') && !rows[0]!.includes('/1'))
-  assert.ok(rows[1]!.startsWith('> ➜ Open Task Center…'))
+  assert.ok(rows[1]!.startsWith('> ➜ Open Session Hub…'))
   assert.equal(h.accessory.anchoredValue, undefined, 'an action anchor is not a task value')
+})
+
+test('mixed Work/Side/Terminal rows keep status colors, suffixes and the 44-col floor', () => {
+  assert.equal(taskStatusWord('awaiting approval'), 'Awaiting approval')
+  assert.equal(taskStatusWord('plan review'), 'Plan review')
+  assert.equal(taskStatusWord('attention'), 'Attention')
+  assert.equal(taskStatusColor('awaiting approval'), color.warning)
+  assert.equal(taskStatusColor('plan review'), color.warning)
+  assert.equal(taskStatusColor('attention'), color.warning)
+  assert.equal(taskStatusColor('running'), color.primary)
+  assert.equal(taskStatusColor('awaiting answer'), color.textMuted)
+
+  const h = harness({ cols: 44, rows: 40, chrome: 4, openFull: true })
+  focus(h, [
+    item('job:build', { label: 'Build project', suffix: 'bash', status: 'running', source: 'job', active: true, canOpen: true }),
+    item('side:approval', { label: 'Review plan', suffix: 'side', status: 'awaiting approval', source: 'side', attention: true, canOpen: true, canStop: false }),
+    item('side:review', { label: 'Plan review', suffix: 'side', status: 'plan review', source: 'side', attention: true, canOpen: true, canStop: false }),
+    item('side:question', { label: 'Ask user', suffix: 'side', status: 'awaiting answer', source: 'side', attention: true, canOpen: true, canStop: false }),
+    item('terminal:t1', { label: 'Shell Build', suffix: 'terminal', status: 'running', source: 'terminal', active: true, canOpen: true, canStop: false }),
+  ])
+  const paint = (): string[] => {
+    const lines = h.accessory.render(44)
+    assert.ok(lines.length <= TASK_QUICK_MAX_ROWS)
+    assert.ok(lines.every(line => visibleWidth(line) <= 44), `rows must fit 44 columns:\n${lines.map(strip).join('\n')}`)
+    return lines
+  }
+
+  const first = paint()
+  const firstPlain = first.map(strip)
+  assert.ok(firstPlain.some(row => row.includes('Build project') && row.includes('· bash') && row.includes('‣ Running')))
+  const approval = first.find(row => strip(row).includes('Review plan'))!
+  assert.ok(strip(approval).includes('· side'))
+  assert.ok(strip(approval).endsWith('‣ Awaiting approval'))
+  assert.ok(approval.includes(color.warning('‣ Awaiting approval')))
+  const review = first.find(row => strip(row).includes('Plan review'))!
+  assert.ok(strip(review).includes('· side'))
+  assert.ok(review.includes(color.warning('‣ Plan review')))
+
+  for (let step = 0; step < 2; step += 1) {
+    assert.deepEqual(
+      h.accessory.handleMouse({ ...wheel(1, 1, { width: 44, height: 5 }) }),
+      { handled: true, render: true },
+    )
+    paint()
+  }
+  const later = paint()
+  const question = later.find(row => strip(row).includes('Ask user'))!
+  assert.ok(strip(question).includes('· side'))
+  assert.ok(question.includes(color.textMuted('‣ Awaiting answer')), 'awaiting answer keeps the muted token')
+  const terminal = later.find(row => strip(row).includes('Shell Build'))!
+  assert.ok(strip(terminal).includes('· terminal'))
+  assert.ok(terminal.includes(color.primary('‣ Running')))
+
+  assert.deepEqual(
+    h.accessory.handleMouse({ ...wheel(1, 1, { width: 44, height: 5 }) }),
+    { handled: true, render: true },
+  )
+  const tail = paint().map(strip)
+  assert.ok(tail.some(row => row.includes('Open Session Hub…')), 'the tail action stays whole at 44 columns')
+  assert.ok(tail.some(row => row.includes('Ask user') && row.includes('· side')), 'Side rows stay reachable')
+  assert.ok(tail.every(row => visibleWidth(row) <= 44))
 })
 
 test('grant ladder: the transcript floor, the chrome and the accessory ceiling are all kept', () => {
@@ -627,7 +688,7 @@ test('Fullscreen Full-action clicks require a live matching target and painted f
   const positive = harness({ openFull: true })
   focus(positive, [item('job:a')])
   const painted = positive.accessory.render(80)
-  const actionRow = painted.findIndex(line => strip(line).includes('Open Task Center…'))
+  const actionRow = painted.findIndex(line => strip(line).includes('Open Session Hub…'))
   assert.ok(actionRow >= 0)
   assert.deepEqual(positive.accessory.handleMouse(pointer(painted.length, 'press', actionRow)),
     { handled: true, capture: true })
@@ -639,7 +700,7 @@ test('Fullscreen Full-action clicks require a live matching target and painted f
   const moved = harness({ openFull: true })
   focus(moved, [item('job:a')])
   const movedRows = moved.accessory.render(80)
-  const movedAction = movedRows.findIndex(line => strip(line).includes('Open Task Center…'))
+  const movedAction = movedRows.findIndex(line => strip(line).includes('Open Session Hub…'))
   const taskRow = movedRows.findIndex(line => strip(line).includes('job:a'))
   moved.accessory.handleMouse(pointer(movedRows.length, 'press', movedAction))
   moved.accessory.handleMouse(pointer(movedRows.length, 'release', taskRow))
@@ -650,7 +711,7 @@ test('Fullscreen Full-action clicks require a live matching target and painted f
   const repainted = harness({ openFull: true })
   focus(repainted, [item('job:a')])
   const oldRows = repainted.accessory.render(80)
-  const oldAction = oldRows.findIndex(line => strip(line).includes('Open Task Center…'))
+  const oldAction = oldRows.findIndex(line => strip(line).includes('Open Session Hub…'))
   repainted.accessory.handleMouse(pointer(oldRows.length, 'press', oldAction))
   repainted.accessory.render(80)
   repainted.accessory.handleMouse(pointer(oldRows.length, 'release', oldAction))
@@ -660,7 +721,7 @@ test('Fullscreen Full-action clicks require a live matching target and painted f
   const emptied = harness({ openFull: true })
   focus(emptied, [item('job:a')])
   const emptyRows = emptied.accessory.render(80)
-  const emptyAction = emptyRows.findIndex(line => strip(line).includes('Open Task Center…'))
+  const emptyAction = emptyRows.findIndex(line => strip(line).includes('Open Session Hub…'))
   emptied.accessory.handleMouse(pointer(emptyRows.length, 'press', emptyAction))
   emptied.accessory.setItems([])
   emptied.accessory.handleMouse(pointer(emptyRows.length, 'release', emptyAction))
@@ -670,7 +731,7 @@ test('Fullscreen Full-action clicks require a live matching target and painted f
   const blurred = harness({ openFull: true })
   focus(blurred, [item('job:a')])
   const blurRows = blurred.accessory.render(80)
-  const blurAction = blurRows.findIndex(line => strip(line).includes('Open Task Center…'))
+  const blurAction = blurRows.findIndex(line => strip(line).includes('Open Session Hub…'))
   blurred.accessory.handleMouse(pointer(blurRows.length, 'press', blurAction))
   blurred.accessory.deactivate()
   blurred.accessory.focused = false
