@@ -247,6 +247,9 @@ export interface TaskRuntime {
   diag(): Diag
   /** The dock/roster feed (the original `refreshTasks`). */
   refreshTasks(): void
+  /** Republish the current Quick projection (used after the Hub interception
+   *  attaches so an already-committed Work/Side list is not stranded). */
+  republishQuickProjection(): void
   /** A CATALOG refresh of the subagent half (re-lists descendants). */
   refreshAgents(): void
   /** A RUNTIME-only refresh of the subagent half (NEVER re-lists). */
@@ -1782,6 +1785,9 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     },
     refreshTasks() {
       refreshTasks()
+    },
+    republishQuickProjection() {
+      publishQuickProjection()
     },
     diag() {
       return taskDiag()

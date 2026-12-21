@@ -1143,3 +1143,82 @@ test('Shift+F opens fullscreen in normal Side state and is ignored in search, re
   archive.overlay.handleInput('\x1b[102;2u')
   assert.deepEqual(archive.calls, [], 'pending archive confirmation never triggers fullscreen open')
 })
+
+test('four screen sizes × four tabs fit the grant, switch by mouse and keep the wide preview inert', () => {
+  const sizes = [
+    { screen: [120, 40], inner: [104, 28], wide: true },
+    { screen: [88, 28], inner: [80, 24], wide: false },
+    { screen: [72, 24], inner: [64, 20], wide: false },
+    { screen: [44, 16], inner: [40, 14], wide: false },
+  ] as const
+  for (const { screen, inner, wide } of sizes) {
+    const [screenCols, screenRows] = screen
+    const [innerWidth, innerRows] = inner
+    const { overlay, selected } = makeOverlay({
+      sidechatAvailable: true,
+      side: sideState([
+        sideRow(0, { status: 'attention', attentionKind: 'approval', displayTitle: 'Needs approval' }),
+        sideRow(1, { status: 'running', running: true, displayTitle: 'Working side' }),
+      ]),
+      terminalsAvailable: true,
+      terminals: terminalsState([terminalInfo({ id: 'term-1' as WebTerminalId, title: 'Build terminal' })]),
+      work: { items: [job(), subagent()], team: teamPresentation() },
+    })
+    overlay.setLayout(innerWidth, innerRows, screenCols)
+    const tabs = [
+      { id: 'work', label: 'Work' },
+      { id: 'side', label: 'Side' },
+      { id: 'terminals', label: screenCols === 44 ? 'Term' : 'Terminals' },
+      { id: 'team', label: 'Team' },
+    ] as const
+    for (const tab of tabs) {
+      const frameBefore = overlay.render(innerWidth).map(strip)
+      assert.ok(frameBefore.length <= innerRows, `${screenCols}x${screenRows}: tab ${tab.id} height fits`)
+      assert.ok(frameBefore.every(line => visibleWidth(line) <= innerWidth),
+        `${screenCols}x${screenRows}: tab ${tab.id} width fits:\n${frameBefore.join('\n')}`)
+      const header = frameBefore[0]!
+      const col = header.indexOf(tab.label)
+      assert.ok(col >= 0, `${screenCols}x${screenRows}: header advertises ${tab.label}:\n${header}`)
+      const x = visibleWidth(header.slice(0, col)) + 1
+      assert.equal(overlay.handleMouse(hubMouse('press', x, 0, innerWidth, frameBefore.length))?.handled, true)
+      assert.equal(overlay.handleMouse(hubMouse('click', x, 0, innerWidth, frameBefore.length))?.handled, true)
+      assert.equal(overlay.getActiveTab(), tab.id, `${screenCols}x${screenRows}: mouse selects ${tab.id}`)
+      const frame = overlay.render(innerWidth).map(strip)
+      assert.ok(frame.length <= innerRows, `${screenCols}x${screenRows}: switched ${tab.id} height fits`)
+      assert.ok(frame.every(line => visibleWidth(line) <= innerWidth),
+        `${screenCols}x${screenRows}: switched ${tab.id} width fits:\n${frame.join('\n')}`)
+      assert.ok(frame.join('\n').includes('Esc'), `${screenCols}x${screenRows}: ${tab.id} keeps the exit hint`)
+      if (wide && tab.id === 'work') {
+        const previewRow = frame.findIndex(line => line.includes('Preview · build'))
+        assert.ok(previewRow >= 0, `wide Work keeps its preview:\n${frame.join('\n')}`)
+        const previewCol = frame[previewRow]!.indexOf('Preview · build')
+        assert.equal(overlay.handleMouse(hubMouse('press', previewCol + 2, previewRow, innerWidth, frame.length)), undefined,
+          'the wide right preview stays pointer-inert for press')
+        assert.equal(overlay.handleMouse(hubMouse('wheel', previewCol + 2, previewRow, innerWidth, frame.length)), undefined,
+          'the wide right preview stays pointer-inert for wheel')
+        assert.deepEqual(selected, [])
+        const reviewRow = frame.findIndex((line, index) => index > 0 && line.trimStart().startsWith('review'))
+        assert.ok(reviewRow > 0, `wide Work paints the second list row:\n${frame.join('\n')}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', 2, reviewRow, innerWidth, frame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', 2, reviewRow, innerWidth, frame.length))?.handled, true)
+        assert.deepEqual(selected, ['agent:1'],
+          `a painted left-list row click routes the selected Work row (row=${reviewRow} ${JSON.stringify(frame[reviewRow])})\n${frame.join('\n')}`)
+        const barFrame = overlay.render(innerWidth).map(strip)
+        const bar = barFrame.at(-1)!
+        const openX = bar.indexOf('Enter open')
+        assert.ok(openX >= 0, `wide Work action bar advertises Enter open:\n${bar}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', openX, barFrame.length - 1, innerWidth, barFrame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', openX, barFrame.length - 1, innerWidth, barFrame.length))?.handled, true)
+        assert.deepEqual(selected, ['agent:1', 'agent:1'], 'the action-bar target routes the selected row')
+      }
+      if (screenCols === 44 && tab.id === 'work') {
+        const workRow = frame.findIndex((line, index) => index > 0 && line.includes('build'))
+        assert.ok(workRow > 0, `44x16 Work paints a list row:\n${frame.join('\n')}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', 2, workRow, innerWidth, frame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', 2, workRow, innerWidth, frame.length))?.handled, true)
+        assert.deepEqual(selected, ['job:1'], 'the 44x16 painted list row hit routes the selected row')
+      }
+    }
+    assert.ok(screenRows > 0)
+  }
+})

@@ -110,7 +110,7 @@ export interface TaskPanelItem {
   /** Source and semantic capabilities. */
   /** Work-domain source, or `question` for human-required Question attention
    *  (a NON-work row: it has no stop semantics and never counts as active work). */
-  readonly source?: 'subagent' | 'job' | 'question'
+  readonly source?: 'subagent' | 'job' | 'question' | 'side' | 'terminal'
   readonly canOpen?: boolean
   readonly canStop?: boolean
   readonly active?: boolean

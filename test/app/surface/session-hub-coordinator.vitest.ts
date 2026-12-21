@@ -15,7 +15,8 @@ import type {
 import { TuiApp, type OwnedRunner } from '../../../src/tui-app.ts'
 import { VirtualTerminal } from '../../support/virtual-terminal.ts'
 import { waitForFrame } from '../../support/frame-wait.ts'
-import { createDiag } from '../../../src/runtime/process/diagnostics.ts'
+import { createDiag, type Diag } from '../../../src/runtime/process/diagnostics.ts'
+import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { runOwned } from '../../../src/runtime/process/tasks.ts'
 import { pituiDisplaySeam } from '../../../src/app/surface/display-seam-pitui.ts'
 import { pituiTaskCenterPresentation } from '../../../src/app/surface/task-presentation-pitui.ts'
@@ -56,8 +57,12 @@ import type {
 import type { TaskPanelItem } from '../../../src/app/surface/task-presentation.ts'
 import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
 import { TERMINAL_OPEN_FULLSCREEN_LABEL } from '../../../src/tui/keybindings/hints.ts'
+import { createSurfaceRuntime, type SurfaceMountDeps } from '../../../src/app/surface/runtime.ts'
+import { createPluginManagerWorkspacePanel } from '../../../src/tui/plugin-manager/workspace.ts'
+import { installVirtualProcessTerminal } from '../../support/runner-harness.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+const strip = (text: string): string => stripTerminalSequences(text)
 
 const TERM_ID = 'term-1' as WebTerminalId
 const AGENT_ID = 'term-agent' as WebTerminalId
@@ -100,6 +105,10 @@ class TestTerminalPort implements TerminalPort {
   closeCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId }> = []
   closeFailure: Error | undefined
   closeWait: Promise<void> | undefined
+  listCalls: Array<{ readonly sessionId: string; readonly signal: AbortSignal | undefined }> = []
+  listFailure: Error | undefined
+  listWait: Promise<void> | undefined
+  listHandlerAbort = false
   private watchVersion = 0
   private readonly watchWaiters = new Set<() => void>()
 
@@ -120,7 +129,15 @@ class TestTerminalPort implements TerminalPort {
     return this.availableShells
   }
 
-  async list(): Promise<readonly WebTerminalInfo[]> {
+  async list(sessionId: string, signal?: AbortSignal): Promise<readonly WebTerminalInfo[]> {
+    this.listCalls.push({ sessionId, signal })
+    if (this.listWait !== undefined) await this.listWait
+    if (this.listHandlerAbort) {
+      const error = new Error('list aborted')
+      error.name = 'AbortError'
+      throw error
+    }
+    if (this.listFailure !== undefined) throw this.listFailure
     return this.terminals
   }
 
@@ -212,16 +229,20 @@ class TestTerminalPort implements TerminalPort {
 class FakeSidechat implements SidechatPort {
   availableFlag = true
   snapshot: { availability: SideConversationsAvailability; items: SideConversationSummary[] } = { availability: 'ready', items: [] }
+  readonly byParent = new Map<string, { availability: SideConversationsAvailability; items: SideConversationSummary[] }>()
   readonly listeners = new Set<() => void>()
+  readonly subscriptionParents: string[] = []
   refreshCalls = 0
   available(): boolean { return this.availableFlag }
   async fork(): Promise<never> { throw new Error('unused') }
   async waitUntilListed(): Promise<'listed'> { return 'listed' }
   async archiveUnused(): Promise<never> { throw new Error('unused') }
-  readSideConversations(_parent: string): SideConversationsSnapshot {
-    return { availability: this.snapshot.availability, items: [...this.snapshot.items] }
+  readSideConversations(parentSessionId: string): SideConversationsSnapshot {
+    const snapshot = this.byParent.get(parentSessionId) ?? this.snapshot
+    return { availability: snapshot.availability, items: [...snapshot.items] }
   }
-  subscribeSideConversations(_parent: string, listener: () => void): () => void {
+  subscribeSideConversations(parentSessionId: string, listener: () => void): () => void {
+    this.subscriptionParents.push(parentSessionId)
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
@@ -268,6 +289,9 @@ interface HarnessOptions {
   readonly attachTerminal?: SessionHubCoordinatorDeps['attachTerminal']
   readonly canSplitRight?: () => boolean
   readonly failWorkAttach?: boolean
+  readonly noSideSurface?: boolean
+  readonly openExistingSide?: (parentSessionId: string, sideSessionId: string) => Promise<SideOperationResult>
+  readonly diag?: Diag
 }
 
 interface Harness {
@@ -293,12 +317,15 @@ interface Harness {
   readonly setRenameHold: (hold: { promise: Promise<SelectedSessionTitleOutcome>; signal?: AbortSignal } | undefined) => void
   readonly invalidateSubject: () => void
   readonly terminal: TestTerminalPort | undefined
+  readonly quickItems: () => readonly TaskPanelItem[]
+  readonly quickCommits: () => readonly (readonly TaskPanelItem[])[]
   readonly disposeAll: () => void
 }
 
 function harness(options: HarnessOptions = {}): Harness {
   const vt = new VirtualTerminal(options.columns ?? 120, options.rows ?? 36)
-  const owned: OwnedRunner = (label, task, settle) => runOwned(label, task, { ...settle, diag })
+  const harnessDiag = options.diag ?? diag
+  const owned: OwnedRunner = (label, task, settle) => runOwned(label, task, { ...settle, diag: harnessDiag })
   const notices: Array<{ readonly text: string; readonly kind: string | undefined }> = []
   const copied: string[] = []
   const app = new TuiApp(vt, {
@@ -309,6 +336,12 @@ function harness(options: HarnessOptions = {}): Harness {
     copySelection: options.copy ?? (async (text) => { copied.push(text); return true }),
   })
   app.start()
+  const quickCommits: TaskPanelItem[][] = []
+  const originalSetQuickTaskItems = app.setQuickTaskItems
+  app.setQuickTaskItems = function (this: TuiApp, items: readonly TaskPanelItem[]): void {
+    quickCommits.push(items.map(item => ({ ...item })))
+    originalSetQuickTaskItems.call(this, items)
+  }
   const originalNotify = app.notify
   app.notify = function (this: TuiApp, text, kind) {
     notices.push({ text, kind })
@@ -348,6 +381,7 @@ function harness(options: HarnessOptions = {}): Harness {
       exitCalls.push(openOptions?.forceFullscreen === true
         ? `openExistingSide:${parentSessionId}:${sideSessionId}:fullscreen`
         : `openExistingSide:${parentSessionId}:${sideSessionId}`)
+      if (options.openExistingSide !== undefined) return options.openExistingSide(parentSessionId, sideSessionId)
       return Promise.resolve({ kind: 'success' })
     },
     openNewSide(): Promise<SideOperationResult> {
@@ -423,7 +457,7 @@ function harness(options: HarnessOptions = {}): Harness {
     selectedTitle,
     admitCurrent: () => ({ kind: 'unavailable', message: 'unused' }),
     currentRename: async () => ({ kind: 'unavailable', message: 'unused' }),
-    diag,
+    diag: harnessDiag,
   })
   let subject = {} as SessionSubject
   let subjectCurrent = true
@@ -458,12 +492,12 @@ function harness(options: HarnessOptions = {}): Harness {
   const coordinator = createSessionHubCoordinator({
     presentation: pituiSessionHubPresentation(app),
     sidechat,
-    sideSurface: () => sideSurface,
+    sideSurface: () => options.noSideSurface === true ? undefined : sideSurface,
     sessionArchiveAction: archiveOwner,
     workspaceArchive: observation as unknown as WorkspaceArchiveObservation,
     jobObservation: previewJobObservation,
     ownership,
-    diag,
+    diag: harnessDiag,
     isCleanedUp: () => false,
     notify: (text, kind) => { notices.push({ text, kind }) },
     openTasksBrowser: () => {
@@ -522,7 +556,7 @@ function harness(options: HarnessOptions = {}): Harness {
     publishActivity: () => {},
     onJobViewerStateChange: open => coordinator.setJobViewerOpen(open),
   })
-  tasks.attachTasks(source, { diag, isCleanedUp: () => false })
+  tasks.attachTasks(source, { diag: harnessDiag, isCleanedUp: () => false })
   tasks.refreshTasks()
   const emitObservation = (jobId: string, snapshot: JobObservedSnapshot): void => {
     const record = jobOpened.find(entry => entry.jobId === jobId)
@@ -551,7 +585,10 @@ function harness(options: HarnessOptions = {}): Harness {
     setRenameHold: hold => { renameHold = hold },
     invalidateSubject: () => { subjectCurrent = false },
     terminal: options.terminal,
+    quickItems: () => quickCommits[quickCommits.length - 1] ?? [],
+    quickCommits: () => quickCommits,
     disposeAll: () => {
+      delete (app as unknown as Record<string, unknown>).setQuickTaskItems
       tasks.disposeTaskBrowser()
       coordinator.dispose()
       if (!app.isDisposed()) app.dispose()
@@ -610,6 +647,7 @@ test('/side list mounts Side without TaskRuntime activity and lazily attaches Wo
     sideItems: [sideRow(0), sideRow(1)],
     descendants: [{ kind: 'child', id: 'child-1', label: 'reviewer', mode: 'continuable', activity: 'running', hasChildren: false, parentId: '', depth: 1 }],
   })
+  assert.equal(h.sidechat.listeners.size, 1, 'Quick owns the parent Side projection subscription')
   const result = h.coordinator.openSideList()
   assert.deepEqual(result, { kind: 'success' })
   await waitFrame(h, frame => frame.includes('[Side (2)]') && frame.includes('Display 0'), 'side list hub')
@@ -623,7 +661,7 @@ test('/side list mounts Side without TaskRuntime activity and lazily attaches Wo
   h.vt.sendInput('\x1b')
   await waitFrame(h, frame => !frame.includes('[Work (2)]') && !frame.includes('reviewer'), 'Esc closes the hub')
   assert.equal(h.app.overlayGraphState().handles, 0)
-  assert.equal(h.sidechat.listeners.size, 0, 'closing releases the Side subscription')
+  assert.equal(h.sidechat.listeners.size, 1, 'closing releases the Hub subscription while Quick keeps projecting')
 })
 
 test('150ms single-active Job preview: wide only, sanitized tail, quick Enter opens Inspector without a stream', async () => {
@@ -1023,7 +1061,7 @@ test('resetSession and dispose release a Side-only hub once and late callbacks c
   const h = withHarness({ sideItems: [sideRow(0)] })
   assert.equal(h.coordinator.openSideList().kind, 'success')
   await waitFrame(h, frame => frame.includes('Display 0'), 'side mounted')
-  assert.equal(h.sidechat.listeners.size, 1)
+  assert.equal(h.sidechat.listeners.size, 2, 'the Quick subscription and the open Hub subscription are both active')
   h.coordinator.resetSession()
   await waitFrame(h, frame => !frame.includes('[Side (1)]'), 'reset retires the Side-only hub')
   assert.equal(h.sidechat.listeners.size, 0)
@@ -1632,5 +1670,571 @@ test('fullscreen Attach reports every attachNotice branch and sanitizes hostile 
     assert.deepEqual(h.notices.at(-1), { text: entry.text, kind: entry.kind })
     await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
     await h.vt.waitForRender()
+  }
+})
+
+/** Let already-resolved probe promises run their callbacks. */
+const flushMicrotasks = async (): Promise<void> => {
+  await new Promise<void>(resolve => setImmediate(resolve))
+}
+
+test('Quick projection merges Work, active Sides and probed running terminals in order', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [
+    terminalInfo({ id: 'term-run' as WebTerminalId, title: '  Build shell  ', state: 'running' }),
+    terminalInfo({ id: 'term-exit' as WebTerminalId, title: 'Finished', state: 'exited' }),
+    terminalInfo({ id: 'term-untitled' as WebTerminalId, title: '   ', state: 'running' }),
+  ]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }),
+    jobs: [{ id: 'job-a', kind: 'bash', label: 'running job', status: 'running', startedAt: 1 }],
+    sideItems: [
+      sideRow(0, { sessionId: 'side-idle', status: 'idle' }),
+      sideRow(1, { sessionId: 'side-question', status: 'attention', attentionKind: 'question', displayTitle: 'Question side' }),
+      sideRow(2, { sessionId: 'side-running', status: 'running', running: true, displayTitle: 'Running side' }),
+      sideRow(3, { sessionId: 'side-approval', status: 'attention', attentionKind: 'approval', displayTitle: 'Approval side' }),
+      sideRow(4, { sessionId: 'side-attention', status: 'attention', displayTitle: 'Attention side' }),
+      sideRow(5, { sessionId: 'side-plan', status: 'attention', attentionKind: 'plan-review', displayTitle: 'Plan side' }),
+    ],
+  })
+  const initial = h.quickItems()
+  assert.deepEqual(initial.map(item => item.value), [
+    'job:job-a',
+    'side:side-question',
+    'side:side-running',
+    'side:side-approval',
+    'side:side-attention',
+    'side:side-plan',
+  ], 'Work first, then active Sides in authoritative SidechatPort order')
+  const byValue = new Map(initial.map(item => [item.value, item]))
+  assert.deepEqual(
+    [byValue.get('side:side-question')!.label, byValue.get('side:side-question')!.suffix, byValue.get('side:side-question')!.status,
+      byValue.get('side:side-question')!.source, byValue.get('side:side-question')!.active, byValue.get('side:side-question')!.attention,
+      byValue.get('side:side-question')!.canOpen, byValue.get('side:side-question')!.canStop],
+    ['Question side', 'side', 'awaiting answer', 'side', false, true, true, false],
+  )
+  assert.equal(byValue.get('side:side-running')!.status, 'running')
+  assert.equal(byValue.get('side:side-running')!.active, true)
+  assert.equal(byValue.get('side:side-running')!.attention, false)
+  assert.equal(byValue.get('side:side-approval')!.status, 'awaiting approval')
+  assert.equal(byValue.get('side:side-attention')!.status, 'attention')
+  assert.equal(byValue.get('side:side-plan')!.status, 'plan review')
+  assert.ok(!initial.some(item => item.value === 'side:side-idle'), 'idle Sides never join Quick')
+
+  const settled: boolean[] = []
+  h.coordinator.probeQuickTerminals('active', found => settled.push(found))
+  await vi.waitFor(() => assert.deepEqual(settled, [true]))
+  assert.equal(port.listCalls.length, 1)
+  assert.equal(port.listCalls[0]!.sessionId, 'main')
+  assert.equal(port.watchCalls, 0, 'Quick uses one list probe, never a persistent watch')
+  const merged = h.quickItems()
+  assert.deepEqual(merged.map(item => item.value), [
+    ...initial.map(item => item.value),
+    'terminal:term-run',
+    'terminal:term-untitled',
+  ])
+  const run = merged.find(item => item.value === 'terminal:term-run')!
+  assert.deepEqual(
+    [run.label, run.suffix, run.status, run.source, run.active, run.attention, run.canOpen, run.canStop],
+    ['Build shell', 'terminal', 'running', 'terminal', true, undefined, true, false],
+  )
+  assert.equal(merged.find(item => item.value === 'terminal:term-untitled')!.label, 'Untitled terminal')
+})
+
+test('Quick Side projection never triggers refreshProjections and honours non-ready availability', async () => {
+  const h = withHarness({ sideAvailability: 'projection-missing', sideItems: [sideRow(0, { status: 'running', running: true })] })
+  for (const availability of ['projection-missing', 'disconnected', 'loading', 'unavailable'] as const) {
+    h.sidechat.snapshot = { availability, items: [sideRow(0, { status: 'running', running: true })] }
+    h.coordinator.syncQuickSession()
+    assert.ok(!h.quickItems().some(item => item.source === 'side'), `${availability} contributes no Side rows`)
+    h.sidechat.emit()
+    assert.equal(h.sidechat.refreshCalls, 0, `${availability} never triggers refreshProjections`)
+  }
+  h.sidechat.snapshot = { availability: 'ready', items: [sideRow(0, { status: 'running', running: true })] }
+  h.sidechat.emit()
+  assert.ok(h.quickItems().some(item => item.value === 'side:side-0'), 'a ready push projects without extra IO')
+  assert.equal(h.sidechat.refreshCalls, 0)
+  h.disposeAll()
+  const unavailable = withHarness({ sidechatAvailable: false, sideItems: [sideRow(1, { status: 'running', running: true })] })
+  assert.equal(unavailable.sidechat.listeners.size, 0)
+  assert.ok(!unavailable.quickItems().some(item => item.source === 'side'))
+})
+
+test('Quick terminal probe is single-flight and settles onSettled once across every path', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ id: 'term-1' as WebTerminalId })]
+  let release!: () => void
+  port.listWait = new Promise<void>(resolve => { release = resolve })
+  const diagCalls: Array<{ readonly level: 'debug' | 'info' | 'warn' | 'error'; readonly message: string }> = []
+  const recordingDiag: Diag = {
+    debug: message => { diagCalls.push({ level: 'debug', message }) },
+    info: message => { diagCalls.push({ level: 'info', message }) },
+    warn: message => { diagCalls.push({ level: 'warn', message }) },
+    error: message => { diagCalls.push({ level: 'error', message }) },
+    dispose: () => {},
+  }
+  const h = withHarness({
+    terminal: port,
+    jobs: [],
+    attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }),
+    diag: recordingDiag,
+  })
+  assert.deepEqual(h.quickItems(), [])
+  const first: boolean[] = []
+  const second: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => first.push(found))
+  h.coordinator.probeQuickTerminals('probe', found => second.push(found))
+  assert.equal(port.listCalls.length, 1, 'repeated ↓ shares the in-flight list RPC')
+  assert.deepEqual(first, [false], 'the replaced callback is settled once')
+  release()
+  await vi.waitFor(() => assert.deepEqual(second, [true]))
+  assert.deepEqual(first, [false])
+  assert.deepEqual(h.quickItems().map(item => item.value), ['terminal:term-1'])
+  assert.equal(port.watchCalls, 0)
+
+  let releaseActive!: () => void
+  port.listWait = new Promise<void>(resolve => { releaseActive = resolve })
+  const probeCall: boolean[] = []
+  const activeCall: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => probeCall.push(found))
+  h.coordinator.probeQuickTerminals('active', found => activeCall.push(found))
+  assert.equal(port.listCalls.length, 2)
+  assert.deepEqual(probeCall, [false])
+  releaseActive()
+  await vi.waitFor(() => assert.ok(h.quickItems().some(item => item.value === 'terminal:term-1')))
+  assert.deepEqual(probeCall, [false])
+  assert.deepEqual(activeCall, [])
+
+  h.coordinator.clearQuickTerminals()
+  assert.deepEqual(h.quickItems(), [])
+  port.listFailure = new Error('list offline')
+  port.listWait = undefined
+  const failed: boolean[] = []
+  const noticesBefore = h.notices.length
+  diagCalls.length = 0
+  h.coordinator.probeQuickTerminals('probe', found => failed.push(found))
+  await vi.waitFor(() => assert.deepEqual(failed, [false]))
+  assert.equal(h.notices.length, noticesBefore, 'a failed list stays silent')
+  assert.ok(diagCalls.some(call => call.level === 'debug' && call.message === 'quick terminals list unavailable'),
+    'a failed optional probe records debug diagnostics')
+  assert.equal(diagCalls.some(call => call.level === 'error' || call.level === 'warn'), false,
+    'a failed optional probe never records error/warn diagnostics')
+  port.listFailure = undefined
+  port.listHandlerAbort = true
+  const cancelled: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => cancelled.push(found))
+  await vi.waitFor(() => assert.deepEqual(cancelled, [false]))
+  assert.equal(h.notices.length, noticesBefore, 'a cancelled list stays silent')
+  assert.equal(diagCalls.some(call => call.level === 'error' || call.level === 'warn'), false,
+    'a rejected list probe never records error/warn diagnostics')
+  port.listHandlerAbort = false
+
+  port.terminals = [terminalInfo({ id: 'term-2' as WebTerminalId, state: 'running' })]
+  const populated: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => populated.push(found))
+  await vi.waitFor(() => assert.deepEqual(populated, [true]))
+  assert.ok(h.quickItems().some(item => item.value === 'terminal:term-2'))
+  port.terminals = []
+  const empty: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => empty.push(found))
+  await vi.waitFor(() => assert.deepEqual(empty, [false]))
+  assert.deepEqual(h.quickItems(), [], 'an empty running set removes stale temporary terminals')
+
+  let releaseAbort!: () => void
+  port.terminals = [terminalInfo({ id: 'term-3' as WebTerminalId })]
+  port.listWait = new Promise<void>(resolve => { releaseAbort = resolve })
+  const aborted: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => aborted.push(found))
+  const signal = port.listCalls.at(-1)!.signal!
+  h.coordinator.clearQuickTerminals()
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(aborted, [false])
+  releaseAbort()
+  await flushMicrotasks()
+  assert.deepEqual(h.quickItems(), [])
+  assert.deepEqual(aborted, [false], 'a late result never re-settles onSettled')
+})
+
+test('canProbeQuickTerminals requires terminal, attach, Task Center support and a live parent', async () => {
+  const noTerminal = withHarness({ jobs: [] })
+  assert.equal(noTerminal.coordinator.canProbeQuickTerminals(), false)
+  const refused: boolean[] = []
+  noTerminal.coordinator.probeQuickTerminals('probe', found => refused.push(found))
+  assert.deepEqual(refused, [false])
+  noTerminal.disposeAll()
+
+  const port = new TestTerminalPort()
+  const noAttach = withHarness({ terminal: port, jobs: [] })
+  assert.equal(noAttach.coordinator.canProbeQuickTerminals(), false)
+  const refused2: boolean[] = []
+  noAttach.coordinator.probeQuickTerminals('probe', found => refused2.push(found))
+  assert.deepEqual(refused2, [false])
+  assert.equal(port.listCalls.length, 0)
+  noAttach.disposeAll()
+
+  const noRenderer = withHarness({ terminal: port, jobs: [], supportTaskCenter: false, attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }) })
+  assert.equal(noRenderer.coordinator.canProbeQuickTerminals(), false)
+  noRenderer.disposeAll()
+
+  const noParent = withHarness({ terminal: port, jobs: [], currentSessionId: () => undefined, attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }) })
+  assert.equal(noParent.coordinator.canProbeQuickTerminals(), false)
+  noParent.disposeAll()
+
+  const ready = withHarness({ terminal: port, jobs: [], attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }) })
+  assert.equal(ready.coordinator.canProbeQuickTerminals(), true)
+})
+
+test('openQuickItem routes Side rows with currentness fences and unavailable-surface reporting', async () => {
+  const sidechat = new FakeSidechat()
+  sidechat.snapshot = {
+    availability: 'ready',
+    items: [
+      sideRow(0, { sessionId: 'side-run', status: 'running', running: true }),
+      sideRow(1, { sessionId: 'side-attn', status: 'attention', attentionKind: 'approval' }),
+      sideRow(2, { sessionId: 'side-idle', status: 'idle' }),
+    ],
+  }
+  const h = withHarness({ side: sidechat })
+  assert.equal(h.coordinator.openQuickItem('job:job-a'), false)
+  assert.equal(h.coordinator.openQuickItem('agent:child-1'), false)
+  assert.equal(h.coordinator.openQuickItem('question:sess:call'), false)
+  assert.equal(h.coordinator.openQuickItem('side:side-run'), true)
+  await vi.waitFor(() => assert.ok(h.exitCalls.includes('openExistingSide:main:side-run')))
+  const callsBefore = h.exitCalls.length
+  const noticesBefore = h.notices.length
+  assert.equal(h.coordinator.openQuickItem('side:side-idle'), true)
+  assert.equal(h.coordinator.openQuickItem('side:missing'), true)
+  assert.equal(h.exitCalls.length, callsBefore)
+  assert.equal(h.notices.length, noticesBefore)
+  h.sideSurface.activeSide = { sideSessionId: 'side-run', parentSessionId: 'main', viewerGeneration: 1 }
+  assert.equal(h.coordinator.openQuickItem('side:side-run'), true)
+  assert.equal(h.exitCalls.length, callsBefore, 'already active target is a no-op')
+  h.sideSurface.activeSide = { sideSessionId: 'side-other', parentSessionId: 'main', viewerGeneration: 1 }
+  assert.equal(h.coordinator.openQuickItem('side:side-attn'), true)
+  await vi.waitFor(() => assert.ok(h.exitCalls.includes('openExistingSide:main:side-attn')))
+  assert.ok(h.exitCalls.includes('exitToMain:true'), 'switching from another Side restores the main draft first')
+  const callsAfter = h.exitCalls.length
+  sidechat.availableFlag = false
+  assert.equal(h.coordinator.openQuickItem('side:side-run'), true)
+  assert.equal(h.exitCalls.length, callsAfter)
+  h.disposeAll()
+
+  const missingChat = new FakeSidechat()
+  missingChat.snapshot = { availability: 'ready', items: [sideRow(0, { sessionId: 'side-1', status: 'running', running: true })] }
+  const missing = withHarness({ side: missingChat, noSideSurface: true })
+  assert.equal(missing.coordinator.openQuickItem('side:side-1'), true)
+  assert.deepEqual(missing.notices.at(-1), { text: 'Side conversations are unavailable.', kind: 'error' })
+  missing.disposeAll()
+
+  let outcome: SideOperationResult = { kind: 'error', text: 'Could not open that Side.' }
+  const outcomesChat = new FakeSidechat()
+  outcomesChat.snapshot = { availability: 'ready', items: [sideRow(0, { sessionId: 'side-1', status: 'running', running: true })] }
+  const outcomes = withHarness({ side: outcomesChat, openExistingSide: async () => outcome })
+  assert.equal(outcomes.coordinator.openQuickItem('side:side-1'), true)
+  await vi.waitFor(() => assert.deepEqual(outcomes.notices.at(-1), { text: 'Could not open that Side.', kind: 'error' }))
+  outcome = { kind: 'info', text: 'Opened the Side.' }
+  outcomes.notices.length = 0
+  assert.equal(outcomes.coordinator.openQuickItem('side:side-1'), true)
+  await vi.waitFor(() => assert.deepEqual(outcomes.notices.at(-1), { text: 'Opened the Side.', kind: 'info' }))
+  outcome = { kind: 'cancelled' }
+  outcomes.notices.length = 0
+  assert.equal(outcomes.coordinator.openQuickItem('side:side-1'), true)
+  await flushMicrotasks()
+  assert.deepEqual(outcomes.notices, [])
+  outcomes.disposeAll()
+
+  let resolveStale!: (result: SideOperationResult) => void
+  const staleChat = new FakeSidechat()
+  staleChat.snapshot = { availability: 'ready', items: [sideRow(0, { sessionId: 'side-2', status: 'running', running: true })] }
+  const stale = withHarness({ side: staleChat, openExistingSide: () => new Promise(resolve => { resolveStale = resolve }) })
+  assert.equal(stale.coordinator.openQuickItem('side:side-2'), true)
+  await vi.waitFor(() => assert.equal(typeof resolveStale, 'function'))
+  stale.invalidateSubject()
+  resolveStale({ kind: 'error', text: 'stale failure' })
+  await flushMicrotasks()
+  assert.equal(stale.notices.some(notice => notice.text === 'stale failure'), false)
+  stale.disposeAll()
+})
+
+test('openQuickItem attaches probed terminals once, clears rows immediately and fences stale outcomes', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [
+    terminalInfo({ id: 'term-attach' as WebTerminalId, title: 'Attach me' }),
+    terminalInfo({ id: 'term-gone' as WebTerminalId, title: 'Gone', state: 'exited' }),
+  ]
+  const attachCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId; readonly title: string | undefined }> = []
+  let resolveAttach!: (outcome: SessionHubTerminalAttachOutcome) => void
+  const h = withHarness({
+    terminal: port,
+    jobs: [],
+    attachTerminal: async (sessionId, terminalId, options) => {
+      attachCalls.push({ sessionId, terminalId, title: options?.title })
+      return new Promise(resolve => { resolveAttach = resolve })
+    },
+  })
+  assert.equal(h.coordinator.openQuickItem('terminal:term-attach'), true)
+  await flushMicrotasks()
+  assert.equal(attachCalls.length, 0, 'a terminal absent from the current probe never attaches')
+  assert.deepEqual(h.quickItems(), [])
+
+  const populated: boolean[] = []
+  h.coordinator.probeQuickTerminals('active', found => populated.push(found))
+  await vi.waitFor(() => assert.deepEqual(populated, [true]))
+  assert.ok(h.quickItems().some(item => item.value === 'terminal:term-attach'))
+  assert.equal(h.coordinator.openQuickItem('terminal:term-attach'), true)
+  await vi.waitFor(() => assert.equal(attachCalls.length, 1))
+  assert.deepEqual(attachCalls[0], { sessionId: 'main', terminalId: 'term-attach', title: 'Attach me' })
+  assert.deepEqual(h.quickItems(), [], 'temporary terminal rows clear at dispatch')
+  resolveAttach({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+  await vi.waitFor(() => assert.deepEqual(h.notices.at(-1), { text: 'Detached from terminal.', kind: 'info' }))
+
+  port.terminals = [terminalInfo({ id: 'term-fail' as WebTerminalId, title: 'Fail attach' })]
+  const populated2: boolean[] = []
+  h.coordinator.probeQuickTerminals('active', found => populated2.push(found))
+  await vi.waitFor(() => assert.deepEqual(populated2, [true]))
+  assert.equal(h.coordinator.openQuickItem('terminal:term-fail'), true)
+  await vi.waitFor(() => assert.equal(attachCalls.length, 2))
+  resolveAttach({ kind: 'fullscreen', outcome: { ok: false } })
+  await vi.waitFor(() => assert.deepEqual(h.notices.at(-1), {
+    text: 'The terminal surface is busy or disposed; attach was not started.',
+    kind: 'error',
+  }))
+
+  port.terminals = [terminalInfo({ id: 'term-stale' as WebTerminalId, title: 'Stale attach' })]
+  const populated3: boolean[] = []
+  h.coordinator.probeQuickTerminals('active', found => populated3.push(found))
+  await vi.waitFor(() => assert.deepEqual(populated3, [true]))
+  assert.equal(h.coordinator.openQuickItem('terminal:term-stale'), true)
+  await vi.waitFor(() => assert.equal(attachCalls.length, 3))
+  const noticesBefore = h.notices.length
+  h.invalidateSubject()
+  resolveAttach({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+  await flushMicrotasks()
+  assert.equal(h.notices.length, noticesBefore)
+})
+
+test('resetSession and dispose clear Quick state, release Side subscriptions and fence pending probes', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ id: 'term-r' as WebTerminalId })]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }),
+    jobs: [{ id: 'job-a', kind: 'bash', label: 'running job', status: 'running', startedAt: 1 }],
+    sideItems: [sideRow(0, { status: 'running', running: true, displayTitle: 'Running side' })],
+  })
+  const populated: boolean[] = []
+  h.coordinator.probeQuickTerminals('active', found => populated.push(found))
+  await vi.waitFor(() => assert.deepEqual(populated, [true]))
+  assert.ok(h.quickItems().some(item => item.source === 'terminal'))
+  assert.ok(h.quickItems().some(item => item.source === 'side'))
+  assert.equal(h.sidechat.listeners.size, 1)
+
+  let release!: () => void
+  port.listWait = new Promise<void>(resolve => { release = resolve })
+  const pending: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => pending.push(found))
+  const signal = port.listCalls.at(-1)!.signal!
+  h.coordinator.resetSession()
+  assert.equal(signal.aborted, true)
+  assert.deepEqual(pending, [false])
+  assert.equal(h.sidechat.listeners.size, 0)
+  assert.deepEqual(h.quickItems(), [], 'resetSession commits an empty Quick projection directly')
+  const commitsAfterReset = h.quickCommits().length
+  h.sidechat.emit()
+  release()
+  await flushMicrotasks()
+  assert.equal(h.quickCommits().length, commitsAfterReset, 'an old Side push or late probe cannot resurrect Quick')
+  assert.deepEqual(h.quickItems(), [])
+
+  h.coordinator.syncQuickSession()
+  await vi.waitFor(() => assert.ok(h.quickItems().some(item => item.source === 'side')))
+  assert.equal(h.sidechat.listeners.size, 1)
+  port.listWait = undefined
+  let releaseDispose!: () => void
+  port.listWait = new Promise<void>(resolve => { releaseDispose = resolve })
+  port.terminals = [terminalInfo({ id: 'term-d' as WebTerminalId })]
+  const pendingDispose: boolean[] = []
+  h.coordinator.probeQuickTerminals('probe', found => pendingDispose.push(found))
+  const disposeSignal = port.listCalls.at(-1)!.signal!
+  const commitsBeforeDispose = h.quickCommits().length
+  h.coordinator.dispose()
+  assert.equal(disposeSignal.aborted, true)
+  assert.deepEqual(pendingDispose, [false])
+  assert.equal(h.sidechat.listeners.size, 0)
+  releaseDispose()
+  await flushMicrotasks()
+  assert.equal(h.quickCommits().length, commitsBeforeDispose, 'a disposed coordinator never publishes')
+})
+
+test('real SurfaceRuntime composition wires initial Quick sync, reset/refresh and terminal probe attach', async () => {
+  const vt = new VirtualTerminal(120, 36)
+  const restoreTerminal = installVirtualProcessTerminal(vt)
+  const surface = createSurfaceRuntime({
+    tuiVersion: '0.0.0-test',
+    notificationPresentation: {
+      handleFocusReport: () => {},
+      markFocused: () => {},
+      focusState: () => 'focused' as const,
+      notify: () => {},
+      enableFocusReporting: () => {},
+      disableFocusReporting: () => {},
+    } as never,
+    notificationMode: undefined,
+    notificationMethod: undefined,
+    terminalProgress: undefined,
+    mainProgressAuthority: 'local-events',
+    createPluginManagerPanel: createPluginManagerWorkspacePanel,
+  })
+  const sessions = { current: 'sess-old' as string | undefined, subject: {} as SessionSubject }
+  const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+  const sidechat = new FakeSidechat()
+  sidechat.byParent.set('sess-old', {
+    availability: 'ready',
+    items: [sideRow(0, { sessionId: 'side-old', parentSessionId: 'sess-old', status: 'attention', attentionKind: 'question', displayTitle: 'Old side' })],
+  })
+  sidechat.byParent.set('sess-new', {
+    availability: 'ready',
+    items: [sideRow(1, { sessionId: 'side-new', parentSessionId: 'sess-new', status: 'running', running: true, displayTitle: 'New side' })],
+  })
+  const jobsBySession = new Map<string, TaskBrowserJobInput[]>([
+    ['sess-old', [{ id: 'job-old', kind: 'bash', label: 'old work', status: 'running', startedAt: 1 }]],
+    ['sess-new', []],
+  ])
+  const terminal = new TestTerminalPort()
+  terminal.terminals = [terminalInfo({ id: 'term-real' as WebTerminalId, title: 'Real shell' })]
+  const attachCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId; readonly title?: string }> = []
+  const sideCalls: string[] = []
+  let activeSide: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number } | undefined
+  const sideSurface: SessionHubSideSurface = {
+    activeSideRef: () => activeSide,
+    read: () => undefined,
+    exitToMain: () => {
+      sideCalls.push('exit')
+      activeSide = undefined
+      return true
+    },
+    openExistingSide: async (parentSessionId, sideSessionId) => {
+      sideCalls.push(`open:${parentSessionId}:${sideSessionId}`)
+      activeSide = { sideSessionId, parentSessionId, viewerGeneration: 1 }
+      return { kind: 'success' }
+    },
+    openNewSide: async () => ({ kind: 'success' }),
+  }
+  const tasksSource: TaskSurfaceSource = {
+    sessionId: () => sessions.current,
+    captureSubject: () => sessions.subject,
+    subjectMatches: candidate => candidate === sessions.subject,
+    enterView: async () => {},
+    interruptSubagent: async () => ({ kind: 'committed' } as never),
+    rowSelectionDisposition: (_row, jobDetail) => jobDetail,
+    subagentJobTranscriptId: () => undefined,
+    subagentJobViewHint: status => status,
+    jobObservation: { open: () => () => {}, stop: async () => ({ kind: 'requested' }) } as unknown as JobObservationPort,
+    jobs: {
+      list: sessionId => jobsBySession.get(sessionId ?? sessions.current ?? '') ?? [],
+      subscribe: () => () => {},
+    },
+  }
+  const quickCommits: TaskPanelItem[][] = []
+  let originalSetQuickTaskItems: TuiApp['setQuickTaskItems'] | undefined
+  try {
+    surface.start({
+      events: { onSubmit: () => {}, onExit: () => {} },
+      workspaceRoot: '/tmp',
+      iconStyle: 'emoji',
+      displayState: { preset: 'compact' },
+      readImage: () => Promise.reject(new Error('not exercised')),
+      imageScope: () => undefined,
+      present: { call: () => undefined, result: () => undefined },
+      captureHistoryScope: () => ({ sessionId: sessions.current ?? 'none', isCurrent: () => true }),
+      onTerminalResize: () => {},
+      copySelection: async () => false,
+      deliveredFiles: { snapshot: () => undefined, isCurrent: () => false },
+      openExternalUrl: () => {},
+      readClipboardText: async () => undefined,
+      imageFallbackColor: (text: string) => text,
+    } as SurfaceMountDeps)
+    const app = surface.app
+    originalSetQuickTaskItems = app.setQuickTaskItems
+    app.setQuickTaskItems = function (this: TuiApp, items: readonly TaskPanelItem[]): void {
+      quickCommits.push(items.map(item => ({ ...item })))
+      originalSetQuickTaskItems!.call(this, items)
+    }
+    surface.attachTasks(tasksSource, { diag, isCleanedUp: () => false } as never)
+    const beforeHub = quickCommits.at(-1) ?? []
+    assert.deepEqual(beforeHub.map(item => item.value), ['job:job-old'], 'before attachSessionHub only Work is mounted')
+    surface.attachSessionHub({
+      sidechat,
+      sideSurface: () => sideSurface,
+      sessionArchiveAction: { renameAvailable: false } as never,
+      workspaceArchive: { snapshot: () => ({ state: 'ready', revision: 0 }) } as never,
+      jobObservation: { open: () => () => {}, stop: async () => ({ kind: 'requested' }) } as never,
+      ownership: {
+        currentSessionId: () => sessions.current,
+        captureSubject: () => sessions.subject,
+        isSubjectCurrent: (candidate: SessionSubject) => candidate === sessions.subject,
+      } as never,
+      diag,
+      terminal,
+      attachTerminal: async (sessionId, terminalId, options) => {
+        attachCalls.push({ sessionId, terminalId, ...(options?.title === undefined ? {} : { title: options.title }) })
+        return { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } }
+      },
+    })
+    const afterHub = quickCommits.at(-1) ?? []
+    assert.deepEqual(afterHub.map(item => item.value), ['job:job-old', 'side:side-old'],
+      'attachSessionHub republishes already-committed Work together with active Side')
+    assert.equal(app.taskQuickItemCountForTest(), 2)
+
+    surface.resetTasks()
+    assert.deepEqual(quickCommits.at(-1), [], 'resetTasks clears Quick regardless of the old parent binding')
+    assert.equal(sidechat.listeners.size, 0, 'resetTasks releases the old parent Side subscription')
+    const commitsAfterReset = quickCommits.length
+    sidechat.emit()
+    assert.equal(quickCommits.length, commitsAfterReset, 'old Side pushes cannot replay')
+    await vt.waitForRender()
+
+    sessions.current = 'sess-new'
+    surface.refreshTasks()
+    assert.deepEqual((quickCommits.at(-1) ?? []).map(item => item.value), ['side:side-new'],
+      'a 0-Work new session still syncs its active Side')
+    assert.equal(sidechat.listeners.size, 1)
+    assert.equal(sidechat.subscriptionParents.at(-1), 'sess-new')
+    await vt.waitForRender()
+
+    vt.sendInput('\x1b[B')
+    await waitForFrame(() => strip(vt.getViewport().join('\n')), frame => app.taskQuickFocusedForTest() && frame.includes('New side'),
+      () => vt.waitForRender(), 'real ↓ opens Side-only Quick')
+    vt.sendInput('\r')
+    await vi.waitFor(() => assert.ok(sideCalls.includes('open:sess-new:side-new')))
+    await vt.waitForRender()
+    assert.equal(app.taskQuickFocusedForTest(), false)
+
+    activeSide = undefined
+    sidechat.byParent.set('sess-new', { availability: 'ready', items: [] })
+    sidechat.emit()
+    await vi.waitFor(() => assert.equal(app.taskQuickItemCountForTest(), 0))
+    const probeCallsBefore = terminal.listCalls.length
+    vt.sendInput('\x1b[B')
+    await waitForFrame(() => strip(vt.getViewport().join('\n')),
+      frame => app.taskQuickFocusedForTest() && frame.includes('Real shell'),
+      () => vt.waitForRender(), 'real SurfaceRuntime empty Quick probes terminals')
+    assert.equal(terminal.listCalls.length, probeCallsBefore + 1)
+    assert.equal(terminal.listCalls.at(-1)!.sessionId, 'sess-new')
+    assert.equal(terminal.watchCalls, 0)
+    vt.sendInput('\r')
+    await vi.waitFor(() => assert.equal(attachCalls.length, 1))
+    assert.deepEqual(attachCalls[0], { sessionId: 'sess-new', terminalId: 'term-real', title: 'Real shell' })
+    await waitForFrame(() => strip(vt.getViewport().join('\n')),
+      frame => !app.taskQuickFocusedForTest() && !frame.includes('Real shell'),
+      () => vt.waitForRender(), 'real Attach leaves Quick and clears temporary rows')
+    assert.equal(app.taskQuickItemCountForTest(), 0)
+  } finally {
+    if (originalSetQuickTaskItems !== undefined) {
+      delete (surface.app as unknown as Record<string, unknown>).setQuickTaskItems
+    }
+    surface.dispose()
+    restoreTerminal()
   }
 })

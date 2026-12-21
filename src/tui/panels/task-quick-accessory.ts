@@ -8,7 +8,7 @@
  *   position `showing x-y/N` (role 12, `textMuted`);
  * - Up to three single-line navigation rows: real task rows retain their
  *   projected label, mode suffix and status group; when the Full Task Center
- *   route is available, one typed `➜ Open Task Center…` action follows all
+ *   route is available, one typed `➜ Open Session Hub…` action follows all
  *   real tasks and shares the same selection marker/window;
  * - A granted-one-row frame spends its ONLY row on the selected navigation
  *   target and adds task position only when a real task row is visible.
@@ -246,7 +246,7 @@ type TaskQuickTarget =
   | { readonly kind: 'open-full' }
 
 /** The appended navigation affordance is not a task/status row. */
-const OPEN_FULL_LABEL = 'Open Task Center…'
+const OPEN_FULL_LABEL = 'Open Session Hub…'
 
 function renderOpenFullRow(width: number, selected: boolean): string {
   const marker = selected ? color.primary('> ') : '  '

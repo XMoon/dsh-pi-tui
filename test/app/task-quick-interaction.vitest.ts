@@ -31,8 +31,9 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'vitest'
+import { afterEach, test, vi } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
+import type { WebTerminalId, WebTerminalInfo } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import { TuiApp, type TuiAppOptions } from '../../src/tui-app.ts'
 import type { RemoteHistoryOpenScope } from '../../src/client/history/remote-scope.ts'
 import { createRemoteHistorySeat } from '../../src/runtime/history-search-seat.ts'
@@ -43,6 +44,17 @@ import { HistoryPanel } from '../../src/tui/panels/history-panel.ts'
 import { planTaskQuickLayout } from '../../src/tui/panels/task-quick-accessory.ts'
 import { createTaskRuntime, type TaskRuntime, type TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import { pituiTaskCenterPresentation } from '../../src/app/surface/task-presentation-pitui.ts'
+import {
+  createSessionHubCoordinator,
+  type SessionHubCoordinator,
+  type SessionHubCoordinatorDeps,
+  type SessionHubSideSurface,
+} from '../../src/app/surface/session-hub-coordinator.ts'
+import { pituiSessionHubPresentation } from '../../src/app/surface/session-hub-presentation-pitui.ts'
+import type { SideOperationResult } from '../../src/app/surface/side-surface-runtime.ts'
+import type { SidechatPort, SideConversationSummary, SideConversationsAvailability, SideConversationsSnapshot } from '../../src/runtime/sidechat-port.ts'
+import type { TerminalPort } from '../../src/runtime/terminal-port.ts'
+import type { TaskPanelItem } from '../../src/app/surface/task-presentation.ts'
 import { displaySeamStub } from '../support/display-seam-stub.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
@@ -64,6 +76,10 @@ afterEach(() => {
 const strip = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
 const rawView = (vt: VirtualTerminal): string[] => vt.getViewport().map(strip)
 const view = (vt: VirtualTerminal): string => rawView(vt).join('\n')
+/** Let an already-resolved probe promise settle before observing its effect. */
+const flushMicrotasks = async (): Promise<void> => {
+  await new Promise<void>(resolve => setImmediate(resolve))
+}
 const editorFrame = (vt: VirtualTerminal): string[] => {
   const lines = rawView(vt)
   const top = lines.findIndex(line => line.includes('↑') && line.includes('more'))
@@ -89,6 +105,108 @@ function settingsWorkspaceSource(): SettingsWorkspaceSource {
   }
 }
 
+function terminalInfo(id: string, overrides: Partial<WebTerminalInfo> = {}): WebTerminalInfo {
+  return {
+    id: id as WebTerminalId,
+    title: `Terminal ${id}`,
+    shell: { path: '/bin/sh', args: [], name: 'sh' },
+    cwd: '/workspace',
+    cols: 80,
+    rows: 24,
+    state: 'running',
+    exitCode: null,
+    origin: 'user',
+    control: 'user',
+    ...overrides,
+  }
+}
+
+function sideSummary(id: string, overrides: Partial<SideConversationSummary> = {}): SideConversationSummary {
+  return {
+    sessionId: id,
+    parentSessionId: 'sess-main',
+    title: `Side ${id}`,
+    displayTitle: `Side ${id}`,
+    updatedAt: Date.now(),
+    running: false,
+    status: 'running',
+    firstUseIndex: 0,
+    ...overrides,
+  }
+}
+
+class QuickSidechat implements SidechatPort {
+  availableFlag = true
+  snapshot: { availability: SideConversationsAvailability; items: SideConversationSummary[] } = { availability: 'ready', items: [] }
+  readonly listeners = new Set<() => void>()
+  readonly subscriptions: string[] = []
+  refreshCalls = 0
+  available(): boolean { return this.availableFlag }
+  async fork(): Promise<never> { throw new Error('unused') }
+  async waitUntilListed(): Promise<'listed'> { return 'listed' }
+  async archiveUnused(): Promise<never> { throw new Error('unused') }
+  readSideConversations(_parent: string): SideConversationsSnapshot {
+    return { availability: this.snapshot.availability, items: [...this.snapshot.items] }
+  }
+  subscribeSideConversations(parentSessionId: string, listener: () => void): () => void {
+    this.subscriptions.push(parentSessionId)
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+  async refreshProjections(): Promise<void> { this.refreshCalls += 1 }
+  dispose(): void { this.listeners.clear() }
+  emit(): void {
+    for (const listener of [...this.listeners]) listener()
+  }
+}
+
+class QuickTerminalPort implements TerminalPort {
+  readonly listCalls: Array<{ readonly sessionId: string; readonly signal: AbortSignal | undefined }> = []
+  terminals: WebTerminalInfo[] = []
+  listHandler: (sessionId: string, signal?: AbortSignal) => Promise<readonly WebTerminalInfo[]> =
+    async () => this.terminals
+  watchCalls = 0
+  async list(sessionId: string, signal?: AbortSignal): Promise<readonly WebTerminalInfo[]> {
+    this.listCalls.push({ sessionId, signal })
+    return this.listHandler(sessionId, signal)
+  }
+  watch(): AsyncIterable<readonly WebTerminalInfo[]> {
+    this.watchCalls += 1
+    throw new Error('Quick must never install a persistent terminal watch')
+  }
+  async environment(): Promise<never> { throw new Error('unused') }
+  async shells(): Promise<never> { throw new Error('unused') }
+  async create(): Promise<never> { throw new Error('unused') }
+  attach(): never { throw new Error('unused') }
+  async handBack(): Promise<never> { throw new Error('unused') }
+  async close(): Promise<void> {}
+  dispose(): void {}
+}
+
+type QuickAttachTerminal = NonNullable<SessionHubCoordinatorDeps['attachTerminal']>
+
+interface QuickHubOptions {
+  readonly sidechat?: QuickSidechat
+  readonly terminal?: QuickTerminalPort
+  readonly activeSide?: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number }
+  readonly attachTerminal?: QuickAttachTerminal
+  readonly openExistingSide?: (parentSessionId: string, sideSessionId: string) => Promise<SideOperationResult>
+}
+
+interface QuickHubHarness {
+  readonly coordinator: SessionHubCoordinator
+  readonly sidechat: QuickSidechat
+  readonly terminal: QuickTerminalPort
+  readonly openCalls: Array<{ readonly parentSessionId: string; readonly sideSessionId: string }>
+  readonly exitCalls: string[]
+  readonly attachCalls: Array<{ readonly sessionId: string; readonly terminalId: WebTerminalId; readonly title: string | undefined }>
+  readonly notices: Array<{ readonly text: string; readonly kind: 'info' | 'error' | undefined }>
+  readonly quickItems: () => readonly TaskPanelItem[]
+  readonly activeSide: () => { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number } | undefined
+  readonly setSession: (sessionId: string | undefined) => void
+  readonly invalidateSubject: () => void
+}
+
 interface Harness {
   readonly vt: VirtualTerminal
   readonly app: TuiApp
@@ -110,6 +228,7 @@ interface Harness {
   readonly quickFocusedAtEnterView: () => readonly boolean[]
   readonly attention: { readonly reopen: (sessionId: string, callId: string) => boolean }
   readonly band: () => { identity: number; items: string[] }
+  readonly hub?: QuickHubHarness
 }
 
 async function startQuick(options: {
@@ -123,6 +242,8 @@ async function startQuick(options: {
   withFullAction?: boolean
   /** Optional production host seams needed by owner-displacement witnesses. */
   appOptions?: Omit<TuiAppOptions, 'onQuickTaskSelect' | 'onQuickTaskOpenFull'>
+  /** Optional Session Hub Quick composition (Side/terminal sources). */
+  hub?: QuickHubOptions
 } = {}): Promise<Harness> {
   const columns = options.cols ?? 120
   const terminalRows = options.rows ?? 40
@@ -138,6 +259,12 @@ async function startQuick(options: {
   const editorFocusedAtFullOpen: boolean[] = []
   let fullOpenCount = 0
   let appRef: TuiApp | undefined
+  let coordinator: SessionHubCoordinator | undefined
+  let taskPresentationRef: ReturnType<typeof pituiTaskCenterPresentation> | undefined
+  const sessionState = {
+    current: 'sess-main' as string | undefined,
+    subject: {} as SessionSubject,
+  }
   const app = new TuiApp(vt, {
     onSubmit: text => { submitted.push(text) },
     onExit: () => {},
@@ -145,8 +272,13 @@ async function startQuick(options: {
     ...options.appOptions,
     onQuickTaskSelect: (value: string): boolean => {
       quickSelects.push(value)
-      return runtimeRef?.openQuickTaskItem(value) ?? false
+      return coordinator?.openQuickItem(value) === true || runtimeRef?.openQuickTaskItem(value) === true
     },
+    ...(options.hub === undefined ? {} : {
+      onQuickTaskProbe: (mode, onSettled) => coordinator?.probeQuickTerminals(mode, onSettled),
+      onQuickTaskLeave: () => coordinator?.clearQuickTerminals(),
+      canProbeQuickTerminals: () => coordinator?.canProbeQuickTerminals() === true,
+    }),
     ...(options.withFullAction === true ? {
       onQuickTaskOpenFull: () => {
         fullOpenCount += 1
@@ -174,12 +306,11 @@ async function startQuick(options: {
   const enteredViews: Parameters<TaskSurfaceSource['enterView']>[] = []
   const quickFocusedAtEnterView: boolean[] = []
   const descendants = [...(options.descendants ?? [])]
-  const subject = {} as SessionSubject
   const reopenResult = options.reopenResult ?? true
   const source: TaskSurfaceSource = {
-    sessionId: () => 'sess-main',
-    captureSubject: () => subject,
-    subjectMatches: candidate => candidate === subject,
+    sessionId: () => sessionState.current,
+    captureSubject: () => sessionState.subject,
+    subjectMatches: candidate => candidate === sessionState.subject,
     enterView: async (...args) => {
       enteredViews.push(args)
       quickFocusedAtEnterView.push(app.taskQuickFocusedForTest())
@@ -212,10 +343,12 @@ async function startQuick(options: {
       },
     }),
   }
+  const baseTaskPresentation = pituiTaskCenterPresentation(app)
+  const diagInstance = createDiag({ filePath: undefined, stderrLevel: 'off' })
   const tasks = createTaskRuntime({
     mounted: () => app,
     display: () => displaySeamStub({ supportsTaskCenter: true }),
-    presentation: () => pituiTaskCenterPresentation(app),
+    presentation: () => taskPresentationRef ?? baseTaskPresentation,
     isCleanedUp: () => false,
     attention: {
       rows: () => attention.map(row => ({
@@ -233,7 +366,87 @@ async function startQuick(options: {
     },
     publishActivity: () => {},
   })
-  tasks.attachTasks(source, { diag: createDiag({ filePath: undefined, stderrLevel: 'off' }), isCleanedUp: () => false })
+  const quickItemCommits: TaskPanelItem[][] = []
+  if (options.hub !== undefined) {
+    const originalSetQuickTaskItems = app.setQuickTaskItems
+    app.setQuickTaskItems = function (this: TuiApp, items: readonly TaskPanelItem[]): void {
+      quickItemCommits.push(items.map(item => ({ ...item })))
+      originalSetQuickTaskItems.call(this, items)
+    }
+  }
+  tasks.attachTasks(source, { diag: diagInstance, isCleanedUp: () => false })
+  let hubHarness: QuickHubHarness | undefined
+  if (options.hub !== undefined) {
+    const sidechat = options.hub.sidechat ?? new QuickSidechat()
+    const terminal = options.hub.terminal ?? new QuickTerminalPort()
+    const openCalls: QuickHubHarness['openCalls'][number][] = []
+    const exitCalls: string[] = []
+    const attachCalls: QuickHubHarness['attachCalls'][number][] = []
+    const notices: QuickHubHarness['notices'][number][] = []
+    const activeSide = { current: options.hub.activeSide }
+    const sideSurface: SessionHubSideSurface = {
+      activeSideRef: () => activeSide.current,
+      read: () => activeSide.current === undefined ? undefined : { parentTitle: 'Parent Main' },
+      exitToMain: (exitOptions) => {
+        exitCalls.push(`exitToMain:${exitOptions?.restoreMainDraft}`)
+        activeSide.current = undefined
+        return true
+      },
+      openExistingSide: (parentSessionId, sideSessionId, openOptions) => {
+        openCalls.push({ parentSessionId, sideSessionId })
+        if (options.hub?.openExistingSide !== undefined) {
+          return options.hub.openExistingSide(parentSessionId, sideSessionId)
+        }
+        activeSide.current = { sideSessionId, parentSessionId, viewerGeneration: 1 }
+        return Promise.resolve({ kind: 'success' as const })
+      },
+      openNewSide: () => Promise.resolve({ kind: 'success' as const }),
+    }
+    const attachTerminal: QuickAttachTerminal = async (sessionId, terminalId, attachOptions) => {
+      attachCalls.push({ sessionId, terminalId, title: attachOptions?.title })
+      if (options.hub?.attachTerminal !== undefined) return options.hub.attachTerminal(sessionId, terminalId, attachOptions)
+      return { kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } }
+    }
+    coordinator = createSessionHubCoordinator({
+      presentation: pituiSessionHubPresentation(app),
+      sidechat,
+      sideSurface: () => sideSurface,
+      sessionArchiveAction: { renameAvailable: false } as never,
+      workspaceArchive: { snapshot: () => ({ state: 'ready', revision: 0 }) } as never,
+      jobObservation: { open: () => () => {}, stop: async () => ({ kind: 'requested' }) } as never,
+      ownership: {
+        currentSessionId: () => sessionState.current,
+        captureSubject: () => sessionState.subject,
+        isSubjectCurrent: candidate => candidate === sessionState.subject,
+      },
+      diag: diagInstance,
+      isCleanedUp: () => false,
+      notify: (text, kind) => {
+        notices.push({ text, kind })
+        app.notify(text, kind)
+      },
+      openTasksBrowser: () => { tasks.openTasksBrowser('full') },
+      sideToggleKeyHint: () => 'Alt+S',
+      display: () => displaySeamStub({ supportsTaskCenter: true }),
+      terminal,
+      attachTerminal,
+    })
+    taskPresentationRef = coordinator.asTaskCenterPresentation(baseTaskPresentation)
+    tasks.republishQuickProjection()
+    hubHarness = {
+      coordinator,
+      sidechat,
+      terminal,
+      openCalls,
+      exitCalls,
+      attachCalls,
+      notices,
+      quickItems: () => quickItemCommits[quickItemCommits.length - 1] ?? [],
+      activeSide: () => activeSide.current,
+      setSession: sessionId => { sessionState.current = sessionId },
+      invalidateSubject: () => { sessionState.subject = {} as SessionSubject },
+    }
+  }
   runtimeRef = tasks
   // The jobs-only feed publishes the badge AND the Quick projection.
   tasks.refreshTasks()
@@ -263,6 +476,7 @@ async function startQuick(options: {
     editorFocusedAtFullOpen: () => [...editorFocusedAtFullOpen],
     submitted: () => [...submitted],
     band,
+    ...(hubHarness === undefined ? {} : { hub: hubHarness }),
   }
 }
 
@@ -527,7 +741,7 @@ test('Post-B4-B Full action exits Quick before opening the same TaskRuntime Task
     .map(line => line.match(/bash · (build|test)\b/)?.[0])
     .filter((label): label is string => label !== undefined)
   assert.equal(h.band().identity, -1, 'the action is hidden together with the inactive accessory')
-  assert.ok(!view(h.vt).includes('Open Task Center…'))
+  assert.ok(!view(h.vt).includes('Open Session Hub…'))
 
   h.vt.sendInput('\x1b[B') // enter Quick; first real task stays selected
   await h.vt.waitForRender()
@@ -535,8 +749,8 @@ test('Post-B4-B Full action exits Quick before opening the same TaskRuntime Task
   await h.vt.waitForRender()
   h.vt.sendInput('\x1b[B') // typed Full navigation target
   await h.vt.waitForRender()
-  const action = rawView(h.vt).find(line => line.includes('Open Task Center…'))
-  assert.ok(action?.startsWith('> ➜ Open Task Center…'), `the action follows both real tasks:
+  const action = rawView(h.vt).find(line => line.includes('Open Session Hub…'))
+  assert.ok(action?.startsWith('> ➜ Open Session Hub…'), `the action follows both real tasks:
 ${view(h.vt)}`)
   assert.deepEqual(h.quickSelects(), [], 'navigation has not routed any TaskPanelItem')
 
@@ -579,7 +793,7 @@ test('Post-B4-B Full action accepts only a same-row Fullscreen SGR click', async
   await h.vt.waitForRender()
 
   const rows = rawView(h.vt)
-  const actionRow = rows.findIndex(line => line.includes('Open Task Center…'))
+  const actionRow = rows.findIndex(line => line.includes('Open Session Hub…'))
   const taskRow = rows.findIndex(line => line.includes('bash · build') && line.includes('‣'))
   assert.ok(actionRow >= 0 && taskRow >= 0, `both painted targets are visible:
 ${view(h.vt)}`)
@@ -2087,4 +2301,501 @@ test('a fullscreen editor click leaves the editor as the input owner (hint and D
   assert.ok(h.band().identity >= 0, `Down must still enter Quick after the click:\n${view(h.vt)}`)
   h.app.setFullscreen(false)
   await h.vt.waitForRender()
+})
+
+test('a Side-only projection enters Quick from ↓ and opens the Side without Work footer hints', async () => {
+  const sidechat = new QuickSidechat()
+  sidechat.snapshot = {
+    availability: 'ready',
+    items: [sideSummary('side-1', { status: 'attention', attentionKind: 'approval', displayTitle: 'Approve deploy' })],
+  }
+  const h = await startQuick({ hub: { sidechat } })
+  await waitForFrame(() => view(h.vt), () => h.app.taskQuickItemCountForTest() === 1,
+    () => h.vt.waitForRender(), 'the active Side reaches the Quick projection')
+  const footer = (): string => h.app.footerRenderRowsForTest().map(strip).join('\n')
+  assert.equal(h.app.isTasksActive(), false, 'active Side conversations are not Work activity')
+  assert.ok(!footer().includes('↓ view'), `Footer ↓ view stays Work-only:\n${footer()}`)
+  assert.ok(!/tasks? (running|failed)/.test(footer()), `Footer task counts stay Work-only:\n${footer()}`)
+
+  h.vt.sendInput('\x1b[B')
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickFocusedForTest() && frame.includes('Approve deploy'),
+    () => h.vt.waitForRender(), 'Side-only Quick must admit ↓')
+  const row = h.band().items.find(line => line.includes('Approve deploy'))
+  assert.ok(row?.includes('· side') && row.includes('‣ Awaiting approval'),
+    `the Side row keeps its suffix and status:\n${h.band().items.join('\n')}`)
+  assert.ok(!footer().includes('↓ view'), `Footer stays Work-only while Side Quick is active:\n${footer()}`)
+
+  h.vt.sendInput('\r')
+  await waitForFrame(() => view(h.vt), frame => h.hub!.openCalls.length === 1 && !frame.includes('Approve deploy'),
+    () => h.vt.waitForRender(), 'Enter must route side:<id> through the Hub')
+  assert.deepEqual(h.hub!.openCalls, [{ parentSessionId: 'sess-main', sideSessionId: 'side-1' }])
+  assert.deepEqual(h.hub!.exitCalls, [])
+  assert.equal(h.hub!.activeSide()?.sideSessionId, 'side-1')
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.equal(h.band().identity, -1)
+  assert.deepEqual(h.hub!.notices, [])
+})
+
+test('an empty Quick consumes ↓ into one terminal list probe and a same-row click attaches', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const h = await startQuick({ cols: 120, rows: 40, hub: { terminal } })
+  await h.vt.waitForRender()
+  h.app.setFullscreen(true)
+  await h.vt.waitForRender()
+
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  assert.equal(terminal.listCalls[0]!.sessionId, 'sess-main')
+  assert.equal(terminal.listCalls[0]!.signal?.aborted, false)
+  assert.equal(terminal.watchCalls, 0, 'Quick never installs a persistent terminal watch')
+  assert.equal(h.app.taskQuickFocusedForTest(), false, 'an unresolved probe never steals focus')
+  assert.equal(h.app.taskQuickItemCountForTest(), 0)
+
+  release([
+    terminalInfo('term-run', { title: 'Build shell' }),
+    terminalInfo('term-done', { title: 'Finished shell', state: 'exited', exitCode: 0 }),
+  ])
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickFocusedForTest() && frame.includes('Build shell'),
+    () => h.vt.waitForRender(), 'a running terminal must auto-focus Quick')
+  const band = h.band()
+  assert.ok(band.items.some(line => line.includes('Build shell') && line.includes('· terminal') && line.includes('‣ Running')),
+    `the running terminal row must paint:\n${band.items.join('\n')}`)
+  assert.ok(!band.items.some(line => line.includes('Finished shell')), 'exited terminals are filtered out')
+  assert.equal(h.app.taskQuickItemCountForTest(), 1)
+
+  const row = rawView(h.vt).findIndex(line => line.includes('Build shell') && line.includes('‣'))
+  assert.ok(row >= 0)
+  h.vt.sendInput(`\x1b[<0;5;${row + 1}M`)
+  h.vt.sendInput(`\x1b[<0;5;${row + 1}m`)
+  await waitForFrame(() => view(h.vt), frame => h.hub!.attachCalls.length === 1 && !frame.includes('Build shell'),
+    () => h.vt.waitForRender(), 'a same-row click must attach the terminal')
+  assert.deepEqual(h.hub!.attachCalls, [{ sessionId: 'sess-main', terminalId: 'term-run', title: 'Build shell' }])
+  await vi.waitFor(() => assert.deepEqual(h.hub!.notices, [{ text: 'Detached from terminal.', kind: 'info' }]))
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.equal(h.app.taskQuickItemCountForTest(), 0)
+})
+
+test('empty or failed terminal probes clear pending without activating Quick or notifying', async () => {
+  const terminal = new QuickTerminalPort()
+  const h = await startQuick({ hub: { terminal } })
+  await h.vt.waitForRender()
+  const originalLeave = h.hub!.coordinator.clearQuickTerminals
+  let leaveCalls = 0
+  h.hub!.coordinator.clearQuickTerminals = function (this: SessionHubCoordinator): void {
+    leaveCalls += 1
+    originalLeave.call(this)
+  }
+  try {
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+    await flushMicrotasks()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    h.vt.sendInput('x')
+    await h.vt.waitForRender()
+    assert.equal(h.app.getDraft(), 'x')
+    assert.equal(leaveCalls, 0, 'an empty probe already cleared quickProbePending')
+
+    terminal.listHandler = async () => { throw new Error('terminal offline') }
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, 2))
+    await flushMicrotasks()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    assert.deepEqual(h.hub!.notices, [], 'a failed list probe is silent')
+    h.vt.sendInput('y')
+    await h.vt.waitForRender()
+    assert.equal(h.app.getDraft(), 'xy')
+    assert.equal(leaveCalls, 0, 'a failed probe already cleared quickProbePending')
+    assert.equal(terminal.watchCalls, 0)
+  } finally {
+    h.hub!.coordinator.clearQuickTerminals = originalLeave
+  }
+})
+
+test('double ↓ shares one probe; intervening typing or Esc aborts it and late terminals stay ghost-free', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const h = await startQuick({ hub: { terminal } })
+  await h.vt.waitForRender()
+
+  h.vt.sendInput('\x1b[B')
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  h.vt.sendInput('a')
+  await h.vt.waitForRender()
+  assert.equal(terminal.listCalls[0]!.signal?.aborted, true)
+  assert.equal(h.app.getDraft(), 'a')
+  release([terminalInfo('term-late', { title: 'Late terminal' })])
+  await flushMicrotasks()
+  await h.vt.waitForRender()
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.equal(h.app.taskQuickItemCountForTest(), 0)
+  assert.ok(!view(h.vt).includes('Late terminal'))
+  h.vt.sendInput('b')
+  await h.vt.waitForRender()
+  assert.equal(h.app.getDraft(), 'ab')
+
+  let releaseEsc!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { releaseEsc = resolve })
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 2))
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(terminal.listCalls[1]!.signal?.aborted, true)
+  releaseEsc([terminalInfo('term-esc', { title: 'Esc late terminal' })])
+  await flushMicrotasks()
+  await h.vt.waitForRender()
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.equal(h.app.taskQuickItemCountForTest(), 0)
+  assert.ok(!view(h.vt).includes('Esc late terminal'))
+})
+
+test('probe→active keeps the in-flight list through focused Quick wheel/click and merges terminals', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const sidechat = new QuickSidechat()
+  const h = await startQuick({ cols: 120, rows: 40, hub: { terminal, sidechat } })
+  await h.vt.waitForRender()
+  h.app.setFullscreen(true)
+  await h.vt.waitForRender()
+
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  sidechat.snapshot = {
+    availability: 'ready',
+    items: [sideSummary('side-live', { status: 'running', displayTitle: 'Live side' })],
+  }
+  sidechat.emit()
+  await waitForFrame(() => view(h.vt), () => h.app.taskQuickItemCountForTest() === 1,
+    () => h.vt.waitForRender(), 'the asynchronous Side arrives while the probe is in flight')
+
+  h.vt.sendInput('\x1b[B')
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickFocusedForTest() && frame.includes('Live side'),
+    () => h.vt.waitForRender(), 'the now non-empty Quick opens synchronously')
+  assert.equal(terminal.listCalls.length, 1, 'sync entry reuses the in-flight list RPC')
+  assert.equal(terminal.listCalls[0]!.signal?.aborted, false)
+
+  const identity = h.band().identity
+  const itemRow = rawView(h.vt).findIndex(line => line.includes('Live side') && line.includes('‣'))
+  assert.ok(identity >= 0 && itemRow > identity)
+  h.vt.sendInput(`\x1b[<65;5;${itemRow + 1}M`)
+  h.vt.sendInput(`\x1b[<0;5;${identity + 1}M`)
+  h.vt.sendInput(`\x1b[<0;5;${identity + 1}m`)
+  await h.vt.waitForRender()
+  assert.equal(terminal.listCalls[0]!.signal?.aborted, false, 'focused Quick mouse input must not abort active mode')
+  assert.equal(h.app.taskQuickFocusedForTest(), true)
+
+  release([
+    terminalInfo('term-merge', { title: 'Merged shell' }),
+    terminalInfo('term-off', { title: 'Gone shell', state: 'exited', exitCode: 1 }),
+  ])
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickItemCountForTest() === 2 && frame.includes('Merged shell'),
+    () => h.vt.waitForRender(), 'the running terminal merges into the open Quick')
+  const band = h.band()
+  assert.ok(band.items.some(line => line.includes('Live side') && line.includes('· side')))
+  assert.ok(band.items.some(line => line.includes('Merged shell') && line.includes('· terminal') && line.includes('‣ Running')))
+  assert.ok(!band.items.some(line => line.includes('Gone shell')))
+  assert.equal(h.app.taskQuickFocusedForTest(), true)
+  assert.equal(terminal.listCalls.length, 1)
+})
+
+test('focus reports and release/motion protocol artifacts never cancel a pending probe', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const h = await startQuick({ hub: { terminal } })
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  const signal = terminal.listCalls[0]!.signal!
+  const x10 = (code: number, x = 10, y = 10): string =>
+    `\x1b[M${String.fromCharCode(code + 32, x + 32, y + 32)}`
+  for (const chunk of [
+    '\x1b[I', '\x1b[O',
+    '\x1b[27;1:2u', '\x1b[27;1:3u',
+    '\x1b[<0;10;10m', '\x1b[<3;10;10M', '\x1b[<35;10;10M',
+    x10(7), x10(19), x10(35),
+  ]) {
+    h.vt.sendInput(chunk)
+  }
+  await h.vt.waitForRender()
+  assert.equal(signal.aborted, false, 'protocol artifacts must leave the probe in flight')
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  release([terminalInfo('term-survive', { title: 'Survives' })])
+  await waitForFrame(() => view(h.vt), () => h.app.taskQuickFocusedForTest(),
+    () => h.vt.waitForRender(), 'the surviving probe still auto-focuses Quick')
+  assert.ok(h.band().items.some(line => line.includes('Survives')))
+})
+
+test('real mouse press/wheel abort a pending probe while a remapped tasks key keeps it alive', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const h = await startQuick({ hub: { terminal } })
+  await h.vt.waitForRender()
+  let calls = 0
+  const arm = async (): Promise<AbortSignal> => {
+    const before = terminal.listCalls.length
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, before + 1))
+    calls = before + 1
+    return terminal.listCalls[before]!.signal!
+  }
+  const late = async (title: string): Promise<void> => {
+    release([terminalInfo(`term-${calls}`, { title })])
+    await flushMicrotasks()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    assert.ok(!view(h.vt).includes(title))
+  }
+
+  const pressSignal = await arm()
+  h.vt.sendInput('\x1b[<0;10;10M')
+  h.vt.sendInput('\x1b[<0;10;10m')
+  assert.equal(pressSignal.aborted, true, 'a real mouse press aborts the pending probe')
+  await late('Late press')
+
+  const wheelSignal = await arm()
+  h.vt.sendInput('\x1b[<65;10;10M')
+  assert.equal(wheelSignal.aborted, true, 'a real wheel aborts the pending probe')
+  await late('Late wheel')
+
+  h.app.applyUserKeybindings({ 'app.tasks.open': 'ctrl+g' }, () => {})
+  await h.vt.waitForRender()
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const remapSignal = await arm()
+  h.vt.sendInput('\x07')
+  await h.vt.waitForRender()
+  assert.equal(remapSignal.aborted, false, 'the remapped app.tasks.open key is not intervening input')
+  assert.equal(terminal.listCalls.length, calls, 'repeated remapped activation stays single-flight')
+  release([terminalInfo('term-remap', { title: 'Remapped terminal' })])
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickFocusedForTest() && frame.includes('Remapped terminal'),
+    () => h.vt.waitForRender(), 'the remapped-key probe still settles into Quick')
+  assert.ok(h.band().items.some(line => line.includes('Remapped terminal')))
+})
+
+test('Viewer/Side switches, modal preemption and session reset abort pending probes without ghosts', async () => {
+  const terminal = new QuickTerminalPort()
+  const h = await startQuick({ hub: { terminal } })
+  await h.vt.waitForRender()
+  let resolveCurrent!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { resolveCurrent = resolve })
+
+  const arm = async (): Promise<AbortSignal> => {
+    const before = terminal.listCalls.length
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, before + 1))
+    return terminal.listCalls[before]!.signal!
+  }
+  const late = async (signal: AbortSignal, title: string): Promise<void> => {
+    assert.equal(signal.aborted, true, `${title}: pending probe must be aborted`)
+    resolveCurrent([terminalInfo(`term-${title}`, { title })])
+    await flushMicrotasks()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    assert.ok(!view(h.vt).includes(title), `no late terminal ghost for ${title}`)
+  }
+
+  const viewerSignal = await arm()
+  h.app.setViewerMode({
+    parentSessionId: 'sess-main',
+    childSessionId: 'child-1',
+    label: 'child',
+    mode: 'one-shot',
+    activity: 'inactive',
+  })
+  await h.vt.waitForRender()
+  await late(viewerSignal, 'Late viewer')
+  h.app.setViewerMode(undefined)
+  await h.vt.waitForRender()
+
+  const sideSignal = await arm()
+  h.app.setSideMode({ parentSessionId: 'sess-main', sideSessionId: 'side-1' })
+  await h.vt.waitForRender()
+  await late(sideSignal, 'Late side')
+  h.app.setSideMode(undefined)
+  await h.vt.waitForRender()
+
+  const modalSignal = await arm()
+  const closeSettings = h.app.openSettings(
+    [{ id: 'setting', label: 'Plugin setting', currentValue: 'on', values: ['on', 'off'] }],
+    () => {},
+    () => {},
+  )
+  await waitForFrame(() => view(h.vt), frame => frame.includes('Plugin setting'),
+    () => h.vt.waitForRender(), 'Settings modal mounts')
+  await late(modalSignal, 'Late modal')
+  closeSettings()
+  await h.vt.waitForRender()
+
+  const resetSignal = await arm()
+  h.hub!.coordinator.resetSession()
+  await late(resetSignal, 'Late reset')
+})
+
+test('a 0-grant frame refuses to probe terminals at all', async () => {
+  const terminal = new QuickTerminalPort()
+  terminal.terminals = [terminalInfo('term-small', { title: 'Small terminal' })]
+  const h = await startQuick({ cols: 80, rows: 6, hub: { terminal } })
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  assert.equal(terminal.listCalls.length, 0, 'a 0-grant frame never starts the list RPC')
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.equal(h.app.taskQuickItemCountForTest(), 0)
+  h.vt.sendInput('x')
+  await h.vt.waitForRender()
+  assert.equal(h.app.getDraft(), 'x')
+})
+
+test('with Work present ↓ opens Quick synchronously, merges terminals and exit aborts/clears them', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  const h = await startQuick({ roster: [job('j1', 'build', 'running')], hub: { terminal } })
+  await h.vt.waitForRender()
+
+  h.vt.sendInput('\x1b[B')
+  assert.equal(h.app.taskQuickFocusedForTest(), true, 'Work opens Quick synchronously')
+  assert.equal(terminal.listCalls.length, 1, 'sync entry starts the active probe')
+  await h.vt.waitForRender()
+  assert.ok(h.band().items.some(line => line.includes('build')))
+  release([terminalInfo('term-work', { title: 'Work shell' })])
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickItemCountForTest() === 2 && frame.includes('Work shell'),
+    () => h.vt.waitForRender(), 'the running terminal merges beside Work')
+  assert.ok(h.band().items.some(line => line.includes('Work shell') && line.includes('· terminal')))
+
+  h.vt.sendInput('\x1b')
+  await waitForFrame(() => view(h.vt), frame => h.app.taskQuickItemCountForTest() === 1 && !frame.includes('Work shell'),
+    () => h.vt.waitForRender(), 'exiting Quick clears temporary terminals')
+  assert.equal(h.app.taskQuickFocusedForTest(), false)
+  assert.ok(!view(h.vt).includes('Work shell'))
+
+  let releaseSecond!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { releaseSecond = resolve })
+  h.vt.sendInput('\x1b[B')
+  assert.equal(h.app.taskQuickFocusedForTest(), true)
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 2))
+  h.vt.sendInput('\x1b')
+  await h.vt.waitForRender()
+  assert.equal(terminal.listCalls[1]!.signal?.aborted, true, 'leaving Quick aborts the active probe')
+  releaseSecond([terminalInfo('term-ghost', { title: 'Ghost work terminal' })])
+  await flushMicrotasks()
+  await h.vt.waitForRender()
+  assert.equal(h.app.taskQuickItemCountForTest(), 1)
+  assert.ok(!view(h.vt).includes('Ghost work terminal'))
+  h.vt.sendInput('\x1b[B')
+  await h.vt.waitForRender()
+  assert.equal(h.band().items.length, 1, 'no ghost terminal survives into the next Quick open')
+})
+
+test('an acknowledged failure-only Quick still probes and opens for a running terminal', async () => {
+  const terminal = new QuickTerminalPort()
+  const h = await startQuick({
+    roster: [job('j1', 'deploy', 'failed')],
+    descendants: [],
+    hub: { terminal },
+  })
+  await waitForFrame(() => view(h.vt), () => h.app.taskQuickItemCountForTest() === 1,
+    () => h.vt.waitForRender(), 'the failed Work row is projected into Quick')
+  h.tasks.openTasksBrowser('full')
+  await waitForFrame(() => view(h.vt), frame => frame.includes('[Work'),
+    () => h.vt.waitForRender(), 'the Full Task Center opens')
+  h.vt.sendInput('h')
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1b')
+  await waitForFrame(() => view(h.vt), frame => !frame.includes('[Work'),
+    () => h.vt.waitForRender(), 'the Full Task Center closes')
+  assert.equal(h.app.isTasksActive(), false, 'opening the Full Task Center acknowledged the failure')
+  assert.equal(h.app.taskQuickItemCountForTest(), 1, 'the acknowledged Work failure row stays in Quick')
+  assert.ok(!h.app.footerRenderRowsForTest().map(strip).join('\n').includes('↓ view'),
+    'Footer ↓ view remains hidden with tasksActive false')
+
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  await flushMicrotasks()
+  await h.vt.waitForRender()
+  assert.equal(h.app.taskQuickFocusedForTest(), false, 'an empty probe does not open Work-only Quick')
+  assert.equal(h.app.taskQuickItemCountForTest(), 1)
+
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 2))
+  release([terminalInfo('term-ack', { title: 'Recovered shell' })])
+  await waitForFrame(() => view(h.vt),
+    frame => h.app.taskQuickFocusedForTest() && frame.includes('Recovered shell') && frame.includes('deploy'),
+    () => h.vt.waitForRender(), 'a running terminal reopens Quick despite acknowledged failure rows')
+  assert.equal(h.app.taskQuickItemCountForTest(), 2)
+  const band = h.band()
+  assert.ok(band.items.some(line => line.includes('bash · deploy') && line.includes('‣ Failed')))
+  assert.ok(band.items.some(line => line.includes('Recovered shell') && line.includes('· terminal') && line.includes('‣ Running')))
+  assert.ok(!h.app.footerRenderRowsForTest().map(strip).join('\n').includes('↓ view'),
+    'Footer stays Work-only while the Quick shows Work + Terminal')
+})
+
+test('pre-ladder raw capture input aborts a pending probe while rewritten tasks.open joins it', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  let rawMode: 'pass' | 'consume' | 'rewrite-focus' | 'rewrite-open' = 'pass'
+  const h = await startQuick({
+    hub: { terminal },
+    appOptions: {
+      unstableInputsLive: () => true,
+      unstableInputsRevision: () => 1,
+      unstableInputRoute: (data: string) => {
+        if (rawMode === 'consume' && data === 'k') return { action: 'consume' }
+        if (rawMode === 'rewrite-focus' && data === 'w') return { action: 'rewrite', data: '\x1b[I' }
+        if (rawMode === 'rewrite-open' && data === 'o') return { action: 'rewrite', data: '\x1b[B' }
+        return { action: 'pass' }
+      },
+    },
+  })
+  await h.vt.waitForRender()
+  const arm = async (expectedCalls: number): Promise<AbortSignal> => {
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, expectedCalls))
+    return terminal.listCalls[expectedCalls - 1]!.signal!
+  }
+  const late = async (signal: AbortSignal, title: string): Promise<void> => {
+    assert.equal(signal.aborted, true)
+    release([terminalInfo(`late-${title}`, { title })])
+    await flushMicrotasks()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    assert.ok(!view(h.vt).includes(title), `no late terminal ghost for ${title}`)
+  }
+
+  rawMode = 'consume'
+  const consumedSignal = await arm(1)
+  h.vt.sendInput('k')
+  await h.vt.waitForRender()
+  await late(consumedSignal, 'Late consumed')
+  assert.equal(h.app.getDraft(), '', 'a raw-consumed key never edits the editor')
+
+  rawMode = 'rewrite-focus'
+  const rewrittenFocusSignal = await arm(2)
+  h.vt.sendInput('w')
+  await h.vt.waitForRender()
+  await late(rewrittenFocusSignal, 'Late focus rewrite')
+
+  rawMode = 'rewrite-open'
+  const rewrittenOpenSignal = await arm(3)
+  h.vt.sendInput('o')
+  await h.vt.waitForRender()
+  assert.equal(rewrittenOpenSignal.aborted, false, 'a rewrite into app.tasks.open is not intervening input')
+  assert.equal(terminal.listCalls.length, 3, 'the rewritten tasks.open joins the in-flight probe')
+  release([terminalInfo('term-rewritten', { title: 'Rewritten open terminal' })])
+  await waitForFrame(() => view(h.vt),
+    frame => h.app.taskQuickFocusedForTest() && frame.includes('Rewritten open terminal'),
+    () => h.vt.waitForRender(), 'the rewritten tasks.open still settles into Quick')
 })

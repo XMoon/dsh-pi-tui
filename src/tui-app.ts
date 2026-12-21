@@ -2758,6 +2758,14 @@ export interface TuiAppOptions {
    *  first-party internal wiring, not an extension API. */
   onQuickTaskOpenFull?: () => void
   /**
+   * PR6: the Session Hub's on-demand single `TerminalPort.list()` probe,
+   * temporary-row cleanup and probe capability. First-party internal options,
+   * never a Stable Extension API member.
+   */
+  onQuickTaskProbe?: (mode: 'active' | 'probe', onSettled?: (found: boolean) => void) => void
+  onQuickTaskLeave?: () => void
+  canProbeQuickTerminals?: () => boolean
+  /**
    * PR3: the Fullscreen footer's two FIRST-PARTY navigation entries. Both
    * are the existing business owners — the registered `/model` command body
    * and the Full Task Center — never a second picker/browser and never a
@@ -4142,6 +4150,10 @@ export class TuiApp {
   private readonly quickTaskSelect: ((value: string) => boolean) | undefined
   /** The Full Task Center route for Quick's typed open-full navigation target. */
   private readonly quickTaskOpenFull: (() => void) | undefined
+  /** PR6: Session Hub Quick probe hooks (first-party internal options). */
+  private readonly quickTaskProbe: ((mode: 'active' | 'probe', onSettled?: (found: boolean) => void) => void) | undefined
+  private readonly quickTaskLeave: (() => void) | undefined
+  private readonly canProbeQuickTerminals: (() => boolean) | undefined
   /** PR3: the first-party footer navigation entries (see TuiAppOptions). */
   private readonly footerModelOpen: (() => void) | undefined
   private readonly footerModelAvailable: (() => boolean) | undefined
@@ -5624,6 +5636,9 @@ export class TuiApp {
     // B4-B: the typed Quick task and Full Center routes (see field docs).
     this.quickTaskSelect = options.onQuickTaskSelect
     this.quickTaskOpenFull = options.onQuickTaskOpenFull
+    this.quickTaskProbe = options.onQuickTaskProbe
+    this.quickTaskLeave = options.onQuickTaskLeave
+    this.canProbeQuickTerminals = options.canProbeQuickTerminals
     this.footerModelOpen = options.onFooterModelOpen
     this.footerModelAvailable = options.footerModelAvailable
     this.footerTasksOpen = options.onFooterTasksOpen
@@ -6295,8 +6310,12 @@ export class TuiApp {
       // empty projection exits.
       onExit: () => this.leaveTaskQuick(),
       onActivate: (value) => {
-        this.leaveTaskQuick()
-        this.quickTaskSelect?.(value)
+        this.leaveTaskQuick('select')
+        try {
+          this.quickTaskSelect?.(value)
+        } finally {
+          this.quickTaskLeave?.()
+        }
       },
       onOpenFull: quickTaskOpenFull === undefined ? undefined : () => {
         // Commit HIDDEN and restore the live editor seat before the Full
@@ -7207,6 +7226,7 @@ export class TuiApp {
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
       () => this.closeAutoResumeOverlay(),
+      () => { this.quickProbeEpoch += 1; this.quickProbePending = false; this.quickTaskLeave?.() },
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
       // released FIRST — through the SAME close path Esc uses, so its owner
       // notification still runs exactly once, its temporary alt screen never
@@ -7592,6 +7612,7 @@ export class TuiApp {
         // latch must never survive it.
         this.clearLeftWorkspaceArm()
         this.clearExitConfirmation()
+        this.observeQuickProbeInterveningInput(data)
         return { consume: true }
       }
       const outcome = this.unstableInputRoute(data, this.extensionHost?.surfaceId ?? 'tui')
@@ -7599,6 +7620,7 @@ export class TuiApp {
         if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true }
         this.clearLeftWorkspaceArm()
         this.clearExitConfirmation()
+        this.observeQuickProbeInterveningInput(data)
         return { consume: true }
       }
       if (outcome.action === 'rewrite') {
@@ -7611,7 +7633,10 @@ export class TuiApp {
         // spoofed into a false focus transition (a synthesized ESC[O
         // could fire a completion notification while the user watches).
         // The chunk is consumed — the editor never sees it either.
-        if (isFocusReport(outcome.data)) return { consume: true }
+        if (isFocusReport(outcome.data)) {
+          this.observeQuickProbeInterveningInput(data)
+          return { consume: true }
+        }
         // The rewritten chunk flows through the host's OWN processing AND
         // propagates to the focused component (the fork's listener-result
         // `data` field). Each terminal chunk passes the interception chain
@@ -7669,6 +7694,7 @@ export class TuiApp {
     // did something else in between). Kitty repeat/release are artifacts of
     // the SAME press and deliberately leave the latch alone.
     this.observeWorkspaceGestureInterveningInput(data)
+    this.observeQuickProbeInterveningInput(data)
     // A visible ordinary Question owns the wheel over its whole modal frame:
     // its painted body scrolls, every other cell is inert (never the
     // transcript behind it). This runs BEFORE the Approval route so a Question
@@ -8943,7 +8969,7 @@ export class TuiApp {
       // (a plugin editor is prompt semantics — see seatInputMode).
       editorPromptMode: () => this.seatInputMode() === 'prompt',
       autocompleteActive: (this.seatEditor() as { isShowingAutocomplete?: () => boolean }).isShowingAutocomplete?.() === true,
-      tasksActive: this.tasksActive,
+      tasksActive: this.quickSurfaceReachable(),
       // LAZY like editorEmpty: the fork visual-line classifier runs once per
       // candidate Down resolution, never on every keystroke (Step 2, B4-B).
       quickDownEligible: () => this.quickDownEligible(),
@@ -19521,6 +19547,7 @@ export class TuiApp {
     // M6: the viewer owns the input policy now — any pending leader
     // sequence is cancelled (focus-transition cancellation).
     this.keybindings.cancelLeader()
+    this.leaveTaskQuick()
     if (mode === undefined) {
       if (this.viewerMode === undefined) return
       const leaving = this.viewerMode
@@ -19627,6 +19654,7 @@ export class TuiApp {
     this.invalidateDraftPreviewCaches()
     this.clearExitConfirmation()
     this.keybindings.cancelLeader()
+    this.leaveTaskQuick()
     if (mode === undefined) {
       const leaving = this.sideMode
       if (leaving === undefined) return
@@ -21804,19 +21832,48 @@ export class TuiApp {
    * Stable Extension API member.
    */
   enterTaskQuick(): boolean {
+    if (this.taskQuick.getItems().length >= 1 && this.quickEntryProjectionAvailable()) {
+      if (!this.quickDownEligible()) return false
+      // The predicate already admitted the hint-enabled Footer candidate's
+      // geometry, frame-cached across keymap resolution and dispatch.
+      if (!this.taskQuick.activate()) return false
+      this.activeScreen.setFocus(this.taskQuick)
+      // B4-B (review R3-F2): while the accessory is ACTIVE the ↓ hint must
+      // not advertise the entry, and the editor's own Down no longer reaches
+      // the keymap — recompose the footer so the painted hint matches the
+      // action. The boundary baseline is taken at the DARK composition, so
+      // the leave recompose compares against fresh fact, not a stale one.
+      this.renderFooter()
+      this.requestRender()
+      this.quickProbeEpoch += 1
+      this.quickProbePending = false
+      if (this.canProbeQuickTerminals?.() === true) this.quickTaskProbe?.('active')
+      return true
+    }
+    if (this.canProbeQuickTerminals?.() !== true) return false
     if (!this.quickDownEligible()) return false
-    // The predicate already admitted the hint-enabled Footer candidate's
-    // geometry, frame-cached across keymap resolution and dispatch.
-    if (!this.taskQuick.activate()) return false
+    const epoch = ++this.quickProbeEpoch
+    this.quickProbePending = true
+    this.quickTaskProbe?.('probe', (found) => this.handleQuickProbeSettled(epoch, found))
+    return true
+  }
+
+  /** PR6: settle an empty-Quick on-demand terminal probe against the live epoch. */
+  private handleQuickProbeSettled(epoch: number, found: boolean): void {
+    if (this.quickProbeEpoch === epoch) this.quickProbePending = false
+    if (!found || this.disposed) return
+    if (this.taskQuick.focused) return
+    if (this.quickProbeEpoch !== epoch || this.taskQuick.getItems().length < 1 || !this.quickDownEligible()) {
+      this.quickTaskLeave?.()
+      return
+    }
+    if (!this.taskQuick.activate()) {
+      this.quickTaskLeave?.()
+      return
+    }
     this.activeScreen.setFocus(this.taskQuick)
-    // B4-B (review R3-F2): while the accessory is ACTIVE the ↓ hint must
-    // not advertise the entry, and the editor's own Down no longer reaches
-    // the keymap — recompose the footer so the painted hint matches the
-    // action. The boundary baseline is taken at the DARK composition, so
-    // the leave recompose compares against fresh fact, not a stale one.
     this.renderFooter()
     this.requestRender()
-    return true
   }
 
   /**
@@ -21829,8 +21886,15 @@ export class TuiApp {
    * (`deactivate` → focus restore) completes before any reentrant owner
    * code runs, so a newer owner always wins.
    */
-  private leaveTaskQuick(): void {
-    if (!this.taskQuick.focused) return
+  private leaveTaskQuick(reason: 'exit' | 'select' = 'exit'): void {
+    if (!this.taskQuick.focused) {
+      if (reason === 'exit') {
+        this.quickProbeEpoch += 1
+        this.quickProbePending = false
+        this.quickTaskLeave?.()
+      }
+      return
+    }
     // Transient intent goes first: after the blur below the accessory must
     // hold no selection and no pressed gesture (the render cut is driven by
     // the focus flag itself).
@@ -21848,6 +21912,9 @@ export class TuiApp {
     // against the state the freshly painted hint was composed from.
     this.renderFooter()
     this.requestRender()
+    this.quickProbeEpoch += 1
+    this.quickProbePending = false
+    if (reason === 'exit') this.quickTaskLeave?.()
   }
 
   /**
@@ -21866,8 +21933,8 @@ export class TuiApp {
    *  painted Footer, then apply the real Quick row planner. This deliberately
    *  rejects an entry when only the hint-free Footer would leave room. ACTIVE
    *  visibility is separate: TaskQuickAccessory.render uses actual chrome. */
-  private taskQuickGrantAvailable(): boolean {
-    const itemCount = this.taskQuick.getItems().length
+  private taskQuickGrantAvailable(minItems?: number): boolean {
+    const itemCount = minItems ?? this.taskQuick.getItems().length
     if (itemCount < 1) return false
     const width = Math.max(1, this.terminal.columns)
     const candidateFooter = this.composeFooterText(width, true)
@@ -21893,12 +21960,17 @@ export class TuiApp {
    */
   private renderTick = 0
   private taskQuickGrantCacheTick = -1
+  private taskQuickGrantCacheMinItems: number | undefined
   private taskQuickGrantCacheValue = false
+  /** PR6: epoch/flag for one in-flight empty-Quick terminal probe. */
+  private quickProbeEpoch = 0
+  private quickProbePending = false
 
-  private taskQuickGrantCached(): boolean {
-    if (this.renderTick !== this.taskQuickGrantCacheTick) {
+  private taskQuickGrantCached(minItems?: number): boolean {
+    if (this.renderTick !== this.taskQuickGrantCacheTick || this.taskQuickGrantCacheMinItems !== minItems) {
       this.taskQuickGrantCacheTick = this.renderTick
-      this.taskQuickGrantCacheValue = this.taskQuickGrantAvailable()
+      this.taskQuickGrantCacheMinItems = minItems
+      this.taskQuickGrantCacheValue = this.taskQuickGrantAvailable(minItems)
     }
     return this.taskQuickGrantCacheValue
   }
@@ -21960,10 +22032,8 @@ export class TuiApp {
    */
   /** Live non-geometric owners and Task Quick state shared by footer hint
    *  preflight and the visual-boundary admission. */
-  private quickDownOwnerEligible(): boolean {
+  private quickDownHostEligible(): boolean {
     if (this.disposed) return false
-    if (!this.tasksActive) return false
-    if (this.taskQuick.getItems().length < 1) return false
     // A plugin seat loser is rejected before the visual-map or geometry probe.
     const seat = this.seatEditor()
     if (seat.id !== 'host') return false
@@ -21979,6 +22049,24 @@ export class TuiApp {
     if (this.workspaceLease !== undefined) return false
     if (this.keybindings.leaderMachine()?.pending === true) return false
     return true
+  }
+
+  /** Work-only Footer hint gate (D7): Footer `tasks` and `↓ view` stay Work-only. */
+  private quickDownOwnerEligible(): boolean {
+    return this.tasksActive && this.taskQuick.getItems().length >= 1 && this.quickDownHostEligible()
+  }
+
+  /** Whether Quick may present or probe on this surface (the keymap's tasks gate). */
+  private quickSurfaceReachable(): boolean {
+    return this.quickEntryProjectionAvailable()
+      || this.canProbeQuickTerminals?.() === true
+  }
+
+  /** Work rows stay gated by `tasksActive` (acknowledged failures never reopen
+   *  Quick); active Side / running Terminal rows carry their own admission. */
+  private quickEntryProjectionAvailable(): boolean {
+    return this.tasksActive
+      || this.taskQuick.getItems().some(item => item.source === 'side' || item.source === 'terminal')
   }
 
   /**
@@ -22014,6 +22102,31 @@ export class TuiApp {
   private observeWorkspaceGestureInterveningInput(data: string): void {
     if (isKeyRelease(data) || isKeyRepeat(data)) return
     if (!this.isPlainLeftPress(data)) this.clearLeftWorkspaceArm()
+  }
+
+  /** PR6: real user input during an empty-Quick terminal probe cancels it. */
+  private observeQuickProbeInterveningInput(data: string): void {
+    if (!this.quickProbePending || this.taskQuick.focused) return
+    if (data === '\x1b[I' || data === '\x1b[O') return
+    if (isKeyRelease(data) || isKeyRepeat(data)) return
+    const cancel = (): void => {
+      this.quickProbeEpoch += 1
+      this.quickProbePending = false
+      this.quickTaskLeave?.()
+    }
+    if (MOUSE_SEQUENCE.test(data) || (data.length === 6 && data.startsWith('\x1b[M'))) {
+      if (data.length === 6 && data.startsWith('\x1b[M')) {
+        const code = data.charCodeAt(3) - 32
+        if ((code & 32) === 0 && ((code & 3) !== 3 || (code & 64) !== 0)) cancel()
+      } else {
+        const mouse = mouseChunkKind(data)
+        if (mouse !== undefined && !mouse.release
+          && (mouse.button & 32) === 0
+          && ((mouse.button & 3) !== 3 || (mouse.button & 64) !== 0)) cancel()
+      }
+      return
+    }
+    if (!this.keybindings.matches(data, 'app.tasks.open')) cancel()
   }
 
   /**
@@ -22118,7 +22231,7 @@ export class TuiApp {
    *  separate so the geometry probe can render the Footer candidate with its
    *  hint enabled without calling back into this predicate. */
   private quickDownBaseEligible(knownOnLastVisualLine?: boolean): boolean {
-    return this.quickDownOwnerEligible()
+    return this.quickDownHostEligible()
       && this.editor.canEnterTaskQuickFromDown(this.terminal.columns, knownOnLastVisualLine)
   }
 
@@ -22127,7 +22240,14 @@ export class TuiApp {
    *  A current X063 payload can supply the boundary without rebuilding its
    *  map; all other callers let the editor classify the live state. */
   private quickDownEligible(knownOnLastVisualLine?: boolean): boolean {
-    return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached()
+    if (this.taskQuick.getItems().length >= 1 && this.quickEntryProjectionAvailable()) {
+      return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached()
+    }
+    if (this.canProbeQuickTerminals?.() === true) {
+      const minItems = Math.max(1, this.taskQuick.getItems().length + 1)
+      return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached(minItems)
+    }
+    return false
   }
 
   /**

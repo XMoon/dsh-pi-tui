@@ -15,7 +15,7 @@ This document consolidates the non-code-derivable Client surface invariants acro
   - `/web`, `/acp`, and `/schedule` are sessionless local/Host management commands — they **never** create/open a Session, submit a prompt, or call a model (`/schedule <text>` is rejected).
   - `/model` and `/preset` require a live Session: in the sessionless empty state both refuse with `Select a workspace or session first (/sessions)` and open no picker; selecting a Host Workspace immediately binds a real blank Session.
 - **Save Location**: Filesystem UI inside the editor/modal seat — never an agent Question, and truncated/off-frame verbs are never hit targets.
-- **Task Quick**: Lightweight composer accessory band; any blocking owner (modal, lease, session switch) terminates it immediately.
+- **Task Quick**: Lightweight composer accessory band projecting Work rows, active Side conversations and on-demand running Terminals (one `TerminalPort.list()` probe per entry, never a background `watch()`), with the `➜ Open Session Hub…` tail action; any blocking owner (modal, lease, Side/Viewer switch, session switch) retires it immediately, and leaving Quick or intervening input during a probe aborts the probe and discards temporary terminal rows. Footer `tasks` counts and the `↓ view` hint remain Work-only.
 - **Todo dock**: Fullscreen todo-dock clicks stay within the dock interaction loop without leaking focus to the transcript.
 
 ## 2. Session Workspace

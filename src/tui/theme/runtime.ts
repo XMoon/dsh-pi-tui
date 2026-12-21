@@ -164,6 +164,10 @@ export function taskStatusColor(status: string): (text: string) => string {
     case 'completed': return color.textDim
     case 'failed':
     case 'killed': return color.warning
+    case 'awaiting approval':
+    case 'plan review':
+    case 'attention':
+      return color.warning
     case 'timed_out':
     case 'lost':
       return color.error

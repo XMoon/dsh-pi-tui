@@ -3567,10 +3567,13 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     // this AFTER the accessory has left Quick; the SAME TaskRuntime owner
     // resolves the row against its CURRENT global authority (the ONE open/
     // reopen path the Full browser uses — never a second registry).
-    onQuickTaskSelect: value => task.openQuickTaskItem(value),
+    onQuickTaskSelect: value => hubCoordinator?.openQuickItem(value) === true || task.openQuickTaskItem(value),
     // Post-B4-B: Quick's distinct navigation action opens the same Full Task
     // Center owner as `/tasks`, without manufacturing a TaskPanelItem value.
     onQuickTaskOpenFull: () => task.openTasksBrowser('full'),
+    onQuickTaskProbe: (mode, onSettled) => hubCoordinator?.probeQuickTerminals(mode, onSettled),
+    onQuickTaskLeave: () => hubCoordinator?.clearQuickTerminals(),
+    canProbeQuickTerminals: () => hubCoordinator?.canProbeQuickTerminals() === true,
     // PR3: the two first-party FULLSCREEN footer navigation entries. The
     // model entry is the SAME late-bound registered `/model` command body;
     // the tasks entry is the SAME Full Task Center owner `/tasks` uses.
@@ -3762,6 +3765,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         ...(deps.attachTerminal === undefined ? {} : { attachTerminal: deps.attachTerminal }),
       })
       taskPresentation = hubCoordinator.asTaskCenterPresentation(base)
+      task.republishQuickProjection()
     },
     openSessionHub(initialTab) {
       if (hubCoordinator === undefined) {
@@ -3802,6 +3806,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       })
     },
     refreshTasks() {
+      hubCoordinator?.syncQuickSession()
       task.refreshTasks()
     },
     refreshAgents() {
@@ -3815,8 +3820,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     },
     resetTasks() {
       runSyncDisposalSteps('session hub reset and task reset', [
-        () => { hubCoordinator?.resetSession() },
         () => { task.resetTasks() },
+        () => { hubCoordinator?.resetSession() },
       ])
     },
     openTasksBrowser(viewMode, scope, header) {
