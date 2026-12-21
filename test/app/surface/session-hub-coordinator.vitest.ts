@@ -52,6 +52,7 @@ import type { SessionHubSideRenameStart, SessionHubSideViewState } from '../../.
 import type { SessionHubOpenOptions } from '../../../src/app/surface/session-hub-presentation-port.ts'
 import type { TaskPanelItem } from '../../../src/app/surface/task-presentation.ts'
 import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
+import { TERMINAL_OPEN_FULLSCREEN_LABEL } from '../../../src/tui/keybindings/hints.ts'
 
 const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
 
@@ -1349,6 +1350,70 @@ test('Attach closes the Hub before dispatching split via CompanionOpenRouter wit
     terminalId: TERM_ID,
     options: { forceFullscreen: true, title: 'Build' },
   })
+})
+
+test('terminal split capability is read live without a watch state push', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  let canSplit = false
+  const attachCalls: Array<{
+    readonly sessionId: string
+    readonly terminalId: WebTerminalId
+    readonly options?: { readonly forceFullscreen?: boolean; readonly title?: string }
+  }> = []
+  const h = withHarness({
+    terminal: port,
+    canSplitRight: () => canSplit,
+    attachTerminal: async (sessionId, terminalId, options) => {
+      attachCalls.push({ sessionId, terminalId, ...(options === undefined ? {} : { options }) })
+      return { kind: 'pane', result: { kind: 'deduped-in-flight' } }
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('Enter attach') && !frame.includes('Enter open right'),
+    'fullscreen-only action bar')
+  canSplit = true
+  h.vt.sendInput('\x1b[B')
+  await waitFrame(h, frame => frame.includes('Enter open right') && frame.includes(`${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`),
+    'widening the live capability updates the action bar without a watch push')
+  assert.equal(port.watchCalls, 1, 'no second watch subscription was created')
+  h.vt.sendInput('F')
+  await vi.waitFor(() => assert.equal(attachCalls.length, 1))
+  assert.deepEqual(attachCalls[0], {
+    sessionId: 'main',
+    terminalId: TERM_ID,
+    options: { forceFullscreen: true, title: 'Build' },
+  })
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  await h.vt.waitForRender()
+
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build') && frame.includes('Enter open right'), 'reopened while split-capable')
+  canSplit = false
+  h.vt.sendInput('\x1b[B')
+  await waitFrame(h, frame => frame.includes('Enter attach') && !frame.includes('Enter open right'),
+    'narrowing the live capability removes the split action without a watch push')
+  h.vt.sendInput('F')
+  await h.vt.waitForRender()
+  assert.equal(attachCalls.length, 1, 'Shift+F is rejected again while split is unavailable')
+})
+
+test('a rejected attachTerminal reports the failure notice and closes the Hub', async () => {
+  const port = new TestTerminalPort()
+  port.terminals = [terminalInfo({ title: 'Build' })]
+  const h = withHarness({
+    terminal: port,
+    attachTerminal: async () => {
+      throw new Error('attach boom')
+    },
+  })
+  assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+  await waitFrame(h, frame => frame.includes('Build'), 'terminal listed')
+  h.vt.sendInput('\r')
+  await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+    notice.text === 'Terminal attach failed: attach boom' && notice.kind === 'error')))
+  await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+  assert.equal(h.notices.some(notice => /Detached from terminal|busy or disposed/u.test(notice.text)), false)
 })
 
 test('fullscreen Attach reports every attachNotice branch and sanitizes hostile failures', async () => {

@@ -502,6 +502,93 @@ test('pointer clicks hit both rows: first click selects and a second click attac
   assert.deepEqual([...calls.close], [BETA_ID])
 })
 
+test('pointer journeys cover create, hand back, close and confirmation targets at wide and compact widths', () => {
+  const agent = terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })
+  {
+    const { overlay, calls } = makeHub({ state: termState([agent]) })
+    render(overlay, 110, 26, 100)
+    clickText(overlay, 110, 'n new')
+    assert.equal(calls.create, 1)
+
+    clickText(overlay, 110, 'h hand back')
+    assert.deepEqual([...calls.handBack], [AGENT_ID])
+    assert.ok(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term" to the Agent?'))
+    clickText(overlay, 110, 'n cancel')
+    assert.equal(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term"'), false)
+    clickText(overlay, 110, 'h hand back')
+    clickText(overlay, 110, 'Esc cancel')
+    assert.equal(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term"'), false)
+    assert.deepEqual(calls.handBackConfirm, [])
+    clickText(overlay, 110, 'h hand back')
+    clickText(overlay, 110, 'y confirm')
+    assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
+
+    clickText(overlay, 110, 'x close')
+    assert.ok(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'))
+    clickText(overlay, 110, 'n cancel')
+    assert.equal(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'), false)
+    clickText(overlay, 110, 'x close')
+    clickText(overlay, 110, 'Esc cancel')
+    assert.equal(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'), false)
+    assert.deepEqual(calls.close, [])
+    clickText(overlay, 110, 'x close')
+    clickText(overlay, 110, 'y confirm')
+    assert.deepEqual(calls.close, [AGENT_ID])
+    clickText(overlay, 110, 'Esc close')
+    assert.equal(calls.cancel, 1)
+  }
+  {
+    const { overlay, calls } = makeHub({ state: termState([agent]) })
+    render(overlay, 64, 24, 100)
+    assert.ok(plain(overlay.render(64)).every(line => visibleWidth(line) <= 64))
+    clickText(overlay, 64, 'n new')
+    assert.equal(calls.create, 1)
+    clickText(overlay, 64, 'h hand back')
+    clickText(overlay, 64, 'y confirm')
+    assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
+    clickText(overlay, 64, 'x close')
+    clickText(overlay, 64, 'n cancel')
+    assert.deepEqual(calls.close, [])
+  }
+  {
+    const { overlay, calls } = makeHub({ state: termState([agent]) })
+    render(overlay, 44, 24, 100)
+    const labels = plain(overlay.render(44))
+    assert.ok(labels.every(line => visibleWidth(line) <= 44))
+    const bar = labels.at(-1)!
+    assert.ok(bar.includes('n new') && bar.includes('h hand') && bar.includes('Esc close'))
+    clickText(overlay, 44, 'n new')
+    assert.equal(calls.create, 1)
+    clickText(overlay, 44, 'h hand')
+    clickText(overlay, 44, 'n cancel')
+    assert.deepEqual(calls.handBackConfirm, [])
+    clickText(overlay, 44, 'h hand')
+    clickText(overlay, 44, 'Esc cancel')
+    assert.equal(plain(overlay.render(44)).join('\n').includes('Hand back "Agent term"'), false)
+    clickText(overlay, 44, 'h hand')
+    clickText(overlay, 44, 'y confirm')
+    assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
+    clickText(overlay, 44, 'Esc close')
+    assert.equal(calls.cancel, 1)
+  }
+})
+
+test('stale painted action targets are rejected when the terminal state changes without a repaint', () => {
+  const agent = terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })
+  const { overlay, calls } = makeHub({ state: termState([agent]) })
+  render(overlay, 110, 26, 100)
+  const rows = overlay.render(110)
+  const handBackCell = findCell(rows, 'h hand back')
+  const attachCell = findCell(rows, 'Enter attach')
+  overlay.setTerminalsState(termState([{ ...agent, state: 'exited', exitCode: 0 }]))
+  for (const cell of [handBackCell, attachCell]) {
+    assert.equal(overlay.handleMouse(hubMouse('press', cell.col, cell.row, 110, rows.length)), undefined)
+    assert.equal(overlay.handleMouse(hubMouse('click', cell.col, cell.row, 110, rows.length)), undefined)
+  }
+  assert.deepEqual(calls.handBack, [])
+  assert.deepEqual(calls.attach, [])
+})
+
 test('extreme height keeps the Action Bar and top-priority rows pointer-inert while confirmations degrade', () => {
   const { overlay, calls } = makeHub({ state: termState([terminalInfo({ title: 'Build' })]) })
   render(overlay, 80, 2, 100)

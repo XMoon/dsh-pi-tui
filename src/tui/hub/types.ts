@@ -124,6 +124,7 @@ export interface SessionHubOverlayOptions {
   readonly onSideCopy?: (sessionId: string) => void
   readonly terminalsAvailable?: boolean
   readonly terminals?: SessionHubTerminalsViewState
+  readonly canSplitRight?: () => boolean
   readonly onTerminalAttach?: (terminalId: WebTerminalId, options?: { readonly forceFullscreen?: boolean }) => void
   readonly onTerminalCreate?: () => void
   readonly onTerminalHandBack?: (terminalId: WebTerminalId, settled: (result: 'confirm' | 'handled') => void) => void
@@ -176,6 +177,7 @@ export interface HubTerminalsHost {
   readonly requestRender: () => void
   readonly mouseActionsEnabled: () => boolean
   readonly tabSwitchAvailable?: () => boolean
+  readonly canSplitRight?: () => boolean
   readonly onCancel: () => void
   readonly onAttach?: (terminalId: WebTerminalId, options?: { readonly forceFullscreen?: boolean }) => void
   readonly onCreate?: () => void

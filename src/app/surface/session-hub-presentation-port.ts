@@ -113,6 +113,8 @@ export interface SessionHubOpenOptions {
   readonly side?: SessionHubSideViewState
   readonly terminalsAvailable?: boolean
   readonly terminals?: SessionHubTerminalsViewState
+  /** Live split capability; `terminals.canSplitRight` is the initial snapshot. */
+  readonly canSplitRight?: () => boolean
   readonly work?: SessionHubWorkOpenOptions
   readonly width?: number | `${number}%`
   readonly maxHeight?: number | `${number}%`

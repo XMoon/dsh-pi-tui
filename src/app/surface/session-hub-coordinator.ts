@@ -660,6 +660,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       side: lease.sideState,
       terminalsAvailable: args.terminalsAvailable,
       terminals: lease.terminalsState,
+      ...(deps.canSplitRight === undefined ? {} : { canSplitRight: deps.canSplitRight }),
       ...(args.work === undefined ? {} : { work: args.work }),
       onSelect: (value, options) => {
         if (!isLeaseCurrent(lease) || deps.isCleanedUp()) return 'keep-open'

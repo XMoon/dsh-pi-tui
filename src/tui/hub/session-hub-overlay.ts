@@ -142,6 +142,7 @@ export class SessionHubOverlay implements Component, Focusable {
       requestRender: () => this.requestRender(),
       mouseActionsEnabled: () => this.options.mouseActionsEnabled(),
       tabSwitchAvailable: () => this.visibleTabs().length > 1,
+      ...(this.options.canSplitRight === undefined ? {} : { canSplitRight: this.options.canSplitRight }),
       onCancel: () => this.options.onCancel(),
       ...(this.options.onTerminalAttach === undefined ? {} : { onAttach: this.options.onTerminalAttach }),
       ...(this.options.onTerminalCreate === undefined ? {} : { onCreate: this.options.onTerminalCreate }),

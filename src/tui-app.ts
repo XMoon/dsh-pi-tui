@@ -29548,6 +29548,7 @@ export class TuiApp {
       ...(options.side === undefined ? {} : { side: options.side }),
       ...(options.terminalsAvailable === undefined ? {} : { terminalsAvailable: options.terminalsAvailable }),
       ...(options.terminals === undefined ? {} : { terminals: options.terminals }),
+      ...(options.canSplitRight === undefined ? {} : { canSplitRight: options.canSplitRight }),
       ...(options.onViewContextChange === undefined ? {} : { onViewContextChange: options.onViewContextChange }),
       ...(options.onSideOpen === undefined ? {} : { onSideOpen: options.onSideOpen }),
       ...(options.onSideNew === undefined ? {} : { onSideNew: options.onSideNew }),

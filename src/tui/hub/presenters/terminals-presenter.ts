@@ -155,6 +155,10 @@ export class TerminalsPresenter implements HubTabPresenter {
     return componentKeymap.keyHint('tasks.open.fullscreen') || TERMINAL_OPEN_FULLSCREEN_LABEL
   }
 
+  private canSplitRight(): boolean {
+    return this.host.canSplitRight?.() ?? this.state.canSplitRight
+  }
+
   private mainLine(terminal: WebTerminalInfo, selected: boolean, width: number): string {
     const title = titleOf(terminal)
     const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
@@ -404,7 +408,7 @@ export class TerminalsPresenter implements HubTabPresenter {
     lines.push(truncateToWidth(`${color.textDim('State: ')}${statusOf(terminal)}`, safeWidth, '…'))
     push(`Origin / Control: ${terminal.origin} / ${terminal.control}`)
     push(`ID: ${terminal.id}`)
-    const hint = `${TERMINAL_ATTACH_DETACH_LABEL} detach${this.state.canSplitRight
+    const hint = `${TERMINAL_ATTACH_DETACH_LABEL} detach${this.canSplitRight()
       ? ` · ${this.fullscreenHint()} fullscreen`
       : ''}`
     push(hint, color.textDim)
@@ -434,7 +438,7 @@ export class TerminalsPresenter implements HubTabPresenter {
     const fullscreenHint = this.fullscreenHint()
     const segments: HubActionSegment[] = []
     if (selected !== undefined && selected.state === 'running') {
-      if (this.state.canSplitRight) {
+      if (this.canSplitRight()) {
         segments.push({
           text: 'Enter open right',
           priority: 90,
@@ -491,7 +495,7 @@ export class TerminalsPresenter implements HubTabPresenter {
         return selected !== undefined && selected.state === 'running'
           && target.value !== undefined && String(selected.id) === target.value
       case 'attach-fullscreen':
-        return this.state.canSplitRight && selected !== undefined && selected.state === 'running'
+        return this.canSplitRight() && selected !== undefined && selected.state === 'running'
           && target.value !== undefined && String(selected.id) === target.value
       case 'create':
         return true
@@ -525,7 +529,7 @@ export class TerminalsPresenter implements HubTabPresenter {
       }
       case 'attach-fullscreen': {
         const selected = this.selectedTerminal()
-        if (this.state.canSplitRight && selected !== undefined && selected.state === 'running') {
+        if (this.canSplitRight() && selected !== undefined && selected.state === 'running') {
           this.host.onAttach?.(selected.id, { forceFullscreen: true })
         }
         break
@@ -598,7 +602,7 @@ export class TerminalsPresenter implements HubTabPresenter {
   private attachSelected(options?: { readonly forceFullscreen?: boolean }): void {
     const selected = this.selectedTerminal()
     if (selected === undefined || selected.state !== 'running') return
-    if (options?.forceFullscreen === true && !this.state.canSplitRight) return
+    if (options?.forceFullscreen === true && !this.canSplitRight()) return
     this.host.onAttach?.(selected.id, options)
   }
 
