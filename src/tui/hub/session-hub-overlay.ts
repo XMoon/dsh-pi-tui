@@ -110,6 +110,7 @@ export class SessionHubOverlay implements Component, Focusable {
       tabSwitchAvailable: () => this.visibleTabs().length > 1,
       onCancel: () => this.options.onCancel(),
       ...(this.options.onSideOpen === undefined ? {} : { onOpen: this.options.onSideOpen }),
+      ...(this.options.canSplitSide === undefined ? {} : { canSplitSide: this.options.canSplitSide }),
       ...(this.options.onSideNew === undefined ? {} : { onNew: this.options.onSideNew }),
       ...(this.options.onSideRenameStart === undefined ? {} : { onRenameStart: this.options.onSideRenameStart }),
       ...(this.options.onSideRenameCommit === undefined ? {} : { onRenameCommit: this.options.onSideRenameCommit }),

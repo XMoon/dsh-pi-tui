@@ -3749,6 +3749,9 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         openTasksBrowser: () => task.openTasksBrowser('full'),
         sideToggleKeyHint: () => mountedApp.keybindingsManager().keyHint('app.side.toggle'),
         display: () => displaySeam(),
+        ...(options.companionRouter === undefined ? {} : {
+          canSplitSide: () => options.companionRouter!.canSplitRight(),
+        }),
       })
       taskPresentation = hubCoordinator.asTaskCenterPresentation(base)
     },

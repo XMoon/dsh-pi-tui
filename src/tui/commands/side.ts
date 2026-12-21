@@ -18,26 +18,40 @@ type SideCommandRunner = Pick<TuiCommandRunner, 'activeSide' | 'sidechatControl'
 export interface SideCommandDeps {
   runner: SideCommandRunner
   registerTuiCommand: RegisterTuiCommand
+  lockedCompanion?: boolean
+  notifyOutcome?: (text: string, kind?: 'info' | 'error') => void
 }
+
+export const LOCKED_SIDE_SCOPE_MESSAGE =
+  'Side conversations are locked to this companion pane. Use /side quote to quote a reply, or /back to return to the main conversation.'
 
 /** Register `/side`, `/back` and the `/main` alias. */
 export function createSideCommands(deps: SideCommandDeps): {
   registerSide(): void
   registerBack(): void
 } {
-  const { runner, registerTuiCommand } = deps
+  const { runner, registerTuiCommand, lockedCompanion = false } = deps
 
   const registerSide = (): void => {
     registerTuiCommand({
       name: 'side',
       description: 'Start a side conversation, or quote its reply back to the main draft',
-      input: { hint: '[prompt|quote|list]' },
+      input: { hint: lockedCompanion ? 'quote' : '[prompt|quote|list]' },
       handler: async (invocation): Promise<CommandResult> => {
         const control = runner.sidechatControl
         if (control === undefined) {
           return { kind: 'error', text: 'Side conversations are unavailable in this composition.' }
         }
         const raw = invocation.rawInput.trim()
+        if (lockedCompanion) {
+          const result = raw === 'quote'
+            ? await control.quoteSideToMain()
+            : { kind: 'error' as const, text: LOCKED_SIDE_SCOPE_MESSAGE }
+          if (result.text !== undefined && result.text !== '') {
+            deps.notifyOutcome?.(result.text, result.kind === 'error' ? 'error' : 'info')
+          }
+          return result
+        }
         if (raw === 'list') {
           return control.openSideList()
         }

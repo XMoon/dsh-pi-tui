@@ -8431,7 +8431,7 @@ export class TuiApp {
     this.clearExitConfirmation()
     // A side conversation owns Esc while idle: single or repeated Esc is a
     // no-op (never the parent's double-Esc rewind/cancel).
-    if (this.sideMode !== undefined && !this.isDisplayedSubjectBusy()) {
+    if (this.sideMode !== undefined && this.events.lockedViewer !== true && !this.isDisplayedSubjectBusy()) {
       this.lastEscapeAt = undefined
       return { consume: true }
     }
@@ -8894,6 +8894,10 @@ export class TuiApp {
         if (this.historySearchRead === undefined) return true
         if (this.viewerMode !== undefined) return true
         if (this.sideMode !== undefined) {
+          if (this.events.lockedViewer === true) {
+            this.notify('Input history is unavailable in this side conversation.', 'info')
+            return true
+          }
           const hint = this.keybindings.keyHint('app.side.toggle')
           this.notify(hint === ''
             ? 'Input history is unavailable in a side conversation — return to the main conversation first.'
@@ -19685,7 +19689,7 @@ export class TuiApp {
     this.rebuildMessages()
     const seat = this.seatEditor()
     seat.borderColor = color.accent
-    const hint = this.keybindings.keyHint('app.side.toggle')
+    const hint = this.events.lockedViewer === true ? '' : this.keybindings.keyHint('app.side.toggle')
     this.setViewerPlaceholder(hint === ''
       ? 'Message side conversation… — Enter send · /back returns to main'
       : `Message side conversation… — Enter send · ${hint} back to main`)
@@ -19695,6 +19699,20 @@ export class TuiApp {
     this.renderHeader()
     this.requestRender()
     this.syncExtensionState()
+  }
+
+  /** Append text to the parked main draft without overwriting existing text. */
+  insertIntoLiveMainDraft(text: string): 'inserted' | 'refused-not-viewing' | 'refused-busy' {
+    if (this.sideMode !== undefined || this.viewerMode !== undefined) return 'refused-not-viewing'
+    if (!this.draftWriteAdmitted() || this.exclusiveTerminalInFlight) return 'refused-busy'
+    const current = this.expandedSeatWireDraft()
+    const next = current === '' ? text : `${current}\n\n${text}`
+    this.clearExitConfirmation()
+    this.invalidateDraftPreviewCaches()
+    this.setSeatSerializedInput(next)
+    this.editorSeatHolder.notifyChanged()
+    this.requestRender()
+    return 'inserted'
   }
 
   /** Append text to the parked main draft without overwriting existing text. */
@@ -29677,7 +29695,12 @@ export class TuiApp {
       ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
       ...(options.side === undefined ? {} : { side: options.side }),
       ...(options.onViewContextChange === undefined ? {} : { onViewContextChange: options.onViewContextChange }),
-      ...(options.onSideOpen === undefined ? {} : { onSideOpen: options.onSideOpen }),
+      ...(options.onSideOpen === undefined ? {} : {
+        onSideOpen: (sessionId: string, selectOptions?: { readonly forceFullscreen?: boolean }) => {
+          options.onSideOpen?.(sessionId, selectOptions)
+        },
+      }),
+      ...(options.canSplitSide === undefined ? {} : { canSplitSide: options.canSplitSide }),
       ...(options.onSideNew === undefined ? {} : { onSideNew: options.onSideNew }),
       ...(options.onSideRenameStart === undefined ? {} : { onSideRenameStart: options.onSideRenameStart }),
       ...(options.onSideRenameCommit === undefined ? {} : { onSideRenameCommit: options.onSideRenameCommit }),

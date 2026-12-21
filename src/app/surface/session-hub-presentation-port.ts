@@ -94,7 +94,8 @@ export interface SessionHubOpenOptions {
   readonly onCancel: (state: TaskBrowserViewState) => void
   readonly onRetired?: (reason: 'cancel' | 'select' | 'external') => void
   readonly onViewContextChange?: (context: SessionHubViewContext) => void
-  readonly onSideOpen?: (sessionId: string) => void
+  readonly onSideOpen?: (sessionId: string, options?: { readonly forceFullscreen?: boolean }) => void
+  readonly canSplitSide?: () => boolean
   readonly onSideNew?: () => void
   readonly onSideRenameStart?: (sessionId: string) => SessionHubSideRenameStart
   readonly onSideRenameCommit?: (sessionId: string, title: string) => void

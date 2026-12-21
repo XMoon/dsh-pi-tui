@@ -231,6 +231,20 @@ export function createRemoteSideViewSource<Event>(
       if (pinned === undefined) return undefined
       return { release: pinned.release }
     },
+    async withTransientOperationReference<T>(
+      sessionId: string,
+      signal: AbortSignal,
+      task: () => Promise<T> | T,
+    ): Promise<T> {
+      const reference = acquireCompanionViewReference(sessions, sessionId, signal)
+      try {
+        await reference.ready
+        signal.throwIfAborted()
+        return await task()
+      } finally {
+        reference.release()
+      }
+    },
     sessionRow(sessionId): SideSessionRowFacts | undefined {
       const row = sessions.list?.getSnapshot().byId[sessionId]
       if (row === undefined) return undefined

@@ -433,6 +433,7 @@ test('the side controller publishes the parent title and refreshes hasMore on re
   const sideView: SideViewSource<SessionEvent> = {
     open: async () => view,
     pinGeneration: () => ({ release: () => {} }),
+    withTransientOperationReference: async (_sessionId, _signal, task) => await task(),
     sessionRow: (id) => id === 'main-1'
       ? { origin: 'side', running: false, ...(parentTitle === undefined ? {} : { title: parentTitle }) }
       : id === 'side-1'
@@ -447,6 +448,7 @@ test('the side controller publishes the parent title and refreshes hasMore on re
   const app = {
     get sideMode() { return sideMode },
     getViewerGeneration: () => 1,
+    currentTheme: () => 'dark',
     setSideMode(mode: { parentSessionId: string; sideSessionId: string; parentTitle?: string } | undefined) {
       sideMode = mode
     },

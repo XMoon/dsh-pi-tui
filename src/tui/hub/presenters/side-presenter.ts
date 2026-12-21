@@ -114,6 +114,7 @@ export class SidePresenter implements HubTabPresenter {
     | undefined
   private disposed = false
   private _focused = false
+  private splitActionPainted = false
   private readonly host: HubSideHost
 
   constructor(host: HubSideHost, state?: SessionHubSideViewState) {
@@ -174,6 +175,10 @@ export class SidePresenter implements HubTabPresenter {
 
   private busy(): boolean {
     return this.state.busySessionId !== undefined
+  }
+
+  private canSplitSide(): boolean {
+    return this.host.canSplitSide?.() === true
   }
 
   private itemRows(row: SideConversationSummary, selected: boolean, width: number, now: number): readonly [string, string] {
@@ -409,12 +414,20 @@ export class SidePresenter implements HubTabPresenter {
       ], width, clickable)
     }
     const selected = this.selectedRow()
+    this.splitActionPainted = selected !== undefined && this.canSplitSide()
+    const openKey = componentKeymap.keyHint('tasks.open')
+    const fullscreenKey = componentKeymap.keyHint('tasks.open.fullscreen')
     const segments: HubActionSegment[] = [
       {
-        text: 'Enter open',
+        text: this.splitActionPainted ? `${openKey} open right` : `${openKey} open`,
         priority: 90,
         ...(selected === undefined ? {} : { target: { id: 'open', value: selected.sessionId, role: 'primary' as const } }),
       },
+      ...(this.splitActionPainted ? [{
+        text: `${fullscreenKey} fullscreen`,
+        priority: 85,
+        target: { id: 'open-fullscreen', value: selected!.sessionId, role: 'secondary' as const },
+      }] : []),
       {
         text: 'n new',
         priority: 85,
@@ -449,6 +462,10 @@ export class SidePresenter implements HubTabPresenter {
     switch (target.id) {
       case 'open':
         return !this.modal() && !this.busy() && selected !== undefined && selected.sessionId === target.value
+          && (!this.splitActionPainted || this.canSplitSide())
+      case 'open-fullscreen':
+        return !this.modal() && !this.busy() && selected !== undefined && selected.sessionId === target.value
+          && this.canSplitSide()
       case 'new':
       case 'search':
       case 'close':
@@ -485,6 +502,9 @@ export class SidePresenter implements HubTabPresenter {
     switch (target.id) {
       case 'open':
         if (target.value !== undefined) this.host.onOpen?.(target.value)
+        break
+      case 'open-fullscreen':
+        if (target.value !== undefined) this.host.onOpen?.(target.value, { forceFullscreen: true })
         break
       case 'new':
         this.host.onNew?.()
@@ -689,6 +709,13 @@ export class SidePresenter implements HubTabPresenter {
     }
     if (componentKeymap.matches(data, 'tasks.search.exit') || matchesKey(data, 'escape')) return false
     if (componentKeymap.matches(data, 'tasks.search.enter')) { this.enterSearch(); return true }
+    if (componentKeymap.matches(data, 'tasks.open.fullscreen')) {
+      const row = this.selectedRow()
+      if (row !== undefined && this.canSplitSide()) {
+        this.host.onOpen?.(row.sessionId, { forceFullscreen: true })
+      }
+      return true
+    }
     if (componentKeymap.matches(data, 'tasks.open')) { this.openSelected(); return true }
     if (componentKeymap.matches(data, 'tasks.cursorUp')) { this.move(-1); return true }
     if (componentKeymap.matches(data, 'tasks.cursorDown')) { this.move(1); return true }

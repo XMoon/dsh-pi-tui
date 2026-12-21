@@ -767,6 +767,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       else if (deps.sideSurface?.isActive()) deps.sideSurface.exitToMain()
     },
     onSideToggle: () => {
+      if (deps.lockedViewer === true) return
       if (deps.lifecycle.isCleanedUp() || deps.sideSurface === undefined) return
       deps.lifecycle.runOwned('side toggle', async () => {
         const result = await deps.sideSurface!.toggle()

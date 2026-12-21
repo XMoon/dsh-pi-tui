@@ -89,6 +89,8 @@ export interface PromptPresenceRecord {
   readonly displayPreset: DisplayPreset
   /** The monotonic Client revision of this record. */
   readonly revision: number
+  /** Host-monotonic acceptance order (later accepted views rank first). */
+  readonly lastActivitySeq: number
   /** The Peer lifetime; an aborted signal removes the record's vote. */
   readonly peerSignal: AbortSignal
 }
@@ -103,6 +105,8 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
 
   /** The committed records, keyed by the EXACT Peer identity. */
   private readonly records = new Map<string, PromptPresenceRecord>()
+  /** Monotonic accepted-update order across all Peers on this Host. */
+  private activitySeq = 0
   /** The row lifetime: a disposed scope refuses instead of committing. */
   private readonly lifecycle = new AbortController()
   private readonly deps: PiTuiPromptPresenceHostDeps
@@ -173,6 +177,7 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       viewedSessionId,
       displayPreset,
       revision,
+      lastActivitySeq: ++this.activitySeq,
       peerSignal: invocation.peer.signal,
     }
     this.records.set(peerId, record)
@@ -206,6 +211,29 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       if (isFocusDisplayPreset(record.displayPreset)) focus = true
     }
     return { eligible, focus: eligible && focus }
+  }
+
+  /**
+   * Owner Peer identities currently showing one exact live Session, most
+   * recently accepted first. Identity, liveness, and Peer lifetime are
+   * re-proven on every call; this is a routing hint, never Session authority.
+   */
+  peersViewingSession(sessionId: string): readonly string[] {
+    const sessions = this.deps.sessions()
+    const agents = this.deps.agents()
+    if (sessions === undefined || agents === undefined) return []
+    const session = sessions.get(sessionId)
+    const agent = session === undefined ? undefined : agents.get(sessionId)
+    if (session === undefined || agent === undefined || agent.session !== session) return []
+    const peers: PromptPresenceRecord[] = []
+    for (const record of this.records.values()) {
+      if (record.viewedSessionId !== sessionId) continue
+      if (record.session !== session || record.agent !== agent) continue
+      if (record.peerSignal.aborted) continue
+      peers.push(record)
+    }
+    peers.sort((left, right) => right.lastActivitySeq - left.lastActivitySeq)
+    return peers.map(record => record.peerId)
   }
 
   /** The exact authenticated-Owner gate, run before any state access. */

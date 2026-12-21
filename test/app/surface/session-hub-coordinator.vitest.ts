@@ -98,6 +98,7 @@ interface HarnessOptions {
   readonly copy?: (text: string) => Promise<boolean>
   readonly holdingRename?: { promise: Promise<SelectedSessionTitleOutcome>; signal?: AbortSignal }
   readonly onArchiveMutation?: (sessionId: string, stop?: boolean) => void
+  readonly canSplitSide?: boolean
 }
 
 interface Harness {
@@ -168,8 +169,14 @@ function harness(options: HarnessOptions = {}): Harness {
       this.activeSide = undefined
       return true
     },
-    openExistingSide(parentSessionId: string, sideSessionId: string): Promise<SideOperationResult> {
-      exitCalls.push(`openExistingSide:${parentSessionId}:${sideSessionId}`)
+    openExistingSide(
+      parentSessionId: string,
+      sideSessionId: string,
+      openOptions?: { readonly forceFullscreen?: boolean },
+    ): Promise<SideOperationResult> {
+      exitCalls.push(openOptions?.forceFullscreen === true
+        ? `openExistingSide:${parentSessionId}:${sideSessionId}:fullscreen`
+        : `openExistingSide:${parentSessionId}:${sideSessionId}`)
       return Promise.resolve({ kind: 'success' })
     },
     openNewSide(): Promise<SideOperationResult> {
@@ -286,6 +293,7 @@ function harness(options: HarnessOptions = {}): Harness {
     },
     sideToggleKeyHint: () => 'Alt+S',
     display: () => ({ supportsTaskCenter: options.supportTaskCenter ?? true }),
+    ...(options.canSplitSide === true ? { canSplitSide: () => true } : {}),
   })
   const jobs: TaskBrowserJobInput[] = options.jobs ?? [
     { id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2_000 },
@@ -787,6 +795,19 @@ test('active Side refuses archive with the dynamic key hint and refuses nested n
   h.vt.sendInput('\r')
   await vi.waitFor(() => assert.deepEqual(h.exitCalls, ['exitToMain:true', 'openExistingSide:main:side-b']))
   await waitFrame(h, frame => !frame.includes('[Side (2)]'), 'hub closes before switching sides')
+})
+
+test('a split-capable Side hub advertises dual actions and Shift+F forwards forceFullscreen', async () => {
+  const h = withHarness({ sideItems: [sideRow(0)], canSplitSide: true })
+  assert.equal(h.coordinator.openSideList().kind, 'success')
+  await waitFrame(
+    h,
+    frame => frame.includes('Enter open right') && frame.includes('Shift+F fullscreen'),
+    'split-capable Side action bar',
+  )
+  h.vt.sendInput('\x1b[102;2u') // CSI-u Shift+F
+  // Shift+F forwards forceFullscreen through TuiApp.openSessionHub to the Side controller.
+  await vi.waitFor(() => assert.deepEqual(h.exitCalls, ['openExistingSide:main:side-0:fullscreen']))
 })
 
 test('side list sessionless/plugin/renderer guards and copy ID notice', async () => {

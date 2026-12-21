@@ -685,3 +685,78 @@ test('stopped acceptance and refusal settle the document and process recall once
     app.stop()
   }
 })
+
+test('companion draft insertion appends without overwriting and preserves the shell prefix', async () => {
+  const h = startHoldApp()
+  assert.equal(h.app.insertIntoLiveMainDraft('first quote'), 'inserted')
+  assert.equal(h.app.getDraft(), 'first quote')
+  assert.equal(h.app.insertIntoLiveMainDraft('second quote'), 'inserted')
+  assert.equal(h.app.getDraft(), 'first quote\n\nsecond quote')
+
+  h.app.setDraft('!echo existing')
+  assert.equal(h.app.insertIntoLiveMainDraft('quoted reply'), 'inserted')
+  assert.equal(h.app.getDraft(), '!echo existing\n\nquoted reply',
+    'the existing shell draft prefix survives the append')
+  assert.equal(h.app.insertIntoLiveMainDraft('another reply'), 'inserted')
+  assert.equal(h.app.getDraft(), '!echo existing\n\nquoted reply\n\nanother reply')
+})
+
+test('companion draft insertion refuses held submissions and fullscreen viewers', async () => {
+  const h = startHoldApp()
+  h.app.setDraft('keep draft')
+  h.app.holdSubmission('held-draft-admission')
+  assert.equal(h.app.insertIntoLiveMainDraft('blocked'), 'refused-busy')
+  assert.equal(h.app.getDraft(), 'keep draft')
+  h.app.settleSubmission('held-draft-admission', 'not-accepted')
+  await h.vt.waitForRender()
+
+  h.app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
+  assert.equal(h.app.insertIntoLiveMainDraft('blocked side'), 'refused-not-viewing')
+  h.app.setSideMode(undefined)
+  assert.equal(h.app.getDraft(), 'keep draft', 'the parked main draft is untouched')
+
+  h.app.setViewerMode({
+    parentSessionId: 'main-1',
+    childSessionId: 'child-1',
+    label: 'child',
+    mode: 'one-shot',
+    activity: 'inactive',
+  })
+  assert.equal(h.app.insertIntoLiveMainDraft('blocked viewer'), 'refused-not-viewing')
+  h.app.setViewerMode(undefined)
+  assert.equal(h.app.getDraft(), 'keep draft')
+})
+
+test('companion draft insertion refuses while the external editor owns the document', async () => {
+  const vt = new VirtualTerminal(100, 24)
+  let opened!: () => void
+  const openedPromise = new Promise<void>(resolve => { opened = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+    openExternalEditor: async (draft) => {
+      opened()
+      await gate
+      return draft
+    },
+    runOwned: ownedTaskEntry(),
+  })
+  app.start()
+  startedApps.add(app)
+  try {
+    app.setDraft('external editor draft')
+    vt.sendInput('\x07')
+    await openedPromise
+    assert.equal(app.insertIntoLiveMainDraft('blocked external'), 'refused-busy')
+    assert.equal(app.getDraft(), 'external editor draft')
+    release()
+    await vt.waitForRender()
+    assert.equal(app.insertIntoLiveMainDraft('after editor'), 'inserted')
+    assert.equal(app.getDraft(), 'external editor draft\n\nafter editor')
+  } finally {
+    release()
+    app.stop()
+  }
+})
