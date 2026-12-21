@@ -1453,6 +1453,38 @@ for (const lifecycle of ['resetSession', 'dispose'] as const) {
   }
 }
 
+for (const settlement of ['reject', 'resolve'] as const) {
+  test(`an in-flight attach still notifies after a new Hub mounts (${settlement})`, async () => {
+    const port = new TestTerminalPort()
+    port.terminals = [terminalInfo({ title: 'Build' })]
+    const pending = Promise.withResolvers<SessionHubTerminalAttachOutcome>()
+    let attachCalls = 0
+    const h = withHarness({
+      terminal: port,
+      attachTerminal: async () => {
+        attachCalls += 1
+        return pending.promise
+      },
+    })
+    assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+    await waitFrame(h, frame => frame.includes('Build'), 'terminal listed before attach')
+    h.vt.sendInput('\r')
+    await vi.waitFor(() => assert.equal(attachCalls, 1))
+    await vi.waitFor(() => assert.equal(h.app.overlayGraphState().handles, 0))
+    assert.deepEqual(h.coordinator.openTerminals(), { kind: 'success' })
+    await waitFrame(h, frame => frame.includes('Build') && frame.includes('[Terminals (1)]'), 'reopened Hub while attach is in flight')
+    if (settlement === 'reject') {
+      pending.reject(new Error('late attach failure'))
+      await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+        notice.text === 'Terminal attach failed: late attach failure' && notice.kind === 'error')))
+    } else {
+      pending.resolve({ kind: 'fullscreen', outcome: { ok: true, value: { reason: 'detached' } } })
+      await vi.waitFor(() => assert.ok(h.notices.some(notice =>
+        notice.text === 'Detached from terminal.' && notice.kind === 'info')))
+    }
+  })
+}
+
 test('a watch error after the parent subject becomes stale keeps the frame and emits no notice', async () => {
   const port = new TestTerminalPort()
   port.terminals = [terminalInfo({ title: 'Build' })]

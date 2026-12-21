@@ -204,6 +204,8 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   let activeHub: HubLease | undefined
   let pendingAttachHub: HubLease | undefined
   let mountSequence = 0
+  // Fences in-flight terminal attaches across session reset/dispose; Hub remounts keep them valid.
+  let sessionGeneration = 0
 
   const parentOf = (): string | undefined => {
     const side = deps.sideSurface()
@@ -432,11 +434,11 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     if (!isLeaseCurrent(lease) || !parentCurrent(lease) || lease.terminalBusy || attach === undefined) return
     const target = lease.terminalsState.items.find(candidate => candidate.id === terminalId)
     if (target === undefined || target.state !== 'running') return
-    const attachGeneration = mountSequence
+    const attachGeneration = sessionGeneration
     lease.terminalBusy = true
     lease.handle?.close()
     const attachCurrent = (): boolean =>
-      mountSequence === attachGeneration && parentCurrent(lease)
+      sessionGeneration === attachGeneration && parentCurrent(lease)
     runOwned('companion open terminal', () => attach(lease.parentSessionId, terminalId, {
       ...(options?.forceFullscreen === true ? { forceFullscreen: true } : {}),
       title: target.title,
@@ -1308,6 +1310,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     resetSession() {
       if (disposed) return
       mountSequence += 1
+      sessionGeneration += 1
       pendingAttachHub = undefined
       previewPaused = false
       const lease = activeHub
@@ -1320,6 +1323,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       if (disposed) return
       disposed = true
       mountSequence += 1
+      sessionGeneration += 1
       pendingAttachHub = undefined
       const lease = activeHub
       activeHub = undefined
