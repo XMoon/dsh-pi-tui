@@ -69,12 +69,18 @@ export interface RemotePromptPresenceCapability {
   >
 }
 
-/** One delivery from the private companion-draft relay. */
-export interface RemoteCompanionDraftDelivery {
+/** One insertQuote request from the private companion-draft relay. */
+export interface RemoteCompanionDraftRequest {
   readonly requestId: string
   readonly targetSessionId: string
   readonly sourceSessionId: string
   readonly text: string
+}
+
+/** One delivery from the private companion-draft relay. */
+export interface RemoteCompanionDraftDelivery extends RemoteCompanionDraftRequest {
+  /** Host epoch-ms expiry of the shared 2000ms relay deadline. */
+  readonly expiresAt: number
 }
 
 /** The main Client's closed acknowledgement vocabulary. */
@@ -113,7 +119,7 @@ export interface RemoteCompanionDraftCapability {
     | { readonly ok: false; readonly error: unknown }
   >
   insertQuote(
-    request: RemoteCompanionDraftDelivery,
+    request: RemoteCompanionDraftRequest,
     signal?: AbortSignal,
   ): Promise<
     | { readonly ok: true; readonly value: { readonly outcome: RemoteCompanionDraftInsertOutcome } }

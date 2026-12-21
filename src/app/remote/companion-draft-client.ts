@@ -72,6 +72,10 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
           diag.warn('companion draft watcher dropped an invalid frame')
           continue
         }
+        if (delivery.expiresAt <= Date.now()) {
+          diag.debug('companion draft watcher skipped an expired delivery')
+          continue
+        }
         const outcome: RemoteCompanionDraftAckOutcome = currentSessionId() !== delivery.targetSessionId
           ? 'refused-not-viewing'
           : insertIntoLiveMainDraft(delivery.text)

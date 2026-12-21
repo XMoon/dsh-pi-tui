@@ -11,6 +11,11 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createCommandSurface, type CommandSurfaceDeps } from '../../src/app/command/surface.ts'
 import type { ModelSelectionValue } from '../../src/domain/session/model-selection.ts'
+import type {
+  ModelPickerDirectory,
+  ModelPickerRequest,
+  ModelPresentation,
+} from '../../src/app/command/model-presentation.ts'
 import type { SessionScope, SessionScopeAuthority, LiveSessionScope } from '../../src/app/session/scope.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
 import { SessionArchivedAdmissionError } from '../../src/app/session/archive-admission.ts'
@@ -26,7 +31,12 @@ afterEach(() => { disposeStartedApps() })
 
 type SurfaceDeps = CommandSurfaceDeps<ModelSelectionValue, never>
 
-function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
+function composeSideSurface(options: {
+  readonly initialSide?: boolean
+  readonly noOwnership?: boolean
+  readonly lockedCompanion?: boolean
+  readonly modelPresentation?: ModelPresentation
+} = {}) {
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -56,6 +66,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
   const renames: Array<{ sessionId: string; title: string }> = []
   const copied: string[] = []
   const tasksOpened: string[] = []
+  const modelApplies: Array<{ sessionId: string; selection: unknown }> = []
   let deliveredSnapshot: unknown
   const mainAuthority: SessionScopeAuthority = {
     capture: () => mainScope,
@@ -125,7 +136,10 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
       sidePrepares.push({ sessionId, text, requestId })
       return { role: 'user', id: `side:${sessionId}:${text}`, content: [{ type: 'text', text }] }
     },
-    ownership: { generation: () => 1, currentSessionId: () => 'main-1' },
+    ownership: {
+      generation: () => 1,
+      currentSessionId: () => options.noOwnership === true ? undefined : 'main-1',
+    },
     transition: { pending: () => false, run: async (task: () => Promise<unknown>) => task() },
     clientCommands: createClientCommandRegistry(parseCommand),
     direct: {
@@ -200,7 +214,10 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
           defaultSelection: () => undefined,
           sessionSelection: () => undefined,
           childSessionSelection: () => undefined,
-          selectSessionModel: async () => ({ ownership: 'current' as const, outcome: { kind: 'committed' as const, value: { provider: '', model: '' } } }),
+          selectSessionModel: async (sessionId: string, selection: unknown) => {
+            modelApplies.push({ sessionId, selection })
+            return { ownership: 'current' as const, outcome: { kind: 'committed' as const, value: selection } }
+          },
         },
         presets: {
           available: () => true,
@@ -271,6 +288,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     },
     settings: { applyFooterSettings: () => {}, setDisplayPreset: () => ({ applied: true }) },
     model: {} as never,
+    ...(options.modelPresentation === undefined ? {} : { modelPresentation: () => options.modelPresentation }),
     viewer: { enterView: async () => {}, isViewing: () => false },
     drafts: { images: imageStore, files: fileStore },
     extensions: { current: () => undefined, recordError: () => {}, clearError: () => {} },
@@ -304,7 +322,11 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
   if (sideActive) app.setSideMode({ parentSessionId: 'main-1', sideSessionId: 'side-1' })
   const surface = createCommandSurface(deps)
   surface.attachRuntime()
-  surface.register({ skills: { skills: [{ name: 'alpha', description: 'Alpha skill' }], complete: true } })
+  if (options.lockedCompanion === true) {
+    surface.registerCompanionSide()
+  } else {
+    surface.register({ skills: { skills: [{ name: 'alpha', description: 'Alpha skill' }], complete: true } })
+  }
   return {
     app,
     imageStore,
@@ -328,6 +350,7 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     renames,
     copied,
     tasksOpened,
+    modelApplies,
     setDeliveredSnapshot: (snapshot: unknown) => { deliveredSnapshot = snapshot },
     setSideActive: (active: boolean) => { sideActive = active },
     switchSide: (sideSessionId: string | undefined) => {
@@ -341,6 +364,33 @@ function composeSideSurface(options: { readonly initialSide?: boolean } = {}) {
     },
     setSideArchive: (state: 'current' | 'archived' | 'unknown') => { sideArchive = state },
     mainScope,
+  }
+}
+
+function fakeModelPresentation(): {
+  readonly presentation: ModelPresentation
+  readonly requests: ModelPickerRequest[]
+  readonly directories: ModelPickerDirectory[]
+} {
+  const requests: ModelPickerRequest[] = []
+  const directories: ModelPickerDirectory[] = []
+  return {
+    presentation: {
+      open: (request) => {
+        requests.push(request)
+        let disposed = false
+        return {
+          setLoading: () => {},
+          setDirectory: (directory) => { directories.push(directory) },
+          setLoadError: () => {},
+          isDisposed: () => disposed,
+          close: () => { disposed = true },
+        }
+      },
+      notify: () => {},
+    },
+    requests,
+    directories,
   }
 }
 
@@ -530,6 +580,34 @@ test('Side /copy reads the latest Side assistant text and strips action-card fen
   assert.equal(result.kind, 'success', result.text)
   assert.deepEqual(h.copied, ['Side reply'])
   assert.deepEqual(h.mainWriterScopes, [])
+})
+
+test('locked companion /model and footer opener resolve the active Side subject without main ownership', async () => {
+  const model = fakeModelPresentation()
+  const h = composeSideSurface({
+    noOwnership: true,
+    lockedCompanion: true,
+    modelPresentation: model.presentation,
+  })
+  assert.equal(h.runner.currentSessionId, 'side-1', 'the active Side is the command subject')
+  assert.equal(h.surface.modelPickerAvailable(), true)
+  const result = await handler(h.runner, 'model')({ rawInput: '' })
+  assert.equal(result.kind, 'success', result.text)
+  await waitFor(
+    () => model.requests.length === 1 && model.directories.length === 1,
+    'locked Side model picker hydrated',
+  )
+  assert.equal(model.requests[0]?.entry, 'models')
+  const outcome = await model.requests[0]!.apply({ provider: 'provider-side', model: 'model-side' })
+  assert.equal(outcome, 'committed')
+  assert.deepEqual(h.modelApplies.at(-1), {
+    sessionId: 'side-1',
+    selection: { provider: 'provider-side', model: 'model-side' },
+  })
+  assert.ok(h.sideWriterScopes.includes('side-1'))
+  assert.deepEqual(h.mainWriterScopes, [])
+  h.surface.openModelPicker('models')
+  await waitFor(() => model.requests.length === 2, 'locked Side footer model opener')
 })
 
 test('/tasks stays a Side-local overlay opener and never writes Main', async () => {

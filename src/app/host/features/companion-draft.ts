@@ -19,6 +19,7 @@ import {
   parsePiTuiCompanionDraftInsert,
   type CompanionDraftInsertAckOutcome,
   type CompanionDraftInsertDelivery,
+  type CompanionDraftInsertRequest,
   type CompanionDraftInsertOutcome,
   type CompanionDraftInsertResult,
 } from '../../../runtime/remote/pi-tui-companion-draft-contract.ts'
@@ -183,19 +184,21 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
    * watcher; `'inserted'` short-circuits immediately.
    */
   async insertQuote(
-    request: CompanionDraftInsertDelivery,
+    request: CompanionDraftInsertRequest,
     signal: AbortSignal,
   ): Promise<CompanionDraftInsertResult> {
     const invocation = this.ctx.invocation
     if (!this.isOwnerCurrent(invocation, signal) || invocation === undefined) {
       return { outcome: 'invalid' }
     }
-    let delivery: CompanionDraftInsertDelivery
+    let parsed: CompanionDraftInsertRequest
     try {
-      delivery = parsePiTuiCompanionDraftInsert(request)
+      parsed = parsePiTuiCompanionDraftInsert(request)
     } catch {
       return { outcome: 'invalid' }
     }
+    const expiresAt = Date.now() + PI_TUI_COMPANION_DRAFT_ACK_TIMEOUT_MS
+    const delivery: CompanionDraftInsertDelivery = { ...parsed, expiresAt }
     if (this.pendingAcks.has(delivery.requestId)) return { outcome: 'invalid' }
     const candidates = this.candidateWatchers(delivery.targetSessionId, invocation.peer.id)
     if (candidates.length === 0) return { outcome: 'no-watcher' }
@@ -277,7 +280,7 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
       timer = setTimeout(() => {
         outcomes.add('timeout')
         finish(aggregateOutcome(outcomes))
-      }, PI_TUI_COMPANION_DRAFT_ACK_TIMEOUT_MS)
+      }, Math.max(0, expiresAt - Date.now()))
       tryNext()
     })
   }

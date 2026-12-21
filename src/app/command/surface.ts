@@ -1465,7 +1465,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
       get currentSessionId() {
-        return deps.ownership.currentSessionId() ?? deps.viewedSubagent?.()?.childSessionId
+        return deps.ownership.currentSessionId()
+          ?? deps.activeSide?.()?.sideSessionId
+          ?? deps.viewedSubagent?.()?.childSessionId
       },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
       // skill execution, stats/read, catalog refresh, prompt admission and the

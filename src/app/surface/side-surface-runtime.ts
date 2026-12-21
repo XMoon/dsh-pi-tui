@@ -620,6 +620,9 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
           if (outcome.kind === 'success') activeSideByParent.set(parentSessionId, sideSessionId)
         },
       }, options)
+      if (!openAlive(op) || !isParentCurrent(parentScope, parentSessionId)) {
+        return { kind: 'cancelled' }
+      }
       if (outcome !== undefined) {
         if (outcome.kind === 'error') return { kind: 'error', text: outcome.text ?? SIDE_VIEW_LOAD_MESSAGE }
         if (outcome.kind === 'cancelled') return { kind: 'cancelled' }

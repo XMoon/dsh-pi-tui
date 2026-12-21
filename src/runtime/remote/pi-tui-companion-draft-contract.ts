@@ -49,12 +49,18 @@ export const PI_TUI_COMPANION_DRAFT_ACK_ENDPOINT =
 export const PI_TUI_COMPANION_DRAFT_INSERT_QUOTE_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiCompanionDraft/insertQuote'
 
-/** One delivery accepted by the main Client's live draft watcher. */
-export interface CompanionDraftInsertDelivery {
+/** One insertQuote request sent by a companion Side. */
+export interface CompanionDraftInsertRequest {
   readonly requestId: string
   readonly targetSessionId: string
   readonly sourceSessionId: string
   readonly text: string
+}
+
+/** One delivery accepted by the main Client's live draft watcher. */
+export interface CompanionDraftInsertDelivery extends CompanionDraftInsertRequest {
+  /** Host epoch-ms expiry of the shared 2000ms relay deadline. */
+  readonly expiresAt: number
 }
 
 /** The closed outcome vocabulary a main Client may acknowledge. */
@@ -90,7 +96,7 @@ export interface PiTuiCompanionDraftNamespace {
     signal?: AbortSignal,
   ): Promise<PiTuiCompanionDraftAckCall>
   insertQuote(
-    request: CompanionDraftInsertDelivery,
+    request: CompanionDraftInsertRequest,
     signal?: AbortSignal,
   ): Promise<PiTuiCompanionDraftInsertQuoteCall>
 }
@@ -148,8 +154,8 @@ export function parsePiTuiCompanionDraftText(value: unknown): string {
   return value
 }
 
-/** Strictly validate and detach one insert delivery/request. */
-export function parsePiTuiCompanionDraftInsert(value: unknown): CompanionDraftInsertDelivery {
+/** Strictly validate and detach one insertQuote request. */
+export function parsePiTuiCompanionDraftInsert(value: unknown): CompanionDraftInsertRequest {
   const label = 'piTuiCompanionDraft insert delivery'
   const record = recordOf(value, label)
   exactKeys(record, ['requestId', 'targetSessionId', 'sourceSessionId', 'text'], label)
@@ -167,10 +173,26 @@ export function parsePiTuiCompanionDraftInsert(value: unknown): CompanionDraftIn
  */
 export function parsePiTuiCompanionDraftFrame(raw: unknown): CompanionDraftInsertDelivery | undefined {
   try {
-    return parsePiTuiCompanionDraftInsert(raw)
+    return parsePiTuiCompanionDraftFrameStrict(raw)
   } catch {
     return undefined
   }
+}
+
+function parsePiTuiCompanionDraftFrameStrict(raw: unknown): CompanionDraftInsertDelivery {
+  const label = 'piTuiCompanionDraft watch frame'
+  const record = recordOf(raw, label)
+  exactKeys(record, ['requestId', 'targetSessionId', 'sourceSessionId', 'text', 'expiresAt'], label)
+  const request = parsePiTuiCompanionDraftInsert({
+    requestId: record.requestId,
+    targetSessionId: record.targetSessionId,
+    sourceSessionId: record.sourceSessionId,
+    text: record.text,
+  })
+  if (typeof record.expiresAt !== 'number' || !Number.isSafeInteger(record.expiresAt) || record.expiresAt <= 0) {
+    throw new TypeError(`${label}: expiresAt must be a positive integer epoch-ms timestamp`)
+  }
+  return { ...request, expiresAt: record.expiresAt }
 }
 
 /** Validate one main-Client acknowledgement outcome. */
@@ -201,6 +223,13 @@ const INSERT_CODEC: TypertCodec = {
   typeSymbol: `${PI_TUI_COMPANION_DRAFT_NAMESPACE}:insert`,
   create: () => ({ parse: parsePiTuiCompanionDraftInsert }),
   decode: parsePiTuiCompanionDraftInsert,
+}
+
+const FRAME_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_COMPANION_DRAFT_NAMESPACE}:frame`,
+  create: () => ({ parse: parsePiTuiCompanionDraftFrameStrict }),
+  decode: parsePiTuiCompanionDraftFrameStrict,
 }
 
 const REQUEST_ID_CODEC: TypertCodec = {
@@ -253,7 +282,7 @@ export const PI_TUI_COMPANION_DRAFT_WATCH: InvocationDescriptor = {
   invocation: { kind: 'direct' },
   parameters: [],
   cancellation: { parameter: 'signal' },
-  result: INSERT_CODEC,
+  result: FRAME_CODEC,
 }
 
 export const PI_TUI_COMPANION_DRAFT_ACK: InvocationDescriptor = {
@@ -294,7 +323,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       signal?: AbortSignal,
     ) => Promise<PiTuiCompanionDraftAckCall>
     'piTuiCompanionDraft/insertQuote': (
-      request: CompanionDraftInsertDelivery,
+      request: CompanionDraftInsertRequest,
       signal?: AbortSignal,
     ) => Promise<PiTuiCompanionDraftInsertQuoteCall>
   }
@@ -308,7 +337,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         signal?: AbortSignal,
       ): Promise<PiTuiCompanionDraftAckCall>
       insertQuote(
-        request: CompanionDraftInsertDelivery,
+        request: CompanionDraftInsertRequest,
         signal?: AbortSignal,
       ): Promise<PiTuiCompanionDraftInsertQuoteCall>
     }

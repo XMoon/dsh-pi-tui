@@ -148,7 +148,7 @@ function fakeWatch(
 }
 
 function delivery(requestId: string, targetSessionId: string, text: string): RemoteCompanionDraftDelivery {
-  return { requestId, targetSessionId, sourceSessionId: 'side-source', text }
+  return { requestId, targetSessionId, sourceSessionId: 'side-source', text, expiresAt: Date.now() + 60_000 }
 }
 
 test('validates frames, refuses a non-target view, and acknowledges the real insertion outcome', async () => {
@@ -186,6 +186,7 @@ test('validates frames, refuses a non-target view, and acknowledges the real ins
     injected.push({ requestId: '', targetSessionId: 'target-session', sourceSessionId: 's', text: 'malformed' })
     injected.push(delivery('req-wrong', 'other-session', 'wrong target'))
     injected.push(delivery('req-busy', 'target-session', 'busy text'))
+    injected.push({ ...delivery('req-expired', 'target-session', 'expired quote'), expiresAt: Date.now() - 1 })
     injected.push(delivery('req-ok', 'target-session', 'quoted text'))
     await waitUntil('all three acknowledgements', () => acks.length === 3)
     assert.equal(record.warnings.length, 1, 'the invalid frame is reported without exposing its payload')
@@ -195,7 +196,9 @@ test('validates frames, refuses a non-target view, and acknowledges the real ins
       { requestId: 'req-ok', outcome: 'inserted' },
     ])
     assert.deepEqual(inserted, ['busy text', 'quoted text'],
-      'only frames for the currently viewed target session reach the Composer')
+      'only live frames for the currently viewed target session reach the Composer')
+    assert.equal(acks.some(ack => ack.requestId === 'req-expired'), false,
+      'an expired frame is skipped without a late ack or draft mutation')
   } finally {
     dispose()
   }

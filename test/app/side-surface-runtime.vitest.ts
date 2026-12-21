@@ -18,7 +18,7 @@ import type { WriteOutcome } from '../../src/runtime/session-writer-port.ts'
 import type { SessionScope, LiveSessionScope } from '../../src/app/session/scope.ts'
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
 import type { SurfaceRuntime } from '../../src/app/surface/runtime.ts'
-import type { CompanionOpenRouter } from '../../src/app/companion/open-router.ts'
+import type { CompanionOpenResult, CompanionOpenRouter } from '../../src/app/companion/open-router.ts'
 import type { RemoteCompanionDraftCapability } from '../../src/app/application-runtime.ts'
 import { PI_TUI_COMPANION_DRAFT_MAX_TEXT_BYTES } from '../../src/runtime/remote/pi-tui-companion-draft-contract.ts'
 
@@ -632,6 +632,42 @@ test('side controller: a fork resolving after teardown or dispose is still track
   assert.deepEqual(await disposing, { kind: 'cancelled' })
   await waitFor(() => disposeFixture.effects.archives.includes('side-abandoned-dispose'))
   assert.equal(disposeFixture.controller.isActive(), false)
+})
+
+test('side controller: a pending split router open is fenced after session teardown and never prompts or mounts', async () => {
+  const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const pending: Array<(result: CompanionOpenResult) => void> = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    open: () => new Promise<CompanionOpenResult>(resolve => { pending.push(resolve) }),
+  }
+  const fixture = makeFixture({ router, initialEvents: durableTurn('answer') })
+  fixture.markRow('side-1', { origin: 'side', running: false })
+  fixture.markArchive('side-1', 'current')
+  const opening = fixture.controller.openNewSide('abandoned prompt')
+  await waitFor(() => pending.length === 1, 'pending split router call')
+  fixture.controller.teardownForSessionSwap()
+  pending[0]!({ kind: 'opened-pane', host: 'tmux', paneId: '%9' })
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  assert.equal(fixture.effects.prompts.length, 0, 'a cancelled split open never sends its first prompt')
+  assert.equal(fixture.controller.isActive(), false)
+  await waitFor(() => fixture.effects.archives.includes('side-1'), 'abandoned fork archive')
+
+  fixture.markRow('side-existing', { origin: 'side', running: false })
+  fixture.markArchive('side-existing', 'current')
+  const existing = fixture.controller.openExistingSide('main-1', 'side-existing')
+  await waitFor(() => pending.length === 2, 'pending existing split router call')
+  fixture.controller.teardownForSessionSwap()
+  pending[1]!({ kind: 'opened-pane', host: 'tmux', paneId: '%10' })
+  assert.deepEqual(await existing, { kind: 'cancelled' })
+  assert.equal(fixture.controller.isActive(), false)
+  assert.equal(fixture.effects.prompts.length, 0)
 })
 
 test('side controller: a fork abandoned by waitUntilListed throw or non-listed is archived', async () => {

@@ -18,6 +18,7 @@ import {
   parsePiTuiCompanionDraftFrame,
   parsePiTuiCompanionDraftInsertResult,
   type CompanionDraftInsertDelivery,
+  type CompanionDraftInsertRequest,
 } from '../../../src/runtime/remote/pi-tui-companion-draft-contract.ts'
 import {
   PI_TUI_PROMPT_PRESENCE_NAMESPACE,
@@ -147,14 +148,14 @@ async function syncPresence(
   assert.deepEqual(parsePresenceSyncResult(result), { kind: 'applied', revision })
 }
 
-function delivery(requestId: string, targetSessionId: string, text: string): CompanionDraftInsertDelivery {
+function delivery(requestId: string, targetSessionId: string, text: string): CompanionDraftInsertRequest {
   return { requestId, targetSessionId, sourceSessionId: 'side-source', text }
 }
 
 async function insertQuote(
   wire: Wire,
   peer: PeerScope,
-  request: CompanionDraftInsertDelivery,
+  request: CompanionDraftInsertRequest,
   signal?: AbortSignal,
 ) {
   const raw = await wire.invoke('insertQuote', { request }, peer, signal)
@@ -184,6 +185,8 @@ test('routes to the most recently viewing watcher, excludes the caller, and stop
       const first = await newerWatch.nextDelivery('newest viewer delivery')
       assert.equal(first.requestId, 'req-route')
       assert.equal(first.text, 'quote one')
+      assert.ok(first.expiresAt > Date.now() && first.expiresAt <= Date.now() + 2_100,
+        'the delivered frame carries the Host deadline for client-side expiry fencing')
       await wire.invoke('ack', { requestId: 'req-route', outcome: 'refused-busy' }, newer)
       const fallback = await olderWatch.nextDelivery('fallback viewer delivery')
       assert.equal(fallback.requestId, 'req-route')
