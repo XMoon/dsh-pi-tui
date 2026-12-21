@@ -56,7 +56,10 @@ export type CompanionOpenResult =
 
 export interface CompanionOpenRouter {
   canSplitRight(): boolean
-  open(spec: CompanionTargetSpec, options?: { readonly forceFullscreen?: boolean }): Promise<CompanionOpenResult>
+  open(
+    spec: CompanionTargetSpec,
+    options?: { readonly forceFullscreen?: boolean; readonly signal?: AbortSignal },
+  ): Promise<CompanionOpenResult>
 }
 
 export function createFullscreenOnlyCompanionRouter(): CompanionOpenRouter {

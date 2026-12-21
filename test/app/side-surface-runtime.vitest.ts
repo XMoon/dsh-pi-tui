@@ -643,9 +643,13 @@ test('side controller: a pending split router open is fenced after session teard
     }
   }
   const pending: Array<(result: CompanionOpenResult) => void> = []
+  const signals: Array<AbortSignal | undefined> = []
   const router: CompanionOpenRouter = {
     canSplitRight: () => true,
-    open: () => new Promise<CompanionOpenResult>(resolve => { pending.push(resolve) }),
+    open: (_spec, options) => {
+      signals.push(options?.signal)
+      return new Promise<CompanionOpenResult>(resolve => { pending.push(resolve) })
+    },
   }
   const fixture = makeFixture({ router, initialEvents: durableTurn('answer') })
   fixture.markRow('side-1', { origin: 'side', running: false })
@@ -653,6 +657,7 @@ test('side controller: a pending split router open is fenced after session teard
   const opening = fixture.controller.openNewSide('abandoned prompt')
   await waitFor(() => pending.length === 1, 'pending split router call')
   fixture.controller.teardownForSessionSwap()
+  assert.equal(signals[0]?.aborted, true, 'teardown aborts the per-open router signal')
   pending[0]!({ kind: 'opened-pane', host: 'tmux', paneId: '%9' })
   assert.deepEqual(await opening, { kind: 'cancelled' })
   assert.equal(fixture.effects.prompts.length, 0, 'a cancelled split open never sends its first prompt')
@@ -931,7 +936,8 @@ test('side controller: openExistingSide forwards forceFullscreen and maps every 
   fixture.markArchive('side-1', 'current')
   const result = await fixture.controller.openExistingSide('main-1', 'side-1', { forceFullscreen: true })
   assert.deepEqual(result, { kind: 'success' })
-  assert.deepEqual(seen, [{ forceFullscreen: true }])
+  assert.equal((seen[0] as { forceFullscreen?: boolean } | undefined)?.forceFullscreen, true)
+  assert.ok((seen[0] as { signal?: AbortSignal } | undefined)?.signal instanceof AbortSignal)
   assert.deepEqual(fixture.effects.archives, [])
 })
 

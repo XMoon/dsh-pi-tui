@@ -775,3 +775,53 @@ test('cancellation thrown by an adapter is never converted into fallback or noti
   assert.equal(spec.fullscreenCalls(), 0)
   assert.equal(harness.state.notifications.length, 0)
 })
+
+test('per-open cancellation skips split before dispatch and closes a pane created after abort', async () => {
+  const probeGate = deferred<PaneHostProbeResult | undefined>()
+  const probeHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await probeGate.promise,
+  })
+  const probeHarness = createHarness({
+    hosts: [probeHost],
+    doc: { companionHost: 'wezterm', companionOpenMode: 'split' },
+  })
+  const probeSpec = makeSpec('job:cancel-probe')
+  const probeAbort = new AbortController()
+  const probeOpening = probeHarness.controller.open(probeSpec.spec, { signal: probeAbort.signal })
+  await flushUntil(() => probeHost.calls.probe.length === 1)
+  probeAbort.abort()
+  probeGate.resolve(probeFor('wezterm', 'terminal'))
+  await assert.rejects(probeOpening, error => isCancellation(error))
+  assert.equal(probeHost.calls.split.length, 0, 'an aborted open never invokes adapter.split')
+  assert.equal(probeSpec.fullscreenCalls(), 0)
+  assert.equal(probeHarness.state.notifications.length, 0)
+
+  const splitStarted = deferred<void>()
+  const splitGate = deferred<PaneHandle>()
+  const splitHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probeResult: probeFor('wezterm', 'terminal'),
+    split: async () => {
+      splitStarted.resolve()
+      return await splitGate.promise
+    },
+  })
+  const splitHarness = createHarness({
+    hosts: [splitHost],
+    doc: { companionHost: 'wezterm', companionOpenMode: 'split' },
+  })
+  const splitSpec = makeSpec('job:cancel-split')
+  const splitAbort = new AbortController()
+  const splitOpening = splitHarness.controller.open(splitSpec.spec, { signal: splitAbort.signal })
+  await splitStarted.promise
+  splitAbort.abort()
+  splitGate.resolve({ host: 'wezterm', paneId: 'wezterm-p1' })
+  await assert.rejects(splitOpening, error => isCancellation(error))
+  assert.deepEqual(splitHost.calls.close, [{ host: 'wezterm', paneId: 'wezterm-p1' }],
+    'a pane created after per-open cancellation is closed')
+  assert.equal(splitSpec.fullscreenCalls(), 0)
+  assert.equal(splitHarness.state.notifications.length, 0)
+})

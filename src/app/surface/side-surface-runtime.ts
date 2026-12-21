@@ -619,7 +619,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
           }
           if (outcome.kind === 'success') activeSideByParent.set(parentSessionId, sideSessionId)
         },
-      }, options)
+      }, { ...options, signal })
       if (!openAlive(op) || !isParentCurrent(parentScope, parentSessionId)) {
         return { kind: 'cancelled' }
       }

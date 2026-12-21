@@ -166,10 +166,15 @@ export function createCompanionPaneController(
 
   const open = async (
     spec: CompanionTargetSpec,
-    openOptions?: { readonly forceFullscreen?: boolean },
+    openOptions?: { readonly forceFullscreen?: boolean; readonly signal?: AbortSignal },
   ): Promise<CompanionOpenResult> => {
     if (disposed || lifecycleAbort.signal.aborted) {
       throw cancellationError('companion pane controller disposed')
+    }
+    const openSignal = openOptions?.signal
+    const isOpenCancelled = (): boolean => openSignal?.aborted === true
+    if (isOpenCancelled()) {
+      throw cancellationError('companion pane open cancelled')
     }
     if (inFlightTargets.has(spec.targetKey)) return { kind: 'deduped-in-flight' }
     inFlightTargets.add(spec.targetKey)
@@ -189,9 +194,28 @@ export function createCompanionPaneController(
       }
 
       const panePhase = async (): Promise<PanePhaseOutcome> => {
-        if (disposed || lifecycleAbort.signal.aborted) {
-          throw cancellationError('companion pane controller disposed')
+        const operationSignal = openSignal === undefined
+          ? lifecycleAbort.signal
+          : AbortSignal.any([lifecycleAbort.signal, openSignal])
+        const checkCancelled = (): void => {
+          if (disposed || lifecycleAbort.signal.aborted) {
+            throw cancellationError('companion pane controller disposed')
+          }
+          if (isOpenCancelled()) {
+            throw cancellationError('companion pane open cancelled')
+          }
         }
+        const closeCancelledHandle = async (adapter: PaneHostAdapter, handle: PaneHandle): Promise<void> => {
+          try {
+            await adapter.close(handle)
+          } catch (error) {
+            diag.warn('companion pane cancelled-open cleanup failed', {
+              host: adapter.id,
+              error: safeErrorMessage(error),
+            })
+          }
+        }
+        checkCancelled()
         let liveSettings = parseCompanionSettings(tuiSettings?.get())
         let resolved: ResolvedPaneHost | undefined
         try {
@@ -200,9 +224,7 @@ export function createCompanionPaneController(
             | { readonly fallback: PaneFallbackReason }
           > => {
             for (let attempt = 0; ; attempt += 1) {
-              if (disposed || lifecycleAbort.signal.aborted) {
-                throw cancellationError('companion pane controller disposed')
-              }
+              checkCancelled()
               const settings = parseCompanionSettings(tuiSettings?.get())
               if (settings.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
               if (settings.openMode === 'auto' && columns() < settings.minColumns) {
@@ -212,9 +234,7 @@ export function createCompanionPaneController(
               const probePromise = ensureProbed(hostSetting)
               const probeEpochAtRequest = probeEpoch
               let attemptResolved = await probePromise
-              if (disposed || lifecycleAbort.signal.aborted) {
-                throw cancellationError('companion pane controller disposed')
-              }
+              checkCancelled()
               const latest = parseCompanionSettings(tuiSettings?.get())
               if (latest.openMode === 'fullscreen') return { fallback: 'mode-fullscreen' }
               if (latest.openMode === 'auto' && columns() < latest.minColumns) {
@@ -246,15 +266,11 @@ export function createCompanionPaneController(
 
           const existing = entries.get(spec.targetKey)
           if (existing !== undefined) {
-            const alive = await adapter.isAlive(existing.handle, lifecycleAbort.signal)
-            if (disposed || lifecycleAbort.signal.aborted) {
-              throw cancellationError('companion pane controller disposed')
-            }
+            const alive = await adapter.isAlive(existing.handle, operationSignal)
+            checkCancelled()
             if (alive) {
-              await adapter.focus(existing.handle, lifecycleAbort.signal)
-              if (disposed || lifecycleAbort.signal.aborted) {
-                throw cancellationError('companion pane controller disposed')
-              }
+              await adapter.focus(existing.handle, operationSignal)
+              checkCancelled()
               return {
                 result: {
                   kind: 'focused-existing',
@@ -277,11 +293,9 @@ export function createCompanionPaneController(
 
           const snapshot = [...entries.entries()]
           const aliveFlags = await Promise.all(
-            snapshot.map(([, entry]) => adapter.isAlive(entry.handle, lifecycleAbort.signal)),
+            snapshot.map(([, entry]) => adapter.isAlive(entry.handle, operationSignal)),
           )
-          if (disposed || lifecycleAbort.signal.aborted) {
-            throw cancellationError('companion pane controller disposed')
-          }
+          checkCancelled()
           for (let index = 0; index < snapshot.length; index += 1) {
             if (aliveFlags[index] !== true) entries.delete(snapshot[index]![0])
           }
@@ -293,6 +307,7 @@ export function createCompanionPaneController(
               const [oldKey, existingReadonly] = existingReadonlyEntry
               if (resolved.probe.capabilities.supportsInPlaceReplace) {
                 try {
+                  checkCancelled()
                   const handle = await adapter.split({
                     anchorPaneId: resolved.probe.anchorPaneId,
                     auxId: resolved.probe.auxId,
@@ -302,9 +317,11 @@ export function createCompanionPaneController(
                     title: spec.title,
                     focus: true,
                     argv,
-                  }, lifecycleAbort.signal)
-                  if (disposed || lifecycleAbort.signal.aborted) {
-                    throw cancellationError('companion pane controller disposed')
+                  }, operationSignal)
+                  if (disposed || lifecycleAbort.signal.aborted) checkCancelled()
+                  if (isOpenCancelled()) {
+                    await closeCancelledHandle(adapter, handle)
+                    throw cancellationError('companion pane open cancelled')
                   }
                   entries.delete(oldKey)
                   entries.set(spec.targetKey, {
@@ -326,12 +343,14 @@ export function createCompanionPaneController(
                 }
               }
               try {
-                await adapter.close(existingReadonly.handle, lifecycleAbort.signal)
+                await adapter.close(existingReadonly.handle, operationSignal)
               } catch (error) {
-                if (disposed || lifecycleAbort.signal.aborted || isCancellation(error)) {
+                if (disposed || lifecycleAbort.signal.aborted || isOpenCancelled() || isCancellation(error)) {
                   throw isCancellation(error)
                     ? error
-                    : cancellationError('companion pane controller disposed')
+                    : isOpenCancelled()
+                      ? cancellationError('companion pane open cancelled')
+                      : cancellationError('companion pane controller disposed')
                 }
                 diag.debug('companion pane close failed while replacing readonly pane', {
                   host: adapter.id,
@@ -359,6 +378,7 @@ export function createCompanionPaneController(
             direction = 'right'
             sizePercent = undefined
           }
+          checkCancelled()
           const handle = await adapter.split({
             anchorPaneId,
             auxId: resolved.probe.auxId,
@@ -368,19 +388,21 @@ export function createCompanionPaneController(
             title: spec.title,
             focus: true,
             argv,
-          }, lifecycleAbort.signal)
-          if (disposed || lifecycleAbort.signal.aborted) {
-            throw cancellationError('companion pane controller disposed')
+          }, operationSignal)
+          if (disposed || lifecycleAbort.signal.aborted) checkCancelled()
+          if (isOpenCancelled()) {
+            await closeCancelledHandle(adapter, handle)
+            throw cancellationError('companion pane open cancelled')
           }
           entries.set(spec.targetKey, { targetKey: spec.targetKey, slotClass: spec.slotClass, handle })
           return {
             result: { kind: 'opened-pane', host: handle.host, paneId: handle.paneId },
           }
         } catch (error) {
-          if (disposed || lifecycleAbort.signal.aborted || isCancellation(error)) {
-            throw isCancellation(error)
-              ? error
-              : cancellationError('companion pane controller disposed')
+          if (disposed || lifecycleAbort.signal.aborted || isOpenCancelled() || isCancellation(error)) {
+            if (isCancellation(error)) throw error
+            if (isOpenCancelled()) throw cancellationError('companion pane open cancelled')
+            throw cancellationError('companion pane controller disposed')
           }
           const host = resolved?.adapter.id ?? liveSettings.host
           const reason = safeErrorMessage(error)
@@ -394,9 +416,8 @@ export function createCompanionPaneController(
       paneChain = run.then(() => undefined, () => undefined)
       const outcome = await run
       if ('fallback' in outcome) {
-        if (disposed || lifecycleAbort.signal.aborted) {
-          throw cancellationError('companion pane controller disposed')
-        }
+        if (isOpenCancelled()) throw cancellationError('companion pane open cancelled')
+        if (disposed || lifecycleAbort.signal.aborted) throw cancellationError('companion pane controller disposed')
         await spec.openFullscreen()
         return { kind: 'opened-fullscreen', reason: outcome.fallback }
       }
