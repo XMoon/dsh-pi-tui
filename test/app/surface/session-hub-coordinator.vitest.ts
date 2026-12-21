@@ -15,7 +15,7 @@ import type {
 import { TuiApp, type OwnedRunner } from '../../../src/tui-app.ts'
 import { VirtualTerminal } from '../../support/virtual-terminal.ts'
 import { waitForFrame } from '../../support/frame-wait.ts'
-import { createDiag } from '../../../src/runtime/process/diagnostics.ts'
+import { createDiag, type Diag } from '../../../src/runtime/process/diagnostics.ts'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { runOwned } from '../../../src/runtime/process/tasks.ts'
 import { pituiDisplaySeam } from '../../../src/app/surface/display-seam-pitui.ts'
@@ -291,6 +291,7 @@ interface HarnessOptions {
   readonly failWorkAttach?: boolean
   readonly noSideSurface?: boolean
   readonly openExistingSide?: (parentSessionId: string, sideSessionId: string) => Promise<SideOperationResult>
+  readonly diag?: Diag
 }
 
 interface Harness {
@@ -323,7 +324,8 @@ interface Harness {
 
 function harness(options: HarnessOptions = {}): Harness {
   const vt = new VirtualTerminal(options.columns ?? 120, options.rows ?? 36)
-  const owned: OwnedRunner = (label, task, settle) => runOwned(label, task, { ...settle, diag })
+  const harnessDiag = options.diag ?? diag
+  const owned: OwnedRunner = (label, task, settle) => runOwned(label, task, { ...settle, diag: harnessDiag })
   const notices: Array<{ readonly text: string; readonly kind: string | undefined }> = []
   const copied: string[] = []
   const app = new TuiApp(vt, {
@@ -455,7 +457,7 @@ function harness(options: HarnessOptions = {}): Harness {
     selectedTitle,
     admitCurrent: () => ({ kind: 'unavailable', message: 'unused' }),
     currentRename: async () => ({ kind: 'unavailable', message: 'unused' }),
-    diag,
+    diag: harnessDiag,
   })
   let subject = {} as SessionSubject
   let subjectCurrent = true
@@ -495,7 +497,7 @@ function harness(options: HarnessOptions = {}): Harness {
     workspaceArchive: observation as unknown as WorkspaceArchiveObservation,
     jobObservation: previewJobObservation,
     ownership,
-    diag,
+    diag: harnessDiag,
     isCleanedUp: () => false,
     notify: (text, kind) => { notices.push({ text, kind }) },
     openTasksBrowser: () => {
@@ -554,7 +556,7 @@ function harness(options: HarnessOptions = {}): Harness {
     publishActivity: () => {},
     onJobViewerStateChange: open => coordinator.setJobViewerOpen(open),
   })
-  tasks.attachTasks(source, { diag, isCleanedUp: () => false })
+  tasks.attachTasks(source, { diag: harnessDiag, isCleanedUp: () => false })
   tasks.refreshTasks()
   const emitObservation = (jobId: string, snapshot: JobObservedSnapshot): void => {
     const record = jobOpened.find(entry => entry.jobId === jobId)
@@ -1764,10 +1766,19 @@ test('Quick terminal probe is single-flight and settles onSettled once across ev
   port.terminals = [terminalInfo({ id: 'term-1' as WebTerminalId })]
   let release!: () => void
   port.listWait = new Promise<void>(resolve => { release = resolve })
+  const diagCalls: Array<{ readonly level: 'debug' | 'info' | 'warn' | 'error'; readonly message: string }> = []
+  const recordingDiag: Diag = {
+    debug: message => { diagCalls.push({ level: 'debug', message }) },
+    info: message => { diagCalls.push({ level: 'info', message }) },
+    warn: message => { diagCalls.push({ level: 'warn', message }) },
+    error: message => { diagCalls.push({ level: 'error', message }) },
+    dispose: () => {},
+  }
   const h = withHarness({
     terminal: port,
     jobs: [],
     attachTerminal: async () => ({ kind: 'fullscreen', outcome: { ok: false } }),
+    diag: recordingDiag,
   })
   assert.deepEqual(h.quickItems(), [])
   const first: boolean[] = []
@@ -1801,15 +1812,22 @@ test('Quick terminal probe is single-flight and settles onSettled once across ev
   port.listWait = undefined
   const failed: boolean[] = []
   const noticesBefore = h.notices.length
+  diagCalls.length = 0
   h.coordinator.probeQuickTerminals('probe', found => failed.push(found))
   await vi.waitFor(() => assert.deepEqual(failed, [false]))
   assert.equal(h.notices.length, noticesBefore, 'a failed list stays silent')
+  assert.ok(diagCalls.some(call => call.level === 'debug' && call.message === 'quick terminals list unavailable'),
+    'a failed optional probe records debug diagnostics')
+  assert.equal(diagCalls.some(call => call.level === 'error' || call.level === 'warn'), false,
+    'a failed optional probe never records error/warn diagnostics')
   port.listFailure = undefined
   port.listHandlerAbort = true
   const cancelled: boolean[] = []
   h.coordinator.probeQuickTerminals('probe', found => cancelled.push(found))
   await vi.waitFor(() => assert.deepEqual(cancelled, [false]))
   assert.equal(h.notices.length, noticesBefore, 'a cancelled list stays silent')
+  assert.equal(diagCalls.some(call => call.level === 'error' || call.level === 'warn'), false,
+    'a rejected list probe never records error/warn diagnostics')
   port.listHandlerAbort = false
 
   port.terminals = [terminalInfo({ id: 'term-2' as WebTerminalId, state: 'running' })]

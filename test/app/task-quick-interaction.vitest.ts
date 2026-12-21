@@ -2695,3 +2695,107 @@ test('with Work present ↓ opens Quick synchronously, merges terminals and exit
   await h.vt.waitForRender()
   assert.equal(h.band().items.length, 1, 'no ghost terminal survives into the next Quick open')
 })
+
+test('an acknowledged failure-only Quick still probes and opens for a running terminal', async () => {
+  const terminal = new QuickTerminalPort()
+  const h = await startQuick({
+    roster: [job('j1', 'deploy', 'failed')],
+    descendants: [],
+    hub: { terminal },
+  })
+  await waitForFrame(() => view(h.vt), () => h.app.taskQuickItemCountForTest() === 1,
+    () => h.vt.waitForRender(), 'the failed Work row is projected into Quick')
+  h.tasks.openTasksBrowser('full')
+  await waitForFrame(() => view(h.vt), frame => frame.includes('[Work'),
+    () => h.vt.waitForRender(), 'the Full Task Center opens')
+  h.vt.sendInput('h')
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1b')
+  await waitForFrame(() => view(h.vt), frame => !frame.includes('[Work'),
+    () => h.vt.waitForRender(), 'the Full Task Center closes')
+  assert.equal(h.app.isTasksActive(), false, 'opening the Full Task Center acknowledged the failure')
+  assert.equal(h.app.taskQuickItemCountForTest(), 1, 'the acknowledged Work failure row stays in Quick')
+  assert.ok(!h.app.footerRenderRowsForTest().map(strip).join('\n').includes('↓ view'),
+    'Footer ↓ view remains hidden with tasksActive false')
+
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 1))
+  await flushMicrotasks()
+  await h.vt.waitForRender()
+  assert.equal(h.app.taskQuickFocusedForTest(), false, 'an empty probe does not open Work-only Quick')
+  assert.equal(h.app.taskQuickItemCountForTest(), 1)
+
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  h.vt.sendInput('\x1b[B')
+  await vi.waitFor(() => assert.equal(terminal.listCalls.length, 2))
+  release([terminalInfo('term-ack', { title: 'Recovered shell' })])
+  await waitForFrame(() => view(h.vt),
+    frame => h.app.taskQuickFocusedForTest() && frame.includes('Recovered shell') && frame.includes('deploy'),
+    () => h.vt.waitForRender(), 'a running terminal reopens Quick despite acknowledged failure rows')
+  assert.equal(h.app.taskQuickItemCountForTest(), 2)
+  const band = h.band()
+  assert.ok(band.items.some(line => line.includes('bash · deploy') && line.includes('‣ Failed')))
+  assert.ok(band.items.some(line => line.includes('Recovered shell') && line.includes('· terminal') && line.includes('‣ Running')))
+  assert.ok(!h.app.footerRenderRowsForTest().map(strip).join('\n').includes('↓ view'),
+    'Footer stays Work-only while the Quick shows Work + Terminal')
+})
+
+test('pre-ladder raw capture input aborts a pending probe while rewritten tasks.open joins it', async () => {
+  const terminal = new QuickTerminalPort()
+  let release!: (terminals: readonly WebTerminalInfo[]) => void
+  terminal.listHandler = () => new Promise(resolve => { release = resolve })
+  let rawMode: 'pass' | 'consume' | 'rewrite-focus' | 'rewrite-open' = 'pass'
+  const h = await startQuick({
+    hub: { terminal },
+    appOptions: {
+      unstableInputsLive: () => true,
+      unstableInputsRevision: () => 1,
+      unstableInputRoute: (data: string) => {
+        if (rawMode === 'consume' && data === 'k') return { action: 'consume' }
+        if (rawMode === 'rewrite-focus' && data === 'w') return { action: 'rewrite', data: '\x1b[I' }
+        if (rawMode === 'rewrite-open' && data === 'o') return { action: 'rewrite', data: '\x1b[B' }
+        return { action: 'pass' }
+      },
+    },
+  })
+  await h.vt.waitForRender()
+  const arm = async (expectedCalls: number): Promise<AbortSignal> => {
+    h.vt.sendInput('\x1b[B')
+    await vi.waitFor(() => assert.equal(terminal.listCalls.length, expectedCalls))
+    return terminal.listCalls[expectedCalls - 1]!.signal!
+  }
+  const late = async (signal: AbortSignal, title: string): Promise<void> => {
+    assert.equal(signal.aborted, true)
+    release([terminalInfo(`late-${title}`, { title })])
+    await flushMicrotasks()
+    await h.vt.waitForRender()
+    assert.equal(h.app.taskQuickFocusedForTest(), false)
+    assert.equal(h.app.taskQuickItemCountForTest(), 0)
+    assert.ok(!view(h.vt).includes(title), `no late terminal ghost for ${title}`)
+  }
+
+  rawMode = 'consume'
+  const consumedSignal = await arm(1)
+  h.vt.sendInput('k')
+  await h.vt.waitForRender()
+  await late(consumedSignal, 'Late consumed')
+  assert.equal(h.app.getDraft(), '', 'a raw-consumed key never edits the editor')
+
+  rawMode = 'rewrite-focus'
+  const rewrittenFocusSignal = await arm(2)
+  h.vt.sendInput('w')
+  await h.vt.waitForRender()
+  await late(rewrittenFocusSignal, 'Late focus rewrite')
+
+  rawMode = 'rewrite-open'
+  const rewrittenOpenSignal = await arm(3)
+  h.vt.sendInput('o')
+  await h.vt.waitForRender()
+  assert.equal(rewrittenOpenSignal.aborted, false, 'a rewrite into app.tasks.open is not intervening input')
+  assert.equal(terminal.listCalls.length, 3, 'the rewritten tasks.open joins the in-flight probe')
+  release([terminalInfo('term-rewritten', { title: 'Rewritten open terminal' })])
+  await waitForFrame(() => view(h.vt),
+    frame => h.app.taskQuickFocusedForTest() && frame.includes('Rewritten open terminal'),
+    () => h.vt.waitForRender(), 'the rewritten tasks.open still settles into Quick')
+})

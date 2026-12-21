@@ -1197,6 +1197,26 @@ test('four screen sizes × four tabs fit the grant, switch by mouse and keep the
         assert.equal(overlay.handleMouse(hubMouse('wheel', previewCol + 2, previewRow, innerWidth, frame.length)), undefined,
           'the wide right preview stays pointer-inert for wheel')
         assert.deepEqual(selected, [])
+        const reviewRow = frame.findIndex((line, index) => index > 0 && line.trimStart().startsWith('review'))
+        assert.ok(reviewRow > 0, `wide Work paints the second list row:\n${frame.join('\n')}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', 2, reviewRow, innerWidth, frame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', 2, reviewRow, innerWidth, frame.length))?.handled, true)
+        assert.deepEqual(selected, ['agent:1'],
+          `a painted left-list row click routes the selected Work row (row=${reviewRow} ${JSON.stringify(frame[reviewRow])})\n${frame.join('\n')}`)
+        const barFrame = overlay.render(innerWidth).map(strip)
+        const bar = barFrame.at(-1)!
+        const openX = bar.indexOf('Enter open')
+        assert.ok(openX >= 0, `wide Work action bar advertises Enter open:\n${bar}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', openX, barFrame.length - 1, innerWidth, barFrame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', openX, barFrame.length - 1, innerWidth, barFrame.length))?.handled, true)
+        assert.deepEqual(selected, ['agent:1', 'agent:1'], 'the action-bar target routes the selected row')
+      }
+      if (screenCols === 44 && tab.id === 'work') {
+        const workRow = frame.findIndex((line, index) => index > 0 && line.includes('build'))
+        assert.ok(workRow > 0, `44x16 Work paints a list row:\n${frame.join('\n')}`)
+        assert.equal(overlay.handleMouse(hubMouse('press', 2, workRow, innerWidth, frame.length))?.handled, true)
+        assert.equal(overlay.handleMouse(hubMouse('click', 2, workRow, innerWidth, frame.length))?.handled, true)
+        assert.deepEqual(selected, ['job:1'], 'the 44x16 painted list row hit routes the selected row')
       }
     }
     assert.ok(screenRows > 0)

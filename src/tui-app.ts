@@ -7612,6 +7612,7 @@ export class TuiApp {
         // latch must never survive it.
         this.clearLeftWorkspaceArm()
         this.clearExitConfirmation()
+        this.observeQuickProbeInterveningInput(data)
         return { consume: true }
       }
       const outcome = this.unstableInputRoute(data, this.extensionHost?.surfaceId ?? 'tui')
@@ -7619,6 +7620,7 @@ export class TuiApp {
         if (isKeyRelease(data) || isKeyRepeat(data)) return { consume: true }
         this.clearLeftWorkspaceArm()
         this.clearExitConfirmation()
+        this.observeQuickProbeInterveningInput(data)
         return { consume: true }
       }
       if (outcome.action === 'rewrite') {
@@ -7631,7 +7633,10 @@ export class TuiApp {
         // spoofed into a false focus transition (a synthesized ESC[O
         // could fire a completion notification while the user watches).
         // The chunk is consumed — the editor never sees it either.
-        if (isFocusReport(outcome.data)) return { consume: true }
+        if (isFocusReport(outcome.data)) {
+          this.observeQuickProbeInterveningInput(data)
+          return { consume: true }
+        }
         // The rewritten chunk flows through the host's OWN processing AND
         // propagates to the focused component (the fork's listener-result
         // `data` field). Each terminal chunk passes the interception chain
@@ -21827,7 +21832,7 @@ export class TuiApp {
    * Stable Extension API member.
    */
   enterTaskQuick(): boolean {
-    if (this.taskQuick.getItems().length >= 1) {
+    if (this.taskQuick.getItems().length >= 1 && this.quickEntryProjectionAvailable()) {
       if (!this.quickDownEligible()) return false
       // The predicate already admitted the hint-enabled Footer candidate's
       // geometry, frame-cached across keymap resolution and dispatch.
@@ -22235,13 +22240,12 @@ export class TuiApp {
    *  A current X063 payload can supply the boundary without rebuilding its
    *  map; all other callers let the editor classify the live state. */
   private quickDownEligible(knownOnLastVisualLine?: boolean): boolean {
-    if (this.taskQuick.getItems().length >= 1) {
-      return this.quickEntryProjectionAvailable()
-        && this.quickDownBaseEligible(knownOnLastVisualLine)
-        && this.taskQuickGrantCached()
+    if (this.taskQuick.getItems().length >= 1 && this.quickEntryProjectionAvailable()) {
+      return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached()
     }
     if (this.canProbeQuickTerminals?.() === true) {
-      return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached(1)
+      const minItems = Math.max(1, this.taskQuick.getItems().length + 1)
+      return this.quickDownBaseEligible(knownOnLastVisualLine) && this.taskQuickGrantCached(minItems)
     }
     return false
   }

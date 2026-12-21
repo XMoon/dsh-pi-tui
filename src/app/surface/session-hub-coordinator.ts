@@ -391,12 +391,26 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       && quickTerminalProbeSeq === seq
       && parentOf() === parentSessionId
       && (parentSubject === undefined || deps.ownership.isSubjectCurrent(parentSubject))
-    runOwned('quick terminals list', () => deps.terminal!.list(parentSessionId, abort.signal), {
+    runOwned('quick terminals list', async (): Promise<
+      | { readonly ok: true; readonly value: readonly WebTerminalInfo[] }
+      | { readonly ok: false; readonly error: unknown }
+    > => {
+      try {
+        return { ok: true, value: await deps.terminal!.list(parentSessionId, abort.signal) }
+      } catch (error) {
+        return { ok: false, error }
+      }
+    }, {
       diag: deps.diag,
       sessionId: () => parentSessionId,
-      isCancellation: () => disposed || deps.isCleanedUp() || abort.signal.aborted
-        || sessionGeneration !== probeGeneration || quickTerminalProbeSeq !== seq,
-      onResult: (terminals) => {
+      onResult: (outcome) => {
+        if (!outcome.ok) {
+          if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
+          deps.diag.debug('quick terminals list unavailable', { error: safeErrorMessage(outcome.error) })
+          settleQuickTerminalProbe(probe, false)
+          return
+        }
+        const terminals = outcome.value
         if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
         if (!probeCurrent()) {
           settleQuickTerminalProbe(probe, false)
@@ -414,10 +428,6 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
         activeQuickTerminals = running
         publishMergedQuickItems()
         settleQuickTerminalProbe(probe, probeCurrent())
-      },
-      onCancel: () => {
-        if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
-        settleQuickTerminalProbe(probe, false)
       },
       onError: (error) => {
         if (quickTerminalProbe?.seq === seq) quickTerminalProbe = undefined
