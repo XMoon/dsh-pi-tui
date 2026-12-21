@@ -462,6 +462,9 @@ test('Side subject changes retire an open Exit Choice; bootstrap binds after con
   assert.ok(constructedAt > 0, 'the Side controller construction is present')
   assert.ok(subscribedAt > constructedAt,
     'the Side exit-retirement subscription runs after sideSurfaceRef is assigned')
+  assert.ok(bootstrapSource.includes(
+    'hasLiveAgent: () => ownership.currentSessionId() !== undefined || sideSurfaceRef?.activeSideSessionId() !== undefined',
+  ), 'an active Side subject is live for event routing even without a main Session (locked companion)')
 })
 
 test('an unobservable Side running bit stays undefined and yields exit activity unknown', () => {

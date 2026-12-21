@@ -1054,3 +1054,92 @@ test('dispose clears the elapsed tick and repeated dispose is idempotent', () =>
   vi.advanceTimersByTime(5000)
   assert.equal(renders, 1, 'dispose stops the tick')
 })
+
+test('split-capable Side paints Enter open right / Shift+F fullscreen and routes both pointer targets with stale guards', () => {
+  let canSplit = true
+  const opened: Array<{ readonly id: string; readonly options?: { readonly forceFullscreen?: boolean } }> = []
+  const { overlay } = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0), sideRow(1)]),
+    canSplitSide: () => canSplit,
+    onSideOpen: (sessionId, options) => { opened.push({ id: sessionId, options }) },
+  })
+  overlay.setLayout(84, 24, 100)
+  let lines = overlay.render(84).map(strip)
+  let bar = lines.at(-1)!
+  assert.ok(bar.includes('Enter open right'), `split-capable Side advertises open right:\n${bar}`)
+  assert.ok(bar.includes('Shift+F fullscreen'), `split-capable Side advertises fullscreen:\n${bar}`)
+  assert.ok(bar.trimEnd().endsWith('Esc close'), 'Esc close stays last')
+
+  const barRow = lines.length - 1
+  let x = bar.indexOf('Enter open right')
+  assert.equal(overlay.handleMouse(hubMouse('press', x, barRow, 84, 24))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', x, barRow, 84, 24))?.handled, true)
+  assert.deepEqual(opened, [{ id: 'side-0', options: undefined }])
+
+  opened.length = 0
+  lines = overlay.render(84).map(strip)
+  bar = lines.at(-1)!
+  x = bar.indexOf('Shift+F fullscreen')
+  assert.equal(overlay.handleMouse(hubMouse('press', x, barRow, 84, 24))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', x, barRow, 84, 24))?.handled, true)
+  assert.deepEqual(opened, [{ id: 'side-0', options: { forceFullscreen: true } }])
+
+  // If split capability disappears between paint and click, both painted
+  // split targets are stale and refused without falling back to fullscreen.
+  opened.length = 0
+  canSplit = false
+  lines = overlay.render(84).map(strip)
+  bar = lines.at(-1)!
+  assert.ok(bar.includes('Enter open') && !bar.includes('Enter open right'))
+  assert.ok(!bar.includes('Shift+F fullscreen'))
+  canSplit = true
+  lines = overlay.render(84).map(strip)
+  bar = lines.at(-1)!
+  canSplit = false
+  const splitX = bar.indexOf('Enter open right')
+  const fullX = bar.indexOf('Shift+F fullscreen')
+  assert.equal(overlay.handleMouse(hubMouse('press', splitX, barRow, 84, 24)), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('press', fullX, barRow, 84, 24)), undefined)
+  assert.deepEqual(opened, [], 'stale split targets never dispatch')
+})
+
+test('Shift+F opens fullscreen in normal Side state and is ignored in search, rename, and archive confirmation', () => {
+  const make = () => {
+    const calls: Array<{ readonly id: string; readonly options?: { readonly forceFullscreen?: boolean } }> = []
+    const { overlay } = makeOverlay({
+      initialTab: 'side',
+      sidechatAvailable: true,
+      side: sideState([sideRow(0), sideRow(1)]),
+      canSplitSide: () => true,
+      onSideOpen: (sessionId, options) => { calls.push({ id: sessionId, options }) },
+      onSideRenameStart: sessionId => ({ kind: 'edit', sessionId, initialTitle: 'Title 0' }),
+      onSideArchive: (_sessionId, settled) => { settled('confirm') },
+    })
+    overlay.setLayout(84, 24, 100)
+    overlay.render(84)
+    return { overlay, calls }
+  }
+  const normal = make()
+  normal.overlay.handleInput('\x1b[102;2u') // CSI-u Shift+F
+  assert.deepEqual(normal.calls, [{ id: 'side-0', options: { forceFullscreen: true } }])
+
+  const search = make()
+  search.overlay.handleInput('/')
+  search.overlay.render(84)
+  search.overlay.handleInput('\x1b[102;2u')
+  assert.deepEqual(search.calls, [], 'search mode consumes Shift+F as text, never a fullscreen open')
+
+  const rename = make()
+  rename.overlay.handleInput('r')
+  rename.overlay.render(84)
+  rename.overlay.handleInput('\x1b[102;2u')
+  assert.deepEqual(rename.calls, [], 'rename mode never triggers fullscreen open')
+
+  const archive = make()
+  archive.overlay.handleInput('a')
+  archive.overlay.render(84)
+  archive.overlay.handleInput('\x1b[102;2u')
+  assert.deepEqual(archive.calls, [], 'pending archive confirmation never triggers fullscreen open')
+})

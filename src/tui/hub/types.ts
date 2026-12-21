@@ -112,7 +112,8 @@ export interface SessionHubOverlayOptions {
   readonly header?: string
   readonly singleTabWork?: boolean
   readonly sidechatAvailable?: boolean
-  readonly onSideOpen?: (sessionId: string) => void
+  readonly onSideOpen?: (sessionId: string, options?: { readonly forceFullscreen?: boolean }) => void
+  readonly canSplitSide?: () => boolean
   readonly onSideNew?: () => void
   readonly onSideRenameStart?: (sessionId: string) => SessionHubSideRenameStart
   readonly onSideRenameCommit?: (sessionId: string, title: string) => void
@@ -154,7 +155,8 @@ export interface HubSideHost {
   readonly mouseActionsEnabled: () => boolean
   readonly tabSwitchAvailable?: () => boolean
   readonly onCancel: () => void
-  readonly onOpen?: (sessionId: string) => void
+  readonly onOpen?: (sessionId: string, options?: { readonly forceFullscreen?: boolean }) => void
+  readonly canSplitSide?: () => boolean
   readonly onNew?: () => void
   readonly onRenameStart?: (sessionId: string) => SessionHubSideRenameStart
   readonly onRenameCommit?: (sessionId: string, title: string) => void

@@ -49,7 +49,7 @@ function spec(payload: CompanionTargetSpec['payload'], targetKey = 'job:s1:j1'):
   }
 }
 
-test('terminal and job payloads round-trip through compact unpadded base64url JSON', () => {
+test('terminal, job, subagent and side payloads round-trip through compact unpadded base64url JSON', () => {
   const terminal: CompanionLaunchPayloadV1 = payload({
     kind: 'terminal',
     sessionId: 'session-1',
@@ -99,6 +99,30 @@ test('terminal and job payloads round-trip through compact unpadded base64url JS
     theme: 'light',
   })
   assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(subagent)), subagent)
+
+  const side: CompanionLaunchPayloadV1 = payload({
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    title: 'Side conversation',
+    theme: 'dark',
+  })
+  assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(side)), side)
+  const sideArgv = buildCompanionClientArgv(launch, spec({
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    title: 'Side conversation',
+    theme: 'light',
+  }, 'side:session-1'))
+  assert.ok(sideArgv !== undefined)
+  assert.deepEqual(decodeCompanionLaunchPayload(sideArgv[4]!).target, {
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    title: 'Side conversation',
+    theme: 'light',
+  })
 })
 
 test('buildCompanionClientArgv defaults unknown subagent mode and invalid depth and passes optional fields', () => {
@@ -125,12 +149,27 @@ test('buildCompanionClientArgv defaults unknown subagent mode and invalid depth 
   })
 })
 
-test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
-  assert.equal(buildCompanionClientArgv(launch, spec({
+test('buildCompanionClientArgv omits an empty optional Side title instead of rejecting the launch', () => {
+  const argv = buildCompanionClientArgv(launch, spec({
     kind: 'side',
     parentSessionId: 'session-1',
     sideSessionId: 'side-1',
-  })), undefined)
+    title: '',
+    theme: 'dark',
+  }, 'side:session-1:side-1'))
+  assert.ok(argv !== undefined)
+  assert.deepEqual(decodeCompanionLaunchPayload(argv[4]!).target, {
+    kind: 'side',
+    parentSessionId: 'session-1',
+    sideSessionId: 'side-1',
+    theme: 'dark',
+  })
+})
+
+test('buildCompanionClientArgv rejects unsupported target kinds and oversized payloads', () => {
+  assert.equal(buildCompanionClientArgv(launch, spec({
+    kind: 'future',
+  } as never)), undefined)
   assert.equal(buildCompanionClientArgv(launch, spec({
     kind: 'job',
     sessionId: 'session-1',
@@ -182,7 +221,13 @@ test('decode rejects invalid padding, non-canonical base64url, relative paths, u
     { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, theme: 'custom' } },
     { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, label: '' } },
     { ...terminal, target: { kind: 'subagent', parentSessionId: 's', childSessionId: 'c', mode: 'one-shot', depth: 1, extra: true } },
-    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: '' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: '', sideSessionId: 'x' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x', title: '' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x', theme: 'custom' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x', prompt: 'forbidden' } },
+    { ...terminal, target: { kind: 'side', parentSessionId: 's', sideSessionId: 'x', extra: true } },
+    { ...terminal, target: { kind: 'future' } },
     { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', theme: 'custom' } },
     { ...terminal, target: { kind: 'job', sessionId: 's', jobId: 'j', opening: { kind: 'bash', label: 'x', status: 'running', extra: 1 } } },
   ]) {

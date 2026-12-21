@@ -99,8 +99,8 @@ export interface RunCompanionClientSessionOptions {
  */
 export async function runCompanionClientSession(options: RunCompanionClientSessionOptions): Promise<number> {
   const { payload, host, scope, context, diag, startupAbort } = options
-  if (payload.target.kind === 'subagent') {
-    return await (await import('./companion-subagent-entry.ts')).runCompanionSubagentSession(options)
+  if (payload.target.kind === 'subagent' || payload.target.kind === 'side') {
+    return await (await import('./companion-conversation-entry.ts')).runCompanionConversationSession(options)
   }
   const stdin = options.stdin ?? (process.stdin as unknown as CompanionSessionStdin)
   const hostAbort = new AbortController()

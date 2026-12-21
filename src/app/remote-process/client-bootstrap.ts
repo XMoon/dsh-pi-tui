@@ -33,7 +33,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../extensions.ts'
 import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
-import type { RemoteApplicationOverride, RemotePromptPresenceCapability } from '../application-runtime.ts'
+import type {
+  RemoteApplicationOverride,
+  RemoteCompanionDraftCapability,
+  RemotePromptPresenceCapability,
+} from '../application-runtime.ts'
 import { Config as TuiConfigSchema } from '../config/schema.ts'
 import {
   createSessionAllocationClient,
@@ -984,6 +988,9 @@ async function startSurfaceLocalClient(
     const promptPresence = (domains.remote as unknown as {
       readonly piTuiPromptPresence?: RemotePromptPresenceCapability
     } | undefined)?.piTuiPromptPresence
+    const companionDraft = (domains.remote as unknown as {
+      readonly piTuiCompanionDraft?: RemoteCompanionDraftCapability
+    } | undefined)?.piTuiCompanionDraft
     const override: RemoteApplicationOverride = {
       selected: revision.application.selected,
       presentation: revision.application.presentation,
@@ -1016,6 +1023,7 @@ async function startSurfaceLocalClient(
       // opens the existing Sessions Workspace through it.
       interactionDelivery: delivery,
       ...(promptPresence === undefined ? {} : { promptPresence }),
+      ...(companionDraft === undefined ? {} : { companionDraft }),
       // M6 UX PR2: the SAME process-local daemon administration capability the
       // Client entry built; every surface revision re-borrows the SAME value.
       ...(composition.profileDaemonAdmin === undefined

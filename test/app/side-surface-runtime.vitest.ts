@@ -16,7 +16,11 @@ import type { SessionPresentationEvent } from '../../src/app/surface/session-pre
 import type { SidechatArchiveUnusedOutcome, SidechatForkOutcome, SidechatPort, SideConversationsSnapshot } from '../../src/runtime/sidechat-port.ts'
 import type { WriteOutcome } from '../../src/runtime/session-writer-port.ts'
 import type { SessionScope, LiveSessionScope } from '../../src/app/session/scope.ts'
+import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
 import type { SurfaceRuntime } from '../../src/app/surface/runtime.ts'
+import type { CompanionOpenResult, CompanionOpenRouter } from '../../src/app/companion/open-router.ts'
+import type { RemoteCompanionDraftCapability } from '../../src/app/application-runtime.ts'
+import { PI_TUI_COMPANION_DRAFT_MAX_TEXT_BYTES } from '../../src/runtime/remote/pi-tui-companion-draft-contract.ts'
 
 type Event = SessionPresentationEvent
 
@@ -103,6 +107,17 @@ interface FixtureOptions {
   readonly rowFor?: (sessionId: string) => { origin?: 'subagent' | 'side' | 'rewind'; running: boolean } | undefined
   readonly archiveUnused?: (sideSessionId: string, signal?: AbortSignal) => Promise<SidechatArchiveUnusedOutcome>
   readonly preparePrompt?: (sessionId: string, text: string) => Promise<unknown>
+  readonly router?: CompanionOpenRouter
+  readonly lockedCompanion?: {
+    readonly parentSessionId: string
+    readonly sideSessionId: string
+    readonly onRequestExit?: () => void
+  }
+  readonly companionDraft?: RemoteCompanionDraftCapability
+  readonly openView?: (
+    base: SideView<Event>,
+    target: { readonly parentSessionId: string; readonly sideSessionId: string; readonly signal: AbortSignal },
+  ) => Promise<SideView<Event> | undefined>
 }
 
 function makeFixture(options: FixtureOptions = {}) {
@@ -131,6 +146,8 @@ function makeFixture(options: FixtureOptions = {}) {
     archiveStates: new Map<string, 'current' | 'archived' | 'unknown'>(),
     sidechatDisposed: 0,
     viewerViewing: false,
+    transientReferences: [] as Array<{ readonly sessionId: string; readonly signal: AbortSignal }>,
+    lockedExitRequests: 0,
   }
   const archiveListeners = new Set<() => void>()
   const sessionListeners = new Set<() => void>()
@@ -145,6 +162,7 @@ function makeFixture(options: FixtureOptions = {}) {
   let cancelOutcome: WriteOutcome = { kind: 'committed', value: undefined }
   let archiveOutcome: SidechatArchiveUnusedOutcome = { kind: 'archived' }
   let activePinRelease: (() => void) | undefined
+  const signalController = new AbortController()
 
   const sideView: SideViewSource<Event> = {
     async open(target): Promise<SideView<Event> | undefined> {
@@ -155,7 +173,7 @@ function makeFixture(options: FixtureOptions = {}) {
         cwd: '/side',
         revision,
       }
-      return {
+      const base: SideView<Event> = {
         sideSessionId: target.sideSessionId,
         parentSessionId: target.parentSessionId,
         snapshot,
@@ -180,10 +198,15 @@ function makeFixture(options: FixtureOptions = {}) {
         },
         release() { effects.refReleased += 1 },
       }
+      return options.openView === undefined ? base : await options.openView(base, target)
     },
     pinGeneration(sessionId) {
       effects.pins.push(sessionId)
       return { release: () => { effects.pinReleases.push(sessionId) } }
+    },
+    async withTransientOperationReference(sessionId, signal, task) {
+      effects.transientReferences.push({ sessionId, signal })
+      return await task()
     },
     sessionRow(sessionId) {
       if (options.rowFor !== undefined) return options.rowFor(sessionId)
@@ -243,7 +266,7 @@ function makeFixture(options: FixtureOptions = {}) {
     surface,
     diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} } as never,
     isCleanedUp: () => false,
-    signal: new AbortController().signal,
+    signal: signalController.signal,
     sidechat,
     sideView,
     sessionWriter: {
@@ -280,7 +303,9 @@ function makeFixture(options: FixtureOptions = {}) {
       captureScope: () => ({ sessionId: currentParent }) as SessionScope,
       isScopeCurrent: () => parentScopeCurrent,
       currentSessionId: () => currentParent,
-      exists: sessionId => sessionId === 'main-1' || sessionId === currentParent,
+      exists: sessionId => sessionId === 'main-1'
+        || sessionId === currentParent
+        || sessionId === options.lockedCompanion?.parentSessionId,
     },
     refreshStatus: () => { effects.refreshes += 1 },
     restoreMainTranscriptAnchor: () => {},
@@ -291,6 +316,19 @@ function makeFixture(options: FixtureOptions = {}) {
     },
     notify: (text, kind) => { effects.notifications.push({ text, kind }) },
     now: () => 1_000,
+    ...(options.router === undefined ? {} : { companionRouter: options.router }),
+    currentTheme: () => 'dark',
+    ...(options.lockedCompanion === undefined ? {} : {
+      lockedCompanion: {
+        parentSessionId: options.lockedCompanion.parentSessionId,
+        sideSessionId: options.lockedCompanion.sideSessionId,
+        onRequestExit: () => {
+          effects.lockedExitRequests += 1
+          options.lockedCompanion?.onRequestExit?.()
+        },
+      },
+    }),
+    ...(options.companionDraft === undefined ? {} : { companionDraft: options.companionDraft }),
   }
   controller = createSideSurfaceController(deps)
 
@@ -324,6 +362,7 @@ function makeFixture(options: FixtureOptions = {}) {
     liveSinks: () => effects.liveSinks,
     stashPinRelease(fn: () => void) { activePinRelease = fn },
     get pinRelease() { return activePinRelease },
+    abortSignal: () => { signalController.abort() },
   }
 }
 
@@ -595,6 +634,47 @@ test('side controller: a fork resolving after teardown or dispose is still track
   assert.equal(disposeFixture.controller.isActive(), false)
 })
 
+test('side controller: a pending split router open is fenced after session teardown and never prompts or mounts', async () => {
+  const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+    const deadline = Date.now() + 1000
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  const pending: Array<(result: CompanionOpenResult) => void> = []
+  const signals: Array<AbortSignal | undefined> = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    open: (_spec, options) => {
+      signals.push(options?.signal)
+      return new Promise<CompanionOpenResult>(resolve => { pending.push(resolve) })
+    },
+  }
+  const fixture = makeFixture({ router, initialEvents: durableTurn('answer') })
+  fixture.markRow('side-1', { origin: 'side', running: false })
+  fixture.markArchive('side-1', 'current')
+  const opening = fixture.controller.openNewSide('abandoned prompt')
+  await waitFor(() => pending.length === 1, 'pending split router call')
+  fixture.controller.teardownForSessionSwap()
+  assert.equal(signals[0]?.aborted, true, 'teardown aborts the per-open router signal')
+  pending[0]!({ kind: 'opened-pane', host: 'tmux', paneId: '%9' })
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  assert.equal(fixture.effects.prompts.length, 0, 'a cancelled split open never sends its first prompt')
+  assert.equal(fixture.controller.isActive(), false)
+  await waitFor(() => fixture.effects.archives.includes('side-1'), 'abandoned fork archive')
+
+  fixture.markRow('side-existing', { origin: 'side', running: false })
+  fixture.markArchive('side-existing', 'current')
+  const existing = fixture.controller.openExistingSide('main-1', 'side-existing')
+  await waitFor(() => pending.length === 2, 'pending existing split router call')
+  fixture.controller.teardownForSessionSwap()
+  pending[1]!({ kind: 'opened-pane', host: 'tmux', paneId: '%10' })
+  assert.deepEqual(await existing, { kind: 'cancelled' })
+  assert.equal(fixture.controller.isActive(), false)
+  assert.equal(fixture.effects.prompts.length, 0)
+})
+
 test('side controller: a fork abandoned by waitUntilListed throw or non-listed is archived', async () => {
   const waitFor = async (predicate: () => boolean): Promise<void> => {
     const deadline = Date.now() + 1000
@@ -766,4 +846,282 @@ test('Remote side view: companion reference, open-error release, live ingress, r
     sideSessionId: 'side-1',
     signal: new AbortController().signal,
   }), /open failed/)
+
+  bindingPresent = true
+  readyPromise = Promise.resolve()
+  openState = 'open'
+  log.length = 0
+  assert.equal(
+    await source.withTransientOperationReference(
+      'side-1',
+      new AbortController().signal,
+      () => { log.push('task'); return 42 },
+    ),
+    42,
+  )
+  assert.deepEqual(log, ['retain:side-1:signal', 'task', 'release:side-1'])
+  log.length = 0
+  await assert.rejects(
+    source.withTransientOperationReference('side-1', new AbortController().signal, () => {
+      throw new Error('transient task failed')
+    }),
+    /transient task failed/,
+  )
+  assert.deepEqual(log, ['retain:side-1:signal', 'release:side-1'],
+    'the temporary companion reference is released even when the task throws')
+})
+
+test('side controller: an opened companion pane sends the first prompt through a transient reference and hands off cleanup ownership', async () => {
+  const routerCalls: Array<{ readonly payload: unknown; readonly options: unknown }> = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    open: async (spec, options) => {
+      routerCalls.push({ payload: spec.payload, options })
+      return { kind: 'opened-pane', host: 'tmux', paneId: '%9' }
+    },
+  }
+  const fixture = makeFixture({ router })
+  const result = await fixture.controller.openNewSide('first remote prompt')
+  assert.deepEqual(result, { kind: 'success' })
+  assert.deepEqual(routerCalls[0]?.payload, {
+    kind: 'side',
+    parentSessionId: 'main-1',
+    sideSessionId: 'side-1',
+    title: 'Side conversation',
+    theme: 'dark',
+  })
+  assert.equal(fixture.effects.transientReferences.length, 1)
+  assert.equal(fixture.effects.transientReferences[0]?.sessionId, 'side-1')
+  assert.equal(fixture.effects.transientReferences[0]?.signal, fixture.deps.signal)
+  assert.equal(fixture.effects.prompts.length, 1)
+  assert.equal(fixture.effects.prompts[0]?.sessionId, 'side-1')
+  assert.deepEqual(fixture.effects.prompts[0]?.text, { text: 'first remote prompt' })
+  assert.equal(fixture.app.sideMode, undefined, 'the main Client did not mount a fullscreen side for the remote pane')
+  assert.equal(fixture.controller.isActive(), false)
+  await fixture.controller.cleanupCreatedSidesOnExit()
+  assert.deepEqual(fixture.effects.archives, [],
+    'D1: the companion pane owns the created side, so main-Client exit cleanup must not archive it')
+})
+
+test('side controller: a non-inserted remote first prompt falls back once to the clipboard with an honest notice', async () => {
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    open: async () => ({ kind: 'opened-pane', host: 'tmux', paneId: '%10' }),
+  }
+  const fixture = makeFixture({ router })
+  fixture.setPromptOutcome({
+    kind: 'indeterminate',
+    error: { code: 'session/unknown', message: 'unknown' },
+  })
+  const result = await fixture.controller.openNewSide('lost remote prompt')
+  assert.equal(result.kind, 'error')
+  assert.match(result.text ?? '', /Do not retry automatically/u)
+  assert.match(result.text ?? '', /copied to the clipboard/u)
+  assert.deepEqual(fixture.effects.clipboard, ['lost remote prompt'])
+  assert.equal(fixture.effects.prompts.length, 1, 'an indeterminate prompt is never retried automatically')
+  assert.equal(fixture.effects.transientReferences.length, 1)
+})
+
+test('side controller: openExistingSide forwards forceFullscreen and maps every router outcome without archiving', async () => {
+  const seen: unknown[] = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    open: async (_spec, options) => {
+      seen.push(options)
+      return { kind: 'opened-pane', host: 'tmux', paneId: '%11' }
+    },
+  }
+  const fixture = makeFixture({ router })
+  fixture.markRow('side-1', { origin: 'side', running: false })
+  fixture.markArchive('side-1', 'current')
+  const result = await fixture.controller.openExistingSide('main-1', 'side-1', { forceFullscreen: true })
+  assert.deepEqual(result, { kind: 'success' })
+  assert.equal((seen[0] as { forceFullscreen?: boolean } | undefined)?.forceFullscreen, true)
+  assert.ok((seen[0] as { signal?: AbortSignal } | undefined)?.signal instanceof AbortSignal)
+  assert.deepEqual(fixture.effects.archives, [])
+})
+
+test('side controller: a locked companion bypasses main ownership, keeps all runtime fences, and closes through onRequestExit', async () => {
+  const fixture = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    initialEvents: durableTurn('locked side answer'),
+  })
+  fixture.markRow('side-locked', { origin: 'side', running: false })
+  fixture.markArchive('side-locked', 'current')
+  assert.equal((await fixture.controller.openLockedCompanion('wrong-parent', 'side-locked')).kind, 'error')
+  const opened = await fixture.controller.openLockedCompanion('locked-parent', 'side-locked')
+  assert.deepEqual(opened, { kind: 'success' })
+  assert.equal(fixture.effects.forks.length, 0, 'the locked side never uses the main ownership router or forks')
+  assert.equal(fixture.app.sideMode?.sideSessionId, 'side-locked')
+  assert.equal((await fixture.controller.openNewSide()).kind, 'error')
+  assert.equal((await fixture.controller.openExistingSide('locked-parent', 'side-locked')).kind, 'error')
+  assert.equal((await fixture.controller.toggle()).kind, 'error')
+
+  // The fake main owner still reports main-1 as current; the locked target must ignore it.
+  fixture.setParentScopeCurrent(false)
+  const ref = fixture.controller.activeSideRef()!
+  const scope = fixture.controller.captureLiveScope()!
+  const token = fixture.controller.captureOwnerToken()!
+  assert.equal(fixture.controller.isRefCurrent(ref), true)
+  assert.equal(fixture.controller.isScopeCurrent(scope), true)
+  assert.equal(fixture.controller.isOwnerTokenCurrent(token), true)
+  assert.equal(await fixture.controller.withSideWriter(ref, () => 'side-writer'), 'side-writer')
+  assert.equal(await fixture.controller.withScopeWriter(scope, () => 'scope-writer'), 'scope-writer')
+  assert.deepEqual(await fixture.controller.interrupt(), { kind: 'committed', value: undefined })
+  assert.equal(fixture.effects.cancels.at(-1), 'side-locked')
+  assert.deepEqual(await fixture.controller.stopForExit(ref, new AbortController().signal), { kind: 'stopped' })
+  assert.equal(fixture.controller.lastSideAssistantText(ref), 'locked side answer')
+
+  assert.equal(fixture.controller.exitToMain(), true)
+  assert.equal(fixture.effects.lockedExitRequests, 1)
+  assert.deepEqual(fixture.effects.archives, [], 'exitToMain never archives the locked companion itself')
+  assert.equal(fixture.controller.isActive(), false)
+})
+
+test('side controller: a disposed locked companion refuses stale writers and cleans up with an independent un-aborted signal', async () => {
+  const signals: Array<AbortSignal | undefined> = []
+  const fixture = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    archiveUnused: async (_id, signal) => {
+      signals.push(signal)
+      return { kind: 'archived' }
+    },
+  })
+  fixture.markRow('side-locked', { origin: 'side', running: false })
+  fixture.markArchive('side-locked', 'current')
+  const opened = await fixture.controller.openLockedCompanion('locked-parent', 'side-locked')
+  assert.deepEqual(opened, { kind: 'success' })
+  const ref = fixture.controller.activeSideRef()!
+  const scope = fixture.controller.captureLiveScope()!
+  const token = fixture.controller.captureOwnerToken()!
+  fixture.abortSignal()
+  fixture.controller.dispose()
+  assert.equal(fixture.controller.isRefCurrent(ref), false)
+  assert.equal(fixture.controller.isScopeCurrent(scope), false)
+  assert.equal(fixture.controller.isOwnerTokenCurrent(token), false)
+  assert.equal(fixture.controller.lastSideAssistantText(ref), undefined)
+  await assert.rejects(
+    () => fixture.controller.withSideWriter(ref, () => 'stale'),
+    error => error instanceof SessionScopeSupersededError,
+  )
+  assert.deepEqual(await fixture.controller.interrupt(), { kind: 'cancelled' })
+  const cleanup = fixture.controller.cleanupLockedCompanionOnExit()
+  assert.equal(fixture.controller.cleanupLockedCompanionOnExit(), cleanup)
+  await cleanup
+  assert.deepEqual(fixture.effects.archives, ['side-locked'])
+  assert.equal(signals.length, 1)
+  assert.equal(signals[0]?.aborted, false, 'cleanup owns a fresh AbortController instead of the aborted lifecycle signal')
+})
+
+test('side controller: a locked companion open cancelled after view acquisition releases exactly once and never archives an unmounted target', async () => {
+  let resolveOpen!: () => void
+  let released = 0
+  const fixture = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    openView: async base => await new Promise<SideView<Event>>(resolve => {
+      resolveOpen = () => {
+        resolve({
+          ...base,
+          release: () => { released += 1 },
+        })
+      }
+    }),
+  })
+  fixture.markRow('side-locked', { origin: 'side', running: false })
+  fixture.markArchive('side-locked', 'current')
+  const opening = fixture.controller.openLockedCompanion('locked-parent', 'side-locked')
+  fixture.abortSignal()
+  resolveOpen()
+  assert.deepEqual(await opening, { kind: 'cancelled' })
+  assert.equal(released, 1)
+  await fixture.controller.cleanupLockedCompanionOnExit()
+  assert.deepEqual(fixture.effects.archives, [], 'a failed mount never arms locked exit cleanup')
+})
+
+test('side controller: locked quote relay keeps the pane alive on inserted and falls back for refusals, errors, archived parent and oversized quotes', async () => {
+  let relayOutcome: 'inserted' | 'refused-busy' = 'inserted'
+  let relayThrows = false
+  const requests: Array<{
+    readonly requestId: string
+    readonly targetSessionId: string
+    readonly sourceSessionId: string
+    readonly text: string
+  }> = []
+  const draft: RemoteCompanionDraftCapability = {
+    watch: () => { throw new Error('companion Side never watches') },
+    ack: async () => ({ ok: true, value: undefined }),
+    insertQuote: async request => {
+      requests.push(request)
+      if (relayThrows) throw Object.assign(new Error('old host'), { code: 'gateway/method-unavailable' })
+      return { ok: true, value: { outcome: relayOutcome } }
+    },
+  }
+  const fixture = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    companionDraft: draft,
+    initialEvents: durableTurn('Quoted answer\nsecond line'),
+  })
+  fixture.markRow('side-locked', { origin: 'side', running: false })
+  fixture.markArchive('side-locked', 'current')
+  fixture.markArchive('locked-parent', 'current')
+  await fixture.controller.openLockedCompanion('locked-parent', 'side-locked')
+  const inserted = await fixture.controller.quoteSideToMain()
+  assert.deepEqual(inserted, { kind: 'success', text: 'Quoted into main conversation.' })
+  assert.equal(fixture.controller.isActive(), true, 'inserted keeps the companion Side alive')
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0]?.targetSessionId, 'locked-parent')
+  assert.equal(requests[0]?.sourceSessionId, 'side-locked')
+  assert.equal(requests[0]?.text, '> Quoted answer\n> second line')
+  assert.match(requests[0]?.requestId ?? '', /^[0-9a-f-]{36}$/u)
+  assert.deepEqual(fixture.effects.clipboard, [])
+
+  relayOutcome = 'refused-busy'
+  const refused = await fixture.controller.quoteSideToMain()
+  assert.equal(refused.kind, 'info')
+  assert.match(refused.text ?? '', /copied quote to clipboard/u)
+  assert.deepEqual(fixture.effects.clipboard, ['Quoted answer\nsecond line'])
+  assert.equal(fixture.controller.isActive(), true)
+
+  relayThrows = true
+  const errored = await fixture.controller.quoteSideToMain()
+  assert.equal(errored.kind, 'info')
+  assert.deepEqual(fixture.effects.clipboard, ['Quoted answer\nsecond line', 'Quoted answer\nsecond line'])
+  assert.equal(fixture.controller.isActive(), true)
+
+  fixture.markArchive('locked-parent', 'archived')
+  const beforeArchived = requests.length
+  const archived = await fixture.controller.quoteSideToMain()
+  assert.equal(archived.kind, 'info')
+  assert.equal(requests.length, beforeArchived, 'an archived parent never reaches the relay')
+  assert.equal(fixture.effects.clipboard.at(-1), 'Quoted answer\nsecond line')
+  assert.equal(fixture.controller.isActive(), true)
+
+  const largeText = 'x'.repeat(PI_TUI_COMPANION_DRAFT_MAX_TEXT_BYTES)
+  const large = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    companionDraft: draft,
+    initialEvents: durableTurn(largeText),
+  })
+  large.markRow('side-locked', { origin: 'side', running: false })
+  large.markArchive('side-locked', 'current')
+  await large.controller.openLockedCompanion('locked-parent', 'side-locked')
+  const beforeLarge = requests.length
+  const oversized = await large.controller.quoteSideToMain()
+  assert.equal(oversized.kind, 'info')
+  assert.equal(requests.length, beforeLarge, 'a quote over 64 KiB is never sent to the relay')
+  assert.deepEqual(large.effects.clipboard, [largeText])
+})
+
+test('side controller: external archive of a locked companion asks the pane to close with honest copy', async () => {
+  const fixture = makeFixture({
+    lockedCompanion: { parentSessionId: 'locked-parent', sideSessionId: 'side-locked' },
+    initialEvents: durableTurn('locked answer'),
+  })
+  fixture.markRow('side-locked', { origin: 'side', running: false })
+  fixture.markArchive('side-locked', 'current')
+  await fixture.controller.openLockedCompanion('locked-parent', 'side-locked')
+  fixture.markArchive('side-locked', 'archived')
+  assert.equal(fixture.controller.isActive(), false)
+  assert.equal(fixture.effects.lockedExitRequests, 1)
+  assert.ok(fixture.effects.notifications.some(n => n.text === 'The side conversation was archived — closing pane.'))
 })

@@ -50,6 +50,8 @@ import {
   type ToolSummaryKeys,
 } from './streaming-tool-preparing.ts'
 import type { RoutedSessionEvent, SurfaceRuntime, SurfaceViewedChildPresentation } from './runtime.ts'
+import type { RemoteCompanionDraftCapability } from '../application-runtime.ts'
+import { PI_TUI_COMPANION_DRAFT_MAX_TEXT_BYTES } from '../../runtime/remote/pi-tui-companion-draft-contract.ts'
 
 /** The active side's stable write-fence identity. */
 export interface ActiveSideRef {
@@ -113,6 +115,11 @@ export interface SideViewSource<Event> {
     readonly signal: AbortSignal
   }): Promise<SideView<Event> | undefined>
   pinGeneration(sessionId: string): { release(): void } | undefined
+  withTransientOperationReference<T>(
+    sessionId: string,
+    signal: AbortSignal,
+    task: () => Promise<T> | T,
+  ): Promise<T>
   sessionRow(sessionId: string): SideSessionRowFacts | undefined
   subscribeSessions(listener: () => void): () => void
 }
@@ -174,6 +181,16 @@ export interface SideSurfaceDeps<Event extends SessionPresentationEvent & Routed
   readonly now?: () => number
   /** The shared companion-open seam (PR 1); defaults to the fullscreen-only host. */
   readonly companionRouter?: CompanionOpenRouter
+  /** Surface-tone hint for the split target payload. */
+  readonly currentTheme?: () => 'dark' | 'light'
+  /** The locked companion Side target, when this controller IS the companion. */
+  readonly lockedCompanion?: {
+    readonly parentSessionId: string
+    readonly sideSessionId: string
+    readonly onRequestExit: () => void
+  }
+  /** Companion Side only: the private cross-Pane main-draft relay capability. */
+  readonly companionDraft?: RemoteCompanionDraftCapability
 }
 
 /** The Side controller as the rest of the application consumes it. */
@@ -200,13 +217,19 @@ export interface SideSurfaceController<Event> {
   extendHistory(): Promise<void>
   subscribeSubjectChange(listener: () => void): () => void
   openNewSide(prompt?: string): Promise<SideOperationResult>
-  openExistingSide(parentSessionId: string, sideSessionId: string): Promise<SideOperationResult>
+  openExistingSide(
+    parentSessionId: string,
+    sideSessionId: string,
+    options?: { readonly forceFullscreen?: boolean },
+  ): Promise<SideOperationResult>
+  openLockedCompanion(parentSessionId: string, sideSessionId: string): Promise<SideOperationResult>
   toggle(): Promise<SideOperationResult>
   exitToMain(options?: { readonly restoreMainDraft?: boolean }): boolean
   quoteSideToMain(): Promise<SideOperationResult>
   lastSideAssistantText(ref?: ActiveSideRef): string | undefined
   teardownForSessionSwap(): void
   cleanupCreatedSidesOnExit(): Promise<void>
+  cleanupLockedCompanionOnExit(): Promise<void>
   dispose(): void
 }
 
@@ -233,11 +256,17 @@ interface PendingOpen {
   abort: AbortController
 }
 
+type OpenSideViewResult =
+  | { readonly kind: 'opened-fullscreen' | 'opened-pane' | 'focused-existing' | 'deduped-in-flight' }
+  | { readonly kind: 'cancelled' }
+  | { readonly kind: 'error'; readonly text: string }
+
 export const SIDE_PLUGIN_INSTALL_MESSAGE =
   'Side conversations are unavailable. Install the side chat plugin with "dsh plugin add @deepseek-ai/dsh-client-ui-sidechat", then restart the Client to load it.'
 export const ALREADY_IN_SIDE_MESSAGE =
   'Already in a side conversation; side conversations cannot be nested. Use Alt+S or /back to return to main.'
 const ARCHIVE_TIMEOUT_MS = 1500
+const LOCKED_COMPANION_ARCHIVE_TIMEOUT_MS = 2_000
 const SIDE_VIEW_LOAD_MESSAGE =
   'Could not open the side conversation. Try again, or use /back to return to the main conversation.'
 
@@ -257,6 +286,8 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
   let refoldInFlight: { readonly target: ActiveSideState<Event>; readonly view: SideView<Event> } | undefined
   let refoldPending: { readonly target: ActiveSideState<Event>; readonly view: SideView<Event> } | undefined
   let cleanupPromise: Promise<void> | undefined
+  let lockedCleanupPromise: Promise<void> | undefined
+  let lockedCompanionMounted = false
   let disposed = false
   const now = deps.now ?? Date.now
   const companionRouter = deps.companionRouter ?? fullscreenOnlyCompanionRouter
@@ -271,12 +302,20 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     }
   }
 
-  const isParentCurrent = (scope: SessionScope, parentSessionId: string): boolean =>
-    !deps.isCleanedUp()
-    && !deps.signal.aborted
-    && scope.sessionId === parentSessionId
-    && deps.parent.isScopeCurrent(scope)
-    && deps.parent.currentSessionId() === parentSessionId
+  const isParentCurrent = (scope: SessionScope, parentSessionId: string): boolean => {
+    const locked = deps.lockedCompanion
+    if (locked !== undefined) {
+      return !disposed
+        && !deps.isCleanedUp()
+        && !deps.signal.aborted
+        && parentSessionId === locked.parentSessionId
+    }
+    return !deps.isCleanedUp()
+      && !deps.signal.aborted
+      && scope.sessionId === parentSessionId
+      && deps.parent.isScopeCurrent(scope)
+      && deps.parent.currentSessionId() === parentSessionId
+  }
 
   const isActiveView = (target: ActiveSideState<Event>, view: SideView<Event> = target.view): boolean =>
     !deps.isCleanedUp() && active === target && target.view === view
@@ -326,6 +365,8 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     if (current === undefined) return undefined
     if (current.ref !== ref) return undefined
     if (current.ref.viewerGeneration !== ref.viewerGeneration) return undefined
+    if (deps.lockedCompanion !== undefined
+      && current.ref.sideSessionId !== deps.lockedCompanion.sideSessionId) return undefined
     if (!isParentCurrent(current.parentScope, current.ref.parentSessionId)) return undefined
     return current
   }
@@ -537,15 +578,19 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     sideSessionId: string,
     parentScope: SessionScope,
     op: PendingOpen,
-  ): Promise<SideOperationResult> => {
+    options?: { readonly forceFullscreen?: boolean },
+  ): Promise<OpenSideViewResult> => {
     try {
       const signal = AbortSignal.any([deps.signal, op.abort.signal])
       let outcome: SideOperationResult | undefined
+      const title = 'Side conversation'
+      const theme = deps.currentTheme?.()
+        ?? (deps.surface.app.currentTheme() === 'light' ? 'light' as const : 'dark' as const)
       const routerResult = await companionRouter.open({
         targetKey: `side:${parentSessionId}:${sideSessionId}`,
         slotClass: 'interactive',
-        title: 'Side conversation',
-        payload: { kind: 'side', parentSessionId, sideSessionId },
+        title,
+        payload: { kind: 'side', parentSessionId, sideSessionId, title, theme },
         openFullscreen: async () => {
           let view: SideView<Event> | undefined
           try {
@@ -574,9 +619,19 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
           }
           if (outcome.kind === 'success') activeSideByParent.set(parentSessionId, sideSessionId)
         },
-      })
-      if (outcome !== undefined) return outcome
-      return routerResult.kind === 'opened-fullscreen' ? { kind: 'success' } : { kind: 'cancelled' }
+      }, { ...options, signal })
+      if (!openAlive(op) || !isParentCurrent(parentScope, parentSessionId)) {
+        return { kind: 'cancelled' }
+      }
+      if (outcome !== undefined) {
+        if (outcome.kind === 'error') return { kind: 'error', text: outcome.text ?? SIDE_VIEW_LOAD_MESSAGE }
+        if (outcome.kind === 'cancelled') return { kind: 'cancelled' }
+        return { kind: 'opened-fullscreen' }
+      }
+      if (routerResult.kind === 'opened-pane') {
+        createdSideIds.delete(sideSessionId)
+      }
+      return { kind: routerResult.kind }
     } catch (error) {
       if (!openAlive(op)) return { kind: 'cancelled' }
       return { kind: 'error', text: `${SIDE_VIEW_LOAD_MESSAGE} ${safeErrorMessage(error)}` }
@@ -634,7 +689,65 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     return { kind: 'error', text: `Could not send the first side message: ${detail}` }
   }
 
+  const submitFirstPromptToRemoteSide = async (
+    sideSessionId: string,
+    prompt: string,
+  ): Promise<SideOperationResult> => {
+    const withFallback = async (summary: string, uncertain = false): Promise<SideOperationResult> => {
+      let copied = false
+      try {
+        copied = await deps.copyToClipboard(prompt)
+      } catch (error) {
+        deps.diag.warn('side first prompt clipboard fallback failed', { error: safeErrorMessage(error) })
+      }
+      if (!copied) {
+        return {
+          kind: 'error',
+          text: `${summary}${uncertain ? ' Do not retry automatically.' : ''} Copying the prompt to the clipboard also failed.`,
+        }
+      }
+      return {
+        kind: 'error',
+        text: `${summary}${uncertain ? ' Do not retry automatically.' : ''} The prompt was copied to the clipboard.`,
+      }
+    }
+    const requestId = randomUUID()
+    let prepared: unknown
+    try {
+      prepared = await deps.preparePrompt(sideSessionId, prompt, requestId)
+    } catch (error) {
+      return await withFallback(`Could not prepare the first side message: ${safeErrorMessage(error)}.`)
+    }
+    let outcome: WriteOutcome
+    try {
+      outcome = await deps.sideView.withTransientOperationReference(sideSessionId, deps.signal, () =>
+        deps.sessionWriter.prompt(sideSessionId, prepared, 'queue'))
+    } catch (error) {
+      return await withFallback(`Could not send the first side message: ${safeErrorMessage(error)}.`)
+    }
+    if (outcome.kind === 'committed') {
+      deps.surface.refreshPendingInput()
+      return { kind: 'success' }
+    }
+    deps.surface.refreshPendingInput()
+    if (outcome.kind === 'indeterminate') {
+      return await withFallback(
+        'The first side message was dispatched but its result is unknown.',
+        true,
+      )
+    }
+    const detail = outcome.kind === 'rejected'
+      ? outcome.error.message
+      : outcome.kind === 'cancelled'
+        ? 'the request was cancelled before it was confirmed'
+        : outcome.reason
+    return await withFallback(`Could not send the first side message: ${detail}.`)
+  }
+
   const openNewSide = async (prompt?: string): Promise<SideOperationResult> => {
+    if (deps.lockedCompanion !== undefined) {
+      return { kind: 'error', text: 'Side conversations are locked to this companion pane. Use /side quote or /back.' }
+    }
     if (disposed || deps.isCleanedUp()) return { kind: 'error', text: 'The surface is shutting down.' }
     if (deps.sidechat.available() !== true) return { kind: 'error', text: SIDE_PLUGIN_INSTALL_MESSAGE }
     if (active !== undefined) return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
@@ -709,15 +822,24 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
     }
     const opened = await openSideView(parentSessionId, childId, parentScope, op)
-    if (opened.kind !== 'success') {
+    if (opened.kind === 'error') {
       maybeArchiveUnused(childId)
-      return opened
+      return { kind: 'error', text: opened.text }
+    }
+    if (opened.kind === 'cancelled') {
+      maybeArchiveUnused(childId)
+      return { kind: 'cancelled' }
+    }
+    if (opened.kind === 'deduped-in-flight') {
+      return { kind: 'info', text: 'A side conversation is already opening.' }
     }
     if (attachWarning !== undefined && attachWarning !== '') {
       deps.notify(`Side conversation opened, but its workspace could not be attached: ${attachWarning}. You can still continue chatting.`, 'error')
     }
     if (prompt !== undefined && prompt.trim() !== '') {
-      return submitFirstPrompt(prompt)
+      return opened.kind === 'opened-pane'
+        ? submitFirstPromptToRemoteSide(childId, prompt)
+        : submitFirstPrompt(prompt)
     }
     return { kind: 'success' }
   }
@@ -725,7 +847,11 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
   const openExistingSide = async (
     parentSessionId: string,
     sideSessionId: string,
+    options?: { readonly forceFullscreen?: boolean },
   ): Promise<SideOperationResult> => {
+    if (deps.lockedCompanion !== undefined) {
+      return { kind: 'error', text: 'Side conversations are locked to this companion pane. Use /side quote or /back.' }
+    }
     if (disposed || deps.isCleanedUp()) return { kind: 'error', text: 'The surface is shutting down.' }
     if (deps.sidechat.available() !== true) return { kind: 'error', text: SIDE_PLUGIN_INSTALL_MESSAGE }
     if (active !== undefined) return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
@@ -743,10 +869,68 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     }
     const op = beginOpen()
     if (op === undefined) return { kind: 'cancelled' }
-    return openSideView(parentSessionId, sideSessionId, parentScope, op)
+    const opened = await openSideView(parentSessionId, sideSessionId, parentScope, op, options)
+    if (opened.kind === 'error') return { kind: 'error', text: opened.text }
+    if (opened.kind === 'cancelled') return { kind: 'cancelled' }
+    if (opened.kind === 'deduped-in-flight') return { kind: 'info', text: 'A side conversation is already opening.' }
+    return { kind: 'success' }
+  }
+
+  const openLockedCompanion = async (
+    parentSessionId: string,
+    sideSessionId: string,
+  ): Promise<SideOperationResult> => {
+    const locked = deps.lockedCompanion
+    if (locked === undefined) {
+      return { kind: 'error', text: 'This surface is not a locked companion side conversation.' }
+    }
+    if (locked.parentSessionId !== parentSessionId || locked.sideSessionId !== sideSessionId) {
+      return { kind: 'error', text: 'The side conversation does not match this companion pane.' }
+    }
+    if (disposed || deps.isCleanedUp()) return { kind: 'error', text: 'The surface is shutting down.' }
+    if (deps.signal.aborted) return { kind: 'cancelled' }
+    if (active !== undefined) return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
+    if (deps.sidechat.available() !== true) return { kind: 'error', text: SIDE_PLUGIN_INSTALL_MESSAGE }
+    let view: SideView<Event> | undefined
+    try {
+      view = await deps.sideView.open({
+        parentSessionId,
+        sideSessionId,
+        signal: deps.signal,
+      })
+    } catch (error) {
+      if (deps.signal.aborted || deps.isCleanedUp()) return { kind: 'cancelled' }
+      return { kind: 'error', text: `${SIDE_VIEW_LOAD_MESSAGE} ${safeErrorMessage(error)}` }
+    }
+    if (view === undefined) {
+      return deps.signal.aborted || deps.isCleanedUp()
+        ? { kind: 'cancelled' }
+        : { kind: 'error', text: SIDE_VIEW_LOAD_MESSAGE }
+    }
+    let released = false
+    const releaseCancelled = (): void => {
+      if (released) return
+      released = true
+      view!.release()
+    }
+    if (deps.signal.aborted || deps.isCleanedUp()) {
+      releaseCancelled()
+      return { kind: 'cancelled' }
+    }
+    if (active !== undefined) {
+      releaseCancelled()
+      return { kind: 'error', text: ALREADY_IN_SIDE_MESSAGE }
+    }
+    const parentScope = { sessionId: parentSessionId } as SessionScope
+    const mounted = mountSide(view, parentSessionId, parentScope)
+    if (mounted.kind === 'success') lockedCompanionMounted = true
+    return mounted
   }
 
   const toggle = async (): Promise<SideOperationResult> => {
+    if (deps.lockedCompanion !== undefined) {
+      return { kind: 'error', text: 'Side conversations are locked to this companion pane. Use /side quote or /back.' }
+    }
     if (disposed || deps.isCleanedUp()) return { kind: 'error', text: 'The surface is shutting down.' }
     if (active !== undefined) {
       exitToMain({ restoreMainDraft: true })
@@ -808,7 +992,8 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     deps.restoreMainTranscriptAnchor()
     deps.surface.refreshPendingInput()
     emitSubjectChange()
-    maybeArchiveUnused(leaving.ref.sideSessionId)
+    if (deps.lockedCompanion === undefined) maybeArchiveUnused(leaving.ref.sideSessionId)
+    else deps.lockedCompanion.onRequestExit()
     return true
   }
 
@@ -871,6 +1056,41 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     const parentCurrent = deps.parent.exists(parentId)
       && deps.workspaceArchive.archiveState(parentId) === 'current'
     if (parentCurrent) {
+      if (deps.lockedCompanion !== undefined) {
+        const fallbackCopy = async (): Promise<SideOperationResult> => {
+          const copied = await deps.copyToClipboard(cleaned)
+          if (!copied) {
+            return {
+              kind: 'error',
+              text: 'The main conversation is unavailable, and copying the side reply to the clipboard failed.',
+            }
+          }
+          return {
+            kind: 'info',
+            text: 'Main conversation unavailable — copied quote to clipboard.',
+          }
+        }
+        if (new TextEncoder().encode(quoted).byteLength > PI_TUI_COMPANION_DRAFT_MAX_TEXT_BYTES) {
+          return await fallbackCopy()
+        }
+        if (deps.companionDraft === undefined) return await fallbackCopy()
+        let relayed: Awaited<ReturnType<RemoteCompanionDraftCapability['insertQuote']>>
+        try {
+          relayed = await deps.companionDraft.insertQuote({
+            requestId: randomUUID(),
+            targetSessionId: parentId,
+            sourceSessionId: current.ref.sideSessionId,
+            text: quoted,
+          }, deps.signal)
+        } catch (error) {
+          deps.diag.debug('companion quote relay failed', { error: safeErrorMessage(error) })
+          return await fallbackCopy()
+        }
+        if (relayed.ok && relayed.value.outcome === 'inserted') {
+          return { kind: 'success', text: 'Quoted into main conversation.' }
+        }
+        return await fallbackCopy()
+      }
       deps.surface.app.appendToMainDraft(quoted)
       exitToMain({ restoreMainDraft: true })
       return { kind: 'success', text: 'Quoted the side reply into the main draft.' }
@@ -894,7 +1114,12 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     const parentCurrent = deps.parent.exists(parentId)
       && deps.workspaceArchive.archiveState(parentId) === 'current'
     exitToMain({ restoreMainDraft: parentCurrent })
-    deps.notify('The side conversation was archived — returned to the main conversation.', 'info')
+    deps.notify(
+      deps.lockedCompanion === undefined
+        ? 'The side conversation was archived — returned to the main conversation.'
+        : 'The side conversation was archived — closing pane.',
+      'info',
+    )
   }
 
   const refreshSideState = (): void => {
@@ -967,6 +1192,58 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       if (timedOut) deps.diag.warn('side exit cleanup timed out', { count: candidates.length })
     })()
     return cleanupPromise
+  }
+
+  const cleanupLockedCompanionOnExit = (): Promise<void> => {
+    if (lockedCleanupPromise !== undefined) return lockedCleanupPromise
+    lockedCleanupPromise = (async () => {
+      if (!lockedCompanionMounted) return
+      const locked = deps.lockedCompanion
+      if (locked === undefined) return
+      const sideSessionId = locked.sideSessionId
+      if (deps.sidechat.available() !== true) return
+      if (indeterminateSubmitSideIds.has(sideSessionId)) return
+      if (deps.workspaceArchive.archiveState(sideSessionId) !== 'current') return
+      const row = deps.sideView.sessionRow(sideSessionId)
+      if (row?.running === true) return
+      const controller = new AbortController()
+      let timedOut = false
+      let resolveTimeout!: () => void
+      const timeout = new Promise<void>((resolve) => { resolveTimeout = resolve })
+      const timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        resolveTimeout()
+      }, LOCKED_COMPANION_ARCHIVE_TIMEOUT_MS)
+      timer.unref?.()
+      const work = (async () => {
+        try {
+          const outcome = await deps.sidechat.archiveUnused(sideSessionId, { signal: controller.signal })
+          if (outcome.kind === 'archived') {
+            indeterminateSubmitSideIds.delete(sideSessionId)
+            removeActiveByChild(sideSessionId)
+            return
+          }
+          if (outcome.kind === 'kept' || outcome.kind === 'cancelled' || outcome.kind === 'unavailable') return
+          deps.diag.warn('locked companion exit archiveUnused did not archive', {
+            side: sideSessionId,
+            outcome: outcome.kind,
+          })
+        } catch (error) {
+          deps.diag.warn('locked companion exit archiveUnused request failed', {
+            side: sideSessionId,
+            error: safeErrorMessage(error),
+          })
+        }
+      })()
+      try {
+        await Promise.race([work, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+      if (timedOut) deps.diag.warn('locked companion exit cleanup timed out', { side: sideSessionId })
+    })()
+    return lockedCleanupPromise
   }
 
   const dispose = (): void => {
@@ -1136,6 +1413,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     },
     openNewSide,
     openExistingSide,
+    openLockedCompanion,
     toggle,
     exitToMain,
     quoteSideToMain,
@@ -1146,6 +1424,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     },
     teardownForSessionSwap,
     cleanupCreatedSidesOnExit,
+    cleanupLockedCompanionOnExit,
     dispose,
   }
   return controller

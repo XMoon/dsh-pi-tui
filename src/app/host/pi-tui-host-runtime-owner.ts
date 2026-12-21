@@ -75,6 +75,7 @@ import {
   type PromptPresenceAgentLike,
   type PromptPresenceSessionLike,
 } from './features/prompt-presence.ts'
+import { PiTuiCompanionDraftHostService } from './features/companion-draft.ts'
 import {
   PiTuiSessionAllocationHostService,
   type SessionAllocationControllerLike,
@@ -91,6 +92,7 @@ import {
 import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../runtime/remote/pi-tui-default-model-contract.ts'
 import { PI_TUI_PROMPT_PRESENCE_NAMESPACE } from '../../runtime/remote/pi-tui-prompt-presence-contract.ts'
+import { PI_TUI_COMPANION_DRAFT_NAMESPACE } from '../../runtime/remote/pi-tui-companion-draft-contract.ts'
 import { PI_TUI_SESSION_ALLOCATION_NAMESPACE } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-history-search-contract.ts'
 import {
@@ -335,6 +337,18 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(promptPresenceFiber)
     await promptPresenceFiber
+    // The Owner-only, non-persistent companion draft relay: it fans a Side
+    // quote to one live main Client and waits for that Client's explicit
+    // response, using live presence only as a routing hint.
+    const companionDraftFiber = ctx.inject(PiTuiCompanionDraftHostService.inject, pluginCtx => {
+      new PiTuiCompanionDraftHostService(pluginCtx, {
+        promptPresence: () => ctx.reflect.get(PI_TUI_PROMPT_PRESENCE_NAMESPACE) as
+          | { peersViewingSession(sessionId: string): readonly string[] }
+          | undefined,
+      })
+    })
+    fibers.push(companionDraftFiber)
+    await companionDraftFiber
     // RBS daemon blank allocation: the ONE Host-owned atomic allocation
     // service. It delegates the official `SessionController.create` unchanged
     // and stores only per-process claim facts; the official controller is
@@ -405,6 +419,7 @@ export async function apply(ctx: Context): Promise<void> {
     assertPrivateBinding(ctx, PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_PROMPT_PRESENCE_NAMESPACE, PI_TUI_PROMPT_PRESENCE_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_COMPANION_DRAFT_NAMESPACE, PI_TUI_COMPANION_DRAFT_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_SESSION_ALLOCATION_NAMESPACE, PI_TUI_SESSION_ALLOCATION_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_HISTORY_SEARCH_NAMESPACE, PI_TUI_HISTORY_SEARCH_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE)

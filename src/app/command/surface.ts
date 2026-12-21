@@ -36,7 +36,16 @@ import type { SkillCatalogCapability } from '../../runtime/catalog-port.ts'
 import { SessionScopeSupersededError, type LiveSessionScope, type SessionScope, type SessionScopeAuthority } from '../session/scope.ts'
 import type { SessionRuntime as ApplicationSessionRuntime } from '../session/runtime.ts'
 import { CatalogRefreshCoordinator, CoalescingRefreshGate, type CatalogRefreshOutcome, type CatalogRefreshRequest, type CatalogRefreshSource } from './catalog-refresh.ts'
-import { createCompanionModelPicker, registerTuiCommands, type ClientReloadCommandResult, type HostCommandClaim, type InitialCommandCatalog, type SubmitDelivery, type TuiCommandRunner } from '../../commands.ts'
+import {
+  createCompanionModelPicker,
+  createCompanionSideCommands,
+  registerTuiCommands,
+  type ClientReloadCommandResult,
+  type HostCommandClaim,
+  type InitialCommandCatalog,
+  type SubmitDelivery,
+  type TuiCommandRunner,
+} from '../../commands.ts'
 import type { ClientCommandRegistry } from './client-command-registry.ts'
 import type { SubmissionComposerPort } from '../submission/composer-port.ts'
 import type { RemoteCommandSourceFace } from '../application-runtime.ts'
@@ -488,6 +497,8 @@ export interface CommandSurface<Selection extends ModelSelectionValue, ExactAgen
   register(initial?: InitialCommandCatalog): void
   /** Register only the child `/model` picker for a locked companion viewer. */
   registerCompanionModel(): void
+  /** Register the narrow locked Side companion command surface. */
+  registerCompanionSide(): void
   /** Refresh the live owner's scoped catalog through the coordinator. */
   refreshLiveCatalog(agent: ExactAgent): Promise<void>
   /** Refresh the live owner's catalog by SESSION id (the Remote branch:
@@ -1362,6 +1373,23 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     modelEntryRegistered = true
   }
 
+  const registerCompanionSide = (): void => {
+    if (modelEntryRegistered || commandsRegistered) return
+    const app = deps.app()
+    if (app === undefined) return
+    const sideCommands = createCompanionSideCommands({
+      runner: runner(),
+      app,
+      notifyOutcome: (text, kind) => deps.notify(text, kind),
+      ...(deps.modelPresentation === undefined ? {} : { modelPresentation: deps.modelPresentation() }),
+      ...(deps.presetPresentation === undefined ? {} : { presetPresentation: deps.presetPresentation() }),
+    })
+    modelPickerOpener = entry => sideCommands.openModel(entry)
+    modelQuickOpener = () => sideCommands.openModelQuick()
+    modelEntryRegistered = true
+    commandsRegistered = true
+  }
+
 
   /**
    * Build + store the TuiCommandRunner facade. Late-built on purpose: the
@@ -1434,7 +1462,9 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get sessionArchiveAction() { return deps.sessionArchiveAction?.() },
       diag: deps.diag,
       get currentSessionId() {
-        return deps.ownership.currentSessionId() ?? deps.viewedSubagent?.()?.childSessionId
+        return deps.ownership.currentSessionId()
+          ?? deps.activeSide?.()?.sideSessionId
+          ?? deps.viewedSubagent?.()?.childSessionId
       },
       // The A3-5 semantic command runtime (scope/currentness, scoped catalog,
       // skill execution, stats/read, catalog refresh, prompt admission and the
@@ -1817,6 +1847,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     attachRuntime,
     register: registerCommands,
     registerCompanionModel,
+    registerCompanionSide,
     refreshLiveCatalog,
     refreshLiveCatalogById,
     wasAdvertisedClaim: (name) => wasAdvertisedClaim?.(name) === true,

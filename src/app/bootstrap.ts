@@ -101,6 +101,7 @@ import type {
   ProfileDaemonAdminPort,
 } from '../app/application-runtime.ts'
 import { createPromptPresenceClient } from './remote/prompt-presence-client.ts'
+import { startCompanionDraftWatcher } from './remote/companion-draft-client.ts'
 import type { ModelSelectionDto } from '../runtime/catalog-port.ts'
 import { SupersededReadError } from '../runtime/read-error.ts'
 import { WorkspaceArchiveObservation } from './session/workspace-archive-observation.ts'
@@ -389,12 +390,18 @@ export function applyRunnerWithRuntime(
       throw new Error('tui-runner: the split Client runner requires the selected Remote application runtime')
     }
     const companionSubagent = startupSettlement?.companionSubagent
-    const companionMode = companionSubagent !== undefined
-    const companionAccess = companionSubagent === undefined
-      ? undefined
-      : companionSubagent.depth === 1 && companionSubagent.mode === 'continuable'
+    const companionSide = startupSettlement?.companionSide
+    if (companionSubagent !== undefined && companionSide !== undefined) {
+      throw new Error('tui-runner: a surface cannot be both a subagent companion and a side companion')
+    }
+    const companionMode = companionSubagent !== undefined || companionSide !== undefined
+    const companionAccess = companionSubagent !== undefined
+      ? companionSubagent.depth === 1 && companionSubagent.mode === 'continuable'
         ? 'interactive-direct-child' as const
         : 'readonly' as const
+      : companionSide !== undefined
+        ? 'side' as const
+        : undefined
     // The transition gate / operation barrier are declared BEFORE the
     // first Agent can exist so the retirement coordinator below (and the
     // fatal catch through retireOwnedSessionRef) is installed before any
@@ -3341,7 +3348,9 @@ export function applyRunnerWithRuntime(
       disposeModelDirectory: () => disposeModelDirectory?.(),
       disposeViewer: () => viewerRef?.dispose(),
       disposeSideSurface: () => sideSurfaceRef?.dispose(),
-      cleanupBeforeRetirement: () => sideSurfaceRef?.cleanupCreatedSidesOnExit() ?? Promise.resolve(),
+      cleanupBeforeRetirement: () => companionSide !== undefined
+        ? sideSurfaceRef?.cleanupLockedCompanionOnExit() ?? Promise.resolve()
+        : sideSurfaceRef?.cleanupCreatedSidesOnExit() ?? Promise.resolve(),
       clearDraftImages: () => draftImages.clear(),
       clearDraftFiles: () => draftFiles.clear(),
       disposeCommandCatalog: () => command.disposeCatalog(),
@@ -3546,12 +3555,15 @@ export function applyRunnerWithRuntime(
     })
     viewerRef = viewer
     if (companionMode) {
-      companionCommittedSessionId = companionAccess === 'interactive-direct-child'
-        ? () => viewer.read()?.id
-        : () => undefined
+      companionCommittedSessionId = companionSide !== undefined
+        ? () => sideSurfaceRef?.activeSideSessionId()
+        : companionAccess === 'interactive-direct-child'
+          ? () => viewer.read()?.id
+          : () => undefined
     }
-    // A locked companion viewer owns no main or side conversation surface.
-    if (!companionMode) {
+    // A locked companion viewer owns no main or side conversation surface;
+    // the Side companion creates the locked Side controller here.
+    if (companionSubagent === undefined) {
     sideSurfaceRef = createSideSurfaceController<SessionEvent>({
       surface,
       diag,
@@ -3582,6 +3594,16 @@ export function applyRunnerWithRuntime(
       },
       refreshStatus: () => status.refresh(),
       restoreMainTranscriptAnchor: () => presentation.restoreMainTranscriptAnchor(),
+      companionRouter,
+      currentTheme: () => (app?.currentTheme() === 'light' ? 'light' : 'dark'),
+      ...(companionSide === undefined ? {} : {
+        lockedCompanion: {
+          parentSessionId: companionSide.parentSessionId,
+          sideSessionId: companionSide.sideSessionId,
+          onRequestExit: () => { requestExit() },
+        },
+        ...(override.companionDraft === undefined ? {} : { companionDraft: override.companionDraft }),
+      }),
       ...(interactionDelivery === undefined ? {} : {
         forwardedAnswerEligibility: () => interactionDelivery.currentEligibleRequests(),
         subscribeForwardedAnswerEligibility: (listener: () => void) => interactionDelivery.subscribeEligibility(listener),
@@ -4005,10 +4027,19 @@ export function applyRunnerWithRuntime(
       && interactionDelivery !== undefined
       ? interactionDelivery.bindCommittedSession(
           () => companionMode
-            ? (companionAccess === 'interactive-direct-child' ? viewer.read()?.id : undefined)
+            ? (companionAccess === 'interactive-direct-child'
+                ? viewer.read()?.id
+                : companionAccess === 'side'
+                  ? sideSurfaceRef?.activeSideSessionId()
+                  : undefined)
             : sideSurfaceRef?.activeSideSessionId() ?? ownership.currentSessionId(),
           listener => {
-            if (companionMode) return viewer.subscribeSubjectChange(listener)
+            if (companionMode) {
+              if (companionAccess === 'side') {
+                return sideSurfaceRef?.subscribeSubjectChange(listener) ?? (() => {})
+              }
+              return viewer.subscribeSubjectChange(listener)
+            }
             const unsubscribeScope = ownership.subscribeScopeInvalidation(listener)
             const unsubscribeSide = sideSurfaceRef?.subscribeSubjectChange(listener)
             return () => {
@@ -4320,9 +4351,10 @@ export function applyRunnerWithRuntime(
       // theme) are applied by their owner at this SAME startup position. They
       // are PiTui chrome; Tern owns the equivalent presentation natively.
       settings.applyBootDisplay()
-      if (companionSubagent?.theme === 'dark' || companionSubagent?.theme === 'light') {
+      const companionTheme = companionSubagent?.theme ?? companionSide?.theme
+      if (companionTheme === 'dark' || companionTheme === 'light') {
         app.trackTerminalTheme(false)
-        app.applyTheme(companionSubagent.theme, { value: companionSubagent.theme })
+        app.applyTheme(companionTheme, { value: companionTheme })
       }
       settings.applyFooterSettings()
     }
@@ -4335,7 +4367,7 @@ export function applyRunnerWithRuntime(
         || viewer.read()?.id === session.id
         || sideSurfaceRef?.isAttachedSession(session.id) === true,
       currentSessionId: () => ownership.currentSessionId(),
-      hasLiveAgent: () => ownership.currentSessionId() !== undefined,
+      hasLiveAgent: () => ownership.currentSessionId() !== undefined || sideSurfaceRef?.activeSideSessionId() !== undefined,
       completionOwnerId: () => undefined,
       observeMainEvent: (_sessionId, event) => {
         let settledViewChildId: string | undefined
@@ -4694,6 +4726,8 @@ export function applyRunnerWithRuntime(
       })
     } else if (companionAccess === 'interactive-direct-child') {
       command.registerCompanionModel()
+    } else if (companionAccess === 'side') {
+      command.registerCompanionSide()
     }
     // PR-C (TSP-7): the `/model` UI entry is armed the moment its registration
     // settled and BEFORE `bindRendererInput()` (the end of this startup) can
@@ -4875,6 +4909,22 @@ export function applyRunnerWithRuntime(
       })
     }
     surface.bindRendererInput()
+    if (!companionMode && rendererMount === undefined && override.companionDraft !== undefined) {
+      const disposeCompanionDraftWatcher = startCompanionDraftWatcher({
+        capability: override.companionDraft,
+        generation: {
+          getSnapshot: () => remoteSources.commandSource.connectionGeneration() as
+            | import('../runtime/remote/session-reader-remote.ts').RemoteConnectionGeneration
+            | undefined,
+          subscribe: listener => remoteSources.commandSource.subscribeConnectionGeneration(listener),
+        },
+        currentSessionId: () => ownership.currentSessionId(),
+        insertIntoLiveMainDraft: text => surface.app.insertIntoLiveMainDraft(text),
+        diag,
+        signal: lifecycleController.signal,
+      })
+      lifecycleController.signal.addEventListener('abort', disposeCompanionDraftWatcher, { once: true })
+    }
     surface.attachInteraction(backend.interaction, {
       lookupCallArgs: (callId) => presentation.toolArgs(callId),
       dangerCommand,
@@ -4891,6 +4941,26 @@ export function applyRunnerWithRuntime(
       if (cleanedUp || lifecycleController.signal.aborted) return
       if (viewer.read()?.id !== companionSubagent.childSessionId) {
         throw new Error(`tui-runner: companion subagent session ${companionSubagent.childSessionId} was not opened`)
+      }
+      startupSettlement?.surfaceReady()
+    }
+    if (companionSide !== undefined) {
+      if (sideSurfaceRef === undefined) {
+        throw new Error('tui-runner: the locked side surface is unavailable')
+      }
+      const opened = await sideSurfaceRef.openLockedCompanion(
+        companionSide.parentSessionId,
+        companionSide.sideSessionId,
+      )
+      if (cleanedUp || lifecycleController.signal.aborted) return
+      if (opened.kind === 'error') {
+        throw new Error(opened.text ?? 'The side conversation could not be opened.')
+      }
+      if (opened.kind !== 'success') {
+        throw new Error('The side conversation could not be opened.')
+      }
+      if (sideSurfaceRef.activeSideSessionId() !== companionSide.sideSessionId) {
+        throw new Error(`tui-runner: companion side session ${companionSide.sideSessionId} was not opened`)
       }
       startupSettlement?.surfaceReady()
     }

@@ -68,7 +68,8 @@ test('bootstrap constructs the companion controller synchronously only from comp
   assert.ok(createAt > guardAt, 'bootstrap constructs the companion controller inside that guard')
   assert.equal(/\bawait\b/u.test(source.slice(guardAt, createAt)), false, 'controller construction is synchronous')
   assert.match(source, /const companionRouter = createGatedCompanionRouter\(\(\) => companionController, \(\) => tspRendererActive\)/u)
-  assert.equal((source.match(/^\s*companionRouter,$/gmu) ?? []).length, 1, 'surface receives the gated router')
+  assert.equal((source.match(/^\s*companionRouter,$/gmu) ?? []).length, 2,
+    'the surface and the locked Side controller receive the gated router')
   const commandAt = source.indexOf('createCommandSurface<ModelSelection, SessionId, Agent>({')
   assert.ok(commandAt >= 0)
   const commandBlock = source.slice(commandAt, commandAt + 600)

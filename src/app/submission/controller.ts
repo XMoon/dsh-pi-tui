@@ -1282,7 +1282,16 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           return
         }
         if (deps.isCleanedUp()) return
-        const agent = deps.liveAgent()
+        const sideAgent = side === undefined
+          ? undefined
+          : {
+              session: { id: side.sideSessionId, header: { cwd: undefined } },
+              status: deps.sideSurface?.read()?.activity === 'running' ? 'running' : 'idle',
+              options: {},
+            } as unknown as ExactAgent
+        // A Side submission is owned by its explicit side reference, not by
+        // a main live Session (a locked companion has no main Session at all).
+        const agent = sideAgent ?? deps.liveAgent()
         if (agent === undefined) {
           // Nothing can be written (degraded resolve after a successful
           // creation): the wait ends here with NO write — the pending
@@ -1350,13 +1359,6 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
             : 'the session changed while sending — the draft was cleared by the switch', 'error')
         return
       }
-      const sideAgent = side === undefined
-        ? undefined
-        : {
-            session: { id: side.sideSessionId, header: { cwd: undefined } },
-            status: deps.sideSurface?.read()?.activity === 'running' ? 'running' : 'idle',
-            options: {},
-          } as unknown as ExactAgent
       // From here on the CAPTURED agent is used — never the mutable
       // agentNow(): writing through a re-read closure variable could
       // target a session the identity check did not see (a switch

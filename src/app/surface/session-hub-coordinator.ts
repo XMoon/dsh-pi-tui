@@ -59,7 +59,11 @@ export interface SessionHubSideSurface {
   activeSideRef(): { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number } | undefined
   read(): { readonly parentTitle?: string } | undefined
   exitToMain(options?: { readonly restoreMainDraft?: boolean }): boolean
-  openExistingSide(parentSessionId: string, sideSessionId: string): Promise<SessionHubSideOperationResult>
+  openExistingSide(
+    parentSessionId: string,
+    sideSessionId: string,
+    options?: { readonly forceFullscreen?: boolean },
+  ): Promise<SessionHubSideOperationResult>
   openNewSide(): Promise<SessionHubSideOperationResult>
 }
 
@@ -87,6 +91,7 @@ export interface SessionHubCoordinatorDeps {
   readonly openTasksBrowser: () => void
   readonly sideToggleKeyHint: () => string | undefined
   readonly display: () => SessionHubDisplaySeam
+  readonly canSplitSide?: () => boolean
   readonly terminal?: TerminalPort
   readonly canSplitRight?: () => boolean
   readonly attachTerminal?: (
@@ -713,7 +718,8 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
         }
         schedulePreview(lease)
       },
-      onSideOpen: (sessionId) => handleSideOpen(lease, sessionId),
+      onSideOpen: (sessionId, options) => handleSideOpen(lease, sessionId, options),
+      ...(deps.canSplitSide === undefined ? {} : { canSplitSide: () => deps.canSplitSide?.() === true }),
       onSideNew: () => handleSideNew(lease),
       onSideRenameStart: (sessionId) => handleSideRenameStart(lease, sessionId),
       onSideRenameCommit: (sessionId, title) => handleSideRenameCommit(lease, sessionId, title),
@@ -876,7 +882,11 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     else if (result.kind === 'info' && result.text !== undefined) deps.notify(result.text, 'info')
   }
 
-  const handleSideOpen = (lease: HubLease, sessionId: string): void => {
+  const handleSideOpen = (
+    lease: HubLease,
+    sessionId: string,
+    options?: { readonly forceFullscreen?: boolean },
+  ): void => {
     if (!isLeaseCurrent(lease) || !parentCurrent(lease)) return
     const surface = deps.sideSurface()
     const activeSide = surface?.activeSideRef()
@@ -901,7 +911,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
       if (currentSurface === undefined) {
         return Promise.resolve({ kind: 'error' as const, text: 'Side conversations are unavailable.' })
       }
-      return currentSurface.openExistingSide(parentSessionId, sessionId)
+      return currentSurface.openExistingSide(parentSessionId, sessionId, options)
     }, {
       diag: deps.diag,
       sessionId: () => parentSessionId,

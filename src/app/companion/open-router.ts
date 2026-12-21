@@ -28,7 +28,13 @@ export type CompanionTargetPayload =
       readonly activity?: 'running' | 'inactive'
       readonly theme?: 'dark' | 'light'
     }
-  | { readonly kind: 'side'; readonly parentSessionId: string; readonly sideSessionId: string }
+  | {
+      readonly kind: 'side'
+      readonly parentSessionId: string
+      readonly sideSessionId: string
+      readonly title?: string
+      readonly theme?: 'dark' | 'light'
+    }
 
 export interface CompanionTargetSpec {
   /** Stable key used for in-flight deduplication and idempotent focus. */
@@ -50,7 +56,10 @@ export type CompanionOpenResult =
 
 export interface CompanionOpenRouter {
   canSplitRight(): boolean
-  open(spec: CompanionTargetSpec, options?: { readonly forceFullscreen?: boolean }): Promise<CompanionOpenResult>
+  open(
+    spec: CompanionTargetSpec,
+    options?: { readonly forceFullscreen?: boolean; readonly signal?: AbortSignal },
+  ): Promise<CompanionOpenResult>
 }
 
 export function createFullscreenOnlyCompanionRouter(): CompanionOpenRouter {

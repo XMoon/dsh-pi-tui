@@ -69,6 +69,64 @@ export interface RemotePromptPresenceCapability {
   >
 }
 
+/** One insertQuote request from the private companion-draft relay. */
+export interface RemoteCompanionDraftRequest {
+  readonly requestId: string
+  readonly targetSessionId: string
+  readonly sourceSessionId: string
+  readonly text: string
+}
+
+/** One delivery from the private companion-draft relay. */
+export interface RemoteCompanionDraftDelivery extends RemoteCompanionDraftRequest {
+  /** Host epoch-ms expiry of the shared 2000ms relay deadline. */
+  readonly expiresAt: number
+}
+
+/** The main Client's closed acknowledgement vocabulary. */
+export type RemoteCompanionDraftAckOutcome =
+  | 'inserted'
+  | 'refused-not-viewing'
+  | 'refused-busy'
+
+/** The closed `insertQuote` result vocabulary. */
+export type RemoteCompanionDraftInsertOutcome =
+  | RemoteCompanionDraftAckOutcome
+  | 'no-watcher'
+  | 'timeout'
+  | 'invalid'
+
+/** The private watch stream handle the Client consumes. */
+export interface RemoteCompanionDraftWatchHandle extends AsyncIterable<RemoteCompanionDraftDelivery> {
+  next(): Promise<IteratorResult<RemoteCompanionDraftDelivery>>
+  dispose(): void
+}
+
+/**
+ * The structural private `piTuiCompanionDraft` Client capability. The main
+ * Client watches and acknowledges; a companion Side Client only calls
+ * `insertQuote`. The Host stores no draft and the main Client remains the
+ * sole Composer draft authority.
+ */
+export interface RemoteCompanionDraftCapability {
+  watch(signal?: AbortSignal): RemoteCompanionDraftWatchHandle
+  ack(
+    requestId: string,
+    outcome: RemoteCompanionDraftAckOutcome,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: void }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  insertQuote(
+    request: RemoteCompanionDraftRequest,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: { readonly outcome: RemoteCompanionDraftInsertOutcome } }
+    | { readonly ok: false; readonly error: unknown }
+  >
+}
+
 /**
  * The one selected application runtime core: the common inputs the bootstrap
  * binds into the session runtime (`owners`/`retirement`/`lifecycle` via
@@ -427,6 +485,8 @@ export interface RemoteApplicationOverride {
   /** Split-Client only: the mounted private session-view presence capability
    *  (M6 PR-C C3). Direct leaves it absent — the local fold needs no wire ACK. */
   readonly promptPresence?: RemotePromptPresenceCapability
+  /** Split-Client only: the mounted private companion draft relay capability. */
+  readonly companionDraft?: RemoteCompanionDraftCapability
   /**
    * Split-Client only (M6 UX PR2): the ONE process-local daemon administration
    * capability the real Client entry built from its officially verified Profile
@@ -586,6 +646,8 @@ export interface RunnerStartupSettlement {
    * ordinary main Client and every other companion tier.
    */
   readonly companionSubagent?: Extract<CompanionLaunchTarget, { readonly kind: 'subagent' }>
+  /** Companion Side only: the locked side-draft target. */
+  readonly companionSide?: Extract<CompanionLaunchTarget, { readonly kind: 'side' }>
 }
 
 /** The neutral Session-scoped facts face. */

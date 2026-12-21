@@ -46,6 +46,13 @@ export type CompanionLaunchTarget =
       readonly activity?: 'running' | 'inactive'
       readonly theme?: 'dark' | 'light'
     }
+  | {
+      readonly kind: 'side'
+      readonly parentSessionId: string
+      readonly sideSessionId: string
+      readonly title?: string
+      readonly theme?: 'dark' | 'light'
+    }
 
 export interface CompanionLaunchPayloadV1 {
   readonly v: 1
@@ -170,6 +177,29 @@ function validateTarget(value: unknown): CompanionLaunchTarget {
       depth: value.depth,
       ...(label === undefined ? {} : { label }),
       ...(activity === undefined ? {} : { activity }),
+      ...(theme === undefined ? {} : { theme }),
+    }
+  }
+  if (value.kind === 'side') {
+    assertExactKeys(value, ['kind', 'parentSessionId', 'sideSessionId'], ['title', 'theme'], 'target')
+    const parentSessionId = requireStringField(value.parentSessionId, 'target.parentSessionId')
+    const sideSessionId = requireStringField(value.sideSessionId, 'target.sideSessionId')
+    let title: string | undefined
+    if (Object.hasOwn(value, 'title')) {
+      title = requireStringField(value.title, 'target.title')
+    }
+    let theme: 'dark' | 'light' | undefined
+    if (Object.hasOwn(value, 'theme')) {
+      if (value.theme !== 'dark' && value.theme !== 'light') {
+        throw new Error('companion launch payload: target.theme must be "dark" or "light"')
+      }
+      theme = value.theme
+    }
+    return {
+      kind: 'side',
+      parentSessionId,
+      sideSessionId,
+      ...(title === undefined ? {} : { title }),
       ...(theme === undefined ? {} : { theme }),
     }
   }
@@ -301,8 +331,8 @@ export function filterCompanionNodeExecArgv(execArgv: readonly string[]): string
 }
 
 /**
- * Build the companion Client argv for a splittable target. `side` targets and
- * payloads beyond the frozen ceiling return `undefined` so the controller takes
+ * Build the companion Client argv for a splittable target. Unsupported targets
+ * and payloads beyond the frozen ceiling return `undefined` so the controller takes
  * its fullscreen fallback.
  */
 export function buildCompanionClientArgv(
@@ -310,10 +340,17 @@ export function buildCompanionClientArgv(
   spec: CompanionTargetSpec,
 ): readonly string[] | undefined {
   const target = spec.payload
-  if (target.kind !== 'terminal' && target.kind !== 'job' && target.kind !== 'subagent') return undefined
+  if (target.kind !== 'terminal' && target.kind !== 'job' && target.kind !== 'subagent' && target.kind !== 'side') return undefined
   try {
     const launchTarget: CompanionLaunchTarget = target.kind === 'terminal'
       ? { kind: 'terminal', sessionId: target.sessionId, terminalId: target.terminalId }
+      : target.kind === 'side' ? {
+          kind: 'side',
+          parentSessionId: target.parentSessionId,
+          sideSessionId: target.sideSessionId,
+          ...(target.title === undefined || target.title === '' ? {} : { title: target.title }),
+          ...(target.theme === undefined ? {} : { theme: target.theme }),
+        }
       : target.kind === 'job' ? {
           kind: 'job',
           sessionId: target.sessionId,

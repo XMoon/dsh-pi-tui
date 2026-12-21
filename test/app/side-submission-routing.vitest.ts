@@ -19,7 +19,7 @@ import type { UserShellPresentationPlacement } from '../../src/app/submission/us
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => { disposeStartedApps() })
 
-function harness() {
+function harness(options: { noMainAgent?: boolean } = {}) {
   const vt = new VirtualTerminal(100, 24)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
   app.start()
@@ -144,7 +144,7 @@ function harness() {
     signal: new AbortController().signal,
     isCleanedUp: () => false,
     logError: () => {},
-    liveAgent: () => mainAgent,
+    liveAgent: () => options.noMainAgent === true ? undefined : mainAgent,
     ownership: {
       generation: () => core.generation(),
       captureSubject: () => core.subject(),
@@ -295,6 +295,17 @@ test('Side normal submit and busy steer target sideSessionId through the Side wr
   assert.ok(h.sideWriterScopes.length >= 2)
   assert.deepEqual(h.mainWriterScopes, [])
   assert.deepEqual(h.mainPrepareCalls, [])
+})
+
+test('Side submit succeeds without a main live agent (locked companion)', async () => {
+  const h = harness({ noMainAgent: true })
+  h.controller.submit('hello locked side')
+  await waitFor(() => h.prompts.length === 1, 'locked companion Side submit prompt')
+  assert.equal(h.prompts[0]?.sessionId, 'side-1')
+  assert.equal(h.sidePrepareCalls[0], 'side-1:hello locked side')
+  assert.ok(h.sideWriterScopes.length >= 1 && h.sideWriterScopes.every(scope => scope === 'side-1'))
+  assert.deepEqual(h.mainPrepareCalls, [])
+  assert.deepEqual(h.mainWriterScopes, [])
 })
 
 test('Side dequeue pulls the Side queue into the Side draft and writes the Side queue only', async () => {

@@ -1124,6 +1124,76 @@ export function createCompanionModelPicker(input: {
   }
 }
 
+function registerTuiCommandWithAliases(
+  registerOne: (definition: CommandDefinition) => unknown,
+  spec: TuiCommandSpec,
+): void {
+  registerOne({
+    name: spec.name,
+    description: spec.description,
+    ...(spec.input === undefined ? {} : { input: spec.input }),
+    handler: spec.handler,
+  })
+  for (const alias of spec.aliases ?? []) {
+    const handler = spec.aliasHandlers?.[alias] ?? spec.handler
+    registerOne({
+      name: alias,
+      description: spec.aliasDescriptions?.[alias] ?? `${spec.description} (alias of /${spec.name})`,
+      ...(spec.input === undefined ? {} : { input: spec.input }),
+      handler,
+    })
+  }
+}
+
+/** Register the narrow locked Side companion command surface. */
+export function createCompanionSideCommands(input: {
+  readonly runner: TuiCommandRunner
+  readonly app: TuiApp
+  readonly notifyOutcome: (text: string, kind?: 'info' | 'error') => void
+  readonly modelPresentation?: ModelPresentation
+  readonly presetPresentation?: PresetPresentation
+}): {
+  openModel(entry: 'models' | 'effort'): Promise<CommandResult>
+  openModelQuick(): Promise<CommandResult>
+} {
+  const registerOne: RegisterOne = definition => { input.runner.clientCommands.register(definition) }
+  const registerTuiCommand: RegisterTuiCommand = spec => {
+    registerTuiCommandWithAliases(registerOne, spec)
+  }
+  const picker = createCompanionModelPicker(input)
+  const sideCommands = createSideCommands({
+    runner: input.runner,
+    registerTuiCommand,
+    lockedCompanion: true,
+    notifyOutcome: input.notifyOutcome,
+  })
+  sideCommands.registerSide()
+  sideCommands.registerBack()
+  const artifactCommands = createArtifactsCommands({
+    runner: input.runner,
+    app: input.app,
+    composer: () => input.app,
+    registerOne,
+    registerTuiCommand,
+    detach: (label, task, options = {}) => {
+      runDetached(label, task, {
+        diag: input.runner.diag,
+        sessionId: () => input.runner.currentSessionId,
+        ...(options.notify === true
+          ? { notify: (message: string) => { input.app.notify(message, 'error') }, recoverable: () => true }
+          : {}),
+      })
+    },
+    notifyOutcome: input.notifyOutcome,
+  })
+  artifactCommands.registerCopy()
+  registerExitCommand({ runner: input.runner, registerTuiCommand })
+  return {
+    openModel: entry => picker.openModel(entry),
+    openModelQuick: () => picker.openModelQuick(),
+  }
+}
+
 export function registerTuiCommands(
   runner: TuiCommandRunner,
   initial?: InitialCommandCatalog,
@@ -1799,21 +1869,7 @@ export function registerTuiCommands(
    *   handler unless `aliasHandlers` overrides one.
    */
   const registerTuiCommand: RegisterTuiCommand = (spec): void => {
-    registerOne({
-      name: spec.name,
-      description: spec.description,
-      ...(spec.input === undefined ? {} : { input: spec.input }),
-      handler: spec.handler,
-    })
-    for (const alias of spec.aliases ?? []) {
-      const handler = spec.aliasHandlers?.[alias] ?? spec.handler
-      registerOne({
-        name: alias,
-        description: spec.aliasDescriptions?.[alias] ?? `${spec.description} (alias of /${spec.name})`,
-        ...(spec.input === undefined ? {} : { input: spec.input }),
-        handler,
-      })
-    }
+    registerTuiCommandWithAliases(registerOne, spec)
   }
 
   // ── Built-in command registration order (FROZEN) ─────────────────────────
