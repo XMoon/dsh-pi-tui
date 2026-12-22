@@ -317,6 +317,32 @@ test('fullscreen and unavailable notice banners leave persisted controls editabl
   unavailable.close()
 })
 
+test('the inline probe fact is an inert non-target at both full and compact widths', async () => {
+  const wide = await mountPage({
+    probe: { hostSetting: 'auto', state: 'ready', hostId: 'tmux' },
+  })
+  assert.match(wide.frame(), /Pane Host\s+auto · detected: tmux/u)
+  await wide.clickCell(wide.cellOf('detected: tmux'))
+  assert.deepEqual(wide.commits, [], 'clicking the read-only probe fact never writes the host')
+  assert.equal(wide.doc().companionHost, 'auto')
+  await wide.clickCell(wide.cellInRow('Pane Host', 'auto'))
+  assert.deepEqual(wide.commits, [{ field: 'companion-host', value: 'tmux' }],
+    'the Pane Host value itself remains the cycle target')
+  wide.close()
+
+  const compact = await mountPage({
+    columns: 30,
+    rows: 24,
+    probe: { hostSetting: 'auto', state: 'ready', hostId: 'tmux' },
+  })
+  assert.match(compact.frame(), /auto · detected: tmux/u)
+  await compact.clickCell(compact.cellOf('detected: tmux'))
+  assert.deepEqual(compact.commits, [], 'the wrapped probe fact is still inert')
+  await compact.clickCell(compact.cellInRow('auto ·', 'auto'))
+  assert.deepEqual(compact.commits, [{ field: 'companion-host', value: 'tmux' }])
+  compact.close()
+})
+
 test('keyboard cycles open mode and host and steps the numeric fields with clamps', async () => {
   const h = await mountPage()
   await h.key('\x1b[C')
@@ -385,6 +411,12 @@ test('Enter opens an inline numeric edit that validates, commits, cancels and ow
   assert.deepEqual(h.page.paintedBarSpans(), [], 'Enable all / Disable all are not painted or admitted')
   assert.ok(h.page.paintedEscapeSpan() !== undefined)
   const before = h.commits.length
+  const hostCell = h.cellInRow('Pane Host', 'auto')
+  h.vt.sendInput(`\x1b[<0;${hostCell.col + 1};${hostCell.row + 1}M`)
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;${hostCell.col + 1};${hostCell.row + 1}m`)
+  await h.paint()
+  assert.equal(h.commits.length, before, 'pointer presses are fenced while the numeric editor owns the keys')
   await h.key('a')
   await h.key('n')
   assert.equal(h.commits.length, before, 'batch shortcuts are exclusive to the numeric editor')
@@ -871,6 +903,12 @@ test('a pure-pointer journey opens, edits, batches and backs out through the rea
 
   await h.click('Open Mode')
   assert.equal(h.doc().companionOpenMode, 'split')
+  await h.click('Min Columns')
+  assert.match(h.frame(), /Min Columns\s+120_/u)
+  assert.match(h.frame(), /Cancel \[Esc\]/u)
+  await h.click('Cancel [Esc]')
+  assert.match(h.frame(), /Enable all · Disable all · Back \[Esc\]/u)
+  assert.equal(h.doc().companionMinColumns, '120')
   await h.clickCell(h.cellInRow('Min Columns', '+'))
   assert.equal(h.doc().companionMinColumns, '130')
   await h.click('Disable all')

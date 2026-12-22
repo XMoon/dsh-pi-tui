@@ -779,11 +779,11 @@ export class CompanionPaneConfiguratorPage implements EmbeddedSpecialistPage {
     const labelPainted = selected ? color.textStrong(labelPlain) : color.text(labelPlain)
     const prefixPlain = `${markerPlain}${labelPlain} `
     const prefixPainted = `${marker}${labelPainted} `
-    let valuePlain = sanitizedPhysicalLine(value)
-    let paintedValue = this.inlineEdit !== undefined && (rowId === 'min-columns' || rowId === 'split-percent')
+    const valuePlain = sanitizedPhysicalLine(value)
+    const paintedValue = this.inlineEdit !== undefined && (rowId === 'min-columns' || rowId === 'split-percent')
       ? color.primary(valuePlain)
       : color.text(valuePlain)
-    let suffixPlain = inlineFact === undefined ? '' : ` · ${sanitizedPhysicalLine(inlineFact)}`
+    const suffixPlain = inlineFact === undefined ? '' : ` · ${sanitizedPhysicalLine(inlineFact)}`
     const preferred = `${prefixPlain}${valuePlain}${suffixPlain}`
     if (visibleWidth(preferred) > width) {
       // At widths below the 44-column floor the row splits into a label line
@@ -801,7 +801,7 @@ export class CompanionPaneConfiguratorPage implements EmbeddedSpecialistPage {
         }),
       }]
       const valueRoom = Math.max(1, width - INDENT.length)
-      const valueText = truncateToWidth(`${valuePlain}${suffixPlain}`, valueRoom, '…', false)
+      const valueText = truncateToWidth(valuePlain, valueRoom, '…', false)
       const target: LineTarget | undefined = action === undefined
         ? undefined
         : { action, startCol: INDENT.length, endCol: Math.min(width, INDENT.length + visibleWidth(valueText)) }
@@ -815,7 +815,8 @@ export class CompanionPaneConfiguratorPage implements EmbeddedSpecialistPage {
       }
       return result
     }
-    let col = visibleWidth(prefixPlain) + visibleWidth(valuePlain)
+    const valueEndCol = visibleWidth(prefixPlain) + visibleWidth(valuePlain)
+    let col = valueEndCol
     let text = `${prefixPainted}${paintedValue}`
     if (suffixPlain !== '') {
       text += color.textDim(suffixPlain)
@@ -826,7 +827,7 @@ export class CompanionPaneConfiguratorPage implements EmbeddedSpecialistPage {
       targets.push({
         action,
         startCol: 0,
-        endCol: Math.min(width, steppers === undefined ? col : col),
+        endCol: Math.min(width, valueEndCol),
       })
     }
     if (steppers !== undefined) {
