@@ -131,6 +131,7 @@ const TUI_DEFAULTS = {
   companionHost: 'auto',
   companionMinColumns: '120',
   companionSplitPercent: '45',
+  companionDisabledPanels: '',
 }
 
 function applyPath(target: Record<string, unknown>, path: readonly string[], value: unknown): void {
@@ -1494,7 +1495,7 @@ test('every terminalProgress mode round-trips through the Remote authority with 
     'restating the inherited value unsets the USER override instead of pinning it')
 })
 
-test('the four companion preferences round-trip path-scoped and unrelated writes never unset them', async () => {
+test('the five companion preferences round-trip path-scoped and unrelated writes never unset them', async () => {
   const { port, state } = createBackend(current => {
     current.namespaces.set(TUI_NS, { ns: TUI_NS, value: { ...TUI_DEFAULTS }, revision: 1 })
   })
@@ -1506,12 +1507,14 @@ test('the four companion preferences round-trip path-scoped and unrelated writes
   assert.equal(initial.companionHost, 'auto')
   assert.equal(initial.companionMinColumns, '120')
   assert.equal(initial.companionSplitPercent, '45')
+  assert.equal(initial.companionDisabledPanels, '')
 
   const updates = [
     ['companionOpenMode', 'split'],
     ['companionHost', 'zellij'],
     ['companionMinColumns', '150'],
     ['companionSplitPercent', '60'],
+    ['companionDisabledPanels', 'job,subagent'],
   ] as const
   for (const [field, value] of updates) {
     const mutatesBefore = state.mutateCalls.length
@@ -1530,6 +1533,7 @@ test('the four companion preferences round-trip path-scoped and unrelated writes
   assert.equal(after.companionHost, 'zellij')
   assert.equal(after.companionMinColumns, '150')
   assert.equal(after.companionSplitPercent, '60')
+  assert.equal(after.companionDisabledPanels, 'job,subagent')
 })
 
 test('tuiSettings is undefined until the canonical preferences namespace is present', async () => {

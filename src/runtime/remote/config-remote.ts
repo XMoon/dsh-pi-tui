@@ -934,6 +934,7 @@ const TUI_SETTINGS_DEFAULTS: {
   readonly companionHost: string
   readonly companionMinColumns: string
   readonly companionSplitPercent: string
+  readonly companionDisabledPanels: string
 } = {
   theme: 'auto',
   iconStyle: 'emoji',
@@ -955,6 +956,7 @@ const TUI_SETTINGS_DEFAULTS: {
   companionHost: 'auto',
   companionMinColumns: '120',
   companionSplitPercent: '45',
+  companionDisabledPanels: '',
 }
 
 /** Every top-level field the replace diff considers — byte-identical to the
@@ -984,6 +986,7 @@ const DIFF_FIELDS: readonly string[] = [
   'companionHost',
   'companionMinColumns',
   'companionSplitPercent',
+  'companionDisabledPanels',
   'keybindings',
 ]
 
@@ -1024,6 +1027,7 @@ function tuiSettingsDocOf(section: unknown): TuiSettingsDoc {
     companionHost: stringOr(record.companionHost, TUI_SETTINGS_DEFAULTS.companionHost),
     companionMinColumns: stringOr(record.companionMinColumns, TUI_SETTINGS_DEFAULTS.companionMinColumns),
     companionSplitPercent: stringOr(record.companionSplitPercent, TUI_SETTINGS_DEFAULTS.companionSplitPercent),
+    companionDisabledPanels: stringOr(record.companionDisabledPanels, TUI_SETTINGS_DEFAULTS.companionDisabledPanels),
     keybindings: record.keybindings,
   }
 }

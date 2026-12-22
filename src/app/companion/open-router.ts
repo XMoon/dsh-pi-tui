@@ -36,14 +36,23 @@ export type CompanionTargetPayload =
       readonly theme?: 'dark' | 'light'
     }
 
+export interface PreparedCompanionSplit {
+  readonly payload: CompanionTargetPayload
+  readonly rollback: () => Promise<void> | void
+}
+
 export interface CompanionTargetSpec {
   /** Stable key used for in-flight deduplication and idempotent focus. */
   readonly targetKey: string
+  /** Catalog panel id; required so no caller can bypass per-panel gating. */
+  readonly panelId: string
   readonly slotClass: CompanionSlotClass
   readonly title: string
   readonly cwd?: string
   /** Structured target for companion-client payloads. */
   readonly payload: CompanionTargetPayload
+  /** Optional async pre-split hook owned by the host relay. */
+  readonly prepareSplit?: (signal: AbortSignal) => Promise<PreparedCompanionSplit | undefined>
   /** Fallback used on narrow screens, handle-less hosts, forced fullscreen or split failure. */
   readonly openFullscreen: () => Promise<void>
 }
@@ -51,11 +60,12 @@ export interface CompanionTargetSpec {
 export type CompanionOpenResult =
   | { readonly kind: 'opened-pane'; readonly host: string; readonly paneId: string }
   | { readonly kind: 'focused-existing'; readonly host: string; readonly paneId: string }
-  | { readonly kind: 'opened-fullscreen'; readonly reason: 'forced' | 'mode-fullscreen' | 'narrow' | 'no-host' | 'split-failed' }
+  | { readonly kind: 'opened-fullscreen'; readonly reason: 'forced' | 'mode-fullscreen' | 'panel-disabled' | 'narrow' | 'no-host' | 'split-failed' }
   | { readonly kind: 'deduped-in-flight' }
 
 export interface CompanionOpenRouter {
-  canSplitRight(): boolean
+  canSplitRight(panelId?: string): boolean
+  evict?(targetKey: string): void
   open(
     spec: CompanionTargetSpec,
     options?: { readonly forceFullscreen?: boolean; readonly signal?: AbortSignal },
@@ -64,7 +74,8 @@ export interface CompanionOpenRouter {
 
 export function createFullscreenOnlyCompanionRouter(): CompanionOpenRouter {
   return {
-    canSplitRight: () => false,
+    canSplitRight: (_panelId?: string) => false,
+    evict: () => {},
     open: async (spec, options) => {
       await spec.openFullscreen()
       return {
@@ -88,7 +99,8 @@ export function createGatedCompanionRouter(
   blocked: () => boolean,
 ): CompanionOpenRouter {
   return {
-    canSplitRight: () => !blocked() && current()?.canSplitRight() === true,
+    canSplitRight: (panelId?: string) => !blocked() && current()?.canSplitRight(panelId) === true,
+    evict: (targetKey: string) => { current()?.evict?.(targetKey) },
     open: (spec, options) => {
       if (blocked()) return fullscreenOnlyCompanionRouter.open(spec, options)
       return (current() ?? fullscreenOnlyCompanionRouter).open(spec, options)

@@ -8,6 +8,7 @@ import type {
   CompanionSlotClass,
   CompanionTargetSpec,
 } from '../../../src/app/companion/open-router.ts'
+import { createGatedCompanionRouter } from '../../../src/app/companion/open-router.ts'
 import type {
   PaneHandle,
   PaneHostAdapter,
@@ -132,6 +133,7 @@ function docFor(overrides: Partial<TuiSettingsDoc> = {}): TuiSettingsDoc {
     companionHost: 'wezterm',
     companionMinColumns: '120',
     companionSplitPercent: '45',
+    companionDisabledPanels: '',
     ...overrides,
   }
 }
@@ -186,11 +188,14 @@ function makeSpec(
   targetKey: string,
   slotClass: CompanionSlotClass = 'interactive',
   onFullscreen?: () => Promise<void>,
+  panelId = 'job',
+  extra?: Partial<CompanionTargetSpec>,
 ): { readonly spec: CompanionTargetSpec; readonly fullscreenCalls: () => number } {
   let calls = 0
   return {
     spec: {
       targetKey,
+      panelId,
       slotClass,
       title: targetKey,
       cwd: '/work',
@@ -199,6 +204,7 @@ function makeSpec(
         calls += 1
         if (onFullscreen !== undefined) await onFullscreen()
       },
+      ...extra,
     },
     fullscreenCalls: () => calls,
   }
@@ -705,7 +711,8 @@ test('dispose rejects every lifecycle path as cancellation with zero notify, ful
   await assert.rejects(splitPromise, error => isCancellation(error))
   assert.equal(splitSpec.fullscreenCalls(), 0)
   assert.equal(splitHarness.state.notifications.length, 0)
-  assert.equal(splitHost.calls.close.length, 0)
+  assert.deepEqual(splitHost.calls.close, [{ host: 'wezterm', paneId: 'wezterm-p1' }],
+    'a pane created after dispose is closed before cancellation propagates')
 
   const aliveStarted = deferred<void>()
   const aliveGate = deferred<boolean>()
@@ -754,7 +761,8 @@ test('dispose rejects every lifecycle path as cancellation with zero notify, ful
   await Promise.all([firstChecked, secondChecked])
   assert.equal(queueSecondSpec.fullscreenCalls(), 0)
   assert.equal(queueHarness.state.notifications.length, 0)
-  assert.equal(queueHost.calls.close.length, 0)
+  assert.deepEqual(queueHost.calls.close, [{ host: 'wezterm', paneId: 'wezterm-p1' }],
+    'the queued first split returned after dispose is closed before its cancellation settles')
 })
 
 test('cancellation thrown by an adapter is never converted into fallback or notification', async () => {
@@ -824,4 +832,488 @@ test('per-open cancellation skips split before dispatch and closes a pane create
     'a pane created after per-open cancellation is closed')
   assert.equal(splitSpec.fullscreenCalls(), 0)
   assert.equal(splitHarness.state.notifications.length, 0)
+})
+
+test('all four built-in panels are gated independently through the gated router', async () => {
+  const host = createFakeHost({ id: 'wezterm', tier: 'terminal' })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  let blocked = false
+  const router = createGatedCompanionRouter(() => harness.controller, () => blocked)
+  await harness.controller.warmProbe('wezterm')
+  for (const panelId of ['terminal', 'job', 'subagent', 'side']) {
+    blocked = true
+    assert.equal(router.canSplitRight(panelId), false, `${panelId}: blocked router never splits`)
+    blocked = false
+    harness.state.doc = docFor({ companionOpenMode: 'split', companionHost: 'wezterm', companionDisabledPanels: panelId })
+    assert.equal(router.canSplitRight(panelId), false, `${panelId}: disabled panel never splits`)
+    for (const other of ['terminal', 'job', 'subagent', 'side']) {
+      if (other === panelId) continue
+      assert.equal(router.canSplitRight(other), true, `${other}: remains enabled`)
+    }
+    const beforeSplits = host.calls.split.length
+    const disabledSpec = makeSpec(`job:disabled-${panelId}`, 'interactive', undefined, panelId)
+    assert.deepEqual(await router.open(disabledSpec.spec), {
+      kind: 'opened-fullscreen',
+      reason: 'panel-disabled',
+    })
+    assert.equal(disabledSpec.fullscreenCalls(), 1)
+    assert.equal(host.calls.split.length, beforeSplits)
+    const enabledSpec = makeSpec(`job:enabled-${panelId}`, 'interactive', undefined, panelId === 'terminal' ? 'side' : 'terminal')
+    assert.equal((await router.open(enabledSpec.spec)).kind, 'opened-pane')
+    assert.equal(host.calls.split.length, beforeSplits + 1)
+  }
+})
+
+test('disabling a panel while probing is in flight falls back to panel-disabled fullscreen', async () => {
+  const gate = deferred<PaneHostProbeResult | undefined>()
+  const host = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await gate.promise,
+  })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  const spec = makeSpec('job:toctou', 'interactive', undefined, 'job')
+  const opening = harness.controller.open(spec.spec)
+  await flushUntil(() => host.calls.probe.length === 1)
+  harness.state.doc = docFor({ companionOpenMode: 'split', companionHost: 'wezterm', companionDisabledPanels: 'job' })
+  gate.resolve(probeFor('wezterm', 'terminal'))
+  assert.deepEqual(await opening, { kind: 'opened-fullscreen', reason: 'panel-disabled' })
+  assert.equal(spec.fullscreenCalls(), 1)
+  assert.equal(host.calls.split.length, 0)
+})
+
+test('probeStatus and subscribeProbeChange notify after the state commit on start, settle and error', async () => {
+  const gate = deferred<PaneHostProbeResult | undefined>()
+  const host = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await gate.promise,
+  })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  assert.deepEqual(harness.controller.probeStatus(), { hostSetting: 'wezterm', state: 'idle' })
+  const observed: Array<{ readonly hostSetting: string; readonly state: string; readonly hostId?: string }> = []
+  const unsubscribe = harness.controller.subscribeProbeChange(() => {
+    observed.push(harness.controller.probeStatus())
+  })
+  const probe = harness.controller.warmProbe('wezterm')
+  assert.equal(observed.length, 1)
+  assert.deepEqual(observed[0], { hostSetting: 'wezterm', state: 'probing' })
+  gate.resolve(probeFor('wezterm', 'terminal'))
+  assert.equal((await probe)?.adapter.id, 'wezterm')
+  assert.equal(observed.length, 2)
+  assert.deepEqual(observed[1], { hostSetting: 'wezterm', state: 'ready', hostId: 'wezterm' })
+  unsubscribe()
+
+  const errorGate = deferred<PaneHostProbeResult | undefined>()
+  const errorHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await errorGate.promise,
+  })
+  const errorHarness = createHarness({
+    hosts: [errorHost],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  const errorObserved: string[] = []
+  errorHarness.controller.subscribeProbeChange(() => {
+    errorObserved.push(errorHarness.controller.probeStatus().state)
+  })
+  const failing = errorHarness.controller.warmProbe('wezterm')
+  errorGate.reject(new Error('probe exploded'))
+  assert.equal(await failing, undefined)
+  assert.deepEqual(errorObserved, ['probing', 'idle'])
+  assert.equal(errorHarness.controller.probeStatus().state, 'idle')
+  assert.equal(errorHarness.controller.canSplitRight('job'), false)
+})
+
+test('superseded probes never emit a settlement notification and dispose notifies unavailable once', async () => {
+  const wezGate = deferred<PaneHostProbeResult | undefined>()
+  const rexGate = deferred<PaneHostProbeResult | undefined>()
+  const wez = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    probe: async () => await wezGate.promise,
+  })
+  const rex = createFakeHost({
+    id: 'rex',
+    tier: 'terminal',
+    probe: async () => await rexGate.promise,
+  })
+  const harness = createHarness({
+    hosts: [wez, rex],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  const observed: Array<{ readonly hostSetting: string; readonly state: string; readonly hostId?: string }> = []
+  const throwing = () => { throw new Error('listener failed') }
+  harness.controller.subscribeProbeChange(throwing)
+  harness.controller.subscribeProbeChange(() => {
+    observed.push(harness.controller.probeStatus())
+  })
+  const oldProbe = harness.controller.warmProbe('wezterm')
+  assert.deepEqual(observed[0], { hostSetting: 'wezterm', state: 'probing' })
+  harness.state.doc = docFor({ companionOpenMode: 'split', companionHost: 'rex' })
+  const newProbe = harness.controller.warmProbe('rex')
+  assert.deepEqual(observed[1], { hostSetting: 'rex', state: 'probing' })
+  rexGate.resolve(probeFor('rex', 'terminal'))
+  assert.equal((await newProbe)?.adapter.id, 'rex')
+  assert.equal(observed.length, 3)
+  assert.deepEqual(observed[2], { hostSetting: 'rex', state: 'ready', hostId: 'rex' })
+  wezGate.resolve(probeFor('wezterm', 'terminal'))
+  assert.equal(await oldProbe, undefined)
+  await Promise.resolve()
+  assert.equal(observed.length, 3, 'the superseded probe emits no settlement notification')
+  assert.ok(harness.state.diagnostics.some(line => line.level === 'warn'
+    && line.message.includes('probe listener failed')))
+
+  let disposeNotifications = 0
+  let disposedSnapshot: ReturnType<typeof harness.controller.probeStatus> | undefined
+  harness.controller.subscribeProbeChange(() => {
+    disposeNotifications += 1
+    disposedSnapshot = harness.controller.probeStatus()
+  })
+  harness.controller.dispose()
+  assert.equal(disposeNotifications, 1)
+  assert.deepEqual(disposedSnapshot, { hostSetting: 'rex', state: 'unavailable' })
+  harness.controller.dispose()
+  assert.equal(disposeNotifications, 1)
+  assert.equal(await harness.controller.warmProbe('rex'), undefined)
+  assert.equal(disposeNotifications, 1)
+})
+
+test('evict removes only the tracked entry so the next open splits instead of focusing it', async () => {
+  const host = createFakeHost({ id: 'wezterm', tier: 'terminal' })
+  const harness = createHarness({ hosts: [host], doc: { companionOpenMode: 'split', companionHost: 'wezterm' } })
+  const spec = makeSpec('job:evict')
+  assert.deepEqual(await harness.controller.open(spec.spec), { kind: 'opened-pane', host: 'wezterm', paneId: 'wezterm-p1' })
+  harness.controller.evict('job:evict')
+  assert.deepEqual(await harness.controller.open(spec.spec), { kind: 'opened-pane', host: 'wezterm', paneId: 'wezterm-p2' })
+  assert.equal(host.calls.split.length, 2)
+  assert.equal(host.calls.focus.length, 0)
+  assert.equal(host.calls.isAlive.length, 0)
+  assert.equal(host.calls.close.length, 0, 'eviction never closes the external pane')
+  harness.controller.evict('missing-key')
+})
+
+test('prepareSplit is skipped for focus and liveness cancellation and rolls back on invalid argv', async () => {
+  const host = createFakeHost({ id: 'wezterm', tier: 'terminal' })
+  let buildArgv: (spec: CompanionTargetSpec) => readonly string[] | undefined = spec => ['companion', spec.targetKey]
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+    buildArgv: spec => buildArgv(spec),
+  })
+  let prepareCalls = 0
+  let rollbacks = 0
+  const preparedSpec = (key: string): CompanionTargetSpec => ({
+    ...makeSpec(key, 'readonly-inspector').spec,
+    prepareSplit: async () => {
+      prepareCalls += 1
+      return { payload: { kind: 'job', sessionId: 's1', jobId: 'prepared' }, rollback: () => { rollbacks += 1 } }
+    },
+  })
+  const first = preparedSpec('job:prepared-first')
+  assert.equal((await harness.controller.open(first)).kind, 'opened-pane')
+  assert.equal(prepareCalls, 1)
+  assert.equal(rollbacks, 0, 'a committed split keeps its prepared resource')
+  assert.deepEqual(await harness.controller.open(first), {
+    kind: 'focused-existing', host: 'wezterm', paneId: 'wezterm-p1',
+  })
+  assert.equal(prepareCalls, 1, 'focusing an existing pane never prepares a split')
+
+  buildArgv = () => ['invalid-only-one']
+  const invalid = preparedSpec('job:prepared-invalid')
+  assert.deepEqual(await harness.controller.open(invalid), {
+    kind: 'opened-fullscreen', reason: 'split-failed',
+  })
+  assert.equal(prepareCalls, 2)
+  assert.equal(rollbacks, 1, 'invalid argv after prepareSplit rolls the resource back')
+
+  const aliveGate = deferred<boolean>()
+  let blockAlive = false
+  const sweepHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    isAlive: async () => {
+      if (!blockAlive) return true
+      return await aliveGate.promise
+    },
+  })
+  const sweepHarness = createHarness({
+    hosts: [sweepHost],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  assert.equal((await sweepHarness.controller.open(makeSpec('job:sweep-anchor').spec)).kind, 'opened-pane')
+  blockAlive = true
+  let sweepPrepareCalls = 0
+  let sweepRollbacks = 0
+  const aborted = new AbortController()
+  const sweepSpec: CompanionTargetSpec = {
+    ...makeSpec('job:sweep-target', 'interactive').spec,
+    prepareSplit: async () => {
+      sweepPrepareCalls += 1
+      return { payload: { kind: 'job', sessionId: 's1', jobId: 'sweep' }, rollback: () => { sweepRollbacks += 1 } }
+    },
+  }
+  const sweepOpening = sweepHarness.controller.open(sweepSpec, { signal: aborted.signal })
+  await flushUntil(() => sweepHost.calls.isAlive.length === 1)
+  aborted.abort()
+  aliveGate.resolve(true)
+  await assert.rejects(sweepOpening, error => isCancellation(error))
+  assert.equal(sweepPrepareCalls, 0, 'liveness-sweep cancellation never invokes prepareSplit')
+  assert.equal(sweepRollbacks, 0)
+})
+
+test('prepareSplit returning undefined falls back to split-failed fullscreen', async () => {
+  const host = createFakeHost({ id: 'wezterm', tier: 'terminal' })
+  const harness = createHarness({ hosts: [host], doc: { companionOpenMode: 'split', companionHost: 'wezterm' } })
+  const spec = makeSpec('job:prepare-declined', 'interactive', undefined, 'job', {
+    prepareSplit: async () => undefined,
+  })
+  assert.deepEqual(await harness.controller.open(spec.spec), {
+    kind: 'opened-fullscreen', reason: 'split-failed',
+  })
+  assert.equal(spec.fullscreenCalls(), 1)
+  assert.equal(host.calls.split.length, 0)
+})
+
+test('supportsInPlaceReplace commits prepared splits and rolls back on error or cancellation', async () => {
+  let splitCount = 0
+  let nextSplit: ((request: PaneSplitRequest, signal?: AbortSignal) => Promise<PaneHandle>) | undefined
+  const host = createFakeHost({
+    id: 'zellij',
+    tier: 'multiplexer',
+    probeResult: probeFor('zellij', 'multiplexer', {
+      supportsInPlaceReplace: true,
+      supportsSizePercent: false,
+      supportsSplitFromAnchor: false,
+    }),
+    split: async (request, signal) => {
+      splitCount += 1
+      if (nextSplit !== undefined) return await nextSplit(request, signal)
+      return { host: 'zellij', paneId: `terminal_${splitCount}` }
+    },
+  })
+  const argvPayloads: string[] = []
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'zellij' },
+    buildArgv: spec => {
+      argvPayloads.push(spec.payload.kind === 'job' ? spec.payload.jobId : 'other')
+      return ['companion', spec.targetKey]
+    },
+  })
+  assert.equal((await harness.controller.open(makeSpec('job:anchor', 'readonly-inspector').spec)).kind, 'opened-pane')
+  let rollbacks = 0
+  const preparedSpec = (key: string) => ({
+    ...makeSpec(key, 'readonly-inspector').spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job' as const, sessionId: 's1', jobId: 'prepared' },
+      rollback: () => { rollbacks += 1 },
+    }),
+  })
+  assert.equal((await harness.controller.open(preparedSpec('job:prepared-ok'))).kind, 'opened-pane')
+  assert.equal(rollbacks, 0, 'supportsInPlaceReplace success never rolls back')
+  assert.equal(argvPayloads.at(-1), 'prepared', 'buildArgv receives the prepared payload')
+
+  nextSplit = async () => { throw new Error('replacement failed') }
+  const failedBase = makeSpec('job:prepared-fail', 'readonly-inspector')
+  const failedSpec: CompanionTargetSpec = {
+    ...failedBase.spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job', sessionId: 's1', jobId: 'prepared' },
+      rollback: () => { rollbacks += 1 },
+    }),
+  }
+  assert.deepEqual(await harness.controller.open(failedSpec), {
+    kind: 'opened-fullscreen', reason: 'split-failed',
+  })
+  assert.equal(rollbacks, 1)
+  assert.equal(failedBase.fullscreenCalls(), 1)
+})
+
+test('supportsInPlaceReplace prepared split rolls back when the open is aborted', async () => {
+  let splitCall = 0
+  const splitGate = deferred<PaneHandle>()
+  const splitStarted = deferred<void>()
+  const host = createFakeHost({
+    id: 'zellij',
+    tier: 'multiplexer',
+    probeResult: probeFor('zellij', 'multiplexer', {
+      supportsInPlaceReplace: true,
+      supportsSizePercent: false,
+      supportsSplitFromAnchor: false,
+    }),
+    split: async () => {
+      splitCall += 1
+      if (splitCall === 1) return { host: 'zellij', paneId: 'terminal_1' }
+      splitStarted.resolve()
+      return await splitGate.promise
+    },
+  })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'zellij' },
+  })
+  assert.equal((await harness.controller.open(makeSpec('job:anchor', 'readonly-inspector').spec)).kind, 'opened-pane')
+  let rollbacks = 0
+  const abort = new AbortController()
+  const spec: CompanionTargetSpec = {
+    ...makeSpec('job:abort', 'readonly-inspector').spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job', sessionId: 's1', jobId: 'abort' },
+      rollback: () => { rollbacks += 1 },
+    }),
+  }
+  const opening = harness.controller.open(spec, { signal: abort.signal })
+  await splitStarted.promise
+  abort.abort()
+  splitGate.resolve({ host: 'zellij', paneId: 'terminal_2' })
+  await assert.rejects(opening, error => isCancellation(error))
+  assert.deepEqual(host.calls.close, [{ host: 'zellij', paneId: 'terminal_2' }])
+  assert.equal(rollbacks, 1)
+  assert.equal(spec.openFullscreen !== undefined, true)
+})
+
+test('supportsInPlaceReplace false rolls back on close cancellation and split failure or cancellation', async () => {
+  const closeCancelHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    close: async () => { throw cancellationError('close cancelled') },
+  })
+  const closeCancelHarness = createHarness({
+    hosts: [closeCancelHost],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  assert.equal((await closeCancelHarness.controller.open(makeSpec('job:ro-anchor', 'readonly-inspector').spec)).kind, 'opened-pane')
+  let closeRollbacks = 0
+  const closeCancelSpec: CompanionTargetSpec = {
+    ...makeSpec('job:ro-next', 'readonly-inspector').spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job', sessionId: 's1', jobId: 'ro-next' },
+      rollback: () => { closeRollbacks += 1 },
+    }),
+  }
+  await assert.rejects(closeCancelHarness.controller.open(closeCancelSpec), error => isCancellation(error))
+  assert.equal(closeRollbacks, 1)
+  assert.equal(closeCancelSpec.openFullscreen !== undefined, true)
+
+  let splitCount = 0
+  const splitFailHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    split: async () => {
+      splitCount += 1
+      if (splitCount === 1) return { host: 'wezterm', paneId: 'wezterm-p1' }
+      throw new PaneHostError('wezterm', 'no-space', 'split failed')
+    },
+  })
+  const splitFailHarness = createHarness({
+    hosts: [splitFailHost],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  assert.equal((await splitFailHarness.controller.open(makeSpec('job:ro-1', 'readonly-inspector').spec)).kind, 'opened-pane')
+  let splitRollbacks = 0
+  const failingBase = makeSpec('job:ro-2', 'readonly-inspector')
+  const failingSpec: CompanionTargetSpec = {
+    ...failingBase.spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job', sessionId: 's1', jobId: 'ro-2' },
+      rollback: () => { splitRollbacks += 1 },
+    }),
+  }
+  assert.deepEqual(await splitFailHarness.controller.open(failingSpec), {
+    kind: 'opened-fullscreen', reason: 'split-failed',
+  })
+  assert.equal(splitRollbacks, 1)
+  assert.equal(failingBase.fullscreenCalls(), 1)
+
+  const splitGate = deferred<PaneHandle>()
+  const splitStarted = deferred<void>()
+  const cancelHost = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    split: async () => {
+      splitStarted.resolve()
+      return await splitGate.promise
+    },
+  })
+  const cancelHarness = createHarness({
+    hosts: [cancelHost],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  let cancelRollbacks = 0
+  const abort = new AbortController()
+  const cancelSpec: CompanionTargetSpec = {
+    ...makeSpec('job:split-cancel').spec,
+    prepareSplit: async () => ({
+      payload: { kind: 'job', sessionId: 's1', jobId: 'split-cancel' },
+      rollback: () => { cancelRollbacks += 1 },
+    }),
+  }
+  const cancelOpening = cancelHarness.controller.open(cancelSpec, { signal: abort.signal })
+  await splitStarted.promise
+  abort.abort()
+  splitGate.resolve({ host: 'wezterm', paneId: 'wezterm-p1' })
+  await assert.rejects(cancelOpening, error => isCancellation(error))
+  assert.deepEqual(cancelHost.calls.close, [{ host: 'wezterm', paneId: 'wezterm-p1' }])
+  assert.equal(cancelRollbacks, 1)
+})
+
+test('dispose during an in-flight split closes the returned handle and rolls back the prepared resource', async () => {
+  for (const mode of ['in-place', 'regular'] as const) {
+    const splitGate = deferred<PaneHandle>()
+    const splitStarted = deferred<void>()
+    let calls = 0
+    const host = createFakeHost({
+      id: mode === 'in-place' ? 'zellij' : 'wezterm',
+      tier: mode === 'in-place' ? 'multiplexer' : 'terminal',
+      ...(mode === 'in-place' ? {
+        probeResult: probeFor('zellij', 'multiplexer', {
+          supportsInPlaceReplace: true,
+          supportsSizePercent: false,
+          supportsSplitFromAnchor: false,
+        }),
+      } : {}),
+      split: async () => {
+        calls += 1
+        if (mode === 'in-place' && calls === 1) return { host: 'zellij', paneId: 'terminal_anchor' }
+        splitStarted.resolve()
+        return await splitGate.promise
+      },
+    })
+    const harness = createHarness({
+      hosts: [host],
+      doc: { companionOpenMode: 'split', companionHost: host.adapter.id },
+    })
+    if (mode === 'in-place') {
+      assert.equal((await harness.controller.open(makeSpec('job:anchor', 'readonly-inspector').spec)).kind, 'opened-pane')
+    }
+    let rollbacks = 0
+    const spec: CompanionTargetSpec = {
+      ...makeSpec('job:disposed-split', mode === 'in-place' ? 'readonly-inspector' : 'interactive').spec,
+      prepareSplit: async () => ({
+        payload: { kind: 'job', sessionId: 's1', jobId: 'disposed' },
+        rollback: () => { rollbacks += 1 },
+      }),
+    }
+    const opening = harness.controller.open(spec)
+    await splitStarted.promise
+    harness.controller.dispose()
+    const returnedHandle: PaneHandle = { host: host.adapter.id, paneId: `${mode}-returned` }
+    splitGate.resolve(returnedHandle)
+    await assert.rejects(opening, error => isCancellation(error))
+    assert.ok(host.calls.close.some(handle => handle.paneId === returnedHandle.paneId),
+      `${mode}: the handle returned after dispose is closed`)
+    assert.equal(rollbacks, 1, `${mode}: the prepared resource rolls back`)
+    assert.equal(spec.openFullscreen !== undefined, true)
+  }
 })

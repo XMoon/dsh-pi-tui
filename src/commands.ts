@@ -78,6 +78,7 @@ import type {
 } from './runtime/session-lifecycle-port.ts'
 import type { Catalog } from './runtime/catalog-port.ts'
 import type { ConfigPort } from './runtime/config-port.ts'
+import type { CompanionPaneSettingsPort } from './app/companion/panel-registry.ts'
 import type { HostFilePort, HostFileScope } from './runtime/host-file-port.ts'
 import type { WebAccessPort } from './runtime/web-access-port.ts'
 import type { AcpAccessPort } from './runtime/acp-access-port.ts'
@@ -420,6 +421,8 @@ export interface TuiCommandRunner {  ctx: Context
   setModelSelectionPending(selection: ModelSelection | undefined, token?: number, status?: 'pending' | 'unresolved'): void
   /** The TUI settings document, when the settings service is present. */
   readonly tuiSettings: TuiSettingsLike | undefined
+  /** The companion pane catalog/probe seam used by the settings page. */
+  readonly companionPaneSettings?: CompanionPaneSettingsPort
   /** The Client-local next-create intent and its generation-fenced display projection. */
   readonly workspaceNextIntent?: WorkspaceNextIntentOwner
   /** The session lifecycle port (D2.1): /new and /fork create/open sessions

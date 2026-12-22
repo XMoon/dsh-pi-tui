@@ -66,6 +66,7 @@ import type { AcpAccessPresentation } from './acp-access-presentation.ts'
 import type { PresetPresentation } from './preset-presentation.ts'
 import type { SessionBrowserPresentation } from './session-browser-presentation.ts'
 import type { NotificationMethod, NotificationMode } from '../../domain/notification/settings.ts'
+import type { CompanionPaneSettingsPort } from '../companion/panel-registry.ts'
 
 /** The catalog capability slice the command surface subscribes to. */
 export interface CommandCatalogCapability {
@@ -471,6 +472,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   }
   /** The TUI-settings facade. */
   readonly tuiSettings: TuiCommandRunner['tuiSettings']
+  /** The companion pane catalog/probe seam used by the settings page. */
+  readonly companionPaneSettings?: CompanionPaneSettingsPort
   /** The shared display state (read live by /display and the focus facade). */
   readonly displayState: DisplayState
   /** The session lifecycle port (/new and /fork). */
@@ -1525,6 +1528,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       get selected() { return deps.model.selected },
       setModelSelectionPending: (selection, token, status) => deps.model.setPending(selection, token, status),
       get tuiSettings() { return deps.tuiSettings },
+      get companionPaneSettings() { return deps.companionPaneSettings },
       // /new and /fork create through the session lifecycle port (semantic
       // requests — the Direct adapter resolves the preset composition).
       agents: deps.agents,

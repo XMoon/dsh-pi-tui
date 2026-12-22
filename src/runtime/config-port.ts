@@ -106,6 +106,7 @@ export interface TuiSettingsDoc {
   companionHost?: string
   companionMinColumns?: string
   companionSplitPercent?: string
+  companionDisabledPanels?: string
   keybindings?: unknown
 }
 

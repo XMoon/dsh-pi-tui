@@ -3758,7 +3758,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         sideToggleKeyHint: () => mountedApp.keybindingsManager().keyHint('app.side.toggle'),
         display: () => displaySeam(),
         ...(options.companionRouter === undefined ? {} : {
-          canSplitSide: () => options.companionRouter!.canSplitRight(),
+          canSplitSide: () => options.companionRouter!.canSplitRight('side'),
         }),
         ...(deps.terminal === undefined ? {} : { terminal: deps.terminal }),
         ...(deps.canSplitRight === undefined ? {} : { canSplitRight: deps.canSplitRight }),

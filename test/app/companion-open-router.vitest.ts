@@ -9,6 +9,7 @@ import {
 function targetSpec(openFullscreen: () => Promise<void>): CompanionTargetSpec {
   return {
     targetKey: 'job:session-1:job-1',
+    panelId: 'job',
     slotClass: 'readonly-inspector',
     title: 'Job output',
     cwd: '/workspace',

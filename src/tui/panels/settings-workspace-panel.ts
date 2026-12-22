@@ -124,6 +124,7 @@ export type SettingsWorkspaceRowId =
   | 'footer-mode'
   | 'footer-configurator'
   | 'keyboard-shortcuts'
+  | 'companion-pane'
   | 'mcp-servers'
   | 'computer-use'
   | `ext-setting:${string}`
@@ -258,6 +259,7 @@ export interface SettingsWorkspaceRow {
   readonly specialist?:
     | 'subagent-settings' | 'web-settings' | 'footer-configurator' | 'keybindings' | 'mcp-servers'
     | 'computer-use' | 'agent-loop-settings' | 'shell-execution-settings' | 'web-ui' | 'acp-access'
+    | 'companion-pane'
   /** Whether the row's specialist page may be opened RIGHT NOW. Absent = yes.
    *  A non-current authority (a stale/unavailable backend) paints the row and
    *  its last-known facts but offers no Manage action, because the page could
@@ -522,6 +524,11 @@ export interface SettingsWorkspacePanelIntents {
    * that can really paint it), so the workspace snapshot starts no Host RPC.
    */
   readonly createAcpAccessPage?: (done: () => void) => EmbeddedSpecialistPage | undefined
+  /** The companion pane detail tenant factory (same Settings lease). */
+  readonly createCompanionPanePage?: (
+    done: () => void,
+    onAuthoritativeChange: () => void,
+  ) => EmbeddedSpecialistPage | undefined
   /** The live terminal row budget (the panel never reads the terminal itself). */
   readonly rows: () => number
   /** The live terminal column budget (the projection's width). */
@@ -1030,6 +1037,7 @@ function isWorkspaceRowId(id: string): id is SettingsWorkspaceRowId {
     || id === 'footer-mode'
     || id === 'footer-configurator'
     || id === 'keyboard-shortcuts'
+    || id === 'companion-pane'
     || id === 'mcp-servers'
     || id === 'computer-use'
     || id.startsWith(EXTENSION_SETTING_ROW_PREFIX)
@@ -3759,6 +3767,8 @@ export class SettingsWorkspacePanel implements Component {
         // explicit entry uses the SAME `Open…` wording as the other hosted
         // pages.
         return this.intents.createAcpAccessPage === undefined ? undefined : { label: 'Open…' }
+      case 'companion-pane':
+        return this.intents.createCompanionPanePage === undefined ? undefined : { label: 'Open…' }
     }
   }
 
@@ -4567,7 +4577,8 @@ export class SettingsWorkspacePanel implements Component {
     // never mount on the old full-width body grant.
     if (row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings'
       || row.specialist === 'subagent-settings' || row.specialist === 'web-ui'
-      || row.specialist === 'acp-access' || row.specialist === 'computer-use') {
+      || row.specialist === 'acp-access' || row.specialist === 'computer-use'
+      || row.specialist === 'companion-pane') {
       const plan = planSettingsChrome(
         this.projectionWidth(),
         this.intents.rows(),
@@ -4585,6 +4596,7 @@ export class SettingsWorkspacePanel implements Component {
     const floor = row.specialist === 'subagent-settings'
       || row.specialist === 'agent-loop-settings'
       || row.specialist === 'shell-execution-settings'
+      || row.specialist === 'companion-pane'
       ? 1
       : row.specialist === 'web-settings' || row.specialist === 'mcp-servers' || row.specialist === 'computer-use'
         || row.specialist === 'web-ui' || row.specialist === 'acp-access'
@@ -4628,7 +4640,7 @@ export class SettingsWorkspacePanel implements Component {
       // keep their documented `Detail → row` ladder.
       if ((row.specialist === 'footer-configurator' || row.specialist === 'keybindings' || row.specialist === 'subagent-settings'
         || row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings' || row.specialist === 'web-ui'
-        || row.specialist === 'acp-access')
+        || row.specialist === 'acp-access' || row.specialist === 'companion-pane')
         && this.focus === 'detail') {
         this.leaveDetailTo('rows')
       }
@@ -4660,6 +4672,9 @@ export class SettingsWorkspacePanel implements Component {
         break
       case 'acp-access':
         page = this.intents.createAcpAccessPage?.(done)
+        break
+      case 'companion-pane':
+        page = this.intents.createCompanionPanePage?.(done, changed)
         break
       case 'agent-loop-settings':
         page = this.intents.createHostNumericSettingsPage?.(
@@ -4798,7 +4813,7 @@ export class SettingsWorkspacePanel implements Component {
     if (this.specialistRow === 'computer-use') return this.specialistPage.embeddedWorkbenchActive?.() !== true
     return this.specialistRow === 'agent-loop' || this.specialistRow === 'shell-execution'
       || this.specialistRow === 'subagent-settings' || this.specialistRow === 'web-ui'
-      || this.specialistRow === 'acp-access'
+      || this.specialistRow === 'acp-access' || this.specialistRow === 'companion-pane'
   }
 
   /** Whether this ROW's visible route is a hosted Detail tenant. It is the
@@ -4812,6 +4827,7 @@ export class SettingsWorkspacePanel implements Component {
     if (row?.specialist === 'subagent-settings') return this.intents.createSubagentSettingsPage !== undefined
     if (row?.specialist === 'web-ui') return this.intents.createWebUiPage !== undefined
     if (row?.specialist === 'acp-access') return this.intents.createAcpAccessPage !== undefined
+    if (row?.specialist === 'companion-pane') return this.intents.createCompanionPanePage !== undefined
     if (this.intents.createHostNumericSettingsPage === undefined) return false
     return row?.specialist === 'agent-loop-settings' || row?.specialist === 'shell-execution-settings'
   }
@@ -5764,7 +5780,8 @@ export class SettingsWorkspacePanel implements Component {
         // by the Root — the child receives it (and refuses it at zero body rows).
         if (this.detailTenantActive()
           && (this.specialistRow === 'agent-loop' || this.specialistRow === 'web-ui'
-            || this.specialistRow === 'acp-access' || this.specialistRow === 'computer-use')
+            || this.specialistRow === 'acp-access' || this.specialistRow === 'computer-use'
+            || this.specialistRow === 'companion-pane')
           && (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab'))) {
           const tabForward = matchesKey(data, 'tab')
           // A narrow frame paints ONE region: there is no second region to focus.

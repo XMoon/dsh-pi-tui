@@ -39,7 +39,7 @@ export const SETTINGS_CATEGORY_ROWS: Readonly<Record<string, readonly string[]>>
   ],
   'Input & Terminal': [
     'Home/End keys', 'Fullscreen', 'Mouse wheel lines', 'Notifications',
-    'Notification method', 'Terminal progress', 'Keyboard shortcuts…',
+    'Notification method', 'Terminal progress', 'Keyboard shortcuts…', 'Companion pane…',
   ],
   Agent: [
     'Approval policy (this session)', 'Default permission', 'Subagent allowed models',

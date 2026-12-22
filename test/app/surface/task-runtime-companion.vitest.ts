@@ -174,6 +174,29 @@ function recordingRouter(canSplit = true): {
   }
 }
 
+function gatedRecordingRouter(disabledPanels: ReadonlySet<string>): {
+  readonly router: CompanionOpenRouter
+  readonly calls: RouteCall[]
+  readonly panelsChecked: Array<string | undefined>
+} {
+  const calls: RouteCall[] = []
+  const panelsChecked: Array<string | undefined> = []
+  return {
+    calls,
+    panelsChecked,
+    router: {
+      canSplitRight: (panelId?: string) => {
+        panelsChecked.push(panelId)
+        return panelId === undefined ? disabledPanels.size === 0 : !disabledPanels.has(panelId)
+      },
+      open: async (spec, openOptions) => {
+        calls.push({ spec, options: openOptions })
+        return { kind: 'opened-pane', host: 'tmux', paneId: '%1' }
+      },
+    },
+  }
+}
+
 test('openJobView takes the split path, returns close, and captures theme/opening into the job payload', async () => {
   const { router, calls } = recordingRouter()
   const h = await harness({ router, currentTheme: () => 'light' })
@@ -494,6 +517,7 @@ test('a TSP-gated router falls back to the fullscreen-only path while the render
   let fullscreenCalls = 0
   const spec: CompanionTargetSpec = {
     targetKey: 'job:sess-1:job-1',
+    panelId: 'job',
     slotClass: 'readonly-inspector',
     title: 'job',
     payload: { kind: 'job', sessionId: 'sess-1', jobId: 'job-1' },
@@ -510,4 +534,89 @@ test('a TSP-gated router falls back to the fullscreen-only path while the render
   assert.deepEqual(delegated, { kind: 'opened-pane', host: 'tmux', paneId: '%1' })
   assert.equal(calls.length, 1)
   assert.equal(fullscreenCalls, 1, 'the unblocked controller owns the open')
+})
+
+test('canSplitRow and open routing honor job-disabled with subagent-enabled panel ids', async () => {
+  const plain = gatedRecordingRouter(new Set(['job']))
+  const plainHarness = await harness({ router: plain.router })
+  plainHarness.tasks.openTasksBrowser('full')
+  await plainHarness.vt.waitForRender()
+  assert.equal(plainHarness.vt.getViewport().join('\n').includes('Enter open right'), false,
+    'a plain Job row is disabled with the job panel')
+  assert.ok(plain.panelsChecked.includes('job'))
+  plainHarness.tasks.disposeTaskBrowser()
+  plainHarness.app.dispose()
+
+  const routed = gatedRecordingRouter(new Set(['job']))
+  const routedHarness = await harness({
+    router: routed.router,
+    jobKind: 'subagent',
+    subagentChildSessionId: 'child-1',
+  })
+  routedHarness.tasks.openTasksBrowser('full')
+  await routedHarness.vt.waitForRender()
+  assert.ok(routedHarness.vt.getViewport().join('\n').includes('Enter open right'),
+    'a subagent Job with a stable transcript id routes through the enabled subagent panel')
+  assert.ok(routed.panelsChecked.includes('subagent'))
+  assert.equal(routed.panelsChecked.includes('job'), false)
+  assert.equal(routedHarness.tasks.openJobView('job-1'), 'close')
+  assert.equal(routed.calls.length, 1)
+  assert.equal(routed.calls[0]!.spec.panelId, 'subagent')
+  routedHarness.tasks.disposeTaskBrowser()
+  routedHarness.app.dispose()
+
+  const childless = gatedRecordingRouter(new Set(['job']))
+  const childlessHarness = await harness({ router: childless.router, jobKind: 'subagent' })
+  childlessHarness.tasks.openTasksBrowser('full')
+  await childlessHarness.vt.waitForRender()
+  assert.equal(childlessHarness.vt.getViewport().join('\n').includes('Enter open right'), false,
+    'a subagent Job without a transcript id falls back to the disabled job panel')
+  assert.ok(childless.panelsChecked.includes('job'))
+  assert.equal(childlessHarness.tasks.openJobView('job-1'), 'keep-open')
+  assert.equal(childless.calls.length, 0)
+  assert.equal(childlessHarness.opened.length, 1)
+  childlessHarness.tasks.disposeTaskBrowser()
+  childlessHarness.app.dispose()
+})
+
+test('canSplitRow and open routing honor job-enabled with subagent-disabled panel ids', async () => {
+  const plain = gatedRecordingRouter(new Set(['subagent']))
+  const plainHarness = await harness({ router: plain.router })
+  plainHarness.tasks.openTasksBrowser('full')
+  await plainHarness.vt.waitForRender()
+  assert.ok(plainHarness.vt.getViewport().join('\n').includes('Enter open right'),
+    'the enabled job panel still advertises split for a plain Job row')
+  assert.equal(plainHarness.tasks.openJobView('job-1'), 'close')
+  assert.equal(plain.calls.length, 1)
+  assert.equal(plain.calls[0]!.spec.panelId, 'job')
+  plainHarness.tasks.disposeTaskBrowser()
+  plainHarness.app.dispose()
+
+  const routed = gatedRecordingRouter(new Set(['subagent']))
+  const routedHarness = await harness({
+    router: routed.router,
+    jobKind: 'subagent',
+    subagentChildSessionId: 'child-1',
+  })
+  routedHarness.tasks.openTasksBrowser('full')
+  await routedHarness.vt.waitForRender()
+  assert.equal(routedHarness.vt.getViewport().join('\n').includes('Enter open right'), false,
+    'a subagent Job with a transcript id is disabled with the subagent panel')
+  assert.equal(routedHarness.tasks.openJobView('job-1'), 'close')
+  assert.equal(routed.calls.length, 0)
+  await vi.waitFor(() => assert.equal(routedHarness.enteredViews.length, 1))
+  routedHarness.tasks.disposeTaskBrowser()
+  routedHarness.app.dispose()
+
+  const childless = gatedRecordingRouter(new Set(['subagent']))
+  const childlessHarness = await harness({ router: childless.router, jobKind: 'subagent' })
+  childlessHarness.tasks.openTasksBrowser('full')
+  await childlessHarness.vt.waitForRender()
+  assert.ok(childlessHarness.vt.getViewport().join('\n').includes('Enter open right'),
+    'a subagent Job without a transcript id inherits the enabled job panel')
+  assert.equal(childlessHarness.tasks.openJobView('job-1'), 'close')
+  assert.equal(childless.calls.length, 1)
+  assert.equal(childless.calls[0]!.spec.panelId, 'job')
+  childlessHarness.tasks.disposeTaskBrowser()
+  childlessHarness.app.dispose()
 })

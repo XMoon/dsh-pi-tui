@@ -604,6 +604,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
         ?? (deps.surface.app.currentTheme() === 'light' ? 'light' as const : 'dark' as const)
       const routerResult = await companionRouter.open({
         targetKey: `side:${parentSessionId}:${sideSessionId}`,
+        panelId: 'side',
         slotClass: 'interactive',
         title,
         payload: { kind: 'side', parentSessionId, sideSessionId, title, theme },

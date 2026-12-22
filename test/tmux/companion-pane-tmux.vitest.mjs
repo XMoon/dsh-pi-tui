@@ -124,6 +124,7 @@ test.skipIf(!POSIX)('real tmux private server proves companion pane split, focus
     companionHost: 'tmux',
     companionMinColumns: '120',
     companionSplitPercent: '45',
+    companionDisabledPanels: '',
   }
   const tuiSettings = { get: () => doc, replace: next => { doc = next } }
   const notifications = []
@@ -139,6 +140,7 @@ test.skipIf(!POSIX)('real tmux private server proves companion pane split, focus
   life.defer(() => controller.dispose())
   const spec = (targetKey, slotClass = 'interactive') => ({
     targetKey,
+    panelId: 'job',
     slotClass,
     title: targetKey,
     cwd: cwdWithHash,
