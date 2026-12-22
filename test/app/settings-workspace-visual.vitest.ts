@@ -86,6 +86,8 @@ import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
 import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
+import { createCompanionPanelCatalog, type CompanionPaneSettingsPort } from '../../src/app/companion/panel-registry.ts'
+import type { CompanionProbeSnapshot } from '../../src/app/companion/pane-controller.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import type {
   EmbeddedPluginPage,
@@ -176,6 +178,8 @@ interface HarnessOptions {
    * UI -> adapter -> SettingsForms -> authoritative re-read chain is production.
    */
   tuiSettings?: { get(): TuiSettingsDoc; replace(doc: TuiSettingsDoc): unknown }
+  /** The companion pane catalog/probe seam; omitted = the degraded fallback. */
+  companionPaneSettings?: CompanionPaneSettingsPort
   /**
    * Build a minimal Plugin page when the Settings Plugins entry activates it
    * (the optional-bundle visual case): lets a visual case prove that a frame with no painted
@@ -1155,6 +1159,7 @@ function setup(options: HarnessOptions = {}): Harness {
             else return options.applyReplace(next)
           },
         },
+    ...(options.companionPaneSettings === undefined ? {} : { companionPaneSettings: options.companionPaneSettings }),
     // The Settings workspace reads the LIVE extension-settings directory on
     // every snapshot; the registry here is the real in-process owner.
     extensions: options.themes === undefined && options.settingsRegistry === undefined
@@ -6835,7 +6840,7 @@ test('the Input & Terminal handoff keeps its facts readable and gains no edit ch
   const h = setup({ columns: 200, rows: 40, doc: { theme: 'dark' } })
   await h.open('Input & Terminal')
   await key(h, '\r') // L0 -> L1
-  for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
+  for (let step = 0; step < INPUT_TERMINAL_ROWS.indexOf('Keyboard shortcuts…'); step += 1) await key(h, '\x1b[B')
   assert.ok(h.view().includes('> Keyboard shortcuts…'),
     `the page entry is the selected Input & Terminal row:\n${h.view()}`)
   // The FROZEN order, as painted in the ROWS column (the Detail repeats the
@@ -9903,12 +9908,13 @@ const CONVERSATION_ROWS = [
   'Progress updates', 'Response style', 'Submit while busy', 'Git attribution',
 ] as const
 
-/** The frozen Input & Terminal row order (C2-R2: six writable rows, then the
- *  remaining Keyboard shortcuts handoff LAST). */
+/** The frozen Input & Terminal row order: six writable rows, the Keyboard
+ *  shortcuts page and the Companion pane page entry last. */
 const INPUT_TERMINAL_ROWS = [
   'Home/End keys', 'Fullscreen', 'Mouse wheel lines',
   'Notifications', 'Notification method', 'Terminal progress',
   'Keyboard shortcuts…',
+  'Companion pane…',
 ] as const
 
 /** Select one LEGACY row of a category at L1 with the real keys. */
@@ -10475,7 +10481,7 @@ test('the migrated Conversation keeps no launcher while Input & Terminal hands o
   const h = setup({ columns: 120, rows: 40 })
   await h.open('Input & Terminal')
   await key(h, '\r')
-  for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
+  for (let step = 0; step < INPUT_TERMINAL_ROWS.indexOf('Keyboard shortcuts…'); step += 1) await key(h, '\x1b[B')
   assert.ok(h.view().includes('> Keyboard shortcuts…'),
     `the same-lease page entry owns the last Input & Terminal row:\n${h.view()}`)
   await key(h, '\r')
@@ -10697,7 +10703,7 @@ test('the lease return stays ONE stack: Esc ends the editor, never a second Sett
   const h = setup({ columns: 120, rows: 40 })
   await h.open('Input & Terminal')
   await key(h, '\r')
-  for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
+  for (let step = 0; step < INPUT_TERMINAL_ROWS.indexOf('Keyboard shortcuts…'); step += 1) await key(h, '\x1b[B')
   await key(h, '\r') // the same-lease Keyboard shortcuts page
   assert.match(h.view(), /Settings · Input & Terminal · Keyboard shortcuts/u,
     'the SAME Settings lease hosts the page — the legacy editor never mounts')
@@ -11157,7 +11163,7 @@ test('Fullscreen never switches the screen while a same-lease specialist page ow
   // lands on the Rows level (B-02), so ONE back key is what the user presses.
   await key(h, '\x1b')
   assert.match(h.rowsPlain()[0] ?? '', /Settings · Input & Terminal · Rows/u, `the Rows level owns the keys:\n${h.view()}`)
-  for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
+  for (let step = 0; step < INPUT_TERMINAL_ROWS.indexOf('Keyboard shortcuts…') - INPUT_TERMINAL_ROWS.indexOf('Fullscreen'); step += 1) await key(h, '\x1b[B')
   assert.ok(h.view().includes('> Keyboard shortcuts…'))
   await key(h, '\r')
   await h.vt.waitForRender()
@@ -11459,7 +11465,7 @@ test('a verified Fullscreen choice does not switch when the same-lease page open
   await key(h, '\r')
   await h.vt.waitForRender()
   await key(h, '\x1b') // back to the rows level
-  for (let step = 0; step < INPUT_TERMINAL_ROWS.length - 1; step += 1) await key(h, '\x1b[B')
+  for (let step = 0; step < INPUT_TERMINAL_ROWS.indexOf('Keyboard shortcuts…') - INPUT_TERMINAL_ROWS.indexOf('Fullscreen'); step += 1) await key(h, '\x1b[B')
   await key(h, '\r') // the same-lease Keyboard shortcuts page
   await h.vt.waitForRender()
   assert.match(h.view(), /Settings · Input & Terminal · Keyboard shortcuts…/u,
@@ -13603,5 +13609,112 @@ test('a silent Config authority replacement refuses the painted Root Visual tool
   await h.vt.waitForRender()
   assert.deepEqual(h.visualWrites(), [false], 'the fresh gesture performs the ONE real write')
   assert.match(h.view(), /\bSaved\b/u)
+  h.dispose()
+})
+
+test('the Companion pane page commits all five TUI settings fields through the real serialized writer', async () => {
+  const fixture = createDirectSettingsFixture({
+    companionOpenMode: 'auto',
+    companionHost: 'auto',
+    companionMinColumns: '120',
+    companionSplitPercent: '45',
+    companionDisabledPanels: '',
+  })
+  const settings = {
+    get: (): TuiSettingsDoc => {
+      const doc = fixture.settings.get()
+      if (doc.companionDisabledPanels === '') {
+        const copy = { ...doc }
+        delete copy.companionDisabledPanels
+        return copy
+      }
+      return doc
+    },
+    replace: (next: TuiSettingsDoc) => fixture.settings.replace(next),
+  }
+  const warmProbes: Array<string | undefined> = []
+  const probeListeners = new Set<() => void>()
+  let probe: CompanionProbeSnapshot = { hostSetting: 'auto', state: 'ready', hostId: 'tmux' }
+  const companionPaneSettings: CompanionPaneSettingsPort = {
+    catalog: createCompanionPanelCatalog(),
+    isAvailable: () => true,
+    probeStatus: () => probe,
+    warmProbe: async (hostOverride) => {
+      warmProbes.push(hostOverride)
+      return undefined
+    },
+    subscribeProbeChange: (listener) => {
+      probeListeners.add(listener)
+      return () => { probeListeners.delete(listener) }
+    },
+  }
+  const h = setup({ columns: 180, rows: 44, tuiSettings: settings, companionPaneSettings })
+  await selectWorkspaceRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Companion pane…')
+  assert.match(h.view(), /Auto · 4\/4 panels · tmux/u, 'the L1 row summary is live before opening')
+  await key(h, '\r')
+  assert.match(h.view(), /Settings · Input & Terminal · Companion pane/u)
+  assert.match(h.view(), /Global Companion Settings/u)
+
+  await key(h, '\x1b[C') // Open Mode auto -> split
+  assert.equal(fixture.document().companionOpenMode, 'split')
+  await key(h, '\x1b[B') // Pane Host
+  await key(h, '\x1b[C') // auto -> tmux
+  assert.equal(fixture.document().companionHost, 'tmux')
+  assert.deepEqual(warmProbes, ['tmux'], 'the verified host commit warms that exact host')
+  probe = { hostSetting: 'tmux', state: 'unavailable' }
+  for (const listener of [...probeListeners]) listener()
+  await h.vt.waitForRender()
+  assert.match(h.view(), /tmux · unavailable/u, 'the page refreshes from the live probe subscription')
+
+  await key(h, '\x1b[B') // Min Columns
+  await key(h, '\x1b[C') // 120 -> 130
+  assert.equal(fixture.document().companionMinColumns, '130')
+  await key(h, '\x1b[B') // Split Width %
+  await key(h, '\x1b[C') // 45 -> 50
+  assert.equal(fixture.document().companionSplitPercent, '50')
+  await key(h, '\x1b[B') // Terminals
+  await key(h, ' ') // disable terminal
+  assert.equal(fixture.document().companionDisabledPanels, 'terminal')
+  assert.match(h.view(), /Saved/u)
+  await key(h, ' ') // clear the last disabled panel; an omitted empty field reads as ''
+  assert.equal(fixture.document().companionDisabledPanels, '')
+  assert.doesNotMatch(h.view(), /Not saved|Unverified|Outcome unknown/u,
+    'clearing companionDisabledPanels verifies against the empty schema default')
+
+  const ops = fixture.calls.flatMap(call => call.ops)
+  for (const expected of [
+    ['companionOpenMode', 'split'],
+    ['companionHost', 'tmux'],
+    ['companionMinColumns', '130'],
+    ['companionSplitPercent', '50'],
+    ['companionDisabledPanels', 'terminal'],
+    ['companionDisabledPanels', ''],
+  ] as const) {
+    assert.ok(ops.some(op => op.op === 'set' && op.path[0] === expected[0] && op.value === expected[1]),
+      `the real serialized writer records ${expected[0]}=${JSON.stringify(expected[1])}`)
+  }
+  await key(h, '\x1b')
+  assert.match(h.rowsPlain()[0] ?? '', /Settings · Input & Terminal · Rows/u, 'the page returns to the Rows level')
+  assert.match(h.view(), /Split · 4\/4 panels · tmux/u, 'the authoritative summary refreshes after the verified commits')
+  h.dispose()
+})
+
+test('the Companion pane page opens with the degraded unavailable port and still persists edits', async () => {
+  const fixture = createDirectSettingsFixture({
+    companionOpenMode: 'auto',
+    companionHost: 'auto',
+    companionMinColumns: '120',
+    companionSplitPercent: '45',
+    companionDisabledPanels: '',
+  })
+  const h = setup({ columns: 140, rows: 40, tuiSettings: fixture.settings })
+  await selectWorkspaceRow(h, 'Input & Terminal', INPUT_TERMINAL_ROWS, 'Companion pane…')
+  assert.match(h.view(), /Companion pane…\s+Unavailable/u,
+    'the L1 row reports Unavailable without an injected companion port')
+  await key(h, '\r')
+  assert.match(detailsPaneText(h), /Companion pane is unavailable in this session; stored preferences remain editable\./u)
+  await key(h, '\x1b[C')
+  assert.equal(fixture.document().companionOpenMode, 'split')
+  assert.match(h.view(), /Saved/u)
   h.dispose()
 })

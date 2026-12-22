@@ -80,7 +80,7 @@ test('bootstrap constructs the companion controller synchronously only from comp
   const hubBlock = source.slice(hubAt, hubAt + 3000)
   assert.match(source, /const activeParentSessionId = \(\): string \| undefined =>\s*sideSurfaceRef\?\.activeSideRef\(\)\?\.parentSessionId \?\? ownership\.currentSessionId\(\)/u)
   assert.match(hubBlock, /terminal: backend\.terminal,/u)
-  assert.match(hubBlock, /canSplitRight: \(\) => companionRouter\.canSplitRight\(\),/u)
+  assert.match(hubBlock, /canSplitRight: \(\) => companionRouter\.canSplitRight\('terminal'\),/u)
   const attachAt = hubBlock.indexOf('attachTerminal: createSessionHubTerminalAttach({')
   assert.ok(attachAt >= 0, 'attachSessionHub injects the shared terminal attach seam')
   const attachBlock = hubBlock.slice(attachAt, hubBlock.indexOf('router: companionRouter,', attachAt) + 40)
@@ -116,6 +116,7 @@ test('the gated router disables split and delegates fullscreen when TSP owns the
   const router = createGatedCompanionRouter(() => controller, () => blocked)
   const spec: CompanionTargetSpec = {
     targetKey: 'job:session-1:job-1',
+    panelId: 'job',
     slotClass: 'readonly-inspector',
     title: 'Job',
     payload: { kind: 'job', sessionId: 'session-1', jobId: 'job-1' },

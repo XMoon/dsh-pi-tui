@@ -546,10 +546,14 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     return taskSource
   }
   const companionRouter = (): CompanionOpenRouter => options.companionRouter ?? fullscreenOnlyCompanionRouter
-  /** Whether a browser row routes to a companion split path. */
-  const isSplittableTaskRow = (value: string): boolean => {
-    const row = taskBrowserRows.find(candidate => candidate.value === value)
-    return row !== undefined && (row.kind === 'job' || row.kind === 'subagent')
+  /** The companion panel id a browser row routes to, if any. */
+  const taskRowCompanionPanelId = (row: TaskBrowserRow): 'job' | 'subagent' | undefined => {
+    if (row.kind === 'subagent') return 'subagent'
+    if (row.kind === 'job') {
+      if (row.jobKind === 'subagent' && taskCenter().subagentJobTranscriptId(row) !== undefined) return 'subagent'
+      return 'job'
+    }
+    return undefined
   }
   /** The runner diagnostics channel for the owned async flows. */
   const taskDiag = (): Diag => {
@@ -1016,7 +1020,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       // label/order/time matching.
     }
     const router = companionRouter()
-    const willSplit = router.canSplitRight() && openOptions?.forceFullscreen !== true
+    const willSplit = router.canSplitRight('job') && openOptions?.forceFullscreen !== true
     if (!willSplit) {
       openJobStatusViewer(jobId, row)
       return 'keep-open'
@@ -1036,6 +1040,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     }
     const spec = {
       targetKey: `job:${ownerSessionId}:${jobId}`,
+      panelId: 'job' as const,
       slotClass: 'readonly-inspector' as const,
       title: row.label,
       payload,
@@ -1095,7 +1100,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       )
     }
     const router = companionRouter()
-    if (!router.canSplitRight() || openOptions?.forceFullscreen === true) {
+    if (!router.canSplitRight('subagent') || openOptions?.forceFullscreen === true) {
       runOwned('subagent view from tasks', openFullscreen, {
         diag: taskDiag(),
         sessionId: () => ownerSessionId,
@@ -1116,6 +1121,7 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
     }
     const spec = {
       targetKey: `subagent:${target.parentSessionId}:${target.childSessionId}`,
+      panelId: 'subagent' as const,
       slotClass: target.depth === 1 && target.mode === 'continuable' ? 'interactive' as const : 'readonly-inspector' as const,
       title: target.label ?? target.childSessionId,
       payload,
@@ -1457,7 +1463,11 @@ export function createTaskRuntime(options: TaskRuntimeOptions): TaskRuntime {
       },
       {
         header: header ?? 'Tasks',
-        canSplitRow: value => companionRouter().canSplitRight() && isSplittableTaskRow(value),
+        canSplitRow: value => {
+          const row = taskBrowserRows.find(candidate => candidate.value === value)
+          const panelId = row === undefined ? undefined : taskRowCompanionPanelId(row)
+          return panelId !== undefined && companionRouter().canSplitRight(panelId)
+        },
         enableSearch: true,
         mode: viewMode,
         openedFrom: 'command',

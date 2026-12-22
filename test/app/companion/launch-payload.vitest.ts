@@ -42,6 +42,7 @@ const launch: CompanionLaunchContext = {
 function spec(payload: CompanionTargetSpec['payload'], targetKey = 'job:s1:j1'): CompanionTargetSpec {
   return {
     targetKey,
+    panelId: 'job',
     slotClass: 'readonly-inspector',
     title: 'Job output',
     payload,

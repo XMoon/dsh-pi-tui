@@ -73,6 +73,16 @@ import { McpServersController } from '../../app/command/mcp-servers.ts'
 import { ComputerUseSettingsPage, COMPUTER_USE_PAGE_TITLE } from '../panels/computer-use-settings-page.ts'
 import { WebUiSettingsPage } from '../panels/web-ui-settings-page.ts'
 import { AcpAccessSettingsPage } from '../panels/acp-access-settings-page.ts'
+import { CompanionPaneConfiguratorPage, type CompanionPaneField } from '../panels/companion-pane-configurator.ts'
+import {
+  COMPANION_HOST_SETTINGS,
+  COMPANION_OPEN_MODES,
+  isPanelSplitEnabled,
+  parseCompanionSettings,
+  serializeDisabledPanels,
+  type CompanionHostSetting,
+} from '../../app/companion/settings.ts'
+import { createCompanionPanelCatalog, type CompanionPaneSettingsPort } from '../../app/companion/panel-registry.ts'
 import { CuaAccessSettingsController } from '../../app/command/cua-access-settings.ts'
 import { AccountWorkspacePage, type AccountInitialView } from '../panels/account-workspace-page.ts'
 import { CredentialWorkflow, type AuthDestination } from '../../app/command/credential-workflow.ts'
@@ -152,6 +162,7 @@ type SettingsCommandRunner = Pick<
   | 'subscribeSessionScopeInvalidation'
   | 'copyToClipboard'
   | 'tuiSettings'
+  | 'companionPaneSettings'
   | 'profileDaemonAdmin'
 >
 
@@ -969,6 +980,31 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return { profile: daemonAdmin.profile, platform }
   })()
 
+  const readTuiSettingsDocSafely = (): TuiSettingsDoc | undefined => {
+    const settings = runner.tuiSettings
+    if (settings === undefined) return undefined
+    try {
+      return settings.get()
+    } catch {
+      return undefined
+    }
+  }
+  const createUnavailableCompanionPaneSettingsPort = (): CompanionPaneSettingsPort => {
+    const catalog = createCompanionPanelCatalog()
+    return {
+      catalog,
+      isAvailable: () => false,
+      probeStatus: () => ({ hostSetting: parseCompanionSettings(readTuiSettingsDocSafely()).host, state: 'unavailable' }),
+      warmProbe: async () => undefined,
+      subscribeProbeChange: () => () => {},
+    }
+  }
+  const injectedCompanionPort = runner.companionPaneSettings
+  const companionPort: CompanionPaneSettingsPort = injectedCompanionPort !== undefined
+    && typeof injectedCompanionPort.isAvailable === 'function'
+    ? injectedCompanionPort
+    : createUnavailableCompanionPaneSettingsPort()
+
   const readDaemonSetupStatus: DaemonSetupReadStatus | undefined = daemonAdmin === undefined || 'reason' in daemonSetup
     ? undefined
     : settle => {
@@ -1378,6 +1414,24 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             diagnose: (label, detail) => runner.diag.warn(label, detail),
             requestRender,
             done,
+          })
+        },
+        createCompanionPanePage: (done, onAuthoritativeChange) => {
+          const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          return new CompanionPaneConfiguratorPage({
+            companion: companionPort,
+            readDocument: readTuiSettingsDocSafely,
+            commit: commitCompanionField,
+            runOwned: (label, task, onError) => {
+              runOwned(label, task, {
+                diag: runner.diag,
+                sessionId: () => runner.currentSessionId,
+                ...(onError === undefined ? {} : { onError }),
+              })
+            },
+            requestRender,
+            done,
+            onAuthoritativeChange,
           })
         },
         // C2-R5: the two same-lease professional pages. Each factory returns
@@ -2335,6 +2389,8 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     | 'notification-mode' | 'notification-method' | 'terminal-progress'
     | 'local-shell-sandbox'
     | 'footer-mode'
+    | 'companion-open-mode' | 'companion-host' | 'companion-min-columns'
+    | 'companion-split-percent' | 'companion-disabled-panels'
 
   /**
    * The STORED value of one document field, read exactly as the document holds
@@ -2359,6 +2415,11 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       case 'terminal-progress': return doc.terminalProgress
       case 'local-shell-sandbox': return doc.localShellSandbox
       case 'footer-mode': return doc.footer
+      case 'companion-open-mode': return doc.companionOpenMode
+      case 'companion-host': return doc.companionHost
+      case 'companion-min-columns': return doc.companionMinColumns
+      case 'companion-split-percent': return doc.companionSplitPercent
+      case 'companion-disabled-panels': return doc.companionDisabledPanels ?? ''
       default: {
         // Exhaustiveness fence: a new TuiSettingsField must add its own
         // document mapping here instead of inheriting another field's value.
@@ -2868,6 +2929,67 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       )
     }
     return verifyCommittedField(spec.field, spec.value)
+  }
+
+  const commitCompanionField = async (
+    field: CompanionPaneField,
+    value: string,
+  ): Promise<SettingsWorkspaceCommitOutcome> => {
+    switch (field) {
+      case 'companion-open-mode':
+        if (!isCandidateOf(value, COMPANION_OPEN_MODES)) {
+          return { outcome: 'not-saved', reason: `"${value}" is not a companion open mode candidate` }
+        }
+        return commitPersistedOnlyField({
+          field: 'companion-open-mode',
+          value,
+          document: doc => ({ ...doc, companionOpenMode: value }),
+          localNoun: 'the companion open mode',
+        })
+      case 'companion-host':
+        if (!isCandidateOf(value, COMPANION_HOST_SETTINGS)) {
+          return { outcome: 'not-saved', reason: `"${value}" is not a companion pane host candidate` }
+        }
+        return commitPersistedOnlyField({
+          field: 'companion-host',
+          value,
+          document: doc => ({ ...doc, companionHost: value }),
+          localNoun: 'the companion pane host',
+        })
+      case 'companion-min-columns':
+      case 'companion-split-percent': {
+        const min = field === 'companion-min-columns' ? 80 : 25
+        const max = field === 'companion-min-columns' ? 300 : 65
+        const trimmed = value.trim()
+        const number = Number(trimmed)
+        if (!/^\d+$/u.test(trimmed) || !Number.isInteger(number) || number < min || number > max) {
+          return { outcome: 'not-saved', reason: `"${value}" is outside the companion setting range (${min} to ${max})` }
+        }
+        const canonical = String(number)
+        return commitPersistedOnlyField({
+          field,
+          value: canonical,
+          document: doc => field === 'companion-min-columns'
+            ? { ...doc, companionMinColumns: canonical }
+            : { ...doc, companionSplitPercent: canonical },
+          localNoun: field === 'companion-min-columns' ? 'the companion minimum columns' : 'the companion split width',
+        })
+      }
+      case 'companion-disabled-panels': {
+        let canonical: string
+        try {
+          canonical = serializeDisabledPanels(value.split(','))
+        } catch (error) {
+          return { outcome: 'not-saved', reason: safeErrorMessage(error) }
+        }
+        return commitPersistedOnlyField({
+          field: 'companion-disabled-panels',
+          value: canonical,
+          document: doc => ({ ...doc, companionDisabledPanels: canonical }),
+          localNoun: 'the companion panel overrides',
+        })
+      }
+    }
   }
 
   /**
@@ -3586,6 +3708,21 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // stored raw value (never the consumer default) is what the Detail shows.
     const storedBusyEnter = storedCandidateFactOf(doc?.busyEnter, doc !== undefined, BUSY_ENTER_CANDIDATES, 'unknown — document unavailable')
     const storedFullscreen = storedCandidateFactOf(doc?.fullscreen, doc !== undefined, FULLSCREEN_CANDIDATES, 'unknown')
+    const companionSummary = (() => {
+      if (!companionPort.isAvailable()) return 'Unavailable'
+      const settings = parseCompanionSettings(doc)
+      if (settings.openMode === 'fullscreen') return 'Fullscreen'
+      const panels = companionPort.catalog.list()
+      const enabled = panels.filter(panel => isPanelSplitEnabled(settings, panel.panelId)).length
+      const mode = settings.openMode === 'auto' ? 'Auto' : 'Split'
+      const probe = companionPort.probeStatus()
+      const host = probe.state === 'ready' && probe.hostId !== undefined
+        ? probe.hostId
+        : settings.host === 'auto' ? undefined : settings.host
+      return host === undefined
+        ? `${mode} · ${enabled}/${panels.length} panels`
+        : `${mode} · ${enabled}/${panels.length} panels · ${host}`
+    })()
     // C2-R5: the Footer mode is a PERSIST-FIRST TUI-document field. `command` is
     // a real USER opt-in whose live surface is the persisted fallback, so it is
     // displayed as `command (manual)` — never as an invalid value and never as a
@@ -4176,6 +4313,19 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             + 'Read-only when the settings document cannot be read; writes are refused while the configuration is not current.',
           specialist: 'keybindings',
           specialistAvailable: keybindingModel !== undefined,
+        },
+        {
+          id: 'companion-pane',
+          category: 'input-terminal',
+          label: 'Companion pane…',
+          summary: companionSummary,
+          scope: 'Client companion pane · TUI settings document',
+          freshness: configuredFreshness,
+          description: 'Configure global companion pane open mode, host adapter, minimum column threshold, '
+            + 'split width percentage, and per-panel right-split toggles. Values are stored in the TUI settings '
+            + 'document; writes are refused while configuration is not current.',
+          specialist: 'companion-pane',
+          specialistAvailable: true,
         },
         // ── C2-R3: the Agent category's five real rows, in their FROZEN order
         //    (the detail descriptions keep the Permissions / Delegation /

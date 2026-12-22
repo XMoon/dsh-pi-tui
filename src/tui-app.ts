@@ -2255,6 +2255,11 @@ export interface SettingsWorkspaceOpenOptions {
   readonly createAcpAccessPage?: (
     done: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
+  /** The companion pane detail tenant factory (same Settings lease). */
+  readonly createCompanionPanePage?: (
+    done: () => void,
+    onAuthoritativeChange: () => void,
+  ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
 }
 
 /** The live row handle of an OPEN `SettingsList` overlay: a section whose
@@ -31137,6 +31142,9 @@ export class TuiApp {
       ...(options.createAcpAccessPage === undefined
         ? {}
         : { createAcpAccessPage: options.createAcpAccessPage }),
+      ...(options.createCompanionPanePage === undefined
+        ? {}
+        : { createCompanionPanePage: options.createCompanionPanePage }),
       // The clipboard capability stays the SAME Client-local `copySelection` the
       // rest of the surface already uses; the settlement re-proves THIS workspace
       // record before it may notify.

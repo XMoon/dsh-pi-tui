@@ -100,6 +100,7 @@ export function createSessionHubTerminalAttach(
     let skippedStale = false
     const spec: CompanionTargetSpec = {
       targetKey: `terminal:${sessionId}:${terminalId}`,
+      panelId: 'terminal',
       slotClass: 'interactive',
       title: specOptions?.title ?? 'Terminal',
       payload: { kind: 'terminal', sessionId, terminalId },

@@ -43,6 +43,12 @@ import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
 import { createCompanionPaneController, type CompanionPaneController } from './companion/pane-controller.ts'
 import { createGatedCompanionRouter } from './companion/open-router.ts'
+import { createCompanionPanelCatalog, type CompanionPaneSettingsPort } from './companion/panel-registry.ts'
+import {
+  COMPANION_SETTINGS_DEFAULTS,
+  parseCompanionSettings,
+  type CompanionHostSetting,
+} from './companion/settings.ts'
 import { runTerminalAttach } from '../tui/terminal/attach-session.ts'
 import { createSessionHubTerminalAttach } from './bootstrap/companion-terminal-host.ts'
 import { buildCompanionClientArgv } from './companion/launch-payload.ts'
@@ -652,6 +658,27 @@ export function applyRunnerWithRuntime(
    * the TSP branch always falls back to the unchanged fullscreen-only router.
    */
   const companionRouter = createGatedCompanionRouter(() => companionController, () => tspRendererActive)
+  const companionCatalog = createCompanionPanelCatalog()
+  const unavailableCompanionHostSetting = (): CompanionHostSetting => {
+    try {
+      return parseCompanionSettings(tuiSettings?.get()).host
+    } catch {
+      return COMPANION_SETTINGS_DEFAULTS.host
+    }
+  }
+  const companionPaneSettings: CompanionPaneSettingsPort = {
+    catalog: companionCatalog,
+    isAvailable: () => !tspRendererActive && companionController !== undefined,
+    probeStatus: () => !tspRendererActive && companionController !== undefined
+      ? companionController.probeStatus()
+      : { hostSetting: unavailableCompanionHostSetting(), state: 'unavailable' },
+    warmProbe: hostOverride => !tspRendererActive && companionController !== undefined
+      ? companionController.warmProbe(hostOverride)
+      : Promise.resolve(undefined),
+    subscribeProbeChange: listener => !tspRendererActive && companionController !== undefined
+      ? companionController.subscribeProbeChange(listener)
+      : () => {},
+  }
   let companionCommittedSessionId: (() => string | undefined) | undefined
   let refreshAutoResumeAfterPluginChange: (() => void) | undefined
   const surface = createSurfaceRuntime<SessionEvent>({
@@ -2880,6 +2907,7 @@ export function applyRunnerWithRuntime(
         beginClientWrite: () => submission.beginClientWrite(),
       },
       tuiSettings,
+      companionPaneSettings,
       displayState,
       get agents() { return lifecycleAgents },
       imageLimits: () => undefined,
@@ -4560,7 +4588,7 @@ export function applyRunnerWithRuntime(
         ownership,
         diag,
         terminal: backend.terminal,
-        canSplitRight: () => companionRouter.canSplitRight(),
+        canSplitRight: () => companionRouter.canSplitRight('terminal'),
         attachTerminal: createSessionHubTerminalAttach({
           activeParentSessionId,
           runExclusive: run => surface.app.runExclusiveTerminal(run),

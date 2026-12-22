@@ -376,6 +376,7 @@ test('the four companion preferences write through the real Host settings author
   assert.equal(settings.get().companionHost, 'auto')
   assert.equal(settings.get().companionMinColumns, '120')
   assert.equal(settings.get().companionSplitPercent, '45')
+  assert.equal(settings.get().companionDisabledPanels, '')
 
   const descriptor = () => {
     const row = host.ctx.get('settings')!.describe().find(entry => entry.ns === 'pi-tui-preferences')
@@ -387,6 +388,7 @@ test('the four companion preferences write through the real Host settings author
     ['companionHost', 'tmux'],
     ['companionMinColumns', '160'],
     ['companionSplitPercent', '60'],
+    ['companionDisabledPanels', 'job,subagent'],
   ] as const) {
     await settings.replace({ ...settings.get(), [field]: value })
     assert.equal(descriptor().effective[field], value, `${field} is authoritative on the Host`)
@@ -402,6 +404,7 @@ test('the four companion preferences write through the real Host settings author
     ['companionHost', 'tmux'],
     ['companionMinColumns', '160'],
     ['companionSplitPercent', '60'],
+    ['companionDisabledPanels', 'job,subagent'],
   ] as const) {
     assert.equal(after.user[field], value, `an unrelated theme write never unsets ${field}`)
     assert.equal(after.effective[field], value)
@@ -412,4 +415,5 @@ test('the four companion preferences write through the real Host settings author
   assert.match(persisted, /companionHost:\s*tmux/u)
   assert.match(persisted, /companionMinColumns:\s*['"]?160['"]?/u)
   assert.match(persisted, /companionSplitPercent:\s*['"]?60['"]?/u)
+  assert.match(persisted, /companionDisabledPanels:\s*['"]?job,subagent['"]?/u)
 })
