@@ -39,6 +39,7 @@ import type { TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import type { ContributionHealth } from '../../src/extension/public-types.ts'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 
 /** The concrete extension service members this case drives (the public
  *  registration path plus the internal health ledger the runner reads). */
@@ -230,6 +231,7 @@ async function setupEnvironment(): Promise<Harness> {
     // approval row is withheld; no Session is created or read.
     currentSessionId: undefined,
     policy: unconfiguredPolicyObservation(),
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => undefined,
     isSessionScopeCurrent: () => false,
     currentSessionStats: async () => undefined,

@@ -83,6 +83,7 @@ function createDirectSettingsFixture(overrides: Record<string, unknown> = {}) {
   return { settings, calls, document: get, revision: () => revision }
 }
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 import type { AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation } from '../../src/runtime/config-port.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -986,6 +987,7 @@ function setup(options: HarnessOptions = {}): Harness {
     // precedence, so an Agent case can pin the scope without composing About
     // statistics; `liveSession` remains the About composition.
     currentSessionId: options.liveSession?.sessionId ?? agent.sessionId,
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => {
       const sessionId = agent.sessionId ?? options.liveSession?.sessionId
       return sessionId === undefined ? undefined : { sessionId, generation: 1 }
@@ -8664,6 +8666,7 @@ test('a narrow Account deeplink → rail-browse About reads nothing; Enter reads
     clearExtensionError: () => {},
     captureExtensionHealthRef: () => () => {},
     currentSessionId: 'sess-narrow',
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => capturedScope,
     isSessionScopeCurrent: () => true,
     currentSessionStats: async () => {

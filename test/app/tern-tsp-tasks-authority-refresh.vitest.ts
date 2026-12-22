@@ -36,6 +36,7 @@ import type { SurfaceCommandSummary } from '../../src/domain/catalog/surface.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { wireNodes } from '../support/tsp-picker-wire.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 
 const TASKS_ACTION = 'dsh.footer.tasks.open'
 const SESSION_ID = 'sess-authority-refresh'
@@ -131,6 +132,7 @@ async function mountChain(): Promise<Chain> {
     cwd: '/tmp',
     sessionCwd: () => '/tmp',
     signal: new AbortController().signal,
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     clientCommands: createClientCommandRegistry(parseCommand),
     requireLiveSessionScope: async () => ({}) as never,
     openTasksBrowser: () => { tasksOpens.push(1) },
@@ -204,6 +206,7 @@ async function mountChain(): Promise<Chain> {
         sessionStatus: () => undefined,
       } as never,
       sessionWorkspaceFacts: {} as never,
+      sessionAutoResume: unavailableSessionAutoResumePort(),
       hostDirectoryBrowse: {} as never,
       sessionWriter: {
         prompt: async () => ({ kind: 'committed' as const, value: undefined }),

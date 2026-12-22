@@ -94,14 +94,6 @@ function stubRunner(
     requestClientReload?: () => ClientReloadCommandResult
     sidechatAvailable?: () => boolean
     sessionAutoResume?: import('../../src/runtime/session-auto-resume-port.ts').SessionAutoResumePort
-    extensionCommands?: readonly {
-      readonly id: string
-      readonly name: string
-      readonly description: string
-      readonly sessionless: boolean
-      readonly owner: string
-      readonly generation: number
-    }[]
   } = {},
 ): TuiCommandRunner {
   let displayPreset: 'focus' | 'compact' | 'full' = 'full'
@@ -242,13 +234,7 @@ function stubRunner(
     enterView: async () => {},
     requestExit: () => {},
     ...(options.requestClientReload === undefined ? {} : { requestClientReload: options.requestClientReload }),
-    extensions: options.extensionCommands === undefined
-      ? undefined
-      : {
-          commands: {
-            snapshot: () => ({ entries: options.extensionCommands, revision: 1 }),
-          },
-        } as never,
+    extensions: undefined,
     exit: () => {},
   }
 }

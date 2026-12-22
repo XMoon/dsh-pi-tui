@@ -93,6 +93,7 @@ import { foldWireNodes, wireNodes, type WireNode } from '../support/tsp-picker-w
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -923,6 +924,7 @@ async function mountChain(
     cwd: home,
     sessionCwd: () => home,
     signal: new AbortController().signal,
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     clientCommands: createClientCommandRegistry(parseCommand),
     hostShellCompletion: undefined,
     imageStore: images,

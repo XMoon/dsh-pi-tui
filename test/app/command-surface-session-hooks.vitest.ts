@@ -87,6 +87,7 @@ function composeSurface(session: { readonly validateAutoWorkspace?: () => Promis
     backend: {
       kind: 'remote',
       sessionReader: {} as never,
+      sessionAutoResume: scopeFacts.sessionAutoResume,
       sessionWorkspaceFacts: {} as never,
       hostDirectoryBrowse: {} as never,
       sessionWriter: {} as never,
