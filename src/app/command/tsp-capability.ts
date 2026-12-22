@@ -67,62 +67,6 @@ export const TSP_SUPPORTED_TUI_BUILTINS: ReadonlySet<string> = new Set([
 ])
 
 /**
- * PR4-B2-A: the commands whose RESULT TEXT needs an explicit owner on the
- * card-less transport. The Direct command plane appends `command/run` +
- * `command/done` (the transcript card) for a TUI-owned line; the Remote Client
- * command registry appends nothing, so a returned `CommandResult` would have no
- * visible owner there. This set is the B2-A notice scope: it is derived from the
- * admitted set above plus the argument-shaped `/logout`, and it is deliberately
- * NOT a routing authority — the classifier and the gate above own that.
- *
- * The scope is ERROR-ONLY: its one production consumer publishes a returned
- * `CommandResult` solely when `kind === 'error'` and the text is non-empty
- * (`app/submission/controller.ts`, the card-less Client-registry branch). A
- * successful result is never announced from here.
- *
- * Image UX PR3-B2: `/attach` and `/image` therefore stay IN this set. Their
- * synchronous `CommandResult.error` branches (a bare command, a malformed
- * argument, an unavailable draft composer) run no intake at all, so this notice
- * is their ONLY visible outcome on a renderer without a command card; dropping
- * them here would silently swallow a real refusal. Their asynchronous intake is
- * unaffected: every outcome message (and every failure) is owned by the mounted
- * composer. A success is announced only after the intake reached its own commit
- * point — an image's bytes staged, or a generic regular file's metadata draft
- * staged from a bounded signature probe (its content streams at submit time) —
- * AND the canonical token was inserted.
- */
-export const TSP_B2A_RESULT_NOTICE_COMMANDS: ReadonlySet<string> = new Set([
-  ...TSP_SUPPORTED_TUI_BUILTINS,
-  // The Session Browser family is admitted only when its presenter is mounted,
-  // but its card-less error result still needs a visible owner.
-  'sessions', 'resume', 'search',
-  'logout',
-  // M4 PR4: `/reload-client` is NOT a TSP-supported builtin (the TSP renderer
-  // keeps its existing post-classification refusal), but its refusal/counter-
-  // example text must reach the user on the card-less PiTui split Client: the
-  // Remote Client command registry appends no result card. Membership here is
-  // notice ownership only — this set is never a routing authority.
-  'reload-client',
-  // PR-Q: an unavailable queue sheet returns a real error result; on the
-  // card-less route this set is its ONLY visible owner.
-  'queue',
-  // UX PR1: the bare `/skill` usage error must reach the user on the card-less
-  // Remote PiTui command registry, which appends no result card. This only
-  // gives the existing error-result notice sink a visible owner for the bare
-  // client command; the explicit `/skill <name>` line is a skill invocation,
-  // so it never takes this Client-command error branch. This set is never a
-  // routing authority, and `skill` stays outside TSP_SUPPORTED_TUI_BUILTINS.
-  'skill',
-  // `/auto-resume` is a PiTui-only overlay entry; its unavailable/error
-  // results still need the single card-less notice owner when the client
-  // command route runs without the PiTui overlay renderer.
-  'auto-resume',
-  // `/terminals` is likewise a PiTui-only overlay entry; its error results
-  // need the same card-less notice owner.
-  'terminals', 'term',
-])
-
-/**
  * Which native TUI builtin presenters the mounted renderer actually installed.
  * A capability is admitted only when the presenter exists, so a renderer that
  * lacks the node kinds (or never mounted the picker) refuses the command instead

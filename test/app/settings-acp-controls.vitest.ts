@@ -57,6 +57,7 @@ import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.
 import { selectSettingsCategory } from '../support/settings-rail.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { unconfiguredPolicyObservation } from '../support/session-policy-fake.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 
 const DOWN = '\x1b[B'
 const UP = '\x1b[A'
@@ -503,6 +504,7 @@ function setup(options: {
     captureExtensionHealthRef: () => () => {},
     currentSessionId: undefined,
     policy: unconfiguredPolicyObservation(),
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => undefined,
     isSessionScopeCurrent: (scope: unknown) => scope === generation,
     currentSessionStats: async () => undefined,

@@ -27,6 +27,7 @@ import type { AccountObservation, AccountObservationLease, AccountView, Authoriz
 import { waitForFrame } from '../support/frame-wait.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 
 const ACP_STARTUP_PREFERENCE_GENERATION: object = {}
@@ -177,6 +178,7 @@ function open(width = 120, height = 40, authorizationOverride?: unknown): Harnes
     clearExtensionError: () => {},
     captureExtensionHealthRef: () => () => {},
     currentSessionId: undefined,
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => undefined,
     // C3 About seams (no StatusRuntime in this stub; sessionless capture).
     isSessionScopeCurrent: () => false,

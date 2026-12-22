@@ -353,6 +353,8 @@ export interface TuiCommandRunner {  ctx: Context
     toggleSide(): Promise<CommandResult>
     openSideList(): CommandResult
   }
+  /** Whether the optional sidechat plugin is mounted for this profile. */
+  readonly sidechatAvailable?: () => boolean
   /** `/terminals` and its `/term` alias entry into the Session Hub. */
   readonly openTerminalsHub?: () => CommandResult
   /** The ONE user-selected child model write (`subagents.selectModelByUser`). */
@@ -1635,8 +1637,20 @@ export function registerTuiCommands(
     // position (command or path).
     const hostShellCompletion = runner.hostShellCompletion
     if (app !== undefined) {
+      const sidechatAvailable = runner.sidechatAvailable?.() !== false
+      const autoResumeAvailable = runner.sessionAutoResume.getSnapshot().availability === 'available'
+      const pituiVisible = display.filter(command => {
+        // Provenance screen (same precedence as the TSP screen below): never hide
+        // a genuine Host command, live Skill wrapper or extension contribution.
+        if (hostOriginDescriptors.has(command.name)) return true
+        if (skillDisposers.has(command.name)) return true
+        if (clientCommands.get(command.name) === undefined) return true
+        if (command.name === 'side') return sidechatAvailable
+        if (command.name === 'auto-resume') return autoResumeAvailable
+        return true
+      })
       app.setCommandCompletions(
-        display.map(command => ({
+        pituiVisible.map(command => ({
           name: command.name,
           description: command.description,
           argumentHint: command.input?.hint,

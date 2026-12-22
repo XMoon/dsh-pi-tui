@@ -30,6 +30,7 @@ import { createSessionPresentation } from './surface/session-presentation.ts'
 import { createStatusRuntime, type StatusRuntime } from './surface/status-runtime.ts'
 import {
   createSideSurfaceController,
+  mapSideCommandResult,
   type SideOperationResult,
   type SideSurfaceController,
 } from './surface/side-surface-runtime.ts'
@@ -652,6 +653,7 @@ export function applyRunnerWithRuntime(
    */
   const companionRouter = createGatedCompanionRouter(() => companionController, () => tspRendererActive)
   let companionCommittedSessionId: (() => string | undefined) | undefined
+  let refreshAutoResumeAfterPluginChange: (() => void) | undefined
   const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       // SB-3: late-bound Client-root archive fact (assigned right after the
@@ -675,6 +677,7 @@ export function applyRunnerWithRuntime(
       diag,
       createPluginManagerPanel: createPluginManagerWorkspacePanel,
       onPluginInventoryCommitted: snapshot => {
+        refreshAutoResumeAfterPluginChange?.()
         const reconcile = override.reconcilePluginInventory
         if (reconcile === undefined) return
         runDetached('remote client extension inventory reconcile', () => reconcile(snapshot), { diag })
@@ -2369,9 +2372,10 @@ export function applyRunnerWithRuntime(
     // after this block).
     let statusRuntimeRef: StatusRuntime | undefined
     const sideCommandResult = (result: SideOperationResult): import('@deepseek-ai/dsh-commands').CommandResult =>
-      result.kind === 'error'
-        ? { kind: 'error', text: result.text ?? 'Side conversation failed.' }
-        : { kind: 'success', ...(result.text === undefined || result.text === '' ? {} : { text: result.text }) }
+      mapSideCommandResult(
+        result,
+        companionMode ? undefined : text => { surface.display.notify(text, 'info') },
+      )
     const sessionPolicyObservation = createSessionPolicyObservation({
       read: (sessionId, signal) => backend.sessionPolicy.read(sessionId, signal),
       generation: (): object | undefined =>
@@ -2550,6 +2554,7 @@ export function applyRunnerWithRuntime(
         return sideSurfaceRef.withSideWriter(side, task)
       },
       lastSideAssistantText: side => sideSurfaceRef?.lastSideAssistantText(side),
+      sidechatAvailable: () => backend.sidechat.available(),
       sidechatControl: {
         openNewSide: async () => sideCommandResult(
           sideSurfaceRef === undefined
@@ -2576,6 +2581,7 @@ export function applyRunnerWithRuntime(
             sideSurfaceRef.exitToMain({ restoreMainDraft: true })
             return { kind: 'success' }
           }
+          if (!companionMode) surface.display.notify('Already in the main conversation', 'info')
           return { kind: 'success', text: 'Already in the main conversation' }
         },
         quoteSideToMain: async () => sideCommandResult(
@@ -4873,6 +4879,15 @@ export function applyRunnerWithRuntime(
     installRuntimeEventWiring({ ctx, direct: false, surface })
     const disposeCredentialSubscription = backend.config.credentials.onChanged(() => surface.routeProviderRefresh())
     lifecycleController.signal.addEventListener('abort', disposeCredentialSubscription, { once: true })
+    if (!companionMode) {
+      refreshAutoResumeAfterPluginChange = () => {
+        if (cleanedUp || lifecycleController.signal.aborted) return
+        if (backend.sessionAutoResume.getSnapshot().availability !== 'unavailable') return
+        runDetached('auto-resume plugin inventory refresh', async () => {
+          await backend.sessionAutoResume.refresh(lifecycleController.signal)
+        }, { diag })
+      }
+    }
     if (rendererMount === undefined && !lifecycleController.signal.aborted && !companionMode) {
       const disposeAutoResumeNotices = observeAutoResumeNotices(backend.sessionAutoResume, {
         isOverlayOpen: () => surface.app.isAutoResumeOverlayOpen(),

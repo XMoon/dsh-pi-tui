@@ -61,6 +61,7 @@ import type {
   SurfaceDisplaySeam,
 } from '../../app/surface/display-seam.ts'
 import type { SubmissionComposerPort } from '../../app/submission/composer-port.ts'
+import { recordClientCommandErrorNotice } from '../../app/command/client-command-registry.ts'
 import type { ExitSessionActivity } from '../../domain/command/policy.ts'
 import type { SubmitPendingDetail } from '../../app/submission/ack.ts'
 import type { SettledQuestionAnswersLookup, SurfaceInteractionPresenter } from '../../app/surface/interaction-presenter.ts'
@@ -4484,6 +4485,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     },
     notify(text, kind = 'info') {
       if (disposed) return
+      if (kind === 'error') recordClientCommandErrorNotice(text)
       noticeSeq += 1
       dock.notices = [...dock.notices.slice(-(NOTICE_LIMIT - 1)), { id: `n${noticeSeq}`, text, kind }]
       render()

@@ -27,10 +27,13 @@ import type { WriteOutcome } from '../../src/runtime/session-writer-port.ts'
 import { SessionOperationBarrier, TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
+import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
+import { createCommandSurface, type CommandSurfaceDeps } from '../../src/app/command/surface.ts'
+import type { ModelSelectionValue } from '../../src/domain/session/model-selection.ts'
 
 
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
@@ -89,6 +92,8 @@ function stubRunner(
     generation?: () => number
     /** M4 PR4: the injected process-owned `/reload-client` capability. */
     requestClientReload?: () => ClientReloadCommandResult
+    sidechatAvailable?: () => boolean
+    sessionAutoResume?: import('../../src/runtime/session-auto-resume-port.ts').SessionAutoResumePort
   } = {},
 ): TuiCommandRunner {
   let displayPreset: 'focus' | 'compact' | 'full' = 'full'
@@ -119,6 +124,8 @@ function stubRunner(
     mcpServers: unavailableMcpServers(),
     diag,
     ...sessionScopeFacts(() => state.agent, () => options.generation?.() ?? 1, catalog.skills),
+    ...(options.sessionAutoResume === undefined ? {} : { sessionAutoResume: options.sessionAutoResume }),
+    ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
     backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
@@ -230,6 +237,173 @@ function stubRunner(
     extensions: undefined,
     exit: () => {},
   }
+}
+
+function autoResumePort(initial: 'available' | 'unavailable'): {
+  readonly port: import('../../src/runtime/session-auto-resume-port.ts').SessionAutoResumePort
+  readonly listenerCount: () => number
+  publish(availability: 'available' | 'unavailable'): void
+} {
+  let snapshot: import('../../src/runtime/session-auto-resume-port.ts').SessionAutoResumeSnapshot = initial === 'available'
+    ? { availability: 'available', view: null }
+    : { availability: 'unavailable' }
+  const listeners = new Set<() => void>()
+  const port = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    refresh: async () => snapshot,
+    decide: async () => false,
+    dispose: () => { listeners.clear() },
+  }
+  return {
+    port,
+    listenerCount: () => listeners.size,
+    publish: (availability) => {
+      snapshot = availability === 'available' ? { availability: 'available', view: null } : { availability: 'unavailable' }
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+function composeCompletionSurface(options: {
+  readonly autoResume: ReturnType<typeof autoResumePort>
+  readonly sidechatAvailable?: () => boolean
+}) {
+  const app = new TuiApp(new VirtualTerminal(80, 24), { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  const ctx = new Context()
+  const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+  const scopeFacts = sessionScopeFacts(() => undefined, () => 0)
+  const deps = {
+    ctx,
+    logError: () => {},
+    diag,
+    signal: new AbortController().signal,
+    app: () => app,
+    notify: () => {},
+    liveAgent: () => undefined,
+    sessionScope: {
+      capture: () => scopeFacts.captureSessionScope(),
+      captureLive: () => undefined,
+      isCurrent: (scope: never) => scopeFacts.isSessionScopeCurrent(scope),
+    },
+    ownership: { generation: () => 0, currentSessionId: () => undefined },
+    transition: { pending: () => false, run: async (task: () => Promise<unknown>) => task() },
+    clientCommands: createClientCommandRegistry(parseCommand),
+    direct: {
+      sessionStats: async () => undefined,
+      lastAssistantText: async () => undefined,
+      promptAdmission: async (_agent: never, _hasImages: boolean, task: () => Promise<unknown>) => task(),
+    },
+    catalog: {
+      skills: {
+        listHumanSkills: async () => ({ skills: [], complete: true }),
+        onSkillsChange: () => () => {},
+      },
+    },
+    toCatalogAgent: (agent: never) => agent,
+    presets: {
+      launch: undefined,
+      pending: () => undefined,
+      setPending: () => {},
+      current: () => undefined,
+      blank: () => undefined,
+    },
+    clientCwd: '/client',
+    surface: {
+      setNotificationMode: () => {},
+      setNotificationMethod: () => {},
+      currentNotificationMode: () => 'focused',
+      currentNotificationMethod: () => 'auto',
+      setTerminalProgressMode: () => {},
+      openJobView: () => {},
+      openTasksBrowser: () => {},
+      openScheduleWorkspace: () => ({ kind: 'success' }),
+      composer: () => app,
+      deliveredFilesSnapshot: () => undefined,
+      installTspCommandCompletions: () => {},
+      installTspInlineAttachmentStager: () => {},
+      tspCommandPickerCapabilities: () => ({}),
+    },
+    backend: {
+      kind: 'remote',
+      sessionReader: {},
+      sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
+      sessionWorkspaceFacts: {},
+      hostDirectoryBrowse: {},
+      sessionWriter: {},
+      interaction: {},
+      catalog: {
+        skills: {
+          listHumanSkills: async () => ({ skills: [], complete: true }),
+          onSkillsChange: () => () => {},
+        },
+      },
+      config: settingsDirectPageConfig({
+        configReadiness: () => 'ready' as const,
+        permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
+      }),
+      hostFile: {},
+      webAccess: unavailableWebAccess(),
+      acpAccess: unavailableAcpAccess(),
+      mcpServers: unavailableMcpServers(),
+      hostShellCompletion: {},
+      sessionAutoResume: options.autoResume.port,
+      terminal: {},
+      sessionPolicy: unconfiguredSessionPolicyPort(),
+    },
+    session: {
+      ensureSession: async () => {},
+      withWriter: async (_scope: never, task: () => Promise<unknown>) => task(),
+      switchSession: async () => undefined,
+      forkSession: async () => ({ kind: 'committed', value: undefined }),
+      isNavigationCurrent: () => false,
+      transitionTo: async () => ({ ok: false, message: 'not exercised' }),
+    },
+    status: {
+      forceContextMeasurementResult: () => ({ value: undefined, observation: 'unavailable' }),
+      sessionCwd: () => '/client',
+      refresh: () => {},
+      updateWelcomeCard: () => {},
+      subscribeSessionScopeInvalidation: () => () => {},
+    },
+    settings: { applyFooterSettings: () => {}, setDisplayPreset: () => ({ applied: true }) },
+    model: {
+      selected: { get current() { return undefined } },
+      setPending: () => {},
+    },
+    viewer: { enterView: async () => {} },
+    drafts: { images: new DraftImageStore(), files: new DraftFileStore() },
+    extensions: { current: () => undefined, recordError: () => {}, clearError: () => {} },
+    pluginManager: { page: () => undefined },
+    client: { runCopyCommand: async () => ({ code: 0 }), copyEnv: {} },
+    submission: {
+      prepareDeps: () => ({}) as never,
+      settleQueueRecalls: () => {},
+      beginClientWrite: () => () => {},
+    },
+    promptState: {
+      progressUpdates: { mode: 'milestones' },
+      responseStyle: { style: 'default' },
+      gitAttribution: { mode: 'off' },
+    },
+    policy: unconfiguredPolicyObservation(),
+    tuiSettings: undefined,
+    displayState: { preset: 'full' } as never,
+    agents: {} as never,
+    imageLimits: () => undefined,
+    openRewindPicker: () => {},
+    requestExit: () => {},
+    exit: () => {},
+    ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
+  } as unknown as CommandSurfaceDeps<ModelSelectionValue, never>
+  const surface = createCommandSurface(deps)
+  surface.attachRuntime()
+  return { app, surface, autoResume: options.autoResume }
 }
 
 /** A fake skills service with scripted list/get and invocation policies. */
@@ -891,4 +1065,100 @@ test('`/reload-client` without a process capability is an explicit local refusal
     text: 'Client reload is available only in the split Client.',
   }, 'the absent process capability answers the fixed unavailable refusal — no Host RPC, no model prompt, no restart')
   app.stop()
+})
+
+test('PiTui completions hide unavailable side and auto-resume without changing command ownership', () => {
+  const ctx = new Context()
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  const autoResume = autoResumePort('unavailable')
+  const runner = stubRunner(ctx, app, { agent: undefined }, undefined, {
+    sidechatAvailable: () => false,
+    sessionAutoResume: autoResume.port,
+  })
+  registerTuiCommands(runner)
+  const names = app.commandCompletionsForTest().map(command => command.name)
+  assert.equal(runner.clientCommands.get('side') !== undefined, true)
+  assert.equal(runner.clientCommands.claimsLine({ name: 'side', rawInput: '' }), true)
+  assert.equal(runner.clientCommands.get('auto-resume') !== undefined, true)
+  assert.equal(runner.clientCommands.claimsLine({ name: 'auto-resume', rawInput: '' }), true)
+  assert.equal(names.includes('side'), false)
+  assert.equal(names.includes('auto-resume'), false)
+  for (const name of ['back', 'main', 'terminals', 'term']) {
+    assert.equal(names.includes(name), true, `/${name} stays visible`)
+  }
+  app.stop()
+})
+
+test('PiTui completions keep available optional commands', () => {
+  const ctx = new Context()
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  const available = stubRunner(ctx, app, { agent: undefined }, undefined, {
+    sidechatAvailable: () => true,
+    sessionAutoResume: autoResumePort('available').port,
+  })
+  registerTuiCommands(available)
+  const availableNames = app.commandCompletionsForTest().map(command => command.name)
+  assert.equal(availableNames.includes('side'), true)
+  assert.equal(availableNames.includes('auto-resume'), true)
+  app.stop()
+})
+
+test('PiTui completions keep a same-name genuine Host command', () => {
+  const hostApp = new TuiApp(new VirtualTerminal(80, 24), { onSubmit: () => {}, onExit: () => {} })
+  hostApp.start()
+  startedApps.add(hostApp)
+  const hostRunner = stubRunner(new Context(), hostApp, { agent: undefined }, undefined, {
+    sidechatAvailable: () => false,
+    sessionAutoResume: autoResumePort('unavailable').port,
+  })
+  registerTuiCommands(hostRunner, {
+    snapshot: snapshotOf({ commands: [{ name: 'side', description: 'Host side command' }] }),
+  })
+  const side = hostApp.commandCompletionsForTest().find(command => command.name === 'side')
+  assert.ok(side, 'the genuine Host /side row must survive the optional-command filter')
+  assert.equal(side.description, 'Host side command')
+  hostApp.stop()
+})
+
+test('auto-resume completion refreshes on availability flips and stops after catalog disposal', () => {
+  const autoResume = autoResumePort('unavailable')
+  const { app, surface } = composeCompletionSurface({ autoResume })
+  let setCalls = 0
+  const originalSet = app.setCommandCompletions
+  app.setCommandCompletions = function patchedSet(this: TuiApp, ...args: Parameters<TuiApp['setCommandCompletions']>) {
+    setCalls += 1
+    return originalSet.apply(this, args)
+  }
+  try {
+    surface.register({ snapshot: snapshotOf() })
+    const names = (): readonly string[] => app.commandCompletionsForTest().map(command => command.name)
+    assert.equal(names().includes('auto-resume'), false)
+    assert.equal(autoResume.listenerCount(), 1)
+
+    const baseline = setCalls
+    autoResume.publish('available')
+    assert.equal(names().includes('auto-resume'), true)
+    assert.equal(setCalls, baseline + 1, 'unavailable -> available refreshes completions once')
+    autoResume.publish('available')
+    assert.equal(setCalls, baseline + 1, 'an unchanged availability snapshot does not refresh')
+
+    autoResume.publish('unavailable')
+    assert.equal(names().includes('auto-resume'), false)
+    assert.equal(setCalls, baseline + 2)
+
+    surface.disposeCatalog()
+    assert.equal(autoResume.listenerCount(), 0)
+    const disposedCalls = setCalls
+    autoResume.publish('available')
+    assert.equal(setCalls, disposedCalls, 'a disposed catalog no longer reacts to availability')
+    assert.equal(names().includes('auto-resume'), false)
+  } finally {
+    app.setCommandCompletions = originalSet
+  }
 })

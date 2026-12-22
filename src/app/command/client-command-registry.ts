@@ -32,6 +32,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 
@@ -40,6 +41,26 @@ import type { CommandDefinition, CommandInvocation, CommandResult } from '@deeps
 export interface ClientCommandExecution {
   readonly commandId: string
   readonly result: CommandResult
+  /** Whether this exact execution already emitted an error notice itself. */
+  readonly errorNotified?: boolean
+}
+
+interface ClientCommandNoticeReceipt {
+  readonly errorTexts: Set<string>
+  settled: boolean
+}
+
+const activeClientCommandNotice = new AsyncLocalStorage<ClientCommandNoticeReceipt>()
+
+/**
+ * Attribute one error notice to the currently running Client command
+ * execution, if any. Only the exact returned error outcome that this
+ * execution actually notified is deduplicated; other failures remain visible,
+ * and background work outside the execution has no receipt at all.
+ */
+export function recordClientCommandErrorNotice(text: string): void {
+  const receipt = activeClientCommandNotice.getStore()
+  if (receipt !== undefined && !receipt.settled) receipt.errorTexts.add(text)
 }
 
 /** The definition shape a Client-owned command registers. */
@@ -122,8 +143,20 @@ export function createClientCommandRegistry(parse: (line: string) => { name: str
         attachments: [],
         signal,
       }
-      const result = await definition.handler(invocation as unknown as CommandInvocation)
-      return { commandId, result }
+      const receipt: ClientCommandNoticeReceipt = { errorTexts: new Set(), settled: false }
+      try {
+        const result = await activeClientCommandNotice.run(
+          receipt,
+          () => definition.handler(invocation as unknown as CommandInvocation),
+        )
+        return {
+          commandId,
+          result,
+          errorNotified: result.kind === 'error' && receipt.errorTexts.has(result.text),
+        }
+      } finally {
+        receipt.settled = true
+      }
     },
   }
 }

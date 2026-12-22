@@ -208,6 +208,7 @@ import type {
   SessionInspectorSelection,
 } from './app/command/session-browser-presentation.ts'
 import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
+import { recordClientCommandErrorNotice } from './app/command/client-command-registry.ts'
 import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
@@ -19231,6 +19232,7 @@ export class TuiApp {
     // arm a new auto-clear timer (or repaint) after `dispose()` retired the
     // one it owned. Old-generation callbacks are benign no-ops.
     if (this.disposed) return
+    if (kind === 'error') recordClientCommandErrorNotice(text)
     this.notifyText = text
     this.notifyKind = kind
     if (this.notifyTimer !== undefined) clearTimeout(this.notifyTimer)

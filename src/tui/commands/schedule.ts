@@ -28,6 +28,10 @@ export function registerScheduleCommand({ openScheduleWorkspace, registerTuiComm
   registerTuiCommand({
     name: 'schedule',
     description: 'Browse and manage the Host schedule',
+    // Claim argued lines so the explicit no-argument refusal below is reachable;
+    // without a descriptor the Client registry treats `/schedule <text>` as an
+    // ordinary submission and sends it to the model.
+    input: { hint: '' },
     handler: async invocation => {
       // The management screen has no positional grammar: an argument is a
       // user error, not a task path or an instruction.

@@ -161,6 +161,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly withSideWriter?: TuiCommandRunner['withSideWriter']
   readonly lastSideAssistantText?: TuiCommandRunner['lastSideAssistantText']
   readonly sidechatControl?: TuiCommandRunner['sidechatControl']
+  /** Whether the optional sidechat plugin is mounted for this profile. */
+  readonly sidechatAvailable?: () => boolean
   readonly openTerminalsHub?: TuiCommandRunner['openTerminalsHub']
   /** The ONE child model selection write (`subagents.selectModelByUser`). */
   readonly selectSubagentModel?: TuiCommandRunner['selectSubagentModel']
@@ -804,6 +806,8 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
   // lifetime, released by `disposeCatalog()` BEFORE the coordinator goes away.
   let observedRemoteConnectionGeneration: unknown | undefined
   let disposeRemoteConnectionGeneration: (() => void) | undefined
+  let disposeAutoResumeCompletions: (() => void) | undefined
+  let lastAutoResumeAvailable: boolean | undefined
 
   const skillsChangeGate = new CoalescingRefreshGate(() => {
     runOwned('skills/change refresh', async () => {
@@ -1343,6 +1347,15 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
             )
           })
       }
+      if (deps.app() !== undefined && disposeAutoResumeCompletions === undefined) {
+        lastAutoResumeAvailable = deps.backend.sessionAutoResume.getSnapshot().availability === 'available'
+        disposeAutoResumeCompletions = deps.backend.sessionAutoResume.subscribe(() => {
+          const next = deps.backend.sessionAutoResume.getSnapshot().availability === 'available'
+          if (next === lastAutoResumeAvailable) return
+          lastAutoResumeAvailable = next
+          refreshCommandCompletions?.()
+        })
+      }
     } catch (error) {
       // A failed registration must not lock the surface forever (a locked
       // flag would leave every later command resolving to a plain message
@@ -1456,6 +1469,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ...(deps.withSideWriter === undefined ? {} : { withSideWriter: deps.withSideWriter }),
       ...(deps.lastSideAssistantText === undefined ? {} : { lastSideAssistantText: deps.lastSideAssistantText }),
       ...(deps.sidechatControl === undefined ? {} : { sidechatControl: deps.sidechatControl }),
+      ...(deps.sidechatAvailable === undefined ? {} : { sidechatAvailable: deps.sidechatAvailable }),
       ...(deps.openTerminalsHub === undefined ? {} : { openTerminalsHub: deps.openTerminalsHub }),
       ...(deps.selectSubagentModel === undefined ? {} : { selectSubagentModel: deps.selectSubagentModel }),
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
@@ -1815,28 +1829,29 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
     return catalogRefreshRequest(request)
   }
   const disposeCatalog = (): void => {
-    // M3-6 PR2 §13.3.6: release the Remote generation listener FIRST (a
-    // late generation callback after disposal must not start a read), then
-    // dispose the coordinator. M3-6 PR3: both one-shot slots and the refresh
-    // request are retired BEFORE either callback runs, so a throwing official
-    // unsubscribe can neither skip the coordinator disposal nor leave a live
-    // refresh path behind this surface; the collected failure is surfaced
-    // after both attempts.
+    // M3-6 PR2/PR3: retire every subscription and the refresh request slot
+    // BEFORE any disposer runs, so a late callback cannot start a read or
+    // refresh and a throwing unsubscribe can neither skip the coordinator
+    // disposal nor leave a live path behind this surface.
     const generationUnsubscribe = disposeRemoteConnectionGeneration
     const skillsUnsubscribe = disposeSkillsChange
+    const autoResumeUnsubscribe = disposeAutoResumeCompletions
     const coordinator = catalogCoordinator
     disposeRemoteConnectionGeneration = undefined
     disposeSkillsChange = undefined
+    disposeAutoResumeCompletions = undefined
+    lastAutoResumeAvailable = undefined
     skillsChangeSubscribed = false
     catalogCoordinator = undefined
     // A late event can still reach the coalescing gate after teardown. Clearing
     // the request slot makes both refresh paths no-ops (they guard on undefined)
     // instead of touching the disposed coordinator.
     catalogRefreshRequest = undefined
-    // ORDER: the Host/Direct invalidation subscription is released FIRST (no
-    // late frame can start a read), then the Remote generation listener, then
-    // the coordinator. One throwing disposer never skips the remaining steps.
+    // Release the completion/availability listeners and catalog invalidations
+    // before disposing the coordinator. One throwing disposer never skips
+    // the remaining steps.
     runSyncDisposalSteps('command catalog disposal', [
+      () => autoResumeUnsubscribe?.(),
       () => skillsUnsubscribe?.(),
       () => generationUnsubscribe?.(),
       () => coordinator?.dispose(),

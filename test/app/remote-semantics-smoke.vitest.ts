@@ -38,6 +38,7 @@ import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.t
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 import type { WebProviderSettings } from '../../src/runtime/config-port.ts'
 
 /** ONE real readable capture; every Web write is bound to the observation the
@@ -668,6 +669,7 @@ async function mountSettingsWorkspace(
     captureExtensionHealthRef: () => () => {},
     currentSessionId: undefined,
     policy: unconfiguredPolicyObservation(),
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     captureLiveSessionScope: () => undefined,
     // C3 About seams: this fixture composes no StatusRuntime, so the
     // sessionless capture is the only reachable state (no scoped read can

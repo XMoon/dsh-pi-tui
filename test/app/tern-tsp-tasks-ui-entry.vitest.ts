@@ -17,6 +17,7 @@ import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { registerTuiCommands, type TuiCommandRunner } from '../../src/commands.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 
 interface Assembly {
   readonly installed: ReturnType<typeof registerTuiCommands>
@@ -42,6 +43,7 @@ function assemble(): Assembly {
     signal: new AbortController().signal,
     cwd: '/ws',
     sessionCwd: () => '/ws',
+    sessionAutoResume: unavailableSessionAutoResumePort(),
     clientCommands: {
       register: (definition: { name: string; handler?: unknown }) => {
         clientDefinitions.push(definition)

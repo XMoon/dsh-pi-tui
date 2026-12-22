@@ -25,6 +25,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { readImageFileUninjected, setImageReadForTest } from '../../src/client/media/image/intake.ts'
+import { unavailableSessionAutoResumePort } from '../support/session-auto-resume-fake.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => { disposeStartedApps() })
@@ -267,7 +268,7 @@ function composeSideSurface(options: {
         },
       } as never,
       sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) } as never,
-      sessionAutoResume: {} as never,
+      sessionAutoResume: unavailableSessionAutoResumePort(),
       terminal: {} as never,
       pluginManager: { page: () => undefined } as never,
     } as never,

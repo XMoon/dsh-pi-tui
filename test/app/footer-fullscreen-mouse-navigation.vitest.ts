@@ -582,6 +582,7 @@ async function startHarness(options: {
     backend: {
       kind: 'remote',
       sessionReader: runnerBase.sessionReader,
+      sessionAutoResume: scopeFacts.sessionAutoResume,
       sessionWorkspaceFacts: scopeFacts.sessionWorkspaceFacts,
       hostDirectoryBrowse: scopeFacts.hostDirectoryBrowse,
       sessionWriter: runnerBase.sessionWriter,
