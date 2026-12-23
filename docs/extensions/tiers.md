@@ -31,7 +31,8 @@ model per tier.
   managed overlays, `advanced.ui.interactive`), advanced editor control
   (`advanced.editor.control`), the imperative UI broker
   (select/confirm/input/notify), custom interactive UI (`ui.custom`) and the
-  host-state facade (theme/title/working/tools-expanded). See
+  host-state facade (theme/title/working/tools-expanded) and Advanced
+  companion panels (`advanced.companion.panel`). See
   `docs/extensions/advanced.md`.
 - **Unstable** (`UNSTABLE_API_LEVEL = 1`): raw input interception
   (`unstable.input.raw` — observe/consume/rewrite, exclusive raw ownership),

@@ -13,6 +13,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   ADVANCED_API_LEVEL,
   advanced,
+  type AdvancedCompanionPanelContribution,
+  type AdvancedCompanionPanelOpenResult,
   type AdvancedInputEvent,
   type AdvancedInteractiveComponent,
 } from '@xmoon76/dsh-pi-tui/extensions/advanced'
@@ -78,4 +80,20 @@ export function apply(ctx: Context): void {
   ui.editor.insertEditorText('')
   ui.editor.pasteToEditor('')
   ui.editor.requestEditorFocus()
+
+  if (service.api().capabilities.has('advanced.companion.panel')) {
+    const contribution: AdvancedCompanionPanelContribution = {
+      id: 'fixture-panel',
+      label: 'Advanced fixture panel',
+      description: 'Packed fixture companion panel',
+      slotClass: 'readonly-inspector',
+      create: () => ({
+        initialView: { kind: 'text', spans: [{ text: 'advanced fixture panel' }] },
+      }),
+    }
+    const panelHandle = ui.companion.registerPanel(contribution)
+    panelHandle.dispose()
+    const openResult: Promise<AdvancedCompanionPanelOpenResult> = ui.companion.openPanel('fixture-panel')
+    openResult.then(() => undefined, () => undefined)
+  }
 }

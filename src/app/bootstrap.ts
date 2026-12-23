@@ -43,7 +43,11 @@ import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
 import { createCompanionPaneController, type CompanionPaneController } from './companion/pane-controller.ts'
 import { createGatedCompanionRouter } from './companion/open-router.ts'
-import { createCompanionPanelCatalog, type CompanionPaneSettingsPort } from './companion/panel-registry.ts'
+import {
+  createCompanionPanelCatalog,
+  createDynamicCompanionPanelPluginSource,
+  type CompanionPaneSettingsPort,
+} from './companion/panel-registry.ts'
 import {
   COMPANION_SETTINGS_DEFAULTS,
   parseCompanionSettings,
@@ -658,7 +662,8 @@ export function applyRunnerWithRuntime(
    * the TSP branch always falls back to the unchanged fullscreen-only router.
    */
   const companionRouter = createGatedCompanionRouter(() => companionController, () => tspRendererActive)
-  const companionCatalog = createCompanionPanelCatalog()
+  const dynamicCompanionPluginSource = createDynamicCompanionPanelPluginSource()
+  const companionCatalog = createCompanionPanelCatalog(dynamicCompanionPluginSource)
   const unavailableCompanionHostSetting = (): CompanionHostSetting => {
     try {
       return parseCompanionSettings(tuiSettings?.get()).host
@@ -3132,6 +3137,7 @@ export function applyRunnerWithRuntime(
       readonly keybindings: import('../extension/internal/keybinding-registry.ts').KeybindingRegistry
       readonly renderers: import('../extension/internal/renderer-registry.ts').RendererRegistry
       readonly editors: import('../extension/internal/editor-registry.ts').EditorRegistry
+      readonly companionPanels: import('../extension/internal/companion-panel-registry.ts').CompanionPanelRegistry
       _ledger(): import('../extension/internal/ledger.ts').ExtensionLedger
       /** INTERNAL owner → owning Loader entry id projection (P1-A1.4). */
       _ownerEntryIds(): ReadonlyMap<string, string>
@@ -3173,6 +3179,10 @@ export function applyRunnerWithRuntime(
         },
       ): void
       setAdvancedHostSeam(surfaceId: string, state: import('../extension/advanced-types.ts').AdvancedHostState): void
+      setCompanionPanelHost(
+        surfaceId: string,
+        seam: import('../extension/internal/companion-panel-registry.ts').CompanionPanelHostSeam,
+      ): void
       // Phase 3: the UNSTABLE seam (the `extensions/unstable` facade's
       // internal surface — the runner wires the raw input route, the
       // fail-safe release and the low-level surface seam through it).
@@ -3182,6 +3192,7 @@ export function applyRunnerWithRuntime(
       _unstableEmergencyRelease(): void
       setUnstableSurfaceSeam(surfaceId: string, handle: import('../extension/unstable-types.ts').UnstableSurfaceHandle): void
     }) | undefined
+    let releaseCompanionPluginSource: (() => void) | undefined
     // The extension surface host and the generation-LEASED theme-unload hook
     // release are A4-5 surface-owned resources (`surface.attachExtensionHost` /
     // `surface.dispose`); the runner no longer holds their slots.
@@ -3396,7 +3407,12 @@ export function applyRunnerWithRuntime(
       // ordered, non-truncating surface batch (before the mounted app dies).
       disposeHerdrReporter: () => { herdrReporter?.dispose() },
       disposeProgramResume: () => { programResumeReporter?.dispose() },
-      disposeCompanionController: () => { companionController?.dispose() },
+      disposeCompanionController: () => {
+        const release = releaseCompanionPluginSource
+        releaseCompanionPluginSource = undefined
+        release?.()
+        companionController?.dispose()
+      },
       disposeRemoteProgressGeneration: retireRemoteProgressGeneration,
       retireOwnedSession: sessionRuntime.retireOwnedSession,
       disposeSelectedTransport,
@@ -3782,7 +3798,11 @@ export function applyRunnerWithRuntime(
       clientCwd: cwd,
     })
     extensionService = override.extensionService as typeof extensionService
-    if (extensionService !== undefined) surface.attachExtensionHost(extensionService)
+    if (extensionService !== undefined) {
+      releaseCompanionPluginSource?.()
+      releaseCompanionPluginSource = dynamicCompanionPluginSource.attach(extensionService.companionPanels)
+      surface.attachExtensionHost(extensionService)
+    }
     // The TUI is about to mount: the pre-mount status line must be gone
     // before the first frame (no stale scrollback line after mount).
     if (lifecycleController.signal.aborted) {

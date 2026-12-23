@@ -29,6 +29,9 @@ import { API_VERSION } from './public-types.ts'
 import type { PiTuiApiInfo, PiTuiCapability, PiTuiSlotName, RegistrationHandle, RegistrationSpec, SurfaceStateValues } from './public-types.ts'
 import type {
   AdvancedConfirmOptions,
+  AdvancedCompanionPanelContribution,
+  AdvancedCompanionPanelHandle,
+  AdvancedCompanionPanelOpenResult,
   AdvancedCustomHost,
   AdvancedEditorControls,
   AdvancedHostState,
@@ -38,6 +41,7 @@ import type {
   AdvancedInteractiveComponent,
   AdvancedNotifyOptions,
   AdvancedOverlayLease,
+  AdvancedOpenCompanionPanelOptions,
   AdvancedSelectOptions,
 } from './advanced-types.ts'
 import type {
@@ -46,6 +50,7 @@ import type {
   UnstableSurfaceHandle,
 } from './unstable-types.ts'
 import { AdvancedInputRegistry } from './internal/advanced-input.ts'
+import { CompanionPanelRegistry, type CompanionPanelHostSeam } from './internal/companion-panel-registry.ts'
 import { UnstableInputRegistry } from './internal/unstable-input.ts'
 import { normalizeInputEvent } from './internal/input-events.ts'
 import { CommandBridge } from './internal/command-bridge.ts'
@@ -179,6 +184,8 @@ function inertAdvancedHostState(): AdvancedHostState {
  * (plan §4: `advanced(service)` — the Stable service interface is NOT
  * extended). These `_`-prefixed members are package-internal: the facade
  * entry is the supported boundary, plugins never call them directly.
+ * `AdvancedServiceHost` in `advanced-types.ts` is the single authoritative
+ * public host contract for the Advanced facade.
  */
 export interface AdvancedHostSeam {
   /** Register a normalized input capture (caller-fiber-owned). */
@@ -338,6 +345,7 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
     'advanced.input.capture',
     'advanced.ui.interactive',
     'advanced.editor.control',
+    'advanced.companion.panel',
     'unstable.input.raw',
     'unstable.surface.handle',
   ]
@@ -381,6 +389,8 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
   } | undefined
   /** M9: the editor registry (single-winner). */
   readonly editors: EditorRegistry
+  /** Service-lifetime Advanced companion panel registry. */
+  readonly companionPanels: CompanionPanelRegistry
   /** Phase 2: the ADVANCED normalized input capture registry. The
    * registrations are caller-fiber-owned (the service binds them); the
    * registry itself is service-lifetime — captures survive surface
@@ -416,6 +426,11 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
   private advancedHostSeam: {
     surfaceId: string
     state: AdvancedHostState
+  } | undefined
+  /** Surface-leased advanced companion panel host seam. */
+  private companionPanelHost: {
+    surfaceId: string
+    seam: CompanionPanelHostSeam
   } | undefined
   /** Phase 3: the UNSTABLE raw input capture registry. Registrations are
    * caller-fiber-owned; the registry is service-lifetime — captures
@@ -526,6 +541,7 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
         clearError: (id, owner) => this.ledger.clearExternalError('unstable.input.raw', id, owner),
       },
     )
+    this.companionPanels = new CompanionPanelRegistry(() => this.batcher.invalidate())
   }
 
   api(): PiTuiApiInfo {
@@ -768,6 +784,9 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
     }
     if (this.advancedHostSeam !== undefined && this.advancedHostSeam.surfaceId === detachingId) {
       this.advancedHostSeam = undefined
+    }
+    if (this.companionPanelHost !== undefined && this.companionPanelHost.surfaceId === detachingId) {
+      this.companionPanelHost = undefined
     }
     // Phase 3: unbind the UNSTABLE surface seam with the same lease.
     if (this.unstableSurfaceSeam !== undefined && this.unstableSurfaceSeam.surfaceId === detachingId) {
@@ -1649,6 +1668,83 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
     this.advancedHostSeam = { surfaceId, state }
   }
 
+  /** Runner-only: wire the Advanced companion panel host seam.
+   * SURFACE-scoped like the other Advanced seams. */
+  setCompanionPanelHost(surfaceId: string, seam: CompanionPanelHostSeam): void {
+    this.companionPanelHost = { surfaceId, seam }
+  }
+
+  /** Register an Advanced companion panel (caller-fiber-owned). */
+  _advancedRegisterCompanionPanel(spec: AdvancedCompanionPanelContribution): AdvancedCompanionPanelHandle {
+    const caller = this.ctx
+    const owner = `${caller.fiber.uid}:${caller.fiber.name}`
+    const stableOwner = caller.fiber.name
+    this.recordOwnerEntry(owner, caller.fiber)
+    const record = this.companionPanels.register({
+      id: spec.id,
+      label: spec.label,
+      description: spec.description,
+      slotClass: spec.slotClass,
+      order: spec.order,
+      create: spec.create,
+      owner,
+      stableOwner,
+    })
+    const panelId = record.descriptor.panelId
+    this.trackRegistryHealth('advanced.companion.panel', panelId, owner)
+    let cleanedUp = false
+    const cleanup = (reason: 'plugin-unloaded' | 'disposed'): void => {
+      if (cleanedUp) return
+      cleanedUp = true
+      this.untrackRegistryHealth('advanced.companion.panel', panelId, owner)
+      this.companionPanels.unregister(panelId, record.registrationGeneration)
+      this.companionPanelHost?.seam.closePanel(panelId, record.registrationGeneration, reason)
+    }
+    let effectDispose: (() => void) | undefined
+    try {
+      effectDispose = caller.fiber.effect(
+        () => () => cleanup('plugin-unloaded'),
+        'piTuiExtensions.advanced.companion.registerPanel()',
+      )
+    } catch (error) {
+      cleanup('disposed')
+      throw error
+    }
+    return {
+      id: record.id,
+      panelId,
+      dispose: () => {
+        cleanup('disposed')
+        effectDispose?.()
+      },
+    }
+  }
+
+  /** Open a companion panel owned by the calling plugin's stable namespace. */
+  _advancedOpenCompanionPanel(
+    id: string,
+    options?: AdvancedOpenCompanionPanelOptions,
+  ): Promise<AdvancedCompanionPanelOpenResult> {
+    const stableOwner = this.ctx.fiber.name
+    if (stableOwner.trim().length === 0 || id.trim().length === 0) {
+      return Promise.resolve({ kind: 'failed', reason: 'not-registered' })
+    }
+    const panelId = `ext:${encodeURIComponent(stableOwner)}/${encodeURIComponent(id)}`
+    const record = this.companionPanels.getRecord(panelId)
+    if (record === undefined) {
+      return Promise.resolve({ kind: 'failed', reason: 'not-registered' })
+    }
+    const host = this.companionPanelHost
+    if (host === undefined) {
+      return Promise.resolve({ kind: 'failed', reason: 'surface-unavailable' })
+    }
+    return host.seam.openPanel({
+      record,
+      options,
+      healthRef: { slot: 'advanced.companion.panel', id: panelId, owner: record.owner },
+    })
+  }
+
   // ── Phase 3: the UNSTABLE seam (consumed by `extensions/unstable`) ──────
 
   /**
@@ -1887,6 +1983,10 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
       }
       case 'editor': {
         const owner = this.editors.ownerOf(idOrSelectable)
+        return owner === undefined ? undefined : { id: idOrSelectable, owner }
+      }
+      case 'advanced.companion.panel': {
+        const owner = this.companionPanels.ownerOf(idOrSelectable)
         return owner === undefined ? undefined : { id: idOrSelectable, owner }
       }
       default: return undefined

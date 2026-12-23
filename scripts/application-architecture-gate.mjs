@@ -1625,6 +1625,7 @@ export function findRetiredSourceRootViolations(
  */
 export const CONCRETE_EXTENSION_REGISTRY_IDENTITIES = [
   'AutocompleteRegistry',
+  'CompanionPanelRegistry',
   'EditorRegistry',
   'KeybindingRegistry',
   'RendererRegistry',

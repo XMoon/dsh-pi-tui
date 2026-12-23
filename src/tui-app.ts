@@ -461,6 +461,16 @@ import { AdvancedOverlayComponent } from './extension/internal/advanced-overlay.
 import { UnstableMountedComponentAdapter } from './extension/internal/unstable-mount.ts'
 import { normalizeInputEvent } from './extension/internal/input-events.ts'
 import type { DisplaySubjectSnapshot, ExtensionView, MessagePresentationSnapshot, ToolPresentationSnapshot, TuiKeybindingRegistrySnapshot } from './extension/public-types.ts'
+import type {
+  CompanionPanelFullscreenLease,
+  CompanionPanelFullscreenOverlaySpec,
+} from './app/companion/plugin-panel-host.ts'
+import { computeBodyHeight, ScrollableExtensionViewShell } from './tui/components/scrollable-extension-view.ts'
+
+export type {
+  CompanionPanelFullscreenLease,
+  CompanionPanelFullscreenOverlaySpec,
+} from './app/companion/plugin-panel-host.ts'
 
 /** How many most-recent turns Ctrl+O expands; mirrors pi's default. */
 export const EXPAND_RECENT_TURNS = 3
@@ -4744,6 +4754,9 @@ export class TuiApp {
   /** Phase 2: still-owned ADVANCED interactive overlay leases (closed by
    * the final dispose; re-mounted across fullscreen screen swaps). */
   private readonly advancedOverlayLeases = new Set<import('./extension/advanced-types.ts').AdvancedOverlayLease & { _remount(): void; _recompile(): void }>()
+  /** Owned fullscreen companion panel overlay leases and their shells. */
+  private readonly companionPanelOverlayLeases = new Set<CompanionPanelFullscreenLease>()
+  private readonly companionPanelOverlayShells = new Set<ScrollableExtensionViewShell>()
   /** Physical remount callbacks per stable managed handle: a fullscreen swap
    * rebinds every remountable node by looking its callback up here. The ORDER
    * comes from the broker's CURRENT logical z-order, never a creation
@@ -7199,6 +7212,7 @@ export class TuiApp {
     this.statusStoreUnsubscribe = undefined
     const extensionLeases = [...this.extensionOverlayLeases]
     const advancedLeases = [...this.advancedOverlayLeases]
+    const companionPanelLeases = [...this.companionPanelOverlayLeases]
     const unstableLeases = [...this.unstableMountLeases]
     const brokerSettles = [...this.pendingBrokerSettles]
     // Phase 3B / B3-A: the History panel is the optional seat tenant, so its
@@ -7304,6 +7318,9 @@ export class TuiApp {
       ...advancedLeases.map(lease => () => lease.close()),
       () => { this.advancedOverlayLeases.clear() },
       () => { this.advancedOverlayWrappers.clear() },
+      ...companionPanelLeases.map(lease => () => lease.close()),
+      () => { this.companionPanelOverlayLeases.clear() },
+      () => { this.companionPanelOverlayShells.clear() },
       // Phase 3: close every still-owned UNSTABLE mount lease (the adapters
       // die with the surface; the plugin's dispose() runs).
       ...unstableLeases.map(lease => () => lease.close()),
@@ -20448,6 +20465,85 @@ export class TuiApp {
     for (const wrapper of this.advancedOverlayWrappers) {
       wrapper.invalidate()
     }
+    for (const shell of [...this.companionPanelOverlayShells]) {
+      shell.resetPointerGesture()
+      shell.notifyViewportResize(this.terminal.columns, this.terminal.rows)
+      if (this.companionPanelOverlayShells.has(shell)) shell.invalidate()
+    }
+  }
+
+  /**
+   * Mount a fullscreen companion panel overlay backed by the shared
+   * ScrollableExtensionViewShell. The lease exposes the exact body viewport
+   * geometry delivered to the plugin context and resize callback.
+   */
+  showCompanionPanelOverlay(spec: CompanionPanelFullscreenOverlaySpec): CompanionPanelFullscreenLease {
+    if (this.disposed) {
+      return { width: 0, height: 0, closed: true, update: () => {}, setTitle: () => {}, close: () => {} }
+    }
+    const overlayWidth = Math.max(1, this.terminal.columns)
+    const overlayHeight = Math.max(1, this.terminal.rows)
+    const bodyWidth = overlayWidth
+    const bodyHeight = computeBodyHeight(overlayHeight).bodyHeight
+    const mountOptions: OverlayOptions = {
+      width: '100%',
+      maxHeight: '100%',
+      anchor: 'top-left',
+      margin: 0,
+      nonCapturing: false,
+    }
+    let handle: OverlayHandle | undefined
+    let closed = false
+    let leaseRef: CompanionPanelFullscreenLease | undefined
+    const shell = new ScrollableExtensionViewShell({
+      title: spec.title,
+      slotClass: spec.slotClass,
+      initialWidth: overlayWidth,
+      initialHeight: overlayHeight,
+      getViewportHeight: () => Math.max(1, this.terminal.rows),
+      requestRender: () => this.requestRender(),
+      onInput: spec.onInput,
+      onViewportResize: spec.onViewportResize,
+      onClose: () => leaseRef?.close(),
+    })
+    const remount = (logical: OverlayHandle): void => {
+      if (closed) return
+      this.rebindOverlayRaw(logical, shell, mountOptions)
+    }
+    handle = this.showOverlayOnHost(shell, mountOptions, { remountable: true, remount })
+    const lease: CompanionPanelFullscreenLease = {
+      width: bodyWidth,
+      height: bodyHeight,
+      get closed() {
+        return closed
+      },
+      update: (view) => {
+        if (closed) return
+        shell.setView(view)
+      },
+      setTitle: (title) => {
+        if (closed) return
+        shell.setTitle(title)
+      },
+      close: () => {
+        if (closed) return
+        closed = true
+        this.companionPanelOverlayLeases.delete(lease)
+        this.companionPanelOverlayShells.delete(shell)
+        if (handle !== undefined) this.overlayRemounts.delete(handle)
+        handle?.hide()
+        handle = undefined
+        try {
+          spec.onDismissed?.()
+        } catch {
+          // Dismissed cleanup is isolated so keyboard/dispose paths never throw.
+        }
+      },
+    }
+    leaseRef = lease
+    this.companionPanelOverlayLeases.add(lease)
+    this.companionPanelOverlayShells.add(shell)
+    return lease
   }
 
   /** Phase 2 test hook: the number of still-owned ADVANCED overlay leases. */
@@ -32683,6 +32779,7 @@ export class TuiApp {
     // seam; without it a palette switch repaints chrome but leaves the body in
     // the previous palette.
     this.workspaceLease?.panel.invalidate?.()
+    for (const shell of this.companionPanelOverlayShells) shell.invalidate()
     // The open Settings workspace projects the runtime fact from a PULL snapshot: a
     // palette change must reach it at the moment it happens, not at the next explicit
     // refresh (`R`) or settlement.

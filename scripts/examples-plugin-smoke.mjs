@@ -234,7 +234,7 @@ function main() {
                 capabilities: new Set([
                   'slot.chrome.header.badge', 'slot.input.dock.item', 'slot.chrome.footer.status',
                   'slot.input.widget', 'advanced.input.capture', 'advanced.ui.interactive',
-                  'advanced.editor.control', 'unstable.input.raw', 'unstable.surface.handle',
+                  'advanced.editor.control', 'advanced.companion.panel', 'unstable.input.raw', 'unstable.surface.handle',
                 ]),
                 deprecations: new Map(),
               }),
@@ -256,6 +256,8 @@ function main() {
               _advancedUiInput: () => Promise.resolve(undefined),
               _advancedUiNotify: () => {},
               _advancedUiCustom: () => Promise.resolve(undefined),
+              _advancedRegisterCompanionPanel: (spec) => ({ id: spec.id, panelId: `ext:mock/${spec.id}`, dispose: () => {} }),
+              _advancedOpenCompanionPanel: () => Promise.resolve({ kind: 'failed', reason: 'surface-unavailable' }),
               _advancedHostState: () => ({
                 getTheme: () => 'dark', setTheme: () => {}, setTitle: () => {},
                 setWorkingMessage: () => {}, setToolsExpanded: () => {},

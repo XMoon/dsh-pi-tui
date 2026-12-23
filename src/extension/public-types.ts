@@ -100,6 +100,7 @@ export type PiTuiCapability =
   | 'advanced.input.capture'
   | 'advanced.ui.interactive'
   | 'advanced.editor.control'
+  | 'advanced.companion.panel'
   // Phase 3: the UNSTABLE tier's capabilities. Raw input interception
   // and the low-level surface seam are service-lifetime too; the
   // emergency fail-safe is Host-owned and never advertised as a plugin

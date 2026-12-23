@@ -18,7 +18,7 @@
  * @module @xmoon76/dsh-pi-tui/extensions/advanced
  */
 
-import type { EditorSnapshot, NormalizedKey, TuiOverlayOptions } from './public-types.ts'
+import type { EditorSnapshot, ExtensionView, NormalizedKey, TuiOverlayOptions } from './public-types.ts'
 
 /** API level of the advanced tier. Bumped only on advanced breaking changes. */
 export const ADVANCED_API_LEVEL = 1 as const
@@ -364,6 +364,78 @@ export interface AdvancedHostState {
   setToolsExpanded(expanded: boolean): void
 }
 
+export type AdvancedCompanionPanelSlotClass = 'readonly-inspector' | 'interactive'
+
+export type AdvancedCompanionPanelInputEvent =
+  | AdvancedInputEvent
+  | { readonly kind: 'resize'; readonly width: number; readonly height: number }
+
+export interface AdvancedCompanionPanelContext {
+  /** Real viewport dimensions at instance creation (always > 0). */
+  readonly width: number
+  readonly height: number
+  /** Final committed render mode (immutable for this instance's lifetime). */
+  readonly mode: 'companion-pane' | 'fullscreen'
+  /** Push a new pure-data ExtensionView frame (inert if called synchronously inside create()). */
+  update(view: ExtensionView): void
+  /** Update the panel header/title bar text (inert if called synchronously inside create()). */
+  setTitle(title: string): void
+  /** Close this panel instance (safe if called synchronously inside create() — skips initialView/commit). */
+  close(): void
+  readonly themeTone: 'dark' | 'light'
+}
+
+export interface AdvancedCompanionPanelInstance {
+  readonly initialView: ExtensionView
+  /** If `onResize` is defined, viewport resizes invoke ONLY `onResize`; otherwise `onInput({ kind: 'resize', ... })`. */
+  onInput?(event: AdvancedCompanionPanelInputEvent): void
+  onResize?(width: number, height: number): void
+  dispose?(): void
+}
+
+export interface AdvancedCompanionPanelContribution {
+  readonly id: string
+  readonly label: string
+  readonly description?: string
+  readonly slotClass?: AdvancedCompanionPanelSlotClass
+  readonly order?: number
+  create(
+    ctx: AdvancedCompanionPanelContext,
+    params?: Readonly<Record<string, string>>,
+  ): AdvancedCompanionPanelInstance
+}
+
+export interface AdvancedCompanionPanelHandle {
+  readonly id: string
+  readonly panelId: string
+  dispose(): void
+}
+
+export interface AdvancedOpenCompanionPanelOptions {
+  readonly params?: Readonly<Record<string, string>>
+  readonly instanceKey?: string
+  readonly forceFullscreen?: boolean
+}
+
+export type AdvancedCompanionPanelOpenResult =
+  | { readonly kind: 'opened-pane'; readonly host: string; readonly paneId: string }
+  | { readonly kind: 'focused-existing'; readonly host: string; readonly paneId: string }
+  | {
+      readonly kind: 'opened-fullscreen'
+      readonly reason: 'forced' | 'mode-fullscreen' | 'panel-disabled' | 'narrow' | 'no-host' | 'split-failed'
+    }
+  | { readonly kind: 'deduped-in-flight' }
+  | {
+      readonly kind: 'failed'
+      readonly reason: 'not-registered' | 'create-failed' | 'surface-unavailable' | 'disposed'
+      readonly message?: string
+    }
+
+export interface AdvancedCompanionFacade {
+  registerPanel(spec: AdvancedCompanionPanelContribution): AdvancedCompanionPanelHandle
+  openPanel(id: string, options?: AdvancedOpenCompanionPanelOptions): Promise<AdvancedCompanionPanelOpenResult>
+}
+
 /** The full advanced facade (plan §4: `advanced(service)`). */
 export interface AdvancedFacade {
   /** Normalized input capture. */
@@ -376,6 +448,8 @@ export interface AdvancedFacade {
   readonly editor: AdvancedEditorControls
   /** The Phase-4 host-state facade (theme/title/working/tools-expanded). */
   readonly host: AdvancedHostState
+  /** Service-lifetime companion panel registration and fullscreen opening. */
+  readonly companion: AdvancedCompanionFacade
 }
 
 /**
@@ -421,4 +495,9 @@ export interface AdvancedServiceHost {
   /** The service's internal advanced seam (Phase 4): the host-state
    * facade (theme/title/working/tools-expanded). */
   _advancedHostState?(): AdvancedHostState
+  _advancedRegisterCompanionPanel?(spec: AdvancedCompanionPanelContribution): AdvancedCompanionPanelHandle
+  _advancedOpenCompanionPanel?(
+    id: string,
+    options?: AdvancedOpenCompanionPanelOptions,
+  ): Promise<AdvancedCompanionPanelOpenResult>
 }

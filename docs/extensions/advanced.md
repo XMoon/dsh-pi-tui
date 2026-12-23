@@ -22,8 +22,8 @@ imports this entry and calls `advanced(service)` to get the facade.
   health ledger.
 - **Capability detection.** `service.api().capabilities` carries
   `advanced.input.capture`, `advanced.ui.interactive` and
-  `advanced.editor.control` from service-provide time — feature-detect,
-  never parse the host version.
+  `advanced.editor.control`, `advanced.companion.panel` from service-provide
+  time — feature-detect, never parse the host version.
 
 ## The facade
 
@@ -199,6 +199,54 @@ ui.host.setToolsExpanded(true)        // deprecated alias of setTranscriptDetail
 - The Host owns persistence and repaint; these are LIVE overrides. Theme
   persistence stays with the user's `/settings` theme picker.
 - A stale facade (surface disposed) is inert.
+
+## 7. Companion panels (`ui.companion`)
+
+Feature-detect `advanced.companion.panel`, then register a caller-fiber-owned
+panel and open it. Registration works before a surface is mounted; live
+panels appear in `/settings → Input & Terminal → Companion pane…` as
+`ext:<owner>/<id>` and disappear on owner unload or `handle.dispose()`.
+
+```ts
+const ui = advanced(service)
+const handle = ui.companion.registerPanel({
+  id: 'release-notes',
+  label: 'Release notes',
+  description: 'Read-only release summary',
+  slotClass: 'readonly-inspector',
+  create: (ctx) => ({
+    initialView: { kind: 'text', spans: [{ text: `Body ${ctx.width}x${ctx.height}` }] },
+    onResize: (width, height) => {},
+    dispose: () => {},
+  }),
+})
+const result = await ui.companion.openPanel('release-notes', { params: { branch: 'main' } })
+```
+
+- `id` is the canonical lowercase token `[a-z0-9][a-z0-9._-]{0,63}`;
+  invalid ids, duplicate live ids and invalid labels fail loudly. A plugin
+  can only open its own stable-owner namespace; unknown or cross-plugin ids
+  return `{ kind: 'failed', reason: 'not-registered' }`, and a missing live
+  surface returns `surface-unavailable`. Open results report
+  `opened-pane`, `focused-existing`, `opened-fullscreen` (with its reason),
+  `deduped-in-flight`, or `failed`.
+- `create(ctx, params)` is synchronous. `ctx.mode` is `'fullscreen'` and
+  `ctx.width`/`ctx.height` are the body viewport cells. `ctx.update(view)`
+  and `ctx.setTitle(title)` called inside `create()` are inert;
+  `ctx.close()` inside `create()` skips the initial view commit. Invalid
+  `ExtensionView` frames are rejected and recorded in the shared extension
+  health ledger under `advanced.companion.panel`.
+- If the instance defines `onResize`, viewport resizes invoke only
+  `onResize(width, height)`; otherwise they arrive as
+  `onInput({ kind: 'resize', width, height })`.
+- `readonly-inspector` panels scroll the host viewport with
+  Up/Down/PageUp/PageDown/Home/End or the mouse wheel and close with `q`,
+  `Esc`, or the header close hint. `interactive` panels receive normalized
+  input (including `Esc` and CJK/emoji text) through `onInput`, and close
+  with `Ctrl+]` or the header close hint. Header wheel events are inert;
+  body clicks never forward to plugins.
+- Closing the overlay, unloading the plugin or disposing the surface calls
+  `instance.dispose()` at most once.
 
 ## Lifecycle
 

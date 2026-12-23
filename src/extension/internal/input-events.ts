@@ -62,8 +62,19 @@ export function normalizeInputEvent(data: string): AdvancedInputEvent | undefine
   if (parsed !== undefined) return { kind: 'key', key: keyIdToNormalized(parsed) }
   // A plain printable run: multi-char chunks that are not a single key
   // (fast typing or a non-bracketed paste) are TEXT.
-  if (data.length > 0 && [...data].every(char => char.charCodeAt(0) >= 32 && char.charCodeAt(0) < 127)) {
+  if (isPrintableTextRun(data)) {
     return { kind: 'text', text: data }
   }
   return undefined
+}
+
+function isPrintableTextRun(data: string): boolean {
+  if (data.length === 0) return false
+  for (const ch of data) {
+    const cp = ch.codePointAt(0)
+    if (cp === undefined) return false
+    if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) return false
+    if (cp >= 0xd800 && cp <= 0xdfff) return false
+  }
+  return true
 }

@@ -330,7 +330,7 @@ test('openQuickTaskItem routes a running Job through the same split companion ro
   assert.equal(h.tasks.openQuickTaskItem('job:job-1'), true)
   assert.equal(calls.length, 1)
   assert.equal(calls[0]!.spec.targetKey, 'job:sess-1:job-1')
-  assert.equal(calls[0]!.spec.payload.kind, 'job')
+  assert.equal(calls[0]!.spec.payload?.kind, 'job')
 })
 
 test('the Task Browser predicate shows split actions for ordinary Jobs and stable-child subagent Jobs alike', async () => {
