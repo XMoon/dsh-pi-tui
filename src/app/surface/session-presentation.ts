@@ -704,6 +704,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     folder = hydrated.folder
     windowController.setTurns(folder.groupedTurns())
     statsFolder = hydrated.statsFolder
+    mainStreamingToolPreviews.clear()
     for (const liveInput of snapshot.liveInputs) {
       applyAssistantLiveInput(folder, statsFolder, mainStreamingToolPreviews, liveInput, deps.summaryKeys)
     }

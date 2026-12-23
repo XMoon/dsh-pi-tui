@@ -574,3 +574,86 @@ test('a viewed child\'s inbox projection re-joins the CHILD pending pane, and a 
     'a retired child callback cannot refresh the current pending pane')
   viewer.dispose()
 })
+
+test('rehydrateViewedChild replaces stale Preparing previews on committed refold and preserves them on refused commit', async () => {
+  let capturedSinks: ViewerChildLiveSinks<SessionPresentationEvent> | undefined
+  let acceptCommit = false
+  const settledEvents = [
+    { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
+    { type: 'tool/call', seq: 2, time: 2, data: { turn: 1, step: 1, callId: 'call-1', name: 'bash', arguments: '{"command":"git status"}' } },
+    { type: 'step/end', seq: 3, time: 3, data: { turn: 1, step: 1 } },
+  ] as unknown as SessionPresentationEvent[]
+  const view: ViewerChildView<SessionPresentationEvent> = {
+    childSessionId: 'child-1',
+    parentSessionId: 'parent-1',
+    snapshot: { durableEvents: [], liveInputs: [], activity: 'running', cwd: '', revision: 1 },
+    rehydrate: async () => ({
+      durableEvents: settledEvents,
+      liveInputs: [],
+      activity: 'running',
+      cwd: '',
+      revision: 2,
+      commit: (write: () => void): boolean => {
+        if (!acceptCommit) return false
+        write()
+        return true
+      },
+    }),
+    loadOlder: async () => {},
+    currentActivity: () => 'running',
+    subscribe: sinks => {
+      capturedSinks = sinks
+      return { dispose() {} }
+    },
+    release: () => {},
+  }
+  const childView: ViewerChildSource<SessionPresentationEvent> = {
+    open: async () => view,
+    childWriterSubject: () => undefined,
+  }
+  const surface = {
+    routeSessionEvent: () => {},
+    repaint: () => {},
+    refreshPendingInput: () => {},
+    display: displaySeamStub(),
+    app: {
+      enterFocusViewerScope: () => {},
+      setViewerMode: () => {},
+    },
+  } as unknown as SurfaceRuntime<SessionPresentationEvent>
+  let pumpSettled: Promise<void> = Promise.resolve()
+  const viewer = createViewerRuntime<SessionPresentationEvent>({
+    surface,
+    isCleanedUp: () => false,
+    summaryKeys: toolSummaryKeys,
+    currentSessionId: () => 'parent-1',
+    liveParentSessionId: () => 'parent-1',
+    childView,
+    refreshStatus: () => {},
+    restoreMainTranscriptAnchor: () => {},
+    runDetached: (_name, run) => { pumpSettled = run() },
+  } satisfies ViewerRuntimeDeps<SessionPresentationEvent>)
+
+  await viewer.enterView('child-1', 'child', 'one-shot', 'parent-1', 'running')
+  capturedSinks!.onLiveInput({
+    kind: 'chunk',
+    sessionId: 'child-1',
+    attemptId: 'att-1',
+    turn: 1,
+    step: 1,
+    time: 10,
+    chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'bash', argumentsDelta: '{"command":"git status"}' },
+  })
+  assert.equal(viewer.read()!.previews.size, 1, 'live delta populates one Preparing preview')
+
+  acceptCommit = false
+  capturedSinks!.onWindowRefoldRequired()
+  await pumpSettled
+  assert.equal(viewer.read()!.previews.size, 1, 'a refused refold commit leaves existing Preparing previews intact')
+
+  acceptCommit = true
+  capturedSinks!.onWindowRefoldRequired()
+  await pumpSettled
+  assert.equal(viewer.read()!.previews.size, 0, 'a committed refold clears stale Preparing previews whose calls settled in durableEvents')
+  viewer.dispose()
+})

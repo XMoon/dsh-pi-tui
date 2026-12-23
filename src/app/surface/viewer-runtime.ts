@@ -689,13 +689,15 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
     folder.hydrate(own)
     const stats = new StatsFolder()
     stats.hydrate(own)
+    const previews = new Map<string, StreamingToolPreview>()
+    for (const input of snapshot.liveInputs) {
+      applyAssistantLiveInput(folder, stats, previews, input, deps.summaryKeys)
+    }
     const write = (): void => {
       target.folder = folder
       target.window.setTurns(folder.groupedTurns())
       target.stats = stats
-      for (const input of snapshot.liveInputs) {
-        applyAssistantLiveInput(target.folder, target.stats, target.previews, input, deps.summaryKeys)
-      }
+      target.previews = previews
       target.cwd = snapshot.cwd
       target.activity = snapshot.activity
     }

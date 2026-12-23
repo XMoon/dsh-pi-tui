@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { afterEach, test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createApplicationEvents } from '../../../src/app/surface/application-events.ts'
+import { createEventRouting } from '../../../src/app/surface/event-routing.ts'
+import { createOpeningJournal } from '../../../src/app/surface/opening-journal.ts'
 import {
   createSplitClientInteractionDelivery,
   type SplitClientInteractionEventsSource,
 } from '../../../src/app/remote-process/client-interaction-delivery.ts'
 import {
   createViewerRuntime,
+  type ViewerChildLiveSinks,
   type ViewerChildSource,
   type ViewerChildView,
 } from '../../../src/app/surface/viewer-runtime.ts'
@@ -740,5 +744,130 @@ test('disposing the viewer while a child open is pending aborts it and releases 
   assert.equal(releaseCalls, 1, 'the late returned handle is released exactly once')
   assert.equal(viewer.read(), undefined, 'a cancelled open never commits a viewer subject')
   assert.equal(changes.length, 1, 'dispose still invalidates the viewer-subject subscribers')
+  app.dispose()
+})
+
+test('locked companion subagent routes durable tool/call and tool/result without a main session, clearing Preparing previews', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  started.add(app)
+  let capturedSinks: ViewerChildLiveSinks<SessionPresentationEvent> | undefined
+  const view: ViewerChildView<SessionPresentationEvent> = {
+    childSessionId: CHILD,
+    parentSessionId: PARENT,
+    snapshot: { durableEvents: [], liveInputs: [], activity: 'running', cwd: '', revision: 1 },
+    rehydrate: async () => undefined,
+    loadOlder: async () => {},
+    currentActivity: () => 'running',
+    subscribe: sinks => {
+      capturedSinks = sinks
+      return { dispose() {} }
+    },
+    release: () => {},
+  }
+  const childView: ViewerChildSource<SessionPresentationEvent> = {
+    open: async () => view,
+    childWriterSubject: () => undefined,
+  }
+  let viewer!: ReturnType<typeof createViewerRuntime<SessionPresentationEvent>>
+  let paints = 0
+  const noop = () => {}
+  const routing = createEventRouting<SessionPresentationEvent>({
+    source: () => ({
+      isCleanedUp: () => false,
+      isAttachedSession: (session: { readonly id: string }) => viewer.read()?.id === session.id,
+      currentSessionId: () => undefined,
+      hasLiveAgent: () => viewer.read()?.id !== undefined,
+      observeMainEvent: () => ({ refreshAgents: false }),
+      appendOpeningViewerEvent: (sessionId: string, event: SessionPresentationEvent) => viewer.appendOpeningEvent(sessionId, event),
+      main: () => { throw new Error('locked companion subagent has no main presentation') },
+      viewedChildId: () => viewer.read()?.id,
+      viewedChild: () => viewer.presentation(),
+      mainFolder: () => { throw new Error('locked companion subagent has no main folder') },
+      viewedChildFolder: () => viewer.read()!.folder,
+    }) as never,
+    mounted: () => ({}) as never,
+    openingJournal: createOpeningJournal<SessionPresentationEvent>(),
+    reconcileQuestions: noop,
+    refreshAgents: noop,
+    refreshAgentRuntimeOnly: noop,
+    hasTaskChild: () => false,
+    feedCompletionStatus: noop,
+    setMainAgentProgress: noop,
+    observeMainTurnStart: noop,
+    observeMainTurnEnd: noop,
+    mainProgressAuthority: 'host-snapshot',
+    refreshPendingInput: noop,
+    schedulePaint: () => { paints += 1 },
+    paintNow: () => { paints += 1 },
+  })
+  const surface = {
+    app,
+    routeSessionEvent: (session: { readonly id: string }, event: SessionPresentationEvent) => {
+      routing.routeSessionEvent(session, event)
+    },
+    repaint: () => { paints += 1 },
+    refreshPendingInput: noop,
+    display: displaySeamStub(),
+    restoreMainTranscriptAnchor: noop,
+  } as unknown as SurfaceRuntime<SessionPresentationEvent>
+  viewer = createViewerRuntime<SessionPresentationEvent>({
+    surface,
+    isCleanedUp: () => false,
+    summaryKeys: toolSummaryKeys,
+    currentSessionId: () => undefined,
+    viewerParentSessionId: () => PARENT,
+    liveParentSessionId: () => PARENT,
+    childView,
+    refreshStatus: noop,
+    restoreMainTranscriptAnchor: noop,
+    runDetached: noop,
+  })
+
+  await viewer.enterView(CHILD, 'Independent review', 'continuable', PARENT, 'running', 1)
+  assert.ok(capturedSinks !== undefined, 'the child live sinks are captured')
+  capturedSinks!.onLiveInput({
+    kind: 'chunk',
+    sessionId: CHILD,
+    attemptId: 'att-1',
+    turn: 1,
+    step: 1,
+    time: 10,
+    chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'bash', argumentsDelta: '{"command":"git status"}' },
+  })
+  assert.equal(viewer.read()!.previews.size, 1, 'live tool-call-delta creates a Preparing preview')
+
+  capturedSinks!.onDurableEvent({
+    type: 'tool/call',
+    seq: 1,
+    time: 20,
+    data: { turn: 1, step: 1, callId: 'call-1', name: 'bash', arguments: '{"command":"git status"}' },
+  } as unknown as SessionPresentationEvent)
+  assert.equal(viewer.read()!.previews.size, 0, 'durable tool/call clears the Preparing preview instead of piling up')
+  assert.equal(
+    viewer.read()!.folder.messages().some(m => m.kind === 'tool' && m.callId === 'call-1'),
+    true,
+    'durable tool/call folds into the child transcript as a formal tool card',
+  )
+
+  capturedSinks!.onDurableEvent({
+    type: 'tool/result',
+    seq: 2,
+    time: 30,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'tool', toolCallId: 'call-1', name: 'bash', content: [{ type: 'text', text: 'clean' }] },
+    },
+  } as unknown as SessionPresentationEvent)
+  assert.ok(paints > 0, 'durable child events trigger repaints')
+
+  const bootstrapSource = readFileSync(new URL('../../../src/app/bootstrap.ts', import.meta.url), 'utf8')
+  assert.ok(
+    bootstrapSource.includes('hasLiveAgent: () => ownership.currentSessionId() !== undefined || viewer.read()?.id !== undefined || sideSurfaceRef?.activeSideSessionId() !== undefined'),
+    'bootstrap.ts wires viewer.read()?.id into hasLiveAgent for locked companion subagent panes',
+  )
+  viewer.dispose()
   app.dispose()
 })
