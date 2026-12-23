@@ -804,3 +804,28 @@ test('a plan/mode event commits the bit AND re-derives the official plan project
   assert.equal(refreshes, 1,
     'the official plan projection is re-read for the pending selection the event cannot carry')
 })
+
+test('rehydrateFromWindow clears stale main Preparing previews before replaying snapshot liveInputs', async () => {
+  const h = harness({ refoldProof: (_sessionId, revision) => ({ generation: 1, binding: {}, revision }) })
+  h.setWindow([], false, 1)
+  assert.notEqual(await h.coldHydrate(), undefined)
+
+  h.presentation.applyAssistantInput({
+    kind: 'chunk',
+    sessionId: 's',
+    attemptId: 'att-1',
+    turn: 1,
+    step: 1,
+    time: 10,
+    chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'bash', argumentsDelta: '{"command":"git status"}' },
+  })
+  assert.equal(h.presentation.main.previews.size, 1, 'live delta populates one main Preparing preview')
+
+  h.setWindow([
+    { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } },
+    { type: 'tool/call', seq: 2, time: 2, data: { turn: 1, step: 1, callId: 'call-1', name: 'bash', arguments: '{"command":"git status"}' } },
+    { type: 'step/end', seq: 3, time: 3, data: { turn: 1, step: 1 } },
+  ], false, 2)
+  assert.notEqual(await h.rehydrate(), undefined)
+  assert.equal(h.presentation.main.previews.size, 0, 'window refold clears stale main Preparing previews')
+})

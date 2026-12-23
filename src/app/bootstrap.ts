@@ -4401,7 +4401,7 @@ export function applyRunnerWithRuntime(
         || viewer.read()?.id === session.id
         || sideSurfaceRef?.isAttachedSession(session.id) === true,
       currentSessionId: () => ownership.currentSessionId(),
-      hasLiveAgent: () => ownership.currentSessionId() !== undefined || sideSurfaceRef?.activeSideSessionId() !== undefined,
+      hasLiveAgent: () => ownership.currentSessionId() !== undefined || viewer.read()?.id !== undefined || sideSurfaceRef?.activeSideSessionId() !== undefined,
       completionOwnerId: () => undefined,
       observeMainEvent: (_sessionId, event) => {
         let settledViewChildId: string | undefined
