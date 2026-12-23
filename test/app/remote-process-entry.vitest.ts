@@ -600,6 +600,9 @@ const CONNECTED_STATUS: LocalClientStatus = {
 function writePackage(root: string, options: {
   version?: string
   dshVersion?: string
+  enginesDsh?: unknown
+  peerDshRange?: unknown
+  peerDependencies?: Record<string, unknown>
   name?: string
   programResumeHandoff?: boolean
   hostReplacementHandoff?: boolean
@@ -608,10 +611,15 @@ function writePackage(root: string, options: {
     ...(options.programResumeHandoff === true ? { osc7577ClientHandoff: 1 } : {}),
     ...(options.hostReplacementHandoff === true ? { hostReplacementClientHandoff: 1 } : {}),
   }
+  const peerDependencies = options.peerDependencies ?? (
+    options.peerDshRange !== undefined ? { '@deepseek-ai/dsh-agent': options.peerDshRange } : undefined
+  )
   mkdirSync(join(root, 'dist'), { recursive: true, mode: 0o700 })
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({
     name: options.name ?? '@xmoon76/dsh-pi-tui',
     version: options.version ?? '0.5.4-pr3new.1',
+    ...(options.enginesDsh !== undefined ? { engines: { dsh: options.enginesDsh } } : {}),
+    ...(peerDependencies !== undefined ? { peerDependencies } : {}),
     devDependencies: { '@deepseek-ai/dsh-agent': options.dshVersion ?? '0.2.1-rc.4' },
     ...(Object.keys(capabilities).length > 0 ? { dshPiTuiInternalCapabilities: capabilities } : {}),
   })}\n`)
@@ -700,6 +708,81 @@ test('the reexec target must be a real package pinned to the same DSH runtime', 
   // candidate cannot pass the preflight with a stale build identity.
   writeFileSync(join(packageRoot, 'dist', 'index.mjs'), 'export const value = 2\n')
   assert.notEqual(inspectClientReexecTarget(packageRoot, '0.2.1-rc.4').buildId, target.buildId)
+})
+
+test('the reexec target uses official DSH compatibility rules for engines.dsh, peerDependencies, and profile exemptions', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-target-range-')
+
+  const enginesPackage = join(root, 'engines-range')
+  writePackage(enginesPackage, {
+    dshVersion: '0.3.0-rc.4',
+    enginesDsh: '>=0.3.0-rc.2 <0.3.1-0',
+  })
+  for (const version of ['0.3.0-rc.2', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0-rc.10', '0.3.0']) {
+    const target = inspectClientReexecTarget(enginesPackage, version)
+    assert.equal(target.packageRoot, realpathSync(enginesPackage))
+  }
+  for (const version of ['0.3.0-rc.1', '0.3.1-0', '0.3.1-rc.1', '0.3.1', 'not-a-version']) {
+    assert.throws(() => inspectClientReexecTarget(enginesPackage, version), /pinned to a different DSH runtime/u)
+  }
+
+  // Standard semver operators (such as caret ranges) follow official DSH semver evaluation.
+  const caretPackage = join(root, 'caret-range')
+  writePackage(caretPackage, {
+    dshVersion: '0.3.0-rc.4',
+    enginesDsh: '^0.3.0-rc.2',
+  })
+  assert.equal(inspectClientReexecTarget(caretPackage, '0.3.0-rc.5').packageRoot, realpathSync(caretPackage))
+  assert.equal(inspectClientReexecTarget(caretPackage, '0.3.0').packageRoot, realpathSync(caretPackage))
+  assert.equal(inspectClientReexecTarget(caretPackage, '0.3.1').packageRoot, realpathSync(caretPackage))
+  assert.throws(() => inspectClientReexecTarget(caretPackage, '0.3.0-rc.1'), /pinned to a different DSH runtime/u)
+  assert.throws(() => inspectClientReexecTarget(caretPackage, '0.4.0'), /pinned to a different DSH runtime/u)
+
+  // Official DSH rules evaluate every @deepseek-ai/dsh* peer when engines.dsh is absent.
+  const peerPackage = join(root, 'peer-range')
+  writePackage(peerPackage, {
+    dshVersion: '0.3.0-rc.4',
+    peerDependencies: {
+      '@deepseek-ai/dsh-agent': '>=0.3.0-rc.2 <0.3.1-0',
+      '@deepseek-ai/dsh-app-boot': '>=0.3.0-rc.4 <0.3.1-0',
+    },
+  })
+  assert.equal(inspectClientReexecTarget(peerPackage, '0.3.0-rc.5').packageRoot, realpathSync(peerPackage))
+  assert.throws(() => inspectClientReexecTarget(peerPackage, '0.3.0-rc.3'), /pinned to a different DSH runtime/u)
+  assert.throws(() => inspectClientReexecTarget(peerPackage, '0.3.1-0'), /pinned to a different DSH runtime/u)
+
+  // Declared malformed or non-semver engines.dsh ranges fail closed instead of falling back to devDependencies.
+  const malformedEmpty = join(root, 'malformed-empty')
+  writePackage(malformedEmpty, { dshVersion: '0.3.0-rc.4', enginesDsh: '' })
+  assert.throws(() => inspectClientReexecTarget(malformedEmpty, '0.3.0-rc.4'), /pinned to a different DSH runtime/u)
+
+  const workspaceEngine = join(root, 'workspace-engine')
+  writePackage(workspaceEngine, { dshVersion: '0.3.0-rc.4', enginesDsh: 'workspace:*' })
+  assert.throws(() => inspectClientReexecTarget(workspaceEngine, '0.3.0-rc.4'), /pinned to a different DSH runtime/u)
+
+  const prereleaseUnmatched = join(root, 'prerelease-unmatched')
+  writePackage(prereleaseUnmatched, { dshVersion: '0.3.0-rc.4', enginesDsh: '^0.3.0' })
+  assert.throws(() => inspectClientReexecTarget(prereleaseUnmatched, '0.3.0-rc.4'), /pinned to a different DSH runtime/u)
+
+  // Official profile resolution accepts a compatible runtime and honors exact-version profile exemptions.
+  const profileDir = join(root, 'profile')
+  const installedRoot = join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+  mkdirSync(installedRoot, { recursive: true, mode: 0o700 })
+  writeFileSync(join(profileDir, 'package.json'), '{"name":"fixture-profile","private":true}\n')
+  writePackage(installedRoot, {
+    version: '0.5.4-pr3new.1',
+    dshVersion: '0.3.0-rc.4',
+    enginesDsh: '>=0.3.0-rc.2 <0.3.1-0',
+  })
+  assert.equal(resolveProfileInstalledClientTarget(profileDir, '0.3.0-rc.5').packageRoot, realpathSync(installedRoot))
+  assert.throws(() => resolveProfileInstalledClientTarget(profileDir, '0.3.1'), /pinned to a different DSH runtime/u)
+
+  writeFileSync(
+    join(profileDir, 'compatibility.json'),
+    `${JSON.stringify({ '@xmoon76/dsh-pi-tui@0.5.4-pr3new.1': ['0.3.1'] })}\n`,
+  )
+  assert.equal(resolveProfileInstalledClientTarget(profileDir, '0.3.1').packageRoot, realpathSync(installedRoot))
+  assert.throws(() => resolveProfileInstalledClientTarget(profileDir, '0.3.2'), /pinned to a different DSH runtime/u)
 })
 
 test('the real reexec spawn runs a Client from an external dist symlink that locates this package root', async t => {
