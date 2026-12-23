@@ -256,7 +256,7 @@ function main() {
               _advancedUiInput: () => Promise.resolve(undefined),
               _advancedUiNotify: () => {},
               _advancedUiCustom: () => Promise.resolve(undefined),
-              _advancedRegisterCompanionPanel: (spec) => ({ id: spec.id, panelId: `ext:mock/${spec.id}`, dispose: () => {} }),
+              _advancedRegisterCompanionPanel: (spec) => ({ id: spec.id, panelId: 'ext:mock/' + spec.id, dispose: () => {} }),
               _advancedOpenCompanionPanel: () => Promise.resolve({ kind: 'failed', reason: 'surface-unavailable' }),
               _advancedHostState: () => ({
                 getTheme: () => 'dark', setTheme: () => {}, setTitle: () => {},

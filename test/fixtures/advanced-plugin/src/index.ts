@@ -92,8 +92,8 @@ export function apply(ctx: Context): void {
       }),
     }
     const panelHandle = ui.companion.registerPanel(contribution)
-    panelHandle.dispose()
     const openResult: Promise<AdvancedCompanionPanelOpenResult> = ui.companion.openPanel('fixture-panel')
     openResult.then(() => undefined, () => undefined)
+    panelHandle.dispose()
   }
 }

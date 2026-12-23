@@ -803,6 +803,39 @@ test('an aborted in-flight open does not dedupe an immediate re-registered gener
   assert.equal(newDisposed, 1)
 })
 
+test('superseding a non-aborted stale-generation in-flight open aborts it and prevents late mount', async () => {
+  const gates: Array<() => void> = []
+  const signals: Array<AbortSignal | undefined> = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => false,
+    open: async (spec, options) => {
+      signals.push(options?.signal)
+      await new Promise<void>((resolve) => { gates.push(resolve) })
+      await spec.openFullscreen()
+      return { kind: 'opened-fullscreen', reason: 'mode-fullscreen' }
+    },
+  }
+  const { host, overlays } = createOverlayHarness({ router })
+  const registry = new CompanionPanelRegistry()
+  const oldRecord = registerRecord(registry, () => ({ initialView: textView('old'), dispose: noop }), { id: 'live' })
+  const pOld = host.openPanel(requestFor(oldRecord))
+  await flushUntil(() => gates.length === 1)
+  registry.unregister(oldRecord.descriptor.panelId, oldRecord.registrationGeneration)
+  const newRecord = registerRecord(registry, () => ({ initialView: textView('new'), dispose: noop }), { id: 'live' })
+  const pNew = host.openPanel(requestFor(newRecord))
+  await flushUntil(() => gates.length === 2)
+  assert.equal(signals[0]?.aborted, true, 'superseding a stale generation aborts its old signal')
+  assert.equal(signals[1]?.aborted, false)
+  gates[0]!()
+  assert.deepEqual(await pOld, { kind: 'failed', reason: 'disposed' })
+  assert.equal(overlays.length, 0, 'the stale generation cannot mount after abort')
+  gates[1]!()
+  assert.deepEqual(await pNew, { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+  assert.equal(overlays.length, 1)
+  assert.equal(overlays[0]?.lease.closed, false)
+  host.dispose()
+})
+
 test('throwing create records health, closes the overlay and settles create-failed', async () => {
   const { host, overlays, errors } = createOverlayHarness()
   const registry = new CompanionPanelRegistry()
@@ -817,6 +850,29 @@ test('throwing create records health, closes the overlay and settles create-fail
   assert.equal(errors.length, 1)
   assert.equal(errors[0]?.message, 'create boom')
   host.dispose()
+})
+
+test('create that disposes and then throws settles disposed rather than create-failed', async () => {
+  for (const action of ['closePanel', 'hostDispose', 'leaseClose'] as const) {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let record: RegisteredCompanionPanelRecord | undefined
+    record = registerRecord(registry, () => {
+      if (action === 'closePanel') {
+        host.closePanel(record!.descriptor.panelId, record!.registrationGeneration, 'disposed')
+      } else if (action === 'hostDispose') {
+        host.dispose()
+      } else {
+        overlays[0]!.lease.close()
+      }
+      throw new Error(`throwing after ${action}`)
+    })
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'failed', reason: 'disposed' }, action)
+    assert.equal(overlays[0]?.lease.closed, true, action)
+    assert.equal(errors.length, 0, `${action}: disposal wins over stale create failure`)
+    host.dispose()
+  }
 })
 
 test('closePanel and dispose isolate throwing instance dispose across sibling entries', async () => {

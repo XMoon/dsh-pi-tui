@@ -86,6 +86,13 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
         return { kind: 'deduped-in-flight' }
       }
       inFlightOpens.delete(targetKey)
+      if (!existing.abort.signal.aborted) {
+        try {
+          existing.abort.abort()
+        } catch {
+          // Abort listeners are isolated; the stale entry is already superseded.
+        }
+      }
     }
 
     const entry: InFlightOpenEntry = {
@@ -210,6 +217,12 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
             }
             created = candidate
           } catch (error) {
+            if (lease.closed || disposed || entry.abort.signal.aborted || instanceDisposed) {
+              lease.close()
+              disposeInstanceOnce()
+              fullscreenDisposed = true
+              return
+            }
             deps.recordError(healthRef, error)
             lease.close()
             fullscreenCreateFailure = { message: safeErrorMessage(error) }
@@ -304,11 +317,11 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
     } finally {
       if (inFlightOpens.get(targetKey) === entry) inFlightOpens.delete(targetKey)
     }
-    if (fullscreenCreateFailure !== undefined) {
-      return { kind: 'failed', reason: 'create-failed', message: fullscreenCreateFailure.message }
-    }
     if (fullscreenDisposed || entry.abort.signal.aborted || disposed) {
       return { kind: 'failed', reason: 'disposed' }
+    }
+    if (fullscreenCreateFailure !== undefined) {
+      return { kind: 'failed', reason: 'create-failed', message: fullscreenCreateFailure.message }
     }
     return routerResult
   }
