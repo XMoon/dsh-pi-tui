@@ -773,3 +773,28 @@ test('replacement defers old dispose so a nested newer panel is topmost and focu
   assert.equal(errors.length, 0)
   host.dispose()
 })
+
+test('resize recompile skips a companion shell synchronously closed by an earlier shell callback', async () => {
+  const { vt, app } = await newApp(80, 24)
+  let second: ReturnType<TuiApp['showCompanionPanelOverlay']> | undefined
+  const secondResizes: Array<[number, number]> = []
+  const first = app.showCompanionPanelOverlay({
+    title: 'First',
+    slotClass: 'readonly-inspector',
+    onViewportResize: () => { second?.close() },
+  })
+  second = app.showCompanionPanelOverlay({
+    title: 'Second',
+    slotClass: 'readonly-inspector',
+    onViewportResize: (width, height) => { secondResizes.push([width, height]) },
+  })
+  first.update(textView('first body'))
+  second.update(textView('second body'))
+  await vt.waitForRender()
+  vt.resize(100, 30)
+  await vt.waitForRender()
+  assert.equal(second.closed, true)
+  assert.deepEqual(secondResizes, [], 'a shell closed by an earlier resize callback skips its own dispatch')
+  assert.equal(first.closed, false)
+  first.close()
+})

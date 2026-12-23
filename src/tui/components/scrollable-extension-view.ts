@@ -181,8 +181,8 @@ export class ScrollableExtensionViewShell implements Component, Focusable {
 
   handleInput(data: string): void {
     if (isKeyRelease(data)) return
-    const { bodyHeight, maxScroll } = this.measure()
     if (this.slotClass === 'readonly-inspector') {
+      const { bodyHeight, maxScroll } = this.measure()
       if (!isKeyRepeat(data) && (matchesKey(data, 'escape') || matchesKey(data, 'q'))) {
         this.onClose()
         return

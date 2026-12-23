@@ -20466,6 +20466,7 @@ export class TuiApp {
       wrapper.invalidate()
     }
     for (const shell of [...this.companionPanelOverlayShells]) {
+      if (!this.companionPanelOverlayShells.has(shell)) continue
       shell.resetPointerGesture()
       shell.notifyViewportResize(this.terminal.columns, this.terminal.rows)
       if (this.companionPanelOverlayShells.has(shell)) shell.invalidate()
