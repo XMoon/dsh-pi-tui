@@ -600,6 +600,8 @@ const CONNECTED_STATUS: LocalClientStatus = {
 function writePackage(root: string, options: {
   version?: string
   dshVersion?: string
+  enginesDsh?: unknown
+  peerDshRange?: unknown
   name?: string
   programResumeHandoff?: boolean
   hostReplacementHandoff?: boolean
@@ -612,6 +614,8 @@ function writePackage(root: string, options: {
   writeFileSync(join(root, 'package.json'), `${JSON.stringify({
     name: options.name ?? '@xmoon76/dsh-pi-tui',
     version: options.version ?? '0.5.4-pr3new.1',
+    ...(options.enginesDsh !== undefined ? { engines: { dsh: options.enginesDsh } } : {}),
+    ...(options.peerDshRange !== undefined ? { peerDependencies: { '@deepseek-ai/dsh-agent': options.peerDshRange } } : {}),
     devDependencies: { '@deepseek-ai/dsh-agent': options.dshVersion ?? '0.2.1-rc.4' },
     ...(Object.keys(capabilities).length > 0 ? { dshPiTuiInternalCapabilities: capabilities } : {}),
   })}\n`)
@@ -700,6 +704,51 @@ test('the reexec target must be a real package pinned to the same DSH runtime', 
   // candidate cannot pass the preflight with a stale build identity.
   writeFileSync(join(packageRoot, 'dist', 'index.mjs'), 'export const value = 2\n')
   assert.notEqual(inspectClientReexecTarget(packageRoot, '0.2.1-rc.4').buildId, target.buildId)
+})
+
+test('the reexec target accepts declared engines.dsh and peerDependencies ranges across compatible DSH runtimes', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-target-range-')
+
+  const enginesPackage = join(root, 'engines-range')
+  writePackage(enginesPackage, {
+    dshVersion: '0.3.0-rc.4',
+    enginesDsh: '>=0.3.0-rc.2 <0.3.1-0',
+  })
+  for (const version of ['0.3.0-rc.2', '0.3.0-rc.4', '0.3.0-rc.5', '0.3.0-rc.10', '0.3.0']) {
+    const target = inspectClientReexecTarget(enginesPackage, version)
+    assert.equal(target.packageRoot, realpathSync(enginesPackage))
+  }
+  for (const version of ['0.3.0-rc.1', '0.3.1-0', '0.3.1-rc.1', '0.3.1', 'not-a-version']) {
+    assert.throws(() => inspectClientReexecTarget(enginesPackage, version), /pinned to a different DSH runtime/u)
+  }
+
+  const peerPackage = join(root, 'peer-range')
+  writePackage(peerPackage, {
+    dshVersion: '0.3.0-rc.4',
+    peerDshRange: '>=0.3.0-rc.2 <0.3.1-0',
+  })
+  assert.equal(inspectClientReexecTarget(peerPackage, '0.3.0-rc.5').packageRoot, realpathSync(peerPackage))
+  assert.throws(() => inspectClientReexecTarget(peerPackage, '0.3.1-0'), /pinned to a different DSH runtime/u)
+
+  // Declared malformed ranges fail closed instead of falling back to devDependencies.
+  const malformedEmpty = join(root, 'malformed-empty')
+  writePackage(malformedEmpty, { dshVersion: '0.3.0-rc.4', enginesDsh: '' })
+  assert.throws(() => inspectClientReexecTarget(malformedEmpty, '0.3.0-rc.4'), /pinned to a different DSH runtime/u)
+
+  const malformedSyntax = join(root, 'malformed-syntax')
+  writePackage(malformedSyntax, { dshVersion: '0.3.0-rc.4', enginesDsh: '^0.3.0' })
+  assert.throws(() => inspectClientReexecTarget(malformedSyntax, '0.3.0-rc.4'), /pinned to a different DSH runtime/u)
+
+  // Official profile resolution accepts a compatible runtime even when devDependencies is pinned to an older RC.
+  const profileDir = join(root, 'profile')
+  const installedRoot = join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+  mkdirSync(installedRoot, { recursive: true, mode: 0o700 })
+  writeFileSync(join(profileDir, 'package.json'), '{"name":"fixture-profile","private":true}\n')
+  writePackage(installedRoot, {
+    dshVersion: '0.3.0-rc.4',
+    enginesDsh: '>=0.3.0-rc.2 <0.3.1-0',
+  })
+  assert.equal(resolveProfileInstalledClientTarget(profileDir, '0.3.0-rc.5').packageRoot, realpathSync(installedRoot))
 })
 
 test('the real reexec spawn runs a Client from an external dist symlink that locates this package root', async t => {

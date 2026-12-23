@@ -480,7 +480,7 @@ export interface ClientReexecIntent {
 }
 
 const CLIENT_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
-/** The exact DSH runtime pin a candidate manifest declares (npm `devDependencies`). */
+/** The DSH runtime package checked in target manifests (`peerDependencies` / legacy `devDependencies`). */
 const DSH_PIN_PACKAGE = '@deepseek-ai/dsh-agent'
 const INSTANCE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu
 /** A restored handoff child is an ordinary running Client from this point on. */
@@ -579,6 +579,95 @@ function hostReplacementHandoffCapability(manifest: Record<string, unknown>): bo
   return isRecord(capabilities) && capabilities.hostReplacementClientHandoff === 1
 }
 
+interface ParsedSemver {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly prerelease: readonly string[]
+}
+
+function parseSemver(value: string): ParsedSemver | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(value.trim())
+  if (match === null) return undefined
+  const prereleaseRaw = match[4]
+  const prerelease = prereleaseRaw === undefined ? [] : prereleaseRaw.split('.')
+  if (prerelease.some(part => part.length === 0)) return undefined
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease,
+  }
+}
+
+function compareSemver(left: ParsedSemver, right: ParsedSemver): number {
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1
+  if (left.prerelease.length === 0 || right.prerelease.length === 0) {
+    if (left.prerelease.length === right.prerelease.length) return 0
+    return left.prerelease.length === 0 ? 1 : -1
+  }
+  const length = Math.max(left.prerelease.length, right.prerelease.length)
+  for (let index = 0; index < length; index += 1) {
+    const pa = left.prerelease[index]
+    const pb = right.prerelease[index]
+    if (pa === undefined) return -1
+    if (pb === undefined) return 1
+    if (pa === pb) continue
+    const na = /^\d+$/u.test(pa)
+    const nb = /^\d+$/u.test(pb)
+    if (na && nb) {
+      const delta = Number(pa) - Number(pb)
+      if (delta !== 0) return delta < 0 ? -1 : 1
+      continue
+    }
+    if (na !== nb) return na ? -1 : 1
+    return pa < pb ? -1 : 1
+  }
+  return 0
+}
+
+function satisfiesDshRange(version: string, range: string): boolean {
+  const parsedVersion = parseSemver(version)
+  if (parsedVersion === undefined) return false
+  const clauses = range.split('||').map(clause => clause.trim())
+  if (clauses.length === 0 || clauses.some(clause => clause.length === 0)) return false
+  let matched = false
+  for (const clause of clauses) {
+    const tokens = clause.split(/\s+/u)
+    let clauseMatches = true
+    for (const token of tokens) {
+      const match = /^(>=|<=|>|<|=)?(.+)$/u.exec(token)
+      if (match === null) return false
+      const operator = match[1] ?? '='
+      const bound = parseSemver(match[2] ?? '')
+      if (bound === undefined) return false
+      const cmp = compareSemver(parsedVersion, bound)
+      const ok = operator === '>=' ? cmp >= 0
+        : operator === '<=' ? cmp <= 0
+          : operator === '>' ? cmp > 0
+            : operator === '<' ? cmp < 0
+              : cmp === 0
+      if (!ok) clauseMatches = false
+    }
+    if (clauseMatches) matched = true
+  }
+  return matched
+}
+
+function targetManifestSupportsDshVersion(manifest: Record<string, unknown>, dshVersion: string): boolean {
+  if (isRecord(manifest.engines) && manifest.engines.dsh !== undefined) {
+    return typeof manifest.engines.dsh === 'string' && satisfiesDshRange(dshVersion, manifest.engines.dsh)
+  }
+  if (isRecord(manifest.peerDependencies) && manifest.peerDependencies[DSH_PIN_PACKAGE] !== undefined) {
+    const peerRange = manifest.peerDependencies[DSH_PIN_PACKAGE]
+    return typeof peerRange === 'string' && satisfiesDshRange(dshVersion, peerRange)
+  }
+  const devDependencies = manifest.devDependencies
+  return isRecord(devDependencies) && devDependencies[DSH_PIN_PACKAGE] === dshVersion
+}
+
 /**
  * Validate one replacement Client package root and derive its production build
  * fingerprint. The same checks apply to the package currently installed in the
@@ -605,8 +694,7 @@ export function inspectClientReexecTarget(packageRoot: string, dshVersion: strin
   if (typeof manifest.version !== 'string' || manifest.version === '') {
     throw new Error('local client reexec: the target package manifest has no version')
   }
-  const devDependencies = manifest.devDependencies
-  if (!isRecord(devDependencies) || devDependencies[DSH_PIN_PACKAGE] !== dshVersion) {
+  if (!targetManifestSupportsDshVersion(manifest, dshVersion)) {
     throw new Error('local client reexec: the target package is pinned to a different DSH runtime')
   }
   // The named entry keeps `<root>/dist/local-client.mjs` as the INVOKED path;
