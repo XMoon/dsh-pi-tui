@@ -29,17 +29,17 @@ If the TUI was already updated, follow the controlled stop/restart procedure in 
 
 ### Exact version pairing (0.7.0)
 
-**0.7.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. DSH 0.3.0-rc.4 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.7.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. DSH 0.3.0-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.4
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5
 dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.7.0` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.4` | **This release** |
+| `0.7.0` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.5` | **This release** |
 | `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | Historical compatible release |
 | `0.5.6` | `0.2.2-rc.1` | Historical compatible release |
 

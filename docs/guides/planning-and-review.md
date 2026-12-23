@@ -136,6 +136,8 @@ Ordinary executor self-checks, running tests, or read-only handoff summaries are
   - `green CI / merged PR != Stage Closure`
   - `retained reference != live ingress subscription`
   - `main-session activity/busy flag != displayed-subject activity`
+  - `stubbed router/host callback != verified bootstrap/assembly wiring` (audit every test stub to confirm no production admission/routing predicate—such as `bootstrap.ts` wiring—was bypassed)
+  - `durable snapshot refold != ephemeral preview reset` (every `rehydrate`/refold path that replaces durable transcript state must atomically reset or rebuild its surface's ephemeral/streaming preview maps inside `commit`, symmetrically across main/viewer/side surfaces)
 
 ### Finding severity, admission, and lifecycle
 

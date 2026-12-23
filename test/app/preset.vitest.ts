@@ -35,8 +35,8 @@ test('presetDisplayText renders declaration metadata for everything else', () =>
 test('builtInGuide carries the five shipped presets\u2019 official copy verbatim, sectioned in the official order', () => {
   // The upstream seat values this module pins (the exact composition the official
   // Web dialog renders): `## Mode details` -> intro + explanation, `## How to use`
-  // -> usage. Source: deepseek-ai/deepseek-harness@22a53e17f6b4c38096bfa655da76c46f2f9887b3
-  // (dsh-v0.3.0-rc.4) `packages/client/ui-agent-preset/src/client/guide-locales.ts` (`guideEn`).
+  // -> usage. Source: deepseek-ai/deepseek-harness@42235f1263a2e7bd2e07617d27f498dcbb77a261
+  // (dsh-v0.3.0-rc.5) `packages/client/ui-agent-preset/src/client/guide-locales.ts` (`guideEn`).
   const shipped = {
     standard: {
       intro: 'Choose Standard mode when starting a new task. Describe what you want to accomplish, point to the relevant files, and explain how to check the result.',
