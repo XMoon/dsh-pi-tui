@@ -3,7 +3,6 @@ import { createRequire } from 'node:module'
 import { readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import compatMatrix from '../../dsh-compat-matrix.json' with { type: 'json' }
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { JobFollowFrame, JobListFrame } from '@deepseek-ai/dsh-api-job-controller/types'
@@ -1142,70 +1141,86 @@ function validateNodeAndPlatform(): void {
     throw nativeError('NATIVE_CLIENT_UNSUPPORTED_PLATFORM', 'Native Client supports Linux, macOS and Windows x64')
   }
   const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(process.versions.node)
-  if (match === null || Number(match[1]) !== 24 || Number(match[2]) < 9) {
-    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_NODE', 'Native Client requires Node 24.9 or later within Node 24')
+  const major = match === null ? Number.NaN : Number(match[1])
+  const minor = match === null ? Number.NaN : Number(match[2])
+  if (match === null || major < 24 || (major === 24 && minor < 9)) {
+    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_NODE', 'Native Client requires Node 24.9 or later')
   }
 }
 
-/** Minimal prerelease-aware semver comparison for the declared DSH window. */
-function compareDshVersion(left: string, right: string): number {
-  const parse = (value: string): { core: number[]; prerelease: string[] } => {
-    const dash = value.indexOf('-')
-    const core = dash === -1 ? value : value.slice(0, dash)
-    const prerelease = dash === -1 ? '' : value.slice(dash + 1)
-    return { core: core.split('.').map(Number), prerelease: prerelease === '' ? [] : prerelease.split('.') }
-  }
-  const a = parse(left)
-  const b = parse(right)
-  for (let index = 0; index < 3; index += 1) {
-    const delta = (a.core[index] ?? 0) - (b.core[index] ?? 0)
-    if (delta !== 0) return delta < 0 ? -1 : 1
-  }
-  if (a.prerelease.length === 0 || b.prerelease.length === 0) {
-    if (a.prerelease.length === b.prerelease.length) return 0
-    return a.prerelease.length === 0 ? 1 : -1
-  }
-  const length = Math.max(a.prerelease.length, b.prerelease.length)
-  for (let index = 0; index < length; index += 1) {
-    const pa = a.prerelease[index]
-    const pb = b.prerelease[index]
-    if (pa === undefined) return -1
-    if (pb === undefined) return 1
-    if (pa === pb) continue
-    const na = /^\d+$/u.test(pa)
-    const nb = /^\d+$/u.test(pb)
-    if (na && nb) {
-      const delta = Number(pa) - Number(pb)
-      if (delta !== 0) return delta < 0 ? -1 : 1
-      continue
-    }
-    if (na !== nb) return na ? -1 : 1
-    return pa < pb ? -1 : 1
-  }
-  return 0
-}
-
-function validateDshAnchor(value: string): string {
+function validateDshAnchor(value: string): { readonly anchor: string; readonly version: string } {
   requireNonEmpty(value, 'dshAnchor')
   if (!isAbsolute(value)) throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor must be an absolute package.json path')
   const anchor = realpathSync(value)
   let manifest: unknown
   try {
     manifest = JSON.parse(readFileSync(anchor, 'utf8'))
-  } catch (error) {
+  } catch {
     throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor is not a readable DSH package manifest')
   }
   const record = recordOf(manifest, 'dshAnchor manifest')
   const version = record.version
-  const supported = record.name === '@deepseek-ai/dsh'
-    && typeof version === 'string'
-    && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(version)
-    && compareDshVersion(version, compatMatrix.matrix[compatMatrix.matrix.length - 1].dshFrom) >= 0
-    && compareDshVersion(version, compatMatrix.current.dshBefore) < 0
-  if (!supported) {
-    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${compatMatrix.current.requires}`)
+  if (record.name !== '@deepseek-ai/dsh' || typeof version !== 'string' || version === '') {
+    throw nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', 'Native Client requires a valid @deepseek-ai/dsh installation')
   }
-  return anchor
+  return { anchor, version }
+}
+
+async function validateNativeClientDshCompatibility(
+  packageRoot: string,
+  dshAnchor: string,
+  dshVersion: string,
+  profile: string,
+): Promise<void> {
+  const ownManifest = recordOf(JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')), 'package manifest')
+  const requiredDsh = typeof (ownManifest.engines as { readonly dsh?: unknown } | undefined)?.dsh === 'string'
+    ? (ownManifest.engines as { readonly dsh: string }).dsh
+    : 'compatible runtime'
+  const unsupported = (): Error =>
+    nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${requiredDsh}`)
+
+  let appBoot: Record<string, unknown> | undefined
+  let homePaths: Record<string, unknown> | undefined
+  try {
+    const requireFromDsh = createRequire(dshAnchor)
+    appBoot = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-app-boot')).href) as Record<string, unknown>
+    homePaths = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-home-paths')).href) as Record<string, unknown>
+  } catch {
+    try {
+      const requireFromSelf = createRequire(import.meta.url)
+      appBoot = await import(pathToFileURL(requireFromSelf.resolve('@deepseek-ai/dsh-app-boot')).href) as Record<string, unknown>
+    } catch {
+      appBoot = undefined
+    }
+  }
+  const evaluatePluginCompatibility = appBoot?.evaluatePluginCompatibility as ((
+    manifest: object,
+    exemptions?: Readonly<Record<string, readonly string[]>>,
+    runtimeVersion?: string,
+  ) => { readonly exempted: boolean } | undefined) | undefined
+  if (typeof evaluatePluginCompatibility !== 'function') throw unsupported()
+
+  let exemptions: Readonly<Record<string, readonly string[]>> = {}
+  const readProfileVersionExemptions = appBoot?.readProfileVersionExemptions as ((profileDir: string) => Readonly<Record<string, readonly string[]>>) | undefined
+  const resolveDshHome = homePaths?.resolveDshHome as (() => string) | undefined
+  const resolveProfileDir = appBoot?.resolveProfileDir as ((name: string, home?: string) => string) | undefined
+  if (typeof readProfileVersionExemptions === 'function'
+    && typeof resolveDshHome === 'function'
+    && typeof resolveProfileDir === 'function') {
+    try {
+      exemptions = readProfileVersionExemptions(resolveProfileDir(profile, resolveDshHome()))
+    } catch {
+      exemptions = {}
+    }
+  }
+
+  let issue: { readonly exempted: boolean } | undefined
+  try {
+    issue = evaluatePluginCompatibility(ownManifest, exemptions, dshVersion)
+  } catch {
+    throw unsupported()
+  }
+  if (issue !== undefined && issue.exempted !== true) throw unsupported()
 }
 
 async function loadOfficialClientHost(anchor: string): Promise<OfficialClientHostModules> {
@@ -5015,11 +5030,12 @@ function createNativeInteractionReceivers(
 export async function attachNativeClient(options: NativeAttachOptions): Promise<NativeClient> {
   options.signal?.throwIfAborted()
   validateNodeAndPlatform()
-  const dshAnchor = validateDshAnchor(options.dshAnchor)
+  const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
   const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
   const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
   const profile = requireNonEmpty(options.profile, 'profile')
   validateProfileName(profile)
+  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
   if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
   if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
   options.signal?.throwIfAborted()

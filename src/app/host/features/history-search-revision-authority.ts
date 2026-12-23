@@ -241,7 +241,7 @@ async function capture(
 ): Promise<HistoryRevisionAuthority | undefined> {
   signal.throwIfAborted()
   if (process.platform !== 'linux' && process.platform !== 'darwin') return undefined
-  if (Number.parseInt(process.versions.node, 10) !== 24) return undefined
+  if (Number.parseInt(process.versions.node, 10) < 24) return undefined
   const identity = (persistence as { readonly identity?: unknown }).identity
   if (typeof identity !== 'symbol') return undefined
   const rawPersistence = serviceIdentity(persistence)
