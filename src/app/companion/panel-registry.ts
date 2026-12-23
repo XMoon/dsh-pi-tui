@@ -32,6 +32,73 @@ export interface CompanionPanelPluginSource {
   subscribe(listener: () => void): () => void
 }
 
+export interface DynamicCompanionPanelPluginSource extends CompanionPanelPluginSource {
+  attach(source: CompanionPanelPluginSource): () => void
+  detach(source?: CompanionPanelPluginSource): void
+}
+
+/** Dynamic plugin-source bridge: plugins may register before or after the
+ * surface mount, and live registry changes fan out to catalog subscribers. */
+export function createDynamicCompanionPanelPluginSource(): DynamicCompanionPanelPluginSource {
+  let current: CompanionPanelPluginSource | undefined
+  let stopSourceSubscription: (() => void) | undefined
+  let generation = 0
+  const listeners = new Set<() => void>()
+
+  const notify = (): void => {
+    for (const listener of [...listeners]) {
+      try {
+        listener()
+      } catch {
+        // Isolate catalog/settings listeners so one subscriber cannot starve the fan-out.
+      }
+    }
+  }
+
+  const detach = (expected?: CompanionPanelPluginSource): void => {
+    if (expected !== undefined && current !== expected) return
+    if (current === undefined) return
+    generation += 1
+    const unsubscribe = stopSourceSubscription
+    stopSourceSubscription = undefined
+    current = undefined
+    try {
+      unsubscribe?.()
+    } finally {
+      notify()
+    }
+  }
+
+  return {
+    list: () => current?.list() ?? [],
+    get: panelId => current?.get(panelId),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    attach: (source) => {
+      const token = ++generation
+      const previousUnsubscribe = stopSourceSubscription
+      stopSourceSubscription = undefined
+      if (previousUnsubscribe !== undefined) previousUnsubscribe()
+      current = source
+      try {
+        stopSourceSubscription = source.subscribe(() => notify())
+      } catch (error) {
+        current = undefined
+        throw error
+      }
+      notify()
+      return () => {
+        if (token === generation && current === source) detach()
+      }
+    },
+    detach,
+  }
+}
+
 export interface CompanionPanelCatalog {
   list(): readonly CompanionPanelDescriptor[]
   get(panelId: string): CompanionPanelDescriptor | undefined

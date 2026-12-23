@@ -1107,7 +1107,8 @@ test('supportsInPlaceReplace commits prepared splits and rolls back on error or 
     hosts: [host],
     doc: { companionOpenMode: 'split', companionHost: 'zellij' },
     buildArgv: spec => {
-      argvPayloads.push(spec.payload.kind === 'job' ? spec.payload.jobId : 'other')
+      const payload = spec.payload
+      argvPayloads.push(payload?.kind === 'job' ? payload.jobId : 'other')
       return ['companion', spec.targetKey]
     },
   })

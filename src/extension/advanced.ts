@@ -21,6 +21,7 @@
  */
 
 import type {
+  AdvancedCompanionPanelContribution,
   AdvancedConfirmOptions,
   AdvancedCustomHost,
   AdvancedFacade,
@@ -28,6 +29,7 @@ import type {
   AdvancedInputOptions,
   AdvancedInteractiveComponent,
   AdvancedNotifyOptions,
+  AdvancedOpenCompanionPanelOptions,
   AdvancedSelectOptions,
   AdvancedServiceHost,
 } from './advanced-types.ts'
@@ -35,6 +37,14 @@ import type { TuiOverlayOptions } from './public-types.ts'
 
 export { ADVANCED_API_LEVEL } from './advanced-types.ts'
 export type {
+  AdvancedCompanionFacade,
+  AdvancedCompanionPanelContext,
+  AdvancedCompanionPanelContribution,
+  AdvancedCompanionPanelHandle,
+  AdvancedCompanionPanelInputEvent,
+  AdvancedCompanionPanelInstance,
+  AdvancedCompanionPanelOpenResult,
+  AdvancedCompanionPanelSlotClass,
   AdvancedConfirmOptions,
   AdvancedCustomHost,
   AdvancedEditorControls,
@@ -49,6 +59,7 @@ export type {
   AdvancedInputOptions,
   AdvancedInteractiveComponent,
   AdvancedNotifyOptions,
+  AdvancedOpenCompanionPanelOptions,
   AdvancedOverlayLease,
   AdvancedRenderContext,
   AdvancedSelectItem,
@@ -72,6 +83,8 @@ type AdvancedSeam = Required<Pick<
   | '_advancedUiNotify'
   | '_advancedUiCustom'
   | '_advancedHostState'
+  | '_advancedRegisterCompanionPanel'
+  | '_advancedOpenCompanionPanel'
 >>
 
 /**
@@ -102,7 +115,9 @@ export function advanced(service: AdvancedServiceHost): AdvancedFacade {
     || host._advancedUiInput === undefined
     || host._advancedUiNotify === undefined
     || host._advancedUiCustom === undefined
-    || host._advancedHostState === undefined) {
+    || host._advancedHostState === undefined
+    || host._advancedRegisterCompanionPanel === undefined
+    || host._advancedOpenCompanionPanel === undefined) {
     throw new Error(
       'this piTuiExtensions host does not implement the advanced seam ' +
       '(host/plugin version mismatch? upgrade the host bundle)',
@@ -131,6 +146,11 @@ export function advanced(service: AdvancedServiceHost): AdvancedFacade {
     // attachment (inert when no surface is live).
     get host() {
       return host._advancedHostState()
+    },
+    companion: {
+      registerPanel: (spec: AdvancedCompanionPanelContribution) => host._advancedRegisterCompanionPanel(spec),
+      openPanel: (id: string, options?: AdvancedOpenCompanionPanelOptions) =>
+        host._advancedOpenCompanionPanel(id, options),
     },
   }
 }

@@ -50,7 +50,7 @@ export interface CompanionTargetSpec {
   readonly title: string
   readonly cwd?: string
   /** Structured target for companion-client payloads. */
-  readonly payload: CompanionTargetPayload
+  readonly payload?: CompanionTargetPayload
   /** Optional async pre-split hook owned by the host relay. */
   readonly prepareSplit?: (signal: AbortSignal) => Promise<PreparedCompanionSplit | undefined>
   /** Fallback used on narrow screens, handle-less hosts, forced fullscreen or split failure. */

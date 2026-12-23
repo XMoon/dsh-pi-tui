@@ -1714,7 +1714,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   // The extension surface resources (A4-5) are owned by their own module
   // (TS3 §32): the extension host + theme-unload hook, the surface-scoped
   // attachment seams and the plugin-keybinding sync all live there now.
-  const extension = createExtensionRuntime({ mounted: () => mounted() })
+  const extension = createExtensionRuntime({
+    mounted: () => mounted(),
+    ...(options.companionRouter === undefined ? {} : { companionRouter: options.companionRouter }),
+  })
   // The surface <-> Plugin Manager glue (TS3 §33) owns the ONE controller per
   // surface plus both entries; the controller itself lives in
   // `app/plugin-manager/**`.

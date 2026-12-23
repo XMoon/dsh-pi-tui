@@ -185,6 +185,19 @@ export const COMPANION_JOB_FIND_KEY: KeyId = 'ctrl+f'
 export const COMPANION_JOB_FIND_LABEL = formatKeyId(COMPANION_JOB_FIND_KEY)
 export const COMPANION_JOB_EXIT_KEY: KeyId = 'ctrl+c'
 
+export const COMPANION_PANEL_SCROLL_KEYS = {
+  up: 'up' as KeyId,
+  down: 'down' as KeyId,
+  pageUp: 'pageUp' as KeyId,
+  pageDown: 'pageDown' as KeyId,
+  home: 'home' as KeyId,
+  end: 'end' as KeyId,
+} as const
+
+export const COMPANION_PANEL_SCROLL_LABEL = `${formatKeyId(COMPANION_PANEL_SCROLL_KEYS.pageUp)}/${formatKeyId(COMPANION_PANEL_SCROLL_KEYS.pageDown)} scroll`
+export const COMPANION_PANEL_CLOSE_LABEL = `${formatKeyId('escape')} close`
+export const COMPANION_PANEL_DETACH_LABEL = `${TERMINAL_ATTACH_DETACH_LABEL} close`
+
 /** Format a `<leader>X` sequence label (`<leader>t` → `Leader T`). */
 export function formatLeaderSequence(completingKey: KeyId): string {
   return `Leader ${formatKeyId(completingKey)}`

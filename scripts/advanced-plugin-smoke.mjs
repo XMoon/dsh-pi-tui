@@ -148,6 +148,8 @@ function main() {
       ['showInteractiveOverlay', 'interactive overlay'],
       ['AdvancedInteractiveComponent', 'interactive component type'],
       ['ui.editor', 'advanced editor controls'],
+      ['ui.companion.registerPanel', 'companion panel registration'],
+      ['AdvancedCompanionPanelContribution', 'companion panel type'],
     ]
     for (const [api, label] of surface) {
       check(`fixture exercises ${label} (${api})`, fixtureSrc.includes(api))
@@ -228,7 +230,7 @@ function main() {
             api: () => ({
               apiVersion: 2,
               hostVersion: 'test',
-              capabilities: new Set(['advanced.input.capture', 'advanced.ui.interactive', 'advanced.editor.control']),
+              capabilities: new Set(['advanced.input.capture', 'advanced.ui.interactive', 'advanced.editor.control', 'advanced.companion.panel']),
               deprecations: new Map(),
             }),
             _advancedCaptureInput: (spec) => ({ id: spec.id, dispose: () => {} }),
@@ -239,6 +241,8 @@ function main() {
             _advancedUiInput: () => Promise.resolve(undefined),
             _advancedUiNotify: () => {},
             _advancedUiCustom: () => Promise.resolve(undefined),
+            _advancedRegisterCompanionPanel: (spec) => ({ id: spec.id, panelId: 'ext:mock/' + spec.id, dispose: () => {} }),
+            _advancedOpenCompanionPanel: () => Promise.resolve({ kind: 'failed', reason: 'surface-unavailable' }),
             _advancedHostState: () => ({
               getTheme: () => 'dark',
               setTheme: () => {},

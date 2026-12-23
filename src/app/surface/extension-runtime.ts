@@ -25,10 +25,13 @@
 import { Text } from '@xmoon76/pi-tui'
 import type { PiTuiExtensionService } from '../../extensions.ts'
 import { SurfaceHost } from '../../extension/internal/surface-host.ts'
+import type { CompanionPanelHostSeam, CompanionPanelRegistry } from '../../extension/internal/companion-panel-registry.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import type { KeybindingRegistry } from '../../extension/internal/keybinding-registry.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { TuiApp, TuiAppOptions } from '../../tui-app.ts'
+import { createPluginPanelHost } from '../companion/plugin-panel-host.ts'
+import { fullscreenOnlyCompanionRouter, type CompanionOpenRouter } from '../companion/open-router.ts'
 
 /** One non-optional capability borrowed from the TuiApp option contract. */
 export type OptionCapability<Key extends keyof TuiAppOptions> = NonNullable<TuiAppOptions[Key]>
@@ -50,6 +53,7 @@ export type SurfaceExtensionService = PiTuiExtensionService & {
   readonly _unstableInputsLive: OptionCapability<'unstableInputsLive'>
   readonly _unstableInputsRevision: OptionCapability<'unstableInputsRevision'>
   readonly _unstableEmergencyRelease: OptionCapability<'unstableFailSafeRelease'>
+  readonly companionPanels: CompanionPanelRegistry
   _ledger(): import('../../extension/internal/ledger.ts').ExtensionLedger
   /** INTERNAL owner → owning Loader entry id projection (P1-A1.4). */
   _ownerEntryIds(): ReadonlyMap<string, string>
@@ -77,6 +81,7 @@ export type SurfaceExtensionService = PiTuiExtensionService & {
     },
   ): void
   setAdvancedHostSeam(surfaceId: string, state: import('../../extension/advanced-types.ts').AdvancedHostState): void
+  setCompanionPanelHost(surfaceId: string, seam: CompanionPanelHostSeam): void
   // Phase 3: the UNSTABLE low-level surface seam.
   setUnstableSurfaceSeam(surfaceId: string, handle: import('../../extension/unstable-types.ts').UnstableSurfaceHandle): void
 }
@@ -92,6 +97,8 @@ export interface SurfaceSeamDeps {
 export interface ExtensionRuntimeOptions {
   /** The mounted app (throws before `start()`), read through the aggregate. */
   readonly mounted: () => TuiApp
+  /** Optional companion router; defaults to fullscreen-only. */
+  readonly companionRouter?: CompanionOpenRouter
 }
 
 /** The surface extension-attachment owner `createSurfaceRuntime()` consumes. */
@@ -122,6 +129,7 @@ export function createExtensionRuntime(options: ExtensionRuntimeOptions): Extens
   let extensionHost: SurfaceHost | undefined
   let releaseThemeUnloadedHook: (() => void) | undefined
   let stopPluginKeybindingSync: (() => void) | undefined
+  let pluginPanelHost: (CompanionPanelHostSeam & { dispose(): void }) | undefined
 
   /** The mounted app for a callback that can only run while the surface is
    *  live (the original wiring read the runner's `app` binding directly). */
@@ -208,6 +216,20 @@ export function createExtensionRuntime(options: ExtensionRuntimeOptions): Extens
         setTranscriptDetailExpanded: (expanded) => live.advancedHostState().setTranscriptDetailExpanded(expanded),
         setToolsExpanded: (expanded) => live.advancedHostState().setToolsExpanded(expanded),
       })
+      pluginPanelHost?.dispose()
+      pluginPanelHost = createPluginPanelHost({
+        router: options.companionRouter ?? fullscreenOnlyCompanionRouter,
+        openFullscreenOverlay: (spec) => live.showCompanionPanelOverlay(spec),
+        getThemeTone: () => live.currentTheme() === 'light' ? 'light' : 'dark',
+        recordError: (ref, error) => service._ledger().recordExternalError(
+          ref.slot,
+          ref.id,
+          ref.owner,
+          safeErrorMessage(error).replace(/\s+/g, ' ').slice(0, 200),
+        ),
+        clearError: (ref) => service._ledger().clearExternalError(ref.slot, ref.id, ref.owner),
+      })
+      service.setCompanionPanelHost(host.surfaceId, pluginPanelHost)
       // Phase 3: the UNSTABLE low-level surface seam — SURFACE-scoped.
       service.setUnstableSurfaceSeam(host.surfaceId, live.unstableSurfaceHandle())
       host.attach(
@@ -264,8 +286,10 @@ export function createExtensionRuntime(options: ExtensionRuntimeOptions): Extens
       const themeUnloadedHook = releaseThemeUnloadedHook
       const service = extensionService
       const surfaceId = extensionHost?.surfaceId
+      const panelHost = pluginPanelHost
       stopPluginKeybindingSync = undefined
       releaseThemeUnloadedHook = undefined
+      pluginPanelHost = undefined
       extensionHost = undefined
       runSyncDisposalSteps('extension runtime disposal', [
         // M2: unsubscribe the plugin keybinding sync (the registry outlives the
@@ -275,6 +299,9 @@ export function createExtensionRuntime(options: ExtensionRuntimeOptions): Extens
         // lease, the old callback (capturing the disposed app) would stay
         // installed until the next runner installed its own.
         () => themeUnloadedHook?.(),
+        // Dispose the surface-generation plugin panel host before detaching the
+        // extension service's surface seams.
+        () => panelHost?.dispose(),
         // Detach the extension service's surface bridge (its capability set and
         // state listeners die with the surface). The surfaceId lease makes a
         // stale detach a no-op (P1).

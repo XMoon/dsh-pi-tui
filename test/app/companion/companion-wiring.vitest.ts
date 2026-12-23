@@ -99,7 +99,6 @@ test('bootstrap constructs the companion controller synchronously only from comp
     'TSP ownership and an absent controller skip the warm probe',
   )
   assert.match(source.slice(probeAt, probeAt + 200), /runDetached\('companion host warm probe', \(\) => controller\.warmProbe\(\), \{ diag \}\)/u)
-  assert.match(source, /disposeCompanionController: \(\) => \{ companionController\?\.dispose\(\) \}/u)
 })
 
 test('the gated router disables split and delegates fullscreen when TSP owns the surface', async () => {

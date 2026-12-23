@@ -340,6 +340,7 @@ export function buildCompanionClientArgv(
   spec: CompanionTargetSpec,
 ): readonly string[] | undefined {
   const target = spec.payload
+  if (target === undefined) return undefined
   if (target.kind !== 'terminal' && target.kind !== 'job' && target.kind !== 'subagent' && target.kind !== 'side') return undefined
   try {
     const launchTarget: CompanionLaunchTarget = target.kind === 'terminal'
