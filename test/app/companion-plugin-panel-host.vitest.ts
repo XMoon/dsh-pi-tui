@@ -479,6 +479,144 @@ test('hostile dispose getter is isolated after the disposal latch is set', async
   host.dispose()
 })
 
+test('initialView and validation getter self-close, unregistration and host dispose settle correctly', async () => {
+  {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    const record = registerRecord(registry, (ctx) => ({
+      get initialView(): ExtensionView {
+        ctx.close()
+        ctx.update(textView('in getter'))
+        ctx.setTitle('in getter')
+        return textView('ignored getter view')
+      },
+      dispose: () => { disposed += 1 },
+    }))
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+    assert.equal(overlays[0]?.lease.closed, true)
+    assert.equal(disposed, 1)
+    assert.equal(overlays[0]?.updates.length, 0)
+    assert.equal(overlays[0]?.titles.length, 0)
+    assert.equal(errors.length, 0)
+    host.dispose()
+  }
+  {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    const record = registerRecord(registry, () => ({
+      get initialView(): ExtensionView {
+        host.closePanel('ext:acme/panel', record.registrationGeneration, 'disposed')
+        return { kind: 'bogus' } as never
+      },
+      dispose: () => { disposed += 1 },
+    }))
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'failed', reason: 'disposed' })
+    assert.equal(overlays[0]?.lease.closed, true)
+    assert.equal(disposed, 1)
+    assert.equal(errors.length, 0, 'registration disposal wins over the stale validation failure')
+    host.dispose()
+  }
+  {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    const record = registerRecord(registry, () => ({
+      get initialView(): ExtensionView {
+        host.dispose()
+        return textView('ignored after host dispose')
+      },
+      dispose: () => { disposed += 1 },
+    }))
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'failed', reason: 'disposed' })
+    assert.equal(overlays[0]?.lease.closed, true)
+    assert.equal(disposed, 1)
+    assert.equal(errors.length, 0)
+    assert.deepEqual(await host.openPanel(requestFor(record)), { kind: 'failed', reason: 'disposed' })
+  }
+  {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    const record = registerRecord(registry, (ctx) => ({
+      get initialView(): ExtensionView {
+        return {
+          kind: 'text',
+          spans: [{
+            get text(): string {
+              ctx.close()
+              return 'nested close'
+            },
+          }],
+        }
+      },
+      dispose: () => { disposed += 1 },
+    }))
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+    assert.equal(overlays[0]?.lease.closed, true)
+    assert.equal(disposed, 1)
+    assert.equal(overlays[0]?.updates.length, 0)
+    assert.equal(errors.length, 0)
+    host.dispose()
+  }
+  {
+    const { host, overlays, errors } = createOverlayHarness()
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    const record = registerRecord(registry, () => ({
+      get initialView(): ExtensionView {
+        return {
+          kind: 'text',
+          spans: [{
+            get text(): string {
+              host.dispose()
+              throw new Error('nested validation boom')
+            },
+          }],
+        }
+      },
+      dispose: () => { disposed += 1 },
+    }))
+    const result = await host.openPanel(requestFor(record))
+    assert.deepEqual(result, { kind: 'failed', reason: 'disposed' })
+    assert.equal(overlays[0]?.lease.closed, true)
+    assert.equal(disposed, 1)
+    assert.equal(errors.length, 0)
+  }
+})
+
+test('live ctx.update validation reads are fenced against synchronous close/dispose', async () => {
+  const { host, overlays, errors } = createOverlayHarness()
+  const registry = new CompanionPanelRegistry()
+  let ctx: AdvancedCompanionPanelContext | undefined
+  let record: RegisteredCompanionPanelRecord | undefined
+  record = registerRecord(registry, (createdCtx) => {
+    ctx = createdCtx
+    return { initialView: textView('initial'), dispose: noop }
+  })
+  assert.equal((await host.openPanel(requestFor(record))).kind, 'opened-fullscreen')
+  assert.equal(overlays[0]?.updates.length, 1)
+  const updatesBefore = overlays[0]!.updates.length
+  ctx!.update({
+    kind: 'text',
+    spans: [{
+      get text(): string {
+        host.closePanel(record!.descriptor.panelId, record!.registrationGeneration, 'disposed')
+        return 'should not render'
+      },
+    }],
+  })
+  assert.equal(overlays[0]?.lease.closed, true)
+  assert.equal(overlays[0]?.updates.length, updatesBefore)
+  assert.equal(errors.length, 0)
+  host.dispose()
+})
+
 test('concurrent closePanel or dispose during create never inserts a dead active entry', async () => {
   for (const action of ['closePanel', 'dispose'] as const) {
     const { host, overlays, errors } = createOverlayHarness()
@@ -517,7 +655,7 @@ test('concurrent closePanel or dispose during create never inserts a dead active
 })
 
 test('ctx update/setTitle during create and after close are inert; live updates are sanitized clones', async () => {
-  const { host, overlays, errors } = createOverlayHarness()
+  const { host, overlays, errors, clears } = createOverlayHarness()
   const registry = new CompanionPanelRegistry()
   let ctx: AdvancedCompanionPanelContext | undefined
   let record: RegisteredCompanionPanelRecord | undefined
@@ -554,6 +692,7 @@ test('ctx update/setTitle during create and after close are inert; live updates 
   }
   ctx!.update(live)
   assert.equal(overlays[0]?.updates.length, 2)
+  assert.equal(clears.length, 2, 'a valid live update clears its health record')
   const liveCommitted = overlays[0]!.updates[1] as Extract<ExtensionView, { kind: 'text' }>
   assert.equal(liveCommitted.spans[0]?.text, 'live')
   ;(live.spans[0] as { text: string }).text = 'mutated after update'
@@ -563,6 +702,16 @@ test('ctx update/setTitle during create and after close are inert; live updates 
   assert.equal(overlays[0]?.updates.length, 2)
   assert.equal(errors.length, 1)
   assert.equal(overlays[0]?.titles.length, 0)
+  assert.equal(clears.length, 2)
+  ctx!.update(textView('recovered'))
+  assert.equal(overlays[0]?.updates.length, 3)
+  assert.equal(errors.length, 1)
+  assert.equal(clears.length, 3)
+  assert.deepEqual(clears.at(-1), {
+    slot: 'advanced.companion.panel',
+    id: record.descriptor.panelId,
+    owner: record.owner,
+  }, 'a successful live update clears the prior health failure')
 
   host.closePanel(record.descriptor.panelId, record.registrationGeneration, 'plugin-unloaded')
   assert.equal(overlays[0]?.lease.closed, true)
@@ -571,6 +720,87 @@ test('ctx update/setTitle during create and after close are inert; live updates 
   assert.equal(errors.length, 1, 'post-close invalid update is inert and never pollutes health')
   assert.equal(overlays[0]?.titles.length, 0)
   host.dispose()
+})
+
+test('replacement defers the old plugin dispose so a newer nested open stays on top', async () => {
+  const events: string[] = []
+  const { host, overlays } = createOverlayHarness({ events })
+  const registry = new CompanionPanelRegistry()
+  let createCount = 0
+  let nestedOpen: Promise<unknown> | undefined
+  const recordB = registerRecord(registry, () => {
+    events.push('create-b')
+    return {
+      initialView: textView('panel b'),
+      dispose: () => { events.push('dispose-b') },
+    }
+  }, { id: 'b' })
+  const recordA = registerRecord(registry, () => {
+    createCount += 1
+    const number = createCount
+    events.push(`create-a-${number}`)
+    return {
+      initialView: textView(`panel a ${number}`),
+      dispose: () => {
+        events.push(`dispose-a-${number}`)
+        if (number === 1) nestedOpen = host.openPanel(requestFor(recordB))
+      },
+    }
+  }, { id: 'a' })
+  assert.deepEqual(await host.openPanel(requestFor(recordA)), { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+  assert.deepEqual(await host.openPanel(requestFor(recordA)), { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+  await flushUntil(() => nestedOpen !== undefined && overlays.length === 3)
+  await nestedOpen
+  assert.deepEqual(overlays.map(overlay => overlay.spec.title), ['Panel a', 'Panel a', 'Panel b'])
+  assert.equal(overlays[0]?.lease.closed, true)
+  assert.equal(overlays[1]?.lease.closed, false)
+  assert.equal(overlays[2]?.lease.closed, false)
+  assert.deepEqual(events, [
+    'create-a-1',
+    'lease.close',
+    'create-a-2',
+    'dispose-a-1',
+    'create-b',
+  ])
+  host.dispose()
+  assert.equal(events.filter(event => event === 'dispose-b').length, 1)
+})
+
+test('an aborted in-flight open does not dedupe an immediate re-registered generation', async () => {
+  const pending: Array<{
+    resolve: (result: CompanionOpenResult) => void
+  }> = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => false,
+    open: async (spec, options) => {
+      await spec.openFullscreen()
+      return await new Promise<CompanionOpenResult>((resolve, reject) => {
+        pending.push({ resolve })
+        options?.signal?.addEventListener('abort', () => reject(cancellationError('aborted')), { once: true })
+      })
+    },
+  }
+  const { host, overlays } = createOverlayHarness({ router })
+  const registry = new CompanionPanelRegistry()
+  const oldRecord = registerRecord(registry, () => ({ initialView: textView('old'), dispose: noop }), { id: 'live' })
+  let newDisposed = 0
+  const pOld = host.openPanel(requestFor(oldRecord))
+  await flushUntil(() => pending.length === 1)
+  host.closePanel(oldRecord.descriptor.panelId, oldRecord.registrationGeneration, 'plugin-unloaded')
+  registry.unregister(oldRecord.descriptor.panelId, oldRecord.registrationGeneration)
+  const newRecord = registerRecord(registry, () => ({
+    initialView: textView('new'),
+    dispose: () => { newDisposed += 1 },
+  }), { id: 'live' })
+  const pNew = host.openPanel(requestFor(newRecord))
+  await flushUntil(() => pending.length === 2)
+  assert.deepEqual(await pOld, { kind: 'failed', reason: 'disposed' })
+  pending[1]!.resolve({ kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+  assert.deepEqual(await pNew, { kind: 'opened-fullscreen', reason: 'mode-fullscreen' })
+  assert.equal(overlays.length, 2)
+  assert.equal(overlays[1]?.lease.closed, false)
+  host.dispose()
+  assert.equal(newDisposed, 1)
 })
 
 test('throwing create records health, closes the overlay and settles create-failed', async () => {
@@ -671,7 +901,7 @@ test('dispose isolates a throwing abort from sibling in-flight opens', async () 
   assert.equal(overlays.every(overlay => overlay.lease.closed), true)
 })
 
-test('single-instance replacement closes old overlay before mounting the new one', async () => {
+test('single-instance replacement closes old overlay before mounting the new one and defers old dispose', async () => {
   const events: string[] = []
   const { host, overlays } = createOverlayHarness({ events })
   const registry = new CompanionPanelRegistry()
@@ -693,8 +923,8 @@ test('single-instance replacement closes old overlay before mounting the new one
   assert.deepEqual(events, [
     'create-1',
     'lease.close',
-    'dispose-1',
     'create-2',
+    'dispose-1',
   ])
   host.dispose()
 })

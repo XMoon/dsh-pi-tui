@@ -64,6 +64,9 @@ interface ActiveFullscreenEntry {
   readonly panelId: string
   readonly registrationGeneration: number
   close(): void
+  /** Close the old overlay before replacement while deferring its plugin
+   * dispose callback until the replacement has committed (newer callbacks win). */
+  beginReplacement(): () => void
 }
 
 export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHost {
@@ -77,7 +80,13 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
     const options = request.options
     const healthRef = request.healthRef
     const targetKey = `plugin-panel:${record.descriptor.panelId}:${options?.instanceKey ?? 'default'}`
-    if (inFlightOpens.has(targetKey)) return { kind: 'deduped-in-flight' }
+    const existing = inFlightOpens.get(targetKey)
+    if (existing !== undefined) {
+      if (!existing.abort.signal.aborted && existing.registrationGeneration === record.registrationGeneration) {
+        return { kind: 'deduped-in-flight' }
+      }
+      inFlightOpens.delete(targetKey)
+    }
 
     const entry: InFlightOpenEntry = {
       panelId: record.descriptor.panelId,
@@ -99,147 +108,185 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
           fullscreenDisposed = true
           return
         }
-        activeFullscreen.get(targetKey)?.close()
+        const previous = activeFullscreen.get(targetKey)
+        const finishPreviousDispose = previous?.beginReplacement()
+        try {
+          let instance: AdvancedCompanionPanelInstance | undefined
+          let instanceDisposed = false
+          const disposeInstanceOnce = (): void => {
+            if (instanceDisposed || instance === undefined) return
+            instanceDisposed = true
+            try {
+              const fn = instance.dispose
+              if (typeof fn === 'function') fn.call(instance)
+            } catch (error) {
+              deps.recordError(healthRef, error)
+            }
+          }
 
-        let instance: AdvancedCompanionPanelInstance | undefined
-        let instanceDisposed = false
-        const disposeInstanceOnce = (): void => {
-          if (instanceDisposed || instance === undefined) return
-          instanceDisposed = true
+          let creating = true
+          let selfClosed = false
+          let activeEntry: ActiveFullscreenEntry | undefined
+          let deferDismissedDispose = false
+          let deferredDismissedDisposePending = false
+          const flushDeferredDismissedDispose = (): void => {
+            if (!deferredDismissedDisposePending) return
+            deferredDismissedDisposePending = false
+            disposeInstanceOnce()
+          }
+          const lease = deps.openFullscreenOverlay({
+            title: record.descriptor.label,
+            slotClass: record.descriptor.slotClass,
+            onInput: (event) => {
+              if (creating || instance === undefined || instanceDisposed) return
+              const current = instance
+              try {
+                const callback = current.onInput
+                if (typeof callback === 'function') callback.call(current, event)
+              } catch (error) {
+                deps.recordError(healthRef, error)
+              }
+            },
+            onViewportResize: (width, height) => {
+              if (creating || instance === undefined || instanceDisposed) return
+              const current = instance
+              try {
+                const onResize = current.onResize
+                if (onResize !== undefined) onResize.call(current, width, height)
+                else current.onInput?.({ kind: 'resize', width, height })
+              } catch (error) {
+                deps.recordError(healthRef, error)
+              }
+            },
+            onDismissed: () => {
+              if (activeEntry !== undefined && activeFullscreen.get(targetKey) === activeEntry) {
+                activeFullscreen.delete(targetKey)
+              }
+              if (deferDismissedDispose) deferredDismissedDisposePending = true
+              else disposeInstanceOnce()
+            },
+          })
+
+          if (lease.closed) {
+            fullscreenDisposed = true
+            return
+          }
+
+          const ctx: AdvancedCompanionPanelContext = {
+            width: Math.max(1, lease.width),
+            height: Math.max(1, lease.height),
+            mode: 'fullscreen',
+            themeTone: deps.getThemeTone(),
+            update: (view) => {
+              if (creating || lease.closed || disposed || instanceDisposed) return
+              const result = validateExtensionView(view)
+              if (lease.closed || disposed || instanceDisposed || entry.abort.signal.aborted) return
+              if (!result.ok) {
+                deps.recordError(healthRef, new Error(result.reason))
+                return
+              }
+              lease.update(result.view)
+              if (!lease.closed && !disposed && !instanceDisposed) deps.clearError(healthRef)
+            },
+            setTitle: (title) => {
+              if (creating || lease.closed || disposed || instanceDisposed) return
+              lease.setTitle(title)
+            },
+            close: () => {
+              if (creating) {
+                selfClosed = true
+                return
+              }
+              if (lease.closed || instanceDisposed) return
+              lease.close()
+            },
+          }
+
+          let created: AdvancedCompanionPanelInstance
           try {
-            const fn = instance.dispose
-            if (typeof fn === 'function') fn.call(instance)
+            const candidate = record.create(ctx, options?.params)
+            if (candidate === null || typeof candidate !== 'object') {
+              throw new Error('companion panel create() must return an object')
+            }
+            created = candidate
           } catch (error) {
             deps.recordError(healthRef, error)
+            lease.close()
+            fullscreenCreateFailure = { message: safeErrorMessage(error) }
+            return
           }
-        }
+          instance = created
 
-        let creating = true
-        let selfClosed = false
-        let activeEntry: ActiveFullscreenEntry | undefined
-        const lease = deps.openFullscreenOverlay({
-          title: record.descriptor.label,
-          slotClass: record.descriptor.slotClass,
-          onInput: (event) => {
-            if (creating || instance === undefined || instanceDisposed) return
-            const current = instance
-            try {
-              const callback = current.onInput
-              if (typeof callback === 'function') callback.call(current, event)
-            } catch (error) {
-              deps.recordError(healthRef, error)
-            }
-          },
-          onViewportResize: (width, height) => {
-            if (creating || instance === undefined || instanceDisposed) return
-            const current = instance
-            try {
-              const onResize = current.onResize
-              if (onResize !== undefined) onResize.call(current, width, height)
-              else current.onInput?.({ kind: 'resize', width, height })
-            } catch (error) {
-              deps.recordError(healthRef, error)
-            }
-          },
-          onDismissed: () => {
-            if (activeEntry !== undefined && activeFullscreen.get(targetKey) === activeEntry) {
-              activeFullscreen.delete(targetKey)
-            }
+          const failCreate = (message: string, error: unknown): void => {
+            deps.recordError(healthRef, error)
+            lease.close()
             disposeInstanceOnce()
-          },
-        })
-
-        if (lease.closed) {
-          fullscreenDisposed = true
-          return
-        }
-
-        const ctx: AdvancedCompanionPanelContext = {
-          width: Math.max(1, lease.width),
-          height: Math.max(1, lease.height),
-          mode: 'fullscreen',
-          themeTone: deps.getThemeTone(),
-          update: (view) => {
-            if (creating || lease.closed || disposed || instanceDisposed) return
-            const result = validateExtensionView(view)
-            if (!result.ok) {
-              deps.recordError(healthRef, new Error(result.reason))
-              return
-            }
-            lease.update(result.view)
-          },
-          setTitle: (title) => {
-            if (creating || lease.closed || disposed || instanceDisposed) return
-            lease.setTitle(title)
-          },
-          close: () => {
-            if (creating) {
-              selfClosed = true
-              return
-            }
-            if (lease.closed || instanceDisposed) return
-            lease.close()
-          },
-        }
-
-        let created: AdvancedCompanionPanelInstance
-        try {
-          const candidate = record.create(ctx, options?.params)
-          if (candidate === null || typeof candidate !== 'object') {
-            throw new Error('companion panel create() must return an object')
+            fullscreenCreateFailure = { message }
           }
-          created = candidate
-        } catch (error) {
-          deps.recordError(healthRef, error)
-          lease.close()
-          fullscreenCreateFailure = { message: safeErrorMessage(error) }
-          return
-        }
-        instance = created
 
-        const failCreate = (message: string, error: unknown): void => {
-          deps.recordError(healthRef, error)
-          lease.close()
-          disposeInstanceOnce()
-          fullscreenCreateFailure = { message }
-        }
-
-        if (selfClosed) {
-          lease.close()
-          disposeInstanceOnce()
-          return
-        }
-        if (lease.closed || disposed || entry.abort.signal.aborted) {
-          lease.close()
-          disposeInstanceOnce()
-          fullscreenDisposed = true
-          return
-        }
-
-        let initialView: ExtensionView
-        try {
-          initialView = instance.initialView
-        } catch (error) {
-          failCreate(safeErrorMessage(error), error)
-          return
-        }
-        const validation = validateExtensionView(initialView)
-        if (!validation.ok) {
-          failCreate(validation.reason, new Error(validation.reason))
-          return
-        }
-
-        creating = false
-        activeEntry = {
-          panelId: record.descriptor.panelId,
-          registrationGeneration: record.registrationGeneration,
-          close: () => {
+          if (lease.closed || disposed || entry.abort.signal.aborted || instanceDisposed) {
             lease.close()
-          },
+            disposeInstanceOnce()
+            fullscreenDisposed = true
+            return
+          }
+          if (selfClosed) {
+            lease.close()
+            disposeInstanceOnce()
+            return
+          }
+
+          let initialFailure: { readonly message: string; readonly error: unknown } | undefined
+          let sanitizedView: ExtensionView | undefined
+          try {
+            const validation = validateExtensionView(instance.initialView)
+            if (validation.ok) sanitizedView = validation.view
+            else initialFailure = { message: validation.reason, error: new Error(validation.reason) }
+          } catch (error) {
+            initialFailure = { message: safeErrorMessage(error), error }
+          }
+
+          // The getter and nested schema reads are plugin-controlled: they can
+          // synchronously self-close, unregister, or dispose the surface/host.
+          if (lease.closed || disposed || entry.abort.signal.aborted || instanceDisposed) {
+            lease.close()
+            disposeInstanceOnce()
+            fullscreenDisposed = true
+            return
+          }
+          if (selfClosed) {
+            lease.close()
+            disposeInstanceOnce()
+            return
+          }
+          if (initialFailure !== undefined || sanitizedView === undefined) {
+            failCreate(initialFailure!.message, initialFailure!.error)
+            return
+          }
+
+          creating = false
+          activeEntry = {
+            panelId: record.descriptor.panelId,
+            registrationGeneration: record.registrationGeneration,
+            close: () => {
+              lease.close()
+            },
+            beginReplacement: () => {
+              deferDismissedDispose = true
+              try {
+                lease.close()
+              } finally {
+                deferDismissedDispose = false
+              }
+              return flushDeferredDismissedDispose
+            },
+          }
+          activeFullscreen.set(targetKey, activeEntry)
+          lease.update(sanitizedView)
+          if (!lease.closed && !disposed && !instanceDisposed) deps.clearError(healthRef)
+        } finally {
+          finishPreviousDispose?.()
         }
-        activeFullscreen.set(targetKey, activeEntry)
-        lease.update(validation.view)
-        deps.clearError(healthRef)
       },
     }
 

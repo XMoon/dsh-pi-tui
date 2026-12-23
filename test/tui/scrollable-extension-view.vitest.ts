@@ -399,6 +399,14 @@ async function newApp(columns = 80, rows = 24): Promise<{ vt: VirtualTerminal; a
   return { vt, app }
 }
 
+async function flushUntil(predicate: () => boolean): Promise<void> {
+  for (let index = 0; index < 64; index += 1) {
+    if (predicate()) return
+    await Promise.resolve()
+  }
+  assert.ok(predicate(), 'condition did not settle within bounded microtasks')
+}
+
 function recordFor(
   registry: CompanionPanelRegistry,
   id: string,
@@ -664,4 +672,104 @@ test('TuiApp.dispose closes every active companion panel lease', async () => {
   assert.equal(second.closed, true)
   assert.deepEqual(dismissed.sort(), ['first', 'second'])
   assert.equal(app.overlayGraphState().handles, 0)
+})
+
+test('TuiApp.dispose inside the initialView getter is rechecked and settles disposed', async () => {
+  const { vt, app } = await newApp(80, 24)
+  const registry = new CompanionPanelRegistry()
+  const errors: unknown[] = []
+  let disposed = 0
+  const record = registry.register({
+    id: 'app-dispose-getter',
+    label: 'Panel app dispose getter',
+    slotClass: 'readonly-inspector',
+    create: () => ({
+      get initialView(): ExtensionView {
+        app.dispose()
+        return textView('must not commit')
+      },
+      dispose: () => { disposed += 1 },
+    }),
+    owner: '1:acme',
+    stableOwner: 'acme',
+  })
+  const host = createPluginPanelHost({
+    router: fullscreenOnlyCompanionRouter,
+    openFullscreenOverlay: (spec) => app.showCompanionPanelOverlay(spec),
+    getThemeTone: () => 'dark',
+    recordError: (_ref, error) => { errors.push(error) },
+    clearError: () => {},
+  })
+  const result = await host.openPanel({
+    record,
+    healthRef: { slot: 'advanced.companion.panel', id: record.descriptor.panelId, owner: record.owner },
+  })
+  assert.deepEqual(result, { kind: 'failed', reason: 'disposed' })
+  assert.equal(disposed, 1)
+  assert.equal(errors.length, 0)
+  assert.equal(app.overlayGraphState().handles, 0)
+  host.dispose()
+})
+
+test('replacement defers old dispose so a nested newer panel is topmost and focused', async () => {
+  const { vt, app } = await newApp(80, 24)
+  const registry = new CompanionPanelRegistry()
+  const errors: unknown[] = []
+  let createA = 0
+  let nestedOpen: Promise<unknown> | undefined
+  let host!: ReturnType<typeof createPluginPanelHost>
+  const recordB = registry.register({
+    id: 'nested-b',
+    label: 'Panel b',
+    slotClass: 'readonly-inspector',
+    create: () => ({ initialView: textView('panel-b-body'), dispose: () => {} }),
+    owner: '1:acme',
+    stableOwner: 'acme',
+  })
+  const recordA = registry.register({
+    id: 'outer-a',
+    label: 'Panel a',
+    slotClass: 'readonly-inspector',
+    create: () => {
+      createA += 1
+      const number = createA
+      return {
+        initialView: textView(`panel-a-${number}`),
+        dispose: () => {
+          if (number === 1) {
+            nestedOpen = host.openPanel({
+              record: recordB,
+              healthRef: { slot: 'advanced.companion.panel', id: recordB.descriptor.panelId, owner: recordB.owner },
+            })
+          }
+        },
+      }
+    },
+    owner: '1:acme',
+    stableOwner: 'acme',
+  })
+  host = createPluginPanelHost({
+    router: fullscreenOnlyCompanionRouter,
+    openFullscreenOverlay: (spec) => app.showCompanionPanelOverlay(spec),
+    getThemeTone: () => 'dark',
+    recordError: (_ref, error) => { errors.push(error) },
+    clearError: () => {},
+  })
+  const requestA = {
+    record: recordA,
+    healthRef: { slot: 'advanced.companion.panel' as const, id: recordA.descriptor.panelId, owner: recordA.owner },
+  }
+  assert.equal((await host.openPanel(requestA)).kind, 'opened-fullscreen')
+  await vt.waitForRender()
+  assert.equal((await host.openPanel(requestA)).kind, 'opened-fullscreen')
+  await flushUntil(() => nestedOpen !== undefined)
+  await nestedOpen
+  await vt.waitForRender()
+  const view = vt.getViewport().map(strip).join('\n')
+  assert.ok(view.includes('Panel b'), `nested newer panel is not topmost:\n${view}`)
+  assert.ok(view.includes('panel-b-body'), view)
+  assert.equal(view.includes('panel-a-2'), false)
+  assert.equal(app.focusSeatForTest(), 'overlay')
+  assert.equal(errors.length, 0)
+  host.dispose()
 })
