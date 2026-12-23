@@ -166,6 +166,16 @@ const CLIENT_LAUNCH_OBJECT = ((): { device: string; inode: string } | undefined 
   }
 })()
 
+/** Official DSH plugin-compatibility evaluator loaded from `@deepseek-ai/dsh-app-boot`. */
+export interface ClientTargetCompatibility {
+  readonly evaluatePluginCompatibility: (
+    manifest: object,
+    exemptions?: Readonly<Record<string, readonly string[]>>,
+    runtimeVersion?: string,
+  ) => { readonly exempted: boolean } | undefined
+  readonly readProfileVersionExemptions?: (profileDir: string) => Readonly<Record<string, readonly string[]>>
+}
+
 interface OfficialClientHostModules {
   readonly Context: new () => import('@deepseek-ai/cordis').Context
   readonly PluginPackages: abstract new (...args: never[]) => unknown
@@ -178,6 +188,8 @@ interface OfficialClientHostModules {
   }) => Promise<unknown>
   readonly resolveDshHome: () => string
   readonly resolveProfileDir: (name: string, home?: string) => string
+  readonly evaluatePluginCompatibility?: ClientTargetCompatibility['evaluatePluginCompatibility']
+  readonly readProfileVersionExemptions?: ClientTargetCompatibility['readProfileVersionExemptions']
 }
 
 /** Load the published DSH modules this entry needs, from the installation anchor. */
@@ -198,6 +210,24 @@ async function loadOfficialClientHost(anchor: string): Promise<OfficialClientHos
     createRuntimeResolution: appBoot.createRuntimeResolution as OfficialClientHostModules['createRuntimeResolution'],
     resolveDshHome: homePaths.resolveDshHome as OfficialClientHostModules['resolveDshHome'],
     resolveProfileDir: appBoot.resolveProfileDir as OfficialClientHostModules['resolveProfileDir'],
+    ...(typeof appBoot.evaluatePluginCompatibility === 'function'
+      ? { evaluatePluginCompatibility: appBoot.evaluatePluginCompatibility as ClientTargetCompatibility['evaluatePluginCompatibility'] }
+      : {}),
+    ...(typeof appBoot.readProfileVersionExemptions === 'function'
+      ? { readProfileVersionExemptions: appBoot.readProfileVersionExemptions as ClientTargetCompatibility['readProfileVersionExemptions'] }
+      : {}),
+  }
+}
+
+function clientTargetCompatibilityFromHost(
+  hostModules: Pick<OfficialClientHostModules, 'evaluatePluginCompatibility' | 'readProfileVersionExemptions'>,
+): ClientTargetCompatibility | undefined {
+  if (hostModules.evaluatePluginCompatibility === undefined) return undefined
+  return {
+    evaluatePluginCompatibility: hostModules.evaluatePluginCompatibility,
+    ...(hostModules.readProfileVersionExemptions === undefined
+      ? {}
+      : { readProfileVersionExemptions: hostModules.readProfileVersionExemptions }),
   }
 }
 
@@ -579,93 +609,63 @@ function hostReplacementHandoffCapability(manifest: Record<string, unknown>): bo
   return isRecord(capabilities) && capabilities.hostReplacementClientHandoff === 1
 }
 
-interface ParsedSemver {
-  readonly major: number
-  readonly minor: number
-  readonly patch: number
-  readonly prerelease: readonly string[]
-}
+let defaultClientTargetCompatibility: ClientTargetCompatibility | null | undefined
 
-function parseSemver(value: string): ParsedSemver | undefined {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(value.trim())
-  if (match === null) return undefined
-  const prereleaseRaw = match[4]
-  const prerelease = prereleaseRaw === undefined ? [] : prereleaseRaw.split('.')
-  if (prerelease.some(part => part.length === 0)) return undefined
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease,
+function loadDefaultClientTargetCompatibility(): ClientTargetCompatibility | undefined {
+  if (defaultClientTargetCompatibility !== undefined) {
+    return defaultClientTargetCompatibility ?? undefined
   }
-}
-
-function compareSemver(left: ParsedSemver, right: ParsedSemver): number {
-  if (left.major !== right.major) return left.major < right.major ? -1 : 1
-  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1
-  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1
-  if (left.prerelease.length === 0 || right.prerelease.length === 0) {
-    if (left.prerelease.length === right.prerelease.length) return 0
-    return left.prerelease.length === 0 ? 1 : -1
-  }
-  const length = Math.max(left.prerelease.length, right.prerelease.length)
-  for (let index = 0; index < length; index += 1) {
-    const pa = left.prerelease[index]
-    const pb = right.prerelease[index]
-    if (pa === undefined) return -1
-    if (pb === undefined) return 1
-    if (pa === pb) continue
-    const na = /^\d+$/u.test(pa)
-    const nb = /^\d+$/u.test(pb)
-    if (na && nb) {
-      const delta = Number(pa) - Number(pb)
-      if (delta !== 0) return delta < 0 ? -1 : 1
-      continue
+  try {
+    const appBoot = createRequire(import.meta.url)('@deepseek-ai/dsh-app-boot') as Record<string, unknown>
+    if (typeof appBoot.evaluatePluginCompatibility === 'function') {
+      defaultClientTargetCompatibility = {
+        evaluatePluginCompatibility: appBoot.evaluatePluginCompatibility as ClientTargetCompatibility['evaluatePluginCompatibility'],
+        ...(typeof appBoot.readProfileVersionExemptions === 'function'
+          ? { readProfileVersionExemptions: appBoot.readProfileVersionExemptions as ClientTargetCompatibility['readProfileVersionExemptions'] }
+          : {}),
+      }
+      return defaultClientTargetCompatibility
     }
-    if (na !== nb) return na ? -1 : 1
-    return pa < pb ? -1 : 1
+  } catch {
+    // Fall through and fail closed when no official compatibility evaluator is reachable.
   }
-  return 0
+  defaultClientTargetCompatibility = null
+  return undefined
 }
 
-function satisfiesDshRange(version: string, range: string): boolean {
-  const parsedVersion = parseSemver(version)
-  if (parsedVersion === undefined) return false
-  const clauses = range.split('||').map(clause => clause.trim())
-  if (clauses.length === 0 || clauses.some(clause => clause.length === 0)) return false
-  let matched = false
-  for (const clause of clauses) {
-    const tokens = clause.split(/\s+/u)
-    let clauseMatches = true
-    for (const token of tokens) {
-      const match = /^(>=|<=|>|<|=)?(.+)$/u.exec(token)
-      if (match === null) return false
-      const operator = match[1] ?? '='
-      const bound = parseSemver(match[2] ?? '')
-      if (bound === undefined) return false
-      const cmp = compareSemver(parsedVersion, bound)
-      const ok = operator === '>=' ? cmp >= 0
-        : operator === '<=' ? cmp <= 0
-          : operator === '>' ? cmp > 0
-            : operator === '<' ? cmp < 0
-              : cmp === 0
-      if (!ok) clauseMatches = false
+function manifestDeclaresOfficialDshRequirements(manifest: Record<string, unknown>): boolean {
+  if (isRecord(manifest.engines) && Object.hasOwn(manifest.engines, 'dsh')) return true
+  if (isRecord(manifest.peerDependencies)) {
+    for (const key of Object.keys(manifest.peerDependencies)) {
+      if (key === '@deepseek-ai/dsh' || key.startsWith('@deepseek-ai/dsh-')) return true
     }
-    if (clauseMatches) matched = true
   }
-  return matched
+  return false
 }
 
-function targetManifestSupportsDshVersion(manifest: Record<string, unknown>, dshVersion: string): boolean {
-  if (isRecord(manifest.engines) && manifest.engines.dsh !== undefined) {
-    return typeof manifest.engines.dsh === 'string' && satisfiesDshRange(dshVersion, manifest.engines.dsh)
+function targetManifestSupportsDshVersion(
+  manifest: Record<string, unknown>,
+  dshVersion: string,
+  options?: {
+    readonly profileDir?: string
+    readonly compatibility?: ClientTargetCompatibility
+  },
+): boolean {
+  if (!manifestDeclaresOfficialDshRequirements(manifest)) {
+    const devDependencies = manifest.devDependencies
+    return isRecord(devDependencies) && devDependencies[DSH_PIN_PACKAGE] === dshVersion
   }
-  if (isRecord(manifest.peerDependencies) && manifest.peerDependencies[DSH_PIN_PACKAGE] !== undefined) {
-    const peerRange = manifest.peerDependencies[DSH_PIN_PACKAGE]
-    return typeof peerRange === 'string' && satisfiesDshRange(dshVersion, peerRange)
+  const compatibility = options?.compatibility ?? loadDefaultClientTargetCompatibility()
+  if (compatibility === undefined) return false
+  try {
+    const exemptions = options?.profileDir !== undefined && compatibility.readProfileVersionExemptions !== undefined
+      ? compatibility.readProfileVersionExemptions(options.profileDir)
+      : {}
+    const issue = compatibility.evaluatePluginCompatibility(manifest, exemptions, dshVersion)
+    return issue === undefined || issue.exempted === true
+  } catch {
+    return false
   }
-  const devDependencies = manifest.devDependencies
-  return isRecord(devDependencies) && devDependencies[DSH_PIN_PACKAGE] === dshVersion
 }
 
 /**
@@ -673,7 +673,14 @@ function targetManifestSupportsDshVersion(manifest: Record<string, unknown>, dsh
  * fingerprint. The same checks apply to the package currently installed in the
  * official profile and to the qualification-only side-by-side root override.
  */
-export function inspectClientReexecTarget(packageRoot: string, dshVersion: string): ClientReexecTarget {
+export function inspectClientReexecTarget(
+  packageRoot: string,
+  dshVersion: string,
+  options?: {
+    readonly profileDir?: string
+    readonly compatibility?: ClientTargetCompatibility
+  },
+): ClientReexecTarget {
   if (!isAbsolute(packageRoot)) throw new Error('local client reexec: the target package root must be absolute')
   let root: string
   try {
@@ -694,7 +701,7 @@ export function inspectClientReexecTarget(packageRoot: string, dshVersion: strin
   if (typeof manifest.version !== 'string' || manifest.version === '') {
     throw new Error('local client reexec: the target package manifest has no version')
   }
-  if (!targetManifestSupportsDshVersion(manifest, dshVersion)) {
+  if (!targetManifestSupportsDshVersion(manifest, dshVersion, options)) {
     throw new Error('local client reexec: the target package is pinned to a different DSH runtime')
   }
   // The named entry keeps `<root>/dist/local-client.mjs` as the INVOKED path;
@@ -730,14 +737,21 @@ export function inspectClientReexecTarget(packageRoot: string, dshVersion: strin
 }
 
 /** Resolve the replacement package through the ACTIVE official profile. */
-export function resolveProfileInstalledClientTarget(profileDir: string, dshVersion: string): ClientReexecTarget {
+export function resolveProfileInstalledClientTarget(
+  profileDir: string,
+  dshVersion: string,
+  compatibility?: ClientTargetCompatibility,
+): ClientReexecTarget {
   let manifestPath: string
   try {
     manifestPath = createRequire(join(profileDir, 'package.json')).resolve(`${CLIENT_PACKAGE_NAME}/package.json`)
   } catch (error) {
     throw new Error(`local client reexec: the active profile does not resolve the installed ${CLIENT_PACKAGE_NAME}`, { cause: error })
   }
-  return inspectClientReexecTarget(dirname(manifestPath), dshVersion)
+  return inspectClientReexecTarget(dirname(manifestPath), dshVersion, {
+    profileDir,
+    ...(compatibility === undefined ? {} : { compatibility }),
+  })
 }
 
 /** The exact preflight of one reexec request. Pure: no Client resource is released. */
@@ -754,6 +768,8 @@ export interface PrepareClientReexecOptions {
   readonly currentBuildId: string
   /** Qualification-only side-by-side root, already a legal installed package. */
   readonly targetPackageRootOverride?: string
+  /** Official DSH compatibility evaluator loaded from the running install anchor. */
+  readonly compatibility?: ClientTargetCompatibility
   /** Whether the Client root still holds a REAL bound main-surface claim for
    *  the captured Session. A reexec may only promise a claim the child can
    *  prove a transfer from; without it the old Client keeps running. */
@@ -796,8 +812,11 @@ export function prepareClientReexec(options: PrepareClientReexecOptions): Client
     }
   }
   const target = options.targetPackageRootOverride === undefined
-    ? resolveProfileInstalledClientTarget(options.profileDir, options.dshVersion)
-    : inspectClientReexecTarget(options.targetPackageRootOverride, options.dshVersion)
+    ? resolveProfileInstalledClientTarget(options.profileDir, options.dshVersion, options.compatibility)
+    : inspectClientReexecTarget(options.targetPackageRootOverride, options.dshVersion, {
+        profileDir: options.profileDir,
+        ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
+      })
   // The installed package IS this running build: a replacement would change
   // nothing, so this is a truthful refusal instead of a pointless process swap.
   // The comparison uses the SAME production fingerprint the replacement child
@@ -1054,6 +1073,9 @@ export interface ClientEntryShutdownOptions {
     readonly cancelled?: () => boolean
     readonly recovery?: ClientFatalReportContext
   }
+  readonly profileDir?: string
+  /** Official DSH compatibility evaluator loaded from the running install anchor. */
+  readonly compatibility?: ClientTargetCompatibility
   readonly emit: EntryRecordSink
   readonly stderr: (line: string) => void
   /** Production fatal reporter; direct tail tests may keep the concise fallback. */
@@ -1213,7 +1235,7 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
     }
     let target: ClientReexecTarget
     try {
-      target = resolveProfileInstalledClientTarget(automatic.profileDir, automatic.scope.dshVersion)
+      target = resolveProfileInstalledClientTarget(automatic.profileDir, automatic.scope.dshVersion, options.compatibility)
     } catch (error) {
       reportAutomaticFailure(
         'the installed Client target is invalid or could not be read',
@@ -1252,7 +1274,10 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
   } else {
     let target: ClientReexecTarget
     try {
-      target = inspectClientReexecTarget(manual!.targetPackageRoot, manual!.dshVersion)
+      target = inspectClientReexecTarget(manual!.targetPackageRoot, manual!.dshVersion, {
+        ...(options.profileDir === undefined ? {} : { profileDir: options.profileDir }),
+        ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
+      })
     } catch (error) {
       reportManualFailure(error, 'target')
       return 1
@@ -1601,6 +1626,7 @@ async function runLocalClientEntryBody(
   let handoffStartupPending = expectedHostInstanceId !== undefined
   startupHandoffRestoredInProcess = false
   const hostModules = await loadOfficialClientHost(options.dshAnchor)
+  const clientTargetCompatibility = clientTargetCompatibilityFromHost(hostModules)
   const dshHome = hostModules.resolveDshHome()
   const invokedEntry = process.argv[1]
   const packageRoot = installedPackageRootFromEntry(invokedEntry === undefined ? import.meta.url : pathToFileURL(invokedEntry).href)
@@ -2852,6 +2878,7 @@ async function runLocalClientEntryBody(
           profile: options.profile,
           dshVersion: scope.dshVersion,
           currentBuildId: scope.buildId,
+          ...(clientTargetCompatibility === undefined ? {} : { compatibility: clientTargetCompatibility }),
           hasMainSurfaceClaim: sessionId => handle?.hasMainSurfaceClaim(sessionId) === true,
           ...(source === 'qualification' && reexecProbe && targetOverride !== undefined && targetOverride !== ''
             ? { targetPackageRootOverride: targetOverride }
@@ -3307,6 +3334,8 @@ async function runLocalClientEntryBody(
     const handoffRequested = reexecIntent !== undefined || automaticRecovery !== undefined
     const reexecExitCode = await finishClientEntryShutdown({
       seat,
+      profileDir,
+      ...(clientTargetCompatibility === undefined ? {} : { compatibility: clientTargetCompatibility }),
       ...(!handoffRequested
         ? {}
         : {
