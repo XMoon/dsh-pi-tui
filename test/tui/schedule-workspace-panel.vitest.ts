@@ -1784,15 +1784,19 @@ test('loading and error banners paint once and leave the wide detail pane empty'
     { status: 'error' as const, message: 'catalog failed', banner: 'Schedule unavailable' },
   ]
   for (const { status, message, banner } of cases) {
-    for (const columns of [80, 160]) {
+    for (const viewport of [
+      { label: 'narrow', columns: 80, rows: 24 },
+      { label: 'wide', columns: 160, rows: 40 },
+    ]) {
       const view = harness(workspace({
         status,
         ...(message === undefined ? {} : { statusMessage: message }),
-      }), { columns, rows: 24 })
+      }), { columns: viewport.columns, rows: viewport.rows })
       const text = view.plain().join('\n')
-      assert.equal(text.split(banner).length - 1, 1, `${status}/${columns}: banner paints once`)
-      assert.doesNotMatch(text, /Loading task…/u, `${status}/${columns}: wide right pane stays empty`)
-      assert.doesNotMatch(text, /No scheduled tasks yet\./u, `${status}/${columns}: no empty-catalog copy`)
+      assert.equal(text.split(banner).length - 1, 1, `${status}/${viewport.label}: banner paints once`)
+      assert.doesNotMatch(text, /Loading task…/u, `${status}/${viewport.label}: no loading task pane`)
+      assert.doesNotMatch(text, /Details/u, `${status}/${viewport.label}: the detail pane stays empty`)
+      assert.doesNotMatch(text, /No scheduled tasks yet\./u, `${status}/${viewport.label}: no empty-catalog copy`)
     }
   }
 
