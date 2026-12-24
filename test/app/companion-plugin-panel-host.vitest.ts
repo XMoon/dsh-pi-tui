@@ -1903,7 +1903,355 @@ test('closePanel matches only its registration generation and dispose closes eve
   host.dispose()
 })
 
-test('a late closeChannel result never evicts or closes a newer channel that took over the target key', async () => {
+
+test('closePanel or dispose synchronously inside companion create still disposes the returned instance once', async () => {
+  for (const action of ['closePanel', 'dispose'] as const) {
+    const id = `sync-close-${action.toLowerCase()}`
+    const diag = createDiagRecorder()
+    const fake = createFakePanelCapability()
+    const evicted: string[] = []
+    const { host } = createOverlayHarness({
+      router: createPaneRouter({ evicted }),
+      companionPanel: { capability: fake.capability, diag: diag.diag },
+    })
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    let ctxRef: AdvancedCompanionPanelContext | undefined
+    let record!: RegisteredCompanionPanelRecord
+    record = registerRecord(registry, (ctx) => {
+      ctxRef = ctx
+      if (action === 'closePanel') {
+        // The same seam and reason the public registration handle.dispose() uses.
+        host.closePanel(record.descriptor.panelId, record.registrationGeneration, 'disposed')
+      } else {
+        host.dispose()
+      }
+      return {
+        initialView: textView('instance returned after synchronous close'),
+        dispose: () => { disposed += 1 },
+      }
+    }, { id })
+    assert.deepEqual(await host.openPanel(requestFor(record)), {
+      kind: 'opened-pane',
+      host: 'fake',
+      paneId: 'pane-1',
+    })
+    fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
+    await flushUntil(() => disposed === 1 && evicted.length === 1)
+    assert.equal(disposed, 1, `${action}: the returned instance is disposed exactly once`)
+    assert.equal(fake.calls.publishFrame.length, 0, `${action}: initial frame is skipped`)
+    assert.equal(fake.calls.closeChannel.length, 1)
+    assert.equal(fake.calls.closeChannel[0]?.reason, 'closed-by-plugin')
+    assert.deepEqual(evicted, [`plugin-panel:ext:acme/${id}:default`])
+
+    ctxRef!.update(textView('after close'))
+    ctxRef!.setTitle('After close')
+    ctxRef!.close()
+    await Promise.resolve()
+    assert.equal(fake.calls.publishFrame.length, 0)
+    assert.equal(disposed, 1)
+    assert.equal(fake.calls.closeChannel.length, 1)
+    if (action === 'closePanel') host.dispose()
+  }
+})
+
+test('pane-to-fullscreen replacement defers old pane dispose until the new fullscreen is committed, so a newer nested panel stays on top', async () => {
+  const diag = createDiagRecorder()
+  const fake = createFakePanelCapability()
+  const events: string[] = []
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    evict: () => { events.push('evict') },
+    closePane: async () => { events.push('closePane') },
+    open: async (spec, openOptions) => {
+      if (openOptions?.forceFullscreen === true) {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'forced' }
+      }
+      const prepared = spec.prepareSplit === undefined
+        ? undefined
+        : await spec.prepareSplit(openOptions?.signal ?? new AbortController().signal)
+      if (prepared === undefined) {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'split-failed' }
+      }
+      return { kind: 'opened-pane', host: 'fake', paneId: 'pane-1' }
+    },
+  }
+  const { host, overlays } = createOverlayHarness({
+    router,
+    companionPanel: { capability: fake.capability, diag: diag.diag },
+  })
+  const registry = new CompanionPanelRegistry()
+  let nestedOpen: Promise<unknown> | undefined
+  const recordB = registerRecord(registry, () => {
+    events.push('create-b')
+    return {
+      initialView: textView('panel b'),
+      dispose: () => { events.push('dispose-b') },
+    }
+  }, { id: 'newer-b' })
+  let createCount = 0
+  let paneCtx: AdvancedCompanionPanelContext | undefined
+  const recordA = registerRecord(registry, (ctx) => {
+    createCount += 1
+    const number = createCount
+    if (number === 1) paneCtx = ctx
+    events.push(`create-a-${number}`)
+    return {
+      initialView: textView(`panel a ${number}`),
+      dispose: () => {
+        events.push(`dispose-a-${number}`)
+        if (number === 1) {
+          nestedOpen = host.openPanel({
+            ...requestFor(recordB),
+            options: { forceFullscreen: true },
+          })
+        }
+      },
+    }
+  }, { id: 'a' })
+
+  assert.deepEqual(await host.openPanel(requestFor(recordA)), {
+    kind: 'opened-pane',
+    host: 'fake',
+    paneId: 'pane-1',
+  })
+  fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
+  await flushUntil(() => fake.calls.publishFrame.length === 1)
+  assert.equal(paneCtx?.mode, 'companion-pane')
+
+  assert.deepEqual(await host.openPanel({
+    ...requestFor(recordA),
+    options: { forceFullscreen: true },
+  }), { kind: 'opened-fullscreen', reason: 'forced' })
+  await flushUntil(() => nestedOpen !== undefined && overlays.length === 2)
+  await nestedOpen
+  assert.deepEqual(overlays.map(overlay => overlay.spec.title), ['Panel a', 'Panel newer-b'])
+  assert.equal(overlays[0]?.lease.closed, false)
+  assert.equal(overlays[1]?.lease.closed, false)
+  assert.ok(events.indexOf('create-a-2') >= 0)
+  assert.ok(events.indexOf('create-a-2') < events.indexOf('dispose-a-1'),
+    'the old pane instance is disposed only after the replacement fullscreen commits')
+  assert.ok(events.indexOf('dispose-a-1') < events.indexOf('create-b'),
+    'the newer nested panel opened by the old dispose callback is mounted after the replacement')
+  host.dispose()
+})
+
+test('fullscreen-to-pane replacement defers old fullscreen dispose until the split result commits', async () => {
+  const diag = createDiagRecorder()
+  const fake = createFakePanelCapability()
+  const events: string[] = []
+  let mode: 'fullscreen' | 'pane' = 'fullscreen'
+  const router: CompanionOpenRouter = {
+    canSplitRight: () => true,
+    evict: () => { events.push('evict') },
+    closePane: async () => { events.push('closePane') },
+    open: async (spec, openOptions) => {
+      if (openOptions?.forceFullscreen === true || mode === 'fullscreen') {
+        await spec.openFullscreen()
+        return {
+          kind: 'opened-fullscreen',
+          reason: openOptions?.forceFullscreen === true ? 'forced' : 'mode-fullscreen',
+        }
+      }
+      const prepared = spec.prepareSplit === undefined
+        ? undefined
+        : await spec.prepareSplit(openOptions?.signal ?? new AbortController().signal)
+      if (prepared === undefined) {
+        await spec.openFullscreen()
+        return { kind: 'opened-fullscreen', reason: 'split-failed' }
+      }
+      events.push('router:pane-commit')
+      return { kind: 'opened-pane', host: 'fake', paneId: 'pane-1' }
+    },
+  }
+  const { host, overlays } = createOverlayHarness({
+    router,
+    companionPanel: { capability: fake.capability, diag: diag.diag },
+  })
+  const registry = new CompanionPanelRegistry()
+  let nestedOpen: Promise<unknown> | undefined
+  const recordB = registerRecord(registry, () => {
+    events.push('create-b')
+    return {
+      initialView: textView('panel b'),
+      dispose: () => { events.push('dispose-b') },
+    }
+  }, { id: 'newer-b' })
+  let createCount = 0
+  const recordA = registerRecord(registry, (ctx) => {
+    createCount += 1
+    const number = createCount
+    events.push(`create-a-${number}`)
+    return {
+      initialView: textView(`panel a ${number} ${ctx.mode}`),
+      dispose: () => {
+        events.push(`dispose-a-${number}`)
+        if (number === 1) {
+          nestedOpen = host.openPanel({
+            ...requestFor(recordB),
+            options: { forceFullscreen: true },
+          })
+        }
+      },
+    }
+  }, { id: 'a' })
+
+  assert.deepEqual(await host.openPanel(requestFor(recordA)), {
+    kind: 'opened-fullscreen',
+    reason: 'mode-fullscreen',
+  })
+  assert.equal(overlays.length, 1)
+  mode = 'pane'
+  assert.deepEqual(await host.openPanel(requestFor(recordA)), {
+    kind: 'opened-pane',
+    host: 'fake',
+    paneId: 'pane-1',
+  })
+  await flushUntil(() => nestedOpen !== undefined && overlays.length === 2)
+  await nestedOpen
+  assert.equal(overlays[0]?.lease.closed, true, 'the replaced fullscreen lease closed')
+  assert.deepEqual(overlays.map(overlay => overlay.spec.title), ['Panel a', 'Panel newer-b'])
+  assert.equal(overlays[1]?.lease.closed, false)
+  assert.ok(events.indexOf('router:pane-commit') < events.indexOf('dispose-a-1'),
+    'the old fullscreen instance disposes only after the split commits')
+  assert.ok(events.indexOf('dispose-a-1') < events.indexOf('create-b'),
+    'a newer nested fullscreen opened by dispose mounts after the split commit')
+  fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
+  await flushUntil(() => fake.calls.publishFrame.length === 1)
+  assert.ok(events.includes('create-a-2'))
+  host.dispose()
+})
+
+test('reopening while an old channel close is pending waits for settlement instead of focusing the dying pane', async () => {
+  for (const outcome of ['success', 'failure'] as const) {
+    let doc = {
+      theme: 'dark', iconStyle: 'symbols', footer: 'default', fullscreen: 'off',
+      busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'input',
+      displayPreset: 'regular', progressUpdates: 'milestones', gitAttribution: 'off',
+      responseStyle: 'default', notificationMode: 'unfocused', notificationMethod: 'auto',
+      terminalProgress: 'auto', wheelScrollLines: '1', companionOpenMode: 'split',
+      companionHost: 'wezterm', companionMinColumns: '120', companionSplitPercent: '45',
+      companionDisabledPanels: '',
+    } as TuiSettingsDoc
+    const probeResult: PaneHostProbeResult = {
+      host: 'wezterm',
+      tier: 'terminal',
+      anchorPaneId: 'anchor',
+      capabilities: {
+        supportsSizePercent: true,
+        supportsSplitFromAnchor: true,
+        supportsInPlaceReplace: false,
+        supportsNoFocus: true,
+      },
+    }
+    const splitRequests: Array<{ readonly anchorPaneId: string }> = []
+    const handles: Array<{ readonly host: 'wezterm'; readonly paneId: string }> = []
+    const focused: Array<{ readonly paneId: string }> = []
+    const closed: Array<{ readonly paneId: string }> = []
+    let nextHandle = 1
+    const adapter: PaneHostAdapter = {
+      id: 'wezterm',
+      tier: 'terminal',
+      matchesEnvironment: () => true,
+      probe: async () => probeResult,
+      split: async (request) => {
+        splitRequests.push({ anchorPaneId: request.anchorPaneId })
+        const handle = { host: 'wezterm' as const, paneId: `pane-${nextHandle++}` }
+        handles.push(handle)
+        return handle
+      },
+      isAlive: async () => true,
+      focus: async (handle) => { focused.push({ paneId: handle.paneId }) },
+      close: async (handle) => { closed.push({ paneId: handle.paneId }) },
+    }
+    const controllerDiag: Diag = {
+      debug: noop, info: noop, warn: noop, error: noop, dispose: noop,
+    }
+    const controller = createCompanionPaneController({
+      adapters: [adapter],
+      env: {},
+      columns: () => 140,
+      tuiSettings: { get: () => doc, replace: (next) => { doc = next } },
+      buildArgv: () => ['companion', '--run'],
+      diag: controllerDiag,
+    })
+    await controller.warmProbe('wezterm')
+
+    const closeGate = deferred<Awaited<ReturnType<RemoteCompanionPanelCapability['closeChannel']>>>()
+    let closeCalls = 0
+    const fake = createFakePanelCapability({
+      closeChannel: async () => {
+        closeCalls += 1
+        if (closeCalls === 1) return await closeGate.promise
+        return { ok: true, value: { ok: true } }
+      },
+    })
+    const diag = createDiagRecorder()
+    const { host } = createOverlayHarness({
+      router: controller,
+      companionPanel: { capability: fake.capability, diag: diag.diag },
+    })
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    let firstCtx: AdvancedCompanionPanelContext | undefined
+    const record = registerRecord(registry, (ctx) => {
+      if (firstCtx === undefined) firstCtx = ctx
+      return {
+        initialView: textView(`reopen ${outcome}`),
+        dispose: () => { disposed += 1 },
+      }
+    }, { id: `reopen-${outcome}` })
+    assert.deepEqual(await host.openPanel(requestFor(record)), {
+      kind: 'opened-pane',
+      host: 'wezterm',
+      paneId: 'pane-1',
+    })
+    fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
+    await flushUntil(() => fake.calls.publishFrame.length === 1)
+
+    firstCtx!.close()
+    await flushUntil(() => fake.calls.closeChannel.length === 1)
+    assert.equal(fake.calls.closeChannel[0]?.reason, 'closed-by-plugin')
+    const reopening = host.openPanel(requestFor(record))
+    let reopeningSettled = false
+    reopening.then(() => { reopeningSettled = true })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(reopeningSettled, false, `${outcome}: reopen does not focus a closing pane`)
+    assert.deepEqual(focused, [], `${outcome}: the dying pane is never focused`)
+    assert.equal(splitRequests.length, 1)
+
+    if (outcome === 'success') {
+      closeGate.resolve({ ok: true, value: { ok: true } })
+    } else {
+      closeGate.resolve({ ok: false, error: new Error('close RPC failed') })
+    }
+    assert.deepEqual(await reopening, {
+      kind: 'opened-pane',
+      host: 'wezterm',
+      paneId: 'pane-2',
+    })
+    assert.deepEqual(focused, [])
+    assert.equal(splitRequests.length, 2)
+    assert.equal(disposed, 1)
+    if (outcome === 'success') {
+      assert.deepEqual(closed, [], 'a successful channel close evicts the old tracked pane without closing its OS pane')
+    } else {
+      assert.deepEqual(closed, [{ paneId: 'pane-1' }], 'a failed close closes the old OS pane before the replacement split')
+    }
+    assert.equal(handles[0]?.paneId, 'pane-1')
+    assert.equal(handles[1]?.paneId, 'pane-2')
+    fake.streams[1]!.push({ kind: 'attached', width: 80, height: 22 })
+    await flushUntil(() => fake.calls.publishFrame.length === 2)
+    host.dispose()
+    await flushUntil(() => fake.calls.closeChannel.length === 2)
+    controller.dispose()
+  }
+})
+
+test('a late old close never evicts or closes a newer channel that took over the same target key', async () => {
   const closeGate = deferred<Awaited<ReturnType<RemoteCompanionPanelCapability['closeChannel']>>>()
   let closeCalls = 0
   const fake = createFakePanelCapability({
@@ -1915,56 +2263,52 @@ test('a late closeChannel result never evicts or closes a newer channel that too
   })
   const evicted: string[] = []
   const closedPanes: string[] = []
+  const routerOpenGate = deferred<void>()
+  let routerOpenCalls = 0
+  const baseRouter = createPaneRouter({ evicted, closedPanes })
+  const router: CompanionOpenRouter = {
+    ...baseRouter,
+    open: async (spec, openOptions) => {
+      routerOpenCalls += 1
+      const call = routerOpenCalls
+      if (call === 2) await routerOpenGate.promise
+      return await baseRouter.open(spec, openOptions)
+    },
+  }
   const { host } = createOverlayHarness({
-    router: createPaneRouter({ evicted, closedPanes }),
+    router,
     companionPanel: { capability: fake.capability, diag: createDiagRecorder().diag },
   })
   const registry = new CompanionPanelRegistry()
   let firstCtx: AdvancedCompanionPanelContext | undefined
-  let firstDisposed = 0
-  let secondDisposed = 0
+  let disposed = 0
   const record = registerRecord(registry, (ctx) => {
-    if (firstCtx === undefined) {
-      firstCtx = ctx
-      return {
-        initialView: textView('first channel'),
-        dispose: () => { firstDisposed += 1 },
-      }
-    }
+    if (firstCtx === undefined) firstCtx = ctx
     return {
-      initialView: textView('second channel'),
-      dispose: () => { secondDisposed += 1 },
+      initialView: textView('ownership fence'),
+      dispose: () => { disposed += 1 },
     }
   })
   await host.openPanel(requestFor(record))
   fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
   await flushUntil(() => fake.calls.publishFrame.length === 1)
+
+  const reopening = host.openPanel(requestFor(record))
+  await flushUntil(() => routerOpenCalls === 2)
   firstCtx!.close()
   await flushUntil(() => fake.calls.closeChannel.length === 1)
-  assert.equal(fake.calls.closeChannel[0]?.reason, 'closed-by-plugin')
-
-  assert.deepEqual(await host.openPanel(requestFor(record)), {
-    kind: 'opened-pane',
-    host: 'fake',
-    paneId: 'pane-1',
-  })
+  routerOpenGate.resolve()
   await flushUntil(() => fake.calls.watchEvents.length === 2)
   fake.streams[1]!.push({ kind: 'attached', width: 80, height: 22 })
   await flushUntil(() => fake.calls.publishFrame.length === 2)
-  assert.equal(fake.calls.openChannel.length, 2)
-  assert.notEqual(fake.calls.watchEvents[1]?.channelId, fake.calls.watchEvents[0]?.channelId)
-
-  closeGate.resolve({ ok: false, error: new Error('late old channel failure') })
+  closeGate.resolve({ ok: false, error: new Error('old close failed') })
   await flushUntil(() => fake.streams[0]!.isDisposed())
-  assert.equal(evicted.length, 0, 'a late old-channel result must not evict the newer channel')
-  assert.equal(closedPanes.length, 0, 'a late old-channel failure must not close the newer pane')
-  assert.equal(firstDisposed, 1)
-  assert.equal(secondDisposed, 0)
+  assert.equal(await reopening !== undefined, true)
+  assert.deepEqual(evicted, [], 'the late old close must not evict the newer tracked pane')
+  assert.deepEqual(closedPanes, [], 'the late old failure must not close the newer pane')
   assert.equal(fake.streams[1]!.isDisposed(), false)
-
+  assert.equal(disposed, 1)
   host.dispose()
-  await flushUntil(() => evicted.length === 1)
-  assert.equal(fake.calls.closeChannel.length, 2)
-  assert.equal(secondDisposed, 1)
-  assert.deepEqual(evicted, ['plugin-panel:ext:acme/panel:default'])
+  await flushUntil(() => fake.calls.closeChannel.length === 2)
+  assert.equal(disposed, 2)
 })

@@ -101,6 +101,7 @@ interface ActiveChannelEntry {
   readonly panelId: string
   readonly registrationGeneration: number
   closeChannelAndAbort(reason: RemoteCompanionPanelCloseReason): Promise<void>
+  beginReplacementClose(): { readonly done: Promise<void>; readonly finish: () => void }
   pushThemeTone(tone: 'dark' | 'light'): void
 }
 
@@ -109,6 +110,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
   const inFlightOpens = new Map<string, InFlightOpenEntry>()
   const activeFullscreen = new Map<string, ActiveFullscreenEntry>()
   const activeChannels = new Map<string, ActiveChannelEntry>()
+  const pendingChannelCloses = new Map<string, Promise<void>>()
   const companionPanel = deps.companionPanel
   const clientAttachTtlMs = deps.clientAttachTtlMs ?? PI_TUI_COMPANION_PANEL_CLIENT_ATTACH_TTL_MS
   const frameBatchMs = deps.frameBatchMs ?? PI_TUI_COMPANION_PANEL_FRAME_BATCH_MS
@@ -159,6 +161,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
     inFlightOpens.set(targetKey, entry)
     let fullscreenCreateFailure: { readonly message: string } | undefined
     let fullscreenDisposed = false
+    const deferredDisposals: Array<() => void> = []
 
     const prepareCompanionSplit = companionPanel === undefined
       ? undefined
@@ -173,7 +176,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
           if (previousFullscreen !== undefined) {
             activeFullscreen.delete(targetKey)
             try {
-              previousFullscreen.close()
+              deferredDisposals.push(previousFullscreen.beginReplacement())
             } catch (error) {
               diag.warn('companion panel fullscreen close failed before split', {
                 targetKey,
@@ -183,8 +186,10 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
           }
           const previousChannel = activeChannels.get(targetKey)
           if (previousChannel !== undefined) {
+            const replacement = previousChannel.beginReplacementClose()
+            deferredDisposals.push(replacement.finish)
             try {
-              await previousChannel.closeChannelAndAbort('closed-by-plugin')
+              await replacement.done
             } catch (error) {
               diag.warn('companion panel previous channel close failed', {
                 targetKey,
@@ -244,10 +249,17 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
           let attachTimer: ReturnType<typeof setTimeout> | undefined
           let publishChain: Promise<void> = Promise.resolve()
           let closePromise: Promise<void> | undefined
+          let deferInstanceDispose = false
+          let pendingDeferredDispose = false
 
           const disposeInstanceOnce = (): void => {
-            if (instanceDisposed || instance === undefined) return
+            if (instanceDisposed) return
+            if (instance === undefined || deferInstanceDispose) {
+              pendingDeferredDispose = true
+              return
+            }
             instanceDisposed = true
+            pendingDeferredDispose = false
             const current = instance
             try {
               const fn = current.dispose
@@ -285,8 +297,18 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
 
           const closeChannelAndAbort = (reason: RemoteCompanionPanelCloseReason): Promise<void> => {
             if (closePromise !== undefined) return closePromise
+            let resolveClose!: () => void
+            const tracked = new Promise<void>(resolve => { resolveClose = resolve })
+            closePromise = tracked
+            pendingChannelCloses.set(targetKey, tracked)
             cleanupLocal()
-            closePromise = (async () => {
+            const finish = (): void => {
+              if (pendingChannelCloses.get(targetKey) === tracked) {
+                pendingChannelCloses.delete(targetKey)
+              }
+              resolveClose()
+            }
+            const work = (async () => {
               let ok = false
               try {
                 const result = await capability.closeChannel(
@@ -335,7 +357,39 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
                 deps.router.evict?.(targetKey)
               }
             })()
-            return closePromise
+            work.then(finish, error => {
+              diag.warn('companion panel close failed', {
+                channelId,
+                error: safeErrorMessage(error),
+              })
+              finish()
+            })
+            return tracked
+          }
+
+          const beginReplacementClose = (): { readonly done: Promise<void>; readonly finish: () => void } => {
+            if (closed) {
+              return {
+                done: closePromise ?? Promise.resolve(),
+                finish: () => {},
+              }
+            }
+            deferInstanceDispose = true
+            const finish = (): void => {
+              if (!deferInstanceDispose) return
+              deferInstanceDispose = false
+              if (pendingDeferredDispose) disposeInstanceOnce()
+            }
+            let done!: Promise<void>
+            runDetached(
+              'companion panel close before replacement',
+              () => {
+                done = closeChannelAndAbort('closed-by-plugin')
+                return done
+              },
+              { diag },
+            )
+            return { done, finish }
           }
 
           const finishFromHostClosed = (): void => {
@@ -431,6 +485,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
             panelId,
             registrationGeneration: record.registrationGeneration,
             closeChannelAndAbort,
+            beginReplacementClose,
             pushThemeTone: () => { pushThemeTone() },
           }
           activeChannels.set(targetKey, activeEntry)
@@ -529,7 +584,8 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
                     creating = false
                   }
                   instance = created
-                  if (closed || disposed || entry.abort.signal.aborted || channelAbort.signal.aborted) {
+                  if (closed || disposed || instanceDisposed || entry.abort.signal.aborted || channelAbort.signal.aborted) {
+                    disposeInstanceOnce()
                     await closeChannelAndAbort('closed-by-plugin')
                     break
                   }
@@ -641,11 +697,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
         }
         const previousChannel = activeChannels.get(targetKey)
         if (previousChannel !== undefined && companionPanel !== undefined) {
-          runDetached(
-            'companion panel close before fullscreen',
-            () => previousChannel.closeChannelAndAbort('closed-by-plugin'),
-            { diag: companionPanel.diag },
-          )
+          deferredDisposals.push(previousChannel.beginReplacementClose().finish)
         }
         const previous = activeFullscreen.get(targetKey)
         const finishPreviousDispose = previous?.beginReplacement()
@@ -837,6 +889,13 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
 
     let routerResult: CompanionOpenResult
     try {
+      const pendingClose = pendingChannelCloses.get(targetKey)
+      if (pendingClose !== undefined) {
+        await pendingClose
+        if (disposed || entry.abort.signal.aborted) {
+          return { kind: 'failed', reason: 'disposed' }
+        }
+      }
       routerResult = await deps.router.open(spec, {
         forceFullscreen: options?.forceFullscreen,
         signal: entry.abort.signal,
@@ -847,6 +906,16 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
       }
       return { kind: 'failed', reason: 'create-failed', message: safeErrorMessage(error) }
     } finally {
+      for (const finish of deferredDisposals.splice(0)) {
+        try {
+          finish()
+        } catch (error) {
+          companionPanel?.diag.warn('companion panel replacement dispose failed', {
+            targetKey,
+            error: safeErrorMessage(error),
+          })
+        }
+      }
       if (inFlightOpens.get(targetKey) === entry) inFlightOpens.delete(targetKey)
     }
     if (fullscreenDisposed || entry.abort.signal.aborted || disposed) {

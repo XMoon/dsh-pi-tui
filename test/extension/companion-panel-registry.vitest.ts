@@ -10,6 +10,11 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { PI_TUI_EXTENSIONS_SERVICE, apply as applyExtensionHost } from '../../src/extensions.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { ADVANCED_API_LEVEL, advanced } from '../../src/extension/advanced.ts'
+import { createPluginPanelHost } from '../../src/app/companion/plugin-panel-host.ts'
+import type {
+  RemoteCompanionPanelCapability,
+  RemoteCompanionPanelStream,
+} from '../../src/app/application-runtime.ts'
 import { API_VERSION } from '../../src/extension/public-types.ts'
 import type {
   AdvancedCompanionPanelContribution,
@@ -145,6 +150,107 @@ test('service advertises the capability, keeps API levels, and exposes the facad
     handle.dispose()
     const result = await owner.ui.companion.openPanel('alpha')
     assert.deepEqual(result, { kind: 'failed', reason: 'not-registered' })
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('public registration handle.dispose during companion create still disposes the returned instance once', async () => {
+  const { ctx, service } = await mountHost()
+  try {
+    const channelId = '0123456789abcdef0123456789abcdef'
+    const closed: Array<{ readonly channelId: string; readonly reason: string }> = []
+    let releaseAttached!: () => void
+    const watchEvents = (): RemoteCompanionPanelStream => {
+      let yielded = false
+      let disposed = false
+      let wake: (() => void) | undefined
+      return {
+        dispose: () => {
+          disposed = true
+          wake?.()
+        },
+        [Symbol.asyncIterator]: () => ({
+          next: async (): Promise<IteratorResult<unknown>> => {
+            if (!yielded) {
+              await new Promise<void>(resolve => { releaseAttached = resolve })
+              yielded = true
+              return { done: false, value: { kind: 'attached', width: 80, height: 22 } }
+            }
+            if (disposed) return { done: true, value: undefined }
+            await new Promise<void>(resolve => { wake = resolve })
+            return { done: true, value: undefined }
+          },
+        }),
+      }
+    }
+    const capability: RemoteCompanionPanelCapability = {
+      openChannel: async () => ({ ok: true, value: { ok: true, channelId } }),
+      publishFrame: async () => ({ ok: true, value: { ok: true, accepted: true } }),
+      closeChannel: async (closedChannelId, reason) => {
+        closed.push({ channelId: closedChannelId, reason })
+        return { ok: true, value: { ok: true } }
+      },
+      attachCompanion: () => { throw new Error('main-side seam does not attach') },
+      sendInput: async () => ({ ok: true, value: { ok: true } }),
+      watchEvents,
+    }
+    const host = createPluginPanelHost({
+      router: {
+        canSplitRight: () => true,
+        open: async (spec) => {
+          const prepared = spec.prepareSplit === undefined
+            ? undefined
+            : await spec.prepareSplit(new AbortController().signal)
+          if (prepared === undefined) {
+            await spec.openFullscreen()
+            return { kind: 'opened-fullscreen', reason: 'split-failed' }
+          }
+          return { kind: 'opened-pane', host: 'fake', paneId: 'pane-1' }
+        },
+      },
+      openFullscreenOverlay: () => { throw new Error('unexpected fullscreen fallback') },
+      getThemeTone: () => 'dark',
+      recordError: () => {},
+      clearError: () => {},
+      companionPanel: {
+        capability,
+        diag: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} },
+      },
+    })
+    service.setCompanionPanelHost('surface', host)
+    let handle: AdvancedCompanionPanelHandle | undefined
+    let capturedCtx: import('../../src/extension/advanced-types.ts').AdvancedCompanionPanelContext | undefined
+    let instanceDisposed = 0
+    const owner = await mountOwner(ctx, 'public-dispose', (ui) => {
+      handle = ui.companion.registerPanel(panelSpec('during-create', {
+        create: (panelCtx) => {
+          capturedCtx = panelCtx
+          handle!.dispose()
+          return {
+            initialView: { kind: 'text', spans: [{ text: 'late instance' }] },
+            dispose: () => { instanceDisposed += 1 },
+          }
+        },
+      }))
+    })
+    assert.ok(handle !== undefined)
+    assert.deepEqual(await owner.ui.companion.openPanel('during-create'), {
+      kind: 'opened-pane',
+      host: 'fake',
+      paneId: 'pane-1',
+    })
+    releaseAttached()
+    for (let index = 0; index < 64 && instanceDisposed === 0; index += 1) await Promise.resolve()
+    assert.equal(instanceDisposed, 1, 'the returned instance is disposed after public handle.dispose() during create')
+    assert.deepEqual(closed, [{ channelId, reason: 'closed-by-plugin' }])
+    capturedCtx!.update({ kind: 'text', spans: [{ text: 'after close' }] })
+    capturedCtx!.setTitle('After close')
+    capturedCtx!.close()
+    await Promise.resolve()
+    assert.equal(instanceDisposed, 1)
+    assert.equal(closed.length, 1)
+    host.dispose()
   } finally {
     await ctx.fiber.dispose()
   }

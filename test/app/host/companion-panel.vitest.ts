@@ -611,3 +611,44 @@ test('a watcher opened after attach still receives the attached snapshot and the
     await harness.dispose()
   }
 })
+
+test('the 64-entry watch queue bound also fails closed for lifecycle control events and releases the quota', async () => {
+  const harness = await createHarness()
+  try {
+    const owner = harness.ownerPeer()
+    const companion = harness.ownerPeer()
+    const channelId = await openChannel(harness, owner)
+    const watch = await startWatch(harness, channelId, owner)
+    const attached = await attach(harness, channelId, companion)
+    assert.deepEqual(await expectUplink(watch, 'attached before fill'), {
+      kind: 'attached',
+      width: 80,
+      height: 22,
+    })
+    for (let index = 0; index < 64; index += 1) {
+      assert.deepEqual(
+        await harness.call('sendInput', {
+          channelId,
+          event: {
+            kind: 'key',
+            key: { key: String.fromCharCode(97 + (index % 26)), ctrl: false, alt: false, shift: false, super: false },
+          },
+        }, companion),
+        { ok: true },
+      )
+    }
+    await attached.close()
+    await assert.rejects(() => watch.nextRaw(), /overflow/u)
+    assert.deepEqual(
+      await harness.call('closeChannel', { channelId, reason: 'closed-by-plugin' }, owner),
+      { ok: true },
+    )
+    for (let index = 0; index < 16; index += 1) await openChannel(harness, owner)
+    assert.deepEqual(
+      await harness.call('openChannel', { spec: openSpec() }, owner),
+      { ok: false, code: 'channel-limit-exceeded' },
+    )
+  } finally {
+    await harness.dispose()
+  }
+})

@@ -177,10 +177,19 @@ export class PiTuiCompanionPanelHostService extends TypertRemoteService {
     wakeCallback(wake)
   }
 
-  private enqueueWatchControl(record: ChannelRecord, event: CompanionPanelUplinkEvent): void {
-    if (record.closed) return
+  private enqueueWatchControl(record: ChannelRecord, event: CompanionPanelUplinkEvent): boolean {
+    if (record.closed) return true
+    if (record.watchQueue.length >= PI_TUI_COMPANION_PANEL_WATCH_QUEUE_LIMIT) return false
     record.watchQueue.push(event)
     this.wakeWatch(record)
+    return true
+  }
+
+  private failWatchQueueOverflow(record: ChannelRecord, error: Error): Error {
+    record.watchOverflowError = error
+    this.closeRecord(record, 'companion-closed')
+    this.wakeWatch(record)
+    return error
   }
 
   private enqueueWatchInput(record: ChannelRecord, event: CompanionPanelWireInputEvent): boolean {
@@ -224,7 +233,10 @@ export class PiTuiCompanionPanelHostService extends TypertRemoteService {
     record.attachedCompanionPeerId = undefined
     record.attachedViewport = undefined
     removePeerChannel(this.companionChannels, companionPeerId, record.channelId)
-    this.enqueueWatchControl(record, { kind: 'detached' })
+    if (!this.enqueueWatchControl(record, { kind: 'detached' })) {
+      this.failWatchQueueOverflow(record, new Error('companion panel watch queue overflow'))
+      return
+    }
     this.startOrphanTimer(record)
     this.wakeCompanion(record)
   }
@@ -398,11 +410,13 @@ export class PiTuiCompanionPanelHostService extends TypertRemoteService {
     }
     addPeerChannel(this.companionChannels, peerId, channelId)
     this.observePeer(invocation)
-    this.enqueueWatchControl(record, {
+    if (!this.enqueueWatchControl(record, {
       kind: 'attached',
       width: initialViewport.width,
       height: initialViewport.height,
-    })
+    })) {
+      this.failWatchQueueOverflow(record, new Error('companion panel watch queue overflow'))
+    }
     return this.iterateCompanion(record, invocation, signal)
   }
 
@@ -480,10 +494,7 @@ export class PiTuiCompanionPanelHostService extends TypertRemoteService {
       return { ok: false, code: 'not-attached-companion' }
     }
     if (!this.enqueueWatchInput(record, event)) {
-      record.watchOverflowError = new Error('companion panel input queue overflow')
-      this.closeRecord(record, 'companion-closed')
-      this.wakeWatch(record)
-      throw record.watchOverflowError
+      throw this.failWatchQueueOverflow(record, new Error('companion panel input queue overflow'))
     }
     return { ok: true }
   }
