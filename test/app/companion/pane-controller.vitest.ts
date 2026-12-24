@@ -1318,3 +1318,71 @@ test('dispose during an in-flight split closes the returned handle and rolls bac
     assert.equal(spec.openFullscreen !== undefined, true)
   }
 })
+
+test('blocked gated router never runs prepareSplit but closePane still reaches the live controller', async () => {
+  const host = createFakeHost({ id: 'wezterm', tier: 'terminal' })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  let blocked = false
+  const router = createGatedCompanionRouter(() => harness.controller, () => blocked)
+  await harness.controller.warmProbe('wezterm')
+  let prepared = 0
+  const channelId = 'a'.repeat(32)
+  const payload = {
+    kind: 'plugin-panel' as const,
+    channelId,
+    panelId: 'ext:acme/p',
+    title: 'Panel',
+    slotClass: 'readonly-inspector' as const,
+  }
+  const spec = makeSpec('plugin-panel:ext:acme/p:default', 'readonly-inspector', undefined, 'ext:acme/p', {
+    payload,
+    prepareSplit: async () => {
+      prepared += 1
+      return { payload, rollback: () => {} }
+    },
+  })
+  blocked = true
+  assert.equal(router.canSplitRight('ext:acme/p'), false)
+  assert.deepEqual(await router.open(spec.spec), {
+    kind: 'opened-fullscreen',
+    reason: 'mode-fullscreen',
+  })
+  assert.equal(prepared, 0, 'a TSP-blocked router must never attempt prepareSplit')
+  assert.equal(spec.fullscreenCalls(), 1)
+  assert.equal(host.calls.split.length, 0)
+
+  blocked = false
+  assert.equal((await router.open(spec.spec)).kind, 'opened-pane')
+  assert.equal(host.calls.split.length, 1)
+  const paneId = host.calls.split[0] === undefined ? '' : 'wezterm-p1'
+  blocked = true
+  assert.ok(router.closePane !== undefined)
+  await router.closePane!(spec.spec.targetKey)
+  assert.equal(host.calls.close.length, 1)
+  assert.equal(host.calls.close[0]?.paneId, paneId)
+  await router.closePane!(spec.spec.targetKey)
+  assert.equal(host.calls.close.length, 1, 'a missing tracked pane is a no-op')
+})
+
+test('closePane removes the tracked pane even when adapter.close rejects', async () => {
+  const host = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    close: async () => { throw new Error('close boom') },
+  })
+  const harness = createHarness({
+    hosts: [host],
+    doc: { companionOpenMode: 'split', companionHost: 'wezterm' },
+  })
+  const spec = makeSpec('job:close-pane')
+  assert.equal((await harness.controller.open(spec.spec)).kind, 'opened-pane')
+  await harness.controller.closePane(spec.spec.targetKey)
+  assert.equal(host.calls.close.length, 1)
+  assert.ok(harness.state.diagnostics.some(entry =>
+    entry.level === 'warn' && entry.message.includes('close failed')))
+  assert.equal((await harness.controller.open(spec.spec)).kind, 'opened-pane')
+  assert.equal(host.calls.split.length, 2, 'the entry was deleted before adapter.close')
+})

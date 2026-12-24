@@ -397,7 +397,11 @@ function fakeTransport(calls: string[], onDispose?: () => void | Promise<void>) 
 
 function sessionContext(
   calls: string[],
-  options: { readonly missingRemote?: boolean; readonly missingJobs?: boolean } = {},
+  options: {
+    readonly missingRemote?: boolean
+    readonly missingJobs?: boolean
+    readonly companionPanel?: boolean | 'missing'
+  } = {},
 ): Context {
   const services = new Map<string, unknown>()
   const plugin = (): Promise<void> & { dispose(): Promise<void> } => {
@@ -407,13 +411,18 @@ function sessionContext(
       dispose: async () => { calls.push('jobsFiber.dispose') },
     })
   }
-  services.set('remote', {
-    $mount: async () => {
+  const remote: Record<string, unknown> = {
+    $mount: async (contribution?: { readonly descriptors: ReadonlyArray<{ readonly method: string }> }) => {
       calls.push('mount')
+      if (options.companionPanel !== undefined && contribution !== undefined) {
+        calls.push(`mounted:${contribution.descriptors.map(descriptor => descriptor.method).join(',')}`)
+        if (options.companionPanel === true) remote.piTuiCompanionPanel = { fake: true }
+      }
       return async () => { calls.push('contrib.dispose') }
     },
     terminal: undefined,
-  })
+  }
+  services.set('remote', remote)
   if (options.missingRemote === true) services.delete('remote')
   return {
     get: (name: string) => services.get(name),
@@ -846,12 +855,113 @@ test('companion-client-entry stays free of client-runtime and interaction-delive
   assert.equal(files.has('src/app/bootstrap.ts'), false)
   assert.equal(files.has('src/app/remote-process/client-bootstrap.ts'), false)
   assert.equal(files.has('src/runtime/remote/pi-tui-session-allocation-contract.ts'), false)
+  assert.equal(files.has('src/runtime/remote/pi-tui-remote-contribution.ts'), false,
+    'the companion entry mounts only the minimal panel contract, never the full roster')
   assert.equal(
     [...files].filter(rel => rel.endsWith('.ts')).some(rel =>
       /\.piTuiSessionAllocation\b|pi-tui-session-allocation-contract/u.test(readFileSync(join(ROOT, rel), 'utf8'))),
     false,
     'the companion static closure never imports or calls piTuiSessionAllocation',
   )
+})
+
+test('a plugin-panel companion session mounts only the minimal contract contribution and runs the panel host', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  mocked.startTransport = async () => {
+    calls.push('transport.start')
+    return fakeTransport(calls)
+  }
+  const channelId = '0123456789abcdef0123456789abcdef'
+  const options = {
+    ...baseSessionOptions(f, {
+      kind: 'plugin-panel',
+      channelId,
+      panelId: 'ext:acme/release-notes',
+      title: 'Release notes',
+      slotClass: 'interactive',
+      theme: 'light',
+    }, calls, stdin, async () => {
+      calls.push('bootstrap.load')
+      return {
+        runCompanionPluginPanelHost: async (hostOptions: {
+          readonly channelId: string
+          readonly panelId: string
+          readonly title: string
+          readonly slotClass: string
+          readonly theme?: string
+          readonly capability: unknown
+          readonly signal?: AbortSignal
+        }) => {
+          calls.push('host.run')
+          assert.equal(hostOptions.channelId, channelId)
+          assert.equal(hostOptions.panelId, 'ext:acme/release-notes')
+          assert.equal(hostOptions.title, 'Release notes')
+          assert.equal(hostOptions.slotClass, 'interactive')
+          assert.equal(hostOptions.theme, 'light')
+          assert.deepEqual(hostOptions.capability, { fake: true })
+          assert.ok(hostOptions.signal instanceof AbortSignal)
+          return 0
+        },
+        runCompanionJobHost: async () => { throw new Error('job host must not run') },
+        runCompanionTerminalHost: async () => { throw new Error('terminal host must not run') },
+      }
+    }),
+    context: sessionContext(calls, { companionPanel: true }),
+  }
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  assert.equal(await runCompanionClientSession(options as never), 0)
+  assert.deepEqual(calls, [
+    'transport.start',
+    'mount',
+    'mounted:attachCompanion,sendInput,closeChannel',
+    'bootstrap.load',
+    'host.run',
+    'contrib.dispose',
+    'transport.dispose',
+  ])
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
+test('a plugin-panel companion session fails closed when the mounted namespace is absent and still tears down', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let bootstrapLoaded = 0
+  mocked.startTransport = async () => {
+    calls.push('transport.start')
+    return fakeTransport(calls)
+  }
+  const options = {
+    ...baseSessionOptions(f, {
+      kind: 'plugin-panel',
+      channelId: '0123456789abcdef0123456789abcdef',
+      panelId: 'ext:acme/release-notes',
+      title: 'Release notes',
+      slotClass: 'readonly-inspector',
+    }, calls, stdin, async () => {
+      bootstrapLoaded += 1
+      return {}
+    }),
+    context: sessionContext(calls, { companionPanel: 'missing' }),
+  }
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  await assert.rejects(
+    () => runCompanionClientSession(options as never),
+    /private companion panel service did not mount/u,
+  )
+  assert.equal(bootstrapLoaded, 0)
+  assert.deepEqual(calls, [
+    'transport.start',
+    'mount',
+    'mounted:attachCompanion,sendInput,closeChannel',
+    'contrib.dispose',
+    'transport.dispose',
+  ])
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
 })
 
 test('a subagent companion session branches before its signal listeners and rejects a non-TTY with one stderr line', async (t) => {

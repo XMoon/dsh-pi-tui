@@ -36,6 +36,7 @@ import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
 import type {
   RemoteApplicationOverride,
   RemoteCompanionDraftCapability,
+  RemoteCompanionPanelCapability,
   RemotePromptPresenceCapability,
 } from '../application-runtime.ts'
 import { Config as TuiConfigSchema } from '../config/schema.ts'
@@ -991,6 +992,9 @@ async function startSurfaceLocalClient(
     const companionDraft = (domains.remote as unknown as {
       readonly piTuiCompanionDraft?: RemoteCompanionDraftCapability
     } | undefined)?.piTuiCompanionDraft
+    const companionPanel = (domains.remote as unknown as {
+      readonly piTuiCompanionPanel?: RemoteCompanionPanelCapability
+    } | undefined)?.piTuiCompanionPanel
     const override: RemoteApplicationOverride = {
       selected: revision.application.selected,
       presentation: revision.application.presentation,
@@ -1024,6 +1028,7 @@ async function startSurfaceLocalClient(
       interactionDelivery: delivery,
       ...(promptPresence === undefined ? {} : { promptPresence }),
       ...(companionDraft === undefined ? {} : { companionDraft }),
+      ...(companionPanel === undefined ? {} : { companionPanel }),
       // M6 UX PR2: the SAME process-local daemon administration capability the
       // Client entry built; every surface revision re-borrows the SAME value.
       ...(composition.profileDaemonAdmin === undefined

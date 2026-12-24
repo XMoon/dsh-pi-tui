@@ -189,6 +189,10 @@ export {
   runCompanionJobHost,
   type CompanionJobHostOptions,
 } from './bootstrap/companion-job-host.ts'
+export {
+  runCompanionPluginPanelHost,
+  type CompanionPluginPanelHostOptions,
+} from './bootstrap/companion-plugin-panel-host.ts'
 
 /** The launcher's bounded exit request; the TUI invokes it after keyboard
  * confirmation. */
@@ -705,6 +709,9 @@ export function applyRunnerWithRuntime(
         ? companionCommittedSessionId?.()
         : ownership.currentSessionId(),
       companionRouter,
+      ...(companionMode || override.companionPanel === undefined
+        ? {}
+        : { companionPanel: override.companionPanel }),
       currentTheme: () => (app?.currentTheme() === 'light' ? 'light' : 'dark'),
       diag,
       createPluginManagerPanel: createPluginManagerWorkspacePanel,

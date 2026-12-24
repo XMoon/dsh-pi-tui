@@ -47,6 +47,7 @@ export interface CompanionPaneController extends CompanionOpenRouter {
   probeStatus(): CompanionProbeSnapshot
   subscribeProbeChange(listener: () => void): () => void
   evict(targetKey: string): void
+  closePane(targetKey: string): Promise<void>
   warmProbe(hostOverride?: CompanionHostSetting): Promise<ResolvedPaneHost | undefined>
   dispose(): void
 }
@@ -140,6 +141,24 @@ export function createCompanionPaneController(
 
   const evict = (targetKey: string): void => {
     entries.delete(targetKey)
+  }
+
+  const closePane = async (targetKey: string): Promise<void> => {
+    const entry = entries.get(targetKey)
+    if (entry === undefined) return
+    entries.delete(targetKey)
+    if (disposed) return
+    const adapter = adapters.find(item => item.id === entry.handle.host)
+    if (adapter === undefined) return
+    try {
+      await adapter.close(entry.handle)
+    } catch (error) {
+      diag.warn('companion pane close failed', {
+        targetKey,
+        host: entry.handle.host,
+        error: safeErrorMessage(error),
+      })
+    }
   }
 
   const warmProbe = (hostOverride?: CompanionHostSetting): Promise<ResolvedPaneHost | undefined> => {
@@ -527,5 +546,5 @@ export function createCompanionPaneController(
     probeListeners.clear()
   }
 
-  return { canSplitRight, open, warmProbe, probeStatus, subscribeProbeChange, evict, dispose }
+  return { canSplitRight, open, warmProbe, probeStatus, subscribeProbeChange, evict, closePane, dispose }
 }
