@@ -401,7 +401,7 @@ async function installSidechat(scene: SplitProcessScene): Promise<void> {
   const harnessDir = dirname(dirname(dirname(dirname(scene.installation.anchor))))
   harnessHelpers.installPlugin(
     harnessHelpers.dshInvocation(harnessDir),
-    '@deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.4',
+    '@deepseek-ai/dsh-client-ui-sidechat@0.3.0-rc.5',
     harnessDir,
     scene.installation.base.env,
     false,
