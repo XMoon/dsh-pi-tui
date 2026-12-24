@@ -110,7 +110,13 @@ export function readModeConfig(path) {
   return mode
 }
 
-/** Read the last bootstrap-committed materialization state, if any. */
+/**
+ * Read the last Source materialization state, if any.
+ *
+ * `.dsh-dev-state.json` is generated only for Source Mode now. A legacy
+ * npm-mode state has no authority and is ignored so an old local file cannot
+ * make a valid npm workspace look stale or block its setup.
+ */
 export function readMaterializedDevState(root) {
   const directory = resolve(root)
   const path = join(directory, DEV_STATE_FILE)
@@ -135,10 +141,11 @@ export function readMaterializedDevState(root) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     fail(`${DEV_STATE_FILE} must be an object`)
   }
-  if (value.schemaVersion !== 1) fail(`${DEV_STATE_FILE} has an unsupported schemaVersion`)
-  if (value.mode !== 'npm' && value.mode !== 'source') {
+  if (value.mode === 'npm') return undefined
+  if (value.mode !== 'source') {
     fail(`${DEV_STATE_FILE} has an unsupported mode ${JSON.stringify(value.mode)}`)
   }
+  if (value.schemaVersion !== 1) fail(`${DEV_STATE_FILE} has an unsupported schemaVersion`)
   if (typeof value.root !== 'string' || resolve(value.root) !== directory) {
     fail(`${DEV_STATE_FILE} belongs to ${JSON.stringify(value.root)}, not ${directory}`)
   }
@@ -154,13 +161,11 @@ export function readMaterializedDevState(root) {
   if (typeof value.lockfileHash !== 'string' || !/^[0-9a-f]{64}$/u.test(value.lockfileHash)) {
     fail(`${DEV_STATE_FILE} is missing a valid lockfileHash field`)
   }
-  if (value.mode === 'source') {
-    if (typeof value.repository !== 'string' || value.repository === '') fail(`${DEV_STATE_FILE} is missing a valid source repository field`)
-    if (typeof value.ref !== 'string' || !/^[0-9a-f]{40}$/u.test(value.ref)) fail(`${DEV_STATE_FILE} is missing a valid source ref field`)
-    if (typeof value.expectedVersion !== 'string' || value.expectedVersion === '') fail(`${DEV_STATE_FILE} is missing a valid source expectedVersion field`)
-    if (typeof value.distribution !== 'string' || !isAbsolute(value.distribution)) fail(`${DEV_STATE_FILE} is missing a valid source distribution field`)
-    if (value.ephemeral !== undefined && typeof value.ephemeral !== 'boolean') fail(`${DEV_STATE_FILE} is missing a valid source ephemeral field`)
-  }
+  if (typeof value.repository !== 'string' || value.repository === '') fail(`${DEV_STATE_FILE} is missing a valid source repository field`)
+  if (typeof value.ref !== 'string' || !/^[0-9a-f]{40}$/u.test(value.ref)) fail(`${DEV_STATE_FILE} is missing a valid source ref field`)
+  if (typeof value.expectedVersion !== 'string' || value.expectedVersion === '') fail(`${DEV_STATE_FILE} is missing a valid source expectedVersion field`)
+  if (typeof value.distribution !== 'string' || !isAbsolute(value.distribution)) fail(`${DEV_STATE_FILE} is missing a valid source distribution field`)
+  if (value.ephemeral !== undefined && typeof value.ephemeral !== 'boolean') fail(`${DEV_STATE_FILE} is missing a valid source ephemeral field`)
   return value
 }
 
@@ -170,12 +175,8 @@ export function trackedMode(root) {
   return existsSync(path) ? readModeConfig(path) : undefined
 }
 
-/**
- * Guard an npm-only operation against the tracked mode, an explicit mode
- * request, and a worktree whose last bootstrap committed a Source generation.
- * `context.mode` answers the first two; the state file answers the last one.
- */
-export function assertNpmWorktree(root, context, command) {
+/** Guard an npm operation against the tracked mode and an explicit mode request. */
+export function assertNpmMode(root, context, command) {
   const directory = resolve(root)
   const tracked = trackedMode(directory)
   if (tracked === 'source') {
@@ -184,9 +185,18 @@ export function assertNpmWorktree(root, context, command) {
   if (context.mode !== 'npm') {
     fail(`${command} refuses mode=${context.mode} for ${directory}; use the Source Mode tasks`)
   }
+}
+
+/**
+ * Guard an npm launcher against a worktree still materialized for Source Mode.
+ * The explicit `mise run setup` transition does not use this state guard.
+ */
+export function assertNpmWorktree(root, context, command) {
+  assertNpmMode(root, context, command)
+  const directory = resolve(root)
   const state = readMaterializedDevState(directory)
-  if (state !== undefined && state.mode === 'source') {
-    fail(`${command} refuses ${directory}: ${DEV_STATE_FILE} records a Source materialization; use the Source Mode tasks`)
+  if (state !== undefined) {
+    fail(`${command} refuses ${directory}: ${DEV_STATE_FILE} records a Source materialization; run \`mise run setup\` to transition to npm, or use the Source Mode tasks`)
   }
 }
 
@@ -254,7 +264,7 @@ export function resolveDshDevContext({ root = process.cwd(), mode, config, distr
   const configPath = sourceConfigPath(directory, config, environment)
   // Mode precedence: explicit option → DSH_MODE (a USER override) → the
   // tracked branch-level mode policy (test/compat/dsh-mode.json) → the
-  // legacy fallback (DSH_DEV_MODE, the state dev:bootstrap materialized
+  // legacy fallback (DSH_DEV_MODE, the state Source bootstrap materialized
   // into .dsh-dev-env, then the source-pin presence). DSH_DEV_MODE must
   // NOT override the tracked policy: it is generated state, and letting
   // it win would lock an existing worktree into its old mode after the
@@ -292,7 +302,7 @@ export function resolveDshDevContext({ root = process.cwd(), mode, config, distr
     && environmentDistribution !== undefined
     && !existsSync(resolve(directory, environmentDistribution))
   if (staleEphemeralDistribution) {
-    console.warn(`DSH dev: ignoring stale inherited DSH_SOURCE_DISTRIBUTION=${environmentDistribution} (ephemeral generation no longer exists); run pnpm dev:bootstrap to refresh this shell`)
+    console.warn(`DSH dev: ignoring stale inherited DSH_SOURCE_DISTRIBUTION=${environmentDistribution} (ephemeral generation no longer exists); run \`mise run source:bootstrap\` to refresh this shell`)
   }
   return {
     schemaVersion: 1,

@@ -53,15 +53,15 @@ install only for `mode: "npm"`; a `source` worktree is refused before pnpm
 starts. It is deliberately stricter than the general `DSH_MODE` override rule:
 a one-off `DSH_MODE=npm` must not run a plain install in a tracked source
 worktree. Tool installation belongs to mise, workspace materialization to the
-task.
+task. It is the single npm setup entry; there is no separate npm doctor or
+persistent npm development state.
 
-`pnpm dev:doctor` and `pnpm dev:bootstrap` remain legacy aliases and diagnostics.
 The supported long-lived Source Mode flow uses the explicit source tasks:
 
 | Need | npm mode (main default) | Source Mode |
 |---|---|---|
 | Workspace install | `mise run setup` | `mise run source:bootstrap` |
-| Workspace status | inspect existing setup result, lock and `node_modules`; legacy `pnpm dev:doctor` may be `MISSING` | `mise run source:doctor` must be `READY` |
+| Workspace status | no separate doctor; inspect the setup result, lock and `node_modules` | `mise run source:doctor` must be `READY` |
 | Build | `mise run build` | `mise run build` |
 | Interactive profile | `mise run dev:profile` / `dev:dsh` | `mise run source:profile` / `source:dsh` |
 | CLI identity | mise-managed npm DSH CLI | this worktree's `node_modules/.bin/dsh` |
@@ -70,14 +70,18 @@ The detailed source runbook below is the authority; the table is only an
 orientation summary. Only for a non-ready source result, run
 `mise run source:bootstrap`. The doctor is a read-only diagnostic (`READY`, `STALE`, `MISSING` or `BROKEN`).
 
-`mise run setup` is an INSTALL action, not a doctor or state writer. A fresh npm
-worktree therefore has no `.dsh-dev-state.json` after setup; the legacy
-`pnpm dev:doctor` may report `MISSING` while the npm workspace is correctly
-installed. That legacy state belongs to the old bootstrap protocol and to Source
-Mode; do not run `pnpm dev:bootstrap` merely to turn the legacy doctor green.
+`mise run setup` is an INSTALL action, not a doctor or state writer. Fresh and
+repeated npm setup never require or create `.dsh-dev-state.json` or
+`.dsh-dev-env`; a legacy npm-mode state file has no authority and is ignored.
+On a tracked npm worktree whose last materialization was Source Mode,
+`mise run setup` is also the explicit transition back to npm: it takes the
+shared per-worktree lock, installs from the frozen npm lockfile, and only after
+that succeeds retires the Source state and unmodified generated environment,
+then reclaims an ephemeral source pack proven to belong to this worktree. A
+failed install leaves the Source state and generation intact, and foreign or
+user-owned files are never reclaimed.
 
-The bootstrap is idempotent: it does not remove `node_modules` or rewrite a
-tracked lockfile. The root `pnpm-workspace.yaml` uses
+The Source bootstrap is idempotent: it does not remove `node_modules` or rewrite a tracked lockfile. The root `pnpm-workspace.yaml` uses
 `verifyDepsBeforeRun: warn`, so pnpm may report stale dependencies without
 repairing them; Source Mode repair remains owned by `source:bootstrap`. Source-mode
 shells override the setting to `false` because their materialized DSH
@@ -114,8 +118,8 @@ Mode selection is policy-driven, not branch-name-driven:
   `test/compat/dsh-source.json` uses source mode; without it, npm mode.
 - `DSH_MODE` or `--mode` explicitly selects a mode for a one-off check; it beats
   the tracked policy.
-- `DSH_DEV_MODE` is GENERATED development state (what `dev:bootstrap`
-  materialized into `.dsh-dev-env`). It is only a legacy fallback when no tracked
+- `DSH_DEV_MODE` is GENERATED Source environment state (what
+  `mise run source:bootstrap` materialized into `.dsh-dev-env`). It is only a legacy fallback when no tracked
   mode policy exists and never overrides `dsh-mode.json`.
 
 CI's `mise-toolchain` job follows the same split: npm mode validates the npm CLI
@@ -132,14 +136,9 @@ If the workspace needs installation, use the mise task:
 mise run setup
 ```
 
-The legacy `pnpm dev:doctor` / `pnpm dev:bootstrap` pair remains available for
-legacy bootstrap state and Source Mode diagnosis; it is not the status writer
-for `mise run setup`:
-
-```bash
-mise exec -- pnpm dev:doctor
-mise exec -- pnpm dev:bootstrap
-```
+`mise run setup` is the only npm install entry and is also the explicit
+Source-to-npm transition described above. Successful setup ignores and retires
+an obsolete npm-mode state file rather than requiring one.
 
 ### Source mode
 
@@ -155,8 +154,7 @@ checkouts:
 ```
 
 The normal flow uses the explicit source tasks. `main` keeps its tracked mode
-`npm`, so these tasks pass `--mode source` explicitly; a plain doctor/bootstrap
-without the mode would resolve the tracked npm mode:
+`npm`, so these tasks pass `--mode source` explicitly:
 
 ```bash
 mise run source:doctor
@@ -178,11 +176,11 @@ generated `.dsh-dev-env`, and invoke this worktree's
 business workspace.
 
 A worktree whose last successful bootstrap committed a Source generation is
-source-materialized even when its tracked mode is `npm`. `mise run setup` and the
-npm `dev:profile`/`dev:dsh` entries reject that state before spawning pnpm or
-`dsh`; continue with `source:doctor` and the source tasks. This guard also
-rejects stale, malformed, symlinked, and foreign-root state instead of treating
-it as an npm worktree.
+source-materialized even when its tracked mode is `npm`. Run `mise run setup`
+to perform the explicit transition back to npm; the npm `dev:profile`/`dev:dsh`
+entries reject that state before spawning `dsh` until setup completes. The
+guard fails closed on malformed, symlinked, and foreign-root state instead of
+treating it as an npm worktree.
 
 The generated `.dsh-dev-env` does not export `DSH_MODE=source` (the tracked
 mode remains the policy). A shell that needs source mode must set
@@ -210,9 +208,9 @@ never reported as a durable `READY` environment. An explicitly supplied
 never become `READY`. Invalid/mismatched input fails with an actionable error
 instead of being silently repaired.
 
-The generated `.dsh-dev-state.json`, `.dsh-dev-env` and `.envrc` files are
-local-only and ignored by Git. They contain the selected mode, package-manager/
-Node identity, lockfile/package hashes, source SHA, source-pack path and owning
+Source Mode's generated `.dsh-dev-state.json`, `.dsh-dev-env` and `.envrc`
+files are local-only and ignored by Git. They record the package-manager/Node
+identity, lockfile/package hashes, source SHA, source-pack path and owning
 worktree root. Generated environment variables are honored only by that root.
 
 ## Branch roles and promotion

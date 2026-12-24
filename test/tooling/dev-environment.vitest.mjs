@@ -18,7 +18,7 @@ import {
   resolveDshDevContext,
   sourceEnvironment,
 } from '../../scripts/dsh-dev-context.mjs'
-import { diagnoseDevelopmentEnvironment, inspectNpmResolution, _test as doctorTest } from '../../scripts/dev-doctor.mjs'
+import { diagnoseDevelopmentEnvironment, _test as doctorTest } from '../../scripts/dev-doctor.mjs'
 import { bootstrapDevelopmentEnvironment, _test as bootstrapTest } from '../../scripts/dev-bootstrap.mjs'
 import { _test as shellTest } from '../../scripts/dev-shell.mjs'
 import { installEnvironment } from '../../scripts/prepare-dsh-test-environment.mjs'
@@ -96,15 +96,6 @@ function git(cwd, args) {
   return result.stdout.trim()
 }
 
-function fakeNpmPackage(root, name, version) {
-  const packageDirectory = join(root, 'node_modules', '.pnpm', `${name.replaceAll('/', '+')}@${version}`, 'node_modules', ...name.split('/'))
-  mkdirSync(packageDirectory, { recursive: true })
-  writeFileSync(join(packageDirectory, 'package.json'), JSON.stringify({ name, version }))
-  const link = join(root, 'node_modules', ...name.split('/'))
-  mkdirSync(dirname(link), { recursive: true })
-  symlinkSync(packageDirectory, link, 'dir')
-}
-
 test('development context defaults to npm without a source policy', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life)
@@ -131,15 +122,6 @@ test('root dependency verification warns while source environments override it',
   assert.equal(official.PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN, 'false')
   assert.equal(official.pnpm_config_verify_deps_before_run, 'false')
 
-  const root = fixture(life)
-  const context = resolveDshDevContext({ root, mode: 'npm', environment: {} })
-  bootstrapTest.writeDevelopmentEnvironmentFile(context)
-  const generated = readFileSync(context.envPath, 'utf8')
-  assert.match(generated, /export DSH_DEV_ROOT=/u)
-  assert.match(generated, /unset PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN/u)
-  assert.match(generated, /unset pnpm_config_verify_deps_before_run/u)
-  assert.doesNotMatch(generated, /export PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN/u)
-
   const inheritedSource = {
     DSH_DEV_MODE: 'source',
     DSH_MODE: 'source',
@@ -162,13 +144,12 @@ test('root dependency verification warns while source environments override it',
     assert.equal(npmInstall[name], undefined, name)
   }
 
-  const npmCommand = bootstrapTest.commandEnvironment('npm', { baseEnvironment: inheritedSource })
-  assert.equal(npmCommand.DSH_DEV_MODE, 'npm')
-  for (const name of ['DSH_MODE', 'DSH_SOURCE_CONFIG', 'DSH_SOURCE_DISTRIBUTION', 'DSH_DEV_EPHEMERAL',
-    'PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN', 'pnpm_config_verify_deps_before_run', 'TARBALL_SMOKE_SKIP_INSTALL']) {
-    assert.equal(npmCommand[name], undefined, name)
-  }
+  const sourceCommand = bootstrapTest.commandEnvironment({ baseEnvironment: { pnpm_config_verify_deps_before_run: 'warn' } })
+  assert.equal(sourceCommand.DSH_DEV_MODE, 'source')
+  assert.equal(sourceCommand.PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN, 'false')
+  assert.equal(sourceCommand.pnpm_config_verify_deps_before_run, 'false')
 
+  const root = fixture(life)
   const npmShell = shellTest.npmEnvironment(inheritedSource, root)
   assert.equal(npmShell.DSH_DEV_ROOT, root)
   assert.equal(npmShell.DSH_DEV_MODE, 'npm')
@@ -420,19 +401,26 @@ test('source config validation rejects a foreign repository', (t) => {
   assert.throws(() => loadSourceConfig(path), /repository/u)
 })
 
-test('doctor is read-only and reports an unmaterialized npm worktree', async (t) => {
+test('doctor is read-only, Source Mode only, and reports an unmaterialized source worktree', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixture(life)
+  const npmRoot = fixture(life)
+  await assert.rejects(
+    () => diagnoseDevelopmentEnvironment({ root: npmRoot, mode: 'npm', environment: { XDG_CACHE_HOME: join(npmRoot, 'cache') } }),
+    /supports Source Mode only/u,
+  )
+  const root = fixture(life, { source: true })
+  const config = join(root, 'test-compat-dsh-source.json')
   const packageBefore = readFileSync(join(root, 'package.json'), 'utf8')
   const lockBefore = readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8')
   const { context, details } = await diagnoseDevelopmentEnvironment({
     root,
-    mode: 'npm',
+    mode: 'source',
+    config,
     environment: { XDG_CACHE_HOME: join(root, 'cache') },
   })
-  assert.equal(context.mode, 'npm')
+  assert.equal(context.mode, 'source')
   assert.notEqual(details.status, 'READY')
-  assert.match(details.diagnostics.map(item => item.message).join('\n'), /node_modules|state/u)
+  assert.match(details.diagnostics.map(item => item.message).join('\n'), /distribution helper|state/u)
   assert.equal(readFileSync(join(root, 'package.json'), 'utf8'), packageBefore)
   assert.equal(readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8'), lockBefore)
   assert.equal(details.diagnostics.some(item => item.message.includes(DEV_STATE_FILE)), true)
@@ -440,16 +428,10 @@ test('doctor is read-only and reports an unmaterialized npm worktree', async (t)
 
 test('doctor rejects a partial local state instead of treating it as ready', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixture(life)
-  const packageRoot = join(root, 'node_modules', '@deepseek-ai')
-  mkdirSync(packageRoot, { recursive: true })
-  for (const name of ['dsh-agent', 'dsh-tools']) {
-    const directory = join(packageRoot, name)
-    mkdirSync(directory, { recursive: true })
-    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${name}`, version: VERSION }))
-  }
-  writeFileSync(join(root, DEV_STATE_FILE), JSON.stringify({ schemaVersion: 1, mode: 'npm' }))
-  const { details } = await diagnoseDevelopmentEnvironment({ root, mode: 'npm' })
+  const root = fixture(life, { source: true })
+  const config = join(root, 'test-compat-dsh-source.json')
+  writeFileSync(join(root, DEV_STATE_FILE), JSON.stringify({ schemaVersion: 1, mode: 'source' }))
+  const { details } = await diagnoseDevelopmentEnvironment({ root, mode: 'source', config })
   assert.equal(details.status, 'BROKEN')
   assert.match(details.diagnostics.map(item => item.message).join('\n'), /missing required fields/u)
 })
@@ -458,7 +440,7 @@ test('source environment is a warning independent from materialization status', 
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixture(life, { source: true })
   const context = resolveDshDevContext({ root, config: join(root, 'test-compat-dsh-source.json'), environment: {} })
-  const environment = doctorTest.sourceEnvironmentStatus(context, {})
+  const environment = doctorTest.sourceEnvironmentStatus({})
   assert.equal(environment.ok, false)
   assert.match(environment.message, /not loaded/u)
   assert.equal(doctorTest.bestStatus([]), 'READY')
@@ -543,32 +525,6 @@ test('doctor checks the reachable source package set, not every packed package',
   assert.deepEqual(calls, ['required'])
   assert.equal(result.count, 1)
   assert.equal(result.problems.length, 0)
-})
-
-test('installed npm DSH versions must satisfy declared ranges', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixture(life)
-  // Isolated environment: a CI source-mode job exports DSH_MODE=source, which
-  // must never leak into this npm-mode fixture's context resolution.
-  const context = resolveDshDevContext({ root, environment: {} })
-  for (const name of ['dsh-agent', 'dsh-tools']) fakeNpmPackage(root, `@deepseek-ai/${name}`, '9.9.9')
-  const result = inspectNpmResolution(context)
-  assert.equal(result.problems.length, 2)
-  assert.ok(result.problems.every(item => item.status === 'STALE' && /does not satisfy/u.test(item.message)))
-})
-
-test('npm resolution rejects a package symlink outside pnpm virtual store', (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixture(life)
-  const packageRoot = join(root, 'node_modules', '@deepseek-ai')
-  const outside = join(root, 'outside', 'dsh-agent')
-  mkdirSync(outside, { recursive: true })
-  writeFileSync(join(outside, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-agent', version: VERSION }))
-  mkdirSync(packageRoot, { recursive: true })
-  symlinkSync(outside, join(packageRoot, 'dsh-agent'), 'dir')
-  fakeNpmPackage(root, '@deepseek-ai/dsh-tools', VERSION)
-  const result = inspectNpmResolution(resolveDshDevContext({ root, environment: {} }))
-  assert.ok(result.problems.some(item => /pnpm virtual-store/u.test(item.message)))
 })
 
 test('source resolution rejects a fake path that only spoofs the tarball basename', (t) => {
@@ -954,47 +910,4 @@ test('shared source-pack cache rejects a dirty or non-reproducible manifest', (t
   const cached = bootstrapTest.tryCachedDistribution(helper, context, context.sourcePack, { requireReproducible: true })
   assert.equal(cached.distribution, undefined)
   assert.match(cached.error.message, /clean and reproducible/u)
-})
-
-test('npm bootstrap repairs a missing package despite matching state hashes', async (t) => {
-  const life = testLifecycle({ after: t.onTestFinished })
-  const root = fixture(life)
-  fakeNpmPackage(root, '@deepseek-ai/dsh-agent', VERSION)
-  const pnpmScript = join(root, 'fake-pnpm.mjs')
-  writeFileSync(pnpmScript, `#!/usr/bin/env node
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-if (process.argv.includes('--version')) {
-  console.log('11.7.0')
-} else if (process.argv.includes('install')) {
-  const directory = join(process.cwd(), 'node_modules', '.pnpm', '@deepseek-ai+dsh-tools@0.1.2-alpha.1', 'node_modules', '@deepseek-ai', 'dsh-tools')
-  mkdirSync(directory, { recursive: true })
-  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-tools', version: '0.1.2-alpha.1' }))
-  const link = join(process.cwd(), 'node_modules', '@deepseek-ai', 'dsh-tools')
-  mkdirSync(dirname(link), { recursive: true })
-  symlinkSync(directory, link, 'dir')
-} else {
-  process.exitCode = 1
-}
-`)
-  chmodSync(pnpmScript, 0o755)
-  const state = {
-    schemaVersion: 1,
-    mode: 'npm',
-    node: String(process.versions.node.split('.')[0]),
-    pnpm: '11.7.0',
-    root,
-    packageJsonHash: hashFile(join(root, 'package.json')),
-    lockfileHash: hashFile(join(root, 'pnpm-lock.yaml')),
-  }
-  writeFileSync(join(root, DEV_STATE_FILE), `${JSON.stringify(state)}\n`)
-  const previous = process.env.PNPM_EXECUTABLE
-  process.env.PNPM_EXECUTABLE = pnpmScript
-  try {
-    await bootstrapDevelopmentEnvironment({ root, mode: 'npm' })
-  } finally {
-    if (previous === undefined) delete process.env.PNPM_EXECUTABLE
-    else process.env.PNPM_EXECUTABLE = previous
-  }
-  assert.equal(existsSync(join(root, 'node_modules', '@deepseek-ai', 'dsh-tools', 'package.json')), true)
 })
