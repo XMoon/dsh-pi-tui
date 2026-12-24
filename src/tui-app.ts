@@ -247,7 +247,7 @@ import type { RecommendationDetails } from '@deepseek-ai/dsh-plugin-recommendati
 import { sanitizedPhysicalLine } from './tui/presentation/lines.ts'
 import { sanitizeDisplayLog, sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
 import { isDisplayPresetAvailable, isFocusDisplayPreset } from './domain/display/preset.ts'
-import type { AccessStatus, ActivityStatus, CompositionStatus, RunPhase, StatusPatch, UsageStatus, WorkspaceStatus } from './domain/status/types.ts'
+import type { AccessStatus, ActivityStatus, CompositionStatus, RunPhase, StatusPatch, StatusSnapshot, UsageStatus, WorkspaceStatus } from './domain/status/types.ts'
 import { deriveActivityStatus } from './domain/status/derive-activity.ts'
 import { initialStatusSnapshot } from './domain/status/snapshot.ts'
 import { StatusStore as StatusStoreImpl } from './domain/status/store.ts'
@@ -19857,7 +19857,7 @@ export class TuiApp {
     // update, or an observer reads `view=child` beside the parent's todo
     // count — and a visible todo panel/extension count would keep rendering
     // the previous subject until an unrelated event.
-    this.projectStatus({ ...patch, activity: this.activityStatus() })
+    this.projectStatus({ ...patch, activity: this.activityStatus(nextSubject ?? previousSubject) })
     // The working row reads the COMMITTED view subject
     // (`statusStore.snapshot().view.subject`), so it must re-derive here, in
     // the SAME logical transaction that published the new subject — before the
@@ -26965,8 +26965,9 @@ export class TuiApp {
    * precedence lives in the pure derive — the app never re-derives it in the
    * footer). Its `todoCount` is the DISPLAY SUBJECT's list length, so the
    * display-subject commit carries it in the SAME store patch (M3-5 PR1). */
-  private activityStatus(): ActivityStatus {
-    const subject = this.statusStore.snapshot().view.subject
+  private activityStatus(
+    subject: StatusSnapshot['view']['subject'] = this.statusStore.snapshot().view.subject,
+  ): ActivityStatus {
     if (subject.kind === 'side') {
       const compacting = subject.compacting === true
       const applyingCompaction = subject.applyingCompaction === true
@@ -27009,7 +27010,9 @@ export class TuiApp {
         // thing on screen (a Questions-only session has no TaskBrowserRuntime
         // commit at all), so it is published unconditionally.
         questionAttentionCount: this.questionAttentionCount,
-        ...(subject.kind === 'main' ? { scheduledTaskCount: this.scheduledTaskCount } : {}),
+        ...(subject.kind === 'main' && this.scheduledTaskCount > 0
+          ? { scheduledTaskCount: this.scheduledTaskCount }
+          : {}),
         todoCount: this.displayTodos().length,
       },
     )
