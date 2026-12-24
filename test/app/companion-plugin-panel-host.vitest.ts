@@ -2251,64 +2251,150 @@ test('reopening while an old channel close is pending waits for settlement inste
   }
 })
 
-test('a late old close never evicts or closes a newer channel that took over the same target key', async () => {
-  const closeGate = deferred<Awaited<ReturnType<RemoteCompanionPanelCapability['closeChannel']>>>()
-  let closeCalls = 0
-  const fake = createFakePanelCapability({
-    closeChannel: async () => {
-      closeCalls += 1
-      if (closeCalls === 1) return await closeGate.promise
-      return { ok: true, value: { ok: true } }
-    },
-  })
-  const evicted: string[] = []
-  const closedPanes: string[] = []
-  const routerOpenGate = deferred<void>()
-  let routerOpenCalls = 0
-  const baseRouter = createPaneRouter({ evicted, closedPanes })
-  const router: CompanionOpenRouter = {
-    ...baseRouter,
-    open: async (spec, openOptions) => {
-      routerOpenCalls += 1
-      const call = routerOpenCalls
-      if (call === 2) await routerOpenGate.promise
-      return await baseRouter.open(spec, openOptions)
+
+function createGatedPaneController() {
+  let doc = {
+    theme: 'dark', iconStyle: 'symbols', footer: 'default', fullscreen: 'off',
+    busyEnter: 'queue', localShellSandbox: 'bypass', homeEndKeys: 'input',
+    displayPreset: 'regular', progressUpdates: 'milestones', gitAttribution: 'off',
+    responseStyle: 'default', notificationMode: 'unfocused', notificationMethod: 'auto',
+    terminalProgress: 'auto', wheelScrollLines: '1', companionOpenMode: 'split',
+    companionHost: 'wezterm', companionMinColumns: '120', companionSplitPercent: '45',
+    companionDisabledPanels: '',
+  } as TuiSettingsDoc
+  const probeResult: PaneHostProbeResult = {
+    host: 'wezterm',
+    tier: 'terminal',
+    anchorPaneId: 'anchor',
+    capabilities: {
+      supportsSizePercent: true,
+      supportsSplitFromAnchor: true,
+      supportsInPlaceReplace: false,
+      supportsNoFocus: true,
     },
   }
-  const { host } = createOverlayHarness({
-    router,
-    companionPanel: { capability: fake.capability, diag: createDiagRecorder().diag },
+  const splitRequests: Array<{ readonly anchorPaneId: string }> = []
+  const handles: Array<{ readonly host: 'wezterm'; readonly paneId: string }> = []
+  const focused: Array<{ readonly paneId: string }> = []
+  const closed: Array<{ readonly paneId: string }> = []
+  const isAliveCalls: Array<{ readonly paneId: string }> = []
+  const aliveGate = deferred<boolean>()
+  let aliveGateUsed = false
+  let nextHandle = 1
+  const adapter: PaneHostAdapter = {
+    id: 'wezterm',
+    tier: 'terminal',
+    matchesEnvironment: () => true,
+    probe: async () => probeResult,
+    split: async (request) => {
+      splitRequests.push({ anchorPaneId: request.anchorPaneId })
+      const handle = { host: 'wezterm' as const, paneId: `pane-${nextHandle++}` }
+      handles.push(handle)
+      return handle
+    },
+    isAlive: async (handle) => {
+      isAliveCalls.push({ paneId: handle.paneId })
+      if (!aliveGateUsed) {
+        aliveGateUsed = true
+        return await aliveGate.promise
+      }
+      return true
+    },
+    focus: async (handle) => { focused.push({ paneId: handle.paneId }) },
+    close: async (handle) => { closed.push({ paneId: handle.paneId }) },
+  }
+  const diag: Diag = {
+    debug: noop, info: noop, warn: noop, error: noop, dispose: noop,
+  }
+  const controller = createCompanionPaneController({
+    adapters: [adapter],
+    env: {},
+    columns: () => 140,
+    tuiSettings: { get: () => doc, replace: (next) => { doc = next } },
+    buildArgv: () => ['companion', '--run'],
+    diag,
   })
-  const registry = new CompanionPanelRegistry()
-  let firstCtx: AdvancedCompanionPanelContext | undefined
-  let disposed = 0
-  const record = registerRecord(registry, (ctx) => {
-    if (firstCtx === undefined) firstCtx = ctx
-    return {
-      initialView: textView('ownership fence'),
-      dispose: () => { disposed += 1 },
-    }
-  })
-  await host.openPanel(requestFor(record))
-  fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
-  await flushUntil(() => fake.calls.publishFrame.length === 1)
+  return { controller, splitRequests, handles, focused, closed, isAliveCalls, aliveGate }
+}
 
-  const reopening = host.openPanel(requestFor(record))
-  await flushUntil(() => routerOpenCalls === 2)
-  firstCtx!.close()
-  await flushUntil(() => fake.calls.closeChannel.length === 1)
-  routerOpenGate.resolve()
-  await flushUntil(() => fake.calls.watchEvents.length === 2)
-  fake.streams[1]!.push({ kind: 'attached', width: 80, height: 22 })
-  await flushUntil(() => fake.calls.publishFrame.length === 2)
-  closeGate.resolve({ ok: false, error: new Error('old close failed') })
-  await flushUntil(() => fake.streams[0]!.isDisposed())
-  assert.equal(await reopening !== undefined, true)
-  assert.deepEqual(evicted, [], 'the late old close must not evict the newer tracked pane')
-  assert.deepEqual(closedPanes, [], 'the late old failure must not close the newer pane')
-  assert.equal(fake.streams[1]!.isDisposed(), false)
-  assert.equal(disposed, 1)
-  host.dispose()
-  await flushUntil(() => fake.calls.closeChannel.length === 2)
-  assert.equal(disposed, 2)
+test('a reopen started before close never focuses the retired pane and splits only after the old close settles', async () => {
+  for (const outcome of ['success', 'failure'] as const) {
+    const pane = createGatedPaneController()
+    await pane.controller.warmProbe('wezterm')
+    const closeGate = deferred<Awaited<ReturnType<RemoteCompanionPanelCapability['closeChannel']>>>()
+    let closeCalls = 0
+    const fake = createFakePanelCapability({
+      closeChannel: async () => {
+        closeCalls += 1
+        if (closeCalls === 1) return await closeGate.promise
+        return { ok: true, value: { ok: true } }
+      },
+    })
+    const diag = createDiagRecorder()
+    const { host } = createOverlayHarness({
+      router: pane.controller,
+      companionPanel: { capability: fake.capability, diag: diag.diag },
+    })
+    const registry = new CompanionPanelRegistry()
+    let disposed = 0
+    let firstCtx: AdvancedCompanionPanelContext | undefined
+    const record = registerRecord(registry, (ctx) => {
+      if (firstCtx === undefined) firstCtx = ctx
+      return {
+        initialView: textView(`reopen-first ${outcome}`),
+        dispose: () => { disposed += 1 },
+      }
+    }, { id: `reopen-first-${outcome}` })
+    assert.deepEqual(await host.openPanel(requestFor(record)), {
+      kind: 'opened-pane',
+      host: 'wezterm',
+      paneId: 'pane-1',
+    })
+    fake.streams[0]!.push({ kind: 'attached', width: 80, height: 22 })
+    await flushUntil(() => fake.calls.publishFrame.length === 1)
+
+    const reopening = host.openPanel(requestFor(record))
+    let reopeningSettled = false
+    reopening.then(() => { reopeningSettled = true })
+    await flushUntil(() => pane.isAliveCalls.length === 1)
+    assert.deepEqual(pane.isAliveCalls, [{ paneId: 'pane-1' }])
+    assert.equal(reopeningSettled, false)
+
+    firstCtx!.close()
+    await flushUntil(() => fake.calls.closeChannel.length === 1)
+    assert.equal(fake.calls.closeChannel[0]?.reason, 'closed-by-plugin')
+    pane.aliveGate.resolve(true)
+    for (let index = 0; index < 20; index += 1) await Promise.resolve()
+    assert.deepEqual(pane.focused, [], `${outcome}: old pane is not focused after it is retired at close start`)
+    assert.equal(pane.splitRequests.length, 1, `${outcome}: no new split while the old close is pending`)
+    assert.equal(reopeningSettled, false)
+
+    if (outcome === 'success') {
+      closeGate.resolve({ ok: true, value: { ok: true } })
+    } else {
+      closeGate.resolve({ ok: false, error: new Error('old close failed') })
+    }
+    assert.deepEqual(await reopening, {
+      kind: 'opened-pane',
+      host: 'wezterm',
+      paneId: 'pane-2',
+    })
+    assert.deepEqual(pane.splitRequests.map(request => request.anchorPaneId), ['anchor', 'anchor'])
+    assert.deepEqual(pane.handles.map(handle => handle.paneId), ['pane-1', 'pane-2'])
+    assert.equal(disposed, 1)
+    assert.deepEqual(pane.focused, [], `${outcome}: neither the dying pane nor the replacement is spuriously focused`)
+    if (outcome === 'success') {
+      assert.deepEqual(pane.closed, [], 'a successful old close retires tracking only; the companion exits itself')
+    } else {
+      assert.deepEqual(pane.closed, [{ paneId: 'pane-1' }], 'a failed old close closes only the retired old OS pane')
+    }
+    fake.streams[1]!.push({ kind: 'attached', width: 80, height: 22 })
+    await flushUntil(() => fake.calls.publishFrame.length === 2)
+    assert.equal(fake.streams[1]!.isDisposed(), false)
+    host.dispose()
+    await flushUntil(() => fake.calls.closeChannel.length === 2)
+    assert.deepEqual(pane.closed, outcome === 'success' ? [] : [{ paneId: 'pane-1' }],
+      'tearing down the newer channel never closes the wrong pane')
+    pane.controller.dispose()
+  }
 })

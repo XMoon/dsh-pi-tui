@@ -18,6 +18,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { cancellationError, isCancellation, runDetached } from '../../runtime/process/tasks.ts'
 import type {
+  CompanionPaneRetirement,
   CompanionOpenResult,
   CompanionOpenRouter,
   CompanionSlotClass,
@@ -48,6 +49,7 @@ export interface CompanionPaneController extends CompanionOpenRouter {
   subscribeProbeChange(listener: () => void): () => void
   evict(targetKey: string): void
   closePane(targetKey: string): Promise<void>
+  retirePane(targetKey: string): CompanionPaneRetirement | undefined
   warmProbe(hostOverride?: CompanionHostSetting): Promise<ResolvedPaneHost | undefined>
   dispose(): void
 }
@@ -158,6 +160,33 @@ export function createCompanionPaneController(
         host: entry.handle.host,
         error: safeErrorMessage(error),
       })
+    }
+  }
+
+  const retirePane = (targetKey: string): CompanionPaneRetirement | undefined => {
+    const entry = entries.get(targetKey)
+    if (entry === undefined) return undefined
+    entries.delete(targetKey)
+    let closePromise: Promise<void> | undefined
+    return {
+      close: async () => {
+        if (closePromise !== undefined) return await closePromise
+        closePromise = (async () => {
+          if (disposed) return
+          const adapter = adapters.find(item => item.id === entry.handle.host)
+          if (adapter === undefined) return
+          try {
+            await adapter.close(entry.handle)
+          } catch (error) {
+            diag.warn('companion pane close failed', {
+              targetKey,
+              host: entry.handle.host,
+              error: safeErrorMessage(error),
+            })
+          }
+        })()
+        return await closePromise
+      },
     }
   }
 
@@ -348,18 +377,23 @@ export function createCompanionPaneController(
           if (existing !== undefined) {
             const alive = await adapter.isAlive(existing.handle, operationSignal)
             checkCancelled()
-            if (alive) {
-              await adapter.focus(existing.handle, operationSignal)
-              checkCancelled()
-              return {
-                result: {
-                  kind: 'focused-existing',
-                  host: existing.handle.host,
-                  paneId: existing.handle.paneId,
-                },
+            if (entries.get(spec.targetKey) === existing) {
+              if (alive) {
+                await adapter.focus(existing.handle, operationSignal)
+                checkCancelled()
+                if (entries.get(spec.targetKey) === existing) {
+                  return {
+                    result: {
+                      kind: 'focused-existing',
+                      host: existing.handle.host,
+                      paneId: existing.handle.paneId,
+                    },
+                  }
+                }
+              } else {
+                entries.delete(spec.targetKey)
               }
             }
-            entries.delete(spec.targetKey)
           }
 
           const snapshot = [...entries.entries()]
@@ -546,5 +580,5 @@ export function createCompanionPaneController(
     probeListeners.clear()
   }
 
-  return { canSplitRight, open, warmProbe, probeStatus, subscribeProbeChange, evict, closePane, dispose }
+  return { canSplitRight, open, warmProbe, probeStatus, subscribeProbeChange, evict, closePane, retirePane, dispose }
 }

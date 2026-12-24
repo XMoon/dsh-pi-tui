@@ -39,6 +39,7 @@ import {
 import type {
   CompanionOpenResult,
   CompanionOpenRouter,
+  CompanionPaneRetirement,
   CompanionTargetSpec,
   PreparedCompanionSplit,
 } from './open-router.ts'
@@ -167,6 +168,12 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
       ? undefined
       : async (signal: AbortSignal): Promise<PreparedCompanionSplit | undefined> => {
           if (disposed || entry.abort.signal.aborted || signal.aborted) return undefined
+          for (;;) {
+            const pendingClose = pendingChannelCloses.get(targetKey)
+            if (pendingClose === undefined) break
+            await pendingClose
+            if (disposed || entry.abort.signal.aborted || signal.aborted) return undefined
+          }
           const capability = companionPanel.capability
           const diag = companionPanel.diag
           const panelId = record.descriptor.panelId
@@ -249,6 +256,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
           let attachTimer: ReturnType<typeof setTimeout> | undefined
           let publishChain: Promise<void> = Promise.resolve()
           let closePromise: Promise<void> | undefined
+          let retiredPane: CompanionPaneRetirement | undefined
           let deferInstanceDispose = false
           let pendingDeferredDispose = false
 
@@ -301,6 +309,7 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
             const tracked = new Promise<void>(resolve => { resolveClose = resolve })
             closePromise = tracked
             pendingChannelCloses.set(targetKey, tracked)
+            retiredPane = deps.router.retirePane?.(targetKey)
             cleanupLocal()
             const finish = (): void => {
               if (pendingChannelCloses.get(targetKey) === tracked) {
@@ -337,6 +346,19 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
                     error: safeErrorMessage(error),
                   })
                 }
+              }
+              if (retiredPane !== undefined) {
+                if (!ok) {
+                  try {
+                    await retiredPane.close()
+                  } catch (error) {
+                    diag.warn('companion panel retired pane close failed', {
+                      targetKey,
+                      error: safeErrorMessage(error),
+                    })
+                  }
+                }
+                return
               }
               if (activeChannels.has(targetKey)) return
               if (ok) {
@@ -889,17 +911,31 @@ export function createPluginPanelHost(deps: PluginPanelHostDeps): PluginPanelHos
 
     let routerResult: CompanionOpenResult
     try {
-      const pendingClose = pendingChannelCloses.get(targetKey)
-      if (pendingClose !== undefined) {
-        await pendingClose
-        if (disposed || entry.abort.signal.aborted) {
-          return { kind: 'failed', reason: 'disposed' }
+      for (;;) {
+        const pendingClose = pendingChannelCloses.get(targetKey)
+        if (pendingClose !== undefined) {
+          await pendingClose
+          if (disposed || entry.abort.signal.aborted) {
+            return { kind: 'failed', reason: 'disposed' }
+          }
+          continue
         }
+        routerResult = await deps.router.open(spec, {
+          forceFullscreen: options?.forceFullscreen,
+          signal: entry.abort.signal,
+        })
+        if (routerResult.kind === 'focused-existing') {
+          const lateClose = pendingChannelCloses.get(targetKey)
+          if (lateClose !== undefined) {
+            await lateClose
+            if (disposed || entry.abort.signal.aborted) {
+              return { kind: 'failed', reason: 'disposed' }
+            }
+            continue
+          }
+        }
+        break
       }
-      routerResult = await deps.router.open(spec, {
-        forceFullscreen: options?.forceFullscreen,
-        signal: entry.abort.signal,
-      })
     } catch (error) {
       if (isCancellation(error) || fullscreenDisposed || entry.abort.signal.aborted || disposed) {
         return { kind: 'failed', reason: 'disposed' }
