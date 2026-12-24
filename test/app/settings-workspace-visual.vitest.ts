@@ -12158,7 +12158,12 @@ const webUiFlat = (h: Harness): string => webUiPlain(h).replace(/\s+/gu, ' ')
 test('/web opens the Web UI page on the ONE Settings lease, with no overlay and no URL request', async () => {
   const h = setup({ columns: 200, rows: 40, backendKind: 'remote', webStatus: { state: 'enabled' } })
   void h.invoke('web')
-  await h.vt.waitForRender()
+  await waitForFrame(
+    h.view,
+    frame => /Serving\s+Enabled/u.test(frame) && /Open in browser/u.test(frame),
+    () => h.vt.waitForRender(),
+    'the /web page must settle its enabled Host facts',
+  )
   assert.match(h.view(), /Settings · Host · Web UI/u, 'the breadcrumb names the page')
   assert.match(h.view(), /Current Host/u, 'the page owns the settings body')
   assert.match(h.view(), /Open in browser/u)
@@ -12401,7 +12406,12 @@ test('a Host A → B replacement revokes the old actions before any click can re
 test('/web opened while the Client is DISCONNECTED settles Unavailable and recovers on connect', async () => {
   const h = setup({ columns: 120, rows: 40, backendKind: 'remote', webDisconnected: true })
   void h.invoke('web')
-  await h.vt.waitForRender()
+  await waitForFrame(
+    h.view,
+    frame => /Serving\s+Unavailable/u.test(frame),
+    () => h.vt.waitForRender(),
+    'the disconnected /web page must settle Unavailable',
+  )
   const disconnected = webUiPlain(h)
   assert.match(disconnected, /Settings · Host · Web UI/u, 'the page is reachable before the Host connects')
   assert.match(disconnected, /Serving\s+Unavailable/u)
@@ -12411,7 +12421,12 @@ test('/web opened while the Client is DISCONNECTED settles Unavailable and recov
   assert.equal(h.webStatusReads(), 1)
   assert.equal(h.webEnabledWrites().length, 0, 'a disconnected page offers no Host action')
   h.connectWeb()
-  await h.vt.waitForRender()
+  await waitForFrame(
+    h.view,
+    frame => /Serving\s+Enabled/u.test(frame),
+    () => h.vt.waitForRender(),
+    'the reconnected /web page must settle the new Host fact',
+  )
   assert.equal(h.webStatusReads(), 2, 'the reconnection drives ONE authoritative re-read')
   assert.match(webUiPlain(h), /Serving\s+Enabled/u, 'the current Host fact settles the page')
   assert.equal(h.webEnabledWrites().length, 0)
