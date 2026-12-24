@@ -90,15 +90,20 @@ export function openScheduleWorkspace(deps: ScheduleWorkspaceOpenDeps): CommandR
     // The subscription is owned by this open; `controller.dispose()` (from the
     // lease's onClose) clears every listener, so it cannot outlive the screen.
     controller.subscribe(() => openedHandle.update(controller.snapshot()))
+    // The panel is leased and paints its loading state; the first authoritative
+    // read starts only now, inside the same failure-cleanup boundary.
+    controller.open()
   } catch (error) {
     // A refused lease (another workspace owns the terminal, a blocking modal is
-    // open) is a real, displayable refusal: the panel never mounted.
-    controller.dispose()
+    // open) or a failed subscription is a real, displayable refusal: close any
+    // lease that mounted so it cannot leave a permanent loading panel behind.
+    try {
+      handle?.close()
+    } finally {
+      controller.dispose()
+    }
     return { kind: 'error', text: safeErrorMessage(error) }
   }
-  // The panel is leased and paints its loading state; the first authoritative
-  // read starts only now.
-  controller.open()
   return { kind: 'success' }
 }
 

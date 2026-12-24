@@ -14,8 +14,11 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'vitest'
 import { stripTerminalSequences } from '@xmoon76/pi-tui'
 import { TuiApp, type ScheduleWorkspaceBindings } from '../../src/tui-app.ts'
+import { openScheduleWorkspace } from '../../src/app/schedule/runtime.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import type { SchedulePort } from '../../src/runtime/schedule-port.ts'
+import type { SessionReader } from '../../src/runtime/session-reader-port.ts'
 import type {
   ScheduleIntent,
   ScheduleWorkspaceSnapshot,
@@ -92,4 +95,58 @@ test('one Schedule lease owns the root; retired handles cannot affect its replac
   assert.equal(secondCloses, 1)
   replacement.close()
   assert.equal(secondCloses, 1)
+})
+
+test('a synchronous schedule subscription failure closes the mounted lease and allows a later open', async () => {
+  const { vt, app } = startApp()
+  const owned: Promise<void>[] = []
+  let subscriptions = 0
+  let unsubscribes = 0
+  let listener: (() => void) | undefined
+  const port = {
+    catalog: async () => [],
+    deliveryLimits: async () => ({ newSessionIntervalSeconds: 60 }),
+    onChanged: (next: () => void) => {
+      subscriptions += 1
+      if (subscriptions === 1) throw new Error('schedule subscription failed')
+      listener = next
+      return () => {
+        unsubscribes += 1
+        listener = undefined
+      }
+    },
+  } as unknown as SchedulePort
+  const sessionReader = {
+    list: async () => [],
+    projectionBatch: async () => new Map(),
+  } as unknown as SessionReader
+  const open = () => openScheduleWorkspace({
+    port,
+    sessionReader,
+    app: () => app,
+    runOwned: (_label, task) => { owned.push(task()) },
+    captureSessionSwitch: () => async () => ({ kind: 'failed', message: 'unused' }),
+  })
+  try {
+    const failed = open()
+    assert.equal(failed.kind, 'error')
+    assert.match(failed.kind === 'error' ? failed.text : '', /schedule subscription failed/u)
+    await vt.waitForRender()
+    const failedFrame = vt.getViewport().map(stripTerminalSequences).join('\n')
+    assert.doesNotMatch(failedFrame, /Schedule · Tasks|Loading scheduled tasks/u)
+    assert.equal(owned.length, 0, 'the failed open started no Host read')
+
+    assert.deepEqual(open(), { kind: 'success' })
+    await Promise.all(owned)
+    await vt.waitForRender()
+    assert.match(vt.getViewport().map(stripTerminalSequences).join('\n'), /Schedule · Tasks/u)
+    assert.equal(listener === undefined, false, 'the successful open owns one live subscription')
+    vt.sendInput('\x1b')
+    await vt.waitForRender()
+    assert.doesNotMatch(vt.getViewport().map(stripTerminalSequences).join('\n'), /Schedule · Tasks/u)
+    assert.equal(unsubscribes, 1)
+    assert.equal(listener, undefined)
+  } finally {
+    app.dispose()
+  }
 })

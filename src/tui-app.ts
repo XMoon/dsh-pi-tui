@@ -4424,6 +4424,8 @@ export class TuiApp {
    * Subagent is running. It is deliberately NOT part of the active-work count.
    */
   private questionAttentionCount = 0
+  /** Active Schedules bound to the Main Session; independent of tasksActive. */
+  private scheduledTaskCount = 0
   /** Independent Task Center counts; footer consumes this through status. */
   private taskSummary: TaskBrowserSummary = {
     runningAgents: 0,
@@ -27007,6 +27009,7 @@ export class TuiApp {
         // thing on screen (a Questions-only session has no TaskBrowserRuntime
         // commit at all), so it is published unconditionally.
         questionAttentionCount: this.questionAttentionCount,
+        ...(subject.kind === 'main' ? { scheduledTaskCount: this.scheduledTaskCount } : {}),
         todoCount: this.displayTodos().length,
       },
     )
@@ -27443,6 +27446,19 @@ export class TuiApp {
         ? this.taskSummary.runningJobs > 0 || this.taskSummary.runningAgents > 0 || this.taskSummary.failedAttention > 0
         : this.dockTasks.length > 0 || this.dockAgents.length > 0
     }
+    this.projectActivity()
+    this.syncExtensionState()
+    this.renderFooter()
+  }
+
+  /**
+   * Publish the current Main Session's active scheduled-task count. This is
+   * passive footer state and deliberately never sets `tasksActive` / `↓ view`.
+   */
+  setScheduledTaskCount(count: number): void {
+    const next = Math.max(0, Math.floor(count))
+    if (next === this.scheduledTaskCount) return
+    this.scheduledTaskCount = next
     this.projectActivity()
     this.syncExtensionState()
     this.renderFooter()

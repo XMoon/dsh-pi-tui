@@ -105,6 +105,56 @@ test('tasks renders the combined badge with the ↓ hint from the context', () =
   assert.equal(render('tasks', emptyStatusSnapshot()), '')
 })
 
+test('tasks merges scheduled counts without a view hint for schedules alone', () => {
+  const def = registry.get('tasks')!
+  const at = (snapshot: StatusSnapshot, density: 'preferred' | 'compact'): { text: string; tone: string | undefined } => {
+    const segment = def.render(snapshot, REF, density, CONTEXT)
+    return {
+      text: segment === null ? '' : plain(renderSpans(segment.spans)),
+      tone: segment?.spans[0]?.tone,
+    }
+  }
+  const scheduled = snapshotWith(snap => { snap.activity.scheduledTaskCount = 1 })
+  assert.deepEqual(at(scheduled, 'preferred'), { text: '[1 scheduled]', tone: 'primary' })
+  assert.deepEqual(at(scheduled, 'compact'), { text: '[1sch]', tone: 'primary' })
+
+  const mixed = snapshotWith(snap => {
+    snap.activity.childAgentCount = 2
+    snap.activity.childAgentTotalCount = 5
+    snap.activity.scheduledTaskCount = 1
+  })
+  assert.equal(at(mixed, 'preferred').text, '[● 2/5 agents · 1 scheduled · ↓ view]')
+  assert.equal(at(mixed, 'compact').text, '[●2/5a·1sch·↓]')
+
+  const failed = snapshotWith(snap => {
+    snap.activity.taskCount = 1
+    snap.activity.taskTotalCount = 1
+    snap.activity.failedTaskCount = 1
+    snap.activity.scheduledTaskCount = 2
+  })
+  assert.deepEqual(at(failed, 'preferred'), {
+    text: '[! 1 failed · ● 1/1 tracked jobs · 2 scheduled · ↓ view]',
+    tone: 'warning',
+  })
+
+  const hidden = snapshotWith(snap => {
+    snap.view.subject = { kind: 'subagent', id: 'child', mode: 'continuable' }
+    snap.activity.scheduledTaskCount = 1
+  })
+  assert.equal(render('tasks', hidden), '')
+  const side = snapshotWith(snap => {
+    snap.view.subject = {
+      kind: 'side',
+      id: 'side-1',
+      parentSessionId: 'main',
+      activity: 'idle',
+      mainActivity: 'running',
+    }
+    snap.activity.scheduledTaskCount = 1
+  })
+  assert.equal(render('tasks', side), '')
+})
+
 test('cwd shortens to the last two segments; empty → nothing', () => {
   const text = render('cwd', snapshotWith(snap => { snap.workspace.cwd = '/a/b/c/d' }))
   assert.equal(text, 'c/d')

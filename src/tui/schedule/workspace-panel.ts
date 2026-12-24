@@ -1434,9 +1434,12 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
       return content
     }
     if (snapshot.rows.length === 0) {
+      if (snapshot.total === 0 && (snapshot.status === 'loading' || snapshot.status === 'error')) {
+        return content
+      }
       const empty = snapshot.total > 0
         ? 'No tasks match the current filter or search.'
-        : snapshot.status === 'loading' ? 'Loading scheduled tasks…' : 'No scheduled tasks yet.'
+        : 'No scheduled tasks yet.'
       content.push({ segments: [{ plain: empty, paint: color.textDim }] })
       return content
     }
@@ -1565,12 +1568,15 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
   }
 
   private detailBody(entry: ScheduleCatalogEntry | undefined, width: number): readonly BodyLine[] {
-    const out: BodyLine[] = [{ segments: [{ plain: 'Details', paint: color.textStrong }] }]
-    if (this.snapshot.notice !== undefined) out.push(...this.noticeBody(this.snapshot.notice, width))
     if (entry === undefined) {
+      if (this.snapshot.mode !== 'detail') return []
+      const out: BodyLine[] = [{ segments: [{ plain: 'Details', paint: color.textStrong }] }]
+      if (this.snapshot.notice !== undefined) out.push(...this.noticeBody(this.snapshot.notice, width))
       out.push({ segments: [{ plain: 'Loading task…', paint: color.textDim }] })
       return out
     }
+    const out: BodyLine[] = [{ segments: [{ plain: 'Details', paint: color.textStrong }] }]
+    if (this.snapshot.notice !== undefined) out.push(...this.noticeBody(this.snapshot.notice, width))
     const valueWidth = Math.max(1, width - DETAIL_LABEL_WIDTH - 1)
     const fact = (label: string, value: string, paint: (text: string) => string = color.text): void => {
       const wrapped = wrapTextWithAnsi(sanitizedPhysicalLine(value), valueWidth)
