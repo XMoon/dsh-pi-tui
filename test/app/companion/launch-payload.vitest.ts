@@ -179,6 +179,71 @@ test('buildCompanionClientArgv rejects unsupported target kinds and oversized pa
   })), undefined)
 })
 
+test('plugin-panel launch payloads round-trip and build argv without an attach token', () => {
+  const channelId = '0123456789abcdef0123456789abcdef'
+  const pluginPanel: CompanionLaunchPayloadV1 = payload({
+    kind: 'plugin-panel',
+    channelId,
+    panelId: 'ext:acme/release-notes',
+    title: 'Release notes',
+    slotClass: 'readonly-inspector',
+    theme: 'light',
+  })
+  assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(pluginPanel)), pluginPanel)
+  const argv = buildCompanionClientArgv(launch, spec({
+    kind: 'plugin-panel',
+    channelId,
+    panelId: 'ext:acme/release-notes',
+    title: 'Release notes',
+    slotClass: 'interactive',
+    theme: 'dark',
+  }, 'plugin-panel:ext:acme/release-notes:default'))
+  assert.ok(argv !== undefined)
+  assert.deepEqual(decodeCompanionLaunchPayload(argv[4]!).target, {
+    kind: 'plugin-panel',
+    channelId,
+    panelId: 'ext:acme/release-notes',
+    title: 'Release notes',
+    slotClass: 'interactive',
+    theme: 'dark',
+  })
+  const minimal = payload({
+    kind: 'plugin-panel',
+    channelId,
+    panelId: 'ext:acme/release-notes',
+    title: 'Release notes',
+    slotClass: 'readonly-inspector',
+  })
+  assert.deepEqual(decodeCompanionLaunchPayload(encodeCompanionLaunchPayload(minimal)), minimal)
+})
+
+test('plugin-panel launch payloads reject attach tokens, invalid ids and unknown fields', () => {
+  const channelId = '0123456789abcdef0123456789abcdef'
+  const valid = {
+    kind: 'plugin-panel' as const,
+    channelId,
+    panelId: 'ext:acme/release-notes',
+    title: 'Release notes',
+    slotClass: 'readonly-inspector' as const,
+  }
+  const terminal = payload({ kind: 'terminal', sessionId: 's', terminalId: 't' })
+  for (const bad of [
+    { ...valid, attachToken: 'secret' },
+    { ...valid, channelId: channelId.toUpperCase() },
+    { ...valid, channelId: 'short' },
+    { ...valid, channelId: `${channelId}0` },
+    { ...valid, panelId: '' },
+    { ...valid, title: '' },
+    { ...valid, slotClass: 'modal' },
+    { ...valid, theme: 'custom' },
+    { ...valid, extra: true },
+    { kind: 'plugin-panel', channelId, panelId: 'ext:acme/release-notes', title: 'Release notes' },
+  ]) {
+    const encoded = Buffer.from(JSON.stringify({ ...terminal, target: bad }), 'utf8').toString('base64url')
+    assert.throws(() => decodeCompanionLaunchPayload(encoded))
+  }
+})
+
 test('filterCompanionNodeExecArgv strips inspector/profiler flags with both equals and separate values', () => {
   assert.deepEqual(
     filterCompanionNodeExecArgv([

@@ -1,0 +1,9 @@
+# Companion panel split E2E fixture: one trusted extension-config row matching
+# the r8-extension-config/a activation metadata shape.
+- insert:
+    - id: pi-tui-extcfg-8bfbe1a8f015838e5d3828a9b2bfc54d
+      name: '@xmoon76/dsh-pi-tui/extension-config'
+      config:
+        data:
+          label: alpha
+          limit: 3

@@ -76,6 +76,7 @@ import {
   type PromptPresenceSessionLike,
 } from './features/prompt-presence.ts'
 import { PiTuiCompanionDraftHostService } from './features/companion-draft.ts'
+import { PiTuiCompanionPanelHostService } from './features/companion-panel.ts'
 import {
   PiTuiSessionAllocationHostService,
   type SessionAllocationControllerLike,
@@ -93,6 +94,7 @@ import { PI_TUI_SESSION_POLICY_NAMESPACE } from '../../runtime/remote/pi-tui-ses
 import { PI_TUI_DEFAULT_MODEL_NAMESPACE } from '../../runtime/remote/pi-tui-default-model-contract.ts'
 import { PI_TUI_PROMPT_PRESENCE_NAMESPACE } from '../../runtime/remote/pi-tui-prompt-presence-contract.ts'
 import { PI_TUI_COMPANION_DRAFT_NAMESPACE } from '../../runtime/remote/pi-tui-companion-draft-contract.ts'
+import { PI_TUI_COMPANION_PANEL_NAMESPACE } from '../../runtime/remote/pi-tui-companion-panel-contract.ts'
 import { PI_TUI_SESSION_ALLOCATION_NAMESPACE } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-history-search-contract.ts'
 import {
@@ -349,6 +351,14 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(companionDraftFiber)
     await companionDraftFiber
+    // The Owner-only, non-persistent companion panel relay: in-memory
+    // channels and bounded frame/input buffers between the main Client and a
+    // companion panel renderer process.
+    const companionPanelFiber = ctx.inject(PiTuiCompanionPanelHostService.inject, pluginCtx => {
+      new PiTuiCompanionPanelHostService(pluginCtx)
+    })
+    fibers.push(companionPanelFiber)
+    await companionPanelFiber
     // RBS daemon blank allocation: the ONE Host-owned atomic allocation
     // service. It delegates the official `SessionController.create` unchanged
     // and stores only per-process claim facts; the official controller is
@@ -423,6 +433,7 @@ export async function apply(ctx: Context): Promise<void> {
     assertPrivateBinding(ctx, PI_TUI_SESSION_ALLOCATION_NAMESPACE, PI_TUI_SESSION_ALLOCATION_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_HISTORY_SEARCH_NAMESPACE, PI_TUI_HISTORY_SEARCH_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE, PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_COMPANION_PANEL_NAMESPACE, PI_TUI_COMPANION_PANEL_NAMESPACE)
     // M6 PR-C C3: install the SAME per-Agent TUI prompt policy the Direct
     // branch installs, on every Host Agent (and every later one). The sampler
     // reads the presence service's current fold through the SAME canonical

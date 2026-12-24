@@ -9,7 +9,9 @@ import {
   type CompanionTargetSpec,
 } from '../../../src/app/companion/open-router.ts'
 import { createSessionHubTerminalAttach } from '../../../src/app/bootstrap/companion-terminal-host.ts'
+import { companionPanelSurfaceOptions } from '../../../src/app/bootstrap/companion-panel-assembly.ts'
 import { createDiag } from '../../../src/runtime/process/diagnostics.ts'
+import type { RemoteCompanionPanelCapability } from '../../../src/app/application-runtime.ts'
 import type { WebTerminalId } from '@deepseek-ai/dsh-api-terminal-controller/types'
 
 const noop = (): void => {}
@@ -68,6 +70,8 @@ test('bootstrap constructs the companion controller synchronously only from comp
   assert.ok(createAt > guardAt, 'bootstrap constructs the companion controller inside that guard')
   assert.equal(/\bawait\b/u.test(source.slice(guardAt, createAt)), false, 'controller construction is synchronous')
   assert.match(source, /const companionRouter = createGatedCompanionRouter\(\(\) => companionController, \(\) => tspRendererActive\)/u)
+  assert.match(source, /\.\.\.companionPanelSurfaceOptions\(override, companionMode\),/u,
+    'the mounted surface receives the companion panel relay through the main-state-only admission helper')
   assert.equal((source.match(/^\s*companionRouter,$/gmu) ?? []).length, 2,
     'the surface and the locked Side controller receive the gated router')
   const commandAt = source.indexOf('createCommandSurface<ModelSelection, SessionId, Agent>({')
@@ -132,6 +136,16 @@ test('the gated router disables split and delegates fullscreen when TSP owns the
   const split = await router.open(spec)
   assert.equal(split.kind, 'opened-pane')
   assert.equal(controllerOpens, 1)
+})
+
+test('companionPanelSurfaceOptions admits the relay only to a main-state surface with a mounted capability', () => {
+  const capability = { marker: 'companion-panel-capability' } as unknown as RemoteCompanionPanelCapability
+  assert.deepEqual(companionPanelSurfaceOptions({ companionPanel: capability }, false), {
+    companionPanel: capability,
+  })
+  assert.deepEqual(companionPanelSurfaceOptions({ companionPanel: capability }, true), {})
+  assert.deepEqual(companionPanelSurfaceOptions({}, false), {})
+  assert.deepEqual(companionPanelSurfaceOptions({}, true), {})
 })
 
 test('terminal attach validates the parent at entry and before fullscreen fallback, routing via CompanionOpenRouter', async () => {

@@ -55,6 +55,7 @@ import {
 } from './companion/settings.ts'
 import { runTerminalAttach } from '../tui/terminal/attach-session.ts'
 import { createSessionHubTerminalAttach } from './bootstrap/companion-terminal-host.ts'
+import { companionPanelSurfaceOptions } from './bootstrap/companion-panel-assembly.ts'
 import { buildCompanionClientArgv } from './companion/launch-payload.ts'
 import { createDefaultPaneHostAdapters } from '../client/companion-pane/registry.ts'
 import { createPaneExecFile } from '../client/companion-pane/exec.ts'
@@ -189,6 +190,10 @@ export {
   runCompanionJobHost,
   type CompanionJobHostOptions,
 } from './bootstrap/companion-job-host.ts'
+export {
+  runCompanionPluginPanelHost,
+  type CompanionPluginPanelHostOptions,
+} from './bootstrap/companion-plugin-panel-host.ts'
 
 /** The launcher's bounded exit request; the TUI invokes it after keyboard
  * confirmation. */
@@ -705,6 +710,7 @@ export function applyRunnerWithRuntime(
         ? companionCommittedSessionId?.()
         : ownership.currentSessionId(),
       companionRouter,
+      ...companionPanelSurfaceOptions(override, companionMode),
       currentTheme: () => (app?.currentTheme() === 'light' ? 'light' : 'dark'),
       diag,
       createPluginManagerPanel: createPluginManagerWorkspacePanel,

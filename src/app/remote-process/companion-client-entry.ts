@@ -30,12 +30,14 @@ import {
   disposeStepsWithinDeadline,
 } from '../companion/teardown-deadline.ts'
 import type { RemoteApplicationOverride, RunnerStartupSettlement } from '../application-runtime.ts'
+import type { RemoteCompanionPanelCapability } from '../application-runtime.ts'
 import type { Config } from '../config/schema.ts'
 import {
   loadInstalledCompanionJobModules,
   loadInstalledCompanionTerminalRemote,
 } from '../remote/companion-client-runtime.ts'
 import { startLocalTransport, type LocalClientTransport } from './local-transport.ts'
+import { PI_TUI_COMPANION_PANEL_CLIENT_CONTRIBUTION } from '../../runtime/remote/pi-tui-companion-panel-contract.ts'
 
 export interface CompanionTerminalHostRunOptions {
   readonly port: RemoteTerminalPort
@@ -57,10 +59,21 @@ export interface CompanionJobHostRunOptions {
   readonly signal?: AbortSignal
 }
 
+export interface CompanionPluginPanelHostRunOptions {
+  readonly channelId: string
+  readonly panelId: string
+  readonly title: string
+  readonly slotClass: 'readonly-inspector' | 'interactive'
+  readonly theme?: 'dark' | 'light'
+  readonly capability: RemoteCompanionPanelCapability
+  readonly signal?: AbortSignal
+}
+
 /** The narrow composition-zone host runners lazily loaded by the session. */
 export interface CompanionHostRunners {
   readonly runCompanionTerminalHost: (options: CompanionTerminalHostRunOptions) => Promise<number>
   readonly runCompanionJobHost: (options: CompanionJobHostRunOptions) => Promise<number>
+  readonly runCompanionPluginPanelHost: (options: CompanionPluginPanelHostRunOptions) => Promise<number>
   readonly applyRunnerWithRuntime: (
     ctx: Context,
     config: Config,
@@ -155,6 +168,24 @@ export async function runCompanionClientSession(options: RunCompanionClientSessi
         port: terminalPort,
         sessionId: payload.target.sessionId,
         terminalId: payload.target.terminalId as WebTerminalId,
+        signal: hostAbort.signal,
+      })
+    } else if (payload.target.kind === 'plugin-panel') {
+      disposers.push(await remote.$mount(PI_TUI_COMPANION_PANEL_CLIENT_CONTRIBUTION))
+      const panel = (remote as unknown as {
+        readonly piTuiCompanionPanel?: RemoteCompanionPanelCapability
+      }).piTuiCompanionPanel
+      if (panel === undefined) {
+        throw new Error('companion client: the private companion panel service did not mount')
+      }
+      const { runCompanionPluginPanelHost } = await options.loadBootstrapModule()
+      exitCode = await runCompanionPluginPanelHost({
+        channelId: payload.target.channelId,
+        panelId: payload.target.panelId,
+        title: payload.target.title,
+        slotClass: payload.target.slotClass,
+        ...(payload.target.theme === undefined ? {} : { theme: payload.target.theme }),
+        capability: panel,
         signal: hostAbort.signal,
       })
     } else {

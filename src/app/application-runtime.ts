@@ -127,6 +127,115 @@ export interface RemoteCompanionDraftCapability {
   >
 }
 
+/** The wire vocabulary of one companion-panel close reason. */
+export type RemoteCompanionPanelCloseReason =
+  | 'closed-by-plugin'
+  | 'create-failed'
+  | 'plugin-unloaded'
+  | 'split-rollback'
+  | 'attach-timeout'
+  | 'owner-disconnected'
+  | 'companion-closed'
+
+/** One openChannel request from the main Client. */
+export interface RemoteCompanionPanelOpenRequest {
+  readonly panelId: string
+  readonly title: string
+  readonly slotClass: 'readonly-inspector' | 'interactive'
+  readonly themeTone: 'dark' | 'light'
+}
+
+/** One viewport sent by the companion renderer. */
+export interface RemoteCompanionPanelViewport {
+  readonly width: number
+  readonly height: number
+}
+
+/** One normalized input event on the companion-panel wire. */
+export type RemoteCompanionPanelWireInputEvent =
+  | {
+      readonly kind: 'key'
+      readonly key: {
+        readonly key: string
+        readonly ctrl: boolean
+        readonly alt: boolean
+        readonly shift: boolean
+        readonly super: boolean
+      }
+    }
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'paste'; readonly text: string }
+  | { readonly kind: 'resize'; readonly width: number; readonly height: number }
+
+export type RemoteCompanionPanelOpenResult =
+  | { readonly ok: true; readonly channelId: string }
+  | { readonly ok: false; readonly code: 'channel-limit-exceeded' | 'unauthorized' }
+
+export type RemoteCompanionPanelPublishResult =
+  | { readonly ok: true; readonly accepted: boolean }
+  | { readonly ok: false; readonly code: 'channel-not-found' | 'not-owner' }
+
+export type RemoteCompanionPanelSendInputResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: 'channel-not-found' | 'not-attached-companion' }
+
+/** A raw downlink stream handle; items are validated frame-by-frame. */
+export type RemoteCompanionPanelStream = AsyncIterable<unknown> & {
+  dispose(): void
+}
+
+/**
+ * The structural private `piTuiCompanionPanel` Client capability. The main
+ * Client opens channels, publishes sanitized views and watches companion
+ * input; the companion process attaches, receives raw downlink frames and
+ * sends normalized input. The Host never outlives these channel records.
+ */
+export interface RemoteCompanionPanelCapability {
+  openChannel(
+    spec: RemoteCompanionPanelOpenRequest,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: RemoteCompanionPanelOpenResult }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  publishFrame(
+    channelId: string,
+    seq: number,
+    frame: import('../extension/public-types.ts').ExtensionView,
+    title: string | undefined,
+    themeTone: 'dark' | 'light' | undefined,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: RemoteCompanionPanelPublishResult }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  closeChannel(
+    channelId: string,
+    reason: RemoteCompanionPanelCloseReason,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: { readonly ok: true } }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  attachCompanion(
+    channelId: string,
+    initialViewport: RemoteCompanionPanelViewport,
+    signal?: AbortSignal,
+  ): RemoteCompanionPanelStream
+  sendInput(
+    channelId: string,
+    event: RemoteCompanionPanelWireInputEvent,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: RemoteCompanionPanelSendInputResult }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  watchEvents(
+    channelId: string,
+    signal?: AbortSignal,
+  ): RemoteCompanionPanelStream
+}
+
 /**
  * The one selected application runtime core: the common inputs the bootstrap
  * binds into the session runtime (`owners`/`retirement`/`lifecycle` via
@@ -487,6 +596,8 @@ export interface RemoteApplicationOverride {
   readonly promptPresence?: RemotePromptPresenceCapability
   /** Split-Client only: the mounted private companion draft relay capability. */
   readonly companionDraft?: RemoteCompanionDraftCapability
+  /** Split-Client only: the mounted private companion panel relay capability. */
+  readonly companionPanel?: RemoteCompanionPanelCapability
   /**
    * Split-Client only (M6 UX PR2): the ONE process-local daemon administration
    * capability the real Client entry built from its officially verified Profile

@@ -230,8 +230,10 @@ const result = await ui.companion.openPanel('release-notes', { params: { branch:
   surface returns `surface-unavailable`. Open results report
   `opened-pane`, `focused-existing`, `opened-fullscreen` (with its reason),
   `deduped-in-flight`, or `failed`.
-- `create(ctx, params)` is synchronous. `ctx.mode` is `'fullscreen'` and
-  `ctx.width`/`ctx.height` are the body viewport cells. `ctx.update(view)`
+- `create(ctx, params)` is synchronous. `ctx.mode` is `'companion-pane'` when
+  rendered in a split companion pane and `'fullscreen'` otherwise; it is
+  immutable for the instance's lifetime. `ctx.width`/`ctx.height` are the body
+  viewport cells. `ctx.update(view)`
   and `ctx.setTitle(title)` called inside `create()` are inert;
   `ctx.close()` inside `create()` skips the initial view commit. Invalid
   `ExtensionView` frames are rejected and recorded in the shared extension

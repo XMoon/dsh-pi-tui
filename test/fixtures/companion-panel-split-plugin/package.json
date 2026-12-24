@@ -1,0 +1,21 @@
+{
+  "name": "@xmoon76/dsh-pi-tui-companion-panel-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Companion panel split E2E fixture plugin",
+  "type": "module",
+  "exports": {
+    "./tui": "./tui.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dshPiTui": {
+    "manifestVersion": 1,
+    "entrypoints": {
+      "./tui": "tui-local"
+    }
+  }
+}

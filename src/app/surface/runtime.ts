@@ -118,6 +118,7 @@ import type { ProgramStatus } from '../../domain/terminal-progress/program-statu
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import type { CompactionPhase } from './compaction-presentation.ts'
 import type { SubmissionComposerPort } from '../submission/composer-port.ts'
+import type { RemoteCompanionPanelCapability } from '../application-runtime.ts'
 import {
   PASTE_PENDING_NOTICE,
   type PastedImageIntakePort,
@@ -1105,6 +1106,8 @@ export interface SurfaceRuntimeOptions {
   readonly sessionBrowserAvailable?: () => boolean
   /** Split-Client companion-pane router (absent/default = fullscreen-only). */
   readonly companionRouter?: CompanionOpenRouter
+  /** Split-Client companion-panel relay capability (absent for companions/TSP). */
+  readonly companionPanel?: RemoteCompanionPanelCapability
   /** Current surface theme family used as the companion Job's tone hint. */
   readonly currentTheme?: () => 'dark' | 'light' | undefined
   /**
@@ -1717,6 +1720,8 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
   const extension = createExtensionRuntime({
     mounted: () => mounted(),
     ...(options.companionRouter === undefined ? {} : { companionRouter: options.companionRouter }),
+    ...(options.companionPanel === undefined ? {} : { companionPanel: options.companionPanel }),
+    ...(options.diag === undefined ? {} : { diag: options.diag }),
   })
   // The surface <-> Plugin Manager glue (TS3 §33) owns the ONE controller per
   // surface plus both entries; the controller itself lives in

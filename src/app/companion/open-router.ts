@@ -35,10 +35,24 @@ export type CompanionTargetPayload =
       readonly title?: string
       readonly theme?: 'dark' | 'light'
     }
+  | {
+      readonly kind: 'plugin-panel'
+      readonly channelId: string
+      readonly panelId: string
+      readonly title: string
+      readonly slotClass: CompanionSlotClass
+      readonly theme?: 'dark' | 'light'
+    }
 
 export interface PreparedCompanionSplit {
   readonly payload: CompanionTargetPayload
   readonly rollback: () => Promise<void> | void
+}
+
+/** Exact tracked pane removed from focus eligibility at channel-close start.
+ * Its `close()` closes only that old OS pane when the channel close fails. */
+export interface CompanionPaneRetirement {
+  close(): Promise<void>
 }
 
 export interface CompanionTargetSpec {
@@ -66,6 +80,8 @@ export type CompanionOpenResult =
 export interface CompanionOpenRouter {
   canSplitRight(panelId?: string): boolean
   evict?(targetKey: string): void
+  closePane?(targetKey: string): Promise<void>
+  retirePane?(targetKey: string): CompanionPaneRetirement | undefined
   open(
     spec: CompanionTargetSpec,
     options?: { readonly forceFullscreen?: boolean; readonly signal?: AbortSignal },
@@ -101,6 +117,8 @@ export function createGatedCompanionRouter(
   return {
     canSplitRight: (panelId?: string) => !blocked() && current()?.canSplitRight(panelId) === true,
     evict: (targetKey: string) => { current()?.evict?.(targetKey) },
+    closePane: (targetKey: string) => current()?.closePane?.(targetKey) ?? Promise.resolve(),
+    retirePane: (targetKey: string) => current()?.retirePane?.(targetKey),
     open: (spec, options) => {
       if (blocked()) return fullscreenOnlyCompanionRouter.open(spec, options)
       return (current() ?? fullscreenOnlyCompanionRouter).open(spec, options)

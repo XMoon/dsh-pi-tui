@@ -11,7 +11,7 @@
  */
 
 import { isAbsolute } from 'node:path'
-import type { CompanionTargetSpec } from './open-router.ts'
+import type { CompanionSlotClass, CompanionTargetSpec } from './open-router.ts'
 
 export const COMPANION_LAUNCH_FLAG = '--companion-v1' as const
 export const COMPANION_PAYLOAD_VERSION = 1 as const
@@ -51,6 +51,14 @@ export type CompanionLaunchTarget =
       readonly parentSessionId: string
       readonly sideSessionId: string
       readonly title?: string
+      readonly theme?: 'dark' | 'light'
+    }
+  | {
+      readonly kind: 'plugin-panel'
+      readonly channelId: string
+      readonly panelId: string
+      readonly title: string
+      readonly slotClass: CompanionSlotClass
       readonly theme?: 'dark' | 'light'
     }
 
@@ -203,6 +211,33 @@ function validateTarget(value: unknown): CompanionLaunchTarget {
       ...(theme === undefined ? {} : { theme }),
     }
   }
+  if (value.kind === 'plugin-panel') {
+    assertExactKeys(value, ['kind', 'channelId', 'panelId', 'title', 'slotClass'], ['theme'], 'target')
+    const channelId = requireStringField(value.channelId, 'target.channelId')
+    if (!/^[0-9a-f]{32}$/u.test(channelId)) {
+      throw new Error('companion launch payload: target.channelId must be 32 lowercase hex characters')
+    }
+    const panelId = requireStringField(value.panelId, 'target.panelId')
+    const title = requireStringField(value.title, 'target.title')
+    if (value.slotClass !== 'readonly-inspector' && value.slotClass !== 'interactive') {
+      throw new Error('companion launch payload: target.slotClass must be "readonly-inspector" or "interactive"')
+    }
+    let theme: 'dark' | 'light' | undefined
+    if (Object.hasOwn(value, 'theme')) {
+      if (value.theme !== 'dark' && value.theme !== 'light') {
+        throw new Error('companion launch payload: target.theme must be "dark" or "light"')
+      }
+      theme = value.theme
+    }
+    return {
+      kind: 'plugin-panel',
+      channelId,
+      panelId,
+      title,
+      slotClass: value.slotClass,
+      ...(theme === undefined ? {} : { theme }),
+    }
+  }
   throw new Error(`companion launch payload: unsupported target kind ${JSON.stringify(value.kind)}`)
 }
 
@@ -341,7 +376,13 @@ export function buildCompanionClientArgv(
 ): readonly string[] | undefined {
   const target = spec.payload
   if (target === undefined) return undefined
-  if (target.kind !== 'terminal' && target.kind !== 'job' && target.kind !== 'subagent' && target.kind !== 'side') return undefined
+  if (
+    target.kind !== 'terminal'
+    && target.kind !== 'job'
+    && target.kind !== 'subagent'
+    && target.kind !== 'side'
+    && target.kind !== 'plugin-panel'
+  ) return undefined
   try {
     const launchTarget: CompanionLaunchTarget = target.kind === 'terminal'
       ? { kind: 'terminal', sessionId: target.sessionId, terminalId: target.terminalId }
@@ -350,6 +391,14 @@ export function buildCompanionClientArgv(
           parentSessionId: target.parentSessionId,
           sideSessionId: target.sideSessionId,
           ...(target.title === undefined || target.title === '' ? {} : { title: target.title }),
+          ...(target.theme === undefined ? {} : { theme: target.theme }),
+        }
+      : target.kind === 'plugin-panel' ? {
+          kind: 'plugin-panel',
+          channelId: target.channelId,
+          panelId: target.panelId,
+          title: target.title,
+          slotClass: target.slotClass,
           ...(target.theme === undefined ? {} : { theme: target.theme }),
         }
       : target.kind === 'job' ? {

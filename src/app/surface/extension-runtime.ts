@@ -27,11 +27,13 @@ import type { PiTuiExtensionService } from '../../extensions.ts'
 import { SurfaceHost } from '../../extension/internal/surface-host.ts'
 import type { CompanionPanelHostSeam, CompanionPanelRegistry } from '../../extension/internal/companion-panel-registry.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
+import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { KeybindingRegistry } from '../../extension/internal/keybinding-registry.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { TuiApp, TuiAppOptions } from '../../tui-app.ts'
 import { createPluginPanelHost } from '../companion/plugin-panel-host.ts'
 import { fullscreenOnlyCompanionRouter, type CompanionOpenRouter } from '../companion/open-router.ts'
+import type { RemoteCompanionPanelCapability } from '../application-runtime.ts'
 
 /** One non-optional capability borrowed from the TuiApp option contract. */
 export type OptionCapability<Key extends keyof TuiAppOptions> = NonNullable<TuiAppOptions[Key]>
@@ -99,6 +101,10 @@ export interface ExtensionRuntimeOptions {
   readonly mounted: () => TuiApp
   /** Optional companion router; defaults to fullscreen-only. */
   readonly companionRouter?: CompanionOpenRouter
+  /** Optional private companion-panel relay capability. */
+  readonly companionPanel?: RemoteCompanionPanelCapability
+  /** Optional diagnostics channel paired with the companion-panel relay. */
+  readonly diag?: Diag
 }
 
 /** The surface extension-attachment owner `createSurfaceRuntime()` consumes. */
@@ -221,6 +227,15 @@ export function createExtensionRuntime(options: ExtensionRuntimeOptions): Extens
         router: options.companionRouter ?? fullscreenOnlyCompanionRouter,
         openFullscreenOverlay: (spec) => live.showCompanionPanelOverlay(spec),
         getThemeTone: () => live.currentTheme() === 'light' ? 'light' : 'dark',
+        ...(options.companionPanel !== undefined && options.diag !== undefined
+          ? {
+              companionPanel: {
+                capability: options.companionPanel,
+                diag: options.diag,
+              },
+            }
+          : {}),
+        onThemeChanged: (listener) => live.onThemeChanged(listener),
         recordError: (ref, error) => service._ledger().recordExternalError(
           ref.slot,
           ref.id,
