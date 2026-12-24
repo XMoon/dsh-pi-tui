@@ -187,6 +187,26 @@ test('B-class compact presentations match the agreed golden strings', () => {
   }
 })
 
+test('tasks compact shortens scheduled counts and keeps schedules-only hint-free', () => {
+  const mixed = snapshotWith(snap => {
+    snap.activity.childAgentCount = 2
+    snap.activity.childAgentTotalCount = 5
+    snap.activity.scheduledTaskCount = 2
+  })
+  const preferred = renderDensity('tasks', mixed, { id: 'tasks' }, 'preferred')
+  const compact = renderDensity('tasks', mixed, { id: 'tasks' }, 'compact')
+  assert.equal(preferred, '[● 2/5 agents · 2 scheduled · ↓ view]')
+  assert.equal(compact, '[●2/5a·2sch·↓]')
+  assert.ok(visibleWidth(compact) < visibleWidth(preferred))
+
+  const scheduledOnly = snapshotWith(snap => { snap.activity.scheduledTaskCount = 2 })
+  const preferredOnly = renderDensity('tasks', scheduledOnly, { id: 'tasks' }, 'preferred')
+  const compactOnly = renderDensity('tasks', scheduledOnly, { id: 'tasks' }, 'compact')
+  assert.equal(preferredOnly, '[2 scheduled]')
+  assert.equal(compactOnly, '[2sch]')
+  assert.ok(visibleWidth(compactOnly) < visibleWidth(preferredOnly))
+})
+
 test('intentional no-op items keep compact == preferred (explicitly documented)', () => {
   const snap = richSnapshot()
   for (const id of INTENTIONALLY_STABLE_DENSITY_ITEMS) {

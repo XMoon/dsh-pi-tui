@@ -164,8 +164,12 @@ async function startHarness(options: {
     readonly childModel: ModelSelectionDto
     readonly parentSelection?: ModelSelectionDto
     readonly directory?: readonly { readonly id: string; readonly name: string }[]
-    readonly select: (request: SubagentSelectModelRequest) => Promise<OperationResult<ModelSelectionDto>> | OperationResult<ModelSelectionDto>
+      readonly select: (request: SubagentSelectModelRequest) => Promise<OperationResult<ModelSelectionDto>> | OperationResult<ModelSelectionDto>
   }
+  /** Schedule-only footer badge routing through the real surface runtime. */
+  readonly scheduledTaskCount?: number
+  readonly openScheduleWorkspace?: () => void
+  readonly openScheduleWorkspaceAvailable?: () => boolean
 } = {}): Promise<Harness> {
   const vt = new VirtualTerminal(100, options.rows ?? 30)
   const restoreTerminal = installVirtualProcessTerminal(vt)
@@ -232,6 +236,10 @@ async function startHarness(options: {
     ...(options.subagentModel !== undefined
       ? { viewerTarget: () => viewerRuntime?.read() }
       : options.viewerTarget === undefined ? {} : { viewerTarget: options.viewerTarget }),
+    ...(options.openScheduleWorkspace === undefined ? {} : { openScheduleWorkspace: options.openScheduleWorkspace }),
+    ...(options.openScheduleWorkspaceAvailable === undefined ? {} : {
+      openScheduleWorkspaceAvailable: options.openScheduleWorkspaceAvailable,
+    }),
   })
   // The real event routing minimum (the mount needs a current session).
   const mainFolder = new TranscriptFolder()
@@ -326,6 +334,7 @@ async function startHarness(options: {
   } as never)
   const app = surface.app
   startedApps.add(app)
+  if (options.scheduledTaskCount !== undefined) surface.setScheduledTaskCount(options.scheduledTaskCount)
   if (options.subagentModel !== undefined) {
     refreshChildStatus = () => {
       const viewed = viewerRuntime?.read()
@@ -1577,6 +1586,68 @@ test('a continuable interactive child footer model click opens the picker; one-s
     click(h.vt, nestedCell.x, nestedCell.row)
     await h.vt.waitForRender()
     assert.equal(h.modelOpens(), 1, 'a readonly-nested viewer model cell is inert')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a schedule-only tasks badge click opens the Schedule workspace instead of the Task Center', async () => {
+  let scheduleOpens = 0
+  const h = await startHarness({
+    jobs: [],
+    scheduledTaskCount: 1,
+    openScheduleWorkspace: () => { scheduleOpens += 1 },
+    openScheduleWorkspaceAvailable: () => true,
+  })
+  try {
+    const badge = cellOf(h.vt, '[1 scheduled]')
+    assert.ok(badge, `the schedule-only tasks badge must be painted:\n${screen(h.vt)}`)
+    assert.equal(h.app.isTasksActive(), false, 'a schedule-only badge does not arm Task Quick')
+    assert.equal(screen(h.vt).includes('↓ view'), false)
+    click(h.vt, badge.x, badge.row)
+    await h.vt.waitForRender()
+    assert.equal(scheduleOpens, 1)
+    assert.equal(h.browserOpens(), 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a mixed workflow tasks badge still opens the Task Center', async () => {
+  let scheduleOpens = 0
+  const h = await startHarness({
+    scheduledTaskCount: 1,
+    openScheduleWorkspace: () => { scheduleOpens += 1 },
+    openScheduleWorkspaceAvailable: () => true,
+  })
+  try {
+    const badge = cellOf(h.vt, '1sch')
+    assert.ok(badge, `the mixed tasks badge must be painted:\n${screen(h.vt)}`)
+    assert.ok(screen(h.vt).includes('1sch·↓'))
+    click(h.vt, badge.x, badge.row)
+    await h.vt.waitForRender()
+    assert.equal(scheduleOpens, 0)
+    assert.equal(h.browserOpens(), 1)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a schedule-only tasks badge click is refused when the Schedule entry is unavailable', async () => {
+  let scheduleOpens = 0
+  const h = await startHarness({
+    jobs: [],
+    scheduledTaskCount: 1,
+    openScheduleWorkspace: () => { scheduleOpens += 1 },
+    openScheduleWorkspaceAvailable: () => false,
+  })
+  try {
+    const badge = cellOf(h.vt, '[1 scheduled]')
+    assert.ok(badge, `the schedule-only tasks badge must be painted:\n${screen(h.vt)}`)
+    click(h.vt, badge.x, badge.row)
+    await h.vt.waitForRender()
+    assert.equal(scheduleOpens, 0)
+    assert.equal(h.browserOpens(), 0)
   } finally {
     h.dispose()
   }

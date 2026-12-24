@@ -40,6 +40,7 @@ export function deriveActivityStatus(
     childAgentTotalCount?: number
     failedTaskCount?: number
     questionAttentionCount?: number
+    scheduledTaskCount?: number
     todoCount: number
   },
 ): ActivityStatus {
@@ -53,6 +54,7 @@ export function deriveActivityStatus(
     ...(counts.childAgentTotalCount === undefined ? {} : { childAgentTotalCount: counts.childAgentTotalCount }),
     ...(counts.failedTaskCount === undefined ? {} : { failedTaskCount: counts.failedTaskCount }),
     ...(counts.questionAttentionCount === undefined ? {} : { questionAttentionCount: counts.questionAttentionCount }),
+    ...(counts.scheduledTaskCount === undefined ? {} : { scheduledTaskCount: counts.scheduledTaskCount }),
     todoCount: counts.todoCount,
   }
 }

@@ -1777,3 +1777,31 @@ test('recommendation pointer selection, second-click use, wheel and action-bar c
   assert.match(afterWheel, /Daily brief/u)
   assert.ok(afterWheel.split('\n').every(line => visibleWidth(line) <= 44))
 })
+
+test('loading and error banners paint once and leave the wide detail pane empty', () => {
+  const cases = [
+    { status: 'loading' as const, message: undefined, banner: 'Loading scheduled tasks…' },
+    { status: 'error' as const, message: 'catalog failed', banner: 'Schedule unavailable' },
+  ]
+  for (const { status, message, banner } of cases) {
+    for (const viewport of [
+      { label: 'narrow', columns: 80, rows: 24 },
+      { label: 'wide', columns: 160, rows: 40 },
+    ]) {
+      const view = harness(workspace({
+        status,
+        ...(message === undefined ? {} : { statusMessage: message }),
+      }), { columns: viewport.columns, rows: viewport.rows })
+      const text = view.plain().join('\n')
+      assert.equal(text.split(banner).length - 1, 1, `${status}/${viewport.label}: banner paints once`)
+      assert.doesNotMatch(text, /Loading task…/u, `${status}/${viewport.label}: no loading task pane`)
+      assert.doesNotMatch(text, /Details/u, `${status}/${viewport.label}: the detail pane stays empty`)
+      assert.doesNotMatch(text, /No scheduled tasks yet\./u, `${status}/${viewport.label}: no empty-catalog copy`)
+    }
+  }
+
+  const detail = harness(workspace({ status: 'loading', mode: 'detail' }), { columns: 80, rows: 24 })
+  const detailText = detail.plain().join('\n')
+  assert.match(detailText, /Details/u)
+  assert.match(detailText, /Loading task…/u, 'a real detail page keeps its loading placeholder')
+})

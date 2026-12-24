@@ -157,12 +157,14 @@ export const tasksItem: FooterItemDefinition = {
     // runtime task summary (a Questions-only session): their presence makes the
     // badge rich even though the work totals are absent.
     const human = snapshot.activity.questionAttentionCount ?? 0
+    const scheduled = snapshot.activity.scheduledTaskCount ?? 0
     const rich = snapshot.activity.taskTotalCount !== undefined
       || snapshot.activity.childAgentTotalCount !== undefined
       || snapshot.activity.failedTaskCount !== undefined
       || human > 0
+      || scheduled > 0
     if (!rich) {
-      if (tasks <= 0 && agents <= 0) return null
+      if (tasks <= 0 && agents <= 0 && scheduled <= 0) return null
       // The old direct-setter contract remains available to non-runtime
       // embedders. Production Task Center snapshots always take the branch
       // below.
@@ -184,8 +186,9 @@ export const tasksItem: FooterItemDefinition = {
     // Parked Questions are human attention, not work: they render as their own
     // `?N` figure and must be able to show the badge (and therefore the ↓ view
     // hint) on their own — a Questions-only session still needs its reopen path.
-    if (tasks <= 0 && agents <= 0 && failed <= 0 && human <= 0) return null
-    const hint = context.taskBrowserAvailable ? ' · ↓ view' : ''
+    if (tasks <= 0 && agents <= 0 && failed <= 0 && human <= 0 && scheduled <= 0) return null
+    const showDownHint = context.taskBrowserAvailable && (tasks > 0 || agents > 0 || failed > 0 || human > 0)
+    const hint = showDownHint ? ' · ↓ view' : ''
     const tone = failed > 0 ? 'warning' : 'primary'
     if (density === 'compact') {
       const parts: string[] = []
@@ -202,7 +205,8 @@ export const tasksItem: FooterItemDefinition = {
         parts.push(`${tasks}/${totalJobs}j`)
       }
       if (human > 0) parts.push(`?${human}`)
-      if (context.taskBrowserAvailable) parts.push('↓')
+      if (scheduled > 0) parts.push(`${scheduled}sch`)
+      if (showDownHint) parts.push('↓')
       return { spans: [{ text: `[${parts.join('·')}]`, tone }] }
     }
     const parts: string[] = []
@@ -220,6 +224,7 @@ export const tasksItem: FooterItemDefinition = {
       parts.push(`● ${tasks}/${totalJobs} tracked jobs`)
     }
     if (human > 0) parts.push(`? ${human} awaiting`)
+    if (scheduled > 0) parts.push(`${scheduled} scheduled`)
     return { spans: [{ text: `[${parts.join(' · ')}${hint}]`, tone }] }
   },
 }

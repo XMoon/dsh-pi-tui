@@ -1122,6 +1122,10 @@ export interface SurfaceRuntimeOptions {
    *  registration fact AND the live mounted Task Center capability) — the
    *  business-entry fact the TSP status segment paints its action from. */
   readonly tasksBrowserUiAvailable?: () => boolean
+  /** Late-bound `/schedule` workspace entry for a schedule-only tasks badge. */
+  readonly openScheduleWorkspace?: () => void
+  /** Whether that `/schedule` workspace entry is currently installed. */
+  readonly openScheduleWorkspaceAvailable?: () => boolean
 }
 
 /**
@@ -1197,6 +1201,8 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    * never inherit the previous owner's retained `done`/`error`.
    */
   setCompletionOwner(identity: string | undefined): void
+  /** Publish the current Main Session's active scheduled-task count. */
+  setScheduledTaskCount(count: number): void
   /**
    * The FINAL-TEARDOWN operation: withdraw the completion-notification owner
    * (a late `agent/status` must never notify into a dying surface) WITHOUT
@@ -1868,6 +1874,9 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
           : {},
         ...isMain && tspActivityFacts.questionAttention !== undefined
           ? { questionAttentionCount: tspActivityFacts.questionAttention }
+          : {},
+        ...isMain && tspActivityFacts.scheduledTaskCount !== undefined
+          ? { scheduledTaskCount: tspActivityFacts.scheduledTaskCount }
           : {},
         todoCount: isMain ? tspActivityFacts.todoCount ?? 0 : childTodoCount ?? 0,
       },
@@ -3495,6 +3504,15 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     resetSearchPresentation({ rebuild: false })
   }
 
+  const isScheduleOnlyTasksBadge = (): boolean => {
+    const activity = status.snapshot().activity
+    return activity.taskCount <= 0
+      && activity.childAgentCount <= 0
+      && (activity.failedTaskCount ?? 0) <= 0
+      && (activity.questionAttentionCount ?? 0) <= 0
+      && (activity.scheduledTaskCount ?? 0) > 0
+  }
+
   const buildOptions = (deps: SurfaceMountDeps, imageLoader: ImageLoader, svgRasterLoader: SvgRasterLoader | undefined): TuiAppOptions => ({
     ...(deps.onTerminalOwnership === undefined ? {} : { onTerminalOwnership: deps.onTerminalOwnership }),
     ...(deps.restoreTerminalTitle === undefined ? {} : { restoreTerminalTitle: deps.restoreTerminalTitle }),
@@ -3597,8 +3615,16 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       const side = options.sideTarget?.()
       return side === undefined || side.current
     },
-    onFooterTasksOpen: () => task.openTasksBrowser('full'),
-    footerTasksAvailable: () => displaySeam().supportsTaskCenter,
+    onFooterTasksOpen: () => {
+      if (isScheduleOnlyTasksBadge()) {
+        options.openScheduleWorkspace?.()
+        return
+      }
+      task.openTasksBrowser('full')
+    },
+    footerTasksAvailable: () => isScheduleOnlyTasksBadge()
+      ? options.openScheduleWorkspace !== undefined && options.openScheduleWorkspaceAvailable?.() === true
+      : displaySeam().supportsTaskCenter,
   })
 
   return {
@@ -3631,6 +3657,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       const reset = interval.reset()
       notification.setCompletionOwner(identity)
       commitMainAgentProgress(reset)
+    },
+    setScheduledTaskCount(count) {
+      if (app !== undefined) app.setScheduledTaskCount(count)
+      else commitActivityFacts({ scheduledTaskCount: Math.max(0, Math.floor(count)) })
     },
     onAgentStatus(agentId, status) {
       notification.onAgentStatus(agentId, status)

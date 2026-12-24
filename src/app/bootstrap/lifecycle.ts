@@ -86,6 +86,8 @@ export interface SurfaceLifecycleDeps {
   /** Release the mounted Remote model-directory observer before presentation
    *  teardown; late reads retain no surface listener. */
   readonly disposeModelDirectory?: () => void
+  /** Release the Main-session Schedule observer before presentation teardown. */
+  readonly disposeSessionScheduleObserver?: () => void
   readonly disposeViewer: () => void
   /** The active side-conversation view's synchronous close (live ingress
    *  disposed before its retained Session reference release). */
@@ -190,6 +192,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     abortLifecycle,
     disposeExitIntent,
     disposeModelDirectory = () => {},
+    disposeSessionScheduleObserver = () => {},
     disposeViewer,
     disposeSideSurface = () => {},
     cleanupBeforeRetirement,
@@ -285,6 +288,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // legacy).
       () => abortLifecycle(),
       () => disposeModelDirectory(),
+      () => disposeSessionScheduleObserver(),
       // M6 UX PR1: the Client-local Exit Choice and any in-flight Stop wait
       // are retired BEFORE the presentation/app resources they would repaint
       // or commit into.

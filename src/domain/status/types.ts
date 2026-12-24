@@ -141,6 +141,8 @@ export interface ActivityStatus {
    * attention figure and never inflates the active/tracked totals.
    */
   readonly questionAttentionCount?: number
+  /** Active Host Schedules bound to the Main Session's existing session id. */
+  readonly scheduledTaskCount?: number
   readonly todoCount: number
 }
 

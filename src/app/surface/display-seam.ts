@@ -93,6 +93,7 @@ export interface DisplayActivityFacts {
   readonly childAgentCount?: number
   readonly childAgentTotalCount?: number
   readonly failedTaskCount?: number
+  readonly scheduledTaskCount?: number
 }
 
 export interface DisplayWelcomeWorkspace {

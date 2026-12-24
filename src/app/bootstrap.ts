@@ -81,6 +81,7 @@ import { type TuiCommandRunner } from '../commands.ts'
 import { acquireDiagnosticScope, abandonDiagnosticScope, diagFromEnv, routeTerminalOutput, type Diag, type DiagRole } from '../runtime/process/diagnostics.ts'
 import { runDetached, runOwned } from '../runtime/process/tasks.ts'
 import { captureScheduleSessionSwitch, openScheduleWorkspace, prefillScheduleComposer } from './schedule/runtime.ts'
+import { createSessionScheduleObserver, type SessionScheduleObserver } from './schedule/session-observer.ts'
 import { observeAutoResumeNotices } from './auto-resume-notice.ts'
 import { createHerdrReporter } from '../client/herdr/reporter.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter, type ProgramResumeReporter } from '../client/program-resume/reporter.ts'
@@ -163,7 +164,7 @@ import {
 } from '../tui/plugin-manager/workspace.ts'
 import { type TuiSettingsDoc } from '../runtime/config-port.ts'
 import { requireCreated, requireOpened, type SessionHandle } from '../runtime/session-lifecycle-port.ts'
-import { parseCommand } from '@deepseek-ai/dsh-commands'
+import { parseCommand, type CommandResult } from '@deepseek-ai/dsh-commands'
 import { createClientCommandRegistry } from './command/client-command-registry.ts'
 import { composeRemoteSessionStats, composeRemoteLastAssistantText } from './remote/session-facts-compose.ts'
 import { consumeRemoteTerminalProgress } from './remote/terminal-progress-source.ts'
@@ -435,6 +436,7 @@ export function applyRunnerWithRuntime(
         // from their own authorities, so the old permission preset can
         // never survive an identity change.
         surface.resetSubjectStatus()
+        surface.setScheduledTaskCount(0)
         // Phase 3B / B3-B: a generation bump has ALREADY moved the authoritative
         // generation here (see `runGenerationBump`), so any History seat captured
         // against the old generation is stale — a same-owner bump included. This
@@ -691,6 +693,8 @@ export function applyRunnerWithRuntime(
   }
   let companionCommittedSessionId: (() => string | undefined) | undefined
   let refreshAutoResumeAfterPluginChange: (() => void) | undefined
+  let openScheduleWorkspaceForFooter: (() => void) | undefined
+  let sessionScheduleObserver: SessionScheduleObserver | undefined
   const surface = createSurfaceRuntime<SessionEvent>({
       tuiVersion: bundleVersion(),
       // SB-3: late-bound Client-root archive fact (assigned right after the
@@ -784,6 +788,8 @@ export function applyRunnerWithRuntime(
         openRegisteredTasksBrowser()
       },
       tasksBrowserUiAvailable: () => tasksBrowserAvailableOwner?.() ?? false,
+      openScheduleWorkspace: () => { openScheduleWorkspaceForFooter?.() },
+      openScheduleWorkspaceAvailable: () => openScheduleWorkspaceForFooter !== undefined,
     })
   if (startupSettlement?.companionLaunch !== undefined) {
     const companionLaunch = startupSettlement.companionLaunch
@@ -2256,6 +2262,7 @@ export function applyRunnerWithRuntime(
       // re-asserts the Host's authoritative display state; a settled snapshot is
       // committed by `Surface.applyRemoteMainProgress` (never notified).
       surface.setCompletionOwner(sessionId)
+      surface.setScheduledTaskCount(sessionScheduleObserver?.countForSession(sessionId) ?? 0)
       /** Start the ONE progress watch pinned to one official generation. */
       const startProgressWatch = (watchedGeneration: unknown): void => {
         remoteProgressHandle?.dispose()
@@ -2559,6 +2566,17 @@ export function applyRunnerWithRuntime(
       beginClientWrite: () => submission.beginClientWrite(),
       diag,
     })
+    const openSchedule = (): CommandResult => openScheduleWorkspace({
+      port: backend.schedule,
+      sessionReader: backend.sessionReader,
+      app: () => surface.app,
+      runOwned: (label, task) => { runOwned(label, task, { diag }) },
+      captureSessionSwitch: captureScheduleSessionSwitch(
+        () => sessionScope.capture(),
+        (sessionId, scope) => sessionRuntime.switchSessionOutcome(sessionId, scope),
+      ),
+      prefillComposer: (prompt) => { prefillScheduleComposer(surface.composer, prompt) },
+    })
     const command: CommandSurface<ModelSelection, Agent> = createCommandSurface<ModelSelection, SessionId, Agent>({
       ctx,
       diag,
@@ -2694,21 +2712,7 @@ export function applyRunnerWithRuntime(
         setTerminalProgressMode: (mode) => surface.setTerminalProgressMode(mode),
         openJobView: (jobId) => surface.openJobView(jobId),
         openTasksBrowser: (viewMode) => surface.openTasksBrowser(viewMode),
-        // S5-PR4: the ONE Schedule workspace entry. The controller is built
-        // from the SELECTED backend's Schedule port and Session reader inside
-        // this composition zone (never from `runner.ctx.schedule`), and every
-        // Host write it performs runs through the app-owned `runOwned` entry.
-        openScheduleWorkspace: () => openScheduleWorkspace({
-          port: backend.schedule,
-          sessionReader: backend.sessionReader,
-          app: () => surface.app,
-          runOwned: (label, task) => { runOwned(label, task, { diag }) },
-          captureSessionSwitch: captureScheduleSessionSwitch(
-            () => sessionScope.capture(),
-            (sessionId, scope) => sessionRuntime.switchSessionOutcome(sessionId, scope),
-          ),
-          prefillComposer: (prompt) => { prefillScheduleComposer(surface.composer, prompt) },
-        }),
+        openScheduleWorkspace: openSchedule,
         // Image UX PR3-B: the LIVE composer of the mounted renderer. Command
         // registration runs AFTER the mount, so this getter (never an eagerly
         // captured value) is what the attachment intake reads.
@@ -3397,6 +3401,7 @@ export function applyRunnerWithRuntime(
       // below; a startup failure before that assignment has nothing to retire.
       disposeExitIntent: () => exitIntentDisposeRef?.(),
       disposeModelDirectory: () => disposeModelDirectory?.(),
+      disposeSessionScheduleObserver: () => sessionScheduleObserver?.dispose(),
       disposeViewer: () => viewerRef?.dispose(),
       disposeSideSurface: () => sideSurfaceRef?.dispose(),
       cleanupBeforeRetirement: () => companionSide !== undefined
@@ -4784,6 +4789,21 @@ export function applyRunnerWithRuntime(
           onResult: () => {},
         })
       })
+      openScheduleWorkspaceForFooter = () => {
+        const result = openSchedule()
+        if (result.kind === 'error') surface.display.notify(result.text, 'error')
+      }
+      const observer = createSessionScheduleObserver({
+        port: backend.schedule,
+        runOwned: (label, task) => { runOwned(label, task, { diag }) },
+        diag,
+        onChange: () => {
+          if (cleanedUp) return
+          surface.setScheduledTaskCount(sessionScheduleObserver?.countForSession(ownership.currentSessionId()) ?? 0)
+        },
+      })
+      sessionScheduleObserver = observer
+      observer.start()
     } else if (companionAccess === 'interactive-direct-child') {
       command.registerCompanionModel()
     } else if (companionAccess === 'side') {

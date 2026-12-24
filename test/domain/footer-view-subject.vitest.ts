@@ -524,3 +524,45 @@ test('a presentation-only child title change refreshes the bar with no store chu
   assert.equal(store.revision(), revision, 'a title removal must not churn the store')
   app.stop()
 })
+
+test('a positive main schedule count stays out of child snapshots and returns with the main subject commit', async () => {
+  const store = new StatusStore(emptyStatusSnapshot())
+  const vt = new VirtualTerminal(120, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { statusStore: store })
+  startedApps.add(app)
+  app.start()
+  const seen: StatusSnapshot[] = []
+  const unsubscribe = store.subscribe(snapshot => { seen.push(snapshot) })
+  app.setScheduledTaskCount(3)
+  assert.equal(store.snapshot().activity.scheduledTaskCount, 3)
+
+  enterChildDisplaySubject(app, {
+    id: 'child-1', label: 'research', mode: 'continuable', activity: 'running',
+    cwd: '/c', turns: 1, steps: 1, title: 'Alpha',
+  })
+  await vt.waitForRender()
+  assert.equal(store.snapshot().view.subject.kind, 'subagent')
+  assert.equal(store.snapshot().activity.scheduledTaskCount, undefined,
+    'the main schedule count must not leak into a child subject snapshot')
+
+  const revision = store.revision()
+  app.commitDisplaySubject({ view: {
+    subject: { kind: 'subagent', id: 'child-1', label: 'research', mode: 'continuable', activity: 'running' },
+  } }, {}, {
+    sessionId: 'child-1', workspaceRoot: '/c', title: 'Beta', todos: [], goal: undefined,
+  })
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('Beta'))
+  assert.equal(store.revision(), revision, 'a positive main schedule count must not churn title-only child updates')
+  assert.equal(store.snapshot().activity.scheduledTaskCount, undefined)
+
+  seen.length = 0
+  exitChildDisplaySubject(app, { model: 'p/m', cwd: '/parent-ws', turns: 2, steps: 3 })
+  await vt.waitForRender()
+  const firstMain = seen.find(snapshot => snapshot.view.subject.kind === 'main')
+  assert.ok(firstMain !== undefined, 'the exit commit publishes a main subject snapshot')
+  assert.equal(firstMain.activity.scheduledTaskCount, 3,
+    'the same main-subject commit restores the scheduled count')
+  assert.equal(store.snapshot().activity.scheduledTaskCount, 3)
+  unsubscribe()
+})
