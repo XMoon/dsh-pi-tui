@@ -6,7 +6,13 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { APP_KEYBINDINGS, NON_CONFIGURABLE_ACTIONS, PROTECTED_HOST_ACTIONS, VIEWER_BLOCKED_PARENT_ACTIONS } from '../../src/tui/keybindings/definitions.ts'
+import {
+  APP_KEYBINDINGS,
+  NON_CONFIGURABLE_ACTIONS,
+  PROTECTED_HOST_ACTIONS,
+  READONLY_VIEWER_ALLOWED_ACTIONS,
+  VIEWER_BLOCKED_PARENT_ACTIONS,
+} from '../../src/tui/keybindings/definitions.ts'
 import { componentKeymap } from '../../src/tui/keybindings/component-keymap.ts'
 import { isValidKeyId } from '../../src/tui/keybindings/config.ts'
 import { scopesOverlap } from '../../src/tui/keybindings/conflicts.ts'
@@ -107,27 +113,39 @@ test('protected host actions are a subset of the definitions', () => {
   assert.ok(PROTECTED_HOST_ACTIONS.has('app.input.submit'))
 })
 
-test('viewer-blocked parent actions are all defined and configurable', () => {
+test('viewer-blocked parent actions keep only the true parent-owned actions', () => {
   for (const action of VIEWER_BLOCKED_PARENT_ACTIONS) {
     assert.ok(action in APP_KEYBINDINGS, `viewer-blocked action "${action}" must be defined`)
   }
-  // The viewer guard must cover every parent-owned chord of the current
-  // implementation (M1 gate: the physical-key blacklist is fully replaced).
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.input.steer'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.input.submitAccelerated'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.input.queue'),
-    'the deprecated queue action can still queue the parent draft — it must stay blocked too')
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.input.dequeue'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.permission.cycle'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.transcript.search'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.transcript.search.view'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.exit.request'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.editor.external'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.todo.toggle'))
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.transcript.toggleThinking'))
-  assert.equal(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.clipboard.pasteMedia'), false,
-    'the viewer host guard lets pasteMedia reach its own interactive/read-only admission')
-  assert.ok(VIEWER_BLOCKED_PARENT_ACTIONS.has('app.tasks.open'))
+  assert.deepEqual([...VIEWER_BLOCKED_PARENT_ACTIONS].sort(), [
+    'app.agent.interrupt',
+    'app.exit.request',
+    'app.input.dequeue',
+    'app.input.queue',
+    'app.input.steer',
+    'app.input.submitAccelerated',
+    'app.permission.cycle',
+    'app.tasks.open',
+  ])
+})
+
+test('read-only viewer actions admit only the eight child-reading actions', () => {
+  for (const action of READONLY_VIEWER_ALLOWED_ACTIONS) {
+    assert.ok(action in APP_KEYBINDINGS, `read-only viewer action "${action}" must be defined`)
+    assert.ok(!VIEWER_BLOCKED_PARENT_ACTIONS.has(action), `"${action}" cannot be both allowed and blocked`)
+  }
+  assert.deepEqual([...READONLY_VIEWER_ALLOWED_ACTIONS].sort(), [
+    'app.todo.toggle',
+    'app.transcript.search',
+    'app.transcript.search.view',
+    'app.transcript.toggleExpand',
+    'app.transcript.toggleThinking',
+    'app.visual.copySelected',
+    'app.visual.openSelected',
+    'app.visual.selectNext',
+  ])
+  assert.equal(READONLY_VIEWER_ALLOWED_ACTIONS.has('app.editor.external'), false,
+    'the external editor stays interactive-child-only')
 })
 
 test('reserved Session and Model actions remain unavailable to user configuration', () => {

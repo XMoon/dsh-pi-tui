@@ -647,8 +647,9 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
       // (a plugin keybinding reaching this runner is the ONLY path that could,
       // since the raw-key viewer guard already consumes the parent chords).
       // submit-draft/queue-draft route to the CHILD through the viewer-aware
-      // submitDraft (a one-shot viewer hard-rejects them), toggle-fullscreen is
-      // surface-local; every other action is consumed as a no-op.
+      // submitDraft (a one-shot viewer hard-rejects them); toggle-fullscreen
+      // and open-search are surface-local; every other action is consumed as
+      // a no-op.
       if (deps.viewer.isViewing() && !viewerActionCapability(action, { mode: deps.viewer.read()!.mode })) {
         return
       }

@@ -80,12 +80,12 @@ export function teardownViewerForSessionSwap(
  * for the headless suite — the runner closure is not drivable there).
  * While a subagent viewer is open, only actions that stay CHILD- or
  * SURFACE-local are allowed; every action with PARENT-session side
- * effects (steer, cancel/interrupt, permission cycling, the main
- * transcript search) is blocked, so a plugin keybinding can never
- * interrupt/steer/reconfigure the parent from inside the viewer. The
- * raw-key viewer guard already consumes the parent chords — this gate
- * closes the plugin-keybinding path, the only other way a semantic
- * action reaches the runner.
+ * effects (steer, cancel/interrupt, permission cycling) is blocked, so a
+ * plugin keybinding can never interrupt/steer/reconfigure the parent from
+ * inside the viewer. The raw-key viewer guard already consumes the parent
+ * chords — this gate closes the plugin-keybinding path, the only other
+ * way a semantic action reaches the runner. Search targets the active
+ * displayed folder, so it is child- or surface-local too.
  * @param action - the semantic action the plugin requested.
  * @param viewer - the open viewer (mode), or undefined when no viewer.
  * @returns whether the runner may execute the action.
@@ -99,12 +99,14 @@ export function viewerActionCapability(
     case 'submit-draft':
     case 'queue-draft':
     case 'toggle-fullscreen':
+    case 'open-search':
       // Child- or surface-local: submitDraft routes to the child (and
-      // hard-rejects in a one-shot viewer); fullscreen is chrome-local.
+      // hard-rejects in a one-shot viewer); fullscreen is chrome-local;
+      // search scopes to the active displayed folder.
       return true
     default:
-      // steer-draft / cancel-activity / cycle-permission / open-search
-      // all target the parent session — never while viewing.
+      // steer-draft / cancel-activity / cycle-permission all target the
+      // parent session — never while viewing.
       return false
   }
 }

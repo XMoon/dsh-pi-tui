@@ -439,7 +439,7 @@ import { componentKeymap } from './tui/keybindings/component-keymap.ts'
 import { setNoAnswerNavigationInstalled } from './tui/interaction/question.ts'
 import { parseUserKeybindings } from './tui/keybindings/config.ts'
 import { deriveKeybindingContext } from './tui/keybindings/context.ts'
-import { APP_KEYBINDINGS, VIEWER_BLOCKED_PARENT_ACTIONS } from './tui/keybindings/definitions.ts'
+import { APP_KEYBINDINGS, READONLY_VIEWER_ALLOWED_ACTIONS, VIEWER_BLOCKED_PARENT_ACTIONS } from './tui/keybindings/definitions.ts'
 import { JOB_LOCAL_KEYS, formatKeyId, formatLeaderSequence } from './tui/keybindings/hints.ts'
 import type { LeaderStateMachine } from './tui/keybindings/leader.ts'
 import { applyHomeEndKeyMode, homeEndKeysModeOf } from './tui/keybindings/home-end-mode.ts'
@@ -7966,7 +7966,7 @@ export class TuiApp {
     //   parent-owned lifecycle key is consumed here, BEFORE the host
     //   ladder, so the viewer can never steer/queue/recall-all the parent
     //   session or exit the TUI from inside the child view.
-    if (this.viewerMode !== undefined && !this.overlayBroker.hasFocusedOverlay()) {
+    if (this.viewerMode !== undefined && this.searchOpening === undefined && !this.overlayBroker.hasFocusedOverlay()) {
       // A viewer owns this input stage; no parent keyboard exit request can
       // be confirmed from inside it. Treat the viewer event as fresh input
       // and discard any stale parent confirmation.
@@ -8003,7 +8003,8 @@ export class TuiApp {
           this.events.onSingleEscape?.()
           return { consume: true }
         }
-        if (!this.keybindings.matches(data, 'app.transcript.toggleExpand')) {
+        const action = this.keybindings.actionFor(data, this.keybindingContext())
+        if (action === undefined || !READONLY_VIEWER_ALLOWED_ACTIONS.has(action as AppKeybindingId)) {
           return { consume: true }
         }
       } else {
@@ -9269,6 +9270,8 @@ export class TuiApp {
   async launchExternalEditor(): Promise<void> {
     const open = this.events.openExternalEditor
     if (open === undefined || this.exclusiveTerminalInFlight || this.disposed || this.surfaceStopped) return
+    if (this.viewerMode !== undefined
+      && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access))) return
     // PR2/F1: a held Composer owns its document — an external editing round
     // trip would replace the exact draft the Host is about to accept.
     if (this.composerHeld()) return
@@ -9283,6 +9286,7 @@ export class TuiApp {
     // editors without a registry fall back to getText().
     const seat = this.seatEditor()
     const draft = this.serializeSeatDraft(seat.getExpandedText?.() ?? seat.getText())
+    const startedViewerGeneration = this.viewerGeneration
     this.externalEditorStale = false
     try {
       await this.runExclusiveTerminal(async () => {
@@ -9292,7 +9296,8 @@ export class TuiApp {
         // draft still owns the composer. A settlement (or a new hold) during
         // the flight makes this result stale — discard it instead of
         // resurrecting or overwriting a document the attempt already settled.
-        if (!this.draftWriteAdmitted() || this.externalEditorStale) return
+        if (!this.draftWriteAdmitted() || this.externalEditorStale
+          || this.viewerGeneration !== startedViewerGeneration) return
         // No redundant editor update when the editor saved the draft unchanged
         // (an update would bump history/undo and repaint).
         if (next !== '' && next !== draft) {
@@ -9629,7 +9634,6 @@ export class TuiApp {
       && this.activeQuestions === undefined
       && !this.approvals.hasPending()
       && this.activeSaveLocation === undefined
-      && this.viewerMode === undefined
       && this.optionalSeat === undefined
       && !this.taskQuick.focused
   }
@@ -17288,12 +17292,6 @@ export class TuiApp {
     | undefined {
     for (const hit of entry.visuals) {
       if (inMessage < hit.top || inMessage >= hit.top + hit.height) continue
-      if (this.viewerMode !== undefined) {
-        // A subagent viewer is a READ-ONLY reading surface for the parent: its
-        // figure cells are never copy/view targets (the same rule the Host
-        // actions follow) and they never fall through to a card fold either.
-        return { hitId: 'inert', kind: 'inert', span: { startCol: 0, endCol: Math.max(1, this.terminal.columns) } }
-      }
       const token = this.identityToken(hit.handle.message)
       const row = inMessage - hit.top
       for (const action of hit.actions) {
@@ -19578,6 +19576,8 @@ export class TuiApp {
     // sequence is cancelled (focus-transition cancellation).
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
+    this.closeTranscriptSearch('surface-change')
+    if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       if (this.viewerMode === undefined) return
       const leaving = this.viewerMode
@@ -19685,6 +19685,8 @@ export class TuiApp {
     this.clearExitConfirmation()
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
+    this.closeTranscriptSearch('surface-change')
+    if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       const leaving = this.sideMode
       if (leaving === undefined) return
@@ -32172,7 +32174,6 @@ export class TuiApp {
 
   /** `app.visual.selectNext`: cycle the current window's published visuals. */
   private selectNextVisual(): boolean {
-    if (this.viewerMode !== undefined) return true
     const handles = this.mountedVisualHandles()
     if (handles.length === 0) {
       this.notify('No published visuals in the current transcript window', 'info')
@@ -32199,7 +32200,6 @@ export class TuiApp {
 
   /** `app.visual.copySelected`: copy the selected figure's exact payload. */
   private copySelectedVisual(): boolean {
-    if (this.viewerMode !== undefined) return true
     const handle = this.selectedVisualHandle()
     if (handle === undefined) {
       // The honest one-line route: never guess "the last visual".
@@ -32214,7 +32214,6 @@ export class TuiApp {
    * A Chart has no viewer (its exact values live on the row) — the request is
    * answered truthfully instead of minting a second surface. */
   private openSelectedVisual(): boolean {
-    if (this.viewerMode !== undefined) return true
     const handle = this.selectedVisualHandle()
     if (handle === undefined) {
       this.notify(this.visualSelectHint(), 'info')

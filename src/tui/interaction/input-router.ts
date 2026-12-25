@@ -187,11 +187,10 @@ export class InputRouter {
     // Capturing flows own everything.
     if (ctx.questionActive) return { kind: 'consumed' }
     if (ctx.approvalActive) return { kind: 'consumed' }
-    // Read-only (one-shot) viewer: ONLY Esc and the fold key pass through
-    // — to the HOST paths (viewer-exit, fold-toggle). The router reports
-    // them consumed (never a plugin binding, never the editor); every
-    // other key is consumed while locked. The fold key resolves the
-    // EFFECTIVE keymap (a remap stays authoritative — review finding).
+    // Read-only (one-shot / nested) viewer: the HOST ladder above already
+    // handled the effective read-only actions (including Esc and every
+    // action in READONLY_VIEWER_ALLOWED_ACTIONS). The router reports every
+    // remaining key consumed: never a plugin binding, never the editor.
     // An INTERACTIVE (continuable) viewer keeps the editor live — the
     // router's editor routes below become `viewer-editor` (the host has
     // already consumed Enter and the parent-owned chords).

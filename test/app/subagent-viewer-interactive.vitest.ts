@@ -10,10 +10,19 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
-import { afterEach, test } from 'vitest'
-import { isEmptyAcceleratedViewerSubmit, TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
+import { afterEach, test, vi } from 'vitest'
+import {
+  isEmptyAcceleratedViewerSubmit,
+  TuiApp,
+  type OwnedRunner,
+  type SubagentViewerTarget,
+  type TuiAppEventsBase,
+} from '../../src/tui-app.ts'
 import { viewerActionCapability } from '../../src/app/surface/viewer-policy.ts'
 import type { TuiAction } from '../../src/extension/public-types.ts'
+import { createDiag } from '../../src/runtime/process/diagnostics.ts'
+import { runOwned } from '../../src/runtime/process/tasks.ts'
+import type { TranscriptMessage } from '../../src/transcript.ts'
 import { enterChildDisplaySubject, exitChildDisplaySubject } from '../support/display-subject.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -26,6 +35,11 @@ const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecy
 afterEach(() => {
   disposeStartedApps()
 })
+
+const diag = createDiag({ filePath: undefined, stderrLevel: 'off' })
+const owned: OwnedRunner = (label, task, options) => {
+  runOwned(label, task, { ...options, diag })
+}
 
 const continuable = (overrides: Partial<SubagentViewerTarget> = {}): SubagentViewerTarget => ({
   parentSessionId: 'session-main',
@@ -64,10 +78,11 @@ async function startApp(
     onAcceleratedSubmit?: (text: string) => void
     onSubagentSubmit?: (request: { parentSessionId: string; childSessionId: string; text: string; gesture: 'enter' | 'accelerated' | 'explicit-queue' }) => void
     onFooterModelOpen?: () => void
+    openExternalEditor?: (draft: string) => Promise<string>
   } = {},
 ): Promise<{ vt: VirtualTerminal; app: TuiApp }> {
   const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, {
+  const baseEvents: TuiAppEventsBase = {
     // The accelerated chord is a submission REQUEST (the runner resolves its
     // delivery mode): the harness splits it out for the chord assertions.
     onSubmit: (text, request) => {
@@ -78,7 +93,11 @@ async function startApp(
     onSingleEscape: events.onSingleEscape,
     onSteer: events.onSteer,
     onSubagentSubmit: events.onSubagentSubmit,
-  }, events.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: events.onFooterModelOpen })
+  }
+  const app = new TuiApp(vt, events.openExternalEditor === undefined
+    ? baseEvents
+    : { ...baseEvents, openExternalEditor: events.openExternalEditor, runOwned: owned },
+  events.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: events.onFooterModelOpen })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
@@ -575,8 +594,8 @@ test('a plugin keybinding still REACHES the runner inside a continuable viewer (
 
 
 test('semantic plugin actions admit only child or surface-local routes while viewing', () => {
-  const allowed: TuiAction[] = ['submit-draft', 'queue-draft', 'toggle-fullscreen']
-  const blocked: TuiAction[] = ['steer-draft', 'cancel-activity', 'cycle-permission', 'open-search']
+  const allowed: TuiAction[] = ['submit-draft', 'queue-draft', 'toggle-fullscreen', 'open-search']
+  const blocked: TuiAction[] = ['steer-draft', 'cancel-activity', 'cycle-permission']
   for (const action of [...allowed, ...blocked]) assert.equal(viewerActionCapability(action, undefined), true)
   for (const target of [continuable(), oneShot()]) {
     for (const action of allowed) assert.equal(viewerActionCapability(action, target), true, action)
@@ -664,5 +683,258 @@ test('a one-shot viewer ignores the bare /model submit path', async () => {
   assert.deepEqual(childSubmits, [])
   assert.equal(app.getDraft(), '/model', 'the read-only viewer never clears or submits its draft')
   app.setViewerMode(undefined)
+  app.stop()
+})
+
+test('Ctrl+T toggles the viewed child todo panel in interactive and read-only viewers', async () => {
+  for (const target of [
+    continuable(),
+    oneShot(),
+    continuable({ childSessionId: 'child-nested', label: 'nested research', access: 'readonly-nested' }),
+  ]) {
+    const { vt, app } = await startApp()
+    app.setTodoSummary([{ content: 'parent todo', status: 'in_progress' }])
+    app.setViewerMode(target)
+    app.commitDisplaySubject(
+      {
+        view: {
+          subject: {
+            kind: 'subagent',
+            id: target.childSessionId,
+            label: target.label,
+            mode: target.mode,
+            activity: target.activity,
+          },
+        },
+      } as never,
+      {},
+      {
+        sessionId: target.childSessionId,
+        workspaceRoot: '/child-ws',
+        title: target.label,
+        todos: [{ content: 'child todo', status: 'in_progress' }],
+        goal: undefined,
+      },
+    )
+    await vt.waitForRender()
+    assert.equal(app.isTodoPanelVisible(), false)
+
+    vt.sendInput('\x14') // Ctrl+T
+    await vt.waitForRender()
+    assert.equal(app.isTodoPanelVisible(), true, `${target.label}: Ctrl+T opens the todo panel`)
+    const view = vt.getViewport().join('\n')
+    assert.ok(view.includes('child todo'), `${target.label}: the panel shows the viewed child's todos:\n${view}`)
+    assert.equal(view.includes('parent todo'), false, `${target.label}: the parent todo list stays out of the viewer`)
+
+    vt.sendInput('\x14')
+    await vt.waitForRender()
+    assert.equal(app.isTodoPanelVisible(), false, `${target.label}: Ctrl+T closes the todo panel`)
+    app.setViewerMode(undefined)
+    app.dispose()
+  }
+})
+
+test('Alt+T toggles child Thinking detail in interactive and read-only viewers', async () => {
+  for (const target of [
+    continuable(),
+    oneShot(),
+    continuable({ childSessionId: 'child-nested', label: 'nested research', access: 'readonly-nested' }),
+  ]) {
+    const { vt, app } = await startApp()
+    const messages: TranscriptMessage[] = [
+      { kind: 'thinking', turn: 0, text: 'child thought alpha\nchild thought omega' },
+      { kind: 'assistant', turn: 0, text: 'child answer' },
+    ]
+    app.setViewerMode(target)
+    app.setThinkingExpanded(false)
+    app.setTranscript(messages)
+    await vt.waitForRender()
+    assert.equal(app.isThinkingExpanded(), false)
+
+    vt.sendInput('\x1bt') // Alt+T
+    await vt.waitForRender()
+    assert.equal(app.isThinkingExpanded(), true, `${target.label}: Alt+T expands thinking detail`)
+    assert.ok(vt.getViewport().join('\n').includes('child thought omega'),
+      `${target.label}: the expanded child Thinking body is rendered`)
+
+    vt.sendInput('\x1bt')
+    await vt.waitForRender()
+    assert.equal(app.isThinkingExpanded(), false, `${target.label}: Alt+T collapses thinking detail`)
+    app.setViewerMode(undefined)
+    app.dispose()
+  }
+})
+
+test('app.editor.external edits a continuable child draft and persists it in the child slot', async () => {
+  const launches: string[] = []
+  let release!: (text: string) => void
+  const gate = new Promise<string>(resolve => { release = resolve })
+  const { vt, app } = await startApp({
+    openExternalEditor: async (draft) => {
+      launches.push(draft)
+      return await gate
+    },
+  })
+  app.setDraft('main draft')
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  vt.sendInput('child draft')
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'child draft')
+  assert.equal(app.mainDraft(), 'main draft')
+
+  vt.sendInput('\x07') // Ctrl+G
+  await vi.waitFor(() => assert.deepEqual(launches, ['child draft'],
+    'the child draft, not the main draft, reaches the external editor'))
+  assert.equal(app.mainDraft(), 'main draft', 'the external editor leave the parked main draft untouched')
+  release('edited child')
+  await vi.waitFor(() => assert.equal(app.getDraft(), 'edited child',
+    'the saved edit writes back into the visible child editor'))
+  assert.equal((app as unknown as { subagentDrafts: Map<string, string> }).subagentDrafts.get('child-1'),
+    'edited child', 'the saved edit synchronizes into the child-owned draft slot')
+
+  app.setViewerMode(undefined)
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'main draft', 'leaving the viewer restores the untouched main draft')
+  app.setViewerMode(continuable())
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'edited child', 're-entering the child restores the edited child draft')
+  app.setViewerMode(undefined)
+  app.stop()
+})
+
+test('read-only and nested viewers hard-reject the external editor from key and direct calls', async () => {
+  for (const target of [
+    oneShot(),
+    continuable({ childSessionId: 'child-nested', label: 'nested research', access: 'readonly-nested' }),
+  ]) {
+    const launches: string[] = []
+    const { vt, app } = await startApp({
+      openExternalEditor: async (draft) => {
+        launches.push(draft)
+        return 'should not happen'
+      },
+    })
+    app.setViewerMode(target)
+    await vt.waitForRender()
+    const placeholder = app.getDraft()
+    vt.sendInput('\x07') // Ctrl+G must be inert
+    await vt.waitForRender()
+    await app.launchExternalEditor() // direct entry must refuse too
+    await vt.waitForRender()
+    assert.deepEqual(launches, [], `${target.label}: the external editor is never launched`)
+    assert.equal(app.getDraft(), placeholder, `${target.label}: the read-only placeholder is never edited`)
+    app.setViewerMode(undefined)
+    app.dispose()
+  }
+})
+
+test('an in-flight external editor write-back is discarded by auto-pop and child switch', async () => {
+  // Auto-pop (viewer exit): the main draft restored on exit must never be
+  // overwritten by the child editor's late saved text.
+  {
+    const launches: string[] = []
+    let release!: (text: string) => void
+    const gate = new Promise<string>(resolve => { release = resolve })
+    const { vt, app } = await startApp({
+      openExternalEditor: async (draft) => {
+        launches.push(draft)
+        return await gate
+      },
+    })
+    app.setDraft('main draft')
+    app.setViewerMode(continuable())
+    await vt.waitForRender()
+    vt.sendInput('child draft')
+    await vt.waitForRender()
+    vt.sendInput('\x07')
+    await vi.waitFor(() => assert.deepEqual(launches, ['child draft']))
+    app.setViewerMode(undefined)
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'main draft')
+    release('stale edit')
+    await vi.waitFor(() => assert.equal(
+      (app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, false))
+    assert.equal(app.getDraft(), 'main draft', 'the stale child editor result never overwrites main')
+    app.setViewerMode(continuable())
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'child draft', 'the original child draft remains intact')
+    app.setViewerMode(undefined)
+    app.dispose()
+  }
+
+  // Child switch: the stale result must not land in the new child's editor.
+  {
+    const launches: string[] = []
+    let release!: (text: string) => void
+    const gate = new Promise<string>(resolve => { release = resolve })
+    const { vt, app } = await startApp({
+      openExternalEditor: async (draft) => {
+        launches.push(draft)
+        return await gate
+      },
+    })
+    app.setViewerMode(continuable())
+    await vt.waitForRender()
+    vt.sendInput('child one draft')
+    await vt.waitForRender()
+    vt.sendInput('\x07')
+    await vi.waitFor(() => assert.deepEqual(launches, ['child one draft']))
+    app.setViewerMode(continuable({ childSessionId: 'child-2', label: 'audit' }))
+    await vt.waitForRender()
+    app.setDraft('child two draft')
+    release('stale edit')
+    await vi.waitFor(() => assert.equal(
+      (app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, false))
+    assert.equal(app.getDraft(), 'child two draft', 'the stale result never overwrites the new child draft')
+    app.setViewerMode(undefined)
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), '', 'the untouched main draft is empty')
+    app.setViewerMode(continuable())
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'child one draft', 'the old child draft is preserved on re-entry')
+    app.setViewerMode(undefined)
+    app.dispose()
+  }
+})
+
+test('no-op viewer and side transitions discard an in-flight external editor write-back', async () => {
+  for (const transition of ['viewer', 'side'] as const) {
+    let release!: (text: string) => void
+    const gate = new Promise<string>(resolve => { release = resolve })
+    const { vt, app } = await startApp({
+      openExternalEditor: async () => await gate,
+    })
+    app.setDraft('main draft')
+    vt.sendInput('\x07')
+    assert.equal((app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, true)
+    if (transition === 'viewer') app.setViewerMode(undefined)
+    else app.setSideMode(undefined)
+    release('stale edit')
+    await vi.waitFor(() => assert.equal(
+      (app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, false))
+    assert.equal(app.getDraft(), 'main draft', `${transition}: the no-op transition still fences the write-back`)
+    app.dispose()
+  }
+})
+
+test('switching to a side conversation discards an in-flight external editor write-back', async () => {
+  let release!: (text: string) => void
+  const gate = new Promise<string>(resolve => { release = resolve })
+  const { vt, app } = await startApp({
+    openExternalEditor: async () => await gate,
+  })
+  app.setDraft('main draft')
+  vt.sendInput('\x07')
+  assert.equal((app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, true)
+  app.setSideMode({ parentSessionId: 'session-main', sideSessionId: 'side-1' })
+  app.setDraft('side draft')
+  release('stale edit')
+  await vi.waitFor(() => assert.equal(
+    (app as unknown as { exclusiveTerminalInFlight: boolean }).exclusiveTerminalInFlight, false))
+  assert.equal(app.getDraft(), 'side draft', 'the stale main editor result never overwrites the side draft')
+  app.setSideMode(undefined)
+  await vt.waitForRender()
+  assert.equal(app.getDraft(), 'main draft', 'leaving the side restores the untouched main draft')
   app.stop()
 })

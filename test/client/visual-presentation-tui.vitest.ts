@@ -558,7 +558,7 @@ test('a disabled select action leaves an honest hint without a dangling separato
   app.stop()
 })
 
-test('a subagent parent viewer renders figure cells inert: no pointer copy and no viewer', async () => {
+test('a subagent viewer keeps the mounted figure cells actionable for copy and view', async () => {
   setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
   const loader = new SvgRasterLoader(async (_source, options) => ({
     png: new Uint8Array(),
@@ -580,14 +580,11 @@ test('a subagent parent viewer renders figure cells inert: no pointer copy and n
     activity: 'inactive',
   })
   await vt.waitForRender()
-  // The child transcript may not be mounted here (the runner owns that
-  // repaint); the point is that the main rows now resolve through the viewer
-  // gate and expose no figure intent.
   await clickCell(vt, cellOf(before, 'Copy SVG'))
-  assert.deepEqual(copied, [], 'the parent viewer never copies a figure payload')
-  await clickCell(vt, cellOf(before, 'View'))
-  assert.equal((await viewport(vt)).includes('SVG · Service topology'), false,
-    'the parent viewer never opens the SVG viewer')
+  assert.deepEqual(copied, [SVG_SOURCE], 'a viewer-mounted figure Copy cell copies its admitted payload')
+  await clickCell(vt, cellOf(await viewport(vt), 'View'))
+  assert.ok((await viewport(vt)).includes('SVG · Service topology'),
+    'a viewer-mounted figure View cell opens the leased SVG viewer')
   app.setViewerMode(undefined)
   app.stop()
   loader.dispose()
