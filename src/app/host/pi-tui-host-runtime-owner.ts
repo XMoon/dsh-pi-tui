@@ -76,8 +76,13 @@ import {
   PiTuiPromptPresenceHostService,
   type PromptPresenceAgentLike,
   type PromptPresenceSessionLike,
+  type WatcherTargetKey,
 } from './features/prompt-presence.ts'
 import { PiTuiCompanionDraftHostService } from './features/companion-draft.ts'
+import {
+  PiTuiRemoteClientHostService,
+  type PiTuiRemoteLeaseAuthority,
+} from './features/remote-client.ts'
 import { PiTuiCompanionPanelHostService } from './features/companion-panel.ts'
 import {
   PiTuiSessionAllocationHostService,
@@ -98,6 +103,7 @@ import { PI_TUI_PROMPT_PRESENCE_NAMESPACE } from '../../runtime/remote/pi-tui-pr
 import { PI_TUI_COMPANION_DRAFT_NAMESPACE } from '../../runtime/remote/pi-tui-companion-draft-contract.ts'
 import { PI_TUI_COMPANION_PANEL_NAMESPACE } from '../../runtime/remote/pi-tui-companion-panel-contract.ts'
 import { PI_TUI_SESSION_ALLOCATION_NAMESPACE } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
+import { PI_TUI_REMOTE_CLIENT_NAMESPACE } from '../../runtime/remote/pi-tui-remote-client-contract.ts'
 import { PI_TUI_HISTORY_SEARCH_NAMESPACE } from '../../runtime/remote/pi-tui-history-search-contract.ts'
 import {
   PiTuiHistorySearchHostService,
@@ -329,6 +335,20 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(defaultModelFiber)
     await defaultModelFiber
+    // The remote Client lease authority: mounted BEFORE the lease-aware
+    // Allocation, Presence and Draft consumers. Each consumer verifies the
+    // exact invocation peer + currently active lease against this one service
+    // and subscribes to its exact-lease invalidation.
+    let remoteLeases: PiTuiRemoteLeaseAuthority | undefined
+    const remoteClientFiber = ctx.inject(PiTuiRemoteClientHostService.inject, pluginCtx => {
+      remoteLeases = new PiTuiRemoteClientHostService(pluginCtx)
+    })
+    fibers.push(remoteClientFiber)
+    await remoteClientFiber
+    if (remoteLeases === undefined) {
+      throw new Error('pi-tui-host-runtime-owner: the remote Client lease authority is not readable')
+    }
+    const leaseAuthority: PiTuiRemoteLeaseAuthority = remoteLeases
     // M6 PR-C C3: the authenticated per-Peer prompt presence projection. The
     // Host keys every record by the EXACT `invocation.peer.id`, so a Client can
     // only speak for itself; the display preset stays Client-local. The
@@ -342,6 +362,7 @@ export async function apply(ctx: Context): Promise<void> {
         agents: () => ctx.reflect.get('agents') as
           | { get(sessionId: string): PromptPresenceAgentLike | undefined }
           | undefined,
+        leases: leaseAuthority,
       })
     })
     fibers.push(promptPresenceFiber)
@@ -352,8 +373,9 @@ export async function apply(ctx: Context): Promise<void> {
     const companionDraftFiber = ctx.inject(PiTuiCompanionDraftHostService.inject, pluginCtx => {
       new PiTuiCompanionDraftHostService(pluginCtx, {
         promptPresence: () => ctx.reflect.get(PI_TUI_PROMPT_PRESENCE_NAMESPACE) as
-          | { peersViewingSession(sessionId: string): readonly string[] }
+          | { watcherTargetsViewingSession(sessionId: string): readonly WatcherTargetKey[] }
           | undefined,
+        leases: leaseAuthority,
       })
     })
     fibers.push(companionDraftFiber)
@@ -375,6 +397,7 @@ export async function apply(ctx: Context): Promise<void> {
       new PiTuiSessionAllocationHostService(pluginCtx, {
         sessionController: () => ctx.reflect.get('sessionController') as SessionAllocationControllerLike | undefined,
         readProcess: readKernelProcess,
+        leases: leaseAuthority,
       })
     })
     fibers.push(sessionAllocationFiber)
@@ -436,6 +459,7 @@ export async function apply(ctx: Context): Promise<void> {
     assertPrivateBinding(ctx, PI_TUI_CREDENTIAL_RECORDS_NAMESPACE, PI_TUI_CREDENTIAL_RECORDS_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_SESSION_POLICY_NAMESPACE, PI_TUI_SESSION_POLICY_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_DEFAULT_MODEL_NAMESPACE, PI_TUI_DEFAULT_MODEL_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_REMOTE_CLIENT_NAMESPACE, PI_TUI_REMOTE_CLIENT_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_PROMPT_PRESENCE_NAMESPACE, PI_TUI_PROMPT_PRESENCE_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_COMPANION_DRAFT_NAMESPACE, PI_TUI_COMPANION_DRAFT_NAMESPACE)
     assertPrivateBinding(ctx, PI_TUI_SESSION_ALLOCATION_NAMESPACE, PI_TUI_SESSION_ALLOCATION_NAMESPACE)

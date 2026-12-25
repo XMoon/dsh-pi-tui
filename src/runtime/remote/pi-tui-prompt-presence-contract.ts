@@ -42,6 +42,7 @@ import type {
   TypertCodec,
 } from '@deepseek-ai/dsh-typert-protocol'
 import type { DisplayPreset } from '../../domain/display/preset.ts'
+import { parsePiTuiRemoteLeaseId } from './pi-tui-remote-client-contract.ts'
 
 /** The npm package that owns the private Remote methods. */
 export const PI_TUI_PROMPT_PRESENCE_PACKAGE = '@xmoon76/dsh-pi-tui'
@@ -52,6 +53,10 @@ export const PI_TUI_PROMPT_PRESENCE_NAMESPACE = 'piTuiPromptPresence'
 /** The sync endpoint's stable identity. */
 export const PI_TUI_PROMPT_PRESENCE_SYNC_VIEW_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiPromptPresence/syncView'
+
+/** The lease-aware remote view sync endpoint's stable identity. */
+export const PI_TUI_PROMPT_PRESENCE_SYNC_REMOTE_VIEW_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiPromptPresence/syncRemoteView'
 
 /** Why a `syncView` call was refused. Closed vocabulary, never inferred. */
 export type PiTuiPromptPresenceRefusal =
@@ -68,6 +73,16 @@ export type PiTuiPromptPresenceRefusal =
 export type PiTuiPromptPresenceSyncResult =
   | { readonly kind: 'applied'; readonly revision: number }
   | { readonly kind: 'refused'; readonly reason: PiTuiPromptPresenceRefusal }
+
+/** The lease-aware refusal vocabulary: the local reasons plus the exact-lease
+ *  fence. A lease-aware request can be refused because its captured lease is
+ *  no longer current for the calling Peer object. */
+export type PiTuiPromptPresenceRemoteRefusal = PiTuiPromptPresenceRefusal | 'lease-invalid'
+
+/** The lease-aware `syncRemoteView` result. */
+export type PiTuiPromptPresenceRemoteSyncResult =
+  | { readonly kind: 'applied'; readonly revision: number }
+  | { readonly kind: 'refused'; readonly reason: PiTuiPromptPresenceRemoteRefusal }
 
 /** The folded per-Turn voter answer for one exact Session (Host-internal). */
 export interface PiTuiPromptVoterSnapshot {
@@ -204,6 +219,13 @@ export interface PiTuiPromptPresenceNamespace {
     revision: number,
     signal?: AbortSignal,
   ): Promise<PiTuiPromptPresenceSyncCall>
+  syncRemoteView(
+    leaseId: string,
+    viewedSessionId: string | null,
+    displayPreset: DisplayPreset,
+    revision: number,
+    signal?: AbortSignal,
+  ): Promise<PiTuiPromptPresenceRemoteSyncCall>
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -214,6 +236,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       revision: number,
       signal?: AbortSignal,
     ) => Promise<PiTuiPromptPresenceSyncCall>
+    'piTuiPromptPresence/syncRemoteView': (
+      leaseId: string,
+      viewedSessionId: string | null,
+      displayPreset: DisplayPreset,
+      revision: number,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiPromptPresenceRemoteSyncCall>
   }
 
   interface TypertRemoteNamespaceMap {
@@ -224,6 +253,72 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         revision: number,
         signal?: AbortSignal,
       ) => Promise<PiTuiPromptPresenceSyncCall>
+      syncRemoteView: (
+        leaseId: string,
+        viewedSessionId: string | null,
+        displayPreset: DisplayPreset,
+        revision: number,
+        signal?: AbortSignal,
+      ) => Promise<PiTuiPromptPresenceRemoteSyncCall>
     }
   }
 }
+
+
+/** The lease-aware refusal reasons (remote-only vocabulary). */
+const REMOTE_REFUSAL_REASONS: readonly PiTuiPromptPresenceRemoteRefusal[] = [
+  ...REFUSAL_REASONS,
+  'lease-invalid',
+]
+
+/** Validate and detach one `syncRemoteView` result. */
+export function parsePresenceRemoteSyncResult(value: unknown): PiTuiPromptPresenceRemoteSyncResult {
+  const label = 'piTuiPromptPresence/syncRemoteView result'
+  const record = recordOf(value, label)
+  if (record.kind === 'applied') {
+    exactKeys(record, ['kind', 'revision'], label)
+    return { kind: 'applied', revision: parsePresenceRevision(record.revision) }
+  }
+  if (record.kind === 'refused') {
+    exactKeys(record, ['kind', 'reason'], label)
+    if (!REMOTE_REFUSAL_REASONS.includes(record.reason as PiTuiPromptPresenceRemoteRefusal)) {
+      throw new TypeError(`${label}: unknown refusal reason ${JSON.stringify(record.reason)}`)
+    }
+    return { kind: 'refused', reason: record.reason as PiTuiPromptPresenceRemoteRefusal }
+  }
+  throw new TypeError(`${label}: unknown kind ${JSON.stringify(record.kind)}`)
+}
+
+const LEASE_ID_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_PROMPT_PRESENCE_SYNC_REMOTE_VIEW_ENDPOINT}:leaseId`,
+  create: () => ({ parse: parsePiTuiRemoteLeaseId }),
+  decode: parsePiTuiRemoteLeaseId,
+}
+
+const REMOTE_SYNC_RESULT_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_PROMPT_PRESENCE_SYNC_REMOTE_VIEW_ENDPOINT}:result`,
+  create: () => ({ parse: parsePresenceRemoteSyncResult }),
+  decode: parsePresenceRemoteSyncResult,
+}
+
+/** The ONE shared lease-aware `syncRemoteView` descriptor. */
+export const PI_TUI_PROMPT_PRESENCE_SYNC_REMOTE_VIEW: InvocationDescriptor = {
+  id: PI_TUI_PROMPT_PRESENCE_SYNC_REMOTE_VIEW_ENDPOINT,
+  service: PI_TUI_PROMPT_PRESENCE_NAMESPACE,
+  namespace: PI_TUI_PROMPT_PRESENCE_NAMESPACE,
+  method: 'syncRemoteView',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'leaseId', wire: 'leaseId', source: 'json', codec: LEASE_ID_CODEC },
+    { name: 'viewedSessionId', wire: 'viewedSessionId', source: 'json', codec: SESSION_ID_CODEC },
+    { name: 'displayPreset', wire: 'displayPreset', source: 'json', codec: DISPLAY_PRESET_CODEC },
+    { name: 'revision', wire: 'revision', source: 'json', codec: REVISION_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: REMOTE_SYNC_RESULT_CODEC,
+}
+
+/** The `syncRemoteView` call result as the Client receives it. */
+export type PiTuiPromptPresenceRemoteSyncCall = RemoteResult<PiTuiPromptPresenceRemoteSyncResult>

@@ -260,3 +260,33 @@ test('a disposed Peer stops voting and its late calls are refused', { timeout: 6
     await wire.dispose()
   }
 })
+
+test('peer lifetime cleanup is keyed by the exact PeerScope object, not the shared peer id', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-peer-object')
+  try {
+    const sessionId = 'presence-peer-object-s1'
+    await wire.host.harness.create(SessionId(sessionId), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
+    const session = liveSession(wire, sessionId)
+    const first = ownerPeer(wire)
+    const second = ownerPeer(wire)
+    // A distinct PeerScope OBJECT that shares the wire Peer id: its lifetime
+    // cleanup must be independent of the first scope's cleanup.
+    const twin = Object.create(second) as PeerScope
+    Object.defineProperty(twin, 'id', { configurable: true, value: first.id })
+    assert.notEqual(first, twin)
+    assert.equal(first.id, twin.id)
+
+    const one = await wire.invoke('syncView', { viewedSessionId: sessionId, displayPreset: 'focus', revision: 1 }, first)
+    assert.deepEqual(one, { kind: 'applied', revision: 1 })
+    const two = await wire.invoke('syncView', { viewedSessionId: sessionId, displayPreset: 'focus', revision: 2 }, twin)
+    assert.deepEqual(two, { kind: 'applied', revision: 2 })
+    assert.equal(wire.service().recordOf(first.id)?.revision, 2)
+
+    await first.dispose()
+    assert.equal(wire.service().recordOf(first.id)?.revision, 2,
+      'disposing another PeerScope with the same id must not delete this record')
+    assert.deepEqual(wire.service().snapshotVoters(session), { eligible: true, focus: true })
+  } finally {
+    await wire.dispose()
+  }
+})

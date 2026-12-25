@@ -26,6 +26,7 @@ import type {
   RemoteStreamHandle,
   TypertCodec,
 } from '@deepseek-ai/dsh-typert-protocol'
+import { parsePiTuiRemoteLeaseId } from './pi-tui-remote-client-contract.ts'
 
 /** The npm package that owns the private Remote methods. */
 export const PI_TUI_COMPANION_DRAFT_PACKAGE = '@xmoon76/dsh-pi-tui'
@@ -48,6 +49,10 @@ export const PI_TUI_COMPANION_DRAFT_ACK_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiCompanionDraft/ack'
 export const PI_TUI_COMPANION_DRAFT_INSERT_QUOTE_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiCompanionDraft/insertQuote'
+export const PI_TUI_COMPANION_DRAFT_WATCH_REMOTE_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiCompanionDraft/watchRemote'
+export const PI_TUI_COMPANION_DRAFT_ACK_REMOTE_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiCompanionDraft/ackRemote'
 
 /** One insertQuote request sent by a companion Side. */
 export interface CompanionDraftInsertRequest {
@@ -99,6 +104,13 @@ export interface PiTuiCompanionDraftNamespace {
     request: CompanionDraftInsertRequest,
     signal?: AbortSignal,
   ): Promise<PiTuiCompanionDraftInsertQuoteCall>
+  watchRemote(leaseId: string, signal?: AbortSignal): PiTuiCompanionDraftWatchCall
+  ackRemote(
+    leaseId: string,
+    requestId: string,
+    outcome: CompanionDraftInsertAckOutcome,
+    signal?: AbortSignal,
+  ): Promise<PiTuiCompanionDraftAckCall>
 }
 
 const ACK_OUTCOMES: readonly CompanionDraftInsertAckOutcome[] = [
@@ -312,6 +324,45 @@ export const PI_TUI_COMPANION_DRAFT_INSERT_QUOTE: InvocationDescriptor = {
   result: INSERT_RESULT_CODEC,
 }
 
+const REMOTE_LEASE_ID_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_COMPANION_DRAFT_NAMESPACE}:remoteLeaseId`,
+  create: () => ({ parse: parsePiTuiRemoteLeaseId }),
+  decode: parsePiTuiRemoteLeaseId,
+}
+
+/** Lease-aware main watcher: the exact lease replaces the Peer-wide target. */
+export const PI_TUI_COMPANION_DRAFT_WATCH_REMOTE: InvocationDescriptor = {
+  id: PI_TUI_COMPANION_DRAFT_WATCH_REMOTE_ENDPOINT,
+  service: PI_TUI_COMPANION_DRAFT_NAMESPACE,
+  namespace: PI_TUI_COMPANION_DRAFT_NAMESPACE,
+  method: 'watchRemote',
+  mode: 'stream',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'leaseId', wire: 'leaseId', source: 'json', codec: REMOTE_LEASE_ID_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: FRAME_CODEC,
+}
+
+/** Lease-aware main Client acknowledgement: only the exact pending target's
+ *  current lease may claim it (a same-Peer second window cannot). */
+export const PI_TUI_COMPANION_DRAFT_ACK_REMOTE: InvocationDescriptor = {
+  id: PI_TUI_COMPANION_DRAFT_ACK_REMOTE_ENDPOINT,
+  service: PI_TUI_COMPANION_DRAFT_NAMESPACE,
+  namespace: PI_TUI_COMPANION_DRAFT_NAMESPACE,
+  method: 'ackRemote',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'leaseId', wire: 'leaseId', source: 'json', codec: REMOTE_LEASE_ID_CODEC },
+    { name: 'requestId', wire: 'requestId', source: 'json', codec: REQUEST_ID_CODEC },
+    { name: 'outcome', wire: 'outcome', source: 'json', codec: ACK_OUTCOME_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: VOID_CODEC,
+}
+
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteMap {
     'piTuiCompanionDraft/watch': (
@@ -326,6 +377,16 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       request: CompanionDraftInsertRequest,
       signal?: AbortSignal,
     ) => Promise<PiTuiCompanionDraftInsertQuoteCall>
+    'piTuiCompanionDraft/watchRemote': (
+      leaseId: string,
+      signal?: AbortSignal,
+    ) => PiTuiCompanionDraftWatchCall
+    'piTuiCompanionDraft/ackRemote': (
+      leaseId: string,
+      requestId: string,
+      outcome: CompanionDraftInsertAckOutcome,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiCompanionDraftAckCall>
   }
 
   interface TypertRemoteNamespaceMap {
@@ -340,6 +401,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         request: CompanionDraftInsertRequest,
         signal?: AbortSignal,
       ): Promise<PiTuiCompanionDraftInsertQuoteCall>
+      watchRemote(leaseId: string, signal?: AbortSignal): PiTuiCompanionDraftWatchCall
+      ackRemote(
+        leaseId: string,
+        requestId: string,
+        outcome: CompanionDraftInsertAckOutcome,
+        signal?: AbortSignal,
+      ): Promise<PiTuiCompanionDraftAckCall>
     }
   }
 }

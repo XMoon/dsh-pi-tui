@@ -259,6 +259,15 @@ export interface LocalClientComposition {
    */
   readonly onStatus?: (status: LocalClientStatus) => void
   /**
+   * Remote-only (PR-1B): the Client-root exact lease source injected into the
+   * lease-aware allocation/presence/draft owners. Local compositions leave it
+   * absent and stay on the local/3 PID/Peer contract.
+   */
+  readonly leaseSource?: import('../../runtime/remote/remote-lease-source.ts').RemoteLeaseSource
+  /** Remote-only: disposer for the root lease owner; run AFTER
+   *  allocation.dispose() and BEFORE transport.dispose(). */
+  readonly disposeLeaseSource?: () => void | Promise<void>
+  /**
    * Surface-mode qualification records that are NOT a status change (the T34
    * admission-stop notification, the T36 private-RPC proof). Routed to the same
    * private sink; production never emits them.
@@ -761,6 +770,7 @@ async function startSurfaceLocalClient(
   const allocation = createSessionAllocationClient({
     remote: sessionAllocationRemote,
     generation: transport.connection.generation,
+    ...(composition.leaseSource === undefined ? {} : { leaseSource: composition.leaseSource }),
     ...(composition.diag === undefined ? {} : { diag: composition.diag }),
   } satisfies SessionAllocationClientOptions)
   /**
@@ -1029,6 +1039,7 @@ async function startSurfaceLocalClient(
       ...(promptPresence === undefined ? {} : { promptPresence }),
       ...(companionDraft === undefined ? {} : { companionDraft }),
       ...(companionPanel === undefined ? {} : { companionPanel }),
+      ...(composition.leaseSource === undefined ? {} : { remoteLeaseSource: composition.leaseSource }),
       // M6 UX PR2: the SAME process-local daemon administration capability the
       // Client entry built; every surface revision re-borrows the SAME value.
       ...(composition.profileDaemonAdmin === undefined
@@ -1759,6 +1770,7 @@ async function startSurfaceLocalClient(
     try { sessionBrowserStatus.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { workspaceArchiveLifetime.abort(); workspaceArchive?.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     try { await allocation.dispose() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    try { await composition.disposeLeaseSource?.() } catch (cleanupError) { cleanupErrors.push(cleanupError) }
     let primary = error instanceof Error ? error : new Error(String(error))
     for (const cleanupError of cleanupErrors) primary = mergeCause(primary, cleanupError)
     throw primary
@@ -1870,6 +1882,9 @@ async function startSurfaceLocalClient(
       // the transport is still legal; an unconfirmed release never blocks exit
       // (represented process death remains the Host's lazy reclaim path).
       try { await allocation.dispose() } catch (error) { errors.push(error) }
+      // Remote-only root lease owner: after allocation released its scope and
+      // BEFORE the transport (the exact lease stream is closed last).
+      try { await composition.disposeLeaseSource?.() } catch (error) { errors.push(error) }
       // Stop the official Gateway/Connection BEFORE the Session Client goes
       // away: while the pump is live its Agent resolver must stay mounted; the
       // transport disposal is what aborts any remaining delivery task.

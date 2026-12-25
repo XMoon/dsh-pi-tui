@@ -37,9 +37,14 @@ import {
   type SessionAllocationAllocate,
   type SessionAllocationAllocated,
   type SessionAllocationClaimCut,
+  type SessionAllocationRemoteAllocate,
+  type SessionAllocationRemoteAllocated,
+  type SessionAllocationRemoteClaimCut,
+  type SessionAllocationRemoteReserve,
   type SessionAllocationReserve,
   type SessionAllocationReserved,
 } from '../../../runtime/remote/pi-tui-session-allocation-contract.ts'
+import type { PiTuiRemoteLeaseAuthority } from './remote-client.ts'
 import {
   readKernelProcess,
   sameKernelProcess,
@@ -64,6 +69,8 @@ export interface PiTuiSessionAllocationHostDeps {
   readonly sessionController: () => SessionAllocationControllerLike | undefined
   /** One fresh kernel read; defaults to the real platform reader. */
   readonly readProcess?: (pid: number) => KernelObservation
+  /** The Host-internal remote lease currentness authority. */
+  readonly leases: PiTuiRemoteLeaseAuthority
 }
 
 /** One process's committed allocation state. */
@@ -77,6 +84,24 @@ export interface SessionAllocationRecord {
   readonly claims: Map<number, string>
   /** A completed reexec transfer; no later acquire may use this record. */
   handedOff: boolean
+}
+
+/** One remote Lease's committed allocation state. The lease id IS the
+ *  lifecycle authority: the caller's exact Peer object is re-verified against
+ *  the lease authority on every request and after every await. */
+export interface SessionAllocationLeaseRecord {
+  readonly leaseId: string
+  highWaterRevision: number
+  readonly claims: Map<number, string>
+}
+
+type AllocationOwnerRef =
+  | { readonly kind: 'pid'; readonly pid: number }
+  | { readonly kind: 'lease'; readonly leaseId: string }
+
+interface AllocationClaimState {
+  highWaterRevision: number
+  readonly claims: Map<number, string>
 }
 
 /** Whether one fresh observation proves the process is in a terminal state at
@@ -126,6 +151,9 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
   private readonly readProcess: (pid: number) => KernelObservation
   /** The committed per-process records. */
   private readonly records = new Map<number, SessionAllocationRecord>()
+  /** The committed per-lease remote records. */
+  private readonly leaseRecords = new Map<string, SessionAllocationLeaseRecord>()
+  private readonly leases: PiTuiRemoteLeaseAuthority
   /** The row lifetime: a stopping scope refuses instead of committing. */
   private readonly lifecycle = new AbortController()
   /** The ONE Host FIFO for admission/reconciliation/create settlement. */
@@ -136,6 +164,7 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     super(ctx, PI_TUI_SESSION_ALLOCATION_NAMESPACE)
     this.deps = deps
     this.readProcess = deps.readProcess ?? readKernelProcess
+    this.leases = deps.leases
     ctx.effect(() => () => this.stop(), 'pi-tui-session-allocation')
   }
 
@@ -149,6 +178,11 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     return this.records.size
   }
 
+  /** The live remote lease record (qualification/tests; never a policy input). */
+  leaseRecordOf(leaseId: string): SessionAllocationLeaseRecord | undefined {
+    return this.leaseRecords.get(leaseId)
+  }
+
   /** Stop new admissions, await every already-dispatched create settlement,
    *  then release every record with the Host root. */
   private async stop(): Promise<void> {
@@ -160,6 +194,7 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     // `stopping` and refuse without touching the records.
     await this.queue
     this.records.clear()
+    this.leaseRecords.clear()
   }
 
   /**
@@ -179,7 +214,7 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
       // a refused request must not revoke the caller's still-held tokens.
       const caller = this.validateCut(request, true)
       if (caller === undefined) throw ownerInvalid('the calling process record could not be created')
-      if (request.kind === 'fresh' && this.isClaimedByAnother(request.sessionId, caller.pid)) {
+      if (request.kind === 'fresh' && this.isClaimedByAnother(request.sessionId, { kind: 'pid', pid: caller.pid })) {
         throw new RemoteError(
           'session/allocation-occupied',
           `Session allocation refused: "${request.sessionId}" is already claimed by another Daemon TUI`,
@@ -188,7 +223,7 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
       }
       this.commitCut(caller, request)
       const chosen = request.kind === 'workspace-new'
-        ? this.firstFreeCandidate(request.candidateIds, caller)
+        ? this.firstFreeCandidate(request.candidateIds, { kind: 'pid', pid: caller.pid })
         : request.sessionId
       const controller = this.deps.sessionController()
       if (controller === undefined) {
@@ -255,6 +290,139 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
       const record = this.validateCut(request, false)
       if (record === undefined) return
       this.commitCut(record, request)
+    })
+  }
+
+  /**
+   * ONE lease-aware remote `allocateRemote`: the SAME Host FIFO, occupancy and
+   * official create path as local allocation, but the caller's authority is
+   * the exact active Lease (no remote kernel PID is ever read).
+   *
+   * The remote success receipt leaves `claimId` OPTIONAL: if the captured
+   * lease stopped being current while the official create was awaited, the
+   * real Session receipt is still returned (the Session exists) but no
+   * occupancy is recorded and no claim token is fabricated.
+   */
+  async allocateRemote(
+    request: SessionAllocationRemoteAllocate,
+    signal: AbortSignal,
+  ): Promise<SessionAllocationRemoteAllocated> {
+    signal.throwIfAborted()
+    const invocation = this.requireOwner(signal)
+    this.requireLeaseCurrent(invocation, request.leaseId)
+    return await this.enqueue(async () => {
+      this.requireLiveScope(signal)
+      this.requireLeaseCurrent(invocation, request.leaseId)
+      const record = this.validateRemoteCut(request, true)
+      if (request.kind === 'fresh'
+        && this.isClaimedByAnother(request.sessionId, { kind: 'lease', leaseId: request.leaseId })) {
+        throw new RemoteError(
+          'session/allocation-occupied',
+          `Session allocation refused: "${request.sessionId}" is already claimed by another Daemon TUI`,
+          { sessionId: request.sessionId },
+        )
+      }
+      this.commitClaimState(record, request)
+      this.publishLeaseRecord(record)
+      const chosen = request.kind === 'workspace-new'
+        ? this.firstFreeCandidate(request.candidateIds, { kind: 'lease', leaseId: request.leaseId })
+        : request.sessionId
+      const controller = this.deps.sessionController()
+      if (controller === undefined) {
+        throw new Error('pi-tui-session-allocation: the official Host SessionController is not available')
+      }
+      const value = await controller.create({
+        workspaceId: request.workspaceId,
+        ...(chosen === undefined ? {} : { sessionId: chosen }),
+        ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
+      })
+      const actualId = typeof value?.sessionId === 'string' ? value.sessionId : ''
+      if (actualId === '') {
+        throw new Error('pi-tui-session-allocation: the official Session create returned no identity')
+      }
+      const requested = chosen === undefined ? {} : { requestedSessionId: chosen }
+      // Re-prove the EXACT captured lease after the official await: a lease
+      // that was invalidated or replaced during the create records no
+      // occupancy and returns only the real Session receipt.
+      if (this.leases.isCurrent(invocation.peer, request.leaseId)
+        && this.leaseRecords.get(request.leaseId) === record) {
+        record.claims.set(request.revision, actualId)
+        return { sessionId: actualId, claimId: request.revision, ...requested }
+      }
+      return { sessionId: actualId, ...requested }
+    })
+  }
+
+  /**
+   * ONE lease-aware remote `reserveRemote`: explicit sharing is allowed and
+   * handoff is not a remote path (the strict codec rejects a handoff field).
+   */
+  async reserveRemote(
+    request: SessionAllocationRemoteReserve,
+    signal: AbortSignal,
+  ): Promise<SessionAllocationReserved> {
+    signal.throwIfAborted()
+    const invocation = this.requireOwner(signal)
+    this.requireLeaseCurrent(invocation, request.leaseId)
+    return await this.enqueue(async () => {
+      this.requireLiveScope(signal)
+      this.requireLeaseCurrent(invocation, request.leaseId)
+      const record = this.validateRemoteCut(request, true)
+      this.commitClaimState(record, request)
+      this.publishLeaseRecord(record)
+      record.claims.set(request.revision, request.sessionId)
+      return { sessionId: request.sessionId, claimId: request.revision }
+    })
+  }
+
+  /** ONE lease-aware remote `syncRemote`: revoke this Lease's unkept claims. */
+  async syncRemote(request: SessionAllocationRemoteClaimCut, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const invocation = this.requireOwner(signal)
+    this.requireLeaseCurrent(invocation, request.leaseId)
+    return await this.enqueue(async () => {
+      this.requireLiveScope(signal)
+      this.requireLeaseCurrent(invocation, request.leaseId)
+      const existing = this.leaseRecords.get(request.leaseId)
+      if (existing === undefined) return
+      this.validateClaimState(existing, request)
+      this.commitClaimState(existing, request)
+    })
+  }
+
+  /** The exact Peer object + currently active Lease gate for a remote call. */
+  private requireLeaseCurrent(invocation: RemoteInvocation, leaseId: string): void {
+    if (!this.leases.isCurrent(invocation.peer, leaseId)) {
+      throw ownerInvalid('the remote lease is not current for this peer')
+    }
+  }
+
+  /** Validate one remote lease cut WITHOUT mutating the committed records. */
+  private validateRemoteCut(
+    cut: SessionAllocationRemoteClaimCut,
+    createRecord: boolean,
+  ): SessionAllocationLeaseRecord {
+    const existing = this.leaseRecords.get(cut.leaseId)
+    if (existing === undefined) {
+      if (!createRecord) throw ownerInvalid('the remote lease has no allocation record')
+      const draft: SessionAllocationLeaseRecord = {
+        leaseId: cut.leaseId,
+        highWaterRevision: 0,
+        claims: new Map(),
+      }
+      this.validateClaimState(draft, cut)
+      return draft
+    }
+    this.validateClaimState(existing, cut)
+    return existing
+  }
+
+  /** Publish one remote lease record and subscribe its exact invalidation. */
+  private publishLeaseRecord(record: SessionAllocationLeaseRecord): void {
+    if (this.leaseRecords.get(record.leaseId) === record) return
+    this.leaseRecords.set(record.leaseId, record)
+    this.leases.onInvalidated(record.leaseId, () => {
+      if (this.leaseRecords.get(record.leaseId) === record) this.leaseRecords.delete(record.leaseId)
     })
   }
 
@@ -327,6 +495,13 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     if (record.handedOff) {
       throw handoffInvalid('this process completed a reexec handoff and may not acquire again')
     }
+    this.validateClaimState(record, cut)
+    return record
+  }
+
+  /** The shared revision/keep validation applied to local process records and
+   *  remote lease records alike. */
+  private validateClaimState(record: AllocationClaimState, cut: { readonly revision: number; readonly keep: readonly number[] }): void {
     if (cut.revision <= record.highWaterRevision) {
       throw new RemoteError(
         'session/allocation-stale',
@@ -344,18 +519,22 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
         )
       }
     }
-    return record
   }
 
-  /** Commit one validated cut: publish the record, advance the high-water
-   *  mark, and revoke every own claim not named in `keep`. */
-  private commitCut(record: SessionAllocationRecord, cut: SessionAllocationClaimCut): void {
-    if (record.handedOff) throw handoffInvalid('this process completed a reexec handoff and may not acquire again')
+  /** Commit one validated cut's shared claim state. */
+  private commitClaimState(record: AllocationClaimState, cut: { readonly revision: number; readonly keep: readonly number[] }): void {
     const keep = new Set(cut.keep)
     record.highWaterRevision = cut.revision
     for (const token of [...record.claims.keys()]) {
       if (!keep.has(token)) record.claims.delete(token)
     }
+  }
+
+  /** Commit one validated local cut: publish the record, advance the
+   *  high-water mark, and revoke every own claim not named in `keep`. */
+  private commitCut(record: SessionAllocationRecord, cut: SessionAllocationClaimCut): void {
+    if (record.handedOff) throw handoffInvalid('this process completed a reexec handoff and may not acquire again')
+    this.commitClaimState(record, cut)
     this.records.set(record.pid, record)
   }
 
@@ -369,10 +548,17 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     }
   }
 
-  /** Whether another live process currently claims this exact Session. */
-  private isClaimedByAnother(sessionId: string, callerPid: number): boolean {
+  /** Whether another live owner (local process or remote lease) currently
+   *  claims this exact Session. */
+  private isClaimedByAnother(sessionId: string, caller: AllocationOwnerRef): boolean {
     for (const [pid, record] of this.records) {
-      if (pid === callerPid) continue
+      if (caller.kind === 'pid' && pid === caller.pid) continue
+      for (const claimed of record.claims.values()) {
+        if (claimed === sessionId) return true
+      }
+    }
+    for (const [leaseId, record] of this.leaseRecords) {
+      if (caller.kind === 'lease' && leaseId === caller.leaseId) continue
       for (const claimed of record.claims.values()) {
         if (claimed === sessionId) return true
       }
@@ -380,11 +566,11 @@ export class PiTuiSessionAllocationHostService extends TypertRemoteService {
     return false
   }
 
-  /** The first candidate not claimed by another process (own claims do not
+  /** The first candidate not claimed by another owner (own claims do not
    *  exclude). An all-claimed list is legal and means "create a new one". */
-  private firstFreeCandidate(candidateIds: readonly string[], caller: SessionAllocationRecord): string | undefined {
+  private firstFreeCandidate(candidateIds: readonly string[], caller: AllocationOwnerRef): string | undefined {
     for (const candidate of candidateIds) {
-      if (!this.isClaimedByAnother(candidate, caller.pid)) return candidate
+      if (!this.isClaimedByAnother(candidate, caller)) return candidate
     }
     return undefined
   }

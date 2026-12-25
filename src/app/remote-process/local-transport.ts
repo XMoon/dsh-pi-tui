@@ -30,6 +30,10 @@ import {
   type LocalInstanceRecord,
   type VerifiedLocalHost,
 } from './local-discovery.ts'
+import {
+  parseLocalRemoteHostIdentity,
+  type LocalRemoteHostIdentity,
+} from './local-remote-host-route.ts'
 
 /** The three official Node Client module entry specifiers. */
 const NODE_CLIENT_MODULES = [
@@ -106,7 +110,20 @@ export interface InstalledLocalClientTransport extends LocalClientTransport {
   awaitReady(options?: { readonly signal?: AbortSignal }): Promise<LocalClientTransport>
 }
 
-export interface StartLocalTransportOptions {
+/** One immutable remote Cookie snapshot captured by a single dispatch. */
+export interface RemoteCookieSnapshot {
+  readonly cookie: string
+  readonly revision: number
+}
+
+/** The root-owned, read-only remote Cookie revision source. The transport
+ *  never mutates it and keeps no second mutable Cookie copy. */
+export interface RemoteCookieSource {
+  current(): RemoteCookieSnapshot
+}
+
+/** Options shared by both transport modes. */
+export interface StartLocalTransportOptionsBase {
   /** Installed `@deepseek-ai/dsh/package.json` anchor. */
   readonly dshAnchor: string
   /**
@@ -118,10 +135,6 @@ export interface StartLocalTransportOptions {
   readonly modulesOverride?: LoadedLocalTransportModules
   /** Optional lifecycle signal for the first-generation wait. */
   readonly signal?: AbortSignal
-  /** Authenticated Host candidate and this Client process's Cookie. */
-  readonly host: VerifiedLocalHost
-  /** Client scope used to re-check the authenticated Host identity. */
-  readonly scope: LocalDiscoveryScope
   /** Client entry diagnostics sink for the owned socket-opening task. */
   readonly diag: Diag
   /** Qualification-only read-only observer of the official WebSocket carrier.
@@ -144,6 +157,139 @@ export interface StartLocalTransportOptions {
    * Host identity.
    */
   readonly onFatal?: (error: unknown) => void
+}
+
+/** The local Host transport: 100% unchanged local semantics. */
+export interface StartLocalTransportOptionsLocal extends StartLocalTransportOptionsBase {
+  readonly mode?: 'local'
+  /** Authenticated Host candidate and this Client process's Cookie. */
+  readonly host: VerifiedLocalHost
+  /** Client scope used to re-check the authenticated Host identity. */
+  readonly scope: LocalDiscoveryScope
+}
+
+/** The remote Host transport: canonical base URL, read-only Cookie source. */
+export interface StartLocalTransportOptionsRemote extends StartLocalTransportOptionsBase {
+  readonly mode: 'remote'
+  /** Canonical trailing-slash base URL (preserves a reverse-proxy subpath). */
+  readonly baseUrl: string
+  /** The root-owned read-only Cookie revision source. */
+  readonly cookieSource: RemoteCookieSource
+  /** The installed DSH runtime version this Client requires the Host to match. */
+  readonly dshVersion: string
+}
+
+export type StartLocalTransportOptions =
+  | StartLocalTransportOptionsLocal
+  | StartLocalTransportOptionsRemote
+
+/** Why a remote authentication failure was reported (401 vs 403 copy). */
+export type RemoteAuthFailureKind = 'expired' | 'access-denied'
+
+/**
+ * A CURRENT remote authentication failure (401 expired Cookie or 403 access
+ * denied). It carries the stable `HOST_AUTH_FAILED` code and never any Cookie
+ * or token value.
+ */
+export class RemoteAuthFailureError extends LocalScopeError {
+  readonly kind: RemoteAuthFailureKind
+  readonly status: 401 | 403
+
+  constructor(kind: RemoteAuthFailureKind, status: 401 | 403, message: string) {
+    super('HOST_AUTH_FAILED', message)
+    this.name = 'RemoteAuthFailureError'
+    this.kind = kind
+    this.status = status
+  }
+}
+
+/** Validate and normalize a remote transport base URL. A trailing slash is
+ *  mandatory and the subpath is preserved by every resolution below. */
+function canonicalRemoteBaseUrl(value: string): URL {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error('remote transport: baseUrl must be an absolute http(s) URL')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('remote transport: baseUrl must use http or https')
+  }
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw new Error('remote transport: baseUrl must be a canonical URL without credentials, query or hash')
+  }
+  if (!url.pathname.endsWith('/')) {
+    throw new Error('remote transport: baseUrl must be a canonical trailing-slash URL')
+  }
+  return url
+}
+
+/**
+ * Resolve one logical request against the trailing-slash base and refuse any
+ * escape: protocol-relative input, a cross-origin URL or a path outside the
+ * base pathname prefix. A single leading `/` is stripped so the Host-root
+ * adapters (`/api/...`) anchor cleanly under a reverse-proxy subpath.
+ */
+function resolveRemoteUrlUnderBase(base: URL, input: string | URL): URL {
+  if (typeof input === 'string' && input.startsWith('//')) {
+    throw new Error('remote transport: refusing a protocol-relative URL')
+  }
+  let url: URL
+  if (typeof input === 'string' && input.startsWith('/')) {
+    url = new URL(input.slice(1), base)
+  } else if (typeof input === 'string') {
+    url = new URL(input, base)
+  } else {
+    url = new URL(input.href)
+  }
+  if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) {
+    throw new Error(`remote transport: refusing a URL outside the authenticated base path (${url.pathname})`)
+  }
+  return url
+}
+
+/** A closed-state error WebSocket wrapper used after dispose/fatal: no socket
+ *  is ever created. Its error/close events fire in a microtask so a caller
+ *  that attaches listeners synchronously still observes the termination. */
+function closedWebSocket(error: Error): ConnectionWebSocketLike {
+  type Listener = (event: { readonly data?: unknown }) => void
+  const listeners = new Map<string, Set<Listener>>()
+  let fired = false
+  const fire = (): void => {
+    if (fired) return
+    fired = true
+    for (const [type, set] of [...listeners]) {
+      for (const listener of [...set]) {
+        try { listener((type === 'error' ? { error } : {}) as { readonly data?: unknown }) } catch { /* isolated */ }
+      }
+    }
+    listeners.clear()
+  }
+  queueMicrotask(fire)
+  return {
+    get readyState(): number { return WebSocket.CLOSED },
+    send(): void { throw error },
+    close(): void {},
+    addEventListener(type, listener, options): void {
+      let set = listeners.get(type)
+      if (set === undefined) {
+        set = new Set()
+        listeners.set(type, set)
+      }
+      if (options?.once === true) {
+        const once: Listener = event => {
+          listeners.get(type)?.delete(once)
+          listener(event)
+        }
+        set.add(once)
+      } else {
+        set.add(listener)
+      }
+    },
+    removeEventListener(type, listener): void {
+      listeners.get(type)?.delete(listener)
+    },
+  }
 }
 
 /** The loose carrier operations this transport uses; `ws` supplies them. */
@@ -795,6 +941,15 @@ export async function installLocalTransport(
   context: Context,
   options: StartLocalTransportOptions,
 ): Promise<InstalledLocalClientTransport> {
+  if (options.mode === 'remote') return await installRemoteTransport(context, options)
+  return await installLocalTransportLocal(context, options)
+}
+
+/** The local Host transport (unchanged local semantics). */
+async function installLocalTransportLocal(
+  context: Context,
+  options: StartLocalTransportOptionsLocal,
+): Promise<InstalledLocalClientTransport> {
   const { dshAnchor, host, scope, diag } = options
   const modules = options.modulesOverride ?? await loadLocalTransportModules(dshAnchor)
   const origin = host.record.origin
@@ -1068,6 +1223,348 @@ export async function installLocalTransport(
         })()
         // A later caller awaiting the same disposal must not swallow the
         // unhandled-rejection contract of the first caller's race slot.
+        disposalPromise.catch(() => {})
+        return await disposalPromise
+      },
+    }
+    return handle
+  } catch (error) {
+    const cleanupErrors = await unwind()
+    const primary = error instanceof Error ? error : new Error(String(error))
+    for (const cleanupError of cleanupErrors) mergeCause(primary, cleanupError)
+    if (cleanupErrors.length > 0) (primary as Error & { cleanupFailed?: boolean }).cleanupFailed = true
+    throw primary
+  }
+}
+
+/**
+ * Install the REMOTE transport over the same three official Node Client
+ * halves. The local Host semantics stay in `installLocalTransportLocal` and are
+ * untouched; this path:
+ *
+ * - resolves every logical URL against the canonical trailing-slash base URL
+ *   (a reverse-proxy subpath such as `/ui/` is preserved and escapes refused);
+ * - captures ONE immutable `RemoteCookieSource` snapshot per dispatch and
+ *   attaches it to both the HTTP Cookie header and the WebSocket upgrade;
+ * - never retries/replays: a CURRENT 401/403 is a synchronous fatal that
+ *   closes all wrappers and terminates all sockets; a stale-revision or
+ *   stale-generation failure only fails its own call;
+ * - drains and terminates an unexpected WS upgrade response;
+ * - verifies the `/api/pi-tui.remote-host` identity on first generation and
+ *   fails closed when the instanceId drifts across reconnect.
+ */
+async function installRemoteTransport(
+  context: Context,
+  options: StartLocalTransportOptionsRemote,
+): Promise<InstalledLocalClientTransport> {
+  const { dshAnchor, diag } = options
+  const base = canonicalRemoteBaseUrl(options.baseUrl)
+  const cookieSource = options.cookieSource
+  const modules = options.modulesOverride ?? await loadLocalTransportModules(dshAnchor)
+
+  let disposed = false
+  let disposalPromise: Promise<void> | undefined
+  const disposal = new AbortController()
+  let fatalReported = false
+  let live = false
+  let fatalError: unknown
+  let rejectFatal: ((error: unknown) => void) | undefined
+  const fatal = new Promise<never>((_, reject) => { rejectFatal = reject })
+  fatal.catch(() => {})
+  const sockets = new Set<RawSocket>()
+  const wrappers = new Set<ConnectionWebSocketLike>()
+  let connection: LocalTransportConnection | undefined
+  let connectionEpoch = 0
+  let observedGeneration: unknown
+  let unsubscribeRemoteGeneration: (() => void) | undefined
+  let verifiedInstanceId: string | undefined
+  let identityVerified = false
+  let identityCheckSeq = 0
+
+  const reportFatal = (error: unknown): void => {
+    if (disposed || fatalReported) return
+    fatalReported = true
+    fatalError = error
+    // Synchronous close of every live handle, never waiting for the async
+    // outer stop(): no later request or socket may slip through this window.
+    for (const wrapper of [...wrappers]) {
+      try { wrapper.close() } catch { /* isolated */ }
+    }
+    for (const socket of [...sockets]) {
+      try { socket.terminate() } catch { /* isolated */ }
+    }
+    if (live) {
+      options.onFatal?.(error)
+      return
+    }
+    rejectFatal?.(error)
+  }
+
+  const reportRemoteAuthFailure = (status: 401 | 403): void => {
+    if (disposed || fatalReported) return
+    reportFatal(status === 401
+      ? new RemoteAuthFailureError('expired', 401, 'remote transport: authentication expired — sign in again with --relogin')
+      : new RemoteAuthFailureError('access-denied', 403, 'remote transport: access denied — this Host does not allow this client'))
+  }
+
+  const authDispatchIsCurrent = (revision: number, epochAtDispatch: number): boolean =>
+    cookieSource.current().revision === revision && connectionEpoch === epochAtDispatch
+
+  const fetchRemote = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+    if (disposed || fatalReported) {
+      throw fatalError ?? new Error('remote transport: the transport is disposed or has failed')
+    }
+    const url = resolveRemoteUrlUnderBase(base, input)
+    const snapshot = cookieSource.current()
+    const epochAtDispatch = connectionEpoch
+    const headers = new Headers(init.headers)
+    headers.set('cookie', snapshot.cookie)
+    const request: LocalRequestInit = { ...init, headers, redirect: 'manual', cache: 'no-store' }
+    const response = await fetch(url, request)
+    if (response.status === 401 || response.status === 403) {
+      if (init.signal?.aborted !== true
+        && !disposed && !fatalReported
+        && authDispatchIsCurrent(snapshot.revision, epochAtDispatch)) {
+        reportRemoteAuthFailure(response.status)
+      }
+    }
+    return response
+  }
+
+  const createWebSocket = (url: string): ConnectionWebSocketLike => {
+    if (disposed || fatalReported) {
+      return closedWebSocket(fatalError instanceof Error
+        ? fatalError
+        : new Error('remote transport: the transport is disposed or has failed'))
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      throw new Error('remote transport: refused a malformed WebSocket URL')
+    }
+    const expectedProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
+    if (parsed.protocol !== expectedProtocol
+      || parsed.username !== '' || parsed.password !== ''
+      || parsed.hostname !== base.hostname || parsed.port !== base.port
+      || !parsed.pathname.startsWith(base.pathname)) {
+      throw new Error(`remote transport: refusing a WebSocket outside the authenticated base (${url})`)
+    }
+    const snapshot = cookieSource.current()
+    const epochAtDispatch = connectionEpoch
+    const wrapper = lazyWebSocket(async () => {
+      const socket = new WebSocket(url, { headers: { Cookie: snapshot.cookie } }) as unknown as RawSocket
+      ;(socket as unknown as { on(event: string, listener: (...args: unknown[]) => void): void }).on(
+        'unexpected-response',
+        (_request: unknown, response: unknown) => {
+          const res = response as { statusCode?: number; resume?(): void }
+          const status = res.statusCode
+          const shouldFatal = (status === 401 || status === 403)
+            && !disposed && !fatalReported
+            && authDispatchIsCurrent(snapshot.revision, epochAtDispatch)
+          try { res.resume?.() } catch { /* drain best-effort */ }
+          try { socket.terminate() } catch { /* already closed */ }
+          if (shouldFatal) reportRemoteAuthFailure(status as 401 | 403)
+        },
+      )
+      return socket
+    }, socket => {
+      sockets.add(socket)
+      socket.once('close', () => { sockets.delete(socket) })
+    }, diag, () => { wrappers.delete(wrapper) })
+    wrappers.add(wrapper)
+    return wrapper
+  }
+
+  const readRemoteIdentity = async (signal?: AbortSignal): Promise<LocalRemoteHostIdentity> => {
+    const url = new URL('api/pi-tui.remote-host', base)
+    const response = await fetchRemote(url, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (!response.ok) {
+      try { await response.body?.cancel() } catch { /* body already consumed */ }
+      throw new LocalScopeError(
+        'HOST_IDENTITY_MISMATCH',
+        `remote transport: the Host identity probe answered HTTP ${response.status}`,
+      )
+    }
+    const body: unknown = await response.json()
+    let identity: LocalRemoteHostIdentity
+    try {
+      identity = parseLocalRemoteHostIdentity(body)
+    } catch (error) {
+      throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'remote transport: the Host identity reply is malformed', error)
+    }
+    if (identity.dshVersion !== options.dshVersion) {
+      throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'remote transport: the Host DSH runtime version does not match this Client')
+    }
+    return identity
+  }
+
+  const verifyRemoteIdentity = async (signal?: AbortSignal): Promise<void> => {
+    const identity = await readRemoteIdentity(signal)
+    if (verifiedInstanceId === undefined) verifiedInstanceId = identity.instanceId
+    else if (identity.instanceId !== verifiedInstanceId) {
+      throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'remote transport: the Host instanceId changed across reconnect')
+    }
+  }
+
+  let typertFiber: Fiber | undefined
+  let connectionFiber: Fiber | undefined
+  let gatewayFiber: Fiber | undefined
+
+  const unwind = async (): Promise<unknown[]> => {
+    disposed = true
+    disposal.abort(new Error('remote transport: disposed'))
+    unsubscribeRemoteGeneration?.()
+    unsubscribeRemoteGeneration = undefined
+    const errors: unknown[] = []
+    for (const wrapper of wrappers) {
+      try { wrapper.close() } catch (error) { errors.push(error) }
+    }
+    try { await closeRemainingSockets(sockets, diag) } catch (error) { errors.push(error) }
+    for (const [label, fiber] of [
+      ['gateway', gatewayFiber],
+      ['connection', connectionFiber],
+      ['typert', typertFiber],
+    ] as const) {
+      if (fiber === undefined) continue
+      try { await disposeFiberWithinDeadline(fiber, label, diag) } catch (error) { errors.push(error) }
+    }
+    return errors
+  }
+
+  try {
+    options.signal?.throwIfAborted()
+    typertFiber = context.plugin(modules.typert)
+    await typertFiber
+    options.signal?.throwIfAborted()
+
+    connectionFiber = context.plugin(connectionContext => {
+      modules.connection.installConnection(connectionContext, {
+        interactions: 'answer',
+        transport: {
+          fetch: fetchRemote,
+          createWebSocket: url => {
+            const socket = createWebSocket(url)
+            options.qualificationWebSocketObserver?.(url, socket)
+            return socket
+          },
+          streamBaseUrl: options.baseUrl,
+        },
+      })
+    })
+    await connectionFiber
+    options.signal?.throwIfAborted()
+
+    gatewayFiber = context.plugin(modules.gateway)
+    await gatewayFiber
+    options.signal?.throwIfAborted()
+
+    const installed = context.get('connection') as LocalTransportConnection | undefined
+    if (installed === undefined) throw new Error('remote transport: the official Connection service did not install')
+    connection = installed
+    observedGeneration = installed.generation.getSnapshot()
+    unsubscribeRemoteGeneration = installed.generation.subscribe(() => {
+      const next = installed.generation.getSnapshot()
+      if (Object.is(next, observedGeneration)) return
+      observedGeneration = next
+      if (next === undefined) return
+      // Only a NEW CONNECTED generation invalidates prior dispatch fences: a
+      // plain disconnect must not silently swallow a CURRENT 401/403 that is
+      // still answering an in-flight request.
+      connectionEpoch += 1
+      if (!identityVerified) return
+      const seq = ++identityCheckSeq
+      void (async () => { // allowlist: identity verify on reconnect — every rejection is caught and routed to reportFatal, never unhandled
+        try {
+          await verifyRemoteIdentity()
+          if (seq !== identityCheckSeq) return
+        } catch (error) {
+          if (disposed || seq !== identityCheckSeq) return
+          reportFatal(error instanceof Error ? error : new Error(String(error)))
+        }
+      })()
+    })
+
+    let readyPromise: Promise<LocalClientTransport> | undefined
+    const handle: InstalledLocalClientTransport = {
+      connection: installed,
+      status(): LocalTransportStatus {
+        const state = installed.state.getSnapshot()
+        const generation = installed.generation.getSnapshot()
+        const transport: ConnectionState = state === 'disconnected'
+          ? 'disconnected'
+          : state === 'connected' && generation !== undefined
+            ? 'connected'
+            : 'connecting'
+        return {
+          transport,
+          ...(transport === 'connected' && generation !== undefined
+            ? { generationId: generation.id, hostHome: generation.host.home }
+            : {}),
+          activeWrappers: wrappers.size,
+          liveSockets: sockets.size,
+        }
+      },
+      async awaitReady(readyOptions: { readonly signal?: AbortSignal } = {}): Promise<LocalClientTransport> {
+        readyPromise ??= (async () => {
+          if (disposed) throw new Error('remote transport: disposed before readiness')
+          const startupLifetime = new AbortController()
+          const aborted = (): void => { startupLifetime.abort(readyOptions.signal?.reason) }
+          if (readyOptions.signal?.aborted === true) aborted()
+          else readyOptions.signal?.addEventListener('abort', aborted, { once: true })
+          const readySignal = readyOptions.signal === undefined
+            ? AbortSignal.any([startupLifetime.signal, disposal.signal])
+            : AbortSignal.any([startupLifetime.signal, disposal.signal, readyOptions.signal])
+          try {
+            await Promise.race([waitForFirstGeneration(installed, readySignal), fatal])
+            try {
+              await verifyRemoteIdentity(readySignal)
+            } catch (error) {
+              if (readySignal.aborted) throw error
+              reportFatal(error)
+              throw fatalError ?? error
+            }
+            if (fatalError !== undefined) throw fatalError
+            identityVerified = true
+            live = true
+            return handle
+          } finally {
+            readyOptions.signal?.removeEventListener('abort', aborted)
+            startupLifetime.abort()
+          }
+        })()
+        return await readyPromise
+      },
+      async authenticatedFetch(input: string | URL, init?: RequestInit): Promise<Response> {
+        if (disposed || !live) {
+          throw new Error('remote transport: the authenticated fetch is unavailable before connection or after disposal')
+        }
+        if (fatalError !== undefined) throw fatalError
+        if (installed.generation.getSnapshot() === undefined) {
+          throw new LocalScopeError('HOST_UNRESPONSIVE', 'remote transport: no current authenticated Host generation')
+        }
+        return await fetchRemote(input, init)
+      },
+      dropWebSocketsForQualification(): void {
+        for (const socket of [...sockets]) {
+          if (socket.readyState < WebSocket.CLOSED) socket.terminate()
+        }
+      },
+      async dispose(): Promise<void> {
+        if (disposalPromise !== undefined) return await disposalPromise
+        disposed = true
+        disposalPromise = (async () => {
+          const errors = await unwind()
+          if (errors.length === 0) return
+          const primary = errors[0] instanceof Error ? errors[0] : new Error(String(errors[0]))
+          for (const secondary of errors.slice(1)) mergeCause(primary, secondary)
+          ;(primary as Error & { cleanupFailed?: boolean }).cleanupFailed = true
+          throw primary
+        })()
         disposalPromise.catch(() => {})
         return await disposalPromise
       },

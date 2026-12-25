@@ -27,6 +27,7 @@ import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../runtime/remote/pi-tui-fi
 import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../runtime/remote/pi-tui-terminal-progress-contract.ts'
 import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-web-access-contract.ts'
 import { PI_TUI_REMOTE_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-remote-access-contract.ts'
+import { PI_TUI_REMOTE_CLIENT_NAMESPACE } from '../../runtime/remote/pi-tui-remote-client-contract.ts'
 import { isConcreteBindHost, parseLocalBindOrigin } from '../../runtime/remote/network-policy.ts'
 import { PI_TUI_ACP_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-acp-access-contract.ts'
 import { PI_TUI_SKILLS_NAMESPACE } from '../../runtime/remote/pi-tui-skills-contract.ts'
@@ -495,6 +496,7 @@ export function collectHostEntryStatus(
     // disabled, and the toggle must never be a Web-composition prerequisite.
     PI_TUI_WEB_ACCESS_NAMESPACE,
     PI_TUI_REMOTE_ACCESS_NAMESPACE,
+    PI_TUI_REMOTE_CLIENT_NAMESPACE,
     // The ACP listener control facade is a Host-ready service even though the
     // listener itself stays OFF by default: Ready must not depend on the socket
     // being enabled, only on the control service being reachable.

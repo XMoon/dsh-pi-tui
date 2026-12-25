@@ -325,12 +325,12 @@ test('presence routing orders live viewers by most recent accepted activity', { 
     await syncPresence(wire, first, 'companion-draft-order', 1)
     await syncPresence(wire, second, 'companion-draft-order', 1)
     const service = host.ctx.reflect.get('piTuiPromptPresence') as {
-      peersViewingSession(sessionId: string): readonly string[]
+      watcherTargetsViewingSession(sessionId: string): readonly string[]
     }
-    assert.deepEqual(service.peersViewingSession('companion-draft-order'), [second.id, first.id])
+    assert.deepEqual(service.watcherTargetsViewingSession('companion-draft-order'), [`peer:${second.id}`, `peer:${first.id}`])
     await syncPresence(wire, first, 'companion-draft-order', 2)
-    assert.deepEqual(service.peersViewingSession('companion-draft-order'), [first.id, second.id])
-    assert.deepEqual(service.peersViewingSession('unknown-session'), [])
+    assert.deepEqual(service.watcherTargetsViewingSession('companion-draft-order'), [`peer:${first.id}`, `peer:${second.id}`])
+    assert.deepEqual(service.watcherTargetsViewingSession('unknown-session'), [])
   } finally {
     await wire.dispose()
   }

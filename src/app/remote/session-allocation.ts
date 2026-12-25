@@ -1,13 +1,14 @@
 /**
  * The ONE narrow Client-root Session-allocation adapter of the Daemon surface.
  *
- * It owns the exact Client process kernel identity, ONE monotonic acquisition
- * revision, the exact claim tokens this process still holds and their exact
- * retained `tuiMainView` reference wrappers. It is NOT a second current-Session
- * authority, a navigation gate, a Session lifetime owner or a persisted store:
- * the existing `SessionTransitionGate`/`SessionOperationBarrier` still own
- * navigation, and the official `ClientSessions` catalogue/reference remains the
- * only Client Session authority.
+ * It owns the exact Client process kernel identity (local) or the exact remote
+ * Lease (remote), ONE monotonic acquisition revision, the exact claim tokens
+ * this process still holds and their exact retained `tuiMainView` reference
+ * wrappers. It is NOT a second current-Session authority, a navigation gate,
+ * a Session lifetime owner or a persisted store: the existing
+ * `SessionTransitionGate`/`SessionOperationBarrier` still own navigation, and
+ * the official `ClientSessions` catalogue/reference remains the only Client
+ * Session authority.
  *
  * Coalescing rules (the load-bearing part):
  *
@@ -23,10 +24,16 @@
  *   non-newer revision).
  * - A cross-PID reexec holds the current Session's real claims across the
  *   parent teardown; a same-PID surface revision holds them across the gap.
+ * - Remote: a stable Client claim key (root-monotonic revision) is separate
+ *   from the optional Host wire claim token and its owning exact Lease. The
+ *   lease invalidation only clears the token (never releases the retained
+ *   reference); a new Lease recovers all still-held records sequentially via
+ *   `reserveRemote`, and remote dispose never dispatches a terminal sync.
  *
  * @module @xmoon76/dsh-pi-tui/app/remote/session-allocation
  */
 
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { createDiag, type Diag } from '../../runtime/process/diagnostics.ts'
 import { runOwned } from '../../runtime/process/tasks.ts'
@@ -35,13 +42,22 @@ import {
   type KernelProcessIdentity,
 } from '../../runtime/native-process/identity.ts'
 import type {
+  PiTuiSessionAllocationAllocateRemoteCall,
   PiTuiSessionAllocationAllocateCall,
   PiTuiSessionAllocationNamespace,
   PiTuiSessionAllocationReserveCall,
+  PiTuiSessionAllocationReserveRemoteCall,
   SessionAllocationClaimCut,
+  SessionAllocationRemoteAllocated,
+  SessionAllocationRemoteClaimCut,
+  SessionAllocationReserved,
 } from '../../runtime/remote/pi-tui-session-allocation-contract.ts'
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 import type { MainSurfaceReference } from '../../runtime/remote/session-reference.ts'
+import type {
+  ActiveRemoteLease,
+  RemoteLeaseSource,
+} from '../../runtime/remote/remote-lease-source.ts'
 import type {
   SessionAllocationAcquisition,
   SessionAllocationClientPort,
@@ -49,8 +65,10 @@ import type {
   SessionAllocationIntent,
 } from '../../runtime/remote/session-allocation-port.ts'
 
-/** One local claim token and where it is in its lifecycle. */
+/** One local claim record: a stable Client key plus its lifecycle state. */
 interface ClaimRecord {
+  /** Client-side opaque stable record key. Local = the Host wire token;
+   *  remote = the root-monotonic acquisition revision. */
   readonly claimId: number
   readonly sessionId: string
   /** `pending` = allocated/reserved but not yet bound to a retained reference;
@@ -61,6 +79,13 @@ interface ClaimRecord {
   wrapper?: MainSurfaceReference
   /** The exact official reference was observed to release normally. */
   released: boolean
+  /** Remote only: the Host wire claim token confirmed for `lease`. */
+  wireClaimId?: number
+  /** Remote only: the exact lease snapshot the wire token belongs to. */
+  lease?: ActiveRemoteLease
+  /** Remote only: an allocate receipt binds tokenless; an explicit reserve
+   *  grant requires a still-current confirmed lease. */
+  origin?: 'allocate' | 'reserve'
 }
 
 export interface SessionAllocationClientOptions {
@@ -76,6 +101,12 @@ export interface SessionAllocationClientOptions {
   readonly identity?: KernelProcessIdentity
   /** Optional diagnostic sink; an owned one is created when omitted. */
   readonly diag?: Diag
+  /**
+   * Remote-only: the Client-root exact lease source. When present the adapter
+   * uses the lease-aware descriptors (`allocateRemote`/`reserveRemote`/
+   * `syncRemote`) and never reads a local kernel identity.
+   */
+  readonly leaseSource?: RemoteLeaseSource
 }
 
 /** Read the Dev/TUI diagnostic identity of this Client process. */
@@ -88,11 +119,41 @@ function captureSelfIdentity(): KernelProcessIdentity {
   return observation.identity
 }
 
+/** Wait for a shared operation but let THIS caller's signal stop its own wait. */
+function awaitWithOwnSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('session allocation: aborted'))
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      reject(signal.reason instanceof Error ? signal.reason : new Error('session allocation: aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    operation.then(
+      value => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
 /** The ONE Client-root allocation adapter. */
 export function createSessionAllocationClient(
   options: SessionAllocationClientOptions,
 ): SessionAllocationClientPort {
-  const identity = options.identity ?? captureSelfIdentity()
+  const leaseSource = options.leaseSource
+  const remoteMode = leaseSource !== undefined
+  const identity = remoteMode ? undefined : (options.identity ?? captureSelfIdentity())
   const diag = options.diag ?? createDiag({ stderrLevel: 'off' })
   const ownsDiag = options.diag === undefined
   const claims = new Map<number, ClaimRecord>()
@@ -114,7 +175,13 @@ export function createSessionAllocationClient(
    *  not a reconnect; a later undefined→id transition is). */
   let sawGeneration = lastGenerationId !== undefined
   let unsubscribeGeneration: (() => void) | undefined
+  let unsubscribeLease: (() => void) | undefined
   const syncLabel = 'session allocation sync'
+
+  /** Remote-only recovery state for the currently observed lease. */
+  let observedLease: ActiveRemoteLease | undefined = leaseSource?.getSnapshot()
+  let recoveryFailedLeaseId: string | undefined
+  let preDispatchRecovery: Promise<void> | undefined
 
   const nextRevision = (): number => {
     revision += 1
@@ -122,10 +189,42 @@ export function createSessionAllocationClient(
   }
 
   const buildCut = (): SessionAllocationClaimCut => ({
-    identity,
+    identity: identity!,
     revision: nextRevision(),
     keep: [...claims.keys()],
   })
+
+  /** Remote: the exact confirmed still-held wire tokens for THIS lease only. */
+  const confirmedWireTokens = (lease: ActiveRemoteLease): number[] => {
+    const tokens: number[] = []
+    for (const claim of claims.values()) {
+      if (claim.released) continue
+      if (claim.wireClaimId === undefined) continue
+      if (!Object.is(claim.lease, lease)) continue
+      tokens.push(claim.wireClaimId)
+    }
+    return tokens
+  }
+
+  const buildRemoteCut = (lease: ActiveRemoteLease): SessionAllocationRemoteClaimCut => ({
+    leaseId: lease.leaseId,
+    revision: nextRevision(),
+    keep: confirmedWireTokens(lease),
+  })
+
+  /**
+   * Remote: whether any still-held non-pending record lacks a confirmed wire
+   * token for the EXACT lease. Derived from `claims` on every check — never a
+   * separately tracked shadow flag — so a tokenless receipt that is bound
+   * after an earlier empty reconcile can never miss recovery.
+   */
+  const hasUnrecoveredHeldClaims = (lease: ActiveRemoteLease): boolean => {
+    for (const claim of claims.values()) {
+      if (claim.released || claim.state === 'pending') continue
+      if (claim.wireClaimId === undefined || !Object.is(claim.lease, lease)) return true
+    }
+    return false
+  }
 
   const rpcSignal = (scopeSignal: AbortSignal | undefined): AbortSignal =>
     scopeSignal === undefined
@@ -144,6 +243,57 @@ export function createSessionAllocationClient(
     })
     everUsed = true
     return grant
+  }
+
+  /** Remote: record an allocate receipt. `claimId` (the wire token) is
+   *  optional and is installed ONLY when the exact captured lease is still
+   *  current; the stable Client record key is always the acquisition revision. */
+  const recordRemoteAllocated = (
+    value: SessionAllocationRemoteAllocated,
+    stableKey: number,
+    lease: ActiveRemoteLease,
+  ): SessionAllocationGrant => {
+    const leaseNow = leaseSource!.getSnapshot()
+    const wireClaimId = value.claimId !== undefined && Object.is(leaseNow, lease)
+      ? value.claimId
+      : undefined
+    claims.set(stableKey, {
+      claimId: stableKey,
+      sessionId: value.sessionId,
+      state: 'pending',
+      released: false,
+      origin: 'allocate',
+      ...(wireClaimId === undefined ? {} : { wireClaimId, lease }),
+    })
+    everUsed = true
+    return {
+      sessionId: value.sessionId,
+      claimId: stableKey,
+      ...(value.requestedSessionId === undefined ? {} : { requestedSessionId: value.requestedSessionId }),
+    }
+  }
+
+  /** Remote: record an explicit reserve grant. A stale-lease reply yields NO
+   *  usable grant for a new open (never binds an unconfirmed reservation). */
+  const recordRemoteReserved = (
+    value: SessionAllocationReserved,
+    stableKey: number,
+    lease: ActiveRemoteLease,
+  ): SessionAllocationGrant => {
+    if (!Object.is(leaseSource!.getSnapshot(), lease)) {
+      throw new Error('session allocation: the reserved lease was invalidated before the grant was confirmed')
+    }
+    claims.set(stableKey, {
+      claimId: stableKey,
+      sessionId: value.sessionId,
+      state: 'pending',
+      released: false,
+      origin: 'reserve',
+      wireClaimId: value.claimId,
+      lease,
+    })
+    everUsed = true
+    return { sessionId: value.sessionId, claimId: stableKey }
   }
 
   const onReferenceReleased = (claim: ClaimRecord): void => {
@@ -169,6 +319,14 @@ export function createSessionAllocationClient(
     }
     if (claim.state !== 'pending') {
       throw new Error('session allocation: the claim to bind is already bound')
+    }
+    if (remoteMode && claim.origin === 'reserve') {
+      // Explicit new open: an unbound reserve grant whose lease dropped while
+      // the official history was opening must NOT bind as a confirmed main view.
+      const leaseNow = leaseSource!.getSnapshot()
+      if (claim.wireClaimId === undefined || !Object.is(claim.lease, leaseNow)) {
+        throw new Error('session allocation: the reserved lease was invalidated before the main view could bind')
+      }
     }
     let wrapped!: MainSurfaceReference
     wrapped = {
@@ -203,6 +361,17 @@ export function createSessionAllocationClient(
     }
     claim.state = 'bound'
     claim.wrapper = wrapped
+    if (remoteMode) {
+      const leaseNow = leaseSource!.getSnapshot()
+      if (claim.wireClaimId === undefined || !Object.is(claim.lease, leaseNow)) {
+        // A tokenless allocate receipt (or a record bound after the lease
+        // changed under it) still needs recovery on the CURRENT live lease.
+        // Mark the shared dirty/epoch state AND schedule the coalesced
+        // reconcile, so bind/end never depend on a second ready notification.
+        markMutation()
+        scheduleSync()
+      }
+    }
     return wrapped
   }
 
@@ -223,11 +392,66 @@ export function createSessionAllocationClient(
     if (mutationEpoch === epochAtSend) dirty = false
   }
 
+  /** Remote: one lease-aware sync cut (`syncRemote`). */
+  const performRemoteSync = async (lease: ActiveRemoteLease): Promise<void> => {
+    if (lifetime.signal.aborted) return
+    const epochAtSend = mutationEpoch
+    const cut = buildRemoteCut(lease)
+    const result = await options.remote.syncRemote(cut, lifetime.signal)
+    if (!result.ok) throw result.error
+    if (mutationEpoch === epochAtSend) dirty = false
+  }
+
+  /** Remote: recover every still-held record for the exact lease, sequentially.
+   *  The first cut has `keep: []`, later cuts carry already-confirmed tokens. */
+  const recoverHeld = async (lease: ActiveRemoteLease): Promise<void> => {
+    for (;;) {
+      if (!Object.is(leaseSource!.getSnapshot(), lease)) return
+      const record = [...claims.values()].find(claim =>
+        !claim.released
+        && claim.state !== 'pending'
+        && (claim.wireClaimId === undefined || !Object.is(claim.lease, lease)))
+      if (record === undefined) return
+      const cut = buildRemoteCut(lease)
+      const result: PiTuiSessionAllocationReserveRemoteCall = await options.remote.reserveRemote({
+        ...cut,
+        sessionId: record.sessionId,
+      }, lifetime.signal)
+      if (!result.ok) throw result.error
+      if (!Object.is(leaseSource!.getSnapshot(), lease)) return
+      if (claims.get(record.claimId) === record && !record.released && record.state !== 'pending') {
+        record.wireClaimId = result.value.claimId
+        record.lease = lease
+      } else {
+        // The record was released or aborted during the await: never install
+        // the returned token. The coalesced current cut drops this stale claim.
+        markMutation()
+      }
+    }
+  }
+
+  const performRemoteReconcile = async (): Promise<void> => {
+    const lease = leaseSource!.getSnapshot()
+    if (lease === undefined) return
+    if (hasUnrecoveredHeldClaims(lease) && recoveryFailedLeaseId !== lease.leaseId) {
+      try {
+        await recoverHeld(lease)
+      } catch (error) {
+        if (Object.is(leaseSource!.getSnapshot(), lease)) recoveryFailedLeaseId = lease.leaseId
+        throw error
+      }
+      if (!Object.is(leaseSource!.getSnapshot(), lease)) return
+      recoveryFailedLeaseId = undefined
+    }
+    if (dirty) await performRemoteSync(lease)
+  }
+
   const finishSync = (): void => {
     syncing = undefined
     if (syncQueued) {
       syncQueued = false
-      dispatchSync()
+      if (remoteMode) dispatchRemoteReconcile()
+      else dispatchSync()
     }
     if (disposed) disposeDiag()
   }
@@ -262,13 +486,132 @@ export function createSessionAllocationClient(
     syncing = task
   }
 
+  /** Remote: the ONE coalesced reconcile slot (recovery then syncRemote). */
+  const dispatchRemoteReconcile = (): void => {
+    if (disposed) return
+    if (pending > 0 || preDispatchRecovery !== undefined) {
+      syncDeferred = true
+      return
+    }
+    if (syncing !== undefined) {
+      syncQueued = true
+      return
+    }
+    const lease = leaseSource!.getSnapshot()
+    if (lease === undefined) return
+    const unrecovered = hasUnrecoveredHeldClaims(lease)
+    if (!unrecovered && !dirty) return
+    if (unrecovered && recoveryFailedLeaseId === lease.leaseId && !dirty) return
+    let task!: Promise<void>
+    runOwned('session allocation reconcile', () => (task = performRemoteReconcile()), {
+      diag,
+      onResult: () => finishSync(),
+      onCancel: () => finishSync(),
+      onError: error => {
+        diag.warn('session allocation reconcile unconfirmed', {
+          error: safeErrorMessage(error),
+        })
+        finishSync()
+      },
+    })
+    syncing = task
+  }
+
   function scheduleSync(): void {
     if (disposed) return
     if (pending > 0) {
       syncDeferred = true
       return
     }
-    dispatchSync()
+    if (remoteMode) dispatchRemoteReconcile()
+    else dispatchSync()
+  }
+
+  /** Remote pre-dispatch preparation: settle any shared cut, ensure the lease,
+   *  confirm/produce the held recovery, and only then return the exact lease. */
+  const prepareRemoteLease = async (signal: AbortSignal): Promise<ActiveRemoteLease> => {
+    const ownerInvalid = (reason: string): RemoteError<'session/allocation-owner-invalid'> =>
+      new RemoteError(
+        'session/allocation-owner-invalid',
+        'Session allocation refused: the remote lease is not available',
+        { reason },
+      )
+    for (;;) {
+      if (disposed) throw ownerInvalid('client-disposed')
+      if (signal.aborted) throw ownerInvalid('caller-aborted')
+      if (preDispatchRecovery !== undefined) {
+        try {
+          await awaitWithOwnSignal(preDispatchRecovery, signal)
+        } catch {
+          // The shared recovery settles independently; re-evaluate the state.
+        }
+        continue
+      }
+      if (syncing !== undefined) {
+        try {
+          await awaitWithOwnSignal(syncing, signal)
+        } catch {
+          // A failed shared reconcile is classified on the next pass.
+        }
+        continue
+      }
+      let lease: ActiveRemoteLease
+      try {
+        lease = await leaseSource!.ensureLease(signal)
+      } catch {
+        throw ownerInvalid('lease-unavailable')
+      }
+      if (signal.aborted) throw ownerInvalid('caller-aborted')
+      if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
+      if (recoveryFailedLeaseId === lease.leaseId) {
+        // A same-lease recovery failure is never automatically replayed: a
+        // real acquisition first proves the unknown occupation cleaned with
+        // the existing cut. A failed cut refuses this zero-dispatch attempt.
+        try {
+          const cut = buildRemoteCut(lease)
+          const result = await options.remote.syncRemote(cut, signal)
+          if (!result.ok) throw result.error
+        } catch {
+          throw ownerInvalid('recovery-cut-unconfirmed')
+        }
+        if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
+        recoveryFailedLeaseId = undefined
+      }
+      if (hasUnrecoveredHeldClaims(lease)) {
+        const recovery = recoverHeld(lease)
+        recovery.then(
+          () => {
+            if (Object.is(leaseSource!.getSnapshot(), lease)) recoveryFailedLeaseId = undefined
+          },
+          () => {
+            if (Object.is(leaseSource!.getSnapshot(), lease)) recoveryFailedLeaseId = lease.leaseId
+          },
+        )
+        let tracked!: Promise<void>
+        tracked = recovery.finally(() => {
+          if (preDispatchRecovery === tracked) preDispatchRecovery = undefined
+          const latestLease = leaseSource?.getSnapshot()
+          if (!disposed && pending === 0
+            && (syncDeferred || dirty || (latestLease !== undefined && hasUnrecoveredHeldClaims(latestLease)))) {
+            syncDeferred = false
+            dispatchRemoteReconcile()
+          }
+        })
+        tracked.catch(() => {})
+        preDispatchRecovery = tracked
+        try {
+          await awaitWithOwnSignal(tracked, signal)
+        } catch {
+          if (signal.aborted) throw ownerInvalid('caller-aborted')
+          throw ownerInvalid('recovery-failed')
+        }
+        if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
+        if (hasUnrecoveredHeldClaims(lease)) throw ownerInvalid('recovery-failed')
+      }
+      if (signal.aborted) throw ownerInvalid('caller-aborted')
+      if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
+      return lease
+    }
   }
 
   const beginAcquisition = (scopeSignal?: AbortSignal): SessionAllocationAcquisition => {
@@ -296,6 +639,25 @@ export function createSessionAllocationClient(
 
     return {
       allocate: (intent: SessionAllocationIntent): Promise<SessionAllocationGrant> => {
+        if (remoteMode) {
+          return runAcquire(async () => {
+            const lease = await prepareRemoteLease(signal)
+            const cut = buildRemoteCut(lease)
+            const stableKey = cut.revision
+            const request = intent.kind === 'workspace-new'
+              ? { ...cut, kind: 'workspace-new' as const, workspaceId: intent.workspaceId, ...(intent.agentPreset === undefined ? {} : { agentPreset: intent.agentPreset }), candidateIds: intent.candidateIds }
+              : { ...cut, kind: 'fresh' as const, workspaceId: intent.workspaceId, ...(intent.agentPreset === undefined ? {} : { agentPreset: intent.agentPreset }), sessionId: intent.sessionId }
+            const result: PiTuiSessionAllocationAllocateRemoteCall = await options.remote.allocateRemote(request, signal)
+            if (!result.ok) {
+              // A dispatched unknown/refusal may have left a Host claim: one
+              // coalesced current cut reconciles it; the create is never retried.
+              markMutation()
+              scheduleSync()
+              throw result.error
+            }
+            return recordRemoteAllocated(result.value, stableKey, lease)
+          })
+        }
         const cut = buildCut()
         return runAcquire(async () => {
           const request = intent.kind === 'workspace-new'
@@ -319,6 +681,26 @@ export function createSessionAllocationClient(
         })
       },
       reserve: (sessionId: string, reserveOptions?: { readonly handoff?: true }): Promise<SessionAllocationGrant> => {
+        if (remoteMode) {
+          return runAcquire(async () => {
+            if (reserveOptions?.handoff === true) {
+              throw new Error('session allocation: remote handoff is not available')
+            }
+            const lease = await prepareRemoteLease(signal)
+            const cut = buildRemoteCut(lease)
+            const stableKey = cut.revision
+            const result: PiTuiSessionAllocationReserveRemoteCall = await options.remote.reserveRemote({
+              ...cut,
+              sessionId,
+            }, signal)
+            if (!result.ok) {
+              markMutation()
+              scheduleSync()
+              throw result.error
+            }
+            return recordRemoteReserved(result.value, stableKey, lease)
+          })
+        }
         const cut = buildCut()
         return runAcquire(async () => {
           const result: PiTuiSessionAllocationReserveCall = await options.remote.reserve({
@@ -343,9 +725,17 @@ export function createSessionAllocationClient(
         if (ended) return
         ended = true
         pending -= 1
-        if (pending === 0 && syncDeferred) {
+        if (pending === 0) {
+          const deferred = syncDeferred
           syncDeferred = false
-          dispatchSync()
+          if (remoteMode) {
+            const lease = leaseSource!.getSnapshot()
+            if (deferred || dirty || (lease !== undefined && hasUnrecoveredHeldClaims(lease))) {
+              dispatchRemoteReconcile()
+            }
+          } else if (deferred) {
+            dispatchSync()
+          }
         }
       },
     }
@@ -402,7 +792,31 @@ export function createSessionAllocationClient(
     diag.dispose()
   }
 
+  const disposeRemote = async (): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    unsubscribeLease?.()
+    unsubscribeLease = undefined
+    // Stop new scopes/recovery/subscriptions and settle in-flight work. The
+    // exact lease invalidation is the release authority: no terminal
+    // syncRemote is dispatched and no new lease is ever opened.
+    lifetime.abort(new Error('session allocation: disposed'))
+    const task = syncing
+    if (task !== undefined) {
+      try { await task } catch { /* runOwned already classified it */ }
+    }
+    const recovery = preDispatchRecovery
+    if (recovery !== undefined) {
+      try { await recovery } catch { /* shared recovery settled */ }
+    }
+    disposeDiag()
+  }
+
   const dispose = async (): Promise<void> => {
+    if (remoteMode) {
+      await disposeRemote()
+      return
+    }
     if (disposed) return
     disposed = true
     unsubscribeGeneration?.()
@@ -430,22 +844,44 @@ export function createSessionAllocationClient(
     disposeDiag()
   }
 
-  unsubscribeGeneration = options.generation.subscribe(() => {
-    const current = options.generation.getSnapshot()
-    if (current === undefined) {
-      lastGenerationId = undefined
-      return
+  if (remoteMode) {
+    const onLeaseChange = (): void => {
+      const next = leaseSource!.getSnapshot()
+      if (Object.is(next, observedLease)) return
+      observedLease = next
+      // A lease change is a real epoch boundary: an old response must never
+      // clear the new generation's dirty state.
+      mutationEpoch += 1
+      for (const claim of claims.values()) {
+        if (claim.lease !== next) {
+          claim.wireClaimId = undefined
+          claim.lease = undefined
+        }
+      }
+      if (disposed) return
+      if (next === undefined) return
+      recoveryFailedLeaseId = undefined
+      if (pending === 0) dispatchRemoteReconcile()
     }
-    const reconnect = sawGeneration && (lastGenerationId === undefined || current.id !== lastGenerationId)
-    lastGenerationId = current.id
-    sawGeneration = true
-    if (reconnect && (everUsed || claims.size > 0)) {
-      // Same-Host reconnect: sync the EXISTING held cut once. Never re-acquire
-      // or create; a different Host instance is refused by the transport.
-      markMutation()
-      scheduleSync()
-    }
-  })
+    unsubscribeLease = leaseSource!.subscribe(onLeaseChange)
+  } else {
+    unsubscribeGeneration = options.generation.subscribe(() => {
+      const current = options.generation.getSnapshot()
+      if (current === undefined) {
+        lastGenerationId = undefined
+        return
+      }
+      const reconnect = sawGeneration && (lastGenerationId === undefined || current.id !== lastGenerationId)
+      lastGenerationId = current.id
+      sawGeneration = true
+      if (reconnect && (everUsed || claims.size > 0)) {
+        // Same-Host reconnect: sync the EXISTING held cut once. Never re-acquire
+        // or create; a different Host instance is refused by the transport.
+        markMutation()
+        scheduleSync()
+      }
+    })
+  }
 
   return {
     beginAcquisition,

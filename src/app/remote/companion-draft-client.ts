@@ -8,6 +8,12 @@
  * old handle has settled. A missing endpoint on an older Host stops this
  * generation quietly; a later generation automatically tries again.
  *
+ * Remote compositions also pass the Client-root `RemoteLeaseSource`: the
+ * watcher is then scoped to the exact (generation, leaseId) snapshot instead
+ * of the Peer-wide legacy stream. A lease change aborts the old watch and only
+ * subscribes the new lease AFTER the old handle settled; every frame apply and
+ * ack dispatch/return re-verifies the exact captured lease.
+ *
  * @module @xmoon76/dsh-pi-tui/app/remote/companion-draft-client
  */
 
@@ -16,6 +22,7 @@ import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
 import type { RemoteConnectionGeneration, RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 import { parsePiTuiCompanionDraftFrame } from '../../runtime/remote/pi-tui-companion-draft-contract.ts'
+import type { ActiveRemoteLease, RemoteLeaseSource } from '../../runtime/remote/remote-lease-source.ts'
 import type {
   RemoteCompanionDraftAckOutcome,
   RemoteCompanionDraftCapability,
@@ -24,6 +31,12 @@ import type {
 export interface CompanionDraftWatcherOptions {
   readonly capability: RemoteCompanionDraftCapability
   readonly generation: RemoteConnectionGenerationSource
+  /**
+   * Remote-only: the Client-root exact lease source. When present the watcher
+   * uses the lease-aware `watchRemote`/`ackRemote` pair and is fenced on the
+   * exact lease snapshot (never the shared Peer).
+   */
+  readonly leaseSource?: RemoteLeaseSource
   readonly currentSessionId: () => string | undefined
   readonly insertIntoLiveMainDraft: (text: string) => RemoteCompanionDraftAckOutcome
   readonly diag: Diag
@@ -51,22 +64,38 @@ function isUnavailableEndpoint(error: unknown): boolean {
  * Start the main Client's watcher and return an idempotent disposer.
  */
 export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions): () => void {
-  const { capability, generation, currentSessionId, insertIntoLiveMainDraft, diag, signal } = options
+  const { capability, generation, leaseSource, currentSessionId, insertIntoLiveMainDraft, diag, signal } = options
+  const leaseMode = leaseSource !== undefined
   let disposed = false
   let running = false
-  let currentGeneration: RemoteConnectionGeneration | undefined
+  let currentTarget: RemoteConnectionGeneration | ActiveRemoteLease | undefined
   let currentController: AbortController | undefined
   let unsubscribe: (() => void) | undefined
 
+  const snapshot = (): RemoteConnectionGeneration | ActiveRemoteLease | undefined =>
+    leaseMode ? leaseSource!.getSnapshot() : generation.getSnapshot()
+
+  const isCapturedCurrent = (captured: RemoteConnectionGeneration | ActiveRemoteLease): boolean =>
+    Object.is(snapshot(), captured)
+
   const consume = async (
-    captured: RemoteConnectionGeneration,
+    captured: RemoteConnectionGeneration | ActiveRemoteLease,
     controller: AbortController,
   ): Promise<void> => {
     let handle: ReturnType<RemoteCompanionDraftCapability['watch']> | undefined
     try {
-      handle = capability.watch(controller.signal)
+      if (leaseMode) {
+        const watchRemote = capability.watchRemote
+        if (watchRemote === undefined) {
+          diag.debug('companion draft watcher: the mounted capability has no lease-aware watch')
+          return
+        }
+        handle = watchRemote.call(capability, (captured as ActiveRemoteLease).leaseId, controller.signal)
+      } else {
+        handle = capability.watch(controller.signal)
+      }
       for await (const raw of handle) {
-        if (controller.signal.aborted || !Object.is(captured, generation.getSnapshot())) return
+        if (controller.signal.aborted || !isCapturedCurrent(captured)) return
         const delivery = parsePiTuiCompanionDraftFrame(raw)
         if (delivery === undefined) {
           diag.warn('companion draft watcher dropped an invalid frame')
@@ -76,11 +105,31 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
           diag.debug('companion draft watcher skipped an expired delivery')
           continue
         }
+        // Verify the exact captured lease BEFORE applying a frame.
+        if (controller.signal.aborted || !isCapturedCurrent(captured)) return
         const outcome: RemoteCompanionDraftAckOutcome = currentSessionId() !== delivery.targetSessionId
           ? 'refused-not-viewing'
           : insertIntoLiveMainDraft(delivery.text)
-        if (controller.signal.aborted || !Object.is(captured, generation.getSnapshot())) return
-        const answer = await capability.ack(delivery.requestId, outcome, controller.signal)
+        // ... and again before dispatching the ack (the insertion may have
+        // synchronously changed Client state).
+        if (controller.signal.aborted || !isCapturedCurrent(captured)) return
+        let answer
+        if (leaseMode) {
+          const ackRemote = capability.ackRemote
+          if (ackRemote === undefined) return
+          answer = await ackRemote.call(
+            capability,
+            (captured as ActiveRemoteLease).leaseId,
+            delivery.requestId,
+            outcome,
+            controller.signal,
+          )
+        } else {
+          answer = await capability.ack(delivery.requestId, outcome, controller.signal)
+        }
+        // ... and after the ack returned: a lease lost during the await ends
+        // this watch without delivering another frame.
+        if (controller.signal.aborted || !isCapturedCurrent(captured)) return
         if (!answer.ok) {
           if (controller.signal.aborted) return
           if (isUnavailableEndpoint(answer.error)) return
@@ -89,7 +138,7 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
           })
         }
       }
-      if (!controller.signal.aborted && Object.is(captured, generation.getSnapshot())) {
+      if (!controller.signal.aborted && isCapturedCurrent(captured)) {
         diag.warn('companion draft watcher ended unexpectedly')
       }
     } catch (error) {
@@ -98,16 +147,16 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
         diag.debug('companion draft watcher stopped on a Host without the endpoint')
         return
       }
-      if (!Object.is(captured, generation.getSnapshot())) return
+      if (!isCapturedCurrent(captured)) return
       throw error
     } finally {
       handle?.dispose()
     }
   }
 
-  const launch = (captured: RemoteConnectionGeneration): void => {
+  const launch = (captured: RemoteConnectionGeneration | ActiveRemoteLease): void => {
     running = true
-    currentGeneration = captured
+    currentTarget = captured
     const controller = new AbortController()
     currentController = controller
     runDetached('companion draft watch', async () => {
@@ -116,11 +165,11 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
       } finally {
         if (currentController === controller) {
           currentController = undefined
-          currentGeneration = undefined
+          currentTarget = undefined
           running = false
         }
         if (!disposed) {
-          const latest = generation.getSnapshot()
+          const latest = snapshot()
           if (latest !== undefined && !Object.is(latest, captured)) pump()
         }
       }
@@ -129,9 +178,9 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
 
   const pump = (): void => {
     if (disposed) return
-    const next = generation.getSnapshot()
+    const next = snapshot()
     if (running) {
-      if (next === undefined || !Object.is(next, currentGeneration)) currentController?.abort()
+      if (next === undefined || !Object.is(next, currentTarget)) currentController?.abort()
       return
     }
     if (next === undefined) return
@@ -146,7 +195,7 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
     signal?.removeEventListener('abort', dispose)
     currentController?.abort()
     currentController = undefined
-    currentGeneration = undefined
+    currentTarget = undefined
   }
 
   if (signal?.aborted === true) {
@@ -154,7 +203,11 @@ export function startCompanionDraftWatcher(options: CompanionDraftWatcherOptions
     return dispose
   }
   signal?.addEventListener('abort', dispose, { once: true })
-  unsubscribe = generation.subscribe(() => { pump() })
+  if (leaseMode) {
+    unsubscribe = leaseSource!.subscribe(() => { pump() })
+  } else {
+    unsubscribe = generation.subscribe(() => { pump() })
+  }
   pump()
   return dispose
 }

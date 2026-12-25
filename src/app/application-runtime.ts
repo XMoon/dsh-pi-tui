@@ -48,7 +48,12 @@ export type RemotePromptPresenceAck =
   | { readonly kind: 'applied'; readonly revision: number }
   | {
       readonly kind: 'refused'
-      readonly reason: 'owner-required' | 'session-not-live' | 'stale-revision' | 'scope-unavailable'
+      readonly reason:
+        | 'owner-required'
+        | 'session-not-live'
+        | 'stale-revision'
+        | 'scope-unavailable'
+        | 'lease-invalid'
     }
 
 /**
@@ -59,6 +64,18 @@ export type RemotePromptPresenceAck =
  */
 export interface RemotePromptPresenceCapability {
   syncView(
+    viewedSessionId: string | null,
+    displayPreset: DisplayPreset,
+    revision: number,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: RemotePromptPresenceAck }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  /** Lease-aware remote view sync (present when the mounted namespace carries
+   *  the lease-aware descriptor). */
+  syncRemoteView?(
+    leaseId: string,
     viewedSessionId: string | null,
     displayPreset: DisplayPreset,
     revision: number,
@@ -111,6 +128,18 @@ export interface RemoteCompanionDraftWatchHandle extends AsyncIterable<RemoteCom
 export interface RemoteCompanionDraftCapability {
   watch(signal?: AbortSignal): RemoteCompanionDraftWatchHandle
   ack(
+    requestId: string,
+    outcome: RemoteCompanionDraftAckOutcome,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: void }
+    | { readonly ok: false; readonly error: unknown }
+  >
+  /** Lease-aware remote watcher/ack (present when the mounted namespace
+   *  carries the lease-aware descriptors). */
+  watchRemote?(leaseId: string, signal?: AbortSignal): RemoteCompanionDraftWatchHandle
+  ackRemote?(
+    leaseId: string,
     requestId: string,
     outcome: RemoteCompanionDraftAckOutcome,
     signal?: AbortSignal,
@@ -598,6 +627,11 @@ export interface RemoteApplicationOverride {
   readonly companionDraft?: RemoteCompanionDraftCapability
   /** Split-Client only: the mounted private companion panel relay capability. */
   readonly companionPanel?: RemoteCompanionPanelCapability
+  /**
+   * Remote-only: the Client-root exact lease source. Present only for a remote
+   * composition; local/Direct leave it absent so their behavior is unchanged.
+   */
+  readonly remoteLeaseSource?: import('../runtime/remote/remote-lease-source.ts').RemoteLeaseSource
   /**
    * Split-Client only (M6 UX PR2): the ONE process-local daemon administration
    * capability the real Client entry built from its officially verified Profile

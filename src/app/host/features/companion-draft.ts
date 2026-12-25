@@ -23,15 +23,19 @@ import {
   type CompanionDraftInsertOutcome,
   type CompanionDraftInsertResult,
 } from '../../../runtime/remote/pi-tui-companion-draft-contract.ts'
+import type { WatcherTargetKey } from './prompt-presence.ts'
+import type { PiTuiRemoteLeaseAuthority } from './remote-client.ts'
 
 /** The narrow presence-routing face resolved live from the Host Context. */
 export interface CompanionDraftPresenceRouting {
-  peersViewingSession(sessionId: string): readonly string[]
+  watcherTargetsViewingSession(sessionId: string): readonly WatcherTargetKey[]
 }
 
 /** The Host facts the relay resolves per call (never captured). */
 export interface PiTuiCompanionDraftHostDeps {
   readonly promptPresence: () => CompanionDraftPresenceRouting | undefined
+  /** The Host-internal remote lease currentness authority. */
+  readonly leases: PiTuiRemoteLeaseAuthority
 }
 
 interface QueuedDelivery {
@@ -80,9 +84,12 @@ class DraftWatcherQueue {
 }
 
 interface WatcherEntry {
+  /** The exact routing key: `peer:<peerId>` (local) or `lease:<leaseId>`. */
+  readonly targetKey: WatcherTargetKey
   readonly peerId: string
   readonly peerSignal: AbortSignal
   readonly queue: DraftWatcherQueue
+  readonly leaseId?: string
 }
 
 interface PendingAck {
@@ -123,6 +130,11 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
     ctx.effect(() => () => { this.shutdown() }, 'pi-tui-companion-draft')
   }
 
+  /** The live watcher count (qualification/tests; never a policy input). */
+  watcherCount(): number {
+    return this.watchers.size
+  }
+
   /**
    * Main-Client watcher stream. Only Owner peers may subscribe; replacing a
    * same-Peer watch closes the previous queue without touching the new map
@@ -132,29 +144,60 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
     const invocation = this.ctx.invocation
     if (!this.isOwnerCurrent(invocation, signal) || invocation === undefined) return
     const peerId = invocation.peer.id
+    const targetKey = `peer:${peerId}` as WatcherTargetKey
+    yield* this.watchTarget(targetKey, invocation, signal)
+  }
+
+  /**
+   * Lease-aware main-Client watcher stream. The exact Lease (and the exact
+   * invocation Peer object) is verified; the watcher target key is the
+   * lease's own `lease:<leaseId>`, never the shared Peer id.
+   */
+  async *watchRemote(leaseId: string, signal: AbortSignal): AsyncGenerator<CompanionDraftInsertDelivery> {
+    const invocation = this.ctx.invocation
+    if (!this.isOwnerCurrent(invocation, signal) || invocation === undefined) return
+    if (!this.deps.leases.isCurrent(invocation.peer, leaseId)) return
+    yield* this.watchTarget(`lease:${leaseId}` as WatcherTargetKey, invocation, signal, leaseId)
+  }
+
+  /** The ONE shared watcher target registration and queue pump. */
+  private async *watchTarget(
+    targetKey: WatcherTargetKey,
+    invocation: RemoteInvocation,
+    signal: AbortSignal,
+    leaseId?: string,
+  ): AsyncGenerator<CompanionDraftInsertDelivery> {
+    const peerId = invocation.peer.id
     const entry: WatcherEntry = {
+      targetKey,
       peerId,
       peerSignal: invocation.peer.signal,
       queue: new DraftWatcherQueue(),
+      ...(leaseId === undefined ? {} : { leaseId }),
     }
-    const previous = this.watchers.get(peerId)
+    const previous = this.watchers.get(targetKey)
     if (previous !== undefined) this.closeWatcher(previous)
     if (this.disposed || invocation.peer.signal.aborted || signal.aborted) return
-    this.watchers.set(peerId, entry)
+    this.watchers.set(targetKey, entry)
     this.observePeer(invocation)
     const onAbort = (): void => { entry.queue.close() }
     signal.addEventListener('abort', onAbort, { once: true })
     invocation.peer.signal.addEventListener('abort', onAbort, { once: true })
+    const leaseUnsubscribe = leaseId === undefined
+      ? undefined
+      : this.deps.leases.onInvalidated(leaseId, () => { this.closeWatcher(entry) })
     if (signal.aborted || invocation.peer.signal.aborted) onAbort()
     try {
       for (;;) {
         const next = await entry.queue.next()
         if (next.done === true) return
+        if (leaseId !== undefined && !this.deps.leases.isCurrent(invocation.peer, leaseId)) return
         yield next.value
       }
     } finally {
       signal.removeEventListener('abort', onAbort)
       invocation.peer.signal.removeEventListener('abort', onAbort)
+      leaseUnsubscribe?.()
       this.closeWatcher(entry)
     }
   }
@@ -174,7 +217,40 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
       return
     }
     const pending = this.pendingAcks.get(requestId)
-    if (pending === undefined || pending.target?.peerId !== invocation.peer.id) return
+    const target = pending?.target
+    if (pending === undefined || target === undefined) return
+    // Local ack may only claim the local peer-key target, never a lease target.
+    if (target.targetKey !== `peer:${invocation.peer.id}`) return
+    if (this.watchers.get(target.targetKey) !== target) return
+    pending.acknowledge(parsed)
+  }
+
+  /**
+   * A lease-aware main Client's explicit outcome for the exact delivery it
+   * received. The exact lease, the exact invocation Peer object and the exact
+   * live watcher entry must all still agree: a same-Peer second window can
+   * never claim another window's acknowledgement.
+   */
+  async ackRemote(
+    leaseId: string,
+    requestId: string,
+    outcome: CompanionDraftInsertAckOutcome,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const invocation = this.ctx.invocation
+    if (!this.isOwnerCurrent(invocation, signal) || invocation === undefined) return
+    if (!this.deps.leases.isCurrent(invocation.peer, leaseId)) return
+    let parsed: CompanionDraftInsertAckOutcome
+    try {
+      parsed = parsePiTuiCompanionDraftAckOutcome(outcome)
+    } catch {
+      return
+    }
+    const pending = this.pendingAcks.get(requestId)
+    const target = pending?.target
+    if (pending === undefined || target === undefined) return
+    if (target.targetKey !== `lease:${leaseId}` || target.peerId !== invocation.peer.id) return
+    if (this.watchers.get(target.targetKey) !== target) return
     pending.acknowledge(parsed)
   }
 
@@ -231,7 +307,7 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
         if (settled) return
         while (candidates.length > 0) {
           const next = candidates.shift()!
-          if (next.peerSignal.aborted || next.queue.isClosed() || this.watchers.get(next.peerId) !== next) continue
+          if (next.peerSignal.aborted || next.queue.isClosed() || this.watchers.get(next.targetKey) !== next) continue
           pending.target = next
           const accepted = next.queue.push({
             delivery,
@@ -293,18 +369,20 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
   private candidateWatchers(targetSessionId: string, callerPeerId: string): WatcherEntry[] {
     const ordered: WatcherEntry[] = []
     const seen = new Set<string>()
-    const viewing = this.deps.promptPresence()?.peersViewingSession(targetSessionId) ?? []
-    for (const peerId of viewing) {
-      if (peerId === callerPeerId || seen.has(peerId)) continue
-      const entry = this.watchers.get(peerId)
+    const viewing = this.deps.promptPresence()?.watcherTargetsViewingSession(targetSessionId) ?? []
+    for (const targetKey of viewing) {
+      if (seen.has(targetKey)) continue
+      const entry = this.watchers.get(targetKey)
       if (entry === undefined || entry.peerSignal.aborted || entry.queue.isClosed()) continue
+      if (entry.peerId === callerPeerId) continue
       ordered.push(entry)
-      seen.add(peerId)
+      seen.add(targetKey)
     }
-    for (const [peerId, entry] of this.watchers) {
-      if (peerId === callerPeerId || seen.has(peerId) || entry.peerSignal.aborted || entry.queue.isClosed()) continue
+    for (const [targetKey, entry] of this.watchers) {
+      if (seen.has(targetKey) || entry.peerSignal.aborted || entry.queue.isClosed()) continue
+      if (entry.peerId === callerPeerId) continue
       ordered.push(entry)
-      seen.add(peerId)
+      seen.add(targetKey)
     }
     return ordered
   }
@@ -331,8 +409,9 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
   }
 
   private disconnectPeer(peerId: string): void {
-    const current = this.watchers.get(peerId)
-    if (current !== undefined) this.closeWatcher(current)
+    for (const entry of [...this.watchers.values()]) {
+      if (entry.peerId === peerId) this.closeWatcher(entry)
+    }
     for (const pending of [...this.pendingAcks.values()]) {
       if (pending.callerPeerId === peerId) pending.abortInvalid()
     }
@@ -341,8 +420,8 @@ export class PiTuiCompanionDraftHostService extends TypertRemoteService {
   /** Close one watcher by exact identity and wake its waiting callers. */
   private closeWatcher(entry: WatcherEntry): void {
     entry.queue.close()
-    if (this.watchers.get(entry.peerId) !== entry) return
-    this.watchers.delete(entry.peerId)
+    if (this.watchers.get(entry.targetKey) !== entry) return
+    this.watchers.delete(entry.targetKey)
     for (const pending of [...this.pendingAcks.values()]) pending.watcherGone(entry)
   }
 
