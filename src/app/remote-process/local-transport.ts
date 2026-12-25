@@ -130,6 +130,13 @@ export interface StartLocalTransportOptions {
    *  internals. */
   readonly qualificationWebSocketObserver?: (url: string, socket: ConnectionWebSocketLike) => void
   /**
+   * Optional per-instance read-only observer of the `$events` forwarded-event
+   * stream and its `$events/result` outbound RPC. Only the Native
+   * `interactionMode: 'live-query'` attach supplies it; callback mode, local
+   * TUI composition and qualification never pass one.
+   */
+  readonly liveEventsObserver?: LocalTransportLiveEventsObserver
+  /**
    * Qualification-only witness of the injected prompt ACK drop: fired ONCE,
    * synchronously, after the real `session/prompt` request reached the Host and
    * its response body was discarded, immediately before the injected transport
@@ -168,6 +175,22 @@ export interface ConnectionWebSocketLike {
     options?: { readonly once?: boolean },
   ): void
   removeEventListener(event: string, listener: (event: { readonly data?: unknown }) => void): void
+}
+
+/**
+ * Optional per-instance read-only observer of the official forwarded-event
+ * wire, supplied only by a Native `live-query` attach. It wraps the carrier
+ * the official Connection installs and never edits a frame, a Response, or a
+ * `globalThis` primitive. Both hooks must forward the original operation
+ * unchanged: `observeFetch` returns the untouched official Response.
+ */
+export interface LocalTransportLiveEventsObserver {
+  observeWebSocket(url: string, socket: ConnectionWebSocketLike): ConnectionWebSocketLike
+  observeFetch(
+    input: string | URL,
+    init: RequestInit | undefined,
+    send: () => Promise<Response>,
+  ): Promise<Response>
 }
 
 interface PluginModule {
@@ -948,19 +971,23 @@ export async function installLocalTransport(
       input,
       init,
     )
+    const liveEventsObserver = options.liveEventsObserver
     connectionFiber = context.plugin(connectionContext => {
       modules.connection.installConnection(connectionContext, {
         interactions: 'answer',
         transport: {
-          fetch: (input, init) => sendWithOperatorRecovery(
-            { send: fetchOfficial, recoverOperator, origin },
-            input,
-            init,
-          ),
+          fetch: (input, init) => {
+            const send = () => sendWithOperatorRecovery(
+              { send: fetchOfficial, recoverOperator, origin },
+              input,
+              init,
+            )
+            return liveEventsObserver === undefined ? send() : liveEventsObserver.observeFetch(input, init, send)
+          },
           createWebSocket: url => {
             const socket = createWebSocket(url)
             options.qualificationWebSocketObserver?.(url, socket)
-            return socket
+            return liveEventsObserver === undefined ? socket : liveEventsObserver.observeWebSocket(url, socket)
           },
           streamBaseUrl: origin,
         },

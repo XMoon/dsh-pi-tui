@@ -76,6 +76,21 @@ import {
   type NativeContinuedDeliveryReservation,
   type NativeContinuedQuestionReceiver,
 } from './native-client-continued.ts'
+import {
+  createNativeLiveInteractions,
+  createNativeLiveInteractionWire,
+  officialQuestionAnswers,
+  type NativeInteractionMode,
+  type NativeInteractionRef,
+  type NativeInteractionRespondResult,
+  type NativeLiveApprovalDecision,
+  type NativeLiveInteractionWire,
+  type NativeLiveInteractions,
+  type NativeLiveInteractionView,
+  type NativeObservedInteractionsSnapshot,
+  type NativeReadPendingInteractionsOptions,
+  type NativeRespondInteractionOptions,
+} from './native-client-interactions.ts'
 import { abortable } from './native-client-operations.ts'
 import { executeNativeForkSession } from './native-client-fork.ts'
 import type { NativeForkResult, NativeForkSessionOptions } from './native-client-fork.ts'
@@ -207,6 +222,18 @@ export type {
   NativeMcpServerStatus,
   NativeMcpServerView,
 } from './native-client-mcp.ts'
+export type {
+  NativeInteractionMode,
+  NativeInteractionRef,
+  NativeInteractionRespondResult,
+  NativeLiveApprovalDecision,
+  NativeObservedApproval,
+  NativeObservedInteraction,
+  NativeObservedInteractionsSnapshot,
+  NativeObservedQuestion,
+  NativeReadPendingInteractionsOptions,
+  NativeRespondInteractionOptions,
+} from './native-client-interactions.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -463,6 +490,13 @@ export interface NativeAttachOptions {
   readonly expectedScopeId?: string
   readonly expectedInstanceId?: string
   readonly signal?: AbortSignal
+  /**
+   * Interaction delivery mode for this Native Client root. The default
+   * `'callbacks'` mode keeps the existing onQuestion/onApproval receiver.
+   * `'live-query'` mounts the query/respond receiver instead and is mutually
+   * exclusive with onQuestion/onApproval.
+   */
+  readonly interactionMode?: NativeInteractionMode
   readonly onQuestion?: (request: NativeQuestionRequest) => Promise<NativeQuestionAnswer>
   readonly onApproval?: (request: NativeApprovalRequest) => Promise<NativeApprovalOutcome>
 }
@@ -1030,6 +1064,19 @@ export interface NativeSession {
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
   command(input: NativeCommandInput): Promise<NativeCommandOutcome>
   observeSubagents(listener: (result: NativeReadResult<NativeSubagentSnapshot>) => void): () => void
+  readPendingInteractions(
+    options?: NativeReadPendingInteractionsOptions,
+  ): Promise<NativeCancellableReadResult<NativeObservedInteractionsSnapshot>>
+  answerQuestion(
+    ref: NativeInteractionRef,
+    answer: NativeQuestionAnswer,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult>
+  respondApproval(
+    ref: NativeInteractionRef,
+    decision: NativeLiveApprovalDecision,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult>
   close(): Promise<void>
 }
 
@@ -1140,6 +1187,8 @@ interface NativeClientState {
   readonly sessions: ISessions
   readonly remote: NativeRemote
   jobs: IJobs | undefined
+  interactionMode: NativeInteractionMode
+  liveInteractions: NativeLiveInteractions | undefined
   readonly transport: LocalClientTransport
   readonly uploader: RemoteFileReceiptUploader
   readonly generation: RemoteConnectionGenerationSource
@@ -1843,18 +1892,6 @@ function permissionCatalogOf(value: unknown): NativePermissionCatalog {
 
 function questionItemsOf(value: readonly AskUserQuestionItem[]): readonly NativeQuestionItem[] {
   return value.map(questionItemOf)
-}
-
-function officialQuestionAnswers(answer: NativeQuestionAnswer): { id: string; selected: string[]; custom?: string }[] {
-  if (!Array.isArray(answer.answers)) throw new TypeError('question answer: answers must be an array')
-  return answer.answers.map(item => {
-    if (typeof item.id !== 'string' || !Array.isArray(item.selected)
-      || !item.selected.every((selected: unknown) => typeof selected === 'string')
-      || (item.custom !== undefined && typeof item.custom !== 'string')) {
-      throw new TypeError('question answer: invalid answer item')
-    }
-    return { id: item.id, selected: [...item.selected], ...item.custom === undefined ? {} : { custom: item.custom } }
-  })
 }
 
 /** A queued official `user-question-reply` already answers this call. */
@@ -4658,6 +4695,59 @@ class OwnedNativeSession implements NativeSession {
     return release
   }
 
+  private liveInteractionView(): NativeLiveInteractionView {
+    const self = this
+    const state = this.state
+    return {
+      get sessionId() { return self.sessionId },
+      get binding() { return self.binding },
+      get scopeId() { return state.identity.scopeId },
+      get instanceId() { return state.identity.instanceId },
+      get interactionMode() { return state.interactionMode },
+      get handleLifetime() { return self.lifetime.signal },
+      get rootLifetime() { return state.lifetime.signal },
+      get generation() { return state.generation },
+      isHandleClosed() { return self.closed },
+      isRootClosed() { return state.closed },
+      staleFailure() {
+        if (!isInitialGenerationCurrent(state)) return staleResult()
+        if (state.sessions.binding(self.sessionId as SessionId) !== self.binding) {
+          return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
+        }
+        if (self.contributionLost !== undefined) return self.contributionLost
+        return undefined
+      },
+    }
+  }
+
+  private liveInteractions(): NativeLiveInteractions {
+    const live = this.state.liveInteractions
+    if (live === undefined) throw new Error('native-client: the live interaction manager is not installed')
+    return live
+  }
+
+  readPendingInteractions(
+    options?: NativeReadPendingInteractionsOptions,
+  ): Promise<NativeCancellableReadResult<NativeObservedInteractionsSnapshot>> {
+    return this.track(this.liveInteractions().readPendingInteractions(this.liveInteractionView(), options))
+  }
+
+  answerQuestion(
+    ref: NativeInteractionRef,
+    answer: NativeQuestionAnswer,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult> {
+    return this.track(this.liveInteractions().answerQuestion(this.liveInteractionView(), ref, answer, options))
+  }
+
+  respondApproval(
+    ref: NativeInteractionRef,
+    decision: NativeLiveApprovalDecision,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult> {
+    return this.track(this.liveInteractions().respondApproval(this.liveInteractionView(), ref, decision, options))
+  }
+
   close(): Promise<void> {
     return this.beginSettlement('closed')
   }
@@ -5134,6 +5224,16 @@ function createNativeInteractionReceivers(
 
 export async function attachNativeClient(options: NativeAttachOptions): Promise<NativeClient> {
   options.signal?.throwIfAborted()
+  const interactionMode: NativeInteractionMode = options.interactionMode ?? 'callbacks'
+  if (interactionMode !== 'callbacks' && interactionMode !== 'live-query') {
+    throw nativeError('NATIVE_CLIENT_INVALID_INPUT', "interactionMode must be 'callbacks' or 'live-query'")
+  }
+  if (interactionMode === 'live-query' && (options.onQuestion !== undefined || options.onApproval !== undefined)) {
+    throw nativeError(
+      'NATIVE_CLIENT_INVALID_INPUT',
+      "interactionMode 'live-query' cannot be combined with onQuestion or onApproval",
+    )
+  }
   validateNodeAndPlatform()
   const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
   const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
@@ -5190,6 +5290,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         }
       }
       try { interactions?.dispose() } catch (error) { errors.push(error) }
+      try { state?.liveInteractions?.dispose() } catch (error) { errors.push(error) }
       try { await installedTransport?.dispose() } catch (error) { errors.push(error) }
       try { await prerequisites?.dispose() } catch (error) { errors.push(error) }
       try { await mountedDomains?.dispose() } catch (error) { errors.push(error) }
@@ -5262,12 +5363,17 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     if (!gate.pending) throw new Error('native-client: interaction startup gate failed before transport install')
     const localTransport = await import('./local-transport.ts')
     options.signal?.throwIfAborted()
+    // The wire observer object exists for either mode, but only live-query
+    // attach hands it to the official transport. Callback mode stays exactly
+    // the old per-instance carrier.
+    const liveEventsWire = createNativeLiveInteractionWire(nativeDiag)
     installedTransport = await localTransport.installLocalTransport(context, {
       dshAnchor,
       host,
       scope,
       diag,
       signal: options.signal,
+      ...(interactionMode === 'live-query' ? { liveEventsObserver: liveEventsWire } : {}),
       onFatal: error => {
         if (state !== undefined) {
           state.fatalError = error
@@ -5326,6 +5432,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       sessions: prerequisites.sessions,
       remote: prerequisites.remote,
       jobs: undefined,
+      interactionMode,
+      liveInteractions: undefined,
       transport: nativeTransport,
       uploader: createRemoteFileReceiptUploader(nativeTransport.authenticatedFetch),
       generation: generationSource,
@@ -5347,7 +5455,26 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       notifyHandles,
     }
     state = activeState
-    interactions = createNativeInteractionReceivers(activeState, options)
+    const liveInteractions = createNativeLiveInteractions({
+      scopeId: activeState.identity.scopeId,
+      instanceId: activeState.identity.instanceId,
+      diag: nativeDiag,
+      sessions: {
+        scopeOf: owner => activeState.sessions.scopeOf(owner as Context),
+        sessionOf: owner => activeState.sessions.sessionOf(owner as Context),
+        binding: sessionId => activeState.sessions.binding(sessionId as SessionId),
+      },
+      notifyStatus: activeState.notifyStatus,
+      on: (event, listener) => activeState.remote.$on(event as never, listener as never) as () => void,
+      wire: liveEventsWire,
+    })
+    activeState.liveInteractions = liveInteractions
+    if (interactionMode === 'live-query') {
+      liveInteractions.installReceivers()
+      interactions = liveInteractions
+    } else {
+      interactions = createNativeInteractionReceivers(activeState, options)
+    }
     const typert = context.get('typert') as unknown as { readonly contexts?: { getClient(id: string): unknown } } | undefined
     const agentResolver = typert?.contexts?.getClient('agent')
     if (!gate.pending || agentResolver === undefined) {
