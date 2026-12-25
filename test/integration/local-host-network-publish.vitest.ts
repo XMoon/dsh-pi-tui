@@ -54,7 +54,7 @@ interface HostPublishScene {
   readonly seat: { assertCurrent(): void; close(): Promise<void> }
 }
 
-async function listenOnIpv6(t: TestContext): Promise<{ server: Server; origin: string }> {
+async function listenOnIpv6(t: TestContext): Promise<{ server: Server; origin: string; port: number }> {
   const server = createServer((_request, response) => {
     response.writeHead(401)
     response.end()
@@ -66,7 +66,7 @@ async function listenOnIpv6(t: TestContext): Promise<{ server: Server; origin: s
   t.onTestFinished(() => new Promise<void>(resolve => server.close(() => resolve())))
   const address = server.address()
   if (address === null || typeof address === 'string') throw new Error('the IPv6 listener has no TCP address')
-  return { server, origin: `http://[::1]:${String(address.port)}` }
+  return { server, origin: `http://[::1]:${String(address.port)}`, port: address.port }
 }
 
 async function scene(t: TestContext): Promise<HostPublishScene> {
@@ -88,8 +88,7 @@ async function scene(t: TestContext): Promise<HostPublishScene> {
     packageRoot,
   ))
 
-  const { origin } = await listenOnIpv6(t)
-  const port = Number(new URL(origin).port)
+  const { origin, port } = await listenOnIpv6(t)
   const webServer = { host: '::1', port, protocol: 'http:', getOrigin: () => origin }
   const routes: RecordedRoute[] = []
   const connection = {
