@@ -209,6 +209,13 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
   let committed: (PromptPresenceLocalView & { revision: number }) | undefined
   /** The transport identity the committed ACK rode on (retired with it). */
   let committedToken: unknown
+  /** Re-prove the committed ACK's transport identity for this view. A null
+   *  view carries no binding token and is fenced by the exact lease only. */
+  const committedTokenIsCurrent = (view: PromptPresenceLocalView): boolean =>
+    transport === undefined || view.viewedSessionId === null
+    || (committedToken !== undefined
+      && transport.isCurrent(view.viewedSessionId, committedToken)
+      && transport.mainViewRetained(view.viewedSessionId))
   /** One coalesced desired dispatch; `undefined` = nothing pending. */
   let desired: { readonly view: PromptPresenceLocalView; readonly revision: number } | undefined
   /** One chain step awaiting its start; concurrent enqueues coalesce into it. */
@@ -428,10 +435,7 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
         && committed.viewedSessionId === currentView.viewedSessionId
         && committed.displayPreset === currentView.displayPreset
         && committedLeaseIsCurrent()
-      const tokenStillCurrent = transport === undefined || currentView.viewedSessionId === null
-        || (committedToken !== undefined
-          && transport.isCurrent(currentView.viewedSessionId, committedToken)
-          && transport.mainViewRetained(currentView.viewedSessionId))
+      const tokenStillCurrent = committedTokenIsCurrent(currentView)
       const settled = active === 0 && !queued && desired === undefined
       if (committedCurrent && tokenStillCurrent && settled) return { kind: 'confirmed' }
       for (let round = 0; round < ACK_SETTLE_ROUNDS; round += 1) {
@@ -445,7 +449,8 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
         if (committed !== undefined
           && committed.viewedSessionId === now.viewedSessionId
           && committed.displayPreset === now.displayPreset
-          && committedLeaseIsCurrent()) {
+          && committedLeaseIsCurrent()
+          && committedTokenIsCurrent(now)) {
           return { kind: 'confirmed' }
         }
       }

@@ -133,7 +133,7 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
   /** The row lifetime: a disposed scope refuses instead of committing. */
   private readonly lifecycle = new AbortController()
   private readonly deps: PiTuiPromptPresenceHostDeps
-  private readonly watchedPeers = new Set<string>()
+  private readonly watchedPeers = new WeakSet<PeerScope>()
   private readonly watchedLeases = new Set<string>()
 
   /**
@@ -146,7 +146,6 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
     ctx.effect(() => () => {
       this.lifecycle.abort()
       this.records.clear()
-      this.watchedPeers.clear()
       this.watchedLeases.clear()
     }, 'pi-tui-prompt-presence')
   }
@@ -346,20 +345,21 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
   }
 
   /**
-   * Retire every record of one Peer when its lifetime ends. The registration
-   * is installed ONCE per Peer id; the abort listener and the record drops are
-   * the same fact, so a racing Client exit cannot leave a live-looking record.
+   * Retire every record of one exact PeerScope object when its lifetime ends.
+   * The registration is installed ONCE per PeerScope OBJECT (never by the
+   * shared wire Peer id: two distinct scopes can carry the same id), and the
+   * cleanup deletes only records whose exact peer object is this scope.
    */
   private watchPeerLifetime(invocation: RemoteInvocation): void {
-    const peerId = invocation.peer.id
-    if (this.watchedPeers.has(peerId)) return
-    this.watchedPeers.add(peerId)
+    const peer = invocation.peer
+    if (this.watchedPeers.has(peer)) return
+    this.watchedPeers.add(peer)
     // Presence is per-Peer, so the observation must outlive one invocation:
     // register through the peer's own connection-lifetime Context.
-    invocation.peer.ctx.effect(() => () => {
-      this.watchedPeers.delete(peerId)
+    peer.ctx.effect(() => () => {
+      this.watchedPeers.delete(peer)
       for (const [key, record] of [...this.records]) {
-        if (record.peerId === peerId) this.records.delete(key)
+        if (record.peer === peer) this.records.delete(key)
       }
     }, 'pi-tui-prompt-presence peer record')
   }

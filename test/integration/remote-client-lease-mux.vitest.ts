@@ -290,6 +290,10 @@ test('two Client roots sharing one browser cookie obtain distinct physical socke
   assert.equal(host.service.activeLeaseCount(), 0)
 })
 
+async function flushTaskQueue(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise<void>(resolve => setImmediate(resolve))
+}
+
 async function waitUntil(label: string, predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
   const startedAt = Date.now()
   while (!predicate()) {
@@ -756,4 +760,45 @@ test('same-Peer second window cannot claim the pending draft ack; only the exact
   assert.deepEqual(result.value, { outcome: 'inserted' })
   streamA.dispose()
   streamB.dispose()
+})
+
+test('a tokenless receipt bound after an empty reconcile recovers from live claims without another ready event', { timeout: 60_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountLeaseHost(life)
+  const cookie = await loginCookie(host.loginUrl)
+  const a = await mountLeaseClient(life, host, cookie)
+  const initialLease = a.leaseId
+  const originalCreate = host.sessionController.create
+  const hold = makeHold()
+  host.sessionController.create = async function (request) {
+    hold.markEntered()
+    await hold.gate
+    return await originalCreate.call(host.sessionController, request)
+  }
+  life.defer(() => { host.sessionController.create = originalCreate })
+
+  const scope = a.allocation.beginAcquisition()
+  const grantPromise = scope.allocate({ kind: 'fresh', workspaceId: 'ws-empty', sessionId: 's-empty-reconcile' })
+  await hold.entered
+
+  // The old captured lease is invalidated and a NEW lease becomes ready; the
+  // acquisition scope ends before the reply so the new-lease reconciliation is
+  // empty (the allocation record does not exist yet).
+  a.leaseOwner.cancelLease()
+  const fresh = await a.leaseOwner.ensureLease()
+  assert.notEqual(fresh.leaseId, initialLease)
+  scope.end()
+  await flushTaskQueue()
+
+  hold.release()
+  const grant = await grantPromise
+  assert.equal(grant.sessionId, 's-empty-reconcile')
+  const bound = scope.bind(grant, makeReference('s-empty-reconcile'))
+  scope.end()
+
+  await waitUntil('tokenless receipt recovered on the live lease from derived claims', () =>
+    [...(host.allocation.leaseRecordOf(fresh.leaseId)?.claims.values() ?? [])].includes('s-empty-reconcile'))
+  assert.equal(host.allocation.leaseRecordOf(initialLease), undefined)
+  assert.equal(a.allocation.hasBoundClaim('s-empty-reconcile'), true)
+  bound.release()
 })

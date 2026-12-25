@@ -126,24 +126,26 @@ export function createRemoteLeaseOwner(options: RemoteLeaseOwnerOptions): Remote
     }
   }
 
-  /** Invalidate the current snapshot and cancel any in-flight open. Publish
-   *  the cleared snapshot BEFORE notifying subscribers. */
+  /** Invalidate the current snapshot and cancel any in-flight open. Commit
+   *  ALL state changes and abort the old handles BEFORE notifying subscribers,
+   *  so a listener that synchronously calls ensureLease()/dispose() can never
+   *  have its new state clobbered by this invalidation's continuation. */
   const invalidate = (): void => {
     const previous = snapshot
     snapshot = undefined
-    if (previous !== undefined) notify()
     const pending = inflight
     inflight = undefined
+    const run = activeRun
+    activeRun = undefined
     if (pending !== undefined) {
       pending.controller.abort()
       pending.stream.dispose()
     }
-    const run = activeRun
-    activeRun = undefined
     if (run !== undefined) {
       run.controller.abort()
       run.stream.dispose()
     }
+    if (previous !== undefined) notify()
   }
 
   const consume = async (
@@ -187,12 +189,19 @@ export function createRemoteLeaseOwner(options: RemoteLeaseOwnerOptions): Remote
           throw new Error('remote lease source: the lease open became stale')
         }
         const lease: ActiveRemoteLease = Object.freeze({ generation: gen, leaseId })
-        // Publish BEFORE notifying subscribers.
-        snapshot = lease
-        notify()
         const run: ActiveRun = { lease, controller, stream }
+        // Commit ALL state BEFORE notifying subscribers: a listener may
+        // synchronously cancelLease()/dispose(), and that must see the new
+        // activeRun and clear it (never be overwritten by this continuation).
+        snapshot = lease
+        if (inflight === entry) inflight = undefined
         activeRun = run
-        void consume(run, iterator) // allowlist: lease stream consumer catches every rejection and settles its own state
+        notify()
+        // Only a still-current, non-disposed run starts consuming: a
+        // synchronous cancel during notify already aborted/disposed this run.
+        if (!disposed && activeRun === run) {
+          void consume(run, iterator) // allowlist: lease stream consumer catches every rejection and settles its own state
+        }
         return lease
       } catch (error) {
         stream.dispose()

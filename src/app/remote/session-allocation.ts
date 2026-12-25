@@ -180,7 +180,6 @@ export function createSessionAllocationClient(
 
   /** Remote-only recovery state for the currently observed lease. */
   let observedLease: ActiveRemoteLease | undefined = leaseSource?.getSnapshot()
-  let recoveryPending = false
   let recoveryFailedLeaseId: string | undefined
   let preDispatchRecovery: Promise<void> | undefined
 
@@ -212,6 +211,20 @@ export function createSessionAllocationClient(
     revision: nextRevision(),
     keep: confirmedWireTokens(lease),
   })
+
+  /**
+   * Remote: whether any still-held non-pending record lacks a confirmed wire
+   * token for the EXACT lease. Derived from `claims` on every check — never a
+   * separately tracked shadow flag — so a tokenless receipt that is bound
+   * after an earlier empty reconcile can never miss recovery.
+   */
+  const hasUnrecoveredHeldClaims = (lease: ActiveRemoteLease): boolean => {
+    for (const claim of claims.values()) {
+      if (claim.released || claim.state === 'pending') continue
+      if (claim.wireClaimId === undefined || !Object.is(claim.lease, lease)) return true
+    }
+    return false
+  }
 
   const rpcSignal = (scopeSignal: AbortSignal | undefined): AbortSignal =>
     scopeSignal === undefined
@@ -348,6 +361,17 @@ export function createSessionAllocationClient(
     }
     claim.state = 'bound'
     claim.wrapper = wrapped
+    if (remoteMode) {
+      const leaseNow = leaseSource!.getSnapshot()
+      if (claim.wireClaimId === undefined || !Object.is(claim.lease, leaseNow)) {
+        // A tokenless allocate receipt (or a record bound after the lease
+        // changed under it) still needs recovery on the CURRENT live lease.
+        // Mark the shared dirty/epoch state AND schedule the coalesced
+        // reconcile, so bind/end never depend on a second ready notification.
+        markMutation()
+        scheduleSync()
+      }
+    }
     return wrapped
   }
 
@@ -409,7 +433,7 @@ export function createSessionAllocationClient(
   const performRemoteReconcile = async (): Promise<void> => {
     const lease = leaseSource!.getSnapshot()
     if (lease === undefined) return
-    if (recoveryPending && recoveryFailedLeaseId !== lease.leaseId) {
+    if (hasUnrecoveredHeldClaims(lease) && recoveryFailedLeaseId !== lease.leaseId) {
       try {
         await recoverHeld(lease)
       } catch (error) {
@@ -417,7 +441,6 @@ export function createSessionAllocationClient(
         throw error
       }
       if (!Object.is(leaseSource!.getSnapshot(), lease)) return
-      recoveryPending = false
       recoveryFailedLeaseId = undefined
     }
     if (dirty) await performRemoteSync(lease)
@@ -476,8 +499,9 @@ export function createSessionAllocationClient(
     }
     const lease = leaseSource!.getSnapshot()
     if (lease === undefined) return
-    if (!recoveryPending && !dirty) return
-    if (recoveryPending && recoveryFailedLeaseId === lease.leaseId && !dirty) return
+    const unrecovered = hasUnrecoveredHeldClaims(lease)
+    if (!unrecovered && !dirty) return
+    if (unrecovered && recoveryFailedLeaseId === lease.leaseId && !dirty) return
     let task!: Promise<void>
     runOwned('session allocation reconcile', () => (task = performRemoteReconcile()), {
       diag,
@@ -553,14 +577,11 @@ export function createSessionAllocationClient(
         if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
         recoveryFailedLeaseId = undefined
       }
-      if (recoveryPending) {
+      if (hasUnrecoveredHeldClaims(lease)) {
         const recovery = recoverHeld(lease)
         recovery.then(
           () => {
-            if (Object.is(leaseSource!.getSnapshot(), lease)) {
-              recoveryPending = false
-              recoveryFailedLeaseId = undefined
-            }
+            if (Object.is(leaseSource!.getSnapshot(), lease)) recoveryFailedLeaseId = undefined
           },
           () => {
             if (Object.is(leaseSource!.getSnapshot(), lease)) recoveryFailedLeaseId = lease.leaseId
@@ -569,7 +590,9 @@ export function createSessionAllocationClient(
         let tracked!: Promise<void>
         tracked = recovery.finally(() => {
           if (preDispatchRecovery === tracked) preDispatchRecovery = undefined
-          if (!disposed && pending === 0 && (syncDeferred || recoveryPending || dirty)) {
+          const latestLease = leaseSource?.getSnapshot()
+          if (!disposed && pending === 0
+            && (syncDeferred || dirty || (latestLease !== undefined && hasUnrecoveredHeldClaims(latestLease)))) {
             syncDeferred = false
             dispatchRemoteReconcile()
           }
@@ -583,7 +606,7 @@ export function createSessionAllocationClient(
           throw ownerInvalid('recovery-failed')
         }
         if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
-        if (recoveryPending) throw ownerInvalid('recovery-failed')
+        if (hasUnrecoveredHeldClaims(lease)) throw ownerInvalid('recovery-failed')
       }
       if (signal.aborted) throw ownerInvalid('caller-aborted')
       if (!Object.is(leaseSource!.getSnapshot(), lease)) continue
@@ -706,7 +729,10 @@ export function createSessionAllocationClient(
           const deferred = syncDeferred
           syncDeferred = false
           if (remoteMode) {
-            if (deferred || recoveryPending || dirty) dispatchRemoteReconcile()
+            const lease = leaseSource!.getSnapshot()
+            if (deferred || dirty || (lease !== undefined && hasUnrecoveredHeldClaims(lease))) {
+              dispatchRemoteReconcile()
+            }
           } else if (deferred) {
             dispatchSync()
           }
@@ -835,7 +861,6 @@ export function createSessionAllocationClient(
       if (disposed) return
       if (next === undefined) return
       recoveryFailedLeaseId = undefined
-      recoveryPending = true
       if (pending === 0) dispatchRemoteReconcile()
     }
     unsubscribeLease = leaseSource!.subscribe(onLeaseChange)

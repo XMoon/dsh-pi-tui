@@ -485,14 +485,19 @@ test('a STALE-generation 401 does not kill the newer generation', { timeout: 60_
   life.defer(release)
   const pending = client.transport.authenticatedFetch('/api/session.stalegen401')
   await enteredPromise
+  const before = client.transport.connection.generation.getSnapshot()
   client.transport.connection.reconnect()
+  // The 401 must arrive only AFTER the NEW connected generation exists: a
+  // plain disconnect no longer advances the dispatch fence.
+  await waitUntil('the reconnected generation is live again', () => {
+    const generation = client.transport.connection.generation.getSnapshot()
+    return generation !== undefined && generation !== before
+  })
   release()
   const response = await pending
   assert.equal(response.status, 401)
   await response.body?.cancel()
   assert.equal(client.fatalErrors.length, 0, 'a stale-generation 401 only fails its own call')
-  await waitUntil('the reconnected generation is live again', () =>
-    client.transport.status().transport === 'connected')
 })
 
 test('a reconnect whose Host instanceId changes fails closed', { timeout: 60_000 }, async t => {
@@ -577,4 +582,49 @@ test('WS upgrade 401/403 is a synchronous fatal with zero further upgrade attemp
     await new Promise(resolve => setTimeout(resolve, 300))
     assert.equal(attempts, 1, `after a ${String(status)} upgrade fatal no further upgrade is attempted`)
   }
+})
+
+
+test('a CURRENT 401 arriving after the same-generation WS drops to undefined still triggers the 401 fatal', { timeout: 60_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountSubpathHost(life)
+  const proxy = await startSubpathProxy(life, host.origin)
+  const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
+  const cookie = await exchangeLoginUrl(login.url)
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const connection = host.ctx.get('connection') as {
+    fetch: { register(route: unknown): () => void | Promise<void> }
+  }
+  let entered!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const unregister = connection.fetch.register({
+    path: '/api/session.disconnect401',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => {
+      entered()
+      await gate
+      return new Response('unauthorized', { status: 401 })
+    },
+  })
+  life.defer(async () => { await unregister() })
+  life.defer(release)
+
+  const pending = client.transport.authenticatedFetch('/api/session.disconnect401')
+  await enteredPromise
+  client.transport.dropWebSocketsForQualification()
+  await waitUntil('the connection generation drops to undefined after the WS loss', () =>
+    client.transport.connection.generation.getSnapshot() === undefined)
+  release()
+  const response = await pending
+  assert.equal(response.status, 401)
+  await response.body?.cancel()
+  assert.equal(client.fatalErrors.length, 1,
+    'a plain disconnect (generation -> undefined) must not swallow the CURRENT 401 fatal')
+  const fatal = client.fatalErrors[0]
+  assert.ok(fatal instanceof RemoteAuthFailureError)
+  assert.equal(fatal.kind, 'expired')
+  assert.equal(fatal.status, 401)
 })

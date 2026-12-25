@@ -1471,8 +1471,12 @@ async function installRemoteTransport(
       const next = installed.generation.getSnapshot()
       if (Object.is(next, observedGeneration)) return
       observedGeneration = next
+      if (next === undefined) return
+      // Only a NEW CONNECTED generation invalidates prior dispatch fences: a
+      // plain disconnect must not silently swallow a CURRENT 401/403 that is
+      // still answering an in-flight request.
       connectionEpoch += 1
-      if (next === undefined || !identityVerified) return
+      if (!identityVerified) return
       const seq = ++identityCheckSeq
       void (async () => { // allowlist: identity verify on reconnect — every rejection is caught and routed to reportFatal, never unhandled
         try {

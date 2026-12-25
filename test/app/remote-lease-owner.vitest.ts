@@ -25,6 +25,7 @@ interface FakeStream {
   yield(value: string): void
   end(): void
   readonly disposeCalls: () => number
+  readonly nextCalls: () => number
 }
 
 function makeFakeStream(): FakeStream {
@@ -32,8 +33,10 @@ function makeFakeStream(): FakeStream {
   const queue: Item[] = []
   let wake: (() => void) | undefined
   let disposed = 0
+  let nexts = 0
   const iterator: AsyncIterator<string> = {
     async next(): Promise<IteratorResult<string>> {
+      nexts += 1
       for (;;) {
         const item = queue.shift()
         if (item !== undefined) {
@@ -56,6 +59,7 @@ function makeFakeStream(): FakeStream {
     yield: value => { queue.push({ kind: 'value', value }); wake?.(); wake = undefined },
     end: () => { queue.push({ kind: 'end' }); wake?.(); wake = undefined },
     disposeCalls: () => disposed,
+    nextCalls: () => nexts,
   }
 }
 
@@ -203,5 +207,76 @@ test('a stream end clears only its own lease snapshot (stale close never overwri
   const reopened = owner.ensureLease()
   fx.opened[1]!.stream.yield(LEASE_3)
   assert.equal((await reopened).leaseId, LEASE_3)
+  owner.dispose()
+})
+
+
+test('a publish subscriber that synchronously cancels the new lease prevents its consumer from starting', async () => {
+  const fx = setup()
+  const owner = createRemoteLeaseOwner({ capability: fx.capability as never, generation: fx.generationSource })
+  let cancelled = false
+  owner.subscribe(() => {
+    if (!cancelled && owner.getSnapshot() !== undefined) {
+      cancelled = true
+      owner.cancelLease()
+    }
+  })
+  const pending = owner.ensureLease()
+  fx.opened[0]!.stream.yield(LEASE_1)
+  const lease = await pending
+  assert.equal(lease.leaseId, LEASE_1)
+  await settle()
+  assert.equal(owner.getSnapshot(), undefined, 'the synchronous cancel cleared the just-published snapshot')
+  assert.ok(fx.opened[0]!.stream.disposeCalls() >= 1)
+  assert.equal(fx.opened[0]!.stream.nextCalls(), 1, 'the invalidated lease stream consumer never started')
+  const again = owner.ensureLease()
+  assert.equal(fx.opened.length, 2)
+  fx.opened[1]!.stream.yield(LEASE_2)
+  assert.equal((await again).leaseId, LEASE_2)
+  assert.equal(owner.getSnapshot()?.leaseId, LEASE_2)
+  owner.dispose()
+})
+
+test('a publish subscriber that synchronously disposes the owner prevents consumption and future opens', async () => {
+  const fx = setup()
+  const owner = createRemoteLeaseOwner({ capability: fx.capability as never, generation: fx.generationSource })
+  let disposedOnce = false
+  owner.subscribe(() => {
+    if (!disposedOnce && owner.getSnapshot() !== undefined) {
+      disposedOnce = true
+      owner.dispose()
+    }
+  })
+  const pending = owner.ensureLease()
+  fx.opened[0]!.stream.yield(LEASE_1)
+  await pending
+  await settle()
+  assert.equal(owner.getSnapshot(), undefined)
+  assert.equal(fx.opened[0]!.stream.nextCalls(), 1, 'a disposed owner never starts consuming the invalidated run')
+  await assert.rejects(owner.ensureLease())
+  assert.equal(fx.opened.length, 1)
+})
+
+test('an invalidate subscriber that synchronously calls ensureLease gets a new stream that is not aborted', async () => {
+  const fx = setup()
+  const owner = createRemoteLeaseOwner({ capability: fx.capability as never, generation: fx.generationSource })
+  fx.opened[0]!.stream.yield(LEASE_1)
+  await settle()
+  assert.equal(owner.getSnapshot()?.leaseId, LEASE_1)
+  let replacement: Promise<{ readonly leaseId: string }> | undefined
+  owner.subscribe(() => {
+    if (owner.getSnapshot() === undefined && replacement === undefined) {
+      replacement = owner.ensureLease()
+    }
+  })
+  owner.cancelLease()
+  assert.ok(replacement !== undefined, 'the invalidate subscriber requested a replacement lease synchronously')
+  assert.equal(fx.opened.length, 2)
+  fx.opened[1]!.stream.yield(LEASE_2)
+  const lease = await replacement
+  assert.equal(lease.leaseId, LEASE_2)
+  assert.equal(owner.getSnapshot()?.leaseId, LEASE_2)
+  assert.equal(fx.opened[1]!.signal.aborted, false, 'the new open was not aborted by the old invalidation continuation')
+  assert.equal(fx.opened[0]!.signal.aborted, true)
   owner.dispose()
 })

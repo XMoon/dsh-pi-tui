@@ -427,3 +427,61 @@ test('the revision scope survives a same-Peer Surface replacement (RFL-012)', as
   await new Promise(resolveWait => setImmediate(resolveWait))
   await new Promise(resolveWait => setImmediate(resolveWait))
 })
+
+test('ackCurrentView re-proves transport.isCurrent inside the settle loop before confirming', async () => {
+  const view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'focus' }
+  const { capability } = fakeCapability(ackOf)
+  let currentCalls = 0
+  const owner = createPromptPresenceClient({
+    capability,
+    localView: () => view,
+    signal: new AbortController().signal,
+    peerScope: {},
+    transport: {
+      capture: () => ({ generation: 1, binding: {} }),
+      // The post-ACK check inside dispatch sees the current binding; the
+      // settle-loop confirmation is the FIRST re-proof that sees it stale.
+      isCurrent: () => {
+        currentCalls += 1
+        return currentCalls <= 1
+      },
+      mainViewRetained: () => true,
+    },
+    diag: DIAG,
+  })
+  try {
+    const gate = await owner.ackCurrentView()
+    assert.deepEqual(gate, { kind: 'unconfirmed' }, 'a stale Session binding cannot confirm the submit gate')
+    assert.ok(currentCalls >= 2, 'the settle loop re-proved transport.isCurrent')
+  } finally {
+    owner.dispose()
+  }
+})
+
+test('ackCurrentView re-proves mainViewRetained inside the settle loop before confirming', async () => {
+  const view: PromptPresenceLocalView = { viewedSessionId: 'session-x', displayPreset: 'focus' }
+  const { capability } = fakeCapability(ackOf)
+  let retainedCalls = 0
+  const owner = createPromptPresenceClient({
+    capability,
+    localView: () => view,
+    signal: new AbortController().signal,
+    peerScope: {},
+    transport: {
+      capture: () => ({ generation: 1, binding: {} }),
+      isCurrent: () => true,
+      mainViewRetained: () => {
+        retainedCalls += 1
+        return retainedCalls <= 2
+      },
+    },
+    diag: DIAG,
+  })
+  try {
+    const gate = await owner.ackCurrentView()
+    assert.deepEqual(gate, { kind: 'unconfirmed' }, 'a released main-view binding cannot confirm the submit gate')
+    assert.ok(retainedCalls >= 3, 'the settle loop re-proved mainViewRetained')
+  } finally {
+    owner.dispose()
+  }
+})
