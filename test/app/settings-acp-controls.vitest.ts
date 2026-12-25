@@ -43,8 +43,10 @@ import { createClientCommandRegistry } from '../../src/app/command/client-comman
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { AcpAccessPort, AcpAccessStatus } from '../../src/runtime/acp-access-port.ts'
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
+import type { RemoteAccessStatus } from '../../src/runtime/remote-access-port.ts'
 import type {
   AcpStartupPreferenceState,
+  RemoteNetworkPreferenceUpdate,
   SectionMutationOutcome,
   TuiSettingsDoc,
   VisualToolsConfig,
@@ -130,6 +132,17 @@ interface Harness {
   readonly releaseAcpWrite: () => void
   readonly dispose: () => void
   readonly remote: RemoteConfigFixture | undefined
+  /** PR-3A: the RemoteAccessPort + next-start network state the harness owns. */
+  readonly remoteAccessState?: {
+    status: RemoteAccessStatus
+    loginGenerations: unknown[]
+    networkWrites: RemoteNetworkPreferenceUpdate[]
+    revisions: number[]
+    generations: object[]
+    network: { bindHost: string; port: 'auto' | number; publicUrl: string; trustedHosts: string[] }
+    revision: number
+    authority: object
+  }
   /** The process-lifetime Backend exit-transition intents this Client recorded. */
   readonly backendTransitions: () => readonly ('daemon-to-direct' | undefined)[]
   readonly migrationExits: () => readonly string[]
@@ -393,6 +406,8 @@ function setup(options: {
   readonly onboarding?: 'pending' | 'backend-confirmed' | 'complete'
   readonly inheritedBackend?: boolean
   readonly backendLaunchSource?: 'env' | 'profile'
+  /** PR-3A: expose the RemoteAccessPort and the next-start network preference. */
+  readonly remoteAccess?: boolean
 } = {}): Harness {
   const columns = options.columns ?? 200
   const rows = options.rows ?? 44
@@ -438,6 +453,25 @@ function setup(options: {
     outcome: undefined as SectionMutationOutcome | undefined,
   }
   const copied: string[] = []
+  const remoteAccessState = {
+    status: {
+      bindHost: '192.168.1.5',
+      port: 3081,
+      listenOrigin: 'http://192.168.1.5:3081',
+      publicUrl: '',
+      trustedHosts: [] as string[],
+      advertisedBaseUrl: 'http://192.168.1.5:3081/',
+      reachability: 'lan-direct' as const,
+      webserverOverridden: false,
+    },
+    loginGenerations: [] as unknown[],
+    networkWrites: [] as RemoteNetworkPreferenceUpdate[],
+    revisions: [] as number[],
+    generations: [] as object[],
+    network: { bindHost: '192.168.1.5', port: 'auto' as 'auto' | number, publicUrl: '', trustedHosts: [] as string[] },
+    revision: 4,
+    authority: settingsAuthority,
+  }
   const diagnostics: string[] = []
   const backendTransitions: ('daemon-to-direct' | undefined)[] = []
   const migrationExits: string[] = []
@@ -556,6 +590,20 @@ function setup(options: {
         return () => { generationListeners.delete(listener) }
       },
     },
+    ...(options.remoteAccess === true ? {
+      remoteAccess: {
+        getStatus: async () => remoteAccessState.status,
+        getLoginUrl: async (_request?: unknown, expectedGeneration?: unknown) => {
+          remoteAccessState.loginGenerations.push(expectedGeneration)
+          return { url: 'http://192.168.1.5:3081/?token=SECRET-REMOTE-ACCESS-TOKEN' }
+        },
+        currentGeneration: () => generation,
+        subscribeGeneration: (listener: () => void) => {
+          generationListeners.add(listener)
+          return () => { generationListeners.delete(listener) }
+        },
+      },
+    } : {}),
     recordBackendExitTransition: (transition: 'daemon-to-direct' | undefined) => { backendTransitions.push(transition) },
     config: settingsDirectPageConfig({
       configReadiness: () => remote?.readiness() ?? readiness,
@@ -563,6 +611,33 @@ function setup(options: {
         webStartupPreference: remote.configWeb,
         visualTools: remote.configVisual,
       }),
+      ...(options.remoteAccess === true ? {
+        webStartupPreference: {
+          read: () => ({
+            autoStart: false,
+            revision: remoteAccessState.revision,
+            generation: settingsAuthority,
+            userOverridden: false,
+            network: {
+              ...remoteAccessState.network,
+              trustedHosts: [...remoteAccessState.network.trustedHosts],
+              userOverridden: { bindHost: true, port: true, publicUrl: false, trustedHosts: false },
+            },
+          }),
+          setAutoStart: async () => ({ kind: 'accepted' as const }),
+          setNetwork: async (value: RemoteNetworkPreferenceUpdate, revision: number, generation: object) => {
+            remoteAccessState.networkWrites.push({ ...value, trustedHosts: [...value.trustedHosts] })
+            remoteAccessState.revisions.push(revision)
+            remoteAccessState.generations.push(generation)
+            if (!Object.is(generation, settingsAuthority) || revision !== remoteAccessState.revision) {
+              return { kind: 'conflict' as const, reason: 'stale remote network revision' }
+            }
+            remoteAccessState.network = { ...value, trustedHosts: [...value.trustedHosts] }
+            remoteAccessState.revision += 1
+            return { kind: 'accepted' as const }
+          },
+        },
+      } : {}),
       footerCustomItems: { rawForPersistence: () => ({ kind: 'available', value: undefined }) },
       permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined, approvalOverrideAvailable: () => false },
       subagentLimits: {
@@ -661,6 +736,7 @@ function setup(options: {
     releaseAcpReads: () => { acp.releaseRead?.(); acp.releaseRead = undefined },
     releaseAcpWrite: () => { acp.release?.(); acp.release = undefined },
     remote,
+    ...(options.remoteAccess === true ? { remoteAccessState } : {}),
     backendTransitions: () => backendTransitions,
     migrationExits: () => migrationExits,
     diagnostics,
@@ -2129,5 +2205,57 @@ test('closing a pending Setup does not cancel its authorized action or repaint a
   assert.doesNotMatch(h.view(), /User service installed/u)
   assert.equal(calls.filter(request => request.verb === 'install').length, 1)
   assert.equal(calls.filter(request => request.verb === 'enable').length, 0)
+  h.dispose()
+})
+
+test('the Host rows include Remote access; the page saves the checked network preference and copies the login link', async () => {
+  const h = setup({ columns: 200, rows: 44, remoteAccess: true })
+  await openHostRows(h)
+  const hostRows = h.view()
+  const labels = ['Daemon setup', 'Web UI', 'ACP access', 'Remote access']
+  const positions = labels.map(label => hostRows.split('\n').findIndex(line => line.includes(label)))
+  for (const [index, position] of positions.entries()) {
+    assert.ok(position >= 0, `Host paints ${labels[index]}:\n${hostRows}`)
+  }
+  assert.deepEqual([...positions].sort((a, b) => a - b), positions,
+    'Remote access sits right next to Web UI / ACP access in the Host rows')
+  assert.match(h.view(), /Remote access\s+Live network status · next Host start/u)
+
+  await highlightRow(h, 'Remote access')
+  await key(h, ENTER)
+  await settle(h, 'the Remote access page', frame =>
+    frame.includes('Current Host') && !frame.includes('Checking…') && frame.includes('Reachability'))
+  assert.match(h.view(), /Settings · Host · Remote access/u, 'the row mounts in the SAME Settings lease')
+  assert.match(h.view(), /dsh --profile pi-tui remote http:\/\/192\.168\.1\.5:3081\//u)
+  assert.equal(h.remoteAccessState!.loginGenerations.length, 0)
+
+  await highlightRow(h, 'Port')
+  await key(h, ENTER)
+  assert.match(h.view(), /Edit Port/u, 'the Port field opens its editor')
+  for (let i = 0; i < 4; i += 1) await key(h, '\x7f')
+  await key(h, '3081')
+  await key(h, ENTER)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /Save changes/u, 'Apply staged the local draft only')
+  assert.equal(h.remoteAccessState!.networkWrites.length, 0)
+
+  await highlightRow(h, 'Save changes')
+  await key(h, ENTER)
+  await settle(h, 'the verified network save', frame => /Status\s+Saved/u.test(frame))
+  assert.equal(h.remoteAccessState!.networkWrites.length, 1, 'one revision-checked setNetwork write')
+  assert.deepEqual(h.remoteAccessState!.networkWrites[0], {
+    bindHost: '192.168.1.5', port: 3081, publicUrl: '', trustedHosts: [],
+  })
+  assert.deepEqual(h.remoteAccessState!.revisions, [4], 'the read revision is submitted')
+  assert.equal(h.remoteAccessState!.generations[0], h.remoteAccessState!.authority,
+    'the captured Host settings authority generation is submitted')
+  assert.match(h.view(), /daemon restart/u, 'the daemon restart notice is explicit')
+
+  await highlightRow(h, 'Copy login link')
+  await key(h, ENTER)
+  await settle(h, 'the login link copy', frame => /Login link copied/u.test(frame))
+  assert.deepEqual(h.remoteAccessState!.loginGenerations.length, 1)
+  assert.ok(h.copied.includes('http://192.168.1.5:3081/?token=SECRET-REMOTE-ACCESS-TOKEN'))
+  assert.doesNotMatch(h.view(), /SECRET-REMOTE-ACCESS-TOKEN/u)
   h.dispose()
 })

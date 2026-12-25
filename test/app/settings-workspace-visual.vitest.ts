@@ -12705,7 +12705,7 @@ test('the Web UI page is a real Detail tenant: parent panes stay readable, one c
   await openWebUi(h)
   const frame = webUiPlain(h)
   assert.match(frame, /Categories \(10\)/u, 'the parent rail stays readable')
-  assert.match(frame, /Rows \(3\)/u, 'the parent Rows stay readable')
+  assert.match(frame, /Rows \(4\)/u, 'the parent Rows stay readable')
   assert.match(frame, /\[Details\]/u, 'the Detail column owns the ONE active device')
   assert.match(frame, /Current Host/u, 'the tenant body owns the Detail cells')
   assert.match(frame, /> Open in browser/mu, 'the page owns the ONE primary cursor')

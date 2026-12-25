@@ -18,6 +18,7 @@ import { VirtualTerminal } from '../support/virtual-terminal.ts'
 import { mountEmbeddedPage, type EmbeddedPageMount } from '../support/embedded-page-harness.ts'
 import { WebUiSettingsPage, type WebUiSettingsPageIntents } from '../../src/tui/panels/web-ui-settings-page.ts'
 import type { WebAccessStatus } from '../../src/runtime/web-access-port.ts'
+import type { RemoteAccessStatus } from '../../src/runtime/remote-access-port.ts'
 import type { WebStartupPreferenceState } from '../../src/runtime/config-port.ts'
 
 /** The preference value WITHOUT the Host authority: this harness owns the
@@ -28,6 +29,10 @@ type WebStartupPreferenceInput = Omit<WebStartupPreferenceState, 'generation'>
 interface PageHarnessOptions {  readonly columns?: number
   readonly rows?: number
   readonly status?: WebAccessStatus
+  /** The live RemoteAccessPort status the address word derives from. */
+  readonly remoteStatus?: RemoteAccessStatus
+  /** Older Host: the optional remote-access status read rejects. */
+  readonly remoteFailure?: boolean
   readonly readFailure?: string
   readonly toggleFailure?: string
   readonly preference?: WebStartupPreferenceInput | undefined
@@ -142,6 +147,12 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
       if (options.readFailure !== undefined) throw new Error(options.readFailure)
       return status
     },
+    ...(options.remoteStatus === undefined && options.remoteFailure !== true ? {} : {
+      readRemoteStatus: async (): Promise<RemoteAccessStatus> => {
+        if (options.remoteFailure === true) throw new Error('piTuiRemoteAccess is not mounted')
+        return options.remoteStatus!
+      },
+    }),
     setEnabled: async (enabled) => {
       dispatched.push(enabled)
       // A refused/lost-receipt case settles immediately; the adopting Host
@@ -896,4 +907,61 @@ test('a silent same-revision Config replacement retires a staged confirm with ze
   assert.deepEqual(h.commits(), [], 'the stale confirmation dispatched no write')
   assert.doesNotMatch(h.frame(), /Confirm save/u, 'the old confirmation is retired')
   h.close()
+})
+
+function remoteStatus(over: Partial<RemoteAccessStatus> = {}): RemoteAccessStatus {
+  return {
+    bindHost: '192.168.1.5',
+    port: 3081,
+    listenOrigin: 'http://192.168.1.5:3081',
+    publicUrl: '',
+    trustedHosts: [],
+    advertisedBaseUrl: 'http://192.168.1.5:3081/',
+    reachability: 'lan-direct',
+    webserverOverridden: false,
+    ...over,
+  }
+}
+
+test('the enabled access word derives the live bindHost/publicUrl facts from RemoteAccessPort.getStatus()', async () => {
+  const lan = await mount({ status: { state: 'enabled' }, remoteStatus: remoteStatus() })
+  assert.match(flat(lan.frame()), /Access LAN · 192\.168\.1\.5:3081/u)
+  lan.close()
+
+  const pub = await mount({
+    status: { state: 'enabled' },
+    remoteStatus: remoteStatus({
+      reachability: 'public-url',
+      publicUrl: 'https://proxy.example/ui/',
+      trustedHosts: ['proxy.example'],
+      advertisedBaseUrl: 'https://proxy.example/ui/',
+    }),
+  })
+  assert.match(flat(pub.frame()), /Access Public · https:\/\/proxy\.example\/ui\//u)
+  pub.close()
+
+  const local = await mount({
+    status: { state: 'enabled' },
+    remoteStatus: remoteStatus({
+      bindHost: '127.0.0.1',
+      port: 4321,
+      listenOrigin: 'http://127.0.0.1:4321',
+      advertisedBaseUrl: 'http://127.0.0.1:4321/',
+      reachability: 'local-only',
+    }),
+  })
+  assert.match(flat(local.frame()), /Access This machine · 127\.0\.0\.1:4321/u)
+  local.close()
+})
+
+test('an older Host without piTuiRemoteAccess keeps the historical loopback access word', async () => {
+  const rejected = await mount({ status: { state: 'enabled' }, remoteFailure: true })
+  assert.match(flat(rejected.frame()), /Access This machine · 127\.0\.0\.1(?![:\d])/u)
+  assert.doesNotMatch(flat(rejected.frame()), /Access\s+Unavailable/u,
+    'the failed optional address read never makes the enabled Web state unreadable')
+  rejected.close()
+
+  const absent = await mount({ status: { state: 'enabled' } })
+  assert.match(flat(absent.frame()), /Access This machine · 127\.0\.0\.1(?![:\d])/u)
+  absent.close()
 })

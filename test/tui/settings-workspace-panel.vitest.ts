@@ -709,6 +709,9 @@ interface Harness {
   /** PR-B: every `Host · ACP access` page the factory really built. */
   readonly acpAccessPages: FakeSpecialistPage[]
   readonly acpAccessBuilds: () => number
+  /** PR-3A: every `General · Remote access` page the factory really built. */
+  readonly remoteAccessPages: FakeSpecialistPage[]
+  readonly remoteAccessBuilds: () => number
 }
 
 function setup(options: {
@@ -736,6 +739,8 @@ function setup(options: {
   readonly webUiPage?: boolean
   /** PR-B: build the embedded `Host · ACP access` page for the row/deeplink. */
   readonly acpAccessPage?: boolean
+  /** PR-3A: build the embedded `General · Remote access` page for the row/deeplink. */
+  readonly remoteAccessPage?: boolean
   /** The panel's construction options (a typed deeplink row/specialist pair). */
   readonly initial?: {
     readonly initialRowId?: SettingsWorkspaceRowId
@@ -847,6 +852,16 @@ function setup(options: {
         return page
       },
     } : {},
+    ...options.remoteAccessPage === true ? {
+      createRemoteAccessPage: (done: () => void) => {
+        remoteAccessBuilds += 1
+        const page = new FakeSpecialistPage()
+        ;(page as unknown as { title: string }).title = 'Remote access'
+        ;(page as unknown as { done: () => void }).done = done
+        remoteAccessPages.push(page)
+        return page
+      },
+    } : {},
     ...options.specialistPage === true ? {
       createComputerUsePage: (done: () => void) => {
         computerUseBuilds += 1
@@ -875,6 +890,8 @@ function setup(options: {
   let webUiBuilds = 0
   const acpAccessPages: FakeSpecialistPage[] = []
   let acpAccessBuilds = 0
+  const remoteAccessPages: FakeSpecialistPage[] = []
+  let remoteAccessBuilds = 0
   const readSnapshot = options.snapshot ?? ((): SettingsWorkspaceSnapshot => SNAPSHOT)
   const panel = new SettingsWorkspacePanel(
     options.directory === undefined
@@ -910,6 +927,8 @@ function setup(options: {
     webUiBuilds: () => webUiBuilds,
     acpAccessPages,
     acpAccessBuilds: () => acpAccessBuilds,
+    remoteAccessPages,
+    remoteAccessBuilds: () => remoteAccessBuilds,
     specialistRefreshes: () => specialistRefreshes,
   }
 }
@@ -3928,6 +3947,109 @@ test('an /acp first frame without one real Detail row refuses and starts no page
   assert.equal(settlement.ok, false)
   assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
   assert.equal(h.acpAccessBuilds(), 0, 'no page is built without a paintable Detail grant')
+})
+
+// ── PR-3A: the `General → Remote access` page / typed deeplink ──────────────
+
+/** The snapshot the Remote access deeplink needs: the static fixture plus the
+ *  ONE navigation row in its frozen `Host` position. */
+function remoteAccessSnapshot(row: SettingsWorkspaceRow = {
+  id: 'remote-access',
+  category: 'general',
+  label: 'Remote access',
+  summary: 'Live network status · next Host start',
+  scope: 'DSH Host · running network/reachability state',
+  freshness: 'runtime',
+  description: 'runtime network status and next-start network policy',
+  specialist: 'remote-access',
+}): SettingsWorkspaceSnapshot {
+  const rows = [...SNAPSHOT.rows]
+  const anchorRow = rows.findIndex(candidate => candidate.id === 'startup-backend')
+  rows.splice(anchorRow < 0 ? rows.length : anchorRow <= 0 ? 0 : anchorRow, 0, row)
+  return { ...SNAPSHOT, rows }
+}
+
+test('the remote-access deeplink mounts the Remote access page on the FIRST real frame and settles ok', async () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    remoteAccessPage: true,
+    snapshot: () => remoteAccessSnapshot(),
+    initial: { initialRowId: 'remote-access', initialSpecialist: 'remote-access' },
+  })
+  assert.equal(h.remoteAccessBuilds(), 0, 'no page is built before a real frame can paint it')
+  const painted = plain(h)
+  assert.equal(h.remoteAccessBuilds(), 1, 'the page factory ran on the rendered frame')
+  assert.match(painted, /Settings · Host · Remote access/u, 'the breadcrumb is the row identity')
+  assert.deepEqual(await h.panel.whenInitialSpecialistSettled(), { ok: true })
+  h.panel.render(120)
+  assert.equal(h.remoteAccessBuilds(), 1, 'a repaint never mounts a second page')
+})
+
+test('the Remote access page returns to the Host Rows level and reopening mounts ONE new instance', () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    remoteAccessPage: true,
+    snapshot: () => remoteAccessSnapshot(),
+    initial: { initialRowId: 'remote-access', initialSpecialist: 'remote-access' },
+  })
+  plain(h)
+  assert.equal(h.remoteAccessBuilds(), 1)
+  const first = h.remoteAccessPages[0]!
+  ;(first as unknown as { done: () => void }).done()
+  assert.equal(first.disposed, true, 'the retired page is disposed exactly once')
+  assert.match(plain(h), /Settings · Host · Rows/u, 'Esc returns the Host Rows level, keeping the screen')
+  h.panel.handleInput('\r')
+  assert.equal(h.remoteAccessBuilds(), 2)
+  assert.equal(h.remoteAccessPages[1]!.disposed, false)
+  assert.equal(h.closes(), 0, 'the workspace never closed for a same-lease page switch')
+})
+
+test('the Remote access page is a real Detail tenant: parent panes stay painted and the page owns the cells', () => {
+  const h = setup({
+    columns: 200,
+    rows: 40,
+    remoteAccessPage: true,
+    snapshot: () => remoteAccessSnapshot(),
+    initial: { initialRowId: 'remote-access', initialSpecialist: 'remote-access' },
+  })
+  const painted = plain(h)
+  assert.match(painted, /Categories \(/u, 'the parent rail stays readable')
+  assert.match(painted, /Rows \(/u, 'the parent Rows stay readable')
+  assert.match(painted, /\[Details\]/u, 'the Detail column owns the ONE active device')
+  assert.match(painted, /SPECIALIST HEADER/u, 'the tenant body owns the Detail cells')
+  assert.match(painted, /specialist hint/u, 'the page bar is the physical last row')
+  assert.doesNotMatch(painted, /^> Remote access/mu, 'the parent selection is passive context, not a second cursor')
+})
+
+test('a remote-access row without its factory settles a real failure and mounts no page', async () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    snapshot: () => remoteAccessSnapshot(),
+    initial: { initialRowId: 'remote-access', initialSpecialist: 'remote-access' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
+  assert.equal(h.remoteAccessBuilds(), 0)
+})
+
+test('an remote-access first frame without one real Detail row refuses and starts no page', async () => {
+  const h = setup({
+    columns: 80,
+    rows: 2,
+    remoteAccessPage: true,
+    snapshot: () => remoteAccessSnapshot(),
+    initial: { initialRowId: 'remote-access', initialSpecialist: 'remote-access' },
+  })
+  plain(h)
+  const settlement = await h.panel.whenInitialSpecialistSettled()
+  assert.equal(settlement.ok, false)
+  assert.match(settlement.ok === false ? settlement.reason : '', /could not be created/u)
+  assert.equal(h.remoteAccessBuilds(), 0, 'no page is built without a paintable Detail grant')
 })
 
 // ── C2-R7: the row contract has no legacy action left ─────────────────────

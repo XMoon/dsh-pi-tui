@@ -38,8 +38,19 @@ import type {
   WebAccessReadOutcome,
   WebAccessRequest,
 } from '../../app/command/web-access-presentation.ts'
+import type { RemoteAccessStatus } from '../../runtime/remote-access-port.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
+
+/**
+ * The command owner's optional extension of the SAME request object: read the
+ * live `piTuiRemoteAccess` status so the Details Host fact can state the real
+ * reachability/address facts instead of a loopback assumption. Absent (an older
+ * command composition) keeps the historical fallback text.
+ */
+export interface WebAccessPickerRequest extends WebAccessRequest {
+  readonly readRemoteAccessStatus?: () => Promise<RemoteAccessStatus | undefined>
+}
 
 /** The read/write lifecycle of the panel. `pending` is an ADMITTED action. */
 type WebAccessPickerPhase = 'loading' | 'ready' | 'pending'
@@ -59,6 +70,9 @@ interface WebAccessPickerPanel {
   zone: WebAccessPickerZone
   /** The adopted read outcome; `undefined` only in the initial loading phase. */
   outcome: WebAccessReadOutcome | undefined
+  /** The live network/reachability facts when the Host serves
+   *  `piTuiRemoteAccess`; undefined = the historical loopback fallback. */
+  remoteStatus: RemoteAccessStatus | undefined
   /** The visible statement of the admitted action (the `pending` phase). */
   pending: string
   /** The settled action result, painted as an inert fact row while the menu is open. */
@@ -115,7 +129,10 @@ export function webAccessStatusLabel(outcome: WebAccessReadOutcome | undefined):
 }
 
 /** The complete status sentence (the disabled fact row's detail). */
-export function webAccessStatusDetail(outcome: WebAccessReadOutcome | undefined): string {
+export function webAccessStatusDetail(
+  outcome: WebAccessReadOutcome | undefined,
+  remoteStatus?: RemoteAccessStatus,
+): string {
   if (outcome === undefined) return 'Reading the Host Web frontend state.'
   if (outcome.kind === 'unavailable') {
     return `The Host Web status could not be read: ${outcome.message}`
@@ -124,11 +141,29 @@ export function webAccessStatusDetail(outcome: WebAccessReadOutcome | undefined)
     case 'disabled':
       return 'The official Web frontend is not being served by this Host.'
     case 'enabled':
-      return 'The official Web frontend is being served by this Host on 127.0.0.1.'
+      return remoteStatus === undefined
+        ? 'The official Web frontend is being served by this Host on 127.0.0.1.'
+        : `The official Web frontend is being served by this Host at ${remoteStatus.advertisedBaseUrl}.`
     case 'changing':
       return 'A Web enable/disable request is still running; wait for it to settle.'
     case 'unavailable':
       return `The Host cannot report a serving Web frontend: ${outcome.status.reason}`
+  }
+}
+
+/**
+ * The Details Host fact: the live reachability and address, or the historical
+ * loopback fallback when the Host does not serve `piTuiRemoteAccess`.
+ */
+export function webAccessHostFact(remoteStatus: RemoteAccessStatus | undefined): string {
+  if (remoteStatus === undefined) return '127.0.0.1 (this machine only; no LAN, proxy or SSH tunnel)'
+  switch (remoteStatus.reachability) {
+    case 'local-only':
+      return `${remoteStatus.bindHost}:${remoteStatus.port} · local-only (no LAN, proxy or SSH tunnel)`
+    case 'lan-direct':
+      return `${remoteStatus.bindHost}:${remoteStatus.port} · LAN direct`
+    case 'public-url':
+      return `${remoteStatus.publicUrl} · public-url (listener ${remoteStatus.bindHost}:${remoteStatus.port})`
   }
 }
 
@@ -213,7 +248,7 @@ function menuPicker(panel: WebAccessPickerPanel): Node {
       label: sanitizedPhysicalLine(webAccessStatusLabel(panel.outcome)),
       // The plan's frozen fact row: a disabled row the user reads, never acts on.
       disabled: true,
-      detail: sanitizedPhysicalLine(webAccessStatusDetail(panel.outcome)),
+      detail: sanitizedPhysicalLine(webAccessStatusDetail(panel.outcome, panel.remoteStatus)),
     },
     ...(panel.notice === undefined ? [] : [{
       id: NOTICE_ROW,
@@ -296,8 +331,8 @@ function detailsOverlay(panel: WebAccessPickerPanel, bind: (intent: WebAccessPic
     detailsBackRow(panel, bind),
     ui.col(
       { key: bodyKey(panel), gap: 'xs' },
-      ...fact(panel, 'Host', '127.0.0.1 (this machine only; no LAN, proxy or SSH tunnel)'),
-      ...fact(panel, 'Status', webAccessStatusDetail(panel.outcome)),
+      ...fact(panel, 'Host', webAccessHostFact(panel.remoteStatus)),
+      ...fact(panel, 'Status', webAccessStatusDetail(panel.outcome, panel.remoteStatus)),
       ...fact(
         panel,
         'Enable / Disable',
@@ -445,6 +480,7 @@ export class TspWebAccessPicker {
       page: 'menu',
       zone: 'list',
       outcome: undefined,
+      remoteStatus: undefined,
       pending: '',
       notice: undefined,
       selected: DETAILS_ROW,
@@ -464,6 +500,22 @@ export class TspWebAccessPicker {
         this.change(panel)
       },
     })
+    const readRemote = (request as WebAccessPickerRequest).readRemoteAccessStatus
+    if (readRemote !== undefined) {
+      request.runOwned('web remote access status', () => readRemote(), {
+        isCancellation: () => panel.disposed || !request.isCurrent(),
+        onResult: (remote) => {
+          if (this.current() !== panel) return
+          panel.remoteStatus = remote
+          this.change(panel)
+        },
+        onError: () => {
+          if (this.current() !== panel) return
+          panel.remoteStatus = undefined
+          this.change(panel)
+        },
+      })
+    }
     return {
       isDisposed: () => panel.disposed,
       setLoading: () => {

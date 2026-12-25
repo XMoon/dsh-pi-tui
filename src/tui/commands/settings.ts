@@ -51,7 +51,7 @@ import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ActionCardsConfig, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings } from '../../runtime/config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ActionCardsConfig, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings, type RemoteNetworkPreferenceUpdate } from '../../runtime/config-port.ts'
 import { GATEWAY_PRE_INVOCATION_CODES } from '../../runtime/write-outcome.ts'
 import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
@@ -73,6 +73,8 @@ import { McpServersController } from '../../app/command/mcp-servers.ts'
 import { ComputerUseSettingsPage, COMPUTER_USE_PAGE_TITLE } from '../panels/computer-use-settings-page.ts'
 import { WebUiSettingsPage } from '../panels/web-ui-settings-page.ts'
 import { AcpAccessSettingsPage } from '../panels/acp-access-settings-page.ts'
+import { RemoteAccessSettingsPage } from '../panels/remote-access-settings-page.ts'
+import { commitRemoteAccessNetwork } from '../panels/remote-access-network-commit.ts'
 import { CompanionPaneConfiguratorPage, type CompanionPaneField } from '../panels/companion-pane-configurator.ts'
 import {
   COMPANION_HOST_SETTINGS,
@@ -126,6 +128,7 @@ type SettingsCommandRunner = Pick<
   | 'acpAccess'
   | 'backendKind'
   | 'webAccess'
+  | 'remoteAccess'
   | 'captureLiveSessionScope'
   | 'captureSessionScope'
   | 'requestExit'
@@ -1352,9 +1355,13 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         // frame that can really paint it), never while a snapshot is built.
         createWebUiPage: (done) => {
           const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          const remoteAccess = runner.remoteAccess
           return new WebUiSettingsPage({
             backendKind: runner.backendKind === 'remote' ? 'remote' : 'direct',
             readStatus: () => runner.webAccess.getStatus(),
+            ...(remoteAccess === undefined ? {} : {
+              readRemoteStatus: () => remoteAccess.getStatus(),
+            }),
             setEnabled: (enabled, expectedGeneration) => runner.webAccess.setEnabled(enabled, expectedGeneration),
             getAuthenticatedUrl: (expectedGeneration) => runner.webAccess.getAuthenticatedUrl(expectedGeneration),
             // The Client-local opener/clipboard are the ONLY consumers of the
@@ -1406,6 +1413,43 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             profileName: runner.profileDaemonAdmin?.profile,
             currentGeneration: () => runner.acpAccess.currentGeneration(),
             subscribeGeneration: (listener) => runner.acpAccess.subscribeGeneration(listener),
+            runOwned: (label, task, onError) => runOwned(label, task, {
+              diag: runner.diag,
+              sessionId: () => runner.currentSessionId,
+              onError,
+            }),
+            diagnose: (label, detail) => runner.diag.warn(label, detail),
+            requestRender,
+            done,
+          })
+        },
+        // PR-3A: the ONE `General · Remote access` page. It paints the CURRENT
+        // Host network/reachability state (through the semantic
+        // RemoteAccessPort) beside the persisted next-start network
+        // preference and writes them through their OWN existing owners:
+        // `runner.remoteAccess.getLoginUrl` for the explicit link copy and the
+        // revision/generation-checked `setNetwork` Config writer for a save.
+        // The page starts its authoritative Host read on THIS factory call
+        // (the first frame that can really paint it), never while a snapshot
+        // is built.
+        createRemoteAccessPage: (done) => {
+          const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          const remoteAccess = runner.remoteAccess
+          return new RemoteAccessSettingsPage({
+            ...(remoteAccess === undefined ? {} : { readStatus: () => remoteAccess.getStatus() }),
+            getLoginUrl: async (expectedGeneration) => {
+              if (remoteAccess === undefined) throw new Error('remote access is unavailable')
+              return remoteAccess.getLoginUrl(undefined, expectedGeneration)
+            },
+            currentGeneration: () => remoteAccess?.currentGeneration(),
+            subscribeGeneration: remoteAccess === undefined
+              ? () => () => {}
+              : (listener) => remoteAccess.subscribeGeneration(listener),
+            copyToClipboard: (text) => runner.copyToClipboard(text),
+            readPreference: () => runner.config.webStartupPreference.read(),
+            configReadiness: () => runner.config.configReadiness(),
+            commitNetwork: commitRemoteAccessNetworkPreference,
+            profileName: runner.profileDaemonAdmin?.profile,
             runOwned: (label, task, onError) => runOwned(label, task, {
               diag: runner.diag,
               sessionId: () => runner.currentSessionId,
@@ -2159,6 +2203,23 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
       case 'outcome-unconfirmed': return { outcome: 'indeterminate', reason: outcome.reason }
     }
   }
+
+  /** Commit the next-start network preference through the official
+   *  revision- and generation-checked `setNetwork` write. It never migrates
+   *  the running Host listener and never treats an accepted reply as a save
+   *  before the authoritative same-authority reread agrees. */
+  const commitRemoteAccessNetworkPreference = (
+    update: RemoteNetworkPreferenceUpdate,
+    revision: number,
+    generation: object,
+  ): Promise<SettingsWorkspaceCommitOutcome> => commitRemoteAccessNetwork({
+    configReadiness: () => runner.config.configReadiness(),
+    readPreference: () => runner.config.webStartupPreference.read(),
+    setNetwork: runner.config.webStartupPreference.setNetwork,
+    update,
+    expectedRevision: revision,
+    expectedGeneration: generation,
+  })
 
   /** The ONE General `Session log upload` row: the official
    *  `session-log-deepseek.enabled` contributor. `Reset` is a real third
@@ -4480,6 +4541,24 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             + 'client command, and set whether a new Split Host starts the listener automatically. The runtime controls '
             + 'change only the current Host; the preference changes only the next start.',
           specialist: 'acp-access',
+        },
+        {
+          // PR-3A: the ONE Remote access row. It is a NAVIGATION row whose
+          // page owns the CURRENT Host network/reachability state (through
+          // the semantic RemoteAccessPort) and the persisted next-Host-start
+          // network preference. The summary is a fixed statement of that
+          // shape, not a Host read: the workspace snapshot starts no RPC, and
+          // the page reads the Host on its first really-painted frame.
+          id: 'remote-access',
+          category: 'general',
+          label: 'Remote access',
+          summary: 'Live network status · next Host start',
+          scope: 'DSH Host · running network/reachability state; profile preference for the next start',
+          freshness: 'runtime',
+          description: 'Inspect the running Split Host network and reachability state, copy a remote TUI login link, '
+            + 'and edit the network preference for the next Host start: bind host, port, public URL and trusted hosts. '
+            + 'Copy login link does not require the Web UI to be enabled.',
+          specialist: 'remote-access',
         },
         ...sessionLogUploadRowOf(sessionLogUpload, configReadiness),
         {
