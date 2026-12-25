@@ -83,7 +83,11 @@ export function createSplitTspWireReader() {
         textBuffer = textBuffer.slice(end + 2)
         const semicolon = payload.indexOf(';')
         if (semicolon < 0 || payload.slice(0, semicolon) !== 'f') continue
-        frames.push(JSON.parse(payload.slice(semicolon + 1)))
+        const body = payload.slice(semicolon + 1)
+        if (!body.startsWith('{')) {
+          throw new Error('split TSP pane: chunked TSP messages are not supported')
+        }
+        frames.push(JSON.parse(body))
       }
       return frames
     },

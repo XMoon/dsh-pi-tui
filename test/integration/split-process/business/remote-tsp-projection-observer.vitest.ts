@@ -2,9 +2,9 @@
  * A real two-process Split qualification of the TSP projection observer: a
  * Connection generation rollover under one Session id must re-bind the
  * committed transcript projection into a new presentation scope, with the new
- * binding's projection (including work committed while the carrier was down)
- * reaching the observer under that new identity. Old-owner frames never enter
- * the new scope.
+ * binding's projection (including the Host answer released after the Client
+ * observed the dropped generation) reaching the observer under that new
+ * identity. Old-owner frames never enter the new scope.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -181,8 +181,9 @@ test('a Split Connection rollover under one Session id re-binds the TSP projecti
       'the Client observed the dropped carrier generation')
     expect(lost.host?.instanceId, 'the old Host identity was lost with its generation').toBe(beforeStatus.host?.instanceId)
 
-    // The Host commits the held answer while the old carrier generation is
-    // down: only the new binding's authoritative projection can carry it.
+    // The Host answer is released only after the Client observed the dropped
+    // generation: its committed content can reach the observer only through
+    // the new binding's projection.
     writeFileSync(host.holdReleasePath!, 'release\n', { mode: 0o600, flag: 'wx' })
     await scene.waitForSessionEvent(sessionId, 0, event => event.type === 'turn/end', 'the released Turn settled')
     await scene.waitForSessionEvent(sessionId, 0,
@@ -207,8 +208,15 @@ test('a Split Connection rollover under one Session id re-binds the TSP projecti
         && transcriptTexts(frames, scopes[0]!).some(text => text.includes(prompt))
         && transcriptTexts(frames, scopes[0]!).some(text => text.includes('long-turn answer 1'))
     }, 'the new binding projection reaches the observer under a new source identity')
+    await observation.pump()
 
     const frames = observation.frames
+    // The observed window closes after the new scope carries the answer: the
+    // rollover re-fold is ONE projection commit (the new folder is read
+    // synchronously by the next repaint, so the retired fold is unreachable),
+    // and every later captured frame is a status/dock refresh or input echo.
+    // The per-frame assertions below still reject any old-scope op that landed
+    // before this window closed.
     const states = frames.map((_, index) => liveTranscriptScopes(frames.slice(0, index + 1)))
     for (const state of states) {
       expect(state.length, 'a live TSP state never mixes old-owner and new-scope rows').toBeLessThanOrEqual(1)
