@@ -1658,6 +1658,7 @@ export class ModelsWorkspacePage implements Component {
       try {
         await this.source.cancelAuthorization(attemptId)
       } catch (error) {
+        if (authorizationAttemptInactive(error)) return
         const current = this.auth
         if (current === undefined || current.attemptId !== attemptId
           || (current.phase !== 'starting' && current.phase !== 'running')) return

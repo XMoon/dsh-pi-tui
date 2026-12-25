@@ -610,6 +610,56 @@ test('a late cancel rejection cannot overwrite an authorized settlement or a new
   assert.match(viewText(page), /sign-in cancelled/u)
 })
 
+test('an inactive cancel rejection during the authorized profile write leaves no cancel-failed residue', async () => {
+  const { source, calls } = fakeSource()
+  const listeners = new Set<(event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent) => void>()
+  const emit = (event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent): void => {
+    for (const listener of listeners) listener(event)
+  }
+  source.authorizationEvents = listener => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  source.beginAuthorization = async () => ({ kind: 'started', attemptId: 'auth-provision' })
+  let provisionStarted = false
+  let finishProvision: (() => void) | undefined
+  source.provisionKeylessProfile = async () => {
+    provisionStarted = true
+    await new Promise<void>(resolve => { finishProvision = resolve })
+    return ''
+  }
+  let rejectCancel: ((error: Error) => void) | undefined
+  source.cancelAuthorization = async id => {
+    calls.push(`cancel:${id}`)
+    await new Promise<void>((_resolve, reject) => { rejectCancel = reject })
+  }
+  const page = openWith(source, { view: 'provider', route: 'anthropic' }, 26)
+  await drainPageTasks()
+  viewText(page)
+  page.handleInput('\r')
+  await drainPageTasks()
+  emit({ kind: 'settled', attemptId: 'auth-provision', status: 'authorized' })
+  await drainPageTasks()
+  assert.equal(provisionStarted, true, 'the authorized outcome is awaiting the keyless profile write')
+  const lines = page.render(100).map(stripTerminalSequences)
+  const cancelRow = lines.findIndex(line => line.includes('Cancel current attempt'))
+  assert.ok(cancelRow >= 0, `expected the in-progress cancel action:\n${lines.join('\n')}`)
+  page.onCellPress(2, cancelRow)
+  page.onCellClick(2, cancelRow)
+  await drainPageTasks()
+  assert.ok(calls.includes('cancel:auth-provision'), calls.join(','))
+  assert.ok(rejectCancel !== undefined)
+  rejectCancel(new Error('authorization: the attempt is no longer active'))
+  await drainPageTasks()
+  assert.ok(finishProvision !== undefined)
+  finishProvision()
+  await drainPageTasks()
+  const finalFrame = viewText(page)
+  assert.match(finalFrame, /signed in to Anthropic/u)
+  assert.doesNotMatch(finalFrame, /cancel failed:/u, 'the inactive cancellation race leaves no stale notice')
+  assert.doesNotMatch(finalFrame, /cancel request failed/u, 'the authorized result is never rewritten as a cancel failure')
+})
+
 test('dispose after a settled authorization sends no cancel for the finished attempt', async () => {
   const { source, calls } = fakeSource()
   const listeners = new Set<(event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent) => void>()

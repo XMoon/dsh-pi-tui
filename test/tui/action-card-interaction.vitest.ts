@@ -410,17 +410,19 @@ test('Regular and Fullscreen surfaces share the same card binding and Fullscreen
   assert.ok(!settled.includes('Not now'))
 })
 
-test('a press-triggered repaint keeps a Fullscreen action click live while a geometry change revokes it', async () => {
+test('the Action Card overlay keeps a click across the press repaint and a real resize revokes it', async () => {
   const port = fakePort()
   const { vt, app } = mount({ columns: 100, rows: 30, fullscreen: true, port: port.port })
   await waitForText(vt, 'Enable · Not now')
-  const enable = findCell(vt, 'Enable')
-  assert.ok(enable !== undefined)
-  pressAt(vt, enable.row, enable.col)
+  assert.equal(app.openActionCardOverlay({ view: 'actions', cardId: CARD_ID }).kind, 'success')
+  await waitForText(vt, 'Close [Esc]')
+  const action = findExactLine(vt, 'Not now')
+  assert.ok(action !== undefined, `expected the overlay action:\n${plainView(vt)}`)
+  pressAt(vt, action.row, action.col)
   await vt.waitForRender()
-  releaseAt(vt, enable.row, enable.col)
+  releaseAt(vt, action.row, action.col)
   await vt.waitForRender()
-  assert.deepEqual(port.acts().map(call => [call.cardId, call.verb]), [[CARD_ID, 'enable']],
+  assert.deepEqual(port.acts().map(call => [call.cardId, call.verb]), [[CARD_ID, 'dismiss']],
     'the same-geometry repaint between press and release keeps the gesture')
   app.dispose()
   startedApps.delete(app)
@@ -428,18 +430,77 @@ test('a press-triggered repaint keeps a Fullscreen action click live while a geo
   const resizedPort = fakePort()
   const resized = mount({ columns: 100, rows: 30, fullscreen: true, port: resizedPort.port })
   await waitForText(resized.vt, 'Enable · Not now')
-  const beforeResize = findCell(resized.vt, 'Enable')
+  assert.equal(resized.app.openActionCardOverlay({ view: 'actions', cardId: CARD_ID }).kind, 'success')
+  await waitForText(resized.vt, 'Close [Esc]')
+  const beforeResize = findExactLine(resized.vt, 'Not now')
   assert.ok(beforeResize !== undefined)
   pressAt(resized.vt, beforeResize.row, beforeResize.col)
-  resized.vt.resize(100, 32)
+  resized.vt.resize(60, 30)
   await resized.vt.waitForRender()
-  const afterResize = findCell(resized.vt, 'Enable')
+  const afterResize = findExactLine(resized.vt, 'Not now')
   assert.ok(afterResize !== undefined)
   releaseAt(resized.vt, afterResize.row, afterResize.col)
   await resized.vt.waitForRender()
   assert.equal(resizedPort.acts().length, 0, 'a geometry change between press and release revokes the gesture')
   resized.app.dispose()
   startedApps.delete(resized.app)
+})
+
+test('ActionCardOverlay retires a held press when its painted geometry changes', () => {
+  const acts: string[] = []
+  const makeOverlay = (): ActionCardOverlay => {
+    const overlay = new ActionCardOverlay({
+      initial: { view: 'actions', cardId: CARD_ID },
+      entries: () => [{ cardId: CARD_ID, viewModel: tailModel() }],
+      act: (_cardId, verb) => { acts.push(verb) },
+      retryLookup: () => {},
+      openPlugins: () => {},
+      close: () => {},
+      requestRender: () => {},
+    })
+    overlay.setMaxRows(22)
+    return overlay
+  }
+  const cellIn = (rows: readonly string[]): { row: number; col: number } => {
+    for (let row = 0; row < rows.length; row += 1) {
+      const plain = stripTerminalSequences(rows[row]!)
+      const at = plain.indexOf('Not now')
+      if (at >= 0) return { row, col: visibleWidth(plain.slice(0, at)) }
+    }
+    assert.fail(`expected the Not now action:\n${rows.map(line => stripTerminalSequences(line)).join('\n')}`)
+  }
+  const eventAt = (type: 'press' | 'click', cell: { row: number; col: number }, width: number, height: number) => ({
+    type,
+    button: 'left' as const,
+    x: cell.col,
+    y: cell.row,
+    screenX: cell.col,
+    screenY: cell.row,
+    width,
+    height,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  })
+
+  const live = makeOverlay()
+  const same = live.render(68)
+  const sameCell = cellIn(same)
+  live.handleMouse(eventAt('press', sameCell, 68, same.length))
+  live.render(68) // the press-triggered repaint: same painted geometry
+  live.handleMouse(eventAt('click', sameCell, 68, same.length))
+  assert.deepEqual(acts, ['dismiss'], 'a same-geometry repaint keeps the press live')
+  acts.length = 0
+
+  const resized = makeOverlay()
+  const wide = resized.render(68)
+  const pressCell = cellIn(wide)
+  resized.handleMouse(eventAt('press', pressCell, 68, wide.length))
+  const narrow = resized.render(56)
+  const narrowCell = cellIn(narrow)
+  assert.deepEqual(narrowCell, pressCell, 'the same hit cell is painted after the width change')
+  resized.handleMouse(eventAt('click', narrowCell, 56, narrow.length))
+  assert.deepEqual(acts, [], 'a painted geometry change retires the held press')
 })
 
 test('approve Allow stays clickable when the press-triggered repaint happens before release', async () => {
