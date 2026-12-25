@@ -39,8 +39,17 @@ import type {
   NativeJobChunk,
   NativeJobFollowFrame,
   NativeJsonValue,
+  NativeMcpAuthorizationReason,
+  NativeMcpCloseResult,
+  NativeMcpProbeFailure,
+  NativeMcpProbeResult,
+  NativeMcpProbeSuccess,
+  NativeMcpRestartResult,
+  NativeMcpServerStatus,
+  NativeMcpServerView,
   NativeModelCatalog,
   NativeMutationResult,
+  NativeNotDispatchedFailure,
   NativeOpenResult,
   NativeOpenSessionOptions,
   NativeScopedMcpEntry,
@@ -154,6 +163,9 @@ const _clientShape: AssertAssignable<NativeClient, {
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
   listFiles(sessionId: string, input: NativeFileListInput): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
+  listMcpServers(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeMcpServerView[]>>
+  probeMcpServer(name: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeMcpProbeResult>>
+  restartMcpServer(name: string, options?: NativeReadOptions): Promise<NativeMcpRestartResult>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -939,6 +951,79 @@ const _noScheduleDeleteOrWatch: AssertEqual<
   >,
   never
 > = true
+const _mcpCloseResultShape: AssertEqual<NativeMcpCloseResult, {
+  readonly closeConfirmed: boolean
+  readonly cleanupError?: string
+}> = true
+const _mcpAuthorizationReason: AssertEqual<NativeMcpAuthorizationReason,
+  'missing' | 'expired' | 'binding' | 'rejected' | 'scope'> = true
+type ExpectedMcpServerStatus =
+  | { readonly state: 'disabled' }
+  | { readonly state: 'closed'; readonly result: NativeMcpCloseResult }
+  | { readonly state: 'waiting-credentials'; readonly lastError: string }
+  | { readonly state: 'waiting-authorization'; readonly reason: NativeMcpAuthorizationReason; readonly lastError: string }
+  | { readonly state: 'connecting'; readonly attempt: number }
+  | { readonly state: 'connected'; readonly toolCount: number; readonly connectedAt: number }
+  | {
+    readonly state: 'reconnecting'
+    readonly attempt: number
+    readonly maxAttempts: number
+    readonly nextRetryAtMs: number
+    readonly lastError: string
+  }
+  | { readonly state: 'failed'; readonly reason: 'load'; readonly lastError: string }
+  | { readonly state: 'failed'; readonly reason: 'cleanup'; readonly result: NativeMcpCloseResult }
+  | {
+    readonly state: 'failed'
+    readonly reason: 'gave-up' | 'reconnect-disabled' | 'unclosed-generation'
+    readonly lastError?: string
+  }
+const _mcpServerStatusShape: AssertEqual<NativeMcpServerStatus, ExpectedMcpServerStatus> = true
+const _mcpServerViewShape: AssertEqual<NativeMcpServerView, {
+  readonly name: string
+  readonly configured: boolean
+  readonly status: NativeMcpServerStatus
+}> = true
+const _mcpServerViewKeys: AssertEqual<keyof NativeMcpServerView, 'name' | 'configured' | 'status'> = true
+const _mcpServerViewHasNoSecretOrSourceField: AssertEqual<
+  Extract<keyof NativeMcpServerView,
+    'authorization' | 'authorizationUrl' | 'env' | 'headers' | 'token' | 'config'
+    | 'credentials' | 'command' | 'args' | 'url' | 'source'>,
+  never
+> = true
+const _mcpProbeSuccessShape: AssertEqual<NativeMcpProbeSuccess, {
+  readonly ok: true
+  readonly serverInfo?: { readonly name: string; readonly version: string }
+  readonly toolNames: readonly string[]
+  readonly truncated: boolean
+  readonly durationMs: number
+}> = true
+const _mcpProbeFailureShape: AssertEqual<NativeMcpProbeFailure, {
+  readonly ok: false
+  readonly stage: 'connect' | 'list'
+  readonly message: string
+  readonly durationMs: number
+}> = true
+const _mcpProbeResultShape: AssertEqual<
+  NativeMcpProbeResult,
+  (NativeMcpProbeSuccess | NativeMcpProbeFailure) & NativeMcpCloseResult
+> = true
+const _mcpRestartResultShape: AssertEqual<
+  NativeMcpRestartResult,
+  NativeAdmissionResult<undefined> | NativeNotDispatchedFailure
+> = true
+const _listMcpServersSignature: AssertEqual<
+  NativeClient['listMcpServers'],
+  (options?: NativeReadOptions) => Promise<NativeCancellableReadResult<readonly NativeMcpServerView[]>>
+> = true
+const _probeMcpServerSignature: AssertEqual<
+  NativeClient['probeMcpServer'],
+  (name: string, options?: NativeReadOptions) => Promise<NativeCancellableReadResult<NativeMcpProbeResult>>
+> = true
+const _restartMcpServerSignature: AssertEqual<
+  NativeClient['restartMcpServer'],
+  (name: string, options?: NativeReadOptions) => Promise<NativeMcpRestartResult>
+> = true
 const _storedImageShape: AssertAssignable<NativeStoredImage, {
   readonly attachment: NativeImageAttachmentRef
   readonly data: Uint8Array
@@ -1128,6 +1213,40 @@ test('the packed native-client declaration exports structural schedule types wit
     /\bNativeScheduleDeps\b|\bNativeScheduleRemoteNamespace\b|\bNativeScheduleReadAdmission\b|\bNativeScheduleReadOutcome\b|\bscheduleCatalogEntryOf\b|\bcreateRootSchedule\b/)
   assert.doesNotMatch(declaration, /^import\s/m)
   assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-schedule\.d\.ts\n/)
+})
+
+test('the packed native-client declaration exports structural MCP manager types with no Host type leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of [
+    'NativeMcpCloseResult',
+    'NativeMcpAuthorizationReason',
+    'NativeMcpServerStatus',
+    'NativeMcpServerView',
+    'NativeMcpProbeSuccess',
+    'NativeMcpProbeFailure',
+    'NativeMcpProbeResult',
+    'NativeMcpRestartResult',
+  ]) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /listMcpServers\(options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<readonly NativeMcpServerView\[\]>>;/)
+  assert.match(declaration, /probeMcpServer\(name: string, options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<NativeMcpProbeResult>>;/)
+  assert.match(declaration, /restartMcpServer\(name: string, options\?: NativeReadOptions\): Promise<NativeMcpRestartResult>;/)
+  assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-mcp\.d\.ts\n/)
+  assert.doesNotMatch(declaration, /@deepseek-ai|RemoteResult|\bMcpManagedServerView\b|\bMcpManagedServerStatus\b|\bMcpOAuthAttemptView\b|\bMcpProbeResult\b|\bMcpCloseResult\b|\bMcpConnectionStatus\b/)
+  assert.doesNotMatch(declaration, /\bNativeMcpSource\b|\bNativeMcpProbeDeps\b|\bNativeMcpProbeReadAdmission\b|\bNativeMcpManagerNamespace\b|\bNativeMcpWatchHandle\b|\bsanitizeMcpDiagnostic\b|\bmcpProbeResultOf\b|\bmcpServerRosterOf\b|\bmcpServerViewOf\b|\bmcpServerStatusOf\b|\bclassifyListFailure\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
+  const regionStart = declaration.indexOf('//#region src/app/remote-process/native-client-mcp.d.ts')
+  assert.notEqual(regionStart, -1)
+  const regionEnd = declaration.indexOf('//#endregion', regionStart)
+  assert.notEqual(regionEnd, -1)
+  const mcpRegion = declaration.slice(regionStart, regionEnd)
+  for (const field of ['authorization', 'authorizationUrl', 'env', 'headers', 'token', 'config', 'credentials', 'command', 'url', 'args']) {
+    assert.doesNotMatch(mcpRegion, new RegExp(`\\b${field}\\??\\s*:`), `the MCP declaration must not expose ${field}`)
+  }
 })
 
 describe('shared Session create fact decoder', () => {

@@ -233,6 +233,7 @@ The public operations are:
 - `readFile`, `listFiles`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
 - `readScheduleDeliveryLimits`, `scheduleCatalog`, `listSchedules`, `readSchedule`,
   `readScheduleHistory`, `createSchedule`, `editSchedule`, `runSchedule`
+- `listMcpServers`, `probeMcpServer`, `restartMcpServer`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
@@ -301,6 +302,21 @@ terminal. Value-level `schedule_not_found`, `delivery_cursor_not_found`,
 missing `schedule` namespace or method is `unsupported` (never an empty
 catalog). Single/bulk deletion and the `schedule/changed` subscription are not
 exposed.
+
+`client.listMcpServers()` consumes one official Host MCP manager `watch` frame
+and immediately disposes the stream. It is the whole manager roster —
+configured and plugin-registered entries and retained cleanup records included
+— and never an empty list when the stream ends without a frame. `configured`
+means an effective configured or plugin-registered entry exists, not a
+configuration source. `client.probeMcpServer(name, { signal? })` runs one
+independent Host probe and keeps `closeConfirmed`/`cleanupError` separate from
+its staged `ok` result. `client.restartMcpServer(name, { signal? })` dispatches
+one Host manager intent at most once: `accepted` is not `connected`, and a
+post-dispatch failure is `unknown` and never retried. The Host judges the name
+directly, with no roster pre-read. No OAuth authorization, configuration
+source, env, header, token, command, URL or credentials field is exposed; all
+diagnostic text is sanitized and length-bounded. These methods use the Host MCP
+manager only and are independent of the scoped `openSession` MCP lifecycle.
 
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
