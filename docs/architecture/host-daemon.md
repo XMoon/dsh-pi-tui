@@ -26,7 +26,7 @@ This document owns the Profile-scoped Host process manager, Host startup environ
 - **Terminal independence**: Current terminal state (TTY vs. non-TTY, dimensions, active TUI) never selects, blocks, or redirects a management command.
 - Management verbs never launch an interactive TUI, create a Session, or load Client UI artifacts.
 - `daemon port [auto|0|<port>]` reads or saves the next-cold-start Host HTTP port policy through the official Profile ConfigEditor. It never starts, restarts, stops, or connects to a Host and never changes manager definitions. Saving rejects shared home-patch or temporary `--patch` overlay overrides without writing; an existing advanced `webserver` config override is reported as `port=overridden` / `port-source=webserver` and is never rewritten.
-- Authenticated ready `daemon status` appends `port=<actual>`; config-only `daemon port` output never presents the policy as a live listener. Start/restart failures retain their existing exit classes and conditional guidance to inspect `daemon status` / `daemon logs` before changing the port policy or restarting explicitly.
+- Every authenticated ready `daemon status` appends `bind-host=<actual>` (the actual bound address literal; IPv6 is printed bare, after `acp-socket` and before `port=<actual>`) and then `port=<actual>` as the final line. No other Host state prints either line; config-only `daemon port` output never presents the policy as a live listener. Start/restart failures retain their existing exit classes and conditional guidance to inspect `daemon status` / `daemon logs` before changing the port policy or restarting explicitly.
 
 ### Headless Web CLI
 

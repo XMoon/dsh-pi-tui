@@ -28,6 +28,7 @@ import { createRemoteFileReceiptUploader } from '../../runtime/remote/file-uploa
 import { RemoteHostUserShellPort } from '../../runtime/remote/host-user-shell-remote.ts'
 import { RemoteHostShellCompletionPort } from '../../runtime/remote/host-shell-completion-remote.ts'
 import { RemoteWebAccessPort } from '../../runtime/remote/web-access-remote.ts'
+import { RemoteRemoteAccessPort } from '../../runtime/remote/remote-access-remote.ts'
 import { RemoteAcpAccessPort } from '../../runtime/remote/acp-access-remote.ts'
 import { mergeCause } from './dispose-cause.ts'
 import { createRemoteSemantics, remoteRuntimeSourceOf, type RemoteRuntimeSource, type RemoteSemantics } from './semantics.ts'
@@ -254,6 +255,10 @@ export async function createRemoteBackendRuntime(
         // generation source every other adapter fences on.
         webAccess: new RemoteWebAccessPort(
           options.runtime.remote.piTuiWebAccess,
+          options.runtime.connection.generation,
+        ),
+        remoteAccess: new RemoteRemoteAccessPort(
+          options.runtime.remote.piTuiRemoteAccess,
           options.runtime.connection.generation,
         ),
         // PO-1B: the Split Client's local ACP listener control over the package's

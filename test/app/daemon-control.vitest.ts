@@ -528,6 +528,7 @@ test('status with no Host and no unit reports stopped and never queries the mana
   assert.match(result.stdout, /^acp=unavailable$/mu, 'no live Host can never prove the ACP listener state')
   assert.doesNotMatch(result.stdout, /^acp-socket=/mu, 'an unproven ACP state prints no endpoint')
   assert.doesNotMatch(result.stdout, /^port=/mu, 'a non-ready Host must never print a configured or historical port')
+  assert.doesNotMatch(result.stdout, /^bind-host=/mu, 'a non-ready Host must never print a bind address')
   assert.equal(existsSync(fx.scope.dir), false, 'status must never create the scope run directory')
   assert.deepEqual(systemctl.calls, [], 'no installed unit means NO systemctl call at all')
   assert.equal(acpObservations, 0)
@@ -560,7 +561,28 @@ test('status reports an enabled live ACP listener and the Linux logical socket',
   )
   assert.deepEqual(observed, [{ cookie: 'signed-cookie', instanceId: record.instanceId }],
     'the observation uses the SAME authenticated Host/cookie exactly once')
+  const lines = result.stdout.trimEnd().split('\n')
+  const bindHostLine = lines.findIndex(line => line.startsWith('bind-host='))
+  assert.equal(lines[bindHostLine], 'bind-host=127.0.0.1')
+  assert.equal(bindHostLine, lines.indexOf(`acp-socket=${socket}`) + 1,
+    'bind-host follows acp-socket')
+  assert.equal(bindHostLine, lines.length - 2, 'bind-host comes immediately before the final port')
   assert.doesNotMatch(result.stderr, /acp/u)
+})
+
+test('authenticated ready status prints a bare IPv6 bind-host before the final port', async t => {
+  const fx = fixture(t)
+  const record = recordOf(fx.scope, { origin: 'http://[::1]:4517' })
+  const result = await runDaemonControl({ verb: 'status' }, fx.profile, depsOf(fx, {
+    readRecord: () => record,
+    inspectProcess: () => 'alive',
+    authenticate: async () => ({ record, cookie: 'c', identity: record }),
+    observeAcpStatus: async () => ({ state: 'disabled' }),
+  }))
+  assertCode(result, 0)
+  assert.match(result.stdout, /^bind-host=::1$/mu)
+  assert.doesNotMatch(result.stdout, /^bind-host=\[::1\]$/mu)
+  assert.equal(result.stdout.trimEnd().split('\n').at(-1), 'port=4517')
 })
 
 test('status reports a disabled listener with no endpoint', async t => {
@@ -679,9 +701,15 @@ test('the status formatter keeps the pre-ACP bytes and prints the ACP fields onl
       ...base,
       acp: 'enabled',
       acpSocket: '/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock',
+      bindHost: '127.0.0.1',
       port: 4517,
     }),
-    'profile=pi-tui\nmanager=process\nuser-manager=not-checked\nhost=ready\nunit=none\nunit-state=not-found\ncompatibility=compatible\npid=4242\ninstance=abcdef12\nacp=enabled\nacp-socket=/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock\nport=4517\n',
+    'profile=pi-tui\nmanager=process\nuser-manager=not-checked\nhost=ready\nunit=none\nunit-state=not-found\ncompatibility=compatible\npid=4242\ninstance=abcdef12\nacp=enabled\nacp-socket=/home/user/.dsh/run/dsh-pi-tui/scope/acp.sock\nbind-host=127.0.0.1\nport=4517\n',
+  )
+  assert.equal(
+    formatDaemonStatus({ ...base, bindHost: '::1', port: 4517 }),
+    'profile=pi-tui\nmanager=process\nuser-manager=not-checked\nhost=ready\nunit=none\nunit-state=not-found\ncompatibility=compatible\npid=4242\ninstance=abcdef12\nbind-host=::1\nport=4517\n',
+    'the IPv6 bind address is printed as one bare literal',
   )
 })
 
@@ -717,6 +745,7 @@ test('status never prints a port when the Host identity is incompatible or unver
     }))
     assertCode(result, 3)
     assert.doesNotMatch(result.stdout, /^port=/mu)
+    assert.doesNotMatch(result.stdout, /^bind-host=/mu)
   }
 })
 

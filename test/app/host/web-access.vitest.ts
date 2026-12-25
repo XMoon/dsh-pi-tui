@@ -28,6 +28,7 @@ import { test } from 'vitest'
 import { Context, symbols, type Fiber } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import {
+  POST_SPA_ROWS,
   PI_TUI_WEB_ACCESS_DISABLE_ORDER,
   PI_TUI_WEB_ACCESS_ENABLE_ORDER,
   PiTuiWebAccessHostService,
@@ -39,6 +40,10 @@ import {
   resolveOfficialAuthenticatedUrl,
   type PiTuiWebAccessStatus,
 } from '../../../src/runtime/remote/pi-tui-web-access-contract.ts'
+import {
+  PI_TUI_HOST_NETWORK_FACTS,
+  type PiTuiHostNetworkFacts,
+} from '../../../src/runtime/remote/pi-tui-remote-access-contract.ts'
 
 /** Cordis `FiberState` values (the enum is a const enum with no runtime value). */
 const FIBER_ACTIVE = 2
@@ -62,6 +67,9 @@ const SHARED_HOST_ROWS: ReadonlyArray<{ readonly id: string; readonly name: stri
 /** The Host owners that must keep their fiber identity across every toggle. */
 const PROTECTED_ROWS: ReadonlyArray<{ readonly id: string; readonly name: string }> = [
   { id: 'webserver', name: '@deepseek-ai/dsh-host-webserver' },
+  // The always-on token login provider is NOT part of the Web roster: ON/OFF
+  // and recomposition must never dispose its live TokenLoginPeers.
+  { id: 'authentication-token', name: '@deepseek-ai/dsh-host-authentication-token' },
   { id: 'workspace-controller', name: '@deepseek-ai/dsh-api-workspace-controller' },
   { id: 'split-host-pi-tui-runtime', name: '@xmoon76/dsh-pi-tui/host-runtime' },
 ]
@@ -163,6 +171,8 @@ interface FixtureOptions {
   readonly skipRows?: readonly string[]
   /** Shared Host row ids the composition deliberately does NOT declare. */
   readonly skipSharedRows?: readonly string[]
+  /** Frozen cold-start network facts the composition attaches. */
+  readonly networkFacts?: PiTuiHostNetworkFacts
 }
 
 /**
@@ -176,6 +186,10 @@ async function createFixture(options: FixtureOptions = {}): Promise<WebAccessFix
   const defaults = new Map<string, RowOverride>([
     // The official shapes the production rows really have.
     ['web-runtime', { inject: ['webServer'], provide: 'webApp', fallback: true }],
+    // The official remote-connection Host service declares `webApp`; it must
+    // therefore mount after the SPA runtime provides it (the original deadlock
+    // is exactly awaiting this row before web-runtime is active).
+    ['remote-connection', { inject: ['webApp'] }],
     ['modules', { provide: 'clientModules' }],
     ['client-hmr', { inject: ['clientModules', 'webServer'] }],
     // rc.2 renamed the Office conversion service; it is a required Host
@@ -248,6 +262,12 @@ async function createFixture(options: FixtureOptions = {}): Promise<WebAccessFix
   // needs it to exist (the Host Runtime owns the descriptors); the REAL Gateway
   // dispatch is proven by the split-process lane.
   ctx.provide('typert', { register: async () => undefined })
+  ctx.provide(PI_TUI_HOST_NETWORK_FACTS, options.networkFacts ?? {
+    publicUrl: '',
+    trustedHosts: [],
+    webserverOverridden: false,
+    advertisedBaseUrl: `${FIXTURE_ORIGIN}/`,
+  })
   const loaderFiber = ctx.plugin(Loader)
   await loaderFiber
   const loader = ctx.get('loader') as Loader
@@ -469,20 +489,32 @@ function assertFrozenOrders(enable: readonly string[], disable: readonly string[
     assert.equal(new Set(order).size, ids.length, `the ${label} order must name every row exactly once`)
     assert.deepEqual([...order].sort(), [...ids].sort(), `the ${label} order must be the roster, not a subset`)
   }
-  // The browser graph is assembled first, the SPA fallback is mounted last.
+  // The browser graph is assembled first; presentation rows follow; then the
+  // SPA runtime provides webApp; only then the webApp-dependent POST_SPA_ROWS.
+  const postSpa: readonly string[] = [...POST_SPA_ROWS]
+  assert.deepEqual(postSpa, ['remote-connection'])
   assert.deepEqual(enable.slice(0, 3), ['modules', 'client-hmr', 'cordis-client-runner'],
     'the browser graph must be assembled first')
-  assert.equal(enable[enable.length - 1], 'web-runtime', 'the SPA fallback row must be mounted LAST')
-  // The fallback is withdrawn FIRST, the browser graph (and its repository of
-  // browser bundles) LAST, in reverse order.
-  assert.equal(disable[0], 'web-runtime', 'the SPA fallback row must be withdrawn FIRST')
+  assert.deepEqual(enable.slice(-(postSpa.length + 1), -postSpa.length), ['web-runtime'],
+    'the SPA runtime must mount before the webApp-dependent rows')
+  assert.deepEqual(enable.slice(-postSpa.length), postSpa,
+    'the webApp-dependent rows mount only after the SPA runtime')
+  // The webApp-dependent rows are withdrawn first, then the SPA runtime, then
+  // the presentation rows and finally the browser graph in reverse order.
+  assert.deepEqual(disable.slice(0, postSpa.length), [...postSpa].reverse(),
+    'the webApp-dependent rows must be withdrawn FIRST')
+  assert.equal(disable[postSpa.length], 'web-runtime', 'the SPA runtime is withdrawn after its dependants')
   assert.deepEqual(disable.slice(-3), ['cordis-client-runner', 'client-hmr', 'modules'],
     'the browser graph rows must be withdrawn last, in reverse order')
-  // The presentation rows keep the overlay's canonical order on the way out
-  // and its reverse on the way in.
-  const presentation = ids.filter(id => !['web-runtime', 'modules', 'client-hmr', 'cordis-client-runner'].includes(id))
-  assert.deepEqual(enable.slice(3, -1), presentation, 'the presentation rows keep the canonical order on enable')
-  assert.deepEqual(disable.slice(1, -3), [...presentation].reverse(),
+  // The presentation rows keep the overlay's canonical order on the way in
+  // and its reverse on the way out.
+  const presentation = ids.filter(id =>
+    id !== 'web-runtime'
+    && !['modules', 'client-hmr', 'cordis-client-runner'].includes(id)
+    && !postSpa.includes(id))
+  assert.deepEqual(enable.slice(3, -(postSpa.length + 1)), presentation,
+    'the presentation rows keep the canonical order on enable')
+  assert.deepEqual(disable.slice(postSpa.length + 1, -3), [...presentation].reverse(),
     'the presentation rows are released in reverse canonical order')
 }
 
@@ -547,6 +579,13 @@ test('the Web rows carry their official non-desktop facts and rc.5 Host provider
     'the notification UI comes after the settings-account module it injects')
   assert.ok(index('ui-agent-team') >= 0 && index('ui-agent-team') > index('ui-skill'),
     'the Team client UI mounts after the always-active base team providers')
+  assert.equal(byId.get('device-hub')?.name, '@deepseek-ai/dsh-device-hub')
+  assert.equal(byId.get('ui-device-info')?.name, '@deepseek-ai/dsh-client-ui-device-info')
+  assert.equal(byId.get('remote-connection')?.name, '@deepseek-ai/dsh-client-remote-connection')
+  assert.equal(byId.has('authentication-token'), false,
+    'the always-on authentication-token row stays outside the toggle roster')
+  assert.ok(index('device-hub') >= 0 && index('device-hub') < index('ui-device-info'),
+    'device-hub mounts before ui-device-info')
   assertRc5WebProviderFacts(PI_TUI_WEB_ACCESS_ROWS)
   // Negative controls: the SAME assertion rejects a wrong required config or a
   // provider mounted after its consumer.
@@ -576,9 +615,20 @@ test('the enable and disable orders are the frozen production orders', () => {
     'an enable that mounts the SPA row first must be refused',
   )
   assert.throws(
-    () => assertFrozenOrders(PI_TUI_WEB_ACCESS_ENABLE_ORDER, [PI_TUI_WEB_ACCESS_DISABLE_ORDER[1], ...PI_TUI_WEB_ACCESS_DISABLE_ORDER.slice(2), PI_TUI_WEB_ACCESS_DISABLE_ORDER[0]]),
+    () => assertFrozenOrders(PI_TUI_WEB_ACCESS_ENABLE_ORDER,
+      [...PI_TUI_WEB_ACCESS_DISABLE_ORDER.slice(1), PI_TUI_WEB_ACCESS_DISABLE_ORDER[0]]),
     /withdrawn FIRST/u,
-    'a disable that leaves the SPA row for last must be refused',
+    'a disable that leaves the webApp-dependent row for last must be refused',
+  )
+  const spaBeforePost = [...PI_TUI_WEB_ACCESS_ENABLE_ORDER]
+  if (spaBeforePost.at(-2) !== undefined && spaBeforePost.at(-1) !== undefined) {
+    ;[spaBeforePost[spaBeforePost.length - 2], spaBeforePost[spaBeforePost.length - 1]] =
+      [spaBeforePost[spaBeforePost.length - 1], spaBeforePost[spaBeforePost.length - 2]]
+  }
+  assert.throws(
+    () => assertFrozenOrders(spaBeforePost, PI_TUI_WEB_ACCESS_DISABLE_ORDER),
+    /SPA runtime must mount before the webApp-dependent rows/u,
+    'an enable that mounts remote-connection before web-runtime must be refused',
   )
   assert.throws(
     () => assertFrozenOrders(PI_TUI_WEB_ACCESS_ENABLE_ORDER.slice(1), PI_TUI_WEB_ACCESS_DISABLE_ORDER),
@@ -1022,6 +1072,26 @@ test('getAuthenticatedUrl answers only while the frontend is enabled, from the o
   await assert.rejects(fixture.service.getAuthenticatedUrl(), /not enabled/u)
 })
 
+test('getAuthenticatedUrl defaults to the frozen advertised base and can select the bound origin for the legacy CLI', async t => {
+  const advertisedBase = 'https://proxy.example/ui/'
+  const fixture = await createFixture({
+    networkFacts: {
+      publicUrl: advertisedBase,
+      trustedHosts: ['proxy.example'],
+      webserverOverridden: false,
+      advertisedBaseUrl: advertisedBase,
+    },
+  })
+  t.onTestFinished(() => fixture.dispose())
+
+  assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
+  const advertised = await fixture.service.getAuthenticatedUrl()
+  assert.equal(advertised.url, `${advertisedBase}?token=${FIXTURE_TOKEN}`)
+  const bound = await fixture.service.getAuthenticatedUrl({ base: 'bound' })
+  assert.equal(bound.url, `${FIXTURE_ORIGIN}/?token=${FIXTURE_TOKEN}`)
+  assert.notEqual(advertised.url, bound.url)
+})
+
 test('getAuthenticatedUrl refuses during a mutation and on an unavailable roster', async t => {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
@@ -1125,6 +1195,28 @@ test('a recomposition never re-enables after a successful disable or without a t
   fresh.ctx.emit('app-boot/config-reload')
   await waitForStatus(fresh, 'disabled', 'no toggle at all')
   assert.equal(webApplies(fresh), 0, 'a never-toggled Host has no target to restore')
+})
+
+test('web ON/OFF and recompose never touch the protected authentication-token rows', async t => {
+  const fixture = await createFixture()
+  t.onTestFinished(() => fixture.dispose())
+  const tokenUid = fixture.rows.get('authentication-token')?.fiber?.uid
+  const tokenApplies = fixture.facts.get('@deepseek-ai/dsh-host-authentication-token')?.applies
+  assert.ok(tokenUid !== undefined && tokenApplies === 1)
+
+  assert.deepEqual(await fixture.service.setEnabled(true), { state: 'enabled' })
+  assert.equal(fixture.rows.get('authentication-token')?.fiber?.uid, tokenUid)
+  assert.equal(fixture.facts.get('@deepseek-ai/dsh-host-authentication-token')?.applies, tokenApplies)
+
+  await reapplyOverlayDisabled(fixture)
+  fixture.ctx.emit('app-boot/config-reload')
+  await waitForStatus(fixture, 'enabled', 'recomposition repair with token peers')
+  assert.equal(fixture.rows.get('authentication-token')?.fiber?.uid, tokenUid)
+  assert.equal(fixture.facts.get('@deepseek-ai/dsh-host-authentication-token')?.applies, tokenApplies)
+
+  assert.deepEqual(await fixture.service.setEnabled(false), { state: 'disabled' })
+  assert.equal(fixture.rows.get('authentication-token')?.fiber?.uid, tokenUid)
+  assert.equal(fixture.facts.get('@deepseek-ai/dsh-host-authentication-token')?.applies, tokenApplies)
 })
 
 test('a failed recomposition repair never claims the restored state', async t => {

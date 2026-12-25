@@ -67,6 +67,7 @@ import {
 } from '../../runtime/remote/session-workspace-facts-remote.ts'
 import type { RemoteConnectionGeneration } from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteWebAccessNamespace } from '../../runtime/remote/web-access-remote.ts'
+import type { RemoteRemoteAccessNamespace } from '../../runtime/remote/remote-access-remote.ts'
 import type { RemoteAcpAccessNamespace } from '../../runtime/remote/acp-access-remote.ts'
 import type { PiTuiHostUserShellNamespace } from '../../runtime/remote/pi-tui-host-user-shell-contract.ts'
 import type { PiTuiAuthorizationNamespace } from '../../runtime/remote/pi-tui-authorization-contract.ts'
@@ -256,6 +257,9 @@ export interface RemoteRuntimeSource {
      *  Web frontend control (`/web`). The SAME mounted contribution publishes
      *  it; `/web` is its only consumer. */
     readonly piTuiWebAccess: RemoteWebAccessNamespace
+    /** The PRIVATE `piTuiRemoteAccess` namespace: live network status and the
+     *  official login/renewal URL provider (independent of `/web`). */
+    readonly piTuiRemoteAccess: RemoteRemoteAccessNamespace
     /** The PRIVATE `piTuiAcpAccess` namespace (PO-1B): the Split-Client local
      *  ACP listener control. The SAME mounted contribution publishes it; its
      *  only consumers are the `Settings → Host → ACP access` page and the TSP

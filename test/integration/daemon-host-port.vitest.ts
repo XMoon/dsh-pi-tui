@@ -235,7 +235,13 @@ test('daemon port preserves autoStart and field-level JavaScript expressions whi
   const settings = (scene.ctx as unknown as {
     settings: { describe(): readonly { ns: string; value?: Record<string, unknown> }[] }
   }).settings.describe().find(entry => entry.ns === 'pi-tui-web-preferences')
-  assert.deepEqual(settings?.value, { autoStart: true, port: 8080 })
+  assert.deepEqual(settings?.value, {
+    autoStart: true,
+    port: 8080,
+    bindHost: '127.0.0.1',
+    publicUrl: '',
+    trustedHosts: [],
+  })
 })
 
 test('daemon port refuses a legacy whole-row JavaScript config without rewriting the profile patch', async t => {

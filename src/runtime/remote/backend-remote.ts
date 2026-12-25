@@ -39,6 +39,7 @@ import type { HostUserShellPort } from '../host-user-shell-port.ts'
 import type { HostShellCompletionPort } from '../host-shell-completion-port.ts'
 import type { DeliveredFileReadPort } from '../deliverables-port.ts'
 import type { WebAccessPort } from '../web-access-port.ts'
+import type { RemoteAccessPort } from '../remote-access-port.ts'
 import type { AcpAccessPort } from '../acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from '../session-workspace-facts-port.ts'
 import type { SessionArchiveMutationPort } from '../session-archive-mutation-port.ts'
@@ -79,6 +80,8 @@ export interface RemoteBackendParts {
   readonly deliveredFileRead: DeliveredFileReadPort
   /** The private `piTuiWebAccess` control adapter (M5-W PR-C). */
   readonly webAccess: WebAccessPort
+  /** The private `piTuiRemoteAccess` network status/login-link adapter. */
+  readonly remoteAccess?: RemoteAccessPort
   /** The private `piTuiAcpAccess` local ACP listener control adapter (PO-1B). */
   readonly acpAccess: AcpAccessPort
   /** The Remote read-authority adapter (M5-U-A). */

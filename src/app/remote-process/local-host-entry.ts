@@ -42,11 +42,19 @@ import { initializeHostEnvironment } from './host-environment.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from '../host/features/web-roster.ts'
 import {
   DEFAULT_HOST_PORT,
-  analyzeHostPortStack,
+  analyzeHostNetworkStack,
   selectHostStartupPort,
   webserverBindFailure,
   type StartupErrorConstructor,
 } from './local-host-port.ts'
+import { isConcreteBindHost, parseLocalBindOrigin, resolveAdvertisedBaseUrl } from '../../runtime/remote/network-policy.ts'
+import { PI_TUI_HOST_NETWORK_FACTS, type PiTuiHostNetworkFacts } from '../../runtime/remote/pi-tui-remote-access-contract.ts'
+import {
+  LOCAL_REMOTE_HOST_ROUTE,
+  createLocalRemoteHostHandler,
+  hostPlatformOf,
+  type LocalRemoteHostIdentity,
+} from './local-remote-host-route.ts'
 import {
   bindProfileKernelSeat,
   installedPackageRootFromEntry,
@@ -314,13 +322,70 @@ export const HOST_ONLY_PATCH = `# M4-B1 Host-only profile overlay: production Ho
 ${WEB_FIXED_OVERRIDES_YAML}
 `
 
-/** Freeze one concrete numeric Host port into the existing webserver override. */
-export function hostOnlyPatchForPort(port: number): string {
-  const webserver = '- id: webserver\n  inject: []'
-  return HOST_ONLY_PATCH.replace(
-    webserver,
-    [webserver, '  config:', '    host: 127.0.0.1', `    port: ${String(port)}`].join('\n'),
-  )
+/** The two-axis network policy frozen into the dynamic Host-only overlay. */
+export interface HostNetworkOverlayPolicy {
+  readonly listen:
+    | { readonly kind: 'policy'; readonly bindHost: string; readonly port: number }
+    | { readonly kind: 'overridden' }
+  readonly publicUrl: string
+  readonly trustedHosts: readonly string[]
+}
+
+/**
+ * Freeze the two orthogonal network axes into the dynamic Host-only overlay:
+ * the listen axis only when the preference owns it (an advanced `webserver`
+ * override is never rewritten), while `trustedHosts` and a non-empty
+ * `publicUrl` stay effective even with an overridden listener.
+ */
+export function hostOnlyPatchForNetwork(network: HostNetworkOverlayPolicy): string {
+  let patch = HOST_ONLY_PATCH
+  if (network.listen.kind === 'policy') {
+    const { bindHost, port } = network.listen
+    const webserver = '- id: webserver\n  inject: []'
+    if (!patch.includes(webserver)) throw new Error('local host entry: the Host-only overlay lost its webserver anchor')
+    patch = patch.replace(webserver, () => [
+      webserver,
+      '  config:',
+      `    host: ${JSON.stringify(bindHost)}`,
+      `    port: ${String(port)}`,
+    ].join('\n'))
+  }
+  const trustedAnchor = '        trustedHosts: []'
+  if (!patch.includes(trustedAnchor)) {
+    throw new Error('local host entry: the Host-only overlay lost its trustedHosts anchor')
+  }
+  patch = patch.replace(trustedAnchor, () => `        trustedHosts: ${JSON.stringify(network.trustedHosts)}`)
+  if (network.publicUrl !== '') {
+    const publicAnchor = '    surfaceContext: false'
+    if (!patch.includes(publicAnchor)) {
+      throw new Error('local host entry: the Host-only overlay lost its web-runtime config anchor')
+    }
+    patch = patch.replace(
+      publicAnchor,
+      () => `${publicAnchor}\n    publicUrl: ${JSON.stringify(network.publicUrl)}`,
+    )
+  }
+  return patch
+}
+
+/** Build the frozen cold-start network facts from the live bound webserver. */
+function hostNetworkFactsOf(
+  context: import('@deepseek-ai/cordis').Context,
+  network: HostNetworkOverlayPolicy,
+): PiTuiHostNetworkFacts {
+  const webServer = context.reflect.get('webServer') as HostWebServerService | undefined
+  if (webServer === undefined || typeof webServer.getOrigin !== 'function') {
+    throw new Error('local host entry: the Host has no official webserver service')
+  }
+  return {
+    publicUrl: network.publicUrl,
+    trustedHosts: [...network.trustedHosts],
+    webserverOverridden: network.listen.kind === 'overridden',
+    advertisedBaseUrl: resolveAdvertisedBaseUrl({
+      bindOrigin: webServer.getOrigin(),
+      publicUrl: network.publicUrl,
+    }),
+  }
 }
 
 type OfficialAppBootApi = typeof import('@deepseek-ai/dsh-app-boot')
@@ -2128,7 +2193,7 @@ interface HostWebAccessService {
   getAuthenticatedUrl(): Promise<{ readonly url: string }>
 }
 
-interface PublishedLocalHost {
+export interface PublishedLocalHost {
   readonly identity: LocalInstanceRecord
   /** Release ALL entry-owned exact routes (identity echo, the read-only
    *  workspace-object observation, the read-only ACP status observation, the
@@ -2142,13 +2207,14 @@ interface PublishedLocalHost {
  * the registry as the Ready step. The route is registered before the registry
  * so no Client can observe a registry whose identity route is missing.
  */
-async function publishLocalHost(
+export async function publishLocalHost(
   context: import('@deepseek-ai/cordis').Context,
   scope: LocalScope,
   hostIdentity: HostProcessIdentity,
   seat: ProcessSeat,
   instanceId: string,
   acpController: AcpControlController,
+  networkFacts: PiTuiHostNetworkFacts,
   publicationGuard?: () => void,
 ): Promise<PublishedLocalHost> {
   const connection = context.get('connection') as unknown as HostConnectionService | undefined
@@ -2156,8 +2222,8 @@ async function publishLocalHost(
     throw new Error('local host entry: the official Connection service is not live')
   }
   const webServer = context.get('webServer') as unknown as HostWebServerService | undefined
-  if (webServer === undefined || webServer.host !== '127.0.0.1' || webServer.port < 1) {
-    throw new Error('local host entry: the official webserver is not a bound loopback listener')
+  if (webServer === undefined || !isConcreteBindHost(webServer.host) || webServer.port < 1) {
+    throw new Error('local host entry: the official webserver is not a bound concrete-IP listener')
   }
   // The SAME Host Web authority the TUI `/web` control uses. A missing service
   // is a real composition error before Ready; the CLI adapter never creates a
@@ -2167,13 +2233,13 @@ async function publishLocalHost(
     throw new Error('local host entry: the private piTuiWebAccess Host service is not live')
   }
   const rawOrigin = webServer.getOrigin()
-  const loopbackPrefix = 'http://127.0.0.1:'
-  if (!rawOrigin.startsWith(loopbackPrefix) || !/^\d+$/u.test(rawOrigin.slice(loopbackPrefix.length))) {
-    throw new Error('local host entry: B1 requires one canonical loopback HTTP origin')
+  const parsedOrigin = parseLocalBindOrigin(rawOrigin)
+  if (parsedOrigin === undefined) {
+    throw new Error('local host entry: the webserver requires one canonical concrete-IP plaintext HTTP origin')
   }
   // WHATWG URL canonicalization drops the default HTTP port 80 so the
   // published identity and connect URLs compare one canonical origin.
-  const origin = new URL(rawOrigin).origin
+  const origin = parsedOrigin.origin
   // The /connect route is owned by the Connection plugin; prove it is live
   // before exposing any token material.
   await waitForRefusal(`${origin}/connect`)
@@ -2200,11 +2266,22 @@ async function publishLocalHost(
   }
   const { writeLaunchMaterial, writeLocalRecord } = await import('./local-discovery.ts')
   writeLaunchMaterial(scope, identity, { schema: 1, instanceId, connectUrl })
+  const remoteHostIdentity: LocalRemoteHostIdentity = {
+    schema: 1,
+    protocol: LOCAL_PROTOCOL,
+    instanceId,
+    bundleVersion: scope.bundleVersion,
+    dshVersion: scope.dshVersion,
+    buildId: scope.buildId,
+    hostPlatform: hostPlatformOf(process.platform),
+    advertisedBaseUrl: networkFacts.advertisedBaseUrl,
+  }
   let unregisterIdentity: (() => Promise<void>) | undefined
   let unregisterWorkspaceObject: (() => Promise<void>) | undefined
   let unregisterAcpStatus: (() => Promise<void>) | undefined
   let unregisterAcpControl: (() => Promise<void>) | undefined
   let unregisterWebControl: (() => Promise<void>) | undefined
+  let unregisterRemoteHost: (() => Promise<void>) | undefined
   try {
     unregisterIdentity = connection.fetch.register({
       path: '/api/pi-tui.local-host',
@@ -2253,6 +2330,15 @@ async function publishLocalHost(
       requestBody: 'buffered',
       fetch: createLocalWebControlHandler(instanceId, webAccess),
     })
+    // The narrow cross-host identity route: owner-only through the same
+    // official Connection admission; it carries no local path, PID or kernel
+    // identity and publishes the frozen advertised base URL.
+    unregisterRemoteHost = connection.fetch.register({
+      path: LOCAL_REMOTE_HOST_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: createLocalRemoteHostHandler(remoteHostIdentity),
+    })
     // The READY commit re-proves BOTH authorities immediately before the
     // registry becomes discoverable: the kernel process identity is still the
     // one this Host captured, and the singleton seat is still held. A replaced
@@ -2273,6 +2359,11 @@ async function publishLocalHost(
       await waitForQualificationBarrier(barrier)
     }
   } catch (error) {
+    try {
+      await unregisterRemoteHost?.()
+    } catch {
+      // The registry was never committed; cleanup continues below.
+    }
     try {
       await unregisterWebControl?.()
     } catch {
@@ -2304,6 +2395,7 @@ async function publishLocalHost(
   return {
     identity,
     async unregisterRoutes(): Promise<void> {
+      await unregisterRemoteHost?.()
       await unregisterWebControl?.()
       await unregisterAcpControl?.()
       await unregisterAcpStatus?.()
@@ -2458,23 +2550,33 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
     }
     const portPolicyPatches = dsh.readProfilePatches('dsh', portPolicyContext, preparedProfile)
     const portPolicyRows = dsh.composeEntries([portPolicyPatches])
-    const portResolution = analyzeHostPortStack(portPolicyPatches, portPolicyRows)
-    let selectedPort: number | undefined
-    if (portResolution.kind === 'policy') {
-      const selection = await selectHostStartupPort(portResolution.policy)
-      selectedPort = selection.port
+    const networkStack = analyzeHostNetworkStack(portPolicyPatches, portPolicyRows)
+    let networkPolicy: HostNetworkOverlayPolicy
+    if (networkStack.listen.kind === 'policy') {
+      const selection = await selectHostStartupPort(
+        networkStack.listen.port,
+        undefined,
+        networkStack.listen.bindHost,
+      )
       if (selection.fallback) {
         createEntryDiag('host').warn(
           `preferred Host port ${String(DEFAULT_HOST_PORT)} is unavailable; requesting an OS-assigned port`,
         )
       }
+      networkPolicy = {
+        listen: { kind: 'policy', bindHost: networkStack.listen.bindHost, port: selection.port },
+        publicUrl: networkStack.publicUrl,
+        trustedHosts: networkStack.trustedHosts,
+      }
+    } else {
+      networkPolicy = {
+        listen: { kind: 'overridden' },
+        publicUrl: networkStack.publicUrl,
+        trustedHosts: networkStack.trustedHosts,
+      }
     }
     const overlayPath = join(scratchDir, 'host-only.patch.yml')
-    writeFileSync(
-      overlayPath,
-      selectedPort === undefined ? HOST_ONLY_PATCH : hostOnlyPatchForPort(selectedPort),
-      { mode: 0o600 },
-    )
+    writeFileSync(overlayPath, hostOnlyPatchForNetwork(networkPolicy), { mode: 0o600 })
     try {
       handle = await dsh.runProfile({
         environment: dsh.loadLayeredEnv('dsh', process.cwd()),
@@ -2487,9 +2589,9 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       const bindError = webserverBindFailure(error, dsh.StartupError)
       if (bindError !== undefined) {
         createEntryDiag('host').error(
-          selectedPort === undefined
+          networkPolicy.listen.kind === 'overridden'
             ? `Host webserver bind failed (${bindError}). The profile uses an advanced webserver configuration; update that override, then start the Host explicitly.`
-            : `Host webserver bind failed (${bindError}; requested port ${String(selectedPort)}). Check this profile with "daemon port"; run "daemon port auto" or "daemon port <number>", then start the Host explicitly.`,
+            : `Host webserver bind failed (${bindError}; requested port ${String(networkPolicy.listen.port)}). Check this profile with "daemon port"; run "daemon port auto" or "daemon port <number>", then start the Host explicitly.`,
         )
       }
       throw error
@@ -2589,6 +2691,12 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
       if (loader === undefined || typeof loader.import !== 'function' || typeof loader.unwrapExports !== 'function') {
         throw new Error('local host entry: the official Loader service is unavailable for root runtime mount')
       }
+      // Freeze the actual cold-start network facts AFTER the official webserver
+      // bound and before the root runtime (which exposes piTuiRemoteAccess)
+      // mounts. `publicUrl` / `trustedHosts` are always effective; the listen
+      // axis reports whether an advanced webserver override owned the listener.
+      const hostNetworkFacts = hostNetworkFactsOf(handle.ctx, networkPolicy)
+      handle.ctx.provide(PI_TUI_HOST_NETWORK_FACTS, hostNetworkFacts)
       const ownerModuleUrl = pathToFileURL(join(installedPackageRoot, 'dist', 'host-runtime-owner.mjs')).href
       const ownerNamespace = await loader.import(ownerModuleUrl)
       const ownerPlugin = loader.unwrapExports(ownerNamespace) as {
@@ -2858,9 +2966,18 @@ async function runLocalHostEntryOwned(options: LocalHostEntryOptions, scratchOwn
           },
         ), { diag: createEntryDiag('host') })
       }
-      const publishedHost = await publishLocalHost(handle.ctx, scope, hostProcessIdentity, seat, instanceId, acpController, () => {
-        if (nativeStopWaitFailure !== undefined) throw nativeStopWaitFailure
-      })
+      const publishedHost = await publishLocalHost(
+        handle.ctx,
+        scope,
+        hostProcessIdentity,
+        seat,
+        instanceId,
+        acpController,
+        hostNetworkFacts,
+        () => {
+          if (nativeStopWaitFailure !== undefined) throw nativeStopWaitFailure
+        },
+      )
       published = publishedHost
       registration = publishedHost
       // The exit backstop removes only this instance's files; SIGKILL leaves

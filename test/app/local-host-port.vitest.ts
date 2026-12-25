@@ -15,9 +15,12 @@ import { test } from 'vitest'
 import {
   BASE_WEBSERVER_CONFIG,
   DEFAULT_HOST_PORT,
+  DEFAULT_HOST_BIND_HOST,
   HOST_PORT_PREFERENCE_ID,
   WEBSERVER_ID,
   WEBSERVER_PACKAGE,
+  analyzeHostNetworkStack,
+  HostPortConfigurationError,
   analyzeHostPortStack,
   bundleLayerOverridesWebserver,
   hostPortStackOverridden,
@@ -279,6 +282,10 @@ function officialBindEntry(error: unknown = { code: 'EADDRINUSE' }): Record<stri
 test('the official StartupError entry proves only webserver bind errno values', () => {
   assert.equal(webserverBindFailure(new FakeStartupError([officialBindEntry()]), FakeStartupErrorConstructor), 'EADDRINUSE')
   assert.equal(
+    webserverBindFailure(new FakeStartupError([officialBindEntry({ code: 'EADDRNOTAVAIL' })]), FakeStartupErrorConstructor),
+    'EADDRNOTAVAIL',
+  )
+  assert.equal(
     webserverBindFailure(new FakeStartupError([officialBindEntry({ code: 'EACCES' })]), FakeStartupErrorConstructor),
     'EACCES',
   )
@@ -293,6 +300,111 @@ test('the official StartupError entry proves only webserver bind errno values', 
     'EADDRINUSE',
     'the official cleanup AggregateError wrapper still exposes the entry-proven bind errno',
   )
+})
+
+test('the network stack resolves the bind/port listen axis plus the always-effective public/trust axis', () => {
+  const defaults = analyzeHostNetworkStack(patchesFor({}), rowsFor({}))
+  assert.deepEqual(defaults, {
+    listen: { kind: 'policy', bindHost: DEFAULT_HOST_BIND_HOST, port: 'auto' },
+    publicUrl: '',
+    trustedHosts: [],
+  })
+
+  const overrides = {
+    profilePatch: {
+      id: HOST_PORT_PREFERENCE_ID,
+      config: {
+        bindHost: '::1',
+        port: 8080,
+        publicUrl: 'https://proxy.example/ui',
+        trustedHosts: ['proxy.example', '127.0.0.1:3081'],
+      },
+    },
+  }
+  assert.deepEqual(analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)), {
+    listen: { kind: 'policy', bindHost: '::1', port: 8080 },
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example', '127.0.0.1:3081'],
+  })
+})
+
+test('a malformed network field fails the network stack closed while daemon port stays independently readable', () => {
+  for (const bindHost of ['0.0.0.0', '::', '::ffff:0.0.0.0', 'fe80::1%en0', 'localhost', '', 123]) {
+    const overrides = { profilePatch: { id: HOST_PORT_PREFERENCE_ID, config: { bindHost } } }
+    assert.throws(
+      () => analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)),
+      (error: unknown) => error instanceof HostPortConfigurationError && /bindHost/u.test(error.message),
+      `bindHost=${JSON.stringify(bindHost)}`,
+    )
+  }
+  for (const publicUrl of ['https://proxy.example/?x=1', 'https://proxy.example/#f', 'proxy.example/ui', 'https://user@proxy.example']) {
+    const overrides = { profilePatch: { id: HOST_PORT_PREFERENCE_ID, config: { publicUrl } } }
+    assert.throws(
+      () => analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)),
+      (error: unknown) => error instanceof HostPortConfigurationError && /publicUrl/u.test(error.message),
+      `publicUrl=${publicUrl}`,
+    )
+  }
+  for (const trustedHosts of [['user@example.com'], ['example.com/path'], ['example.com:3081 '], ['example.com:080'], 'example.com']) {
+    const overrides = { profilePatch: { id: HOST_PORT_PREFERENCE_ID, config: { trustedHosts } } }
+    assert.throws(
+      () => analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)),
+      /trustedHosts/u,
+      `trustedHosts=${JSON.stringify(trustedHosts)}`,
+    )
+  }
+  // A bad network field never blocks the independent `daemon port` read.
+  const broken = {
+    profilePatch: {
+      id: HOST_PORT_PREFERENCE_ID,
+      config: { port: 'auto', bindHost: '0.0.0.0', publicUrl: 'not a url', trustedHosts: ['bad host'] },
+    },
+  }
+  assert.equal(analyzeHostPortStack(patchesFor(broken), rowsFor(broken)).kind, 'policy')
+})
+
+test('the webserver override yields the listen axis while publicUrl and trustedHosts stay effective', () => {
+  const overrides = {
+    profilePatch: {
+      id: HOST_PORT_PREFERENCE_ID,
+      config: {
+        bindHost: '0.0.0.0',
+        port: 99999,
+        publicUrl: 'https://proxy.example/ui',
+        trustedHosts: ['proxy.example'],
+      },
+    },
+  }
+  const patches = [
+    ...patchesFor(overrides),
+    { id: WEBSERVER_ID, config: { host: '192.168.1.4', port: 9000 } },
+  ]
+  const rows = rowsFor({ ...overrides, webserver: { config: { host: '192.168.1.4', port: 9000 } } })
+  assert.deepEqual(analyzeHostNetworkStack(patches, rows), {
+    listen: { kind: 'overridden' },
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example'],
+  })
+})
+
+test('the preferred-port probe binds the configured IPv6 loopback address', async () => {
+  const owner = createServer()
+  const port = await new Promise<number>((resolve, reject) => {
+    owner.once('error', reject)
+    owner.listen(0, '::1', () => resolve((owner.address() as AddressInfo).port))
+  })
+  await close(owner)
+  assert.equal(await probePreferredHostPort(port, '::1'), true)
+  const blocker = createServer()
+  await new Promise<void>((resolve, reject) => {
+    blocker.once('error', reject)
+    blocker.listen(port, '::1', () => resolve())
+  })
+  try {
+    assert.equal(await probePreferredHostPort(port, '::1'), false)
+  } finally {
+    await close(blocker)
+  }
 })
 
 test('unrelated entries, non-webserver packages, other outcomes and message text are not bind proof', () => {

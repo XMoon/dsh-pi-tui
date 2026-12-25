@@ -47,6 +47,7 @@ import {
 } from '../../runtime/native-process/identity.ts'
 import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import { spawnHostCandidate, startManagedHostCandidate, type HostStartOptions } from './local-host-manager.ts'
+import { parseLocalBindOrigin } from '../../runtime/remote/network-policy.ts'
 
 /** Registry file name inside the private scope directory. */
 const REGISTRY_FILE = 'instance.json'
@@ -240,26 +241,13 @@ function requireString(record: Record<string, unknown>, key: string, label: stri
   return value
 }
 
-/** Validate the loopback-only origin shape B1 accepts. */
-function assertLoopbackOrigin(origin: string): void {
-  let url: URL
-  try {
-    url = new URL(origin)
-  } catch (error) {
-    throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: origin is not a URL', error)
-  }
-  if (
-    url.protocol !== 'http:'
-    || url.hostname !== '127.0.0.1'
-    || url.username !== ''
-    || url.password !== ''
-    || url.pathname !== '/'
-    || url.search !== ''
-    || url.hash !== ''
-    || (url.port !== '' && (Number(url.port) < 1 || Number(url.port) > 65535))
-    || url.origin !== origin
-  ) {
-    throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: origin must be one canonical loopback http origin')
+/** Validate the canonical plaintext concrete-IP origin shape the Host publishes. */
+function assertLocalBindOrigin(origin: string): void {
+  if (parseLocalBindOrigin(origin) === undefined) {
+    throw new LocalScopeError(
+      'LOCAL_FILE_UNSAFE',
+      'local discovery: origin must be one canonical plaintext concrete-IP HTTP origin',
+    )
   }
 }
 
@@ -430,7 +418,7 @@ function parseSharedRecord(record: Record<string, unknown>, scope: RecordScope):
   if (!HEX_64.test(buildId)) {
     throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: registry.buildId must be 64 hex characters')
   }
-  assertLoopbackOrigin(origin)
+  assertLocalBindOrigin(origin)
   if (scopeId !== scope.scopeId || profileRealpath !== scope.profileRealpath) {
     throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'local discovery: registry names another profile scope')
   }

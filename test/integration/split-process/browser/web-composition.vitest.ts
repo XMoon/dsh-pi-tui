@@ -152,7 +152,7 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(onRows.size, 'the ON projection dropped declared Web rows').toBe(declared.length)
     expect([...onRows.values()].every(state => state === 'active'),
       'the enabled Host did not activate every declared Web row').toBe(true)
-    for (const id of ['workspace-changes', 'ui-deliverables']) {
+    for (const id of ['workspace-changes', 'ui-deliverables', 'device-hub', 'ui-device-info', 'remote-connection']) {
       expect(onRows.get(id), `the enabled composition did not activate "${id}"`).toBe('active')
     }
     const serving = await scene.webServingFacts(host)

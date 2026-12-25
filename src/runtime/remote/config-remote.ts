@@ -121,6 +121,8 @@ import type {
   VisualToolsState,
   WebStartupPreferenceConfig,
   WebStartupPreferenceState,
+  RemoteNetworkPreferenceState,
+  RemoteNetworkPreferenceUpdate,
   AcpStartupPreferenceConfig,
   AcpStartupPreferenceState,
   McpServerSources,
@@ -2333,6 +2335,41 @@ class RemoteComputerUseConfig implements ComputerUseConfig {
 const WEB_STARTUP_PREFERENCE_NS = 'pi-tui-web-preferences'
 
 /**
+ * Project the optional four-field network view of `pi-tui-web-preferences`.
+ * An older Host schema lacks these fields, so an incomplete projection is
+ * `undefined` (the existing `autoStart` controls stay readable) instead of a
+ * fabricated default.
+ */
+function projectRemoteNetworkPreference(
+  value: unknown,
+  user: unknown,
+): RemoteNetworkPreferenceState | undefined {
+  const record = plainRecord(value)
+  const userRecord = plainRecord(user)
+  if (record === undefined) return undefined
+  const bindHost = record.bindHost
+  const port = record.port
+  const publicUrl = record.publicUrl
+  const trustedHosts = record.trustedHosts
+  if (typeof bindHost !== 'string') return undefined
+  if (!(port === 'auto' || (typeof port === 'number' && Number.isInteger(port) && port >= 0 && port <= 65535))) return undefined
+  if (typeof publicUrl !== 'string') return undefined
+  if (!Array.isArray(trustedHosts) || trustedHosts.some(entry => typeof entry !== 'string')) return undefined
+  return {
+    bindHost,
+    port,
+    publicUrl,
+    trustedHosts: [...trustedHosts],
+    userOverridden: {
+      bindHost: userRecord?.bindHost !== undefined,
+      port: userRecord?.port !== undefined,
+      publicUrl: userRecord?.publicUrl !== undefined,
+      trustedHosts: userRecord?.trustedHosts !== undefined,
+    },
+  }
+}
+
+/**
  * The Remote Web startup preference: the mirrored `pi-tui-web-preferences` form
  * section over the official generated settings remote. The write is a
  * revision-checked path mutation and the mirror's post-settlement refresh is
@@ -2363,11 +2400,13 @@ class RemoteWebStartupPreferenceConfig implements WebStartupPreferenceConfig {
     // The value/revision may be the last-known projection of a stale mirror;
     // only a CURRENT committed read owns a writable Host authority identity.
     const generation = this.mirror.readyGeneration()
+    const network = projectRemoteNetworkPreference(view.value, view.user)
     return {
       autoStart,
       revision,
       generation,
       userOverridden: user?.autoStart !== undefined,
+      ...(network === undefined ? {} : { network }),
     }
   }
 
@@ -2385,6 +2424,31 @@ class RemoteWebStartupPreferenceConfig implements WebStartupPreferenceConfig {
       this.mirror,
       WEB_STARTUP_PREFERENCE_NS,
       [{ op: 'set', path: ['autoStart'], value }],
+      expectedRevision,
+      generation,
+    )
+  }
+
+  async setNetwork(
+    value: RemoteNetworkPreferenceUpdate,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome> {
+    if (this.mirror.namespace(WEB_STARTUP_PREFERENCE_NS) === undefined) {
+      return { kind: 'rejected', reason: `settings namespace "${WEB_STARTUP_PREFERENCE_NS}" is not available in this deployment` }
+    }
+    if (this.mirror.namespace(WEB_STARTUP_PREFERENCE_NS)?.value === undefined) {
+      return { kind: 'rejected', reason: `settings namespace "${WEB_STARTUP_PREFERENCE_NS}" exposes no form projection` }
+    }
+    return mutateRemoteSection(
+      this.mirror,
+      WEB_STARTUP_PREFERENCE_NS,
+      [
+        { op: 'set', path: ['bindHost'], value: value.bindHost },
+        { op: 'set', path: ['port'], value: value.port },
+        { op: 'set', path: ['publicUrl'], value: value.publicUrl },
+        { op: 'set', path: ['trustedHosts'], value: [...value.trustedHosts] },
+      ],
       expectedRevision,
       generation,
     )

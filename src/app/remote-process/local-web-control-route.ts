@@ -38,8 +38,8 @@ export const LOCAL_WEB_CONTROL_MAX_RESPONSE_BYTES = 4 * 1024
 /** Bound on one CLI request after authentication has completed. */
 export const LOCAL_WEB_CONTROL_TIMEOUT_MS = 10_000
 
-/** The five public verbs share exactly three wire operations (`open` is local). */
-export type LocalWebControlOp = 'enable' | 'disable' | 'url'
+/** The five public verbs share these wire operations (`open` is local). */
+export type LocalWebControlOp = 'enable' | 'disable' | 'url' | 'advertised-url'
 
 /** The exact status vocabulary the route and the CLI share. */
 export type LocalWebControlState = 'enabled' | 'disabled' | 'changing' | 'unavailable'
@@ -56,7 +56,7 @@ export type LocalWebControlErrorCode =
 export interface LocalWebControlService {
   getStatus(): Promise<PiTuiWebAccessStatus>
   setEnabled(enabled: boolean): Promise<PiTuiWebAccessStatus>
-  getAuthenticatedUrl(): Promise<PiTuiWebAccessAuthenticatedUrl>
+  getAuthenticatedUrl(options?: { readonly base?: 'advertised' | 'bound' }): Promise<PiTuiWebAccessAuthenticatedUrl>
 }
 
 /** One strictly parsed response body from the route. */
@@ -80,7 +80,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set([
   'WEB_CHANGING',
   'WEB_CLI_UNAVAILABLE',
 ])
-const OP_VALUES: ReadonlySet<string> = new Set(['enable', 'disable', 'url'])
+const OP_VALUES: ReadonlySet<string> = new Set(['enable', 'disable', 'url', 'advertised-url'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -239,8 +239,10 @@ export function createLocalWebControlHandler(
       return jsonResponse({ schema: 1, instanceId, state: status.state })
     }
 
-    // `url` is read-only. Read the live state first so a disabled/changing Host
-    // answers with its exact fixed code instead of an opaque exception message.
+    // `url` (legacy bound-origin semantics) and `advertised-url` (the frozen
+    // advertised base) are read-only. Read the live state first so a
+    // disabled/changing Host answers with its exact fixed code instead of an
+    // opaque exception message.
     let status: PiTuiWebAccessStatus
     try {
       status = await webAccess.getStatus()
@@ -252,7 +254,7 @@ export function createLocalWebControlHandler(
     if (status.state === 'unavailable') return errorResponse('WEB_CLI_UNAVAILABLE', 503)
     let result: PiTuiWebAccessAuthenticatedUrl
     try {
-      result = await webAccess.getAuthenticatedUrl()
+      result = await webAccess.getAuthenticatedUrl({ base: body.op === 'url' ? 'bound' : 'advertised' })
     } catch {
       return errorResponse('WEB_CLI_UNAVAILABLE', 503)
     }

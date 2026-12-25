@@ -30,14 +30,15 @@ interface ServiceCalls {
   status: number
   enabled: (boolean | string)[]
   urls: number
+  urlBases: (string | undefined)[]
 }
 
 function serviceOf(options: {
   status?: PiTuiWebAccessStatus
   setEnabled?: (enabled: boolean) => Promise<PiTuiWebAccessStatus>
-  getAuthenticatedUrl?: () => Promise<PiTuiWebAccessAuthenticatedUrl>
+  getAuthenticatedUrl?: (options?: { readonly base?: 'advertised' | 'bound' }) => Promise<PiTuiWebAccessAuthenticatedUrl>
 } = {}): { service: LocalWebControlService; calls: ServiceCalls } {
-  const calls: ServiceCalls = { status: 0, enabled: [], urls: 0 }
+  const calls: ServiceCalls = { status: 0, enabled: [], urls: 0, urlBases: [] }
   const service: LocalWebControlService = {
     async getStatus() {
       calls.status += 1
@@ -47,9 +48,10 @@ function serviceOf(options: {
       calls.enabled.push(enabled)
       return await (options.setEnabled?.(enabled) ?? Promise.resolve({ state: enabled ? 'enabled' : 'disabled' } as PiTuiWebAccessStatus))
     },
-    async getAuthenticatedUrl() {
+    async getAuthenticatedUrl(urlOptions) {
       calls.urls += 1
-      return await (options.getAuthenticatedUrl?.() ?? Promise.resolve({ url: `${ORIGIN}/?token=secret-token` }))
+      calls.urlBases.push(urlOptions?.base)
+      return await (options.getAuthenticatedUrl?.(urlOptions) ?? Promise.resolve({ url: `${ORIGIN}/?token=secret-token` }))
     },
   }
   return { service, calls }
@@ -189,6 +191,23 @@ test('POST url reads the live state and calls the existing URL authority once', 
   assert.deepEqual(await json(response), { schema: 1, instanceId: INSTANCE, url: `${ORIGIN}/?token=abc` })
   assert.equal(calls.status, 1)
   assert.equal(calls.urls, 1)
+  assert.deepEqual(calls.urlBases, ['bound'])
+  assert.deepEqual(calls.enabled, [])
+})
+
+test('POST advertised-url reads the live state and selects the advertised base exactly once', async () => {
+  const { service, calls } = serviceOf({
+    status: { state: 'enabled' },
+    getAuthenticatedUrl: async () => ({ url: 'https://proxy.example/ui/?token=abc' }),
+  })
+  const response = await handlerOf(service)(requestOf({ body: postBody({ op: 'advertised-url' }) }))
+  assert.equal(response.status, 200)
+  assert.deepEqual(await json(response), {
+    schema: 1, instanceId: INSTANCE, url: 'https://proxy.example/ui/?token=abc',
+  })
+  assert.equal(calls.status, 1)
+  assert.equal(calls.urls, 1)
+  assert.deepEqual(calls.urlBases, ['advertised'])
   assert.deepEqual(calls.enabled, [])
 })
 
@@ -201,6 +220,15 @@ for (const [state, expected] of [
     const status: PiTuiWebAccessStatus = state === 'unavailable' ? { state, reason: 'not composed' } : { state }
     const { service, calls } = serviceOf({ status })
     const response = await handlerOf(service)(requestOf({ body: postBody({ op: 'url' }) }))
+    assert.equal(response.status, expected.status)
+    assert.deepEqual(await json(response), expected.body)
+    assert.equal(calls.urls, 0)
+    assert.deepEqual(calls.enabled, [])
+  })
+  test(`POST advertised-url with a ${state} Host returns the fixed code without touching the URL method`, async () => {
+    const status: PiTuiWebAccessStatus = state === 'unavailable' ? { state, reason: 'not composed' } : { state }
+    const { service, calls } = serviceOf({ status })
+    const response = await handlerOf(service)(requestOf({ body: postBody({ op: 'advertised-url' }) }))
     assert.equal(response.status, expected.status)
     assert.deepEqual(await json(response), expected.body)
     assert.equal(calls.urls, 0)

@@ -258,6 +258,11 @@ export interface DaemonControlStatus {
   readonly acpSocket?: string
   /** The authenticated Host's actual bound HTTP port, only on ready status. */
   readonly port?: number
+  /**
+   * The authenticated Host's actual bound HTTP address literal, only on
+   * authenticated ready status. IPv6 is the bare literal (no URL brackets).
+   */
+  readonly bindHost?: string
 }
 
 /** Injectable OS/discovery seams; production omits every one of them. */
@@ -947,6 +952,7 @@ export function formatDaemonStatus(status: DaemonControlStatus): string {
   if (status.instance !== undefined) lines.push(`instance=${status.instance}`)
   if (status.acp !== undefined) lines.push(`acp=${status.acp}`)
   if (status.acpSocket !== undefined) lines.push(`acp-socket=${status.acpSocket}`)
+  if (status.bindHost !== undefined) lines.push(`bind-host=${status.bindHost}`)
   if (status.port !== undefined) lines.push(`port=${String(status.port)}`)
   return `${lines.join('\n')}\n`
 }
@@ -1871,11 +1877,18 @@ async function runStatus(profile: DaemonControlProfile, deps: DaemonControlDeps)
     deps,
   )
   let port: number | undefined
+  let bindHost: string | undefined
   if (projected.status.host === 'ready' && hostFacts.authenticated !== undefined) {
     const origin = new URL(hostFacts.authenticated.identity.origin)
     port = origin.port === '' ? 80 : Number(origin.port)
+    const hostname = origin.hostname
+    bindHost = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
   }
-  return statusResult(projected, { ...acp, ...(port === undefined ? {} : { port }) })
+  return statusResult(projected, {
+    ...acp,
+    ...(port === undefined ? {} : { port }),
+    ...(bindHost === undefined ? {} : { bindHost }),
+  })
 }
 
 /** The `start` handler. */

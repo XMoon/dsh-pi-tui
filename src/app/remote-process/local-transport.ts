@@ -363,6 +363,22 @@ function lazyWebSocket(
  * attempt refreshes the per-peer API Cookie first, because the Host releases
  * that Peer when its mux socket closes.
  */
+export function isBoundHostWebSocketUrl(origin: string, url: string): boolean {
+  let bound: URL
+  let parsed: URL
+  try {
+    bound = new URL(origin)
+    parsed = new URL(url)
+  } catch {
+    return false
+  }
+  return parsed.protocol === 'ws:'
+    && parsed.username === ''
+    && parsed.password === ''
+    && parsed.hostname === bound.hostname
+    && parsed.port === bound.port
+}
+
 function cookieWebSocketFactory(
   origin: string,
   currentCookie: () => string,
@@ -372,17 +388,9 @@ function cookieWebSocketFactory(
   diag: Diag,
   includeCookie: boolean,
 ): (url: string) => ConnectionWebSocketLike {
-  const port = new URL(origin).port
   let created = 0
   return url => {
-    const parsed = new URL(url)
-    if (
-      parsed.protocol !== 'ws:'
-      || parsed.username !== ''
-      || parsed.password !== ''
-      || parsed.hostname !== '127.0.0.1'
-      || parsed.port !== port
-    ) {
+    if (!isBoundHostWebSocketUrl(origin, url)) {
       throw new Error(`local transport: refusing a WebSocket outside the authenticated Host origin (${url})`)
     }
     const attempt = created

@@ -29,6 +29,7 @@ import type { HostUserShellPort } from './host-user-shell-port.ts'
 import type { HostShellCompletionPort } from './host-shell-completion-port.ts'
 import type { DeliveredFileReadPort } from './deliverables-port.ts'
 import type { WebAccessPort } from './web-access-port.ts'
+import type { RemoteAccessPort } from './remote-access-port.ts'
 import type { AcpAccessPort } from './acp-access-port.ts'
 import type { SessionWorkspaceFactsPort } from './session-workspace-facts-port.ts'
 import type { SessionArchiveMutationPort } from './session-archive-mutation-port.ts'
@@ -99,6 +100,8 @@ export interface Backend {
    *  `/web` surface over the Host's private `piTuiWebAccess` service. Direct
    *  serves the truthful-unavailable adapter. */
   readonly webAccess: WebAccessPort
+  /** The optional remote-access network status/login-link port (PR-1A). */
+  readonly remoteAccess?: RemoteAccessPort
   /** The Split-Client local ACP listener control port (PO-1B): the explicit
    *  Settings row over the Host's private `piTuiAcpAccess` service. Direct
    *  serves the truthful-unavailable adapter. */

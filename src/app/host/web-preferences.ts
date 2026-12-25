@@ -41,12 +41,21 @@ export interface Config {
   autoStart: boolean
   /** Next-cold-start Host HTTP port policy: preferred auto, OS-assigned 0, or a strict port. */
   port: 'auto' | number
+  /** Next-cold-start concrete Host bind address (an IPv4/IPv6 literal; never a wildcard). */
+  bindHost: string
+  /** Next-cold-start advertised public base URL (empty means the bound listener origin). */
+  publicUrl: string
+  /** Extra bare host[:port] authorities trusted by the official Connection fence. */
+  trustedHosts: string[]
 }
 
 /** The Config schema the Loader resolves (default OFF, live form field). */
 export const Config: z<Config> = z.object({
   autoStart: z.boolean().default(false).volatile(),
   port: z.union([z.const('auto'), z.natural().max(65535)]).default('auto').volatile(),
+  bindHost: z.string().default('127.0.0.1').volatile(),
+  publicUrl: z.string().default('').volatile(),
+  trustedHosts: z.array(z.string()).default([]).volatile(),
 }) as unknown as z<Config>
 
 /**

@@ -1066,6 +1066,35 @@ export interface WebStartupPreferenceState {
   /** Whether the USER profile layer declares the value. Otherwise the value
    * is inherited or the schema default. */
   readonly userOverridden: boolean
+  /** The next-cold-start network fields when the Host projects them; absent on
+   *  older Hosts (where the existing `autoStart` controls stay usable). */
+  readonly network?: RemoteNetworkPreferenceState
+}
+
+/**
+ * The four next-cold-start Host network fields of `pi-tui-web-preferences`.
+ * They share the namespace revision/generation fence with `autoStart`.
+ */
+export interface RemoteNetworkPreferenceState {
+  readonly bindHost: string
+  readonly port: 'auto' | number
+  readonly publicUrl: string
+  readonly trustedHosts: readonly string[]
+  /** Which of the four fields the USER profile layer declares. */
+  readonly userOverridden: {
+    readonly bindHost: boolean
+    readonly port: boolean
+    readonly publicUrl: boolean
+    readonly trustedHosts: boolean
+  }
+}
+
+/** The four network field values a single revision+generation-checked write carries. */
+export interface RemoteNetworkPreferenceUpdate {
+  readonly bindHost: string
+  readonly port: 'auto' | number
+  readonly publicUrl: string
+  readonly trustedHosts: readonly string[]
 }
 
 /**
@@ -1085,6 +1114,10 @@ export interface WebStartupPreferenceConfig {
    *  queued decision is a refusal, never a silent write to the new authority.
    *  A stale revision is the official conflict. */
   setAutoStart(value: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
+  /** Persist the four network fields atomically under the same revision and
+   *  generation fence. Absent where the Host does not expose the network
+   *  projection (older Host) or in a reduced test implementation. */
+  setNetwork?(value: RemoteNetworkPreferenceUpdate, expectedRevision: number, generation: object): Promise<SectionMutationOutcome>
 }
 
 /** Stable internal error code attached when a generic TUI settings document

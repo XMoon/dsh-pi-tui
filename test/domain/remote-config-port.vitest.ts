@@ -2123,6 +2123,103 @@ test('a stale webStartupPreference read stays last-known, generationless and unw
   assert.equal(state.mutateCalls.length, 0, 'a stale mirror never dispatches the preference')
 })
 
+test('webStartupPreference projects the optional network fields and their user overrides', async () => {
+  const { port } = createBackend(current => {
+    current.namespaces.set('pi-tui-web-preferences', {
+      ns: 'pi-tui-web-preferences',
+      value: {
+        autoStart: false,
+        bindHost: '::1',
+        port: 3081,
+        publicUrl: 'https://proxy.example/ui/',
+        trustedHosts: ['proxy.example'],
+      },
+      user: { bindHost: '::1', trustedHosts: ['proxy.example'] },
+      revision: 5,
+    })
+  })
+  await port.describe()
+  const state = port.webStartupPreference.read()
+  assert.ok(state !== undefined)
+  assert.deepEqual(state.network, {
+    bindHost: '::1',
+    port: 3081,
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example'],
+    userOverridden: { bindHost: true, port: false, publicUrl: false, trustedHosts: true },
+  })
+  assert.equal(state.userOverridden, false)
+})
+
+test('an older Host schema without the four network fields keeps autoStart readable with no network block', async () => {
+  const { port } = createBackend(current => {
+    current.namespaces.set('pi-tui-web-preferences', {
+      ns: 'pi-tui-web-preferences',
+      value: { autoStart: true, port: 'auto' },
+      revision: 4,
+    })
+  })
+  await port.describe()
+  const state = port.webStartupPreference.read()
+  assert.equal(state?.autoStart, true)
+  assert.equal(state?.network, undefined, 'an older projection is not fabricated into network fields')
+})
+
+test('setNetwork writes all four paths under the revision+generation fence and re-reads authority', async () => {
+  const initialNetwork = {
+    bindHost: '127.0.0.1',
+    port: 'auto' as const,
+    publicUrl: '',
+    trustedHosts: [] as string[],
+  }
+  const { port, state, generation } = createBackend(current => {
+    current.namespaces.set('pi-tui-web-preferences', {
+      ns: 'pi-tui-web-preferences',
+      value: { autoStart: false, ...initialNetwork },
+      revision: 7,
+    })
+  })
+  await port.describe()
+  const before = port.webStartupPreference.read()
+  assert.ok(before !== undefined && before.generation !== undefined)
+  assert.ok(port.webStartupPreference.setNetwork !== undefined)
+  const next = {
+    bindHost: '::1',
+    port: 3081 as const,
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example'],
+  }
+  assert.deepEqual(
+    await port.webStartupPreference.setNetwork(next, before.revision, before.generation),
+    { kind: 'accepted' },
+  )
+  assert.equal(state.mutateCalls.length, 1)
+  assert.equal(state.mutateCalls[0]!.ns, 'pi-tui-web-preferences')
+  assert.equal(state.mutateCalls[0]!.revision, 7)
+  assert.deepEqual(state.mutateCalls[0]!.ops, [
+    { op: 'set', path: ['bindHost'], value: '::1' },
+    { op: 'set', path: ['port'], value: 3081 },
+    { op: 'set', path: ['publicUrl'], value: 'https://proxy.example/ui/' },
+    { op: 'set', path: ['trustedHosts'], value: ['proxy.example'] },
+  ])
+  const after = port.webStartupPreference.read()
+  assert.deepEqual(after?.network, {
+    ...next,
+    userOverridden: { bindHost: true, port: true, publicUrl: true, trustedHosts: true },
+  })
+  assert.equal(after?.autoStart, false, 'the autoStart axis is unaffected')
+  assert.equal(after?.revision, 8, 'the post-settlement read is the new authority')
+
+  // A stale revision is the official conflict, and a replaced generation is
+  // refused before any dispatch.
+  const stale = await port.webStartupPreference.setNetwork(next, before.revision, before.generation)
+  assert.equal(stale.kind, 'conflict')
+  generation.set({ id: 'gen-2' })
+  assert.deepEqual(await port.webStartupPreference.setNetwork(next, after!.revision, after!.generation!),
+    { kind: 'rejected', reason: 'the Host authority changed; refresh before saving' })
+  assert.equal(state.mutateCalls.length, 1, 'refused writes never dispatch')
+})
+
 function seedWebNamespaces(state: FakeState, options: { readonly omit?: 'web' | 'api' } = {}): void {
   if (options.omit !== 'web') {
     state.namespaces.set(WEB_NS, {

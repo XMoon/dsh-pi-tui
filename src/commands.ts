@@ -81,6 +81,7 @@ import type { ConfigPort } from './runtime/config-port.ts'
 import type { CompanionPaneSettingsPort } from './app/companion/panel-registry.ts'
 import type { HostFilePort, HostFileScope } from './runtime/host-file-port.ts'
 import type { WebAccessPort } from './runtime/web-access-port.ts'
+import type { RemoteAccessPort } from './runtime/remote-access-port.ts'
 import type { AcpAccessPort } from './runtime/acp-access-port.ts'
 import type { HostShellCompletionPort } from './runtime/host-shell-completion-port.ts'
 import type { CatalogRefreshOutcome, CatalogRefreshSource } from './app/command/catalog-refresh.ts'
@@ -542,6 +543,8 @@ export interface TuiCommandRunner {  ctx: Context
    * mutates the Host's official Web frontend through this ONE semantic surface
    * and never reaches a Host service, Connection or Gateway directly. */
   readonly webAccess: WebAccessPort
+  /** The optional remote-access network status/login-link port (PR-1A). */
+  readonly remoteAccess?: RemoteAccessPort
   /** The Split-Client local ACP listener control port (PO-1B / PR-B): the ONE
    *  `Settings → Host → ACP access` page (and the TSP native `/acp` picker)
    *  reads/mutates the Host's private `piTuiAcpAccess` service through this ONE
