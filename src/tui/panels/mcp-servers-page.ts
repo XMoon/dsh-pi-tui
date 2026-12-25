@@ -1802,6 +1802,7 @@ export class McpServersPage implements EmbeddedSpecialistPage {
     const rendered = renderMcpConfigForm(editor, width, Math.max(1, fieldRows), this.formFocus, this.formOffset,
       (field, key) => this.controller.dictValueForm(field, key),
       (field, key) => this.controller.canRemoveDictKey(field, key))
+    this.formOffset = Math.min(Math.max(0, this.formOffset), rendered.maxOffset)
     const focusId = allRows[this.formFocus]?.id
     this.formFocusedRowPainted = focusId !== undefined && rendered.painted.some(candidate =>
       candidate.row.id === focusId

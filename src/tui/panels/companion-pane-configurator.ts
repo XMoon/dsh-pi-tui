@@ -780,7 +780,9 @@ export class CompanionPaneConfiguratorPage implements EmbeddedSpecialistPage {
     const prefixPlain = `${markerPlain}${labelPlain} `
     const prefixPainted = `${marker}${labelPainted} `
     const valuePlain = sanitizedPhysicalLine(value)
-    const paintedValue = this.inlineEdit !== undefined && (rowId === 'min-columns' || rowId === 'split-percent')
+    const editingThisRow = (this.inlineEdit?.field === 'companion-min-columns' && rowId === 'min-columns')
+      || (this.inlineEdit?.field === 'companion-split-percent' && rowId === 'split-percent')
+    const paintedValue = editingThisRow
       ? color.primary(valuePlain)
       : color.text(valuePlain)
     const suffixPlain = inlineFact === undefined ? '' : ` · ${sanitizedPhysicalLine(inlineFact)}`

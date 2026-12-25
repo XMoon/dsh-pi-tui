@@ -18,6 +18,8 @@ import {
   McpServersPage,
   mcpServerStatusText,
 } from '../../src/tui/panels/mcp-servers-page.ts'
+import { renderMcpConfigForm } from '../../src/tui/panels/mcp-server-config-form.ts'
+import { color } from '../../src/tui/theme/runtime.ts'
 import type { McpServersController, McpServersSnapshot } from '../../src/app/command/mcp-servers.ts'
 import type { McpServerAuthorizationView } from '../../src/runtime/mcp-server-port.ts'
 
@@ -1416,6 +1418,68 @@ function wheelFocusUntil(page: McpServersPage, width: number, rows: number, pred
   }
   assert.fail(`the wheel never reached the expected form row:\n${render(page, width, rows).join('\n')}`)
 }
+
+function manyEnvEditor(): ReturnType<typeof editorSnapshot> {
+  return editorSnapshot({
+    args: ['--one', '--two', '--three'],
+    env: ['A', 'B', 'C', 'D', 'E', 'F'].map(key => ({ key, value: `\${credential:${key}}` })),
+    dirty: true,
+  })
+}
+
+test('a form scrolled to the end re-clamps its offset when the grant grows and its rows stay clickable', () => {
+  const { page } = makePage(snapshot({
+    selectedConfig: CONFIG_FACET,
+    editor: manyEnvEditor(),
+  }))
+  openEditor(page, 'e', 100, 12)
+  focusUntil(page, 100, 12, frame => /> Env F:/u.test(frame))
+  const scrolled = (page as unknown as { formOffset: number }).formOffset
+  assert.ok(scrolled > 0, 'the focused lower field scrolled the form')
+  const wide = render(page, 100, 40)
+  assert.ok(wide.some(line => /Name:/u.test(line)), `the grown grant paints the form from its first field:\n${wide.join('\n')}`)
+  const nameRow = wide.findIndex(line => /Name:/u.test(line))
+  const base = mouseBase(100, 40)
+  page.handleMouse({ ...base, type: 'press', x: 2, y: nameRow })
+  page.handleMouse({ ...base, type: 'click', x: 2, y: nameRow })
+  const after = render(page, 100, 40).join('\n')
+  assert.match(after, /> Name:/u, `the painted Name row selects the field it visibly paints:\n${after}`)
+  assert.equal((page as unknown as { formOffset: number }).formOffset, 0,
+    'the page offset equals the clamped offset the renderer really painted')
+})
+
+test('a clamped scrolled form paints the focused field verb on the focused field line', () => {
+  const { page } = makePage(snapshot({
+    selectedConfig: CONFIG_FACET,
+    editor: manyEnvEditor(),
+  }))
+  openEditor(page, 'e', 100, 12)
+  focusUntil(page, 100, 12, frame => /> Env key: F\s/u.test(frame))
+  assert.ok((page as unknown as { formOffset: number }).formOffset > 0,
+    'the focused lower field scrolled the form')
+  const narrow = render(page, 44, 40)
+  const focused = narrow.findIndex(line => /^> Env key: F\s/u.test(line))
+  assert.ok(focused >= 0, `the focused field is painted:\n${narrow.join('\n')}`)
+  assert.ok(narrow[focused]!.includes('Edit [Enter]'),
+    `the dropped bar verb is painted on the focused field line:\n${narrow.join('\n')}`)
+})
+
+test('the config form sanitizes labels before theme styling and keeps theme ANSI', () => {
+  const hostile = '\x1b[2J\x1b]52;c;cHduZWQ=\x07'
+  const rendered = renderMcpConfigForm(editorSnapshot({
+    args: [],
+    env: [{ key: `TOKEN${hostile}KEY`, value: `\${credential:TOKEN}` }],
+    dirty: true,
+  }), 100, 60, 0, 0)
+  const raw = rendered.lines.join('\n')
+  assert.ok(raw.includes(color.textMuted('Identity')), 'group headings keep their theme ink')
+  assert.ok(raw.includes(color.textStrong('> ', 'primary')), 'the focused cursor keeps its primary ink')
+  assert.ok(raw.includes(color.textDim('Env TOKENKEY: ')), 'the sanitized field label keeps its theme ink')
+  assert.ok(!raw.includes('\x1b[2J'), 'untrusted control bytes never survive the label sanitizer')
+  assert.ok(!raw.includes('52;c;'), 'untrusted OSC payload never survives the label sanitizer')
+  const plain = rendered.lines.map(line => stripTerminalSequences(line)).join('\n')
+  assert.ok(plain.includes('TOKENKEY'), `the sanitized key text remains readable:\n${plain}`)
+})
 
 test('the short editor wheel reaches an off-screen field; the explicit Enter opens its intent', () => {
   for (const [width, rows] of [[44, 20], [44, 8]] as const) {

@@ -960,6 +960,35 @@ test('content hits keep the full source and a readable snippet ahead of age and 
   assert.ok(!h.raw().includes('\x1b]0;PWNED'), 'the injected OSC never reaches the raw terminal stream')
 })
 
+test('archived Content and Both search hits keep the Archived marker', async () => {
+  const h = harness({ columns: 120, rows: 40, initialMode: 'search' })
+  const content = row(OTHER, 2_000, { title: 'Archived content', archive: 'archived' })
+  const both = row(THIRD, 1_000, { title: 'Archived both', archive: 'archived' })
+  h.handle.setSnapshot(snapshot({
+    rows: [content, both],
+    archiveFilter: 'show',
+    query: 'needle',
+    searchState: 'ready',
+    searchResults: [
+      { row: content, source: 'Content', snippet: 'needle content excerpt words' },
+      { row: both, source: 'Both', snippet: 'needle both excerpt words' },
+    ],
+  }), 'needle')
+  await h.paint()
+  const frame = panelFrame(h)
+  for (const [source, title] of [
+    ['Content', 'Archived content'],
+    ['Both', 'Archived both'],
+  ] as const) {
+    const line = frame.find(candidate => candidate.includes(title) && candidate.includes(source))
+    assert.ok(line !== undefined, `${source}: the result row is painted:\n${frame.join('\n')}`)
+    assert.ok(line.includes(`Archived · ${title}`), `${source} keeps the archive prefix:\n${line}`)
+    assert.ok(line.indexOf('Archived · ') < line.indexOf(title), `${source} places the marker before the identity`)
+    assert.ok(visibleWidth(line) <= 120, `${source} keeps the row within its width`)
+  }
+  h.dispose()
+})
+
 test('R1: same-title content hits keep their collision ids and full source at normal and narrow grants', async () => {
   const sharedTitle = 'Alpha shared long title that collides'
   const alpha = row(OTHER, 3_000, { title: sharedTitle, cwd: '/alpha' })

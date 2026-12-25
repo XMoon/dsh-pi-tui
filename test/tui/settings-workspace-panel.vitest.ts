@@ -677,6 +677,8 @@ interface Harness {
   readonly rows: () => number
   /** Change the live geometry WITHOUT repainting (the resize-before-frame seam). */
   readonly resize: (columns: number, rows: number) => void
+  /** How many times the workspace asked the host to repaint. */
+  readonly renderRequests: () => number
   /** How many times the workspace asked to close. */
   readonly closes: () => number
   /** How many times a configuration write was dispatched. */
@@ -752,6 +754,7 @@ function setup(options: {
   let manageComputerUse: (() => string | undefined) | undefined
   let specialistBuilds = 0
   let specialistRefreshes = 0
+  let renderRequests = 0
   let closes = 0
   let commits = 0
   const committed: SettingsWorkspaceCommitRequest[] = []
@@ -759,7 +762,7 @@ function setup(options: {
     aboutVersionFacts: { tui: '0.5.3', dsh: '0.2.1-rc.2' },
     rows: () => rows,
     columns: () => columns,
-    requestRender: () => {},
+    requestRender: () => { renderRequests += 1 },
     notice: () => undefined,
     onClose: () => { closes += 1 },
     ...(options.aboutStatusSource === undefined ? {} : { aboutStatusSource: options.aboutStatusSource }),
@@ -890,6 +893,7 @@ function setup(options: {
       columns = nextColumns
       rows = nextRows
     },
+    renderRequests: () => renderRequests,
     closes: () => closes,
     commits: () => commits,
     committed,
@@ -2695,6 +2699,31 @@ test('Appearance holds Theme, Icon style, the Footer mode and the Footer page', 
   assert.doesNotMatch(rows, /Transcript display|Thinking detail|Progress updates|Response style/u,
     'the Conversation rows never leak into Appearance')
   assert.match(rows, /Rows \(4\)/u, 'the Appearance rows count is the real four')
+})
+
+test('Enter on an unavailable specialist row paints the read-only Detail without a stale frame', () => {
+  const unavailable: SettingsWorkspaceSnapshot = {
+    ...SNAPSHOT,
+    rows: SNAPSHOT.rows.map(row => row.id === 'footer-configurator'
+      ? { ...row, specialistAvailable: false }
+      : row),
+  }
+  const h = setup({ snapshot: () => unavailable })
+  plain(h)
+  walkTo(h, 'appearance')
+  h.panel.handleInput('\r') // Categories -> Rows
+  for (let step = 0; step < 3; step += 1) h.panel.handleInput('\u001b[B')
+  assert.match(plain(h), /> Configure footer layout…/u)
+  const requests = h.renderRequests()
+  h.panel.handleInput('\r')
+  assert.equal(h.renderRequests(), requests + 1,
+    'entering the Detail commits focus/revision and requests the repaint that proves it')
+  const frame = plain(h)
+  assert.match(frame, /Settings · Appearance/u)
+  assert.match(frame, /not editable while the backend is not current/u,
+    `the read-only Detail states the refusal:\n${frame}`)
+  assert.equal((h.panel as unknown as { rootMapAwaitingPaint(): boolean }).rootMapAwaitingPaint(), false,
+    'the painted frame clears the stale hit-map fence')
 })
 
 test('Conversation keeps the frozen seven-row order', () => {
