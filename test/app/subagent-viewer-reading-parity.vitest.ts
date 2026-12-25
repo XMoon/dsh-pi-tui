@@ -32,6 +32,24 @@ import { TuiApp, type SubagentViewerTarget } from '../../src/tui-app.ts'
 import { installVirtualProcessTerminal } from '../support/runner-harness.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
+// These cases qualify viewer reading/navigation over the real mounted surface;
+// the isolated resvg child is an external rasterizer boundary covered by
+// `test/client/svg-raster.vitest.ts`. Replace only that child's result so the
+// viewer assertions wait for the real SvgRasterLoader settle/repaint, never for
+// OS child startup latency (which is not bounded by the UI condition).
+vi.mock('../../src/client/media/svg/rasterize.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/media/svg/rasterize.ts')>()
+  return {
+    ...actual,
+    rasterizeSvg: async (_source: string, options: { readonly targetWidth: number }) => ({
+      png: new Uint8Array(),
+      base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      widthPx: options.targetWidth,
+      heightPx: 8,
+    }),
+  }
+})
+
 const MAIN_ID = 'sess-main'
 const CHILD_ID = 'child-1'
 const REF_SVG = `sv2_${'c'.repeat(20)}`
