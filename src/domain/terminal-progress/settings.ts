@@ -13,7 +13,7 @@
  * @module @xmoon76/dsh-pi-tui/domain/terminal-progress/settings
  */
 
-/** Which terminal protocols report the main Agent's presentation status. */
+/** Which terminal protocols report the session's effective presentation status. */
 export type TerminalProgressMode = 'off' | '9;4' | '7501' | '9;4+7501'
 
 /** The default mode: both the OSC 9;4 pane progress and the OSC 7501 program

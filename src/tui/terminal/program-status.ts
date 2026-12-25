@@ -35,12 +35,13 @@ export function programStatusSequence(report: ProgramStatus): string {
 }
 
 /**
- * Derive the OSC 7501 record from the authoritative presentation facts:
- * the main-Agent running truth, the canonical surface `RunPhase`, the
- * lifecycle-owned `agentInputWait` fact and the already-settled outcome of the
- * current running interval.
+ * Derive the OSC 7501 record from the authoritative presentation facts: the
+ * effective active-work truth (main Agent running + compaction + Task Center
+ * active work), the canonical surface `RunPhase`, the lifecycle-owned
+ * `agentInputWait` fact and the already-settled outcome of the current running
+ * interval.
  *
- * A non-running Agent can only report `idle`/`done`/`error` — a true
+ * A non-active session can only report `idle`/`done`/`error` — a true
  * `blocked` requires a LIVE wait the Agent is stopped on. `working` covers
  * everything else, including a Client-local modal and a CONTINUED late answer
  * whose Agent already moved on.
@@ -48,12 +49,12 @@ export function programStatusSequence(report: ProgramStatus): string {
  * Pure.
  */
 export function deriveProgramStatus(
-  running: boolean,
+  active: boolean,
   phase: RunPhase,
   agentInputWait: boolean,
   settled: TerminalProgressOutcome,
 ): ProgramStatus {
-  if (!running) return { state: settled }
+  if (!active) return { state: settled }
   if (agentInputWait && phase === 'waiting-approval') return { state: 'blocked', kind: 'permission' }
   if (agentInputWait && phase === 'waiting-question') return { state: 'blocked', kind: 'question' }
   return { state: 'working' }

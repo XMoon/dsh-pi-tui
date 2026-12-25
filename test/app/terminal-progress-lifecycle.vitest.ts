@@ -1,8 +1,11 @@
 /**
- * Terminal progress lifecycle (plan §12.2/§12.4–§12.8): the authoritative
- * main-Agent `agent/status` is the ONLY pane-progress source, the desired
- * state is deduped, an owner commit and the final teardown retire it, and
- * every TuiApp-owned screen restart restores a still-running state.
+ * Terminal progress lifecycle (plan §12.2/§12.4–§12.8): the effective source
+ * of pane progress is the main Agent `agent/status` (its proven outcome), the
+ * compaction phase and the Task Center summary (`runningJobs` /
+ * `runningAgents`). Raw child/stale agent status only affects progress through
+ * the current Task summary; the desired state is deduped, an owner commit and
+ * the final teardown retire it, and every TuiApp-owned screen restart restores
+ * a still-running state.
  *
  * Two REAL production layers are exercised:
  * - `TuiApp.setTerminalProgress` over a recording VirtualTerminal (dedupe plus
@@ -29,6 +32,12 @@ import type { TerminalProgressMode } from '../../src/domain/terminal-progress/se
 import type { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { createSurfaceRuntime, type SurfaceRuntime } from '../../src/app/surface/runtime.ts'
+import { createSessionPresentation, type SessionPresentationEvent } from '../../src/app/surface/session-presentation.ts'
+import type { TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
+import type { TaskBrowserJobInput } from '../../src/domain/task/browser.ts'
+import type { TaskSubagentEntry } from '../../src/runtime/task-read-port.ts'
+import type { JobObservationPort } from '../../src/runtime/job-observation-port.ts'
+import { toolSummaryKeys } from '../../src/tui/transcript/tool-presentation.ts'
 import { createSurfaceLifecycle } from '../../src/app/bootstrap/lifecycle.ts'
 import { createInteractionRuntime } from '../../src/app/surface/interaction-runtime.ts'
 import { pituiSurfaceInteractionPresenter } from '../../src/app/surface/interaction-presenter.ts'
@@ -670,9 +679,116 @@ function mountSurface(
   }
 }
 
+// ── Real TaskRuntime fixture (TaskSurfaceSource boundary only) ──────────────
+
+function taskJob(id: string, status: string, label = id): TaskBrowserJobInput {
+  return { id, kind: 'bash', label, status, startedAt: 1_000 }
+}
+
+function taskChild(id: string, activity: 'running' | 'inactive' = 'running'): TaskSubagentEntry {
+  return {
+    kind: 'child',
+    id,
+    label: id,
+    mode: 'continuable',
+    activity,
+    hasChildren: false,
+    parentId: '',
+    depth: 1,
+  }
+}
+
+interface TaskFixture {
+  /** Replace the roster the source returns; the caller notifies the listener. */
+  readonly setRoster: (next: readonly TaskBrowserJobInput[]) => void
+  /** Replace the live activity the source reports for one child. */
+  readonly setActivity: (childId: string, activity: 'running' | 'idle') => void
+  /** Fire the REAL TaskRuntime jobs-event subscription. */
+  readonly notify: (type: string) => void
+  /** Hold the next catalog read until the returned release is called. */
+  readonly holdNextRead: () => () => void
+}
+
+/**
+ * Attach a REAL `TaskRuntime` to the mounted surface through the production
+ * `SurfaceRuntime.attachTasks` seam. Only the `TaskSurfaceSource` boundary is
+ * a fixture (roster + descendant data): the TaskRuntime summary projection,
+ * the PiTui Task Center presentation port and `TuiApp.setTaskSummary` are all
+ * production code.
+ */
+function attachTaskFixture(
+  h: SurfaceHarness,
+  initial: {
+    readonly roster?: readonly TaskBrowserJobInput[]
+    readonly descendants?: readonly TaskSubagentEntry[]
+    readonly activity?: Readonly<Record<string, 'running' | 'idle'>>
+  } = {},
+): TaskFixture {
+  const sessionId = 'session-terminal-progress-test'
+  let roster = [...(initial.roster ?? [])]
+  const descendants = [...(initial.descendants ?? [])]
+  const activity = new Map<string, 'running' | 'idle'>(Object.entries(initial.activity ?? {}))
+  let jobListener: ((event: { readonly type: string }) => void) | undefined
+  let readGate: { readonly promise: Promise<void>; readonly resolve: () => void } | undefined
+  const source: TaskSurfaceSource = {
+    sessionId: () => sessionId,
+    captureSubject: () => undefined,
+    subjectMatches: () => false,
+    enterView: async () => {},
+    interruptSubagent: async () => ({ kind: 'committed' }),
+    rowSelectionDisposition: (_row, jobDetail) => jobDetail,
+    subagentJobTranscriptId: () => undefined,
+    subagentJobViewHint: status => status,
+    jobObservation: {
+      open: () => () => {},
+      stop: async () => ({ kind: 'requested' }),
+    } as JobObservationPort,
+    jobs: {
+      list: () => [...roster],
+      subscribe: (listener) => {
+        jobListener = listener
+        return () => { if (jobListener === listener) jobListener = undefined }
+      },
+    },
+    taskRead: {
+      currentKey: () => `g1:${sessionId}`,
+      currentSessionId: () => sessionId,
+      readTask: async () => {
+        if (readGate !== undefined) await readGate.promise
+        return {
+          parentSessionId: sessionId,
+          parentAvailable: true,
+          descendants: [...descendants],
+          jobs: [...roster],
+        }
+      },
+      activityOf: childId => activity.get(childId),
+    },
+  }
+  h.surfaceRuntime.attachTasks(source, { diag: SILENT_DIAG, isCleanedUp: () => false })
+  return {
+    setRoster: (next) => { roster = [...next] },
+    setActivity: (childId, next) => { activity.set(childId, next) },
+    notify: (type) => { jobListener?.({ type }) },
+    holdNextRead: () => {
+      let resolve!: () => void
+      const promise = new Promise<void>((next) => { resolve = next })
+      readGate = { promise, resolve }
+      return () => {
+        const gate = readGate
+        readGate = undefined
+        gate?.resolve()
+      }
+    },
+  }
+}
 
 
-test('a child or stale agent status never touches the pane progress', async () => {
+
+test('an untracked child or stale agent status alone never touches the pane progress', async () => {
+  // This fixture does NOT mount the TaskRuntime summary: an untracked child
+  // status is inert. The real TaskRuntime paths are covered by the
+  // background-work cases below.
   const h = mountSurface((controls) => {
     controls.setOwner('main')
     controls.routeStatus('child', 'running')
@@ -3228,7 +3344,7 @@ test('HS-10 a lost Remote generation releases the Pane and fail-closes the nativ
   }
 })
 
-test('HS-09 done/error settle to idle, repeated idle is inert and child activity is never the main Agent', async (t) => {
+test('done and error settle to idle, repeated idle is inert and an untracked child status alone never churns the Pane', async (t) => {
   const { fixture, reporter, harness } = mountHerdrSurface(t, (controls) => controls.setOwner('main'))
   try {
     await waitForHerdrState(fixture, 1, 'idle')
@@ -3248,12 +3364,15 @@ test('HS-09 done/error settle to idle, repeated idle is inert and child activity
       'a completed interval reports idle, never a fabricated done state')
     harness.routeStatus('main', 'idle')
     await drain()
+    // No TaskRuntime summary is mounted here: a raw untracked child status
+    // must stay inert (the TaskRuntime-backed child path is covered by the
+    // background-work cases below).
     harness.routeStatus('child', 'running')
     await drain()
     // Negative observation window: repeated idle and child activity must not churn.
     await new Promise<void>(resolve => setTimeout(resolve, 150))
     assert.deepEqual(herdrStates(fixture), ['idle', 'working', 'idle'],
-      'repeated idle and child-only activity never churn the Pane')
+      'repeated idle and an untracked child status never churn the Pane')
     harness.routeStatus('main', 'running')
     await drain()
     await waitForHerdrState(fixture, 4, 'working')
@@ -3267,6 +3386,542 @@ test('HS-09 done/error settle to idle, repeated idle is inert and child activity
     assert.deepEqual(herdrStates(fixture), ['idle', 'working', 'idle', 'working', 'idle'],
       'an error interval also settles to the Herdr idle state')
   } finally {
+    harness.dispose()
+    reporter.dispose()
+  }
+})
+
+// ── Effective active work: real TaskRuntime / compaction → terminal sink ─────
+//
+// Every case below drives a REAL `createTaskRuntime` (attached through
+// `SurfaceRuntime.attachTasks`) and/or the REAL session-event routing into the
+// REAL mounted `TuiApp` / VirtualTerminal (or the REAL Herdr reporter). Only
+// the `TaskSurfaceSource` boundary data is a fixture.
+
+test('a running background job keeps terminal progress working until completion and then exposes the proven main outcome', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    const tasks = attachTaskFixture(h, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    assert.equal(h.phase(), 'idle', 'the main Agent itself is idle')
+    assert.equal(h.progress.at(-1), true, 'the running job activates OSC 9;4')
+    assert.equal(h.programWrites.at(-1), WORKING, 'the TaskRuntime summary commits working')
+
+    await driveInterval(h, 'completed')
+    assert.equal(h.programWrites.at(-1), WORKING, 'the proven main done never shows while the job still runs')
+    assert.ok(!h.programWrites.includes(DONE), 'no premature done record is emitted')
+
+    tasks.setRoster([taskJob('job-1', 'stopping')])
+    tasks.notify('stopping')
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING, 'a stopping job remains active')
+    assert.equal(h.progress.at(-1), true)
+
+    const beforeComplete = h.programWrites.length
+    tasks.setRoster([taskJob('job-1', 'completed')])
+    tasks.notify('state')
+    await drain()
+    assert.equal(h.programWrites.length, beforeComplete + 1)
+    assert.equal(h.programWrites.at(-1), DONE, 'the main Agent proven outcome returns after the job completes')
+    assert.equal(h.progress.at(-1), false, '9;4 clears on the same completion')
+    assert.deepEqual(h.timeline.slice(-2), ['9;4:clear', '7501:done'])
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a running child refreshes terminal progress through its live status and catalog refresh paths', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    const tasks = attachTaskFixture(h, {
+      descendants: [taskChild('child-1')],
+      activity: { 'child-1': 'running' },
+    })
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING, 'the running child keeps the pane working')
+    assert.equal(h.progress.at(-1), true)
+
+    await driveInterval(h, 'completed')
+    assert.equal(h.programWrites.at(-1), WORKING, 'the main completion does not hide the running child')
+    assert.ok(!h.programWrites.includes(DONE))
+
+    tasks.setActivity('child-1', 'idle')
+    h.routeStatus('child-1', 'idle')
+    await drain()
+    assert.equal(h.programWrites.at(-1), DONE, 'the live child status path recomputes the summary')
+    assert.equal(h.progress.at(-1), false)
+
+    tasks.setActivity('child-1', 'running')
+    h.surfaceRuntime.refreshAgents()
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING, 'the catalog refresh path re-activates the working state')
+    assert.equal(h.progress.at(-1), true)
+
+    tasks.setActivity('child-1', 'idle')
+    h.surfaceRuntime.refreshAgents()
+    await drain()
+    assert.equal(h.programWrites.at(-1), DONE)
+    assert.equal(h.progress.at(-1), false)
+
+    const writes = h.programWrites.length
+    h.routeStatus('stale-child', 'running')
+    await drain()
+    assert.equal(h.programWrites.length, writes, 'an untracked child status never writes')
+    assert.equal(h.programWrites.at(-1), DONE)
+    assert.equal(h.progress.at(-1), false)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a standalone compaction keeps the pane working across both phases and returns to the proven main outcome when it settles', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    await driveInterval(h, 'completed')
+    assert.deepEqual(h.programWrites, [IDLE, WORKING, DONE])
+
+    h.routeSession({ type: 'compaction/start', data: { compactionId: 'c1' } })
+    await drain()
+    assert.equal(h.phase(), 'compacting')
+    assert.equal(h.programWrites.at(-1), WORKING, 'a standalone compaction activates terminal progress')
+    assert.deepEqual(h.programWrites, [IDLE, WORKING, DONE, WORKING])
+    assert.equal(h.progress.at(-1), true)
+
+    h.routeSession({ type: 'compaction/summary', data: { compactionId: 'c1' } })
+    await drain()
+    assert.equal(h.phase(), 'applying-compaction')
+    assert.equal(h.programWrites.length, 4, 'the applying phase writes no duplicate record')
+    assert.equal(h.progress.at(-1), true)
+
+    h.routeSession({ type: 'compaction/end', data: { compactionId: 'c1' } })
+    await drain()
+    assert.equal(h.phase(), 'idle')
+    assert.equal(h.programWrites.at(-1), DONE)
+    assert.equal(h.progress.at(-1), false)
+    assert.deepEqual(h.timeline.slice(-2), ['9;4:clear', '7501:done'])
+  } finally {
+    h.dispose()
+  }
+})
+
+test('attention and non-work facts never activate terminal progress', async () => {
+  const legacy = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    legacy.app.setTasks([{ id: 'j', label: 'j', status: 'running' }])
+    legacy.app.setAgents([{ id: 'c', label: 'c', activity: 'running' }])
+    await drain()
+    assert.equal(legacy.phase(), 'idle')
+    assert.deepEqual(legacy.programWrites, [IDLE], 'legacy dock mirrors cannot activate terminal progress')
+    assert.deepEqual(legacy.progress, [false])
+  } finally {
+    legacy.dispose()
+  }
+
+  const h = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    attachTaskFixture(h, { roster: [taskJob('failed-job', 'failed')] })
+    await drain()
+    assert.equal(h.programWrites.at(-1), IDLE, 'a failed job is attention, not active work')
+    assert.equal(h.progress.at(-1), false)
+
+    h.app.setQuestionAttention(1)
+    h.app.setScheduledTaskCount(2)
+    h.app.setTasks([{ id: 'j2', label: 'j2', status: 'running' }])
+    h.app.setAgents([{ id: 'c2', label: 'c2', activity: 'running' }])
+    await drain()
+    assert.deepEqual(h.programWrites, [IDLE], 'attention, schedules and legacy mirrors never activate progress')
+    assert.deepEqual(h.progress, [false])
+    assert.equal(h.phase(), 'idle')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a 9;4-only terminal projects task-driven progress without writing any 7501 record', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'), { terminalProgress: '9;4' })
+  try {
+    await drain()
+    assert.deepEqual(h.progress, [false], 'the mount asserts the initial clear')
+    assert.deepEqual(h.programWrites, [CLEAR], 'the unselected 7501 protocol is retired once at mount')
+
+    const tasks = attachTaskFixture(h, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    assert.equal(h.progress.at(-1), true, 'the Task summary active work reaches the 9;4-only writer')
+    assert.deepEqual(h.programWrites, [CLEAR], 'no 9;4-only task commit writes a 7501 record')
+
+    tasks.setRoster([taskJob('job-1', 'completed')])
+    tasks.notify('state')
+    await drain()
+    assert.equal(h.progress.at(-1), false, 'the completed job clears the 9;4 indicator')
+    assert.deepEqual(h.programWrites, [CLEAR], 'the 7501 selection stays untouched through the whole task lifecycle')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a main-agent input wait outranks background work and withdraws to working when the main agent goes idle', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'), { tern: true })
+  try {
+    await drain()
+    assert.deepEqual(h.progressStates, ['clear'])
+    assert.deepEqual(h.programWrites, [IDLE])
+
+    h.routeStatus('main', 'running')
+    await drain()
+    assert.deepEqual(h.progressStates, ['clear', 'indeterminate'])
+    assert.deepEqual(h.programWrites, [IDLE, WORKING])
+
+    const controller = new AbortController()
+    const decision = h.agentApproval({ toolName: 'bash', reason: 'probe', signal: controller.signal })
+    assert.equal(h.phase(), 'waiting-approval')
+    assert.equal(h.progressStates.at(-1), 'paused')
+    assert.equal(h.programWrites.at(-1), PERMISSION)
+
+    const pausedWrites = h.progressStates.length
+    const permissionWrites = h.programWrites.length
+    const tasks = attachTaskFixture(h, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    assert.equal(h.progressStates.length, pausedWrites, 'a running job never overwrites the paused pane state')
+    assert.equal(h.programWrites.length, permissionWrites, 'a running job never overwrites the blocked permission record')
+
+    tasks.setRoster([taskJob('job-1', 'stopping')])
+    tasks.notify('stopping')
+    await drain()
+    assert.equal(h.progressStates.length, pausedWrites)
+    assert.equal(h.programWrites.length, permissionWrites)
+
+    h.routeStatus('main', 'idle')
+    await drain()
+    assert.equal(h.progressStates.at(-1), 'indeterminate', 'main idle withdraws paused even while the job runs')
+    assert.equal(h.programWrites.at(-1), WORKING, 'background work is never reported as blocked')
+
+    controller.abort()
+    await decision
+    await drain()
+    assert.equal(h.progressStates.at(-1), 'indeterminate')
+    assert.equal(h.programWrites.at(-1), WORKING)
+
+    tasks.setRoster([taskJob('job-1', 'completed')])
+    tasks.notify('state')
+    await drain()
+    assert.equal(h.progressStates.at(-1), 'clear')
+    assert.equal(h.programWrites.at(-1), IDLE)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('herdr and the remote main feed report a working background job through its real lifecycle', async (t) => {
+  const herdr = mountHerdrSurface(t, (controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    await waitForHerdrState(herdr.fixture, 1, 'idle')
+    const tasks = attachTaskFixture(herdr.harness, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    await waitForHerdrState(herdr.fixture, 2, 'working')
+
+    tasks.setRoster([taskJob('job-1', 'completed')])
+    tasks.notify('state')
+    await drain()
+    await waitForHerdrState(herdr.fixture, 3, 'idle')
+    assert.deepEqual(herdrStates(herdr.fixture), ['idle', 'working', 'idle'])
+  } finally {
+    herdr.harness.dispose()
+    herdr.reporter.dispose()
+  }
+
+  const remote = mountSurface((controls) => controls.setOwner('main'), { mainProgressAuthority: 'host-snapshot' })
+  try {
+    await drain()
+    const tasks = attachTaskFixture(remote, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    assert.equal(remote.programWrites.at(-1), WORKING)
+
+    remote.surfaceRuntime.applyRemoteMainProgress(
+      { kind: 'update', restart: true, running: true, outcome: 'idle' }, 'main')
+    await drain()
+    remote.surfaceRuntime.applyRemoteMainProgress(
+      { kind: 'update', restart: false, running: false, outcome: 'done' }, 'main')
+    await drain()
+    assert.equal(remote.programWrites.at(-1), WORKING, 'the remote main done never hides the running job')
+    assert.ok(!remote.programWrites.includes(DONE))
+
+    tasks.setRoster([taskJob('job-1', 'completed')])
+    tasks.notify('state')
+    await drain()
+    assert.equal(remote.programWrites.at(-1), DONE)
+    assert.equal(remote.progress.at(-1), false)
+    assert.deepEqual(remote.timeline.slice(-2), ['9;4:clear', '7501:done'])
+  } finally {
+    remote.dispose()
+  }
+})
+
+test('a session reset sessionless presentation stop-start and final dispose clear background progress', async () => {
+  const h = mountSurface((controls) => controls.setOwner('main'))
+  try {
+    await drain()
+    const tasks = attachTaskFixture(h, { roster: [taskJob('job-bg', 'running')] })
+    await drain()
+    h.routeSession({ type: 'compaction/start', data: { compactionId: 'c1' } })
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING)
+    assert.equal(h.progress.at(-1), true)
+
+    const presentation = createSessionPresentation({
+      surface: h.surfaceRuntime as unknown as SurfaceRuntime<SessionPresentationEvent>,
+      diag: SILENT_DIAG,
+      summaryKeys: toolSummaryKeys,
+      isCleanedUp: () => false,
+      refreshStatusCheap: () => {},
+      status: {
+        setGoalText: () => {},
+        refresh: () => {},
+        refreshTerminalTitle: () => {},
+        refreshTerminalCwd: () => {},
+        updateWelcomeCard: () => {},
+        scheduleInitialMeasurement: () => {},
+        markContextDirty: () => {},
+        refreshContextMeasurement: () => {},
+      },
+      commands: { register: () => {} },
+      submission: { clearPending: () => {} },
+      viewer: { resetAutoPop: () => {}, teardownForSessionSwap: () => {} },
+      remote: { read: async () => undefined, running: () => undefined, facts: () => ({}) },
+    })
+
+    presentation.resetForGeneration()
+    assert.equal(h.programWrites.at(-1), IDLE, 'resetForGeneration clears tasks and compaction to idle')
+    assert.equal(h.progress.at(-1), false, 'resetForGeneration clears the 9;4 active state')
+    assert.equal(h.phase(), 'idle')
+    const resetMark = { programs: h.programWrites.length, progress: h.progress.length }
+    await drain()
+    assert.deepEqual({ programs: h.programWrites.length, progress: h.progress.length }, resetMark,
+      'the reset leaves no later background write behind')
+
+    tasks.notify('state')
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING, 'the job subscription re-activates the new generation')
+    h.routeSession({ type: 'compaction/start', data: { compactionId: 'c2' } })
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING)
+
+    presentation.commitSessionlessPresentation()
+    assert.equal(h.programWrites.at(-1), IDLE, 'the sessionless presentation clears tasks and compaction')
+    assert.equal(h.progress.at(-1), false)
+    const sessionlessMark = { programs: h.programWrites.length, progress: h.progress.length }
+    await drain()
+    assert.deepEqual({ programs: h.programWrites.length, progress: h.progress.length }, sessionlessMark)
+
+    tasks.notify('state')
+    await drain()
+    h.routeSession({ type: 'compaction/start', data: { compactionId: 'c3' } })
+    await drain()
+    await driveInterval(h, 'completed')
+    assert.equal(h.programWrites.at(-1), WORKING, 'the proven done stays masked by active background work')
+    assert.ok(!h.programWrites.includes(DONE))
+    presentation.resetForGeneration()
+    assert.equal(h.programWrites.at(-1), DONE, 'clearing background reveals the proven main outcome')
+    h.setOwner(undefined)
+    assert.equal(h.programWrites.at(-1), IDLE, 'the production owner clear retires the previous result to idle')
+    assert.equal(h.progress.at(-1), false)
+
+    tasks.notify('state')
+    await drain()
+    assert.equal(h.programWrites.at(-1), WORKING)
+    h.app.stop()
+    const stoppedMark = { programs: h.programWrites.length, progress: h.progress.length }
+    tasks.setRoster([taskJob('job-bg', 'running'), taskJob('job-2', 'running')])
+    tasks.notify('state')
+    await drain()
+    assert.deepEqual({ programs: h.programWrites.length, progress: h.progress.length }, stoppedMark,
+      'a stopped surface folds task summary changes without writing the terminal')
+    h.app.start()
+    assert.equal(h.programWrites.at(-1), WORKING, 'start re-asserts the current effective working state')
+    assert.equal(h.progress.at(-1), true)
+
+    disposeThroughProductionLifecycle(h)()
+    assert.equal(h.programWrites.at(-1), CLEAR, 'final dispose clears a working record from background work')
+    assert.notEqual(h.programWrites.at(-1), DONE)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a remote disconnect fail-closes terminal progress and a reconnect restores active background work', async (t) => {
+  const { fixture, reporter, harness } = mountHerdrSurface(t, (controls) => controls.setOwner('main'), {
+    mainProgressAuthority: 'host-snapshot',
+  })
+  let lifecycle: ReturnType<typeof armRemoteProgressWatchGeneration> | undefined
+  let releaseRead: (() => void) | undefined
+  try {
+    await drain()
+    await waitForHerdrState(fixture, 1, 'idle')
+    const tasks = attachTaskFixture(harness, { roster: [taskJob('job-1', 'running')] })
+    await drain()
+    await waitForHerdrState(fixture, 2, 'working')
+
+    let generation: unknown = { id: 'g1' }
+    const listeners = new Set<() => void>()
+    let progressFailedClosed = false
+    lifecycle = armRemoteProgressWatchGeneration({
+      isCleanedUp: () => false,
+      currentSessionId: () => 'main',
+      ownerGeneration: () => 1,
+      sessionId: 'main',
+      ownerGenerationAtInit: 1,
+      connectionGeneration: () => generation,
+      subscribeConnectionGeneration: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      revokeQualification: () => { reporter.setQualified(false) },
+      failClosedPresentation: () => {
+        progressFailedClosed = true
+        harness.surfaceRuntime.failClosedRemoteProgress('main')
+      },
+      disposeWatch: () => {},
+      startWatch: () => {
+        const recovering = progressFailedClosed
+        progressFailedClosed = false
+        // The opening Host snapshot of the new generation is idle; qualify
+        // only after that authoritative snapshot.
+        harness.surfaceRuntime.applyRemoteMainProgress(
+          { kind: 'snapshot', restart: true, running: false, outcome: 'idle' },
+          'main',
+        )
+        reporter.setQualified(true)
+        if (recovering) {
+          harness.surfaceRuntime.refreshTasks()
+          harness.surfaceRuntime.refreshAgents()
+        }
+      },
+    })
+    lifecycle.observeCurrent()
+
+    harness.surfaceRuntime.applyRemoteMainProgress(
+      { kind: 'update', restart: true, running: true, outcome: 'idle' }, 'main')
+    harness.surfaceRuntime.applyRemoteMainProgress(
+      { kind: 'update', restart: false, running: false, outcome: 'done' }, 'main')
+    await drain()
+    assert.equal(harness.programWrites.at(-1), WORKING, 'the proven main done stays masked by the running job')
+    assert.ok(!harness.programWrites.includes(DONE))
+
+    generation = undefined
+    for (const listener of [...listeners]) listener()
+    assert.equal(harness.programWrites.at(-1), IDLE, 'disconnect fail-closes to idle in one commit')
+    assert.equal(harness.progress.at(-1), false, 'disconnect clears the 9;4 active state immediately')
+    assert.ok(!harness.programWrites.includes(DONE), 'disconnect never flashes the stale main done record')
+    assert.deepEqual(harness.timeline.slice(-2), ['9;4:clear', '7501:idle'])
+    await drain()
+    await waitForHerdrState(fixture, 3, 'release')
+
+    releaseRead = tasks.holdNextRead()
+    generation = { id: 'g2' }
+    for (const listener of [...listeners]) listener()
+    await waitForHerdrState(fixture, 4, 'idle')
+    assert.equal(harness.programWrites.at(-1), IDLE, 'the held refresh has not yet reactivated working')
+    assert.deepEqual(herdrStates(fixture), ['idle', 'working', 'release', 'idle'])
+
+    releaseRead()
+    releaseRead = undefined
+    await drain()
+    await waitForHerdrState(fixture, 5, 'working')
+    assert.equal(harness.programWrites.at(-1), WORKING, 'the new generation summary restores working')
+    assert.equal(harness.progress.at(-1), true)
+    assert.deepEqual(herdrStates(fixture), ['idle', 'working', 'release', 'idle', 'working'])
+  } finally {
+    releaseRead?.()
+    lifecycle?.dispose()
+    harness.dispose()
+    reporter.dispose()
+  }
+})
+
+test('a reconnected standalone compaction resumes working after the same phase is reconfirmed', async (t) => {
+  const { fixture, reporter, harness } = mountHerdrSurface(t, (controls) => controls.setOwner('main'), {
+    mainProgressAuthority: 'host-snapshot',
+  })
+  let lifecycle: ReturnType<typeof armRemoteProgressWatchGeneration> | undefined
+  let releaseRead: (() => void) | undefined
+  try {
+    await drain()
+    await waitForHerdrState(fixture, 1, 'idle')
+    const tasks = attachTaskFixture(harness)
+    await drain()
+    harness.routeSession({ type: 'compaction/start', data: { compactionId: 'c1' } })
+    await drain()
+    await waitForHerdrState(fixture, 2, 'working')
+    assert.equal(harness.phase(), 'compacting')
+    assert.equal(harness.progress.at(-1), true)
+
+    let generation: unknown = { id: 'g1' }
+    const listeners = new Set<() => void>()
+    let progressFailedClosed = false
+    lifecycle = armRemoteProgressWatchGeneration({
+      isCleanedUp: () => false,
+      currentSessionId: () => 'main',
+      ownerGeneration: () => 1,
+      sessionId: 'main',
+      ownerGenerationAtInit: 1,
+      connectionGeneration: () => generation,
+      subscribeConnectionGeneration: (listener) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+      revokeQualification: () => { reporter.setQualified(false) },
+      failClosedPresentation: () => {
+        progressFailedClosed = true
+        harness.surfaceRuntime.failClosedRemoteProgress('main')
+      },
+      disposeWatch: () => {},
+      startWatch: () => {
+        const recovering = progressFailedClosed
+        progressFailedClosed = false
+        harness.surfaceRuntime.applyRemoteMainProgress(
+          { kind: 'snapshot', restart: true, running: false, outcome: 'idle' },
+          'main',
+        )
+        reporter.setQualified(true)
+        if (recovering) {
+          harness.surfaceRuntime.refreshTasks()
+          harness.surfaceRuntime.refreshAgents()
+        }
+      },
+    })
+    lifecycle.observeCurrent()
+
+    generation = undefined
+    for (const listener of [...listeners]) listener()
+    assert.equal(harness.programWrites.at(-1), IDLE)
+    assert.equal(harness.progress.at(-1), false)
+    await drain()
+    await waitForHerdrState(fixture, 3, 'release')
+
+    releaseRead = tasks.holdNextRead()
+    generation = { id: 'g2' }
+    for (const listener of [...listeners]) listener()
+    await waitForHerdrState(fixture, 4, 'idle')
+    releaseRead()
+    releaseRead = undefined
+    await drain()
+
+    // The reconnect window refold reconfirms the SAME summarizing phase;
+    // the suspension must clear and the pane must return to working.
+    harness.surfaceRuntime.applyResumedCompaction('c1', true, 'summarizing', true)
+    assert.equal(harness.phase(), 'compacting')
+    assert.equal(harness.progress.at(-1), true)
+    assert.equal(harness.programWrites.at(-1), WORKING)
+    await waitForHerdrState(fixture, 5, 'working')
+    assert.deepEqual(herdrStates(fixture), ['idle', 'working', 'release', 'idle', 'working'])
+  } finally {
+    releaseRead?.()
+    lifecycle?.dispose()
     harness.dispose()
     reporter.dispose()
   }

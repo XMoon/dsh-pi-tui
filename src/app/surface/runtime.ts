@@ -1240,6 +1240,13 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
     identity: string,
   ): void
   /**
+   * Remote connection-loss / progress-stream failure fail-closed: adopt the
+   * conservative `(false, 'idle')` interval and atomically retire the mounted
+   * app's main progress while suspending stale Task/Compaction truths. The
+   * next authoritative task summary / compaction commit re-opens those facts.
+   */
+  failClosedRemoteProgress(identity: string): void
+  /**
    * A4-4 status COMMIT coordination (plan §13.1): the runner keeps the
    * semantic derivation; the surface commits the derived patch, the legacy
    * footer facts and the display-subject presentation projection of the SAME
@@ -3684,6 +3691,17 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
         return
       }
       if (fact.kind === 'update') notification.onAgentStatus(identity, fact.running ? 'running' : 'idle')
+    },
+    failClosedRemoteProgress(identity) {
+      // The Remote connection vanished: the interval adopts the conservative
+      // idle truth (no local turn evidence), the completion controller is
+      // re-baselined for this identity, and the mounted app commits the whole
+      // fail-closed presentation atomically (main retired + background
+      // suspended) so no `done`/`error` record flashes and no stale Task
+      // Browser is torn down.
+      interval.apply({ active: false, outcome: 'idle' })
+      notification.setCompletionOwner(identity)
+      app?.failClosedTerminalProgress()
     },
     retireCompletionOwner() {
       // Final surface teardown (plan §4.4): the notification owner is withdrawn
