@@ -709,8 +709,14 @@ export class Container implements Component, Focusable {
 					height: childHeight,
 				});
 				// The press that requests focus names the child the
-				// overlay root must forward focus/input to (X051).
-				if (result?.focus) this.focusedChild = child;
+				// overlay root must forward focus/input to (X051). Blur the
+				// previous child FIRST: TuiBase blurs the container root after
+				// this, and its focused setter now forwards to the NEW child —
+				// the old one would stay focused with a second cursor/marker.
+				if (result?.focus) {
+					if (this.focusedChild !== child) this.clearFocusedChild();
+					this.focusedChild = child;
+				}
 				// Focus promotion to the container root applies to plain
 				// Container/Box overlay roots only — NEVER to the TUI root
 				// itself (TuiBase extends Container, so without this guard
@@ -841,6 +847,12 @@ function iterm2ImageBlockRows(line: string): number | undefined {
 	if (!Number.isInteger(offset) || offset < 0 || offset > 4096) return undefined;
 	return offset + 1;
 }
+
+/** How far above the viewport an off-screen Native Kitty anchor may sit and
+ *  still reach the visible rows with its `r=` block. The protocol puts no
+ *  bound on `r=`; this matches the iTerm2 block parser's bounded offset so an
+ *  overlay frame never scans a long scrollback. (dsh-pi-tui divergence X077.) */
+const NATIVE_KITTY_UPWARD_SCAN_ROWS = 4096;
 
 function nativeKittyBlock(
 	line: string,
@@ -2256,7 +2268,11 @@ export abstract class TuiBase extends Container implements TUI {
 		// (dsh-pi-tui divergence X077.)
 		const preempted = new Set<number>();
 		if (rendered.length > 0) {
-			for (let row = viewportStart; row < result.length; row++) {
+			// A multi-row anchor may already be scrolled above the viewport while
+			// its lower rows still paint into the visible range; scan a bounded
+			// window above the viewport so such a block yields too. (X077.)
+			const scanStart = Math.max(0, viewportStart - NATIVE_KITTY_UPWARD_SCAN_ROWS);
+			for (let row = scanStart; row < result.length; row++) {
 				const block = nativeKittyBlock(result[row] ?? "");
 				if (block === undefined) continue;
 				const first = row - viewportStart;

@@ -513,4 +513,27 @@ describe("wrapTextWithAnsiWithSelection", () => {
 		// that actually carries a selected cell.
 		assert.equal(wrapped.selection[1]!.joinBefore, " ");
 	});
+
+	it("keeps the logical newline and omitted indent when an ANSI-wrapped leading whitespace run is dropped", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("\x1b[32mfoo\n       bar\x1b[39m", 6);
+		assert.deepEqual(wrapped.lines, ["\x1b[32mfoo", "\x1b[32mbar\x1b[39m"]);
+		assert.deepEqual(wrapped.selection.map(row => row.kind), ["content", "content"]);
+		assert.equal(wrapped.selection[0]!.joinBefore, undefined);
+		assert.equal(wrapped.selection[1]!.joinBefore, "\n       ");
+	});
+
+	it("does not turn a first-line overwide ANSI indent into joinBefore", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("\x1b[32m       \x1b[0mworld", 6);
+		assert.deepEqual(wrapped.lines, ["\x1b[32m\x1b[0mworld"]);
+		assert.equal(wrapped.selection[0]!.joinBefore, undefined);
+	});
+
+	it("keeps the hard newline with a plain omitted continuation indent", async () => {
+		const { wrapTextWithAnsiWithSelection } = await import("../src/utils.ts");
+		const wrapped = wrapTextWithAnsiWithSelection("hello\n  world!", 6);
+		assert.deepEqual(wrapped.lines, ["hello", "", "world!"]);
+		assert.equal(wrapped.selection[2]!.joinBefore, "\n  ");
+	});
 });

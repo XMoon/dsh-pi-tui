@@ -1277,12 +1277,21 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 		return copyableCells(capture, currentSrcStart, currentSrcEnd - trimWidth) > 0;
 	};
 	const takeJoin = (): string | undefined => {
-		if (pendingJoin !== "") {
+		if (emittedCopyable) {
 			const join = pendingJoin;
 			pendingJoin = "";
 			return join;
 		}
-		return emittedCopyable ? "" : capture?.firstRowJoin;
+		// No copyable row has been emitted in this logical line yet, so the
+		// pending whitespace is not a join to a preceding row. A logical-line
+		// boundary (e.g. "\n") must still survive and keeps the omitted indent
+		// that follows it; the hard first-line boundary stays undefined. After a
+		// non-copyable (layout) row, the copyable gap after it joins the first
+		// copyable row. (dsh-pi-tui divergence X081.)
+		const lead = pendingJoin;
+		pendingJoin = "";
+		if (capture?.firstRowJoin !== undefined) return `${capture.firstRowJoin}${lead}`;
+		return wrapped.length > 0 && lead !== "" ? lead : undefined;
 	};
 	const emit = (text: string, joinBefore: string | undefined): void => {
 		let copyable = false;
@@ -1400,8 +1409,9 @@ function wrapSingleLine(line: string, width: number, capture?: WrapCapture): str
 			// Whitespace wider than an empty line. Plain spaces are removed by the final trimEnd(), but codes after
 			// them (e.g. a trailing reset) would block that and leave the line wider than width. Keep only the codes.
 			currentLine += extractAnsiCodes(token);
-			// The token's visible whitespace is dropped. It is a join only when a
-			// previous copyable row exists; leading whitespace is never restored.
+			// The token's visible whitespace is dropped. Its copyable cells join
+			// the next copyable row; before any row they are a leading indent
+			// that the hard first-line boundary does not restore.
 			if (capture !== undefined) pendingJoin += copyableText(capture, token, tokenColumn);
 		} else {
 			// Add to current line

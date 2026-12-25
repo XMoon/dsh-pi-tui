@@ -31,7 +31,7 @@ import {
 		type SixelScreenPort,
 		type SixelVisibleCandidate,
 } from "../src/terminal-image.ts";
-import { renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
+import { CURSOR_MARKER, renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { defaultEditorTheme } from "./test-themes.ts";
@@ -3166,6 +3166,69 @@ describe("TuiAltScreen viewport listener registration order (X043)", () => {
 		tui.stop();
 	});
 
+	it("clears the previously focused child when another child is clicked in a multi-Input Container (X051)", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		await terminal.waitForRender();
+		const first = new Input();
+		const second = new Input();
+		const root = new Container();
+		root.addChild(first);
+		root.addChild(second);
+		tui.showOverlay(root);
+		await terminal.waitForRender();
+		const rows = terminal
+			.getViewport()
+			.map((line, index) => ({ line, index }))
+			.filter(({ line }) => line.includes(">"));
+		assert.strictEqual(rows.length, 2, terminal.getViewport().join("\n"));
+		// Click the bottom child, then the top child.
+		terminal.sendInput(`\x1b[<0;2;${rows[1]!.index + 1}M`);
+		terminal.sendInput(`\x1b[<0;2;${rows[1]!.index + 1}m`);
+		await terminal.waitForRender();
+		assert.strictEqual(second.focused, true);
+		terminal.sendInput(`\x1b[<0;2;${rows[0]!.index + 1}M`);
+		terminal.sendInput(`\x1b[<0;2;${rows[0]!.index + 1}m`);
+		await terminal.waitForRender();
+		assert.strictEqual(first.focused, true, "the clicked child must be focused");
+		assert.strictEqual(second.focused, false, "the previously focused child must lose focus");
+		const markerCount = root.render(20).join("").split(CURSOR_MARKER).length - 1;
+		assert.strictEqual(markerCount, 1, "a multi-Input Container must expose exactly one cursor marker");
+		tui.stop();
+	});
+
+	it("clears the previously focused child when another child is clicked in a multi-Input Box (X051)", async () => {
+		const terminal = new RecordingTerminal(20, 6);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		await terminal.waitForRender();
+		const first = new Input();
+		const second = new Input();
+		const root = new Box();
+		root.addChild(first);
+		root.addChild(second);
+		tui.showOverlay(root);
+		await terminal.waitForRender();
+		const rows = terminal
+			.getViewport()
+			.map((line, index) => ({ line, index }))
+			.filter(({ line }) => line.includes(">"));
+		assert.strictEqual(rows.length, 2, terminal.getViewport().join("\n"));
+		terminal.sendInput(`\x1b[<0;2;${rows[1]!.index + 1}M`);
+		terminal.sendInput(`\x1b[<0;2;${rows[1]!.index + 1}m`);
+		await terminal.waitForRender();
+		assert.strictEqual(second.focused, true);
+		terminal.sendInput(`\x1b[<0;2;${rows[0]!.index + 1}M`);
+		terminal.sendInput(`\x1b[<0;2;${rows[0]!.index + 1}m`);
+		await terminal.waitForRender();
+		assert.strictEqual(first.focused, true, "the clicked child must be focused");
+		assert.strictEqual(second.focused, false, "the previously focused child must lose focus");
+		const markerCount = root.render(20).join("").split(CURSOR_MARKER).length - 1;
+		assert.strictEqual(markerCount, 1, "a multi-Input Box must expose exactly one cursor marker");
+		tui.stop();
+	});
+
 	it("forwards focus and keyboard to an Input inside a plain Box overlay root (X051)", async () => {
 		const terminal = new RecordingTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -4241,6 +4304,49 @@ describe("TuiAltScreen overlay text selection (X068)", () => {
 		tui.stop();
 	});
 
+	it("does not leak an unconsumed overlay click to host cell press/click callbacks (X068)", async () => {
+		const terminal = new RecordingTerminal(40, 12);
+		const hostEvents: string[] = [];
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			copySelection: async text => {
+				void text;
+				return true;
+			},
+			onCellPress: (x, y) => hostEvents.push(`press:${x},${y}`),
+			onCellClick: (x, y) => hostEvents.push(`click:${x},${y}`),
+		});
+		tui.addChild(new Text("background alpha\nbackground beta", 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+		const overlay = framed(["Host: /ws/report.md", "third"]);
+		const handle = tui.showOverlay(overlay, { width: 24, textSelectionInsets: overlay.insets });
+		await terminal.waitForRender();
+		const painted = paintedBounds(handle);
+		const row = painted.row + 1;
+		const col = painted.col + 4;
+		// A same-cell press+release inside the selectable content: the overlay
+		// component does not consume it, so it is the overlay's own selection
+		// gesture and must stay a complete modal.
+		terminal.sendInput(`\x1b[<0;${col + 1};${row + 1}M`);
+		terminal.sendInput(`\x1b[<0;${col + 1};${row + 1}m`);
+		await terminal.waitForRender();
+		assert.deepStrictEqual(hostEvents, [], "the modal's own content click must not reach host cell callbacks");
+		assert.strictEqual(
+			(tui as unknown as { overlaySelectionOrigin: unknown }).overlaySelectionOrigin,
+			undefined,
+			"the same-cell click must clear the overlay selection origin",
+		);
+		// Positive control: after the overlay closes, a background cell click
+		// still reaches the host callbacks.
+		handle.hide();
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<0;2;1M");
+		terminal.sendInput("\x1b[<0;2;1m");
+		await terminal.waitForRender();
+		assert.deepStrictEqual(hostEvents, ["press:1,0", "click:1,0"]);
+		tui.stop();
+	});
+
 	it("selects a word on double-click and the visible content row on triple-click", async () => {
 		const terminal = new RecordingTerminal(40, 12);
 		const copied: string[] = [];
@@ -5208,6 +5314,44 @@ describe("TuiAltScreen logical transcript selection (X081)", () => {
 			terminal.sendInput("\x1b[<0;5;2m");
 			await terminal.waitForRender();
 			assert.deepEqual(copied, []);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps the hard newline for an ANSI-styled deep indent in logical copy", async () => {
+		const copied = await logicalCopy("\x1b[32mfoo\n       bar\x1b[39m", 0, [1, 1, 4, 2], 6);
+		assert.deepEqual(copied, ["foo\n       bar"]);
+	});
+
+	it("does not leak a first-line overwide ANSI indent as a join", async () => {
+		const copied = await logicalCopy("\x1b[32m       \x1b[0mworld", 0, [1, 1, 5, 1], 6);
+		assert.deepEqual(copied, ["world"]);
+	});
+
+	it("keeps the hard newline between independently rendered Text records", async () => {
+		const terminal = new VirtualTerminal(6, 6);
+		const copied: string[] = [];
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async text => {
+				copied.push(text);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(
+				new ScrollView(
+					new Text("alpha", 0, 0, undefined, undefined, ["alpha", "\x1b[32m       \x1b[0mbeta"]),
+					{ primary: true, selectionCopy: "logical" },
+				),
+			);
+			tui.start();
+			await terminal.waitForRender();
+			terminal.sendInput("\x1b[<0;1;1M");
+			terminal.sendInput("\x1b[<32;4;2M");
+			terminal.sendInput("\x1b[<0;4;2m");
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["alpha\n       beta"]);
 		} finally {
 			tui.stop();
 		}

@@ -2190,6 +2190,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				// selects a word and stays a selection, never a disclosure.
 				this.selectionGranularity === "character"
 			) {
+				if (this.overlaySelectionOrigin !== undefined) {
+					// An overlay-owned same-cell click is the modal's own gesture:
+					// never leak it to the host's background cell callback, and drop
+					// the zero-width anchor latch with the selection. (dsh-pi-tui
+					// divergence X068.)
+					this.clearTextSelection();
+					this.requestRender();
+					return;
+				}
 				// Coordinates are 0-based screen cells (SGR values minus one).
 				// A plain click is a disclosure action, not a selection: skip
 				// the clipboard feedback so the host callback owns the click.
@@ -2228,9 +2237,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selectionPressDispatchComponents = new Set(this.lastMouseDispatchComponents);
 		// The press half of a same-cell click: the host records a
 		// press-time semantic identity so the release click can reject
-		// targets that repainted onto the same cell. (dsh-pi-tui
-		// divergence X018.)
-		this.onCellPress?.(event.x, event.y);
+		// targets that repainted onto the same cell. An overlay-owned
+		// selection is modal-owned and never reaches the host's background
+		// cell callback. (dsh-pi-tui divergence X018, X068.)
+		if (overlayOrigin === undefined) this.onCellPress?.(event.x, event.y);
 		const scrollView =
 			// A `viewportPassthrough` overlay (X058) keeps background selection
 			// anchored in scroll-content coordinates; every other visible overlay

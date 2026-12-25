@@ -1046,6 +1046,148 @@ describe("TUI Native Kitty overlay preemption (X077)", () => {
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
+
+	it("keeps a re-placed a=p placement's data resident through a full redraw", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 10);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const anchor = nativeAnchor(8282, 12, 2, 2);
+			component.lines = ["top", anchor, "", "bottom"];
+			tui.start();
+			await terminal.waitForRender();
+			terminal.clearWrites();
+
+			// A width change takes the fullRender(true) path.
+			terminal.resize(32, 10);
+			await terminal.waitForRender();
+			const redrawn = terminal.getWrites();
+			assert.ok(
+				redrawn.includes(deleteKittyImagePlacement(8282, 12)),
+				"fullRender(true) removes the re-placed a=p placement without freeing its data",
+			);
+			assert.ok(
+				!redrawn.includes(deleteKittyImage(8282)),
+				"fullRender(true) must not issue a data-free delete for a re-placed a=p placement",
+			);
+			assert.ok(redrawn.includes(anchor), "the same placement is written again in the same frame");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("keeps a re-placed a=p placement's data through a forced full redraw after the previous lines reset", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 10);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const anchor = nativeAnchor(8383, 13, 2, 2);
+			component.lines = ["top", anchor, "", "bottom"];
+			tui.start();
+			await terminal.waitForRender();
+			terminal.clearWrites();
+
+			// requestRender(true) resets previousLines (keeping only the previous
+			// image ids) while the new frame still re-places the same a=p anchor.
+			tui.requestRender(true);
+			await terminal.waitForRender();
+			const redrawn = terminal.getWrites();
+			assert.ok(
+				!redrawn.includes(deleteKittyImage(8383)),
+				"a forced full redraw must not free a re-placed a=p payload",
+			);
+			assert.ok(
+				redrawn.includes(deleteKittyImagePlacement(8383)),
+				"the old placements are removed by image id without freeing data",
+			);
+			assert.ok(redrawn.includes(anchor), "the same placement is written again");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("keeps a p-less a=p placement's data on a width-change full redraw", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 10);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const anchor = "\x1b_Ga=p,i=9393,c=2,r=2,C=1,q=2;\x1b\\";
+			component.lines = ["top", anchor, "", "bottom"];
+			tui.start();
+			await terminal.waitForRender();
+			terminal.clearWrites();
+
+			terminal.resize(32, 10);
+			await terminal.waitForRender();
+			const redrawn = terminal.getWrites();
+			assert.ok(!redrawn.includes(deleteKittyImage(9393)), "a p-less re-placed a=p placement keeps its data");
+			assert.ok(
+				redrawn.includes(deleteKittyImagePlacement(9393)),
+				"a p-less re-placed placement is removed without freeing its data",
+			);
+			assert.ok(redrawn.includes(anchor), "the same placement is written again");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("preempts a native placement anchored above the viewport whose block still reaches it", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 4);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const anchor = nativeAnchor(777, 1, 2, 4);
+			// Six content rows with a four-row viewport: viewportStart = 2 and
+			// the anchor at row 1 still paints viewport rows 0..2.
+			component.lines = ["top", anchor, "", "", "", "tail"];
+			tui.start();
+			await terminal.waitForRender();
+			terminal.clearWrites();
+
+			const overlay = new TestComponent();
+			overlay.lines = ["MODAL", "MODAL"];
+			const handle = tui.showOverlay(overlay, { row: 0, col: 0, width: 10 });
+			tui.renderNow();
+			await terminal.waitForRender();
+			const covered = terminal.getWrites();
+			assert.ok(
+				covered.includes(deleteKittyImagePlacement(777, 1)),
+				"the off-screen-anchored placement is removed by placement only",
+			);
+			assert.ok(!covered.includes(deleteKittyImage(777)), "the protruding placement never frees its data");
+			assert.ok(!covered.includes(anchor), "the protruding placement is not re-emitted over the overlay");
+			assert.ok(terminal.getViewport()[0]?.includes("MODAL"), terminal.getViewport().join("\n"));
+			assert.ok(terminal.getViewport()[1]?.includes("MODAL"), terminal.getViewport().join("\n"));
+
+			handle.hide();
+			terminal.clearWrites();
+			tui.renderNow();
+			await terminal.waitForRender();
+			assert.ok(terminal.getWrites().includes(anchor), "the placement returns after the overlay closes");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
 });
 
 describe("TUI Direct iTerm2 overlay preemption (X080)", () => {
