@@ -205,8 +205,14 @@ export class Box implements Component, Focusable {
 					height: childHeight,
 				});
 				// The press that requests focus names the child the
-				// overlay root must forward focus/input to (X051).
-				if (result?.focus) this.focusedChild = child;
+				// overlay root must forward focus/input to (X051). Blur the
+				// previous child FIRST: TuiBase blurs the container root after
+				// this, and its focused setter now forwards to the NEW child —
+				// the old one would stay focused with a second cursor/marker.
+				if (result?.focus) {
+					if (this.focusedChild !== child) this.clearFocusedChild();
+					this.focusedChild = child;
+				}
 				return result;
 			}
 			childY += childHeight;

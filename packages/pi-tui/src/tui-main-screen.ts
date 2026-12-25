@@ -130,6 +130,13 @@ function isSameKittyPlacement(line: string, imageId: number, placementId: number
 	return header !== undefined && header.ids.includes(imageId) && header.placementIds.includes(placementId);
 }
 
+/** Whether the line anchors a native `a=p` placement of this image id. */
+function isKittyPlacementOfImage(line: string, imageId: number): boolean {
+	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
+	if (controls === undefined || !/(?:^|,)a=p(?:,|$)/.test(controls)) return false;
+	return parseKittyImageHeader(line)?.ids.includes(imageId) ?? false;
+}
+
 function isTermuxSession(): boolean {
 	return Boolean(process.env.TERMUX_VERSION);
 }
@@ -500,6 +507,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		if (firstChanged < 0 || lastChanged < firstChanged) return "";
 
 		const ids = new Set<number>();
+		const protectedIds = new Set<number>();
+		const removedPlacements: Array<{ id: number; placementId: number }> = [];
 		let buffer = "";
 		const maxLine = Math.min(lastChanged, this.previousLines.length - 1);
 		for (let i = firstChanged; i <= maxLine; i++) {
@@ -511,17 +520,92 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				// id — and keep the data resident when the block is coming back:
 				// either this frame's overlay preemption blanked it (X077), or the same
 				// placement is still on this row and this frame is about to write it
-				// again. A sibling placement of the same image is never removed.
+				// again.
 				const placementId = extractKittyPlacementId(previousLine);
 				if (placementId !== undefined && (this.preemptedKittyImageIds.has(id) || isSameKittyPlacement(newLine, id, placementId))) {
 					buffer += deleteKittyImagePlacement(id, placementId);
+					protectedIds.add(id);
+					continue;
+				}
+				if (placementId !== undefined) {
+					removedPlacements.push({ id, placementId });
 					continue;
 				}
 				ids.add(id);
 			}
 		}
+		// A protected image id must keep its data, but a sibling placement of the
+		// same id that this frame removes still owns pixels on a differential
+		// update (there is no 2J/3J): remove that placement by its exact id too.
+		for (const removed of removedPlacements) {
+			if (protectedIds.has(removed.id)) buffer += deleteKittyImagePlacement(removed.id, removed.placementId);
+			else ids.add(removed.id);
+		}
+		for (const id of protectedIds) ids.delete(id);
 
 		return buffer + this.deleteKittyImages(ids);
+	}
+
+	/**
+	 * The fullRender(true) counterpart of deleteChangedKittyImages (X077): a
+	 * full frame re-places every anchor, so an old `a=p` placement whose same
+	 * (imageId, placementId) is still in newLines — or that this frame's visible
+	 * overlay preempted — must be removed by placement only, never through the
+	 * data-free deleteKittyImage(). A full frame has no row alignment, so the
+	 * retained placement is looked up anywhere in newLines.
+	 */
+	private deleteFullRenderKittyImages(newLines: readonly string[]): string {
+		const ids = new Set<number>();
+		const protectedIds = new Set<number>();
+		const coveredIds = new Set<number>();
+		const removedPlacements: Array<{ id: number; placementId: number }> = [];
+		let buffer = "";
+		for (let i = 0; i < this.previousLines.length; i++) {
+			const previousLine = this.previousLines[i] ?? "";
+			for (const id of this.previousLineImageIds[i] ?? EMPTY_IMAGE_IDS) {
+				coveredIds.add(id);
+				const placementId = extractKittyPlacementId(previousLine);
+				const retained =
+					placementId !== undefined && newLines.some((line) => isSameKittyPlacement(line, id, placementId));
+				if (placementId !== undefined && (this.preemptedKittyImageIds.has(id) || retained)) {
+					buffer += deleteKittyImagePlacement(id, placementId);
+					protectedIds.add(id);
+					continue;
+				}
+				if (placementId !== undefined) {
+					removedPlacements.push({ id, placementId });
+					continue;
+				}
+				ids.add(id);
+			}
+		}
+		// resetRenderState() clears previousLines but intentionally keeps the
+		// image-id set the forced full redraw must still delete.
+		for (const id of this.previousKittyImageIds) {
+			if (!coveredIds.has(id)) ids.add(id);
+		}
+		// A protected image id keeps its data, but its removed sibling placement
+		// still needs its own exact placement delete.
+		for (const removed of removedPlacements) {
+			if (protectedIds.has(removed.id)) buffer += deleteKittyImagePlacement(removed.id, removed.placementId);
+			else ids.add(removed.id);
+		}
+		for (const id of protectedIds) ids.delete(id);
+		let placementDeletes = "";
+		const hardDeleteIds = new Set<number>();
+		for (const id of ids) {
+			// resetRenderState() cleared previousLines (so the exact old placement
+			// id is gone) or the old anchor had no positive p=, while this frame
+			// still re-places that image id with an a=p anchor or a visible overlay
+			// preempted it: remove its old placements by image id without freeing
+			// the payload.
+			if (this.preemptedKittyImageIds.has(id) || newLines.some((line) => isKittyPlacementOfImage(line, id))) {
+				placementDeletes += deleteKittyImagePlacement(id);
+			} else {
+				hardDeleteIds.add(id);
+			}
+		}
+		return buffer + placementDeletes + this.deleteKittyImages(hardDeleteIds);
 	}
 
 	/**
@@ -719,7 +803,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			const output = new BoundedTerminalWriter((data) => this.terminal.write(data));
 			output.append("\x1b[?2026h"); // Begin synchronized output
 			if (clear) {
-				output.append(this.deleteKittyImages(this.previousKittyImageIds));
+				output.append(this.deleteFullRenderKittyImages(newLines));
 				output.append("\x1b[2J\x1b[H\x1b[3J"); // Clear screen, home, then clear scrollback
 			}
 			for (let i = 0; i < newLines.length; i++) {

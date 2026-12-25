@@ -487,6 +487,104 @@ describe("SettingsList mouse parity (last-painted rows)", () => {
 		assert.deepStrictEqual(actions, ["submenu action"], "a fresh submenu press must activate");
 	});
 
+	it("forwards wheel and hover to a keyboard-opened submenu without a prior left press (X042)", () => {
+		const seen: string[] = [];
+		const submenu = {
+			render: () => ["submenu row"],
+			invalidate: () => {},
+			handleMouse: (event: import("../src/tui.ts").TuiMouseEvent) => {
+				seen.push(`${event.type}:${event.button}`);
+				if (event.type === "wheel") return { handled: true, render: true };
+				if (event.type === "move") return { handled: true };
+				return undefined;
+			},
+		};
+		const list = new SettingsList(
+			[{ id: "s", label: "S", currentValue: "on", values: ["on", "off"], submenu: () => submenu }],
+			10,
+			testTheme,
+			() => {},
+			() => {},
+		);
+		list.render(80);
+		list.handleInput("\r"); // keyboard opens the submenu
+		list.render(80);
+		const wheel = list.handleMouse({
+			type: "wheel",
+			button: "none",
+			x: 2,
+			y: 0,
+			screenX: 2,
+			screenY: 0,
+			width: 80,
+			height: 6,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			wheelDelta: 1,
+		});
+		assert.deepStrictEqual(
+			wheel,
+			{ handled: true, render: true },
+			"wheel must reach the fresh submenu without forcing focus",
+		);
+		const hover = list.handleMouse({
+			type: "move",
+			button: "none",
+			x: 2,
+			y: 0,
+			screenX: 2,
+			screenY: 0,
+			width: 80,
+			height: 6,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.deepStrictEqual(hover, { handled: true });
+		assert.deepStrictEqual(seen, ["wheel:none", "move:none"]);
+	});
+
+	it("forwards wheel to a submenu opened by a main-list click (X042)", () => {
+		const seen: string[] = [];
+		const submenu = {
+			render: () => ["submenu row"],
+			invalidate: () => {},
+			handleMouse: (event: import("../src/tui.ts").TuiMouseEvent) => {
+				seen.push(`${event.type}:${event.button}`);
+				if (event.type === "wheel") return { handled: true, render: true };
+				return undefined;
+			},
+		};
+		const list = new SettingsList(
+			[{ id: "s", label: "S", currentValue: "on", values: ["on", "off"], submenu: () => submenu }],
+			10,
+			testTheme,
+			() => {},
+			() => {},
+		);
+		list.render(80);
+		list.handleMouse(mouse("press", 0));
+		list.handleMouse(mouse("click", 0)); // click activation advances the submenu generation
+		list.render(80);
+		const wheel = list.handleMouse({
+			type: "wheel",
+			button: "none",
+			x: 2,
+			y: 0,
+			screenX: 2,
+			screenY: 0,
+			width: 80,
+			height: 6,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			wheelDelta: -1,
+		});
+		assert.deepStrictEqual(wheel, { handled: true, render: true });
+		assert.deepStrictEqual(seen, ["wheel:none"]);
+	});
+
 	it("keeps the mouse map in lockstep with the tail slice on a degenerate grant (Case D)", () => {
 		const rows = Array.from({ length: 6 }, (_, index) => ({
 			id: `setting-${index}`,

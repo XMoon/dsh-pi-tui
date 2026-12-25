@@ -486,16 +486,26 @@ export class SettingsList implements Component, Focusable {
 			// started on the main list (or a previous submenu) must not be
 			// forwarded to a submenu created AFTER the press — the
 			// submenuGeneration advances on every open/close/replacement,
-			// so a generation mismatch consumes the gesture. A FRESH left
-			// press on the open submenu records the current generation and
-			// forwards normally. (dsh-pi-tui divergence X042 mouse parity.)
+			// so a generation mismatch consumes the gesture. Only a gesture
+			// that continues a left press (drag/release/click) needs that
+			// pressed-generation ownership: wheel and hover have no press to
+			// bind and stay live in a freshly opened submenu. A FRESH left
+			// press on the open submenu records the current generation; a
+			// non-left press does not overwrite it. (dsh-pi-tui divergence
+			// X042 mouse parity.)
 			if (event.type === "press" && event.button === "left") {
 				this.mousePressedGeneration = this.submenuGeneration;
-			} else if (this.mousePressedGeneration !== this.submenuGeneration) {
+			} else if (
+				(event.type === "drag" || event.type === "release" || event.type === "click") &&
+				this.mousePressedGeneration !== this.submenuGeneration
+			) {
 				return undefined;
 			}
 			const result = this.submenuComponent.handleMouse?.(event);
-			return result ? { ...result, focus: true } : undefined;
+			if (!result) return undefined;
+			// Hover and wheel never claim focus merely by being forwarded.
+			if (event.type === "wheel" || event.type === "move") return result;
+			return { ...result, focus: true };
 		}
 
 		// The last PAINT was the submenu, but it has since closed (no repaint

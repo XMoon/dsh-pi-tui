@@ -3537,7 +3537,7 @@ filterQuery is the single source of truth for the rendered search box, getFilter
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/settings-list.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-25`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -3550,6 +3550,7 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 - row-budget forwarding for nested submenu lists
 - SettingsList mouse hit-testing uses the FINAL painted rows (a render-time mouseRows map built after the description shrink AND the tail slice), never a re-derived range from maxVisible — a click hits the row the user actually saw, resolved by item ID with pressed-identity click activation; the search Input is reachable only where the LAST paint put it (the tail slice may drop it off-screen — a click on the row that replaced it must not reach the hidden input); every left press replaces the gesture identity at handler entry (a delegated search press or an inert-row press clears the old latch — a later synthesized click on the same cell must not activate an item that repainted there)
 - a live-but-unpainted submenu (opened by a click whose repaint is still queued) is mouse-inert: the painted submenu instance is recorded at render, and handleMouse only forwards to the submenu when it is the PAINTED owner
+- the submenu mouse generation gate covers only left-press continuation gestures (drag/release/click): wheel and hover stay live immediately after opening a submenu (by keyboard or main-list click) without a prior left press, wheel/hover never force focus, and a non-left press does not overwrite the left-press generation
 
 #### Dependency map
 
@@ -3587,6 +3588,7 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 - packages/pi-tui/test/settings-list.test.ts: a main-list press cannot transfer into a newly-created submenu — the press-time submenu generation fences the release/click (a submenu opened by keyboard after the press never receives a fresh-looking activation)
 - packages/pi-tui/test/settings-list.test.ts: a fresh press+click on a live-but-unpainted submenu is rejected; after the submenu is painted, a fresh press+click activates
 - packages/pi-tui/test/settings-list.test.ts: after a submenu CLOSE without a repaint, a main-list click is rejected while the submenu is still painted (stale main hit map fenced); after the repaint the main row is clickable again, and a pre-close press is consumed so it cannot activate after the close repaint
+- packages/pi-tui/test/settings-list.test.ts: X042 — wheel and hover reach a keyboard-opened submenu without a prior left press and do not force focus; wheel reaches a submenu opened by a main-list click
 
 #### Upstream comparison
 
@@ -3619,7 +3621,7 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: The SelectList side moved to Host SearchablePicker; the record covers the SettingsList vendor seam. Re-verified for the v1.1.0 re-vendor (abe508e1, where upstream #10067 was adopted while focus forwarding stayed). The old theme submenu is retired. Fork SettingsList tests guard nested focus and row-budget behavior; host ModelPicker tests guard its own SearchablePicker focus path.
+- Notes: The SelectList side moved to Host SearchablePicker; the record covers the SettingsList vendor seam. Re-verified for the v1.1.0 re-vendor (abe508e1, where upstream #10067 was adopted while focus forwarding stayed). The old theme submenu is retired. Fork SettingsList tests guard nested focus and row-budget behavior; host ModelPicker tests guard its own SearchablePicker focus path. 2026-12-25 batch 09: narrowed the submenu pressed-generation gate to drag/release/click and stopped wheel/hover from forcing focus.
 
 ### X043 — Deferred viewport input listener registration
 
@@ -4257,7 +4259,7 @@ Two upstream Editor mouse-path bugs: (1) handleMouse forces targetIndex = lastGr
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/components/box.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-25`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -4271,6 +4273,7 @@ showOverlay accepts any Component as the overlay root, and the overlay focus sta
 - focusedChild is cleared on removeChild/clear/dispose so a detached child never keeps receiving keyboard input
 - Container and Box forward the focused child's wantsKeyRelease (the TUI filters Kitty key releases by the focused component's wantsKeyRelease, so a Container/Box focus owner without forwarding drops releases aimed at the child)
 - the focused child is live-child fenced: a direct `children` replacement invalidates the old forwarding target at the NEXT PAINT (render is the liveness observation point, not the next keyboard event) — keyboard input / focused / wantsKeyRelease never reach a detached child, re-mounting the old child later can never resurrect the stale identity, the detached child's focused flag is cleared (IME/hardware-cursor state does not survive a detach), and replacement never silently transfers focus to the new child (a fresh mouse press names the new focus owner)
+- switching the focused child by a mouse press that requests focus blurs the PREVIOUS focused child before installing the new one (Container and Box), so TuiBase's blur of the container root cannot leave the old child focused with a second CURSOR_MARKER
 
 #### Dependency map
 
@@ -4307,6 +4310,7 @@ showOverlay accepts any Component as the overlay root, and the overlay focus sta
 - packages/pi-tui/test/tui-alt-screen.test.ts: direct `children` replacement in a Container and in a Box drops the old focused child (no keyboard input to the detached child, no implicit focus transfer, a fresh press re-establishes the owner); a detached focused child's wantsKeyRelease does not leak
 - packages/pi-tui/test/tui-alt-screen.test.ts: A→B→A direct `children` replacement in a Container and in a Box does not resurrect the stale focus owner (keyboard input after re-mounting the old child reaches nothing; the detached child's focused flag is cleared; a fresh press re-establishes the owner)
 - packages/pi-tui/test/tui-alt-screen.test.ts: removeChild/clear/dispose in a Container and removeChild/clear in a Box clear the detached focused child's focused flag (a re-mounted Input must not keep the IME/hardware-cursor state)
+- packages/pi-tui/test/tui-alt-screen.test.ts: X051 — clicking a second Input in a multi-Input Container/Box clears the previous child's focused flag and leaves exactly one CURSOR_MARKER in the frame
 
 #### Upstream comparison
 
@@ -4335,7 +4339,7 @@ showOverlay accepts any Component as the overlay root, and the overlay focus sta
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Confirmed upstream Container and Box lack focus/input forwarding; the fork tracks the mouse-focused child and forwards to it only, excluding the TUI root (TuiBase extends Container).
+- Notes: Confirmed upstream Container and Box lack focus/input forwarding; the fork tracks the mouse-focused child and forwards to it only, excluding the TUI root (TuiBase extends Container). 2026-12-25 batch 09: closed the multi-child click-switch double-cursor state by clearing the previously focused child before installing the new one.
 
 ### X052 — SelectList last-painted mouse identity
 
@@ -5753,7 +5757,7 @@ The host's tmux virtual image backend creates ONE Kitty virtual placement anchor
 - Category: `LOCAL_UX`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-25`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -5771,6 +5775,7 @@ Upstream owns text selection only in the alternate screen's BACKGROUND viewport:
 - Every lifecycle clear drops the latch: clearTextSelection() (resetTextSelection, host content/screen replacement), stop/start, focus-out, the scrollbar press, a stale region on any gesture event, and the render-time liveness check after overlays are re-composited.
 - TuiAltScreen.resetTextSelection({ preserveClickHistory }) — the host repaint of an overlay's OWN content drops the range but keeps the multi-click window; without it the first click's own disclosure repaint would turn every double-click into two single clicks. The default (no options) still drops the click history exactly as upstream #9311 requires.
 - Host: src/tui-app.ts routes the ONE Delivered files modal's mount, fullscreen remount and resize rebind through deliveredFilesOverlayOptions(); the panel repaint path and closeDeliveredFiles() call the alt screen's resetTextSelection().
+- An unconsumed press/release inside an opted-in overlay's content rectangle is the modal's own selection gesture: it never calls the host's onCellPress/onCellClick background cell callbacks, and a same-cell single click clears the zero-width overlay selection latch/range through clearTextSelection().
 
 #### Dependency map
 
@@ -5811,6 +5816,7 @@ Upstream owns text selection only in the alternate screen's BACKGROUND viewport:
 - packages/pi-tui/test/overlay-options.test.ts: X068 — the option is optional, and it is inert on the regular main screen
 - test/tui/delivered-files-panel.vitest.ts: a Files body press is unconsumed while every button press stays owned by the panel
 - test/tui/deliverables.vitest.ts: the real application chain — the painted modal, a real SGR drag, the alternate screen's selection, the injected clipboard sink — copies the overlay's own text and never the transcript behind it
+- packages/pi-tui/test/tui-alt-screen.test.ts: X068 — an unconsumed same-cell click in an opted-in overlay does not reach onCellPress/onCellClick and clears overlaySelectionOrigin; after the overlay closes a background click still reaches them
 
 #### Upstream comparison
 
@@ -5839,7 +5845,7 @@ Upstream owns text selection only in the alternate screen's BACKGROUND viewport:
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Owner-authorized necessary fork support for Delivered files PR B (overlay text selection). Confirmed against the pinned v1.1.0 tree that no existing OverlayOptions field or public member can select overlay content, whereas the selection anchor/focus, highlight painter, word segmenter, painted-row reader and clipboard path all live inside TuiAltScreen.
+- Notes: Owner-authorized necessary fork support for Delivered files PR B (overlay text selection). Confirmed against the pinned v1.1.0 tree that no existing OverlayOptions field or public member can select overlay content, whereas the selection anchor/focus, highlight painter, word segmenter, painted-row reader and clipboard path all live inside TuiAltScreen. 2026-12-25 batch 09: added the modal pointer isolation guard for host cell callbacks and the zero-width overlay click latch.
 
 ### X069 — Tern PiTui terminal capability detection
 
@@ -6552,7 +6558,7 @@ Transcript search must map a semantic source range to the exact terminal cells a
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/terminal-image.ts`, `src/tui-main-screen.ts`
-- Last audited: `2026-11-13`
+- Last audited: `2026-12-25`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -6561,10 +6567,14 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 
 #### Changed surface
 
-- TuiBase.compositeOverlays() scans only the visible viewport of the frame it is about to composite and reads each Kitty anchor's FIRST APC header: `a=p` (managed placement) and `a=T` (vendored Image inline transmit-and-display) are candidates, while `U=1` virtual placements and every other action (upload, query, delete) are not.
+- TuiBase.compositeOverlays() scans the visible viewport of the frame it is about to composite plus a bounded window above it (a multi-row anchor scrolled above the viewport whose block still reaches a visible row yields to the overlay too), and reads each Kitty anchor's FIRST APC header: `a=p` (managed placement) and `a=T` (vendored Image inline transmit-and-display) are candidates, while `U=1` virtual placements and every other action (upload, query, delete) are not.
 - A candidate block whose row span intersects a visible overlay that renders at least one row is removed from THIS frame's projection by blanking its anchor line; the overlay then composites normally on that empty base, so the whole placement yields instead of only the touched row.
 - Nothing persistent is added: the input lines, components, overlay stack, renderedOverlayLayouts and image owners are untouched, each visible overlay is still rendered exactly once, and a frame without a visible overlay or without a candidate anchor emits the same bytes as before.
 - A preempted `a=p` placement is removed by PLACEMENT ONLY and by its OWN placement id (`a=d,d=i,i=<image>,p=<placement>`): its id is recorded per frame, the Screen reads the placement id of the line the previous frame really showed, and the image data stays resident. A sibling placement of the same image id is therefore never LEFT removed (when the frame rewrite range includes it, it is re-placed within the same frame), and an occurrence this Core does not own can be shown again after the overlay closes. The same rule also keeps an `a=p` block whose placement is unchanged and is re-written by this frame from freeing its data. An `a=p` anchor without a POSITIVE placement id is not preempted at all: the protocol treats an absent `p` and `p=0` identically as no explicit placement id, and the admission predicate accepts only the same positive 1..4294967295 ids the Screen's header parser accepts, and an `a=T` line keeps the existing hard delete because its payload is inline and is re-transmitted on restore.
+- TuiMainScreen.fullRender(true) uses the same `a=p` data-preserving deletion as deleteChangedKittyImages: a placement whose (imageId, placementId) is still in the new frame or is preempted is removed with deleteKittyImagePlacement (d=i), and only image ids with no protected placement receive deleteKittyImage (d=I); TuiBase.compositeOverlays also scans a bounded window above viewportStart so an anchor scrolled above the viewport whose multi-row block still reaches it is preempted (blanked and recorded), not re-emitted over the overlay
+- when previousLines was cleared by the forced-redraw reset or the old anchor had no positive placement id, an image id that newLines still re-places with an a=p anchor is removed with the image-wide placement-only deleteKittyImagePlacement(id) instead of deleteKittyImage(id)
+- a sibling placement of a protected image id that this frame removes is still deleted by its own exact deleteKittyImagePlacement(id, placementId) in both the differential deleteChangedKittyImages path and deleteFullRenderKittyImages (the data-free d=I stays suppressed; differential rendering never clears the screen, so the removed sibling's pixels must not remain)
+- in the forced-redraw reset branch an image id this frame's visible overlay preempted is also deleted as placement-only deleteKittyImagePlacement(id), not d=I, even though compositeOverlays blanked its anchor from newLines
 
 #### Dependency map
 
@@ -6613,6 +6623,10 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 - packages/pi-tui/test/tui-render.test.ts: X077 - one image id with two placements: covering one removes only the covered placement (addressed by placement id), never the image-wide form and never the data, and never leaves the sibling removed (it is re-placed within the same frame when the rewrite range includes it); an `a=p` anchor without a positive placement id (absent or `p=0`) keeps its pre-existing behaviour; a same-identity changed placement keeps its data, a removed placement keeps the hard delete.
 - test/tui/kitty-graphics-owner.vitest.ts: X077 - one foreign image id with two placements: covering p=1 emits only `a=d,d=i,i=<id>,p=1`, never the image-wide form or `d=I`, and both placements are present after close.
 - test/tui/kitty-graphics-owner.vitest.ts: X077 - NEGATIVE control through the real TuiMainScreen -> KittyTerminalFacade -> terminal chain: a foreign `p=0` placement covered on its anchor row is never preempted, emits no image command and never frees its data (no `d=I`, no delete at all, no global delete).
+- packages/pi-tui/test/tui-render.test.ts: X077 — a width-change fullRender(true) removes a re-placed a=p placement by placement id without freeing its data and re-emits the same placement; an anchor above viewportStart whose r= block reaches the viewport is preempted by a visible overlay and returns after close
+- packages/pi-tui/test/tui-render.test.ts: X077 — a forced requestRender(true) redraw after the previousLines reset and a width-change redraw of a p-less a=p anchor both keep the re-placed placement's data (placement-only delete, no d=I)
+- packages/pi-tui/test/tui-render.test.ts: X077 — same image id with p=1 retained and p=2 removed in the changed range deletes both placements by exact id (differential and full redraw) without d=I or payload loss
+- packages/pi-tui/test/tui-render.test.ts: X077 — showOverlay plus renderNow(true) in the same frame (previousLines reset kept the previous image ids) removes the preempted a=p placement by placement only and never issues d=I
 
 #### Upstream comparison
 
@@ -6641,7 +6655,7 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Source-verified against the pinned v1.5.0 tree: the pinned compositeTuiLine() has no native-placement/overlay contract and the main screen never suppresses a covered Kitty placement. Evidence level is fork presentation plus Client-local composition; the real GUI verification belongs to the PR record, not this ledger.
+- Notes: Source-verified against the pinned v1.5.0 tree: the pinned compositeTuiLine() has no native-placement/overlay contract and the main screen never suppresses a covered Kitty placement. Evidence level is fork presentation plus Client-local composition; the real GUI verification belongs to the PR record, not this ledger. 2026-12-25 batch 09: aligned the fullRender(true) Kitty cleanup with the X077 placement-only contract and extended the overlay preemption scan above the viewport. The full-render cleanup also protects an uncovered image id that the new frame still re-places via a=p (forced-redraw reset / p-less anchor). Closed the final external review: protected sibling placements get an exact placement delete, and the forced-redraw reset branch checks preemptedKittyImageIds before d=I.
 
 ### X078 — Changes above the viewport never clear the screen or scrollback
 
@@ -6909,7 +6923,7 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 - Category: `LOCAL_UX`
 - Risk: `HIGH`
 - Files: `src/selection-row-metadata.ts`, `src/utils.ts`, `src/components/text.ts`, `src/components/markdown.ts`, `src/components/scroll-view.ts`, `src/tui.ts`, `src/tui-alt-screen.ts`, `src/index.ts`
-- Last audited: `2026-12-02`
+- Last audited: `2026-12-25`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -6924,6 +6938,7 @@ A fullscreen transcript drag must copy the logical displayed text: layout paddin
 - ScrollViewOptions.selectionCopy='logical' is the single opt-in; only the host fullscreen transcript view sets it.
 - TuiAltScreen keeps its existing selection range/highlight/clipboard owner, captures the committed opt-in document at press time, validates the selected occurrence (including a zero-width press and OSC 8 destination), resolves the document row from the committed layout, and extracts with a neighboring-fragment boundary reducer.
 - X024/X074 remain the fallback for non-opt-in and unmarked/legacy/image rows; X068 overlay extraction is untouched.
+- wrapSingleLine's first copyable-row join never lets a dropped overwide whitespace token swallow the logical boundary: an ANSI-wrapped deep indent keeps the hard newline plus omitted indentation on a continuation line, the hard first-line boundary stays undefined, and a first copyable row after an excluded prefix still consumes the copyable gap after it (also fixes the Text renderedRecords initialJoin path).
 
 #### Dependency map
 
@@ -6966,6 +6981,8 @@ A fullscreen transcript drag must copy the logical displayed text: layout paddin
 - test/tui/fullscreen-transcript-selection.vitest.ts: real TuiApp logical copy across Markdown/user/tool/read/search/local-shell/diff/PTC/Context/Workflow/Thinking/visual/pending/presets/resize (including Context carry, labeled summary, SVG text fallback and visible diff truncation)
 - test/extension/long-user-disclosure.vitest.ts: folded/expanded long-user logical payload and press-time painted-frame fence
 - test/tui/diff.vitest.ts: anchored diff gutter measured from the actual producer prefix
+- packages/pi-tui/test/wrap-ansi.test.ts: X081 — a dropped overwide ANSI/plain leading whitespace run keeps the logical newline and omitted indentation; the hard first line stays undefined; a first copyable row after an excluded prefix keeps its copyable gap
+- packages/pi-tui/test/tui-alt-screen.test.ts: X081 — logical copy keeps the hard newline for an ANSI-styled deep indent and between independently rendered Text records; a first-line overwide ANSI indent never leaks as a join
 
 #### Upstream comparison
 
@@ -6999,4 +7016,4 @@ A fullscreen transcript drag must copy the logical displayed text: layout paddin
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Implemented against pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5. Emitted wrap/render strings and existing caches are unchanged; new behavior is opt-in at one host ScrollView and covered at both fork and real product levels.
+- Notes: Implemented against pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5. Emitted wrap/render strings and existing caches are unchanged; new behavior is opt-in at one host ScrollView and covered at both fork and real product levels. 2026-12-25 batch 09: fixed takeJoin() dropping capture.firstRowJoin when a dropped overwide ANSI-wrapped indent populated pendingJoin before the first copyable row.
