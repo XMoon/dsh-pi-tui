@@ -239,7 +239,7 @@ function startHarness(options: {
     folder: answerFolder('successoronly replacement child answer'),
     stats: new StatsFolder(),
     window: new TranscriptWindowController({ windowTurns: 20, stepTurns: 10 }),
-    previews: new Map(),
+    previews: new Map<string, never>(),
   }
   const mainStats = new StatsFolder()
   const childStats = new StatsFolder()
@@ -251,7 +251,7 @@ function startHarness(options: {
     folder: childFolder,
     stats: childStats,
     window: childWindow,
-    previews: new Map(),
+    previews: new Map<string, never>(),
   }
   const children = new Map<string, ChildModel>([
     [child.id, child],

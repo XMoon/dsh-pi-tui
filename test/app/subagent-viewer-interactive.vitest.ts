@@ -11,7 +11,13 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
-import { isEmptyAcceleratedViewerSubmit, TuiApp, type OwnedRunner, type SubagentViewerTarget } from '../../src/tui-app.ts'
+import {
+  isEmptyAcceleratedViewerSubmit,
+  TuiApp,
+  type OwnedRunner,
+  type SubagentViewerTarget,
+  type TuiAppEventsBase,
+} from '../../src/tui-app.ts'
 import { viewerActionCapability } from '../../src/app/surface/viewer-policy.ts'
 import type { TuiAction } from '../../src/extension/public-types.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
@@ -76,7 +82,7 @@ async function startApp(
   } = {},
 ): Promise<{ vt: VirtualTerminal; app: TuiApp }> {
   const vt = new VirtualTerminal(80, 24)
-  const app = new TuiApp(vt, {
+  const baseEvents: TuiAppEventsBase = {
     // The accelerated chord is a submission REQUEST (the runner resolves its
     // delivery mode): the harness splits it out for the chord assertions.
     onSubmit: (text, request) => {
@@ -87,11 +93,11 @@ async function startApp(
     onSingleEscape: events.onSingleEscape,
     onSteer: events.onSteer,
     onSubagentSubmit: events.onSubagentSubmit,
-    ...(events.openExternalEditor === undefined ? {} : {
-      openExternalEditor: events.openExternalEditor,
-      runOwned: owned,
-    }),
-  }, events.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: events.onFooterModelOpen })
+  }
+  const app = new TuiApp(vt, events.openExternalEditor === undefined
+    ? baseEvents
+    : { ...baseEvents, openExternalEditor: events.openExternalEditor, runOwned: owned },
+  events.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: events.onFooterModelOpen })
   app.start()
   startedApps.add(app)
   await vt.waitForRender()
