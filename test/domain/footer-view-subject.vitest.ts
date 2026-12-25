@@ -10,12 +10,14 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { FooterComposer } from '../../src/tui/footer/composer.ts'
 import { createBuiltinFooterRegistry } from '../../src/tui/footer/builtin-items.ts'
 import { DEFAULT_FOOTER_LAYOUT, VIEWER_DEFAULT_FOOTER_LAYOUT, VIEWER_COMPACT_FOOTER_LAYOUT } from '../../src/domain/footer/presets.ts'
 import { StatusStore } from '../../src/domain/status/store.ts'
 import { emptyStatusSnapshot, type StatusSnapshot } from '../../src/domain/status/types.ts'
 import { TuiApp } from '../../src/tui-app.ts'
+import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { enterChildDisplaySubject, exitChildDisplaySubject } from '../support/display-subject.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -565,4 +567,188 @@ test('a positive main schedule count stays out of child snapshots and returns wi
     'the same main-subject commit restores the scheduled count')
   assert.equal(store.snapshot().activity.scheduledTaskCount, 3)
   unsubscribe()
+})
+
+test('the viewer default layout restores display-preset and stays inside the 44-column floor', () => {
+  assert.deepEqual(VIEWER_DEFAULT_FOOTER_LAYOUT.rows[0]!.right.map(ref => ref.id), ['display-preset'])
+  assert.deepEqual(VIEWER_COMPACT_FOOTER_LAYOUT.rows[0]!.right, [])
+  assert.deepEqual(DEFAULT_FOOTER_LAYOUT.rows[0]!.right.map(ref => ref.id), ['plan-state', 'display-preset'])
+  const snap = parentSnapshot()
+  enterViewer(snap, 'one-shot', 'inactive')
+  for (const preset of ['full', 'focus', 'compact'] as const) {
+    ;(snap as DeepMutable<StatusSnapshot>).interaction.displayPreset = preset
+    const wide = composer.render({ snapshot: snap, layout: VIEWER_DEFAULT_FOOTER_LAYOUT, width: 100, context: CONTEXT })
+    assert.ok(wide.split('\n')[0]!.includes(preset), `the viewer default shows the active display preset ${preset}:\n${wide}`)
+    const narrow = composer.render({ snapshot: snap, layout: VIEWER_DEFAULT_FOOTER_LAYOUT, width: 44, context: CONTEXT })
+    for (const line of narrow.split('\n')) {
+      assert.ok(visibleWidth(line) <= 44, `the viewer default must fit 44 columns:\n${line}`)
+    }
+  }
+})
+
+test('a subagent custom layout renders its own reasoning, access and run facts without the main-only items', () => {
+  const snap = parentSnapshot()
+  enterViewer(snap, 'continuable', 'running')
+  const mutable = snap as DeepMutable<StatusSnapshot>
+  mutable.access.sandbox = { mode: 'workspace-write' }
+  mutable.access.approval = { policy: 'ask' }
+  mutable.activity.phase = 'working'
+  mutable.activity.queuedCount = 1
+  mutable.activity.taskCount = 9
+  mutable.activity.childAgentCount = 9
+  mutable.activity.scheduledTaskCount = 4
+  mutable.activity.questionAttentionCount = 4
+  mutable.activity.failedTaskCount = 4
+  mutable.collaboration.plan.effective = true
+  const text = composer.render({
+    snapshot: snap,
+    layout: {
+      schemaVersion: 1,
+      rows: [{
+        left: [
+          { id: 'reasoning' },
+          { id: 'sandbox-mode' },
+          { id: 'approval-policy' },
+          { id: 'run-state' },
+          { id: 'queue' },
+          { id: 'plan-state' },
+          { id: 'tasks' },
+          { id: 'agents' },
+          { id: 'ext:*' },
+        ],
+        right: [],
+      }],
+    },
+    width: 220,
+    context: CONTEXT,
+  })
+  const plain = stripTerminalSequences(text)
+  assert.ok(plain.includes('@high'), `the child reasoning effort renders:\n${plain}`)
+  assert.ok(plain.includes('workspace-write'), `the child sandbox mode renders:\n${plain}`)
+  assert.ok(/(^|\s)ask(\s|$)/.test(plain), `the child approval policy renders:\n${plain}`)
+  assert.ok(plain.includes('working'), `the child run phase renders:\n${plain}`)
+  assert.ok(plain.includes('1 queued'), `the child queue count renders:\n${plain}`)
+  assert.ok(!plain.includes('[plan]'), `the main-only plan state stays hidden:\n${plain}`)
+  assert.ok(!plain.includes('[EXT]'), `the main-only extension bridge stays hidden:\n${plain}`)
+  assert.ok(!plain.includes('tracked jobs'), `the main task badge stays hidden:\n${plain}`)
+  assert.ok(!plain.includes('agents'), `the main child-agent badge stays hidden:\n${plain}`)
+  assert.ok(!plain.includes('parent'), `the parent model must not leak:\n${plain}`)
+  assert.ok(!plain.includes('[yolo]'), `the parent permission must not leak:\n${plain}`)
+})
+
+test('the default viewer footer paints display-preset and follows the active display preset', async () => {
+  const vt = new VirtualTerminal(120, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  startedApps.add(app)
+  app.start()
+  enterChildDisplaySubject(app, {
+    id: 'child-1', label: 'research', mode: 'one-shot', activity: 'inactive',
+    cwd: '/child-ws', turns: 1, steps: 1, model: { provider: 'deepseek', model: 'child-model' },
+  })
+  await vt.waitForRender()
+  const footerRow = (): string => vt.getViewport()
+    .map(row => stripTerminalSequences(row).trimEnd())
+    .filter(row => row.includes('child-ws') && row.includes('deepseek/child-model'))
+    .at(-1) ?? ''
+  assert.ok(footerRow().endsWith('full'), `the viewer footer must paint display-preset:\n${footerRow()}`)
+  assert.equal(app.setDisplayPreset('compact').kind, 'applied')
+  await vt.waitForRender()
+  assert.ok(footerRow().endsWith('compact'), `the viewer footer must follow the display preset:\n${footerRow()}`)
+  assert.equal(app.setDisplayPreset('full').kind, 'applied')
+  await vt.waitForRender()
+  assert.ok(footerRow().endsWith('full'))
+  app.stop()
+})
+
+test('a subagent display subject derives its own activity and never leaks main working, compaction or task counts', async () => {
+  const store = new StatusStore(emptyStatusSnapshot())
+  const vt = new VirtualTerminal(120, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, { statusStore: store })
+  startedApps.add(app)
+  app.start()
+  app.setWorking(true)
+  app.setBusy(true)
+  app.setCompactionPhase('summarizing')
+  app.setTaskSummary({ runningAgents: 3, totalAgents: 4, runningJobs: 4, totalJobs: 5, failedAttention: 2, failedTotal: 3 })
+  app.setScheduledTaskCount(2)
+  app.setQuestionAttention(1)
+  app.setTodoSummary([{ content: 'PARENT-TODO', status: 'in_progress' }])
+  assert.equal(store.snapshot().activity.phase, 'compacting', 'precondition: the main subject shows its own compaction')
+
+  const child = {
+    id: 'child-1', label: 'research', mode: 'continuable' as const,
+    cwd: '/child-ws', turns: 1, steps: 1,
+    todos: [{ content: 'CHILD-TODO', status: 'in_progress' as const }],
+  }
+  enterChildDisplaySubject(app, { ...child, activity: 'inactive' })
+  await vt.waitForRender()
+  let activity = store.snapshot().activity
+  assert.equal(store.snapshot().view.subject.kind, 'subagent')
+  assert.equal(activity.phase, 'idle')
+  assert.equal(activity.busy, false)
+  assert.equal(activity.taskCount, 0)
+  assert.equal(activity.childAgentCount, 0)
+  assert.equal(activity.queuedCount, 0)
+  assert.equal(activity.scheduledTaskCount, undefined)
+  assert.equal(activity.taskTotalCount, undefined)
+  assert.equal(activity.childAgentTotalCount, undefined)
+  assert.equal(activity.failedTaskCount, undefined)
+  assert.equal(activity.questionAttentionCount, undefined)
+  assert.equal(activity.todoCount, 1)
+  assert.ok(!vt.getViewport().join('\n').includes('Compacting'), 'the main compaction row must not leak into the idle child viewer')
+
+  enterChildDisplaySubject(app, { ...child, activity: 'running' })
+  await vt.waitForRender()
+  activity = store.snapshot().activity
+  assert.equal(activity.phase, 'working')
+  assert.equal(activity.busy, true)
+  assert.equal(activity.taskCount, 0, 'a running child never adopts the main task counts')
+
+  exitChildDisplaySubject(app, { model: 'p/m', cwd: '/parent-ws', turns: 2, steps: 3 })
+  await vt.waitForRender()
+  activity = store.snapshot().activity
+  assert.equal(activity.phase, 'compacting', 'the main activity returns with its own compaction fact')
+  assert.equal(activity.busy, true)
+  assert.equal(activity.taskCount, 4)
+  assert.equal(activity.childAgentCount, 3)
+  assert.equal(activity.scheduledTaskCount, 2)
+  assert.equal(activity.questionAttentionCount, 1)
+  app.stop()
+})
+
+test('a continuable subagent shows the leader which-key hint while a read-only subagent shows none', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  startedApps.add(app)
+  app.start()
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
+    leader: 'ctrl+x',
+    bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
+  }))
+  await vt.waitForRender()
+  enterChildDisplaySubject(app, {
+    id: 'child-1', label: 'research', mode: 'continuable', activity: 'running',
+    cwd: '/child-ws', turns: 1, steps: 1,
+  })
+  await vt.waitForRender()
+  vt.sendInput('\x18')
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('Leader: waiting for key'),
+    'a continuable viewer shows its pending leader hint')
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, true)
+
+  exitChildDisplaySubject(app, { model: 'p/m', cwd: '/parent-ws', turns: 1, steps: 1 })
+  await vt.waitForRender()
+  enterChildDisplaySubject(app, {
+    id: 'child-2', label: 'readonly', mode: 'one-shot', activity: 'inactive',
+    cwd: '/child-ws', turns: 1, steps: 1,
+  })
+  await vt.waitForRender()
+  vt.sendInput('\x18')
+  await vt.waitForRender()
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, false,
+    'the read-only viewer consumes the leader prefix')
+  assert.ok(!vt.getViewport().join('\n').includes('Leader: waiting for key'),
+    'a read-only viewer never shows the leader hint')
+  app.stop()
 })

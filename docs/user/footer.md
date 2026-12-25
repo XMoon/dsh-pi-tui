@@ -277,6 +277,7 @@ row 1 left   view-scope(inert) · permission-preset · plan-state · model · ta
 
 CHILD viewer default
 row 1 left   permission-preset · model · agent-preset · cwd · git-branch
+row 1 right  display-preset
 row 2 left   token-usage:pi · cache-hit:pi · performance:latency · performance:speed-both · turns-steps
 row 2 right  context:full
 
