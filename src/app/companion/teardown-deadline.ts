@@ -31,7 +31,8 @@ export function isCompanionTeardownTimeout(error: unknown): boolean {
  * cancellation/AbortError, one of the armed abort reasons itself, or a wrapper
  * whose cause chain (including AggregateError members) reaches one of those.
  * An independent failure that happens to land after the abort is never a
- * cancellation.
+ * cancellation, and a cleanup failure attached to an abort error stays a
+ * failure.
  */
 export function isCompanionAbortCascade(error: unknown, signals: readonly AbortSignal[]): boolean {
   const reasons = new Set<unknown>()
@@ -40,21 +41,27 @@ export function isCompanionAbortCascade(error: unknown, signals: readonly AbortS
   }
   const seen = new Set<unknown>()
   const pending: unknown[] = [error]
+  let aborted = false
   while (pending.length > 0 && seen.size < 32) {
     const current = pending.pop()
     if (current === undefined || seen.has(current)) continue
     seen.add(current)
-    if (reasons.has(current) || isCancellation(current)) return true
+    if (reasons.has(current) || isCancellation(current)) aborted = true
     if (typeof current !== 'object' || current === null) continue
     try {
-      const record = current as { readonly cause?: unknown; readonly errors?: unknown }
+      const record = current as {
+        readonly cause?: unknown
+        readonly errors?: unknown
+        readonly cleanupFailed?: unknown
+      }
+      if (record.cleanupFailed === true) return false
       if (record.cause !== undefined) pending.push(record.cause)
       if (Array.isArray(record.errors)) pending.push(...record.errors)
     } catch {
       // A hostile thrown value cannot defeat cancellation classification.
     }
   }
-  return false
+  return aborted
 }
 
 export async function disposeStepsWithinDeadline(

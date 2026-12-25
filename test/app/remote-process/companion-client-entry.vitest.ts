@@ -720,6 +720,39 @@ test('a real transport startup failure after host abort is rejected instead of e
   assert.equal(stdin.listenerCount(), 0)
 })
 
+test('an aborted startup still rejects a cleanup failure attached to the abort error', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let waiting!: () => void
+  const transportWaiting = new Promise<void>(resolve => { waiting = resolve })
+  mocked.startTransport = async (_context, options) => {
+    calls.push('transport.start')
+    waiting()
+    await new Promise<void>(resolve => {
+      options.signal?.addEventListener('abort', () => resolve(), { once: true })
+    })
+    throw Object.assign(new Error('local transport: startup unwind cleanup failed'), {
+      name: 'AbortError',
+      cleanupFailed: true,
+    })
+  }
+  const options = baseSessionOptions(f, {
+    kind: 'terminal',
+    sessionId: 'session-1',
+    terminalId: 'terminal-1',
+  }, calls, stdin, async () => {
+    throw new Error('bootstrap must not load after the abort')
+  })
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  const pending = runCompanionClientSession(options)
+  await transportWaiting
+  stdin.emit('end')
+  await assert.rejects(pending, /startup unwind cleanup failed/u)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
 test('a runner failure after host abort is not reclassified as a clean cancellation', async (t) => {
   const f = fixture(t)
   const calls: string[] = []
