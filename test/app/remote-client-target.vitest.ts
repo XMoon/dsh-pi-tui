@@ -55,6 +55,17 @@ test('the remote launch envelope is strict and carries no credential fields', ()
   ]) {
     assert.throws(() => decodeRemoteLaunchEnvelope(raw))
   }
+  assert.throws(
+    () => decodeRemoteLaunchEnvelope(JSON.stringify({
+      version: 1,
+      baseUrl: 'https://proxy.example/ui/',
+      sessionLaunch: { kind: 'unknown' },
+    })),
+    (error: unknown) => error instanceof Error
+      && error.message.startsWith('remote client entry:')
+      && !error.message.includes('local client entry:'),
+    'invalid remote sessionLaunch errors keep the remote entry classification',
+  )
 })
 
 test('the remote Host platform decides the shell literal dialect, never the Client OS', () => {

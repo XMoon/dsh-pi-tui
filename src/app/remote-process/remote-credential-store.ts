@@ -646,6 +646,9 @@ export class RemoteCredentialStore {
     }
     const fields = validateRecordFields(request.fields as unknown as Record<string, unknown>, 'remote credential store')
     const { dshHome, directory, file } = await this.resolve()
+    if (lstatStoreDirectory(directory, this.dshAnchor) === 'missing') {
+      if (request.expected.kind === 'revision') return { saved: false, reason: 'removed' } as const
+    }
     ensureStoreDirectory(dshHome, directory, this.dshAnchor)
     return await this.withLock(async () => {
       const text = readStoreTextIfPresent(file, this.dshAnchor)

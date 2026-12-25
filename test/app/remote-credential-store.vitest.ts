@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -143,6 +144,26 @@ test('an old renewal cannot resurrect an entry removed by logout', async t => {
   assert.equal(await store.read(URL_A), undefined)
   const after = await store.readAll()
   assert.equal(after.size, 0)
+})
+
+test('a deleted residual cache directory is not recreated by an old conditional renewal', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('remote-cred-deleted-dir-')
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  const saved = await store.commit({ baseUrl: URL_A, expected: { kind: 'absent' }, fields: fields('dsh-login=old') })
+  assert.equal(saved.saved, true)
+  const revision = saved.saved ? saved.entry.revision : ''
+  const directory = join(home, REMOTE_CREDENTIALS_DIRECTORY)
+  rmSync(directory, { recursive: true, force: true })
+  const renewal = await store.commit({
+    baseUrl: URL_A,
+    expected: { kind: 'revision', revision },
+    fields: fields('dsh-login=renewed'),
+  })
+  assert.deepEqual(renewal, { saved: false, reason: 'removed' })
+  assert.equal(existsSync(directory), false, 'the deleted private directory is not recreated')
+  assert.equal(existsSync(`${remoteCredentialStorePath(home)}.lock`), false)
+  assert.equal(await store.read(URL_A), undefined)
 })
 
 test('an existing DSH home mode is never chmod-ed while the private subdirectory is 0700', async t => {

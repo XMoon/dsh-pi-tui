@@ -37,7 +37,7 @@ import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { canonicalFullSessionId } from '../../domain/session/browser.ts'
-import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
+import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, diagFromEnv, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
@@ -133,7 +133,7 @@ export {
 import { runDetached } from '../../runtime/process/tasks.ts'
 import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
-import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
+import type { ClientReloadProcessRefusal, ClientReloadRequestResult, RunnerStartupSettlement } from '../application-runtime.ts'
 import {
   decodeCompanionLaunchPayload,
   filterCompanionNodeExecArgv,
@@ -3888,7 +3888,12 @@ export function decodeRemoteLaunchEnvelope(raw: string): RemoteLaunchPayload {
     if (parsed.relogin) payload.relogin = true
   }
   if ('sessionLaunch' in parsed) {
-    const launch = decodeLaunchIntent(parsed.sessionLaunch)
+    let launch: CliSessionLaunchIntent
+    try {
+      launch = decodeLaunchIntent(parsed.sessionLaunch)
+    } catch {
+      throw new Error('remote client entry: the remote launch envelope sessionLaunch is invalid')
+    }
     if (launch.kind === 'continue') {
       throw new Error('remote client entry: remote mode has no local workspace mapping for --continue')
     }
@@ -3916,14 +3921,44 @@ export interface RemoteLocalClientEntryDeps {
     OfficialClientHostModules,
     'Context' | 'PluginPackages' | 'Loader' | 'loadProfile' | 'createRuntimeResolution' | 'resolveDshHome' | 'resolveProfileDir'
   >
-  readonly packageRoot?: string
   readonly dshHome?: string
   readonly stdin?: HiddenTtyInput
   readonly stderr?: { write(text: string): unknown }
   readonly fetch?: typeof fetch
   readonly store?: import('./remote-credential-store.ts').RemoteCredentialStore
   readonly diag?: import('../../runtime/process/diagnostics.ts').Diag
+  /** Test-only module seams for the process composition boundaries. */
+  readonly modules?: RemoteLocalClientEntryModuleOverrides
 }
+
+/** Injectable process-composition modules for deterministic entry tests. */
+export interface RemoteLocalClientEntryModuleOverrides {
+  readonly authenticateRemoteClient?: typeof import('./remote-auth.ts').authenticateRemoteClient
+  readonly installLocalTransport?: typeof import('./local-transport.ts').installLocalTransport
+  readonly awaitLocalTransportReady?: typeof import('./local-transport.ts').awaitLocalTransportReady
+  readonly mountSurfaceClientDomainPrerequisites?: typeof import('./client-bootstrap.ts').mountSurfaceClientDomainPrerequisites
+  readonly startLocalClient?: typeof import('./client-bootstrap.ts').startLocalClient
+  readonly createRemoteLeaseOwner?: typeof import('../remote/remote-lease-owner.ts').createRemoteLeaseOwner
+}
+
+/** The remote surface runner settlement: no local-only implicit capability. */
+export function remoteRunnerStartupSettlement(input: {
+  readonly surfaceReady: () => void
+  readonly surfaceFailed: (error: unknown) => void
+  readonly presencePeerScope: object
+}): RunnerStartupSettlement {
+  return {
+    surfaceReady: input.surfaceReady,
+    surfaceFailed: input.surfaceFailed,
+    presencePeerScope: input.presencePeerScope,
+  }
+}
+
+/** A remote Client cwd is never a verified Host workspace proof. */
+export const REMOTE_CLIENT_LAUNCH_WORKSPACE: LaunchWorkspaceVerdict = Object.freeze({
+  kind: 'unverified',
+  reason: 'Remote TUI client cwd is not on the Host machine',
+})
 
 function sanitizeRemoteEntryText(text: string): string {
   return text
@@ -3968,7 +4003,10 @@ export async function runRemoteLocalClientEntry(
   options: RemoteLocalClientEntryOptions,
   deps: RemoteLocalClientEntryDeps = {},
 ): Promise<number> {
-  const diag = deps.diag ?? createDiag({ filePath: undefined, stderrLevel: 'off' })
+  const env = deps.env ?? process.env
+  const ownsDiag = deps.diag === undefined
+  const releaseDiagnosticScope = acquireDiagnosticScope('client', env)
+  const diag = deps.diag ?? diagFromEnv(env, 'client')
   const stderr = deps.stderr ?? process.stderr
   const startupAbort = new AbortController()
   let stopping: Promise<number> | undefined
@@ -4104,22 +4142,25 @@ export async function runRemoteLocalClientEntry(
   let transportModule: typeof import('./local-transport.ts') | undefined
   const onTransportFatal = (error: unknown): void => {
     terminalError ??= error
-    if (!compositionDone || stopping !== undefined) return
+    if (stopping !== undefined) return
+    if (!compositionDone) {
+      // A current 401/403 or identity fatal during Domain completion must abort
+      // the pending readiness wait instead of stranding startup.
+      startupAbort.abort(terminalError)
+      return
+    }
     runDetached('remote client: terminal transport failure', () => stop(1, terminalError), { diag })
   }
 
   const start = async (): Promise<void> => {
     const hostModules = deps.hostModules ?? await loadOfficialClientHost(options.dshAnchor)
-    const invokedEntry = process.argv[1]
-    const packageRoot = deps.packageRoot ?? installedPackageRootFromEntry(
-      invokedEntry === undefined ? import.meta.url : pathToFileURL(invokedEntry).href,
-    )
     const dshHome = deps.dshHome ?? hostModules.resolveDshHome()
     const profileDir = hostModules.resolveProfileDir(options.profile, dshHome)
     const installedDshVersion = readInstalledDshVersion(options.dshAnchor)
-    const authModule = await import('./remote-auth.ts')
+    const authenticateRemoteClient = deps.modules?.authenticateRemoteClient
+      ?? (await import('./remote-auth.ts')).authenticateRemoteClient
     transportModule = await import('./local-transport.ts')
-    const auth = await authModule.authenticateRemoteClient({
+    const auth = await authenticateRemoteClient({
       dshAnchor: options.dshAnchor,
       dshVersion: installedDshVersion,
       dshHome,
@@ -4159,7 +4200,8 @@ export async function runRemoteLocalClientEntry(
     startupAbort.signal.throwIfAborted()
     if (!startupGate.pending) throw new Error('remote client entry: the interaction startup gate failed before the transport install')
     const transportApi = transportModule
-    installedTransport = await transportApi.installLocalTransport(clientContext, {
+    const installLocalTransport = deps.modules?.installLocalTransport ?? transportApi.installLocalTransport
+    installedTransport = await installLocalTransport(clientContext, {
       mode: 'remote',
       baseUrl: options.baseUrl,
       cookieSource: auth.cookieSource,
@@ -4172,7 +4214,9 @@ export async function runRemoteLocalClientEntry(
     transport = installedTransport
     startupAbort.signal.throwIfAborted()
     const bootstrap = await import('./client-bootstrap.ts')
-    domainPrerequisites = await bootstrap.mountSurfaceClientDomainPrerequisites(clientContext, {
+    const mountDomainPrerequisites = deps.modules?.mountSurfaceClientDomainPrerequisites
+      ?? bootstrap.mountSurfaceClientDomainPrerequisites
+    domainPrerequisites = await mountDomainPrerequisites(clientContext, {
       dshAnchor: options.dshAnchor,
       profileDir,
     })
@@ -4189,7 +4233,8 @@ export async function runRemoteLocalClientEntry(
     const agentResolver = typert?.contexts.getClient('agent')
     assertInteractionStartupReady(startupGate, agentResolver)
     startupGate.release()
-    transport = await transportApi.awaitLocalTransportReady(installedTransport, { signal: startupAbort.signal })
+    const awaitLocalTransportReady = deps.modules?.awaitLocalTransportReady ?? transportApi.awaitLocalTransportReady
+    transport = await awaitLocalTransportReady(installedTransport, { signal: startupAbort.signal })
     startupAbort.signal.throwIfAborted()
     if (terminalError !== undefined) throw terminalError
     mountedDomains = await domainPrerequisites.complete({ signal: startupAbort.signal })
@@ -4203,7 +4248,8 @@ export async function runRemoteLocalClientEntry(
     if (remoteClientNamespace === undefined) {
       throw new Error('remote client entry: the Host does not provide the required piTuiRemoteClient namespace')
     }
-    leaseOwner = createRemoteLeaseOwner({
+    const makeRemoteLeaseOwner = deps.modules?.createRemoteLeaseOwner ?? createRemoteLeaseOwner
+    leaseOwner = makeRemoteLeaseOwner({
       capability: remoteClientNamespace,
       generation: transport.connection.generation,
       diag,
@@ -4222,7 +4268,11 @@ export async function runRemoteLocalClientEntry(
       generation: transport.connection.generation,
       onAuthFailure: error => {
         terminalError ??= error
-        if (!compositionDone || stopping !== undefined) return
+        if (stopping !== undefined) return
+        if (!compositionDone) {
+          startupAbort.abort(terminalError)
+          return
+        }
         runDetached('remote client: renewal authentication failure', () => stop(1, error), { diag })
       },
       diag,
@@ -4236,18 +4286,14 @@ export async function runRemoteLocalClientEntry(
       })
       activeBridge = bridge
       const { applyRunnerWithRuntime } = await loadBootstrapModule()
-      const launchWorkspace: LaunchWorkspaceVerdict = {
-        kind: 'unverified',
-        reason: 'Remote TUI client cwd is not on the Host machine',
-      }
       let runnerFiber: Fiber | undefined
       try {
         runnerFiber = clientContextForRunner.plugin(pluginContext => {
-          applyRunnerWithRuntime(pluginContext, input.config, input.override, {
+          applyRunnerWithRuntime(pluginContext, input.config, input.override, remoteRunnerStartupSettlement({
             surfaceReady: () => bridge.markMounted(),
             surfaceFailed: error => bridge.fail(error),
             presencePeerScope: clientContextForRunner,
-          }, launchWorkspace)
+          }), REMOTE_CLIENT_LAUNCH_WORKSPACE)
         })
         await runnerFiber
       } catch (error) {
@@ -4298,7 +4344,8 @@ export async function runRemoteLocalClientEntry(
             },
           }),
     }
-    const started = await bootstrap.startLocalClient(clientContextForRunner, startupFacts, undefined, composition)
+    const startLocalClientSurface = deps.modules?.startLocalClient ?? bootstrap.startLocalClient
+    const started = await startLocalClientSurface(clientContextForRunner, startupFacts, undefined, composition)
     handle = started
     startupAbort.signal.throwIfAborted()
   }
@@ -4309,7 +4356,8 @@ export async function runRemoteLocalClientEntry(
       await startupPromise
     } catch (error) {
       if (stopping !== undefined) return await stopping
-      return await stop(isRemoteLoginCancellation(error) ? 130 : 1, error)
+      const failure = terminalError ?? error
+      return await stop(isRemoteLoginCancellation(failure) ? 130 : 1, failure)
     }
     if (stopping !== undefined) return await stopping
     if (terminalError !== undefined) return await stop(1, terminalError)
@@ -4321,7 +4369,8 @@ export async function runRemoteLocalClientEntry(
     process.removeListener('SIGINT', onRemoteSigInt)
     inputStream.removeListener('end', onRemoteTerminalEnd)
     inputStream.removeListener('close', onRemoteTerminalEnd)
-    try { diag.dispose() } catch { /* diagnostics never throw */ }
+    try { if (ownsDiag) diag.dispose() } catch { /* diagnostics never throw */ }
+    releaseDiagnosticScope()
   }
 }
 
