@@ -476,9 +476,9 @@ result type.
   pre-effect refusals; `unknown` for every post-dispatch or indeterminate
   outcome (never retried); and the root `closed`/`unavailable` failures. A
   real fork receipt stays that receipt even if the Connection generation is
-  replaced while it is in flight. The method never goes through ClientSessions,
-  changes title or selection, renames the child, copies local history, or
-  implicitly migrates or activates the source.
+  replaced while it is in flight. The method never goes through the TUI
+  session manager, changes title or selection, renames the child, copies local
+  history, or implicitly migrates or activates the source.
 - `openSession` returns `NativeOpenResult` (`ok(NativeSession)` or the actual
   open failure). Prompt and prompt resolution keep their accepted / unknown
   request-id contract.
