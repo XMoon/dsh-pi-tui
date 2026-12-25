@@ -26,6 +26,9 @@ import type {
   NativeCommandResult,
   NativeCreateResult,
   NativeFileBytes,
+  NativeFileDirectoryEntry,
+  NativeFileDirectoryListing,
+  NativeFileListInput,
   NativeFileReadInput,
   NativeForkResult,
   NativeForkSessionOptions,
@@ -125,6 +128,7 @@ const _clientShape: AssertAssignable<NativeClient, {
   listWorkspaces(): Promise<NativeReadResult<NativeWorkspaceRoster>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
+  listFiles(sessionId: string, input: NativeFileListInput): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -665,6 +669,26 @@ const _fileBytesShape: AssertAssignable<NativeFileBytes, {
   readonly data: Uint8Array
   readonly eof: boolean
 }> = true
+const _fileListInputShape: AssertAssignable<NativeFileListInput, {
+  readonly path: string
+  readonly signal?: AbortSignal
+}> = true
+const _fileListInputKeys: AssertEqual<keyof NativeFileListInput, 'path' | 'signal'> = true
+const _fileDirectoryEntryShape: AssertAssignable<NativeFileDirectoryEntry, {
+  readonly name: string
+  readonly type: 'file' | 'directory' | 'other'
+  readonly size?: number
+}> = true
+const _fileDirectoryEntryType: AssertEqual<NativeFileDirectoryEntry['type'], 'file' | 'directory' | 'other'> = true
+const _fileDirectoryListingShape: AssertAssignable<NativeFileDirectoryListing, {
+  readonly path: string
+  readonly entries: readonly NativeFileDirectoryEntry[]
+  readonly truncated: boolean
+}> = true
+const _listFilesSignature: AssertEqual<
+  NativeClient['listFiles'],
+  (sessionId: string, input: NativeFileListInput) => Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
+> = true
 const _storedImageShape: AssertAssignable<NativeStoredImage, {
   readonly attachment: NativeImageAttachmentRef
   readonly data: Uint8Array

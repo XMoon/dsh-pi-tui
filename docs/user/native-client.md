@@ -230,7 +230,7 @@ The public operations are:
   `setSessionArchived`, `openSession`
 - `readSubagentModelSettings`, `setSubagentModelSettings`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
-- `readFile`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
+- `readFile`, `listFiles`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
@@ -277,6 +277,16 @@ Store validates the id/format/bytes/dimensions. The attachment call has no
 business signal: a caller cancellation settles the local wait and publication,
 not the Host Attachment Store read. A known native child uses its real id
 directly, and a known expired child is `stale` with no parent fallback.
+
+`client.listFiles(sessionId, { path, signal? })` lists the direct children of
+one Host workspace path through the official `workspaceFiles.list` service.
+`path` is a Host workspace path (never resolved against Client cwd), with an
+explicit `'.'` for the workspace root. The detached result is
+`{ path, entries, truncated }` in Host order; the official `path` is empty for
+the root, and entries carry `{ name, type, size? }`. Listing is passive and
+never activates a Session. An entry's `type: 'file'` may describe a symlink
+target and does not promise `readFile` permission. A known expired native child
+is `stale`, with no fallback to the ordinary Session.
 
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
