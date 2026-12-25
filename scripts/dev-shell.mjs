@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Start a child shell with the environment materialized by dev:bootstrap.
+ * Start a child shell with the environment materialized by source:bootstrap.
  * This is the non-direnv fallback for source-mode worktrees.
  *
  * @module dev-shell
@@ -77,7 +77,7 @@ function main() {
     ? sourceShellEnvironment(context)
     : npmEnvironment(process.env, context.root)
   if (context.mode === 'source' && context.distribution === undefined && !existsSync(context.sourcePack)) {
-    console.error('Source pack is not ready; run `pnpm dev:bootstrap` before entering the source shell.')
+    console.error('Source pack is not ready; run `mise run source:bootstrap` before entering the source shell.')
   }
   console.log(`Starting ${shellPath()} with DSH mode=${context.mode}. Exit the child shell to return.`)
   const result = spawnSync(shellPath(), process.platform === 'win32' ? [] : ['-i'], {

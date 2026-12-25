@@ -20,7 +20,7 @@
  * double-quoted, embedded quotes doubled — cmd's own escaping rule), so
  * argv semantics survive the shell handoff.
  *
- * NOT for `dev:bootstrap`: its ephemeral source distribution outlives the
+ * NOT for Source Mode bootstrap: its ephemeral distribution outlives the
  * bootstrap process (other shells keep using it), so it must never run
  * under a root that dies with this runner.
  *

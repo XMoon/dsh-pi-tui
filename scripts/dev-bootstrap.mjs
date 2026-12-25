@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Materialize the DSH distribution selected by the current development
- * context. npm mode uses the tracked frozen lockfile; source mode reuses or
- * builds an exact-SHA source pack outside the worktree and then materializes
- * it through the repository's existing distribution helper.
+ * Materialize the pinned Source Mode DSH distribution. Reuse or build an
+ * exact-SHA source pack outside the worktree, then materialize it through the
+ * repository's existing distribution helper. npm workspace dependencies are
+ * owned by `mise run setup`.
  *
  * @module dev-bootstrap
  */
@@ -30,12 +30,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   DEV_ENV_FILE,
-  DEV_STATE_FILE,
   hashFile,
   resolveDshDevContext,
   sourceEnvironment,
 } from './dsh-dev-context.mjs'
-import { inspectNpmResolution } from './dev-doctor.mjs'
 import { DSH_ROOT_PACKAGE, expectedDshRepositoryRemote, normalizeDshRepositoryRemote } from './lib/dsh-distribution.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
@@ -158,29 +156,19 @@ function runCommand(command, args, options = {}) {
 
 function currentPnpmVersion(command, root = undefined) {
   return runCapture(command, ['--version'], {
-    env: commandEnvironment('npm', { root }),
+    env: commandEnvironment({ root }),
     label: 'read pnpm version',
   })
 }
 
-function commandEnvironment(mode, { strictSourceIdentity = false, baseEnvironment = process.env, root = undefined } = {}) {
+function commandEnvironment({ strictSourceIdentity = false, baseEnvironment = process.env, root = undefined } = {}) {
   const base = {
     ...baseEnvironment,
     ...(root === undefined ? {} : { DSH_DEV_ROOT: resolve(root) }),
-    DSH_DEV_MODE: mode === 'source' ? 'source' : 'npm',
+    DSH_DEV_MODE: 'source',
     npm_config_minimum_release_age: '0',
     pnpm_config_minimum_release_age: '0',
     PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false',
-  }
-  if (mode !== 'source') {
-    delete base.DSH_MODE
-    delete base.DSH_SOURCE_CONFIG
-    delete base.DSH_SOURCE_DISTRIBUTION
-    delete base.DSH_DEV_EPHEMERAL
-    delete base.PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN
-    delete base.pnpm_config_verify_deps_before_run
-    delete base.TARBALL_SMOKE_SKIP_INSTALL
-    return base
   }
   const environment = sourceEnvironment(base)
   if (strictSourceIdentity) environment.CI = 'true'
@@ -227,8 +215,8 @@ function readState(context) {
 }
 
 function stateCoreMatches(context, state, pnpm, distributionPath = undefined) {
-  if (state === undefined || state.schemaVersion !== 1 || state.mode !== context.mode) return false
-  if (context.mode === 'source' && state.ephemeral === true) {
+  if (state === undefined || state.schemaVersion !== 1 || state.mode !== 'source') return false
+  if (state.ephemeral === true) {
     // An ephemeral state only matches when it references the exact
     // distribution this run is about to use: a stale ephemeral generation
     // must never be treated as the current one, and a run that is about to
@@ -250,21 +238,18 @@ function stateCoreMatches(context, state, pnpm, distributionPath = undefined) {
   if (state.pnpm !== pnpm) return false
   if (state.packageJsonHash !== hashFile(context.packageJsonPath)) return false
   if (state.lockfileHash !== hashFile(join(context.root, 'pnpm-lock.yaml'))) return false
-  if (context.mode === 'source') {
-    return Object.hasOwn(state, 'repository')
-      && Object.hasOwn(state, 'ref')
-      && Object.hasOwn(state, 'expectedVersion')
-      && Object.hasOwn(state, 'distribution')
-      && typeof state.repository === 'string'
-      && typeof state.ref === 'string'
-      && typeof state.expectedVersion === 'string'
-      && typeof state.distribution === 'string'
-      && isAbsolute(state.distribution)
-      && state.repository === context.source.repository
-      && state.ref === context.source.ref
-      && state.expectedVersion === context.source.expectedVersion
-  }
-  return true
+  return Object.hasOwn(state, 'repository')
+    && Object.hasOwn(state, 'ref')
+    && Object.hasOwn(state, 'expectedVersion')
+    && Object.hasOwn(state, 'distribution')
+    && typeof state.repository === 'string'
+    && typeof state.ref === 'string'
+    && typeof state.expectedVersion === 'string'
+    && typeof state.distribution === 'string'
+    && isAbsolute(state.distribution)
+    && state.repository === context.source.repository
+    && state.ref === context.source.ref
+    && state.expectedVersion === context.source.expectedVersion
 }
 
 function writeAtomic(path, content, mode = 0o600) {
@@ -286,21 +271,17 @@ function writeState(context, pnpm, distributionPath = undefined, { ephemeral = f
   }
   const payload = {
     schemaVersion: 1,
-    mode: context.mode,
+    mode: 'source',
     node: String(process.versions.node.split('.')[0]),
     pnpm,
     root: context.root,
     packageJsonHash,
     lockfileHash,
-  }
-  if (context.mode === 'source') {
-    Object.assign(payload, {
-      repository: context.source.repository,
-      ref: context.source.ref,
-      expectedVersion: context.source.expectedVersion,
-      distribution: resolve(distributionPath),
-      ephemeral,
-    })
+    repository: context.source.repository,
+    ref: context.source.ref,
+    expectedVersion: context.source.expectedVersion,
+    distribution: resolve(distributionPath),
+    ephemeral,
   }
   writeAtomic(context.statePath, `${JSON.stringify(payload, null, 2)}\n`)
   return payload
@@ -312,29 +293,17 @@ function shellQuote(value) {
 
 function developmentEnvironmentContent(context, distributionPath = undefined, { ephemeral = false } = {}) {
   const lines = [
-    '# Generated by pnpm dev:bootstrap; do not commit.',
+    '# Generated by mise run source:bootstrap; do not commit.',
     `export DSH_DEV_ROOT=${shellQuote(context.root)}`,
-    `export DSH_DEV_MODE=${shellQuote(context.mode)}`,
+    `export DSH_DEV_MODE=${shellQuote('source')}`,
     'export PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=\'false\'',
+    'export PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=\'false\'',
+    'export pnpm_config_verify_deps_before_run=\'false\'',
+    `export DSH_SOURCE_CONFIG=${shellQuote(context.sourceConfigPath)}`,
+    `export DSH_SOURCE_DISTRIBUTION=${shellQuote(resolve(distributionPath))}`,
+    `export DSH_DEV_EPHEMERAL=${shellQuote(ephemeral ? '1' : '0')}`,
+    "export TARBALL_SMOKE_SKIP_INSTALL='1'",
   ]
-  if (context.mode === 'source') {
-    lines.push(
-      'export PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=\'false\'',
-      'export pnpm_config_verify_deps_before_run=\'false\'',
-    )
-    lines.push(`export DSH_SOURCE_CONFIG=${shellQuote(context.sourceConfigPath)}`)
-    lines.push(`export DSH_SOURCE_DISTRIBUTION=${shellQuote(resolve(distributionPath))}`)
-    lines.push(`export DSH_DEV_EPHEMERAL=${shellQuote(ephemeral ? '1' : '0')}`)
-    lines.push("export TARBALL_SMOKE_SKIP_INSTALL='1'")
-  } else {
-    lines.push('unset PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN')
-    lines.push('unset pnpm_config_verify_deps_before_run')
-    lines.push('unset DSH_MODE')
-    lines.push('unset DSH_SOURCE_CONFIG')
-    lines.push('unset DSH_SOURCE_DISTRIBUTION')
-    lines.push('unset DSH_DEV_EPHEMERAL')
-    lines.push('unset TARBALL_SMOKE_SKIP_INSTALL')
-  }
   return `${lines.join('\n')}\n`
 }
 
@@ -361,7 +330,7 @@ function ensureEnvrcShim(context) {
   try {
     const fd = openSync(direnvPath, 'wx', 0o600)
     try {
-      writeFileSync(fd, `# Generated by pnpm dev:bootstrap\nsource ./${DEV_ENV_FILE}\n`)
+      writeFileSync(fd, `# Generated by mise run source:bootstrap\nsource ./${DEV_ENV_FILE}\n`)
     } finally {
       closeSync(fd)
     }
@@ -664,7 +633,7 @@ async function ensureHarnessCheckout(context, requestedDirectory, { skipReposito
   assertRealDirectory(context.cacheRoot, 'Harness cache root')
   const lock = await acquireDirectoryLock(join(context.cacheRoot, 'deepseek-harness.git.lock'), 'Harness object repository lock')
   try {
-    const environment = commandEnvironment('source', { root: context.root })
+    const environment = commandEnvironment({ root: context.root })
     if (!skipRepository) await ensureHarnessRepository(context, environment)
     return await ensureHarnessWorktree(context, environment)
   } finally {
@@ -693,7 +662,7 @@ async function runSourcePack(helper, context, dshDirectory, output, { strictSour
     allowDirty,
   ), {
     cwd: context.root,
-    env: commandEnvironment('source', { strictSourceIdentity, root: context.root }),
+    env: commandEnvironment({ strictSourceIdentity, root: context.root }),
     timeoutMs: TIMEOUTS.sourcePack,
     label: 'build and validate official DSH source pack',
   })
@@ -794,7 +763,7 @@ function ephemeralRootOwnedBy(context, candidateRoot) {
   if (markerInfo === undefined || !markerInfo.isFile() || markerInfo.isSymbolicLink()) return undefined
   // The marker contract is an owner-only ordinary file: a forged mode or a
   // hardlink (nlink > 1) is not acceptable proof of ownership. The exact
-  // 0600 mode is a POSIX contract — dev:bootstrap source mode is explicitly
+  // 0600 mode is a POSIX contract — Source Mode bootstrap is explicitly
   // POSIX-only (see bootstrapDevelopmentEnvironment), and Node does not
   // implement owner/group/other permission distinctions on Windows.
   if (markerInfo.nlink !== 1 || (markerInfo.mode & 0o777) !== 0o600) return undefined
@@ -817,7 +786,7 @@ function ephemeralRootOwnedBy(context, candidateRoot) {
  * mode, non-ephemeral, outside tmpdir, wrong basename shape, symlinked
  * root/marker, foreign worktree marker, ...). Never scans /tmp broadly.
  */
-function reclaimableEphemeralRoot(context) {
+export function reclaimableEphemeralRoot(context) {
   const state = readState(context)
   if (state === undefined || state.mode !== 'source' || state.ephemeral !== true) return undefined
   const distribution = state.distribution
@@ -835,7 +804,7 @@ function reclaimableEphemeralRoot(context) {
  * call fails closed and stays for OS temp hygiene instead of being deleted.
  * A failure to remove must never fail the bootstrap.
  */
-function reclaimEphemeralRoot(candidateRoot, activeDistributionPath, context) {
+export function reclaimEphemeralRoot(candidateRoot, activeDistributionPath, context) {
   if (candidateRoot === undefined) return
   if (typeof activeDistributionPath === 'string' && resolve(dirname(activeDistributionPath)) === candidateRoot) return
   let owned
@@ -1085,7 +1054,7 @@ async function materializeSource(helper, context, distribution, distributionPath
       ...(allowDirty ? ['--allow-dirty'] : []),
     ], {
       cwd: context.root,
-      env: commandEnvironment('source', { root: context.root }),
+      env: commandEnvironment({ root: context.root }),
       timeoutMs: TIMEOUTS.install,
       label: 'materialize DSH source distribution in this worktree',
     })
@@ -1100,36 +1069,6 @@ async function materializeSource(helper, context, distribution, distributionPath
     context,
     () => writeDevelopmentEnvironmentFile(context, distributionPath, { ephemeral }),
     () => writeState(context, pnpm, distributionPath, { ephemeral }),
-  )
-  // Best-effort, AFTER the commit: the .envrc shim is not part of the
-  // transaction and a failure here must never fail the bootstrap.
-  ensureEnvrcShim(context)
-}
-
-function npmMaterialized(context, pnpm, force) {
-  if (force || !assertIndependentNodeModules(context.root)) return false
-  if (!stateCoreMatches(context, readState(context), pnpm)) return false
-  return inspectNpmResolution(context).problems.length === 0
-}
-
-async function materializeNpm(context, force) {
-  const pnpmCommand = configuredPnpm()
-  const pnpm = currentPnpmVersion(pnpmCommand, context.root)
-  if (!npmMaterialized(context, pnpm, force)) {
-    await runCommand(pnpmCommand, ['install', '--frozen-lockfile', '--reporter=append-only'], {
-      cwd: context.root,
-      env: commandEnvironment('npm', { root: context.root }),
-      timeoutMs: TIMEOUTS.install,
-      label: 'install frozen npm DSH dependencies',
-    })
-  } else {
-    console.log('Workspace npm dependencies: already materialized')
-  }
-  assertIndependentNodeModules(context.root)
-  commitDevelopmentState(
-    context,
-    () => writeDevelopmentEnvironmentFile(context),
-    () => writeState(context, pnpm),
   )
   // Best-effort, AFTER the commit: the .envrc shim is not part of the
   // transaction and a failure here must never fail the bootstrap.
@@ -1196,16 +1135,19 @@ function bootstrapLockPath(context) {
   return join(context.root, DEV_BOOTSTRAP_LOCK)
 }
 
-async function acquireBootstrapLock(context) {
+export async function acquireBootstrapLock(context) {
   return acquireDirectoryLock(bootstrapLockPath(context), 'worktree bootstrap lock', { waitMs: BOOTSTRAP_LOCK_WAIT_MS })
 }
 
-function releaseBootstrapLock(lock) {
+export function releaseBootstrapLock(lock) {
   releaseDirectoryLock(lock)
 }
 
 export async function bootstrapDevelopmentEnvironment(options = {}) {
   const context = resolveDshDevContext(options)
+  if (context.mode !== 'source') {
+    fail('Source Mode bootstrap requires mode=source; use `mise run setup` for npm workspace dependencies')
+  }
   const force = options.force === true
   // One bootstrap at a time per worktree: two agents bootstrapping the same
   // worktree concurrently would race on node_modules, the env/state commit,
@@ -1221,29 +1163,23 @@ export async function bootstrapDevelopmentEnvironment(options = {}) {
     // generation has committed, so a failed bootstrap leaves the previous
     // one usable.
     const previousEphemeralRoot = reclaimableEphemeralRoot(context)
-    let result
-    if (context.mode === 'npm') {
-      await materializeNpm(context, force)
-      result = { context, distribution: undefined, cacheHit: undefined }
-    } else {
-      if (process.platform === 'win32') fail('source mode requires POSIX directory operations and is unsupported on Windows')
-      const helper = await distributionHelper(context)
-      const selected = await sourceDistribution(helper, context, options)
-      try {
-        await materializeSource(helper, context, selected.distribution, selected.path, force, selected.provided)
-      } catch (error) {
-        // The pack succeeded but nothing committed to it yet: this process is
-        // still the owner of the fresh generation, so a failure here must not
-        // leak a new dsh-pi-tui-source-* root into the OS temp area.
-        discardOwnedEphemeralRoot(context, selected.ownedEphemeralRoot)
-        throw error
-      }
-      result = {
-        context,
-        distribution: selected.distribution,
-        distributionPath: selected.path,
-        cacheHit: selected.cacheHit,
-      }
+    if (process.platform === 'win32') fail('source mode requires POSIX directory operations and is unsupported on Windows')
+    const helper = await distributionHelper(context)
+    const selected = await sourceDistribution(helper, context, options)
+    try {
+      await materializeSource(helper, context, selected.distribution, selected.path, force, selected.provided)
+    } catch (error) {
+      // The pack succeeded but nothing committed to it yet: this process is
+      // still the owner of the fresh generation, so a failure here must not
+      // leak a new dsh-pi-tui-source-* root into the OS temp area.
+      discardOwnedEphemeralRoot(context, selected.ownedEphemeralRoot)
+      throw error
+    }
+    const result = {
+      context,
+      distribution: selected.distribution,
+      distributionPath: selected.path,
+      cacheHit: selected.cacheHit,
     }
     reclaimEphemeralRoot(previousEphemeralRoot, result.distributionPath, context)
     return result
@@ -1262,13 +1198,9 @@ async function main() {
     'dsh-dir': values['dsh-dir'],
     force: values.force,
   })
-  if (result.context.mode === 'source') {
-    console.log(`DSH mode: source`)
-    console.log(`DSH ref: ${result.context.source.ref}`)
-    console.log(`Source pack: ${result.distributionPath}`)
-  } else {
-    console.log('DSH mode: npm')
-  }
+  console.log('DSH mode: source')
+  console.log(`DSH ref: ${result.context.source.ref}`)
+  console.log(`Source pack: ${result.distributionPath}`)
   console.log('✓ development environment ready')
 }
 

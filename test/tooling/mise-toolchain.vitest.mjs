@@ -141,6 +141,8 @@ test('the mise task map binds supported entry points', () => {
   assert.equal(taskRun('source:bootstrap'), 'node scripts/dev-bootstrap.mjs --mode source')
   assert.equal(taskRun('source:profile'), 'node scripts/mise-source-mode.mjs profile')
   assert.equal(taskRun('source:dsh'), 'node scripts/mise-source-mode.mjs dsh')
+  assert.equal(packageJson.scripts['dev:doctor'], undefined, 'the legacy npm doctor alias is retired')
+  assert.equal(packageJson.scripts['dev:bootstrap'], undefined, 'the legacy bootstrap alias is retired')
   for (const task of ['source:doctor', 'source:bootstrap', 'source:profile', 'source:dsh']) {
     assert.equal(taskEnv(task).DSH_MODE, 'source', `${task} must select source mode explicitly`)
   }
@@ -150,7 +152,7 @@ test('the mise task map binds supported entry points', () => {
   assert.doesNotMatch(MISE_TOML, /^\[env\]/mu, 'mise must not set a global development environment')
 })
 
-test('mise run setup runs the frozen npm install in this checkout', (t) => {
+test('mise run setup runs frozen npm install for fresh and repeat setup without legacy state', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-')
   const record = join(root, 'pnpm-record.json')
@@ -164,18 +166,24 @@ test('mise run setup runs the frozen npm install in this checkout', (t) => {
   writeFileSync(join(root, 'test', 'compat', 'dsh-mode.json'), `${JSON.stringify({ schemaVersion: 1, mode: 'npm' })}\n`)
   const fakePnpm = join(root, 'pnpm-fixture')
   writeFileSync(fakePnpm, `#!/usr/bin/env node
-import { writeFileSync } from 'node:fs'
-writeFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }))
+import { appendFileSync } from 'node:fs'
+appendFileSync(${JSON.stringify(record)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n')
 `)
   chmodSync(fakePnpm, 0o755)
-  runMiseSetup({ root, environment: { PATH: process.env.PATH, XDG_CACHE_HOME: join(root, 'cache'), PNPM_EXECUTABLE: fakePnpm } })
-  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), {
-    args: ['install', '--frozen-lockfile'],
-    cwd: root,
-  })
+  const environment = { PATH: process.env.PATH, XDG_CACHE_HOME: join(root, 'cache'), PNPM_EXECUTABLE: fakePnpm }
+  await runMiseSetup({ root, environment })
+  await runMiseSetup({ root, environment })
+  const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(calls, [
+    { args: ['install', '--frozen-lockfile'], cwd: root },
+    { args: ['install', '--frozen-lockfile'], cwd: root },
+  ])
+  assert.equal(existsSync(join(root, '.dsh-dev-state.json')), false, 'fresh or repeat setup must not create legacy state')
+  assert.equal(existsSync(join(root, '.dsh-dev-env')), false, 'fresh or repeat setup must not create generated env')
+  assert.equal(existsSync(join(root, '.envrc')), false, 'fresh or repeat setup must not create a shell shim')
 })
 
-test('mise run setup refuses a source-mode worktree before spawning pnpm', (t) => {
+test('mise run setup refuses a source-mode worktree before spawning pnpm', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-source-')
   const record = join(root, 'pnpm-record.json')
@@ -199,11 +207,11 @@ import { writeFileSync } from 'node:fs'
 writeFileSync(${JSON.stringify(record)}, 'spawned')
 `)
   chmodSync(fakePnpm, 0o755)
-  assert.throws(
+  await assert.rejects(
     () => runMiseSetup({ root, environment: { PATH: process.env.PATH, XDG_CACHE_HOME: join(root, 'cache'), PNPM_EXECUTABLE: fakePnpm } }),
     /refuses the tracked source mode/u,
   )
-  assert.throws(
+  await assert.rejects(
     () => runMiseSetup({ root, environment: { PATH: process.env.PATH, XDG_CACHE_HOME: join(root, 'cache'), PNPM_EXECUTABLE: fakePnpm, DSH_MODE: 'npm' } }),
     /refuses the tracked source mode/u,
     'a DSH_MODE override must not turn a tracked source worktree into a plain npm install',
@@ -265,7 +273,7 @@ test('the development profile refuses the real DSH home and an unbuilt checkout'
 })
 
 
-test('mise run setup refuses a committed Source materialization even without DSH_MODE', (t) => {
+test('mise run setup transitions a committed Source materialization on tracked npm', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-materialized-')
   writeNpmFixture(root)
@@ -273,13 +281,46 @@ test('mise run setup refuses a committed Source materialization even without DSH
   const record = join(root, 'pnpm-record.json')
   const fakePnpm = fakeCommand(root, 'pnpm-fixture', record)
   const environment = { PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), PNPM_EXECUTABLE: fakePnpm }
-  assert.throws(() => runMiseSetup({ root, environment }), /records a Source materialization/u)
-  assert.throws(() => runMiseSetup({ root, environment: { ...environment, DSH_MODE: 'npm' } }), /records a Source materialization/u)
-  assert.equal(existsSync(record), false, 'the Source-materialization guard must fail before pnpm')
-  assert.equal(JSON.parse(readFileSync(join(root, '.dsh-dev-state.json'), 'utf8')).mode, 'source')
+  await runMiseSetup({ root, environment })
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), { args: ['install', '--frozen-lockfile'], cwd: root })
+  assert.equal(existsSync(join(root, '.dsh-dev-state.json')), false, 'a successful transition retires the Source state')
 })
 
-test('mise run setup rejects malformed and foreign materialization state', (t) => {
+test('mise run setup strips inherited Source environment before npm install', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('dsh-mise-setup-environment-')
+  writeNpmFixture(root)
+  writeMaterializedState(root)
+  const record = join(root, 'pnpm-environment.json')
+  const fakePnpm = join(root, 'pnpm-fixture')
+  const names = [
+    'DSH_MODE', 'DSH_DEV_MODE', 'DSH_DEV_ROOT', 'DSH_SOURCE_CONFIG', 'DSH_SOURCE_DISTRIBUTION', 'DSH_DEV_EPHEMERAL',
+    'PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN', 'pnpm_config_verify_deps_before_run', 'TARBALL_SMOKE_SKIP_INSTALL',
+  ]
+  writeFileSync(fakePnpm, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(record)}, JSON.stringify(Object.fromEntries(${JSON.stringify(names)}.map(name => [name, process.env[name] ?? null]))))
+`)
+  chmodSync(fakePnpm, 0o755)
+  const inheritedSource = {
+    PATH: process.env.PATH,
+    XDG_CACHE_HOME: join(root, 'cache'),
+    PNPM_EXECUTABLE: fakePnpm,
+    DSH_MODE: 'npm',
+    DSH_DEV_MODE: 'source',
+    DSH_DEV_ROOT: root,
+    DSH_SOURCE_CONFIG: join(root, 'source.json'),
+    DSH_SOURCE_DISTRIBUTION: join(root, 'pack'),
+    DSH_DEV_EPHEMERAL: '1',
+    PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: 'false',
+    pnpm_config_verify_deps_before_run: 'false',
+    TARBALL_SMOKE_SKIP_INSTALL: '1',
+  }
+  await runMiseSetup({ root, environment: inheritedSource })
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), Object.fromEntries(names.map(name => [name, null])))
+})
+
+test('mise run setup rejects malformed and foreign materialization state', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   for (const [name, mutate] of [
     ['foreign root', root => writeMaterializedState(root, { stateRoot: join(root, 'other-worktree') })],
@@ -302,7 +343,7 @@ test('mise run setup rejects malformed and foreign materialization state', (t) =
     mutate(root)
     const record = join(root, 'pnpm-record.json')
     const fakePnpm = fakeCommand(root, 'pnpm-fixture', record)
-    assert.throws(
+    await assert.rejects(
       () => runMiseSetup({ root, environment: { PATH: `${join(root, 'bin')}:${process.env.PATH}`, PNPM_EXECUTABLE: fakePnpm } }),
       /dsh-dev-state|belongs to|regular file/u,
       `${name} must fail closed`,
@@ -311,18 +352,33 @@ test('mise run setup rejects malformed and foreign materialization state', (t) =
   }
 })
 
-test('mise run setup rejects an npm state with malformed writer hashes', (t) => {
+test('mise run setup ignores and retires a legacy npm state', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-setup-malformed-npm-')
   writeNpmFixture(root)
   writeMaterializedState(root, { mode: 'npm', packageJsonHash: 'garbage', lockfileHash: 'garbage' })
+  writeFileSync(join(root, '.dsh-dev-env'), [
+    '# Generated by pnpm dev:bootstrap; do not commit.',
+    `export DSH_DEV_ROOT='${root}'`,
+    "export DSH_DEV_MODE='npm'",
+    "export PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS='false'",
+    'unset PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN',
+    'unset pnpm_config_verify_deps_before_run',
+    'unset DSH_MODE',
+    'unset DSH_SOURCE_CONFIG',
+    'unset DSH_SOURCE_DISTRIBUTION',
+    'unset DSH_DEV_EPHEMERAL',
+    'unset TARBALL_SMOKE_SKIP_INSTALL',
+    '',
+  ].join('\n'))
+  writeFileSync(join(root, '.envrc'), '# Generated by pnpm dev:bootstrap\nsource ./.dsh-dev-env\n')
   const record = join(root, 'pnpm-record.json')
   const fakePnpm = fakeCommand(root, 'pnpm-fixture', record)
-  assert.throws(
-    () => runMiseSetup({ root, environment: { PATH: `${join(root, 'bin')}:${process.env.PATH}`, PNPM_EXECUTABLE: fakePnpm } }),
-    /packageJsonHash/u,
-  )
-  assert.equal(existsSync(record), false, 'a malformed npm state must not spawn pnpm')
+  await runMiseSetup({ root, environment: { PATH: `${join(root, 'bin')}:${process.env.PATH}`, PNPM_EXECUTABLE: fakePnpm } })
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), { args: ['install', '--frozen-lockfile'], cwd: root })
+  assert.equal(existsSync(join(root, '.dsh-dev-state.json')), false, 'legacy npm state is inert and retired after setup')
+  assert.equal(existsSync(join(root, '.dsh-dev-env')), false, 'unmodified legacy npm generated env is retired')
+  assert.equal(existsSync(join(root, '.envrc')), false, 'unmodified legacy generated shim is retired')
 })
 
 test('npm profile and dev:dsh reject a Source-materialized worktree before spawning dsh', (t) => {
@@ -351,10 +407,11 @@ test('npm profile and dev:dsh reject a Source-materialized worktree before spawn
   }
 })
 
-test('npm profile and dev:dsh still start on a clean npm worktree', (t) => {
+test('npm profile and dev:dsh start on an npm worktree with only a retired npm state', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-mise-entry-npm-')
   writeNpmFixture(root)
+  writeMaterializedState(root, { mode: 'npm', packageJsonHash: 'garbage', lockfileHash: 'garbage' })
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'dist', 'index.mjs'), 'export {}\n')
   const record = join(root, 'dsh-record.json')

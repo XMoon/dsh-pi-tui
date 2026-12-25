@@ -402,8 +402,6 @@
     "release:context": "node scripts/release-context.mjs",
     "release:notes": "node scripts/release-notes.mjs",
     "smoke:pack": "node scripts/tarball-smoke.mjs",
-    "dev:doctor": "node scripts/dev-doctor.mjs",
-    "dev:bootstrap": "node scripts/dev-bootstrap.mjs",
     "dev:shell": "node scripts/dev-shell.mjs",
     "gate:boundary": "node scripts/client-boundary-gate.mjs",
     "gate:architecture": "node scripts/application-architecture-gate.mjs",
