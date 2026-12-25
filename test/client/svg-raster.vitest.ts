@@ -52,6 +52,50 @@ test('the loader dedupes one digest, notifies on settle and keeps an unrequested
   loader.dispose()
 })
 
+test('a throwing settle listener keeps sibling listeners and the queued raster alive', async () => {
+  const started: string[] = []
+  let releaseFirst!: (value: { png: Uint8Array; base64: string; widthPx: number; heightPx: number }) => void
+  let releaseSecond!: (value: { png: Uint8Array; base64: string; widthPx: number; heightPx: number }) => void
+  const loader = new SvgRasterLoader(async (source) => {
+    started.push(source)
+    if (source === 'source-first') return await new Promise(resolve => { releaseFirst = resolve })
+    return await new Promise(resolve => { releaseSecond = resolve })
+  })
+  let siblingNotifications = 0
+  loader.subscribe('digest-first', 128, () => { throw new Error('listener failed') })
+  loader.subscribe('digest-first', 128, () => { siblingNotifications += 1 })
+  loader.subscribe('digest-second', 128, () => {})
+  loader.load('digest-first', 'source-first', 128)
+  loader.load('digest-second', 'source-second', 128)
+  assert.deepEqual(started, ['source-first'], 'the loader runs one raster at a time')
+
+  releaseFirst({ png: new Uint8Array(), base64: TINY_PNG_BASE64, widthPx: 1, heightPx: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(siblingNotifications, 1, 'a throwing subscriber does not stop the rest of the fan-out')
+  assert.equal(loader.get('digest-first', 128).state, 'ready')
+  assert.deepEqual(started, ['source-first', 'source-second'], 'the lane pumps the next queued raster')
+
+  releaseSecond({ png: new Uint8Array(), base64: TINY_PNG_BASE64, widthPx: 1, heightPx: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(loader.get('digest-second', 128).state, 'ready')
+  loader.dispose()
+})
+
+test('a throwing eviction listener does not escape load or starve sibling listeners', () => {
+  const loader = new SvgRasterLoader(async () => await new Promise<never>(() => {}))
+  let siblingNotifications = 0
+  loader.subscribe('digest-0', 64, () => { throw new Error('eviction listener failed') })
+  loader.subscribe('digest-0', 64, () => { siblingNotifications += 1 })
+  assert.doesNotThrow(() => {
+    for (let index = 0; index < 13; index += 1) {
+      loader.load(`digest-${index}`, `source-${index}`, 64)
+    }
+  })
+  assert.equal(siblingNotifications, 1, 'the eviction fan-out still reaches the remaining listener')
+  assert.equal(loader.get('digest-0', 64).state, 'error')
+  loader.dispose()
+})
+
 test('clear() aborts an in-flight child and drops its late result', async () => {
   let observedAbort = false
   let release!: (value: { png: Uint8Array; base64: string; widthPx: number; heightPx: number }) => void

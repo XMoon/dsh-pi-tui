@@ -859,9 +859,7 @@ class DirectSixelGraphicsOwner implements DirectSixelGraphics {
     this.capability.dispose()
     this.readyGeometry = undefined
     for (const occurrence of [...this.occurrences]) {
-      occurrence.pendingCrop?.controller.abort()
-      occurrence.pendingCrop = undefined
-      occurrence.full?.owners.delete(occurrence)
+      occurrence.image.releaseRecords()
     }
     this.occurrences.clear()
     this.candidates.clear()
@@ -1054,6 +1052,8 @@ class SixelImage implements Component {
   }
 
   private dropOccurrence(): void {
+    this.inFlight?.controller.abort()
+    this.inFlight = undefined
     if (this.occurrence !== undefined) this.owner.removeOccurrence(this.occurrence)
     this.occurrence = undefined
   }
@@ -1109,7 +1109,9 @@ class SixelImage implements Component {
             signal: controller.signal,
           })
         } catch (error) {
-          if (this.inFlight?.controller === controller) this.inFlight = undefined
+          const current = this.inFlight?.controller === controller
+          if (current) this.inFlight = undefined
+          if (!current || controller.signal.aborted) return
           this.recordFailure(occurrence.key)
           throw error
         }

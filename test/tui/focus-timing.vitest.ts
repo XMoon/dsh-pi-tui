@@ -217,6 +217,34 @@ test('a publication pass seeds all delayed activities from the same retained wai
     'historical activity without live evidence uses its actual event elapsed')
 })
 
+test('clearPauseWindows keeps the open pause boundary for an activity first observed during the wait', () => {
+  const store = new FocusTimingStore()
+  const live = make(0)
+  assert.equal(store.activeMillis(asActivity(live), 'working', 10_000), 10_000)
+  store.observe(asActivity(live), 'waiting-approval', 10_000)
+  store.clearPauseWindows()
+
+  const rehydrated = make(0)
+  assert.equal(store.activeMillis(asActivity(rehydrated), 'waiting-approval', 15_000), 10_000,
+    'the still-open pause keeps the pre-wait active baseline')
+  store.observe(asActivity(rehydrated), 'working', 25_000)
+  assert.equal(store.activeMillis(asActivity(rehydrated), 'working', 30_000), 15_000,
+    'the resumed activity keeps accumulating after the wait')
+})
+
+test('clearPauseWindows keeps the open wait window for an activity first observed after resume', () => {
+  const store = new FocusTimingStore()
+  const live = make(0)
+  assert.equal(store.activeMillis(asActivity(live), 'working', 10_000), 10_000)
+  store.observe(asActivity(live), 'waiting-approval', 10_000)
+  store.clearPauseWindows()
+
+  store.notePhase('working', 30_000)
+  const rehydrated = make(0)
+  assert.equal(store.activeMillis(asActivity(rehydrated), 'working', 35_000), 15_000,
+    '35s wall minus the 20s wait, even when the replacement activity appears after resume')
+})
+
 test('two FocusTimingStore instances isolate their phase timeline and live registry', () => {
   // Two independent surfaces (the process slot still allows only one live
   // TuiApp). Each store owns its own phase, pause windows and live registry,

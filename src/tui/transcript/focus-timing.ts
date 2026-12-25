@@ -135,12 +135,15 @@ export class FocusTimingStore {
     return waited
   }
 
-  /** Drop the retained pause windows once a publication pass has seeded
-   * EVERY activity that could overlap them. The owner calls this once after
-   * the pass — never per activity, so all first-seen activities in one pass
-   * share the same window snapshot. */
+  /** Drop the retained CLOSED pause windows once a publication pass has
+   * seeded EVERY activity that could overlap them. The owner calls this once
+   * after the pass — never per activity, so all first-seen activities in one
+   * pass share the same window snapshot. The trailing open window belongs to
+   * the current wait (the phase is still paused) and stays until it closes. */
   clearPauseWindows(): void {
+    const open = this.pauseWindows[this.pauseWindows.length - 1]
     this.pauseWindows.length = 0
+    if (open !== undefined && open.until === undefined) this.pauseWindows.push(open)
   }
 
   /** Reset the SURFACE-scoped phase/window timeline at a session boundary.

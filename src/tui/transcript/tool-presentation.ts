@@ -1569,11 +1569,7 @@ export function parseCallPreview(name: string, argsRaw: string): CallPreview {
  */
 export function parseReadEnvelopes(result: string): ReadEnvelope[] {
   const out: ReadEnvelope[] = []
-  const block = /<path>([\s\S]*?)<\/path>\s*<type>[^<]*<\/type>\s*<content>([\s\S]*?)<\/content>/g
-  let match: RegExpExecArray | null
-  while ((match = block.exec(result)) !== null) {
-    const path = match[1] ?? ''
-    const body = match[2] ?? ''
+  const append = (path: string, body: string): void => {
     const lines: { number: number; text: string }[] = []
     let totalLines: number | undefined
     for (const raw of body.split('\n')) {
@@ -1587,10 +1583,25 @@ export function parseReadEnvelopes(result: string): ReadEnvelope[] {
         totalLines = Number(end[1])
         continue
       }
-      const showing = /^\(Showing lines \d+-\d+ of (\d+) lines/.exec(raw)
+      const showing = /^\(Showing lines \d+-\d+ of (\d+)\b/.exec(raw)
       if (showing !== null) totalLines = Number(showing[1])
     }
     out.push({ path, lines, ...(totalLines === undefined ? {} : { totalLines }) })
+  }
+  // The producer's real framing puts every tag on its own line and closes
+  // after the body; only that line-anchored closing tag can end the envelope,
+  // so numbered file text containing literal tags stays file text.
+  const multiline = /(?:^|\n\n)<path>([^\n]*)<\/path>\n<type>[^<\n]*<\/type>\n<content>\n([\s\S]*?)\n<\/content>(?=\n\n<path>|\s*$)/g
+  let match: RegExpExecArray | null
+  while ((match = multiline.exec(result)) !== null) append(match[1] ?? '', match[2] ?? '')
+  if (out.length > 0) return out
+  // Compact single-line envelopes remain supported for replay data and older
+  // fixtures; a multiline-shaped result that failed the strict framing above
+  // must not fall back to this lenient form.
+  if (/(?:^|\n\n)<path>[^\n]*<\/path>\n<type>[^<\n]*<\/type>\n<content>\n/.test(result)) return out
+  const compact = /(?:^|\n\n)<path>([^\n]*)<\/path>\s*<type>[^<\n]*<\/type>\s*<content>([\s\S]*?)<\/content>(?=\n\n<path>|\s*$)/g
+  while ((match = compact.exec(result)) !== null) {
+    append(match[1] ?? '', match[2] ?? '')
   }
   return out
 }
@@ -1824,7 +1835,9 @@ export function toolCardHeader(name: string, argsRaw: string, cwd?: string): Too
   const variant = classifyTool(name)
   // `schedule_edit`'s delete action names the delete; every other Schedule
   // name keeps its fixed fallback title from TOOL_TITLES.
-  const toolTitle = scheduleEditFallbackTitle(name, argsRaw) ?? TOOL_TITLES[name] ?? TUI_TOOL_TITLES[name]
+  const toolTitle = scheduleEditFallbackTitle(name, argsRaw)
+    ?? (Object.prototype.hasOwnProperty.call(TOOL_TITLES, name) ? TOOL_TITLES[name] : undefined)
+    ?? (Object.prototype.hasOwnProperty.call(TUI_TOOL_TITLES, name) ? TUI_TOOL_TITLES[name] : undefined)
   // Tool-specific summaries replace the args-derived base before the
   // generic derivation (Web TodoRow parity: `todo_write` reads
   // `2/3 done` instead of a raw args dump).
@@ -2082,8 +2095,8 @@ export function askAnswersLines(text: string): AskAnswerLine[] | undefined {
   const entries = parseAnswerEntries(text)
   if (entries === undefined) return undefined
   return entries.map(entry => {
-    if (entry.selected.length > 0) return { text: `● ${entry.id} → ${entry.selected.join(', ')}`, skipped: false }
-    if (entry.custom !== '') return { text: `● ${entry.id} → ${entry.custom}`, skipped: false }
+    const answers = entry.custom !== '' ? [...entry.selected, entry.custom] : entry.selected
+    if (answers.length > 0) return { text: `● ${entry.id} → ${answers.join(', ')}`, skipped: false }
     return { text: `○ ${entry.id} — skipped`, skipped: true }
   })
 }
@@ -2328,8 +2341,8 @@ function focusToolFallbackDisplay(name: string, argsRaw: string, cwd?: string): 
 
   const header = toolCardHeader(name, argsRaw, cwd)
   const known = classifyTool(name) !== 'others'
-    || TOOL_TITLES[name] !== undefined
-    || TUI_TOOL_TITLES[name] !== undefined
+    || Object.prototype.hasOwnProperty.call(TOOL_TITLES, name)
+    || Object.prototype.hasOwnProperty.call(TUI_TOOL_TITLES, name)
   if (!known) {
     // The others-summary already leads with the raw name (`vendor_probe ·
     // cache-01`); drop the generic title and the separator.
