@@ -2265,6 +2265,14 @@ export interface SettingsWorkspaceOpenOptions {
   readonly createAcpAccessPage?: (
     done: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
+  /**
+   * PR-3A: the ONE same-lease `General · Remote access` page factory. The page
+   * paints the running Host network state, edits the next-start network
+   * preference and copies a remote TUI login link in this ONE lease.
+   */
+  readonly createRemoteAccessPage?: (
+    done: () => void,
+  ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
   /** The companion pane detail tenant factory (same Settings lease). */
   readonly createCompanionPanePage?: (
     done: () => void,
@@ -31351,6 +31359,9 @@ export class TuiApp {
       ...(options.createAcpAccessPage === undefined
         ? {}
         : { createAcpAccessPage: options.createAcpAccessPage }),
+      ...(options.createRemoteAccessPage === undefined
+        ? {}
+        : { createRemoteAccessPage: options.createRemoteAccessPage }),
       ...(options.createCompanionPanePage === undefined
         ? {}
         : { createCompanionPanePage: options.createCompanionPanePage }),

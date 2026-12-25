@@ -34,13 +34,13 @@ import type {
   WebAccessNotice,
   WebAccessPresentation,
   WebAccessReadOutcome,
-  WebAccessRequest,
 } from '../../app/command/web-access-presentation.ts'
 import type { RegisterOne, TuiCommandRunner } from '../../commands.ts'
 import { openExternalUrl } from '../../client/url/open.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { runOwned } from '../../runtime/process/tasks.ts'
 import type { TuiApp } from '../../tui-app.ts'
+import type { WebAccessPickerRequest } from '../tsp/web-access-picker.ts'
 
 /** The exact Direct/unavailable statement (the command's own product copy). */
 const DIRECT_UNSUPPORTED = 'Web frontend controls are available only in a Split Client.'
@@ -53,6 +53,10 @@ const DIRECT_UNSUPPORTED = 'Web frontend controls are available only in a Split 
 export interface WebAccessCommandRunner {
   readonly backendKind: TuiCommandRunner['backendKind']
   readonly webAccess: TuiCommandRunner['webAccess']
+  /** The optional remote-access network status/login-link port (PR-1A): the
+   *  TSP Details Host fact reads live reachability/address facts through it
+   *  when the Host serves `piTuiRemoteAccess`; absent keeps the fallback. */
+  readonly remoteAccess?: TuiCommandRunner['remoteAccess']
   readonly copyToClipboard: TuiCommandRunner['copyToClipboard']
   readonly diag: TuiCommandRunner['diag']
   readonly currentSessionId: TuiCommandRunner['currentSessionId']
@@ -164,7 +168,8 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
       if (read.outcome.kind === 'status') observedGeneration = read.generation
       return read.outcome
     }
-    const request: WebAccessRequest = {
+    const remoteAccess = runner.remoteAccess
+    const request: WebAccessPickerRequest = {
       isCurrent: () => token === menuToken,
       readStatus,
       act: (action) => {
@@ -174,6 +179,9 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
       runOwned: (label, task, options) => {
         runOwned(label, task, { ...options, diag: runner.diag, sessionId: () => runner.currentSessionId })
       },
+      ...(remoteAccess === undefined ? {} : {
+        readRemoteAccessStatus: () => remoteAccess.getStatus(),
+      }),
     }
     menu = presentation.open(request)
   }

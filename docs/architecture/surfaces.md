@@ -28,7 +28,7 @@ This document consolidates the non-code-derivable Client surface invariants acro
 
 - Single workspace lease (`src/tui/panels/settings-workspace-panel.ts`, `src/tui/commands/settings.ts`): the category rail owns category selection; right-hand Detail/specialist pages never spawn a second root lease or paint root chrome.
 - **Host numeric pages & Session log upload**: Opened via explicit action (`Open…`), never accidental row click or `Tab`. Stage never writes; discard and commit keep separate admissions.
-- **Web UI / ACP access / Daemon setup (Host)**: Entered through the Rows level inside the existing Settings lease. Daemon setup never changes runtime mode or starts/stops the active Host silently.
+- **Web UI / ACP access / Remote access / Daemon setup (Host)**: Entered through the Rows level inside the existing Settings lease. Remote access shows the running network/reachability state, edits the next-start network preference, and copies a remote TUI login link without requiring `/web`; Save applies to the next Host start only. Daemon setup never changes runtime mode or starts/stops the active Host silently.
 - **Models page**: Never infers a stored API key from a route/profile; reads directory + settings once per snapshot.
 - **Account page**: Invalidations never imply credential changes; unavailable balance is **never** displayed as `0`.
 - **MCP servers page**: Single Host MCP manager; a user/Host server never becomes `Plugin-owned`. Detail strictly reflects live `Server`, `State`, and tool count/attempt.
