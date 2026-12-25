@@ -26,6 +26,9 @@ import type {
   NativeCommandResult,
   NativeCreateResult,
   NativeFileBytes,
+  NativeFileDirectoryEntry,
+  NativeFileDirectoryListing,
+  NativeFileListInput,
   NativeFileReadInput,
   NativeForkResult,
   NativeForkSessionOptions,
@@ -125,6 +128,7 @@ const _clientShape: AssertAssignable<NativeClient, {
   listWorkspaces(): Promise<NativeReadResult<NativeWorkspaceRoster>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<unknown>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
+  listFiles(sessionId: string, input: NativeFileListInput): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -665,6 +669,26 @@ const _fileBytesShape: AssertAssignable<NativeFileBytes, {
   readonly data: Uint8Array
   readonly eof: boolean
 }> = true
+const _fileListInputShape: AssertAssignable<NativeFileListInput, {
+  readonly path: string
+  readonly signal?: AbortSignal
+}> = true
+const _fileListInputKeys: AssertEqual<keyof NativeFileListInput, 'path' | 'signal'> = true
+const _fileDirectoryEntryShape: AssertAssignable<NativeFileDirectoryEntry, {
+  readonly name: string
+  readonly type: 'file' | 'directory' | 'other'
+  readonly size?: number
+}> = true
+const _fileDirectoryEntryType: AssertEqual<NativeFileDirectoryEntry['type'], 'file' | 'directory' | 'other'> = true
+const _fileDirectoryListingShape: AssertAssignable<NativeFileDirectoryListing, {
+  readonly path: string
+  readonly entries: readonly NativeFileDirectoryEntry[]
+  readonly truncated: boolean
+}> = true
+const _listFilesSignature: AssertEqual<
+  NativeClient['listFiles'],
+  (sessionId: string, input: NativeFileListInput) => Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
+> = true
 const _storedImageShape: AssertAssignable<NativeStoredImage, {
   readonly attachment: NativeImageAttachmentRef
   readonly data: Uint8Array
@@ -775,6 +799,23 @@ test('the packed native-client declaration exports structural fork types with no
   assert.doesNotMatch(declaration, /\bNativeForkSessionSource\b|\bexecuteNativeForkSession\b/)
   assert.doesNotMatch(declaration, /^import\s/m)
   assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-fork\.d\.ts\n/)
+})
+
+test('the packed native-client declaration exports structural listFiles types with no Host type leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of ['NativeFileListInput', 'NativeFileDirectoryEntry', 'NativeFileDirectoryListing']) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /listFiles\(sessionId: string, input: NativeFileListInput\): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>;/)
+  assert.match(declaration, /readonly entries: readonly NativeFileDirectoryEntry\[\];/)
+  assert.match(declaration, /readonly type: 'file' \| 'directory' \| 'other';/)
+  assert.doesNotMatch(declaration, /@deepseek-ai|RemoteResult|\bSessionId\b/)
+  assert.doesNotMatch(declaration, /\bNativeFileListReadDeps\b|\bNativeFileListReadAdmission\b|\bNativeFileListReadOutcome\b|\bdirectoryListingOf\b|\blistRootFiles\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
+  assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-files\.d\.ts\n/)
 })
 
 describe('shared Session create fact decoder', () => {

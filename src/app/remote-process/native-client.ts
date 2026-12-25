@@ -82,6 +82,12 @@ import type { NativeForkResult, NativeForkSessionOptions } from './native-client
 import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
 import { nativeSessionIdListOf, readNativeWorkspaceBaseline } from './native-client-workspace.ts'
+import {
+  listRootFiles,
+  type NativeFileDirectoryListing,
+  type NativeFileListInput,
+  type NativeFileListReadDeps,
+} from './native-client-files.ts'
 import { projectSubagentModelSelection } from '../../runtime/subagent-settings.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import {
@@ -124,6 +130,11 @@ import type { NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-c
 
 export type { NativeScopedMcpEntry, NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-types.ts'
 export type { NativeForkResult, NativeForkSessionOptions, NativeForkSessionValue } from './native-client-fork.ts'
+export type {
+  NativeFileDirectoryEntry,
+  NativeFileDirectoryListing,
+  NativeFileListInput,
+} from './native-client-files.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -961,6 +972,7 @@ export interface NativeClient {
   listWorkspaces(): Promise<NativeReadResult<NativeWorkspaceRoster>>
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<NativeHistoryPage>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
+  listFiles(sessionId: string, input: NativeFileListInput): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -5269,6 +5281,15 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
     }
     activeState.notifyHandles()
+    const nativeFileListRead: NativeFileListReadDeps = {
+      admitRootRead: signal => admitRootRead(activeState, signal),
+      rootResourceTarget: sessionId => rootResourceTarget(activeState, sessionId),
+      awaitRootRead,
+      rootReadCandidate,
+      finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
+      hasList: () => typeof activeState.remote.workspaceFiles?.list === 'function',
+      list: (sessionId, path, signal) => activeState.remote.workspaceFiles.list(sessionId as SessionId, path, signal),
+    }
     const client: NativeClient = {
       status,
       subscribeStatus: listener => {
@@ -5310,6 +5331,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       }, error => readFailure(error, false))),
       readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options)),
       readFile: (sessionId, input) => trackClientOperation(activeState, readRootFile(activeState, sessionId, input)),
+      listFiles: (sessionId, input) => trackClientOperation(activeState, listRootFiles(sessionId, input, nativeFileListRead)),
       readAttachment: (sessionId, attachment, options) => trackClientOperation(
         activeState,
         readRootAttachment(activeState, sessionId, attachment, options),
