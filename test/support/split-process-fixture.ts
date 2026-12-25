@@ -18,6 +18,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFil
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import type { Op } from '@stencil-hq/tern'
 
 import { readOfficialClientRecords } from './split-process-client.ts'
 import { SupervisorClient } from './split-supervisor-client.ts'
@@ -305,6 +306,13 @@ export interface SplitProcessClientExitFacts {
   ownerExit?: { code: number | null; signal: string | null } | null
 }
 
+/** One frame the real TSP renderer emitted on the Client's tty. */
+export interface SplitProcessTspFrame {
+  readonly sf: string
+  readonly s: number
+  readonly ops: readonly Op[]
+}
+
 export type ProcessClientTerminalMode =
   | 'normal' | 'sigint' | 'terminal-owner-loss' | 'business-kill'
   | 'business-hangup' | 'host-replacement-refusal' | 'host-stop-disconnect'
@@ -380,6 +388,10 @@ export interface SplitProcessClient {
   /** The ONE declared terminal-owner loss; returns the tagged verified fact. */
   loseTerminalOwner(): Promise<SplitProcessClientTerminal>
   readonly terminalKind: ProcessClientTerminalMode
+  /** Whether this Client runs the real TSP renderer over the scripted pane. */
+  readonly tsp: boolean
+  /** The wire frames emitted by this Client's real TSP renderer (opt-in `tsp` only). */
+  tspFrames(since?: number): Promise<{ readonly frames: readonly SplitProcessTspFrame[]; readonly total: number }>
   /** Send SIGKILL only to the exact live business PID of a business-kill Client. */
   killBusiness(): Promise<{ pid: number; birth: string; signal: 'SIGKILL' }>
   /** Send SIGHUP only to the exact live business PID of a business-hangup Client. */
@@ -711,6 +723,8 @@ export interface StartProcessClientOptions {
   extensionFixture?: 'loader'
   /** Opt-in only: Supervisor-owned controlled Herdr CLI target for this Pane. */
   herdr?: true
+  /** Opt-in only: run the real TSP renderer over a Supervisor-owned scripted TSP pane. */
+  tsp?: true
 }
 
 /** A bounded official record match; never a Worker-supplied predicate. */
@@ -1582,6 +1596,7 @@ class ProcessClient implements SplitProcessClient {
   readonly ready: SplitProcessClientReady
   readonly herdr: PublicDaemonHerdrFacts | null
   readonly terminalKind: ProcessClientTerminalMode
+  readonly tsp: boolean
   readonly #scene: ProcessScene
   #closed = false
   #exitFacts: SplitProcessClientExitFacts | undefined
@@ -1595,6 +1610,7 @@ class ProcessClient implements SplitProcessClient {
     this.ready = payload.ready as SplitProcessClientReady
     this.herdr = payload.herdr ?? null
     this.terminalKind = (payload.terminal ?? 'normal') as ProcessClient['terminalKind']
+    this.tsp = payload.tsp === true
   }
 
   async signal(signal: 'SIGUSR1' | 'SIGUSR2' | 'SIGINT' | 'SIGTERM'): Promise<void> {
@@ -1647,6 +1663,14 @@ class ProcessClient implements SplitProcessClient {
 
   async mouseClick(x: number, y: number): Promise<void> {
     await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_INPUT', { input: { type: 'mouseClick', x, y } })
+  }
+
+  async tspFrames(since = 0): Promise<{ readonly frames: readonly SplitProcessTspFrame[]; readonly total: number }> {
+    const payload = await this.#scene.clientRequest(this.clientId, 'PROCESS_CLIENT_TSP_FRAMES', { since })
+    return {
+      frames: payload.frames as readonly SplitProcessTspFrame[],
+      total: Number(payload.total),
+    }
   }
 
   async submit(text?: string): Promise<void> {
@@ -2797,6 +2821,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.attachRecoveredHostId === undefined ? {} : { attachRecoveredHostId: options.attachRecoveredHostId }),
       ...(options.extensionFixture === undefined ? {} : { extensionFixture: options.extensionFixture }),
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
+      ...(options.tsp === undefined ? {} : { tsp: options.tsp }),
     }
   }
 
@@ -2986,6 +3011,20 @@ class ProcessScene implements SplitProcessScene {
     }
     for (const client of [...this.#clients].reverse()) {
       if (client.closed) continue
+      if (client.tsp) {
+        try {
+          const state = await client.state()
+          if (!state.exited) await client.signal('SIGTERM')
+          const exit = await client.waitForExit(120_000)
+          if (exit.code !== 0 || exit.signal !== null) {
+            throw new Error(`${client.label}: TSP Client exit was ${JSON.stringify(exit)}`)
+          }
+          await client.close()
+        } catch (error) {
+          errors.push(asError(error))
+        }
+        continue
+      }
       if (client.terminalKind === 'business-hangup' || client.terminalKind === 'host-replacement-refusal') {
         // These modes have no normal `/exit` path: only their real terminal may
         // be closed with the declared contract. An unqualified one stays owned

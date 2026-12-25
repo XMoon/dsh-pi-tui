@@ -237,6 +237,8 @@ let assertClientHostMatchesPublished
 let readAuthenticatedIdentity
 let exchangeCookie
 let readJsonFile
+let createSplitTspWireReader
+let SPLIT_TSP_PANE_HELLO
 let processC1Work
 let processC1WorkKind
 /** The ONE prepared MCP external fixture set of this Scene, or undefined. */
@@ -417,9 +419,10 @@ const modulesReady = Promise.all([
   import('../../src/app/remote-process/local-scope.ts'),
   import('./split-process-client.ts'),
   import('./split-process-authentication.ts'),
+  import('./split-process-tsp-pane.mjs'),
   import('@microsoft/tui-test'),
   import('yaml'),
-]).then(([profile, installCache, fixtures, tempLifecycle, pair, upgradeSupport, smokeHarness, nativeIdentity, nativeDarwin, publicObservation, localScope, processClient, authentication, tuiTest, yaml]) => {
+]).then(([profile, installCache, fixtures, tempLifecycle, pair, upgradeSupport, smokeHarness, nativeIdentity, nativeDarwin, publicObservation, localScope, processClient, authentication, splitTspPane, tuiTest, yaml]) => {
   inspectImmutableSplitCandidate = profile.inspectImmutableSplitCandidate
   assertImmutableSplitCandidateUnchanged = profile.assertImmutableSplitCandidateUnchanged
   createSplitSmokeProfile = profile.createSplitSmokeProfile
@@ -460,6 +463,8 @@ const modulesReady = Promise.all([
   createSplitTerminal = processClient.createSplitTerminal
   readOfficialClientRecords = processClient.readOfficialClientRecords
   waitForTerminalExit = processClient.waitForTerminalExit
+  createSplitTspWireReader = splitTspPane.createSplitTspWireReader
+  SPLIT_TSP_PANE_HELLO = splitTspPane.SPLIT_TSP_PANE_HELLO
   openTuiSessions = tuiTest.sessions
   readScopeFiles = authentication.readScopeFiles
   assertPublishedHostMatchesKernel = authentication.assertPublishedHostMatchesKernel
@@ -2180,6 +2185,7 @@ function publicProcessClientFacts(handle) {
     expectedFailure: handle.expectedFailure ?? null,
     privateRpcProof: handle.privateRpcProof === true,
     readAuthorityProof: handle.readAuthorityProof === true,
+    tsp: handle.tsp === true,
     herdr: handle.herdr == null ? null : {
       paneId: handle.herdr.paneId,
       binPath: handle.herdr.binPath,
@@ -10279,6 +10285,7 @@ async function handleStartProcessClient(message) {
   const expectedFailure = message.expectedFailure
   const privateRpcProof = message.privateRpcProof === true
   const readAuthorityProof = message.readAuthorityProof === true
+  const tsp = message.tsp === true
   const recoverFromHostId = message.recoverFromHostId
   const attachRecoveredHostId = message.attachRecoveredHostId
   const extensionFixture = message.extensionFixture
@@ -10319,6 +10326,16 @@ async function handleStartProcessClient(message) {
   }
   if (message.readAuthorityProof !== undefined && message.readAuthorityProof !== true) {
     throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT readAuthorityProof may only be true when set')
+  }
+  if (message.tsp !== undefined && message.tsp !== true) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT tsp may only be true when set')
+  }
+  if (tsp && (terminalMode !== 'normal' || hmr !== undefined || dropPromptAck
+    || startupStop !== undefined || expectedFailure !== undefined
+    || privateRpcProof || readAuthorityProof || extensionFixture !== undefined
+    || recoverFromHostId !== undefined || attachRecoveredHostId !== undefined
+    || message.herdr === true)) {
+    throw new Error('INPUT_UNQUALIFIED: START_PROCESS_CLIENT tsp requires the ordinary ready terminal path')
   }
   if ((startupStop !== undefined || expectedFailure !== undefined)
     && (privateRpcProof || readAuthorityProof)) {
@@ -10552,6 +10569,10 @@ async function handleStartProcessClient(message) {
     readAuthorityRequestPath,
     readAuthorityNonce: undefined,
     readAuthorityOp: undefined,
+    tsp,
+    tspCastPath: tsp ? join(clientDir, 'tsp-wire.cast') : undefined,
+    tspWireReader: tsp ? createSplitTspWireReader() : undefined,
+    tspFrames: [],
     businessKillSent: false,
     businessHangupSent: false,
     replacementRefusalFacts: undefined,
@@ -10654,6 +10675,7 @@ async function handleStartProcessClient(message) {
     SPLIT_PROCESS_CLIENT_MODE: 'surface',
     SPLIT_PROCESS_SCRATCH: scratch,
     SPLIT_PROCESS_CLIENT_RECORD_FILE: recordFile,
+    ...(tsp ? { DSH_PI_TUI_RENDERER: 'tsp' } : {}),
     ...(message.sessionId === undefined ? {} : { SPLIT_PROCESS_CLIENT_SESSION: message.sessionId }),
     ...(hmr === 'replace' ? { SPLIT_PROCESS_CLIENT_HMR_PROBE: '1' } : {}),
     ...(dropPromptAck ? { SPLIT_PROCESS_CLIENT_DROP_PROMPT_ACK: '1' } : {}),
@@ -10731,6 +10753,15 @@ async function handleStartProcessClient(message) {
   // a lifecycle that closed while the native run was in flight still reclaims
   // exactly the shell the run returned.
   handle.openedAt = now()
+  if (handle.tsp) {
+    await withProcessNativeOperation('client-tsp-pane', clientId, async () => {
+      await handle.terminal.startRecording(handle.tspCastPath, { format: 'cast' })
+      // The pane's hello reply sits in the tty input queue until the Client's
+      // real TSP session performs its handshake, exactly as a Tern pane's
+      // answer would. It is written before the Client can consume it as keys.
+      await handle.terminal.write(`\u001b_tsp;r;${JSON.stringify(SPLIT_TSP_PANE_HELLO)}\u001b\\`)
+    })
+  }
   handle.shellPid = Number.isInteger(opened.shell_pid) ? opened.shell_pid : null
   handle.shellIdentity = captureShellIdentity(handle.shellPid, `${label} shell`)
   if (handle.owner !== undefined) {
@@ -10972,6 +11003,7 @@ async function handleStartProcessClient(message) {
     expectedFailure: handle.expectedFailure ?? null,
     privateRpcProof: handle.privateRpcProof === true,
     readAuthorityProof: handle.readAuthorityProof === true,
+    tsp: handle.tsp === true,
     herdr: handle.herdr == null ? null : {
       paneId: handle.herdr.paneId,
       binPath: handle.herdr.binPath,
@@ -11060,6 +11092,27 @@ async function handleProcessClientText(message) {
   }
   const text = await withProcessNativeOperation('client-text', handle.clientId, () => handle.terminal.text({ full: false }))
   return { text }
+}
+
+async function handleProcessClientTspFrames(message) {
+  const handle = requireProcessClientRequest(message, 'PROCESS_CLIENT_TSP_FRAMES')
+  if (!handle.tsp) {
+    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_TSP_FRAMES requires a declared TSP Client')
+  }
+  const since = message.since ?? 0
+  if (!Number.isSafeInteger(since) || since < 0) {
+    throw new Error('INPUT_UNQUALIFIED: PROCESS_CLIENT_TSP_FRAMES since must be a non-negative integer')
+  }
+  const frames = handle.tspWireReader.read(handle.tspCastPath)
+  if (frames.length > 0) await withProcessNativeOperation('client-tsp-wire', handle.clientId, async () => {
+    for (const frame of frames) {
+      handle.tspFrames.push(frame)
+      await handle.terminal.write(
+        `\u001b_tsp;e;${JSON.stringify({ ev: 'ack', sf: frame.sf, s: frame.s })}\u001b\\`,
+      )
+    }
+  })
+  return { frames: handle.tspFrames.slice(since), total: handle.tspFrames.length }
 }
 
 async function handleProcessClientState(message) {
@@ -19732,6 +19785,11 @@ async function dispatch(message) {
       }
       case 'PROCESS_CLIENT_STATE': {
         const payload = await handleProcessClientState(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'PROCESS_CLIENT_TSP_FRAMES': {
+        const payload = await handleProcessClientTspFrames(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }
