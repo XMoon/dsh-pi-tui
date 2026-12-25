@@ -2263,9 +2263,10 @@ export function applyRunnerWithRuntime(
       // committed by `Surface.applyRemoteMainProgress` (never notified).
       surface.setCompletionOwner(sessionId)
       surface.setScheduledTaskCount(sessionScheduleObserver?.countForSession(sessionId) ?? 0)
-      /** Whether this owner attempt has fail-closed terminal progress after a
-       *  Remote generation loss / stream failure, so the next watch's start
-       *  must re-hydrate the Task Center once. */
+      /** Whether this owner attempt's generation-lifecycle fail-closed has
+       *  suspended background progress, so the next watch's start must
+       *  re-hydrate the Task Center once. A stream failure recovers through
+       *  the next generation change, whose fail-closed always runs first. */
       let progressFailedClosed = false
       /** Start the ONE progress watch pinned to one official generation. */
       const startProgressWatch = (watchedGeneration: unknown): void => {
