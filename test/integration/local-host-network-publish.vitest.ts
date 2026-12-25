@@ -32,8 +32,12 @@ import {
   LOCAL_REMOTE_HOST_ROUTE,
   parseLocalRemoteHostIdentity,
 } from '../../src/app/remote-process/local-remote-host-route.ts'
+import { LOCAL_REMOTE_CONTROL_ROUTE } from '../../src/app/remote-process/local-remote-control-route.ts'
 import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../src/runtime/remote/pi-tui-web-access-contract.ts'
-import type { PiTuiHostNetworkFacts } from '../../src/runtime/remote/pi-tui-remote-access-contract.ts'
+import {
+  PI_TUI_REMOTE_ACCESS_NAMESPACE,
+  type PiTuiHostNetworkFacts,
+} from '../../src/runtime/remote/pi-tui-remote-access-contract.ts'
 
 const DSH_VERSION = '0.3.0-rc.5'
 
@@ -110,11 +114,25 @@ async function scene(t: TestContext): Promise<HostPublishScene> {
     setEnabled: async () => ({ state: 'disabled' }),
     getAuthenticatedUrl: async () => ({ url: `${origin}/?token=fixture-token` }),
   }
+  const remoteAccess = {
+    getStatusForOwnerRoute: async () => ({
+      bindHost: '::1',
+      port,
+      listenOrigin: origin,
+      publicUrl: '',
+      trustedHosts: [],
+      advertisedBaseUrl: `${origin}/`,
+      reachability: 'local-only' as const,
+      webserverOverridden: false,
+    }),
+    getLoginUrlForOwnerRoute: async () => ({ url: `${origin}/?token=fixture-token` }),
+  }
   const context = {
     get(name: string): unknown {
       if (name === 'connection') return connection
       if (name === 'webServer') return webServer
       if (name === PI_TUI_WEB_ACCESS_NAMESPACE) return webAccess
+      if (name === PI_TUI_REMOTE_ACCESS_NAMESPACE) return remoteAccess
       return undefined
     },
     reflect: {
@@ -175,11 +193,25 @@ test('publishLocalHost publishes an IPv6 origin and registers/unregisters the re
     assert.equal(identity.advertisedBaseUrl, `${host.origin}/`)
     assert.equal(identity.protocol, 'dsh-pi-tui/local/3')
     assert.equal(identity.instanceId, host.instanceId)
+
+    const remoteControl = host.routes.find(route => route.path === LOCAL_REMOTE_CONTROL_ROUTE)
+    assert.ok(remoteControl !== undefined, 'the remote-control route is registered with the other exact routes')
+    assert.deepEqual(remoteControl.methods, ['POST'])
+    const controlResponse = await remoteControl.fetch(new Request(`${host.origin}${LOCAL_REMOTE_CONTROL_ROUTE}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ schema: 1, instanceId: host.instanceId, op: 'status' }),
+    }))
+    assert.equal(controlResponse.status, 200)
+    const controlBody = await controlResponse.json() as { schema: number; instanceId: string; status: unknown }
+    assert.equal(controlBody.schema, 1)
+    assert.equal(controlBody.instanceId, host.instanceId)
+    assert.equal((controlBody.status as { bindHost: string }).bindHost, '::1')
   } finally {
     await published.unregisterRoutes()
   }
   assert.equal(host.routes.every(route => route.unregistered), true,
-    'unregisterRoutes releases every exact route including remote-host')
+    'unregisterRoutes releases every exact route including remote-host and remote-control')
 })
 
 test('a failed publication rolls back every route including the remote-host route', async t => {
@@ -201,6 +233,7 @@ test('a failed publication rolls back every route including the remote-host rout
     /seat lost before publication/u,
   )
   assert.equal(host.routes.some(route => route.path === LOCAL_REMOTE_HOST_ROUTE), true)
+  assert.equal(host.routes.some(route => route.path === LOCAL_REMOTE_CONTROL_ROUTE), true)
   assert.equal(host.routes.every(route => route.unregistered), true,
     'the publication catch block unregisters every route symmetrically')
 })

@@ -159,7 +159,7 @@ test('a remote host URL with query, fragment or credentials exits 2 without echo
 
 test('remote with no argument or an unknown subcommand exits 2 and lists logout plus host usage', t => {
   forceTty(t, true)
-  for (const args of [['remote'], ['remote', 'statu'], ['remote', 'status'], ['remote', 'link'], ['remote', 'destroy']]) {
+  for (const args of [['remote'], ['remote', 'statu'], ['remote', 'destroy']]) {
     const captured = captureStderr()
     try {
       const { ctx, exitCodes } = mount(t, args)
@@ -167,6 +167,8 @@ test('remote with no argument or an unknown subcommand exits 2 and lists logout 
       assert.deepEqual(exitCodes, [2], args.join(' '))
       const text = captured.lines.join('')
       assert.match(text, /logout/u)
+      assert.match(text, /status/u)
+      assert.match(text, /link/u)
       assert.match(text, /<host-url>|http\(s\)/u)
     } finally {
       captured.restore()
@@ -232,8 +234,58 @@ test('only remote <host-url> enforces the interactive TTY/backend decision; logo
   }
 })
 
-test('remote help exits 0 without publishing a service and logout help is available', t => {
-  for (const args of [['remote', '--help'], ['remote', 'logout', '--help']]) {
+test('headless remote status and link skip the TTY check and publish one remote-control intent each', t => {
+  // No TTY is forced: the headless verbs must not require an interactive terminal.
+  for (const verb of ['status', 'link'] as const) {
+    withBackend(undefined, () => {
+      const { ctx, exitCodes } = mount(t, ['remote', verb])
+      const service = startup(ctx)
+      assert.equal(service?.kind, 'remote-control', verb)
+      assert.deepEqual(service?.control, { verb }, verb)
+      assert.deepEqual(exitCodes, [], verb)
+      assert.equal(ctx.get(TUI_STARTUP_SERVICE), undefined, verb)
+    })
+    // The headless verbs never run the interactive backend/TTY decision.
+    withBackend('direct', () => {
+      const { ctx, exitCodes } = mount(t, ['remote', verb])
+      assert.equal(startup(ctx)?.kind, 'remote-control', verb)
+      assert.deepEqual(exitCodes, [], verb)
+    })
+  }
+})
+
+test('headless remote status and link reject parent/root session flags with exit 2', t => {
+  for (const verb of ['status', 'link'] as const) {
+    for (const args of [
+      ['remote', verb, '--session', 'x'],
+      ['--session', 'x', 'remote', verb],
+      ['remote', verb, '--preset', 'minimal'],
+      ['--preset', 'minimal', 'remote', verb],
+      ['remote', '--relogin', verb],
+      ['--relogin', 'remote', verb],
+      ['remote', verb, '--relogin'],
+      ['-c', 'remote', verb],
+      ['remote', verb, '--continue'],
+    ]) {
+      const captured = captureStderr()
+      try {
+        const { ctx, exitCodes } = mount(t, args)
+        assert.equal(startup(ctx), undefined, args.join(' '))
+        assert.deepEqual(exitCodes, [2], args.join(' '))
+      } finally {
+        captured.restore()
+      }
+    }
+  }
+})
+
+test('remote help exits 0 without publishing a service and logout/status/link help is available', t => {
+  for (const args of [
+    ['remote', '--help'],
+    ['remote', 'logout', '--help'],
+    ['remote', 'status', '--help'],
+    ['remote', 'link', '--help'],
+  ]) {
     const captured = captureStderr()
     try {
       const { ctx, exitCodes } = mount(t, args)

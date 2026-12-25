@@ -26,6 +26,11 @@ import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { PiTuiRemoteAccessHostService } from '../../src/app/host/features/remote-access.ts'
 import type { LocalRemoteHostIdentity } from '../../src/app/remote-process/local-remote-host-route.ts'
 import {
+  createLocalRemoteControlHandler,
+  LOCAL_REMOTE_CONTROL_ROUTE,
+  parseLocalRemoteControlReply,
+} from '../../src/app/remote-process/local-remote-control-route.ts'
+import {
   createLocalRemoteHostHandler,
   LOCAL_REMOTE_HOST_ROUTE,
   parseLocalRemoteHostIdentity,
@@ -277,6 +282,77 @@ test('provided baseUrl trust follows the plaintext listener trustedHosts matrix'
     /not trusted/u,
     'a plaintext Host cannot honor the explicit https-port entry; the port-less entry is the valid reverse-proxy form',
   )
+})
+
+test('the owner-only local remote-control route answers status and link with Web OFF', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountHost(life)
+  const expectedStatus = await host.service.getStatus()
+  const login = await host.service.getLoginUrl(undefined)
+  const exchangeInit: RequestInit & { cache: 'no-store' } = { redirect: 'manual', cache: 'no-store' }
+  const exchange = await fetch(login.url, exchangeInit)
+  assert.equal(exchange.status, 303)
+  const setCookie = exchange.headers.getSetCookie()[0]
+  assert.ok(setCookie !== undefined && setCookie !== '')
+  await exchange.body?.cancel()
+  const cookie = setCookie.split(';', 1)[0]!
+
+  const unregister = (host.ctx.get('connection') as {
+    fetch: { register(route: unknown): () => void | Promise<void> }
+  }).fetch.register({
+    path: LOCAL_REMOTE_CONTROL_ROUTE,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: createLocalRemoteControlHandler(INSTANCE, host.service),
+  })
+  life.defer(async () => { await unregister() })
+
+  const post = async (op: 'status' | 'link', withCookie = true, instanceId = INSTANCE) => await fetch(
+    `${host.origin}${LOCAL_REMOTE_CONTROL_ROUTE}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(withCookie ? { cookie } : {}) },
+      body: JSON.stringify({ schema: 1, instanceId, op }),
+    },
+  )
+
+  assert.equal(host.ctx.reflect.get('webApp'), undefined, 'Web OFF: no Web SPA service')
+  assert.equal(host.ctx.reflect.get('piTuiWebAccess'), undefined, 'the route does not use the Web toggle')
+
+  const refused = await post('status', false)
+  assert.ok([401, 403].includes(refused.status), 'the route rejects a request with no owner peer')
+  await refused.body?.cancel()
+
+  const wrongInstance = await post('status', true, '22222222-2222-4222-8222-222222222222')
+  assert.equal(wrongInstance.status, 409)
+  assert.deepEqual(await wrongInstance.json(), { schema: 1, error: 'REMOTE_INSTANCE_MISMATCH' })
+
+  // An exact-Fetch handler has no Typert Remote invocation on this Context; the
+  // official Connection owner admission is the gate for these route entries.
+  Object.defineProperty(host.ctx, 'invocation', { configurable: true, value: undefined })
+
+  const statusResponse = await post('status')
+  assert.equal(statusResponse.status, 200)
+  assert.match(statusResponse.headers.get('cache-control') ?? '', /no-store/u)
+  const statusReply = parseLocalRemoteControlReply(await statusResponse.text())
+  assert.equal(statusReply.kind, 'status')
+  if (statusReply.kind !== 'status') return
+  assert.equal(statusReply.instanceId, INSTANCE)
+  assert.deepEqual(statusReply.status, expectedStatus)
+
+  const linkResponse = await post('link')
+  assert.equal(linkResponse.status, 200)
+  const linkReply = parseLocalRemoteControlReply(await linkResponse.text())
+  assert.equal(linkReply.kind, 'link')
+  if (linkReply.kind !== 'link') return
+  assert.equal(linkReply.instanceId, INSTANCE)
+  assert.equal(linkReply.advertisedBaseUrl, expectedStatus.advertisedBaseUrl)
+  const parsed = new URL(linkReply.url)
+  const advertised = new URL(expectedStatus.advertisedBaseUrl)
+  assert.equal(parsed.origin, advertised.origin)
+  assert.equal(parsed.pathname, advertised.pathname)
+  assert.equal(parsed.searchParams.getAll('token').length, 1)
+  assert.notEqual(parsed.searchParams.get('token'), '')
 })
 
 test('real interactive exchange and cached precheck authenticate against the official Host stack', async t => {

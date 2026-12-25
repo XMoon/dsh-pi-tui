@@ -884,6 +884,7 @@ test('apply resolves packageRoot/dshVersion lazily for control while sibling ent
   for (const sibling of [
     { kind: 'web-control', control: { verb: 'status' } },
     { kind: 'acp-control', control: { verb: 'status' } },
+    { kind: 'remote-control', control: { verb: 'status' } },
     { kind: 'acp-stdio' },
   ] as const) {
     assert.throws(
