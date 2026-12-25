@@ -144,7 +144,7 @@ export function sanitizeMcpDiagnostic(text: string): string {
   const redacted = text
     .replace(/\bauthorization\s*:\s*[^\r\n]*/giu, 'Authorization: [REDACTED]')
     .replace(/\b(bearer|basic)\s+[^\s,;]+/giu, '$1 [REDACTED]')
-    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]*@)/gu, '$1[REDACTED]@')
+    .replace(/(^|[^a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]+:[^/\s@]*@)/gu, '$1$2[REDACTED]@')
     .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]*/giu, '$1: [REDACTED]')
     .replace(
       /(?<![A-Za-z0-9_])(["']?(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|x[_-]?api[_-]?key|api[_-]?key|apikey|authorization|credentials?|passw(?:or)?d|token|secret)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;)}\]\["']+)/giu,

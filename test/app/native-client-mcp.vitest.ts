@@ -76,6 +76,14 @@ test('sanitizeMcpDiagnostic redacts credential shapes and bounds the text to 300
   assert.ok(bounded.endsWith('...'))
 })
 
+test('sanitizeMcpDiagnostic stays linear on a huge whitespace-free diagnostic token', () => {
+  const started = performance.now()
+  const sanitized = sanitizeMcpDiagnostic('x'.repeat(64 * 1024))
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 250, `sanitizer took ${elapsed}ms on a 64 KiB token`)
+  assert.equal(sanitized.length, 300)
+})
+
 /* ------------------------------------------------------------------------- *
  * Detached DTO validation.
  * ------------------------------------------------------------------------- */
