@@ -1449,6 +1449,20 @@ test('a multi-line Prompt is edited raw and painted line by line', () => {
   assert.ok(lines.some(line => line.includes('second line')), 'the second stored line is painted separately')
 })
 
+test('a non-focused raw Prompt preview strips terminal control sequences', () => {
+  const hostile = '\x1b[2Jpre\x1b[?1049hmid\x1b]52;c;aGVsbG8=\x07post'
+  const view = harness(workspace({
+    mode: 'editor',
+    editor: draft({ focused: 0, title: 'Title', prompt: hostile }),
+  }), { columns: 100, rows: 30 })
+  view.panel.focused = true
+  const raw = view.render().join('\n')
+  assert.ok(raw.includes('premidpost'), `the sanitized prompt text remains visible:\n${raw}`)
+  assert.ok(!raw.includes('\x1b[2J'), 'a non-focused preview never emits CSI clear-screen')
+  assert.ok(!raw.includes('\x1b[?1049h'), 'a non-focused preview never switches the alternate screen')
+  assert.ok(!raw.includes(']52;c;'), 'a non-focused preview never emits OSC 52')
+})
+
 test('a paused task paints a neutral scheduled occurrence, never "final"', () => {
   const paused = task({ id: 'task-paused', title: 'Paused', status: 'paused' })
   const view = harness(workspace({

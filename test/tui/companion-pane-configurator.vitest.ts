@@ -25,6 +25,7 @@ import { createCompanionPanelCatalog, type CompanionPaneSettingsPort } from '../
 import type { CompanionProbeSnapshot } from '../../src/app/companion/pane-controller.ts'
 import type { TuiSettingsDoc } from '../../src/runtime/config-port.ts'
 import type { SettingsWorkspaceCommitOutcome } from '../../src/tui/panels/settings-workspace-panel.ts'
+import { currentPalette } from '../../src/tui/theme/runtime.ts'
 
 const BASE_DOC: TuiSettingsDoc = {
   theme: 'auto',
@@ -462,6 +463,23 @@ test('Enter opens an inline numeric edit that validates, commits, cancels and ow
   assert.equal(h.commits.at(-1)?.field, 'companion-split-percent')
   assert.equal(h.commits.at(-1)?.value, '60')
   assert.equal(h.doc().companionSplitPercent, '60')
+  h.close()
+})
+
+test('an inline numeric edit highlights only the field it edits', async () => {
+  const h = await mountPage()
+  await h.key('\x1b[B')
+  await h.key('\x1b[B') // Min Columns
+  await h.key('\r')
+  assert.match(h.frame(), /Min Columns\s+120_/u)
+  const minValue = h.cellInRow('Min Columns', '120_')
+  const splitValue = h.cellInRow('Split Width %', '45')
+  const rgb = (hex: string): number => Number.parseInt(hex.slice(1), 16)
+  assert.equal(h.vt.getCellFgRgb(minValue.row, minValue.col), rgb(currentPalette.primary),
+    'the edited field is painted in the active primary ink')
+  assert.equal(h.vt.getCellFgRgb(splitValue.row, splitValue.col), rgb(currentPalette.text),
+    'the other numeric field keeps the ordinary text ink')
+  assert.notEqual(h.vt.getCellFgRgb(splitValue.row, splitValue.col), rgb(currentPalette.primary))
   h.close()
 })
 

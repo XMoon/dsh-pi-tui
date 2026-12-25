@@ -558,6 +558,113 @@ test('Esc on a running native attempt cancels the exact attempt and returns to t
   assert.match(viewText(page), /Models & Credentials/u)
 })
 
+test('a late cancel rejection cannot overwrite an authorized settlement or a newer attempt', async () => {
+  const { source, calls } = fakeSource()
+  const listeners = new Set<(event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent) => void>()
+  const emit = (event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent): void => {
+    for (const listener of listeners) listener(event)
+  }
+  source.authorizationEvents = listener => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  let begins = 0
+  source.beginAuthorization = async () => ({
+    kind: 'started',
+    attemptId: begins++ === 0 ? 'auth-race' : 'auth-next',
+  })
+  let rejectCancel: ((error: Error) => void) | undefined
+  source.cancelAuthorization = async id => {
+    calls.push(`cancel:${id}`)
+    await new Promise<void>((_resolve, reject) => { rejectCancel = reject })
+  }
+  const page = openWith(source, { view: 'provider', route: 'anthropic' }, 26)
+  await drainPageTasks()
+  viewText(page)
+  page.handleInput('\r')
+  await drainPageTasks()
+  assert.equal(begins, 1)
+  const clickAction = async (label: string): Promise<void> => {
+    const lines = page.render(100).map(stripTerminalSequences)
+    const row = lines.findIndex(line => line.includes(label))
+    assert.ok(row >= 0, `expected the ${label} action:\n${lines.join('\n')}`)
+    page.onCellPress(2, row)
+    page.onCellClick(2, row)
+    await drainPageTasks()
+  }
+  await clickAction('Cancel current attempt')
+  assert.ok(calls.includes('cancel:auth-race'), calls.join(','))
+  emit({ kind: 'settled', attemptId: 'auth-race', status: 'authorized' })
+  await drainPageTasks()
+  assert.match(viewText(page), /signed in to Anthropic/u)
+  await clickAction('Sign in again (provider)')
+  assert.equal(begins, 2, 'the next attempt starts with its own identity')
+  assert.ok(rejectCancel !== undefined)
+  rejectCancel(new Error('authorization: the attempt is no longer active'))
+  await drainPageTasks()
+  const after = viewText(page)
+  assert.doesNotMatch(after, /cancel request failed/u, 'the late rejection cannot overwrite the newer attempt')
+  assert.doesNotMatch(after, /cancel failed:/u, 'the late rejection cannot publish a stale notice')
+  emit({ kind: 'settled', attemptId: 'auth-next', status: 'cancelled' })
+  await drainPageTasks()
+  assert.match(viewText(page), /sign-in cancelled/u)
+})
+
+test('dispose after a settled authorization sends no cancel for the finished attempt', async () => {
+  const { source, calls } = fakeSource()
+  const listeners = new Set<(event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent) => void>()
+  const emit = (event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent): void => {
+    for (const listener of listeners) listener(event)
+  }
+  source.authorizationEvents = listener => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  source.beginAuthorization = async () => ({ kind: 'started', attemptId: 'auth-settled' })
+  const page = openWith(source, { view: 'provider', route: 'anthropic' }, 26)
+  await drainPageTasks()
+  viewText(page)
+  page.handleInput('\r')
+  await drainPageTasks()
+  emit({ kind: 'settled', attemptId: 'auth-settled', status: 'authorized' })
+  await drainPageTasks()
+  assert.match(viewText(page), /signed in to Anthropic/u)
+  page.dispose()
+  await drainPageTasks()
+  assert.equal(calls.some(call => call.startsWith('cancel:')), false,
+    'a terminal attempt is not cancelled again when the page closes')
+})
+
+test('dispose cancels a live attempt once and absorbs the inactive-attempt race rejection', async () => {
+  const { source, calls } = fakeSource()
+  const listeners = new Set<(event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent) => void>()
+  const emit = (event: import('../../src/runtime/config-port.ts').AuthorizationFlowEvent): void => {
+    for (const listener of listeners) listener(event)
+  }
+  source.authorizationEvents = listener => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+  source.beginAuthorization = async () => ({ kind: 'started', attemptId: 'auth-live' })
+  source.cancelAuthorization = async id => {
+    calls.push(`cancel:${id}`)
+    emit({ kind: 'settled', attemptId: id, status: 'cancelled' })
+    throw new Error('authorization: the attempt is no longer active')
+  }
+  const tasks: Promise<void>[] = []
+  source.run = (_label, task) => { tasks.push(task()) }
+  const page = openWith(source, { view: 'provider', route: 'anthropic' }, 26)
+  await drainPageTasks()
+  viewText(page)
+  page.handleInput('\r')
+  await drainPageTasks()
+  page.dispose()
+  const results = await Promise.allSettled(tasks)
+  assert.ok(calls.includes('cancel:auth-live'), calls.join(','))
+  assert.ok(results.every(result => result.status === 'fulfilled'),
+    `the inactive-attempt race must not leak a rejected owned task: ${JSON.stringify(results)}`)
+})
+
 test('a painted but DISABLED action cannot be clicked into effect', async () => {
   const { source, calls } = fakeSource({ configured: () => false })
   const page = openWith(source, { view: 'provider', route: 'acme' }, 24)

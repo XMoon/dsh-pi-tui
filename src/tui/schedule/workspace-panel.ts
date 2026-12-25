@@ -1913,7 +1913,7 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
           continue
         }
         segments.push({
-          plain: lines.join(' ⏎ '),
+          plain: sanitizedPhysicalLine(lines.join(' ⏎ ')),
           paint: selected ? text => color.textStrong(text) : color.text,
         })
         segments.push({ plain: '  ' })

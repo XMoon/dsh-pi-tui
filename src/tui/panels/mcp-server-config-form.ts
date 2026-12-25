@@ -200,12 +200,13 @@ function fit(text: string, width: number): string {
 
 /** Wrap one field value with a hanging indent, hard-splitting long tokens. */
 function wrapFieldLines(marker: string, label: string, value: string, width: number, valueInk: (text: string) => string): string[] {
-  const prefix = `${label}: `
+  const safeLabel = sanitizedPhysicalLine(label)
+  const prefix = `${safeLabel}: `
   const prefixWidth = visibleWidth(prefix)
   if (prefixWidth + 4 > width) {
     // The label alone fills the row: keep it readable and put the value on the
     // following lines under the content column.
-    const lines = [fit(marker + color.textDim(label), width)]
+    const lines = [fit(marker + color.textDim(safeLabel), width)]
     for (const part of hardWrap(value, Math.max(1, width - 2))) {
       lines.push(fit('  ' + valueInk(part), width))
     }
@@ -276,7 +277,7 @@ export function renderMcpConfigForm(
   for (const row of formRows) {
     if (row.group !== lastGroup) {
       lastGroup = row.group
-      content.push({ text: color.textMuted(row.group), blockStart: content.length })
+      content.push({ text: color.textMuted(sanitizedPhysicalLine(row.group)), blockStart: content.length })
     }
     const focused = formRows[focusIndex]?.id === row.id
     const marker = focused ? color.textStrong('> ', 'primary') : '  '
@@ -305,7 +306,7 @@ export function renderMcpConfigForm(
       lines.push(fit('', width))
       continue
     }
-    lines.push(fit(truncateToWidth(sanitizedPhysicalLine(entry.text), width, '…', false), width))
+    lines.push(fit(entry.text, width))
     if (entry.row !== undefined) {
       const existing = paintedById.get(entry.row.id)
       const absolute = clamped + index

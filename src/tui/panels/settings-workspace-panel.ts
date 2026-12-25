@@ -4565,11 +4565,11 @@ export class SettingsWorkspacePanel implements Component {
      *  `enterDetail` moved the focus to the Detail seat. Only the Web workbench
      *  consumes it; every other embedded page keeps its existing return. */
     webOrigin?: 'rows' | 'detail',
-  ): void {
-    if (row.specialist === undefined) return
+  ): boolean {
+    if (row.specialist === undefined) return false
     // A row whose page is refused right now never starts Host or catalog IO.
-    if (row.specialistAvailable === false) return
-    if (this.specialistPage !== undefined) return
+    if (row.specialistAvailable === false) return false
+    if (this.specialistPage !== undefined) return false
     // SUX-01/02/03/04/05: a Detail tenant is hosted inside the REAL Detail
     // pane, so it must be entered only when that pane really grants a content
     // row — a body row that the pane header would consume is not enough. The
@@ -4584,7 +4584,7 @@ export class SettingsWorkspacePanel implements Component {
         this.intents.rows(),
         this.intents.notice() !== undefined,
       )
-      if (chromeGeometry(plan).contentRows < 1) return
+      if (chromeGeometry(plan).contentRows < 1) return false
     }
     // A grant that cannot paint the page's real content never starts it: the
     // allowlist picker needs a candidate row and the Web Search / Fetch page
@@ -4602,7 +4602,7 @@ export class SettingsWorkspacePanel implements Component {
         || row.specialist === 'web-ui' || row.specialist === 'acp-access'
         ? 1
         : 0
-    if (this.bodyFloor() < floor) return
+    if (this.bodyFloor() < floor) return false
     // SUX-04: a Detail TENANT is mounted into the Detail pane, so the keyboard
     // focus must actually BE that pane. The row/Enter entry already transferred
     // it via enterDetail; a typed `/web` deeplink opens the SAME tenant from the
@@ -4688,7 +4688,7 @@ export class SettingsWorkspacePanel implements Component {
         page = this.intents.createHostNumericSettingsPage?.('shell-execution', done, changed)
         break
     }
-    if (page === undefined) return
+    if (page === undefined) return false
     // The factory may run a synchronous callback that already changed the
     // workspace (a stale request): a page built for a superseded state must not
     // be mounted, and it may never replace an instance another owner mounted
@@ -4696,7 +4696,7 @@ export class SettingsWorkspacePanel implements Component {
     if (this.disposed || this.specialistPage !== undefined
       || this.categoryId !== row.category || this.rowId !== row.id) {
       page.dispose()
-      return
+      return false
     }
     this.specialistPage = page
     this.specialistRow = row.id
@@ -4707,6 +4707,7 @@ export class SettingsWorkspacePanel implements Component {
     this.contentPressed = undefined
     this.bumpRevision()
     this.intents.requestRender()
+    return true
   }
 
   /**
@@ -5435,7 +5436,7 @@ export class SettingsWorkspacePanel implements Component {
     this.specialistPressed = undefined
     this.bumpRevision()
     const row = this.snapshot.rows.find(candidate => candidate.id === 'computer-use')
-    if (row !== undefined) this.openSpecialist(row)
+    if (row === undefined || !this.openSpecialist(row)) this.intents.requestRender()
   }
 
   /**
@@ -6496,7 +6497,12 @@ export class SettingsWorkspacePanel implements Component {
       const origin = this.focus === 'detail' ? 'detail' : 'rows'
       this.focus = 'detail'
       this.bumpRevision()
-      this.openSpecialist(row, this.singleAgentRow(row) ? entry : undefined, origin)
+      if (!this.openSpecialist(row, this.singleAgentRow(row) ? entry : undefined, origin)) {
+        // The focus/revision above are already committed: paint the
+        // authoritative read-only Detail (or the refused mount) instead of
+        // leaving the previous frame armed against this revision.
+        this.intents.requestRender()
+      }
       return
     }
     if (this.focus === 'detail') return

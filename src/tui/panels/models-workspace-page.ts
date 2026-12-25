@@ -352,6 +352,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Whether a cancel lost its race with the Host's own attempt settlement. */
+function authorizationAttemptInactive(error: unknown): boolean {
+  return /no longer active/u.test(errorText(error))
+}
+
 /** The UI's structural read of the Remote adapter's stable failure code (the
  *  page never imports the Remote error class). */
 function errorCode(error: unknown): string | undefined {
@@ -1653,9 +1658,12 @@ export class ModelsWorkspacePage implements Component {
       try {
         await this.source.cancelAuthorization(attemptId)
       } catch (error) {
+        const current = this.auth
+        if (current === undefined || current.attemptId !== attemptId
+          || (current.phase !== 'starting' && current.phase !== 'running')) return
         this.settle(() => {
           this.notice = `cancel failed: ${errorText(error)}`
-          if (this.auth !== undefined) this.auth = { ...this.auth, cancelRequested: false, status: 'cancel request failed — the sign-in may still be running' }
+          this.auth = { ...current, cancelRequested: false, status: 'cancel request failed — the sign-in may still be running' }
           this.cancelledAttempt = undefined
         })
       }
@@ -3503,8 +3511,9 @@ export class ModelsWorkspacePage implements Component {
     // destroyed. Doing the ordinary cancel first could dispose that listener
     // and strand a flow awaiting a lost prompt.
     this.pageController.abort()
-    const attemptId = this.auth?.attemptId
-    if (attemptId !== undefined) {
+    const auth = this.auth
+    const attemptId = auth?.attemptId
+    if (attemptId !== undefined && (auth?.phase === 'starting' || auth?.phase === 'running')) {
       // A native attempt must not outlive the page with an open prompt. The
       // account browser attempt is deliberately NOT cancelled here (it is the
       // Host's, not this page's). The still-live flow subscription must reach a
@@ -3513,7 +3522,11 @@ export class ModelsWorkspacePage implements Component {
       // path settles from the official outcome, so the owned flow task cannot
       // hang on a lost event.
       this.source.run('models cancel sign-in on close', async () => {
-        await this.source.cancelAuthorization(attemptId)
+        try {
+          await this.source.cancelAuthorization(attemptId)
+        } catch (error) {
+          if (!authorizationAttemptInactive(error)) throw error
+        }
       })
     }
     this.clearQuestions()

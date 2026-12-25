@@ -6090,7 +6090,9 @@ export class SessionWorkspacePanel implements Component {
     const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned, scheduled)
     const snippet = sanitizedPhysicalLine(result.snippet)
     const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
-    let line = excerptCells > 0 ? `${marker}${identity}${sourcePrefix}${color.textMuted(' · ')}` : `${marker}${identity}${sourcePrefix}`
+    let line = excerptCells > 0
+      ? `${marker}${archiveMark}${identity}${sourcePrefix}${color.textMuted(' · ')}`
+      : `${marker}${archiveMark}${identity}${sourcePrefix}`
     if (excerptCells > 0) {
       line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
     }

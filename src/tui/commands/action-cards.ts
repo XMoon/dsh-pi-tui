@@ -1084,12 +1084,14 @@ export class ActionCardOverlay implements Component {
   render(width: number): string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     const result = this.layout(safeWidth, this.maxRows)
+    if (safeWidth !== this.paintedWidth || result.rows.length !== this.paintedRows) {
+      this.pressed = undefined
+    }
     this.paintedWidth = safeWidth
     this.paintedRows = result.rows.length
     this.paintedHits = result.hits
     this.paintedBodyRows = result.bodyRows
     this.paintedMaxScroll = result.maxScroll
-    this.pressed = undefined
     return result.rows
   }
 }
