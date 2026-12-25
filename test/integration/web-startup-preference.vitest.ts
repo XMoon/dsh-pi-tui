@@ -165,3 +165,46 @@ test('a DISABLED preference row contributes no writable section', async t => {
     reason: 'settings namespace "pi-tui-web-preferences" is not available in this deployment',
   })
 })
+
+test('the four network fields project from the real schema and setNetwork persists them for the next cold boot', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('web-prefs-network-')
+  const first = await bootPlane(life, root, { resetUserDocument: true })
+  const before = first.port.webStartupPreference.read()
+  assert.ok(before?.network !== undefined, 'the schema defaults project a readable network block')
+  assert.deepEqual(before.network, {
+    bindHost: '127.0.0.1',
+    port: 'auto',
+    publicUrl: '',
+    trustedHosts: [],
+    userOverridden: { bindHost: false, port: false, publicUrl: false, trustedHosts: false },
+  })
+  assert.ok(before.generation !== undefined)
+  const writer = first.port.webStartupPreference.setNetwork
+  assert.ok(writer !== undefined, 'the Remote web preference adapter exposes setNetwork')
+  const next = {
+    bindHost: '::1',
+    port: 3081,
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example'],
+  } as const
+  assert.deepEqual(
+    await writer.call(first.port.webStartupPreference, next, before.revision, before.generation),
+    { kind: 'accepted' },
+  )
+  const after = first.port.webStartupPreference.read()
+  assert.deepEqual(after?.network, {
+    ...next,
+    trustedHosts: ['proxy.example'],
+    userOverridden: { bindHost: true, port: true, publicUrl: true, trustedHosts: true },
+  })
+  const document = JSON.stringify(parseYaml(readFileSync(first.patchPath, 'utf8')) as unknown)
+  for (const fragment of ['"bindHost":"::1"', '"port":3081', '"publicUrl":"https://proxy.example/ui/"', '"trustedHosts":["proxy.example"]']) {
+    assert.ok(document.includes(fragment), `the USER profile patch stores ${fragment}`)
+  }
+
+  await first.dispose()
+  const second = await bootPlane(life, root)
+  const restarted = second.port.webStartupPreference.read()
+  assert.deepEqual(restarted?.network, after?.network, 'a NEW Host cold boot reads the persisted network policy')
+})

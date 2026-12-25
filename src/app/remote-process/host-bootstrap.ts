@@ -26,6 +26,8 @@ import { PI_TUI_HOST_READY_SERVICE } from '../host/host-runtime-ready.ts'
 import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../runtime/remote/pi-tui-file-reference-contract.ts'
 import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../runtime/remote/pi-tui-terminal-progress-contract.ts'
 import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-web-access-contract.ts'
+import { PI_TUI_REMOTE_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-remote-access-contract.ts'
+import { isConcreteBindHost, parseLocalBindOrigin } from '../../runtime/remote/network-policy.ts'
 import { PI_TUI_ACP_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-acp-access-contract.ts'
 import { PI_TUI_SKILLS_NAMESPACE } from '../../runtime/remote/pi-tui-skills-contract.ts'
 import { PI_TUI_AUTHORIZATION_NAMESPACE } from '../../runtime/remote/pi-tui-authorization-contract.ts'
@@ -492,6 +494,7 @@ export function collectHostEntryStatus(
     // frontend itself stays OFF by default: the Host must be Ready with Web
     // disabled, and the toggle must never be a Web-composition prerequisite.
     PI_TUI_WEB_ACCESS_NAMESPACE,
+    PI_TUI_REMOTE_ACCESS_NAMESPACE,
     // The ACP listener control facade is a Host-ready service even though the
     // listener itself stays OFF by default: Ready must not depend on the socket
     // being enabled, only on the control service being reachable.
@@ -529,16 +532,21 @@ export function collectHostEntryStatus(
     readonly protocol?: string
     getOrigin(): string
   } | undefined
-  if (webServer?.host !== '127.0.0.1' || webServer.port === undefined || webServer.port < 1) {
-    throw new Error('local host entry: the Host webserver must bind 127.0.0.1 on a bound loopback HTTP port')
+  if (webServer === undefined || typeof webServer.getOrigin !== 'function') {
+    throw new Error('local host entry: the Host has no official webserver service')
+  }
+  if (typeof webServer.host !== 'string' || !isConcreteBindHost(webServer.host)) {
+    throw new Error('local host entry: the Host webserver must bind a concrete non-wildcard IPv4/IPv6 address')
+  }
+  if (webServer.port === undefined || webServer.port < 1) {
+    throw new Error('local host entry: the Host webserver must bind a concrete HTTP port')
   }
   if (webServer.protocol === 'https:') {
-    throw new Error('local host entry: B1 requires the plain loopback HTTP webserver')
+    throw new Error('local host entry: the Host webserver must stay plaintext HTTP (TLS terminates at a proxy)')
   }
   const origin = webServer.getOrigin()
-  const loopbackPrefix = 'http://127.0.0.1:'
-  if (!origin.startsWith(loopbackPrefix) || !/^\d+$/u.test(origin.slice(loopbackPrefix.length))) {
-    throw new Error(`local host entry: the Host webserver origin is not loopback HTTP (${origin})`)
+  if (parseLocalBindOrigin(origin) === undefined) {
+    throw new Error(`local host entry: the Host webserver origin is not a canonical concrete HTTP origin (${origin})`)
   }
   const rootFiber = (context as unknown as { readonly fiber?: { readonly uid?: number } }).fiber
   return {

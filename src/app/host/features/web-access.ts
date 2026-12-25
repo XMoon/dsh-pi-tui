@@ -60,6 +60,7 @@ import {
   type PiTuiWebAccessAuthenticatedUrl,
   type PiTuiWebAccessStatus,
 } from '../../../runtime/remote/pi-tui-web-access-contract.ts'
+import { PI_TUI_HOST_NETWORK_FACTS, type PiTuiHostNetworkFacts } from '../../../runtime/remote/pi-tui-remote-access-contract.ts'
 import { PI_TUI_WEB_ACCESS_ROWS } from './web-roster.ts'
 
 /** Cordis `FiberState.ACTIVE` (the enum is a const enum with no runtime value). */
@@ -93,11 +94,20 @@ const SHARED_HOST_SERVICES = ['mcpManager', 'terminalController'] as const
 /** The Browser graph rows that must be assembled first and released last. */
 const BROWSER_GRAPH_ROWS = ['modules', 'client-hmr', 'cordis-client-runner'] as const
 const SPA_ROW = 'web-runtime'
+/**
+ * Rows that inject the `webApp` service the SPA runtime provides. They mount
+ * AFTER `web-runtime` and withdraw BEFORE it, or `enableRows` would await a
+ * fiber whose injected service is not yet active (the original deadlock).
+ */
+export const POST_SPA_ROWS = ['remote-connection'] as const
 
 /** The Browser presentation rows, in the production roster's canonical order. */
 const PRESENTATION_ROWS = PI_TUI_WEB_ACCESS_ROWS
   .map(row => row.id)
-  .filter(id => id !== SPA_ROW && !(BROWSER_GRAPH_ROWS as readonly string[]).includes(id))
+  .filter(id =>
+    id !== SPA_ROW
+    && !(BROWSER_GRAPH_ROWS as readonly string[]).includes(id)
+    && !(POST_SPA_ROWS as readonly string[]).includes(id))
 
 /**
  * FROZEN enable order: assemble the browser graph first, then its presentation
@@ -111,6 +121,7 @@ export const PI_TUI_WEB_ACCESS_ENABLE_ORDER: readonly string[] = [
   ...BROWSER_GRAPH_ROWS,
   ...PRESENTATION_ROWS,
   SPA_ROW,
+  ...POST_SPA_ROWS,
 ]
 
 /**
@@ -121,6 +132,7 @@ export const PI_TUI_WEB_ACCESS_ENABLE_ORDER: readonly string[] = [
  * Exported for the same reason as the enable order.
  */
 export const PI_TUI_WEB_ACCESS_DISABLE_ORDER: readonly string[] = [
+  ...[...POST_SPA_ROWS].reverse(),
   SPA_ROW,
   ...[...PRESENTATION_ROWS].reverse(),
   ...[...BROWSER_GRAPH_ROWS].reverse(),
@@ -237,7 +249,9 @@ export class PiTuiWebAccessHostService extends TypertRemoteService {
    *
    * @returns the official authenticated URL of the running Web frontend.
    */
-  async getAuthenticatedUrl(): Promise<PiTuiWebAccessAuthenticatedUrl> {
+  async getAuthenticatedUrl(options?: {
+    readonly base?: 'advertised' | 'bound'
+  }): Promise<PiTuiWebAccessAuthenticatedUrl> {
     const status = await this.getStatus()
     if (status.state !== 'enabled') {
       throw new Error(status.state === 'unavailable'
@@ -248,10 +262,15 @@ export class PiTuiWebAccessHostService extends TypertRemoteService {
     if (webServer === undefined || typeof webServer.getOrigin !== 'function') {
       throw new Error('web access: the Host has no official WebServer service')
     }
+    const facts = this.ctx.reflect.get(PI_TUI_HOST_NETWORK_FACTS) as PiTuiHostNetworkFacts | undefined
+    const boundBase = `${webServer.getOrigin()}/`
+    const baseUrl = options?.base === 'bound'
+      ? boundBase
+      : (facts?.advertisedBaseUrl ?? boundBase)
     const url = resolveOfficialAuthenticatedUrl(
       this.ctx as unknown as PiTuiEntryUrlEmitter,
       webServer,
-      `${webServer.getOrigin()}/`,
+      baseUrl,
     )
     if (url === undefined) {
       throw new Error('web access: the Host has no official authenticated entry URL provider')

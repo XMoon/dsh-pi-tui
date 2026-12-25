@@ -31,6 +31,7 @@ import {
 } from '../../src/app/remote-process/local-web-control.ts'
 import type { LinuxLocalInstanceRecord, VerifiedLocalHost } from '../../src/app/remote-process/local-discovery.ts'
 import { LOCAL_WEB_CONTROL_ROUTE } from '../../src/app/remote-process/local-web-control-route.ts'
+import { LOCAL_REMOTE_HOST_ROUTE } from '../../src/app/remote-process/local-remote-host-route.ts'
 
 const UUID = '11111111-1111-4111-8111-111111111111'
 const OTHER_UUID = '22222222-2222-4222-8222-222222222222'
@@ -149,6 +150,32 @@ function startServer(t: TestContext, initial: HttpReply): Promise<LocalServer> {
 
 function successState(instanceId: string, state: string): HttpReply {
   return { status: 200, body: JSON.stringify({ schema: 1, instanceId, state }) }
+}
+
+function remoteHostReply(record: LinuxLocalInstanceRecord, advertisedBaseUrl = `${record.origin}/`): HttpReply {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      schema: 1,
+      protocol: record.protocol,
+      instanceId: record.instanceId,
+      bundleVersion: record.bundleVersion,
+      dshVersion: record.dshVersion,
+      buildId: record.buildId,
+      hostPlatform: 'linux',
+      advertisedBaseUrl,
+    }),
+  }
+}
+
+function remoteHostThenControl(
+  record: LinuxLocalInstanceRecord,
+  control: HttpReply,
+  advertisedBaseUrl?: string,
+): (call: HttpCall) => HttpReply {
+  return call => call.method === 'GET' && call.path === LOCAL_REMOTE_HOST_ROUTE
+    ? remoteHostReply(record, advertisedBaseUrl)
+    : control
 }
 
 interface RunOptions {
@@ -403,28 +430,36 @@ test('a Host replaced after a write reply is OUTCOME_UNCONFIRMED', async (t) => 
 
 // ── url / open ────────────────────────────────────────────────────────────
 
-test('url prints exactly the Host-returned authenticated URL and nothing else', async (t) => {
+test('url reads remote-host then posts advertised-url and prints exactly the authenticated URL', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, {
-    status: 200,
-    body: JSON.stringify({ schema: 1, instanceId: UUID, url: 'http://127.0.0.1:1/?token=placeholder' }),
-  })
+  const server = await startServer(t, successState(UUID, 'enabled'))
   const record = recordOf(fx.scope, server.origin)
-  // The Host URL origin must equal the authenticated record origin; point both
-  // at the real listener origin instead of the illustrative port above.
   const realUrl = `${server.origin}/?token=opaque-token`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200,
+    body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const result = await run(fx, record, 'url')
   assert.deepEqual(result, { code: 0, stdout: `${realUrl}\n`, stderr: '' })
   assertSingleLine(result.stdout)
-  assert.equal(server.calls.length, 1)
-  assert.deepEqual(JSON.parse(server.calls[0].body), { schema: 1, instanceId: UUID, op: 'url' })
+  assert.equal(server.calls.length, 2)
+  assert.equal(server.calls[0].method, 'GET')
+  assert.equal(server.calls[0].path, LOCAL_REMOTE_HOST_ROUTE)
+  assert.equal(server.calls[0].headers.cookie, 'signed-cookie')
+  assert.equal(server.calls[1].method, 'POST')
+  assert.equal(server.calls[1].path, LOCAL_WEB_CONTROL_ROUTE)
+  assert.equal(server.calls[1].headers.cookie, 'signed-cookie')
+  assert.deepEqual(JSON.parse(server.calls[1].body), { schema: 1, instanceId: UUID, op: 'advertised-url' })
 })
 
 test('url maps the Host disabled reply to WEB_DISABLED', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, error: 'WEB_DISABLED' }) })
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'url')
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, error: 'WEB_DISABLED' }),
+  }))
+  const result = await run(fx, record, 'url')
   assert.equal(result.code, 4)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /^dsh-pi-tui web: WEB_DISABLED: /u)
@@ -433,8 +468,12 @@ test('url maps the Host disabled reply to WEB_DISABLED', async (t) => {
 
 test('url while changing is WEB_CHANGING with exit 5', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, error: 'WEB_CHANGING' }) })
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'url')
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, error: 'WEB_CHANGING' }),
+  }))
+  const result = await run(fx, record, 'url')
   assert.equal(result.code, 5)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /WEB_CHANGING/u)
@@ -446,7 +485,7 @@ test('url rejects each invalid shape against the authenticated origin', async (t
   const record = recordOf(fx.scope, server.origin)
   const valid = server.origin + '/?token=x'
   const reply = (url: string) => ({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url }) })
-  server.setReply(reply(valid))
+  server.setReply(remoteHostThenControl(record, reply(valid)))
   assert.equal((await run(fx, record, 'url')).stdout, valid + '\n')
   for (const badUrl of [
     valid.replace('http:', 'https:'),
@@ -457,14 +496,15 @@ test('url rejects each invalid shape against the authenticated origin', async (t
     valid + '#frag',
     valid.replace('http://', 'http://user:pass@'),
   ]) {
-    server.setReply(reply(badUrl))
+    server.setReply(remoteHostThenControl(record, reply(badUrl)))
     const result = await run(fx, record, 'url')
     assert.equal(result.code, 4, badUrl)
     assert.equal(result.stdout, '')
     assert.match(result.stderr, /WEB_CLI_UNAVAILABLE/u)
     assert.doesNotMatch(result.stderr, /token|user:pass/u)
   }
-  assert.equal(server.calls.length, 8)
+  assert.equal(server.calls.filter(call => call.method === 'GET').length, 8)
+  assert.equal(server.calls.filter(call => call.method === 'POST').length, 8)
 })
 
 test('url fails closed when the Host changes before the URL is read', async (t) => {
@@ -475,18 +515,116 @@ test('url fails closed when the Host changes before the URL is read', async (t) 
   const record = recordOf(fx.scope, server.origin)
   const replacement = recordOf(fx.scope, server.origin, { instanceId: OTHER_UUID })
   let reads = 0
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const result = await run(fx, record, 'url', { current: () => { reads += 1; return reads === 1 ? record : replacement } })
   assert.equal(server.calls.length, 1)
+  assert.equal(server.calls[0].path, LOCAL_REMOTE_HOST_ROUTE)
   assert.equal(result.code, 3)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /HOST_IDENTITY_REFUSED/u)
 })
 
+test('url refuses a stale reply when the Host is replaced after the URL reply', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  const replacement = recordOf(fx.scope, server.origin, { instanceId: OTHER_UUID })
+  const realUrl = `${server.origin}/?token=x`
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
+  let reads = 0
+  const result = await run(fx, record, 'url', { current: () => { reads += 1; return reads >= 3 ? replacement : record } })
+  assert.equal(server.calls.length, 2)
+  assert.equal(result.code, 3)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /HOST_IDENTITY_REFUSED/u)
+})
+
+test('only an explicit 404 remote-host answer falls back to the legacy bound-origin url op', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  const legacyUrl = `${server.origin}/?token=legacy`
+  server.setReply(call => call.method === 'GET' && call.path === LOCAL_REMOTE_HOST_ROUTE
+    ? { status: 404, body: JSON.stringify({ schema: 1, error: 'WEB_CLI_UNAVAILABLE' }) }
+    : { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: legacyUrl }) })
+  const result = await run(fx, record, 'url')
+  assert.deepEqual(result, { code: 0, stdout: `${legacyUrl}\n`, stderr: '' })
+  assert.equal(server.calls.length, 2)
+  assert.equal(server.calls[1].method, 'POST')
+  assert.deepEqual(JSON.parse(server.calls[1].body), { schema: 1, instanceId: UUID, op: 'url' })
+})
+
+test('advertised-url validates the exact public base origin and full entry path', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
+  const advertisedBase = 'https://proxy.example/ui/'
+  const valid = `${advertisedBase}?token=opaque`
+  const reply = (url: string) => ({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url }) })
+  server.setReply(remoteHostThenControl(record, reply(valid), advertisedBase))
+  const success = await run(fx, record, 'url')
+  assert.deepEqual(success, { code: 0, stdout: `${valid}\n`, stderr: '' })
+  assert.deepEqual(JSON.parse(server.calls[1].body), { schema: 1, instanceId: UUID, op: 'advertised-url' })
+  for (const badUrl of [
+    'https://proxy.example/?token=opaque',
+    'https://proxy.example/ui/other?token=opaque',
+    'https://proxy.example.evil/ui/?token=opaque',
+    valid.replace('https:', 'http:'),
+  ]) {
+    server.setReply(remoteHostThenControl(record, reply(badUrl), advertisedBase))
+    const result = await run(fx, record, 'url')
+    assert.equal(result.code, 4, badUrl)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /WEB_CLI_UNAVAILABLE/u)
+  }
+})
+
+test('remote-host preflight failures map to the fixed exit classes and never post', async (t) => {
+  const wrongInstance = (fx: Fixture, origin: string) =>
+    remoteHostReply(recordOf(fx.scope, origin, { instanceId: OTHER_UUID }))
+  type Case = {
+    readonly name: string
+    readonly reply: (fx: Fixture, origin: string) => HttpReply
+    readonly code: number
+    readonly message: RegExp
+  }
+  const cases: readonly Case[] = [
+    { name: 'no response', reply: () => ({ status: 200, body: '', drop: true }), code: 4, message: /WEB_CLI_UNAVAILABLE/u },
+    { name: '401', reply: () => ({ status: 401, body: '{}' }), code: 3, message: /HOST_AUTH_FAILED/u },
+    { name: '403', reply: () => ({ status: 403, body: '{}' }), code: 3, message: /HOST_AUTH_FAILED/u },
+    { name: '409', reply: () => ({ status: 409, body: '{}' }), code: 3, message: /HOST_IDENTITY_REFUSED/u },
+    { name: '503', reply: () => ({ status: 503, body: '{}' }), code: 4, message: /WEB_CLI_UNAVAILABLE/u },
+    { name: 'malformed 200', reply: () => ({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID }) }), code: 4, message: /WEB_CLI_UNAVAILABLE/u },
+    { name: 'instance mismatch', reply: wrongInstance, code: 3, message: /HOST_IDENTITY_REFUSED/u },
+  ]
+  for (const item of cases) {
+    const fx = fixture(t)
+    const server = await startServer(t, successState(UUID, 'enabled'))
+    const record = recordOf(fx.scope, server.origin)
+    server.setReply(call => call.method === 'GET' && call.path === LOCAL_REMOTE_HOST_ROUTE
+      ? item.reply(fx, server.origin)
+      : { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: `${server.origin}/?token=x` }) })
+    const result = await run(fx, record, 'url')
+    assert.equal(result.code, item.code, item.name)
+    assert.equal(result.stdout, '', item.name)
+    assert.match(result.stderr, item.message, item.name)
+    assert.equal(server.calls.filter(call => call.method === 'POST').length, 0, `${item.name}: must not POST`)
+    assert.equal(server.calls.filter(call => call.method === 'GET').length, 1, `${item.name}: one preflight read`)
+  }
+})
+
 test('open uses the local opener with the authenticated URL and reports only browser=requested', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: `${'http://127.0.0.1:4444'}/?token=x` }) })
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
   const realUrl = `${server.origin}/?token=opaque`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const spawned: { command: string; args: readonly string[] }[] = []
   class FakeChild extends EventEmitter {
     unref(): void {}
@@ -497,7 +635,7 @@ test('open uses the local opener with the authenticated URL and reports only bro
     setImmediate(() => { child.emit('spawn'); child.emit('exit', 0, null) })
     return child
   }) as unknown as typeof import('node:child_process').spawn
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', { deps: { spawn: fakeSpawn } })
+  const result = await run(fx, record, 'open', { deps: { spawn: fakeSpawn } })
   assert.deepEqual(result, { code: 0, stdout: 'browser=requested\n', stderr: '' })
   assert.equal(spawned.length, 1)
   assert.equal(spawned[0].command, 'xdg-open')
@@ -506,9 +644,12 @@ test('open uses the local opener with the authenticated URL and reports only bro
 
 test('open reports a spawn error as BROWSER_LAUNCH_UNAVAILABLE without argv', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: `${'http://127.0.0.1:4444'}/?token=x` }) })
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
   const realUrl = `${server.origin}/?token=opaque`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   class FakeChild extends EventEmitter {
     unref(): void {}
   }
@@ -517,7 +658,7 @@ test('open reports a spawn error as BROWSER_LAUNCH_UNAVAILABLE without argv', as
     setImmediate(() => { child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })) })
     return child
   }) as unknown as typeof import('node:child_process').spawn
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', { deps: { spawn: fakeSpawn } })
+  const result = await run(fx, record, 'open', { deps: { spawn: fakeSpawn } })
   assert.equal(result.code, 4)
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
@@ -526,9 +667,12 @@ test('open reports a spawn error as BROWSER_LAUNCH_UNAVAILABLE without argv', as
 
 test('open reports non-zero opener exit, waiting for Windows even beyond the POSIX observation window', async (t) => {
   const fx = fixture(t)
-  const server = await startServer(t, { status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: `${'http://127.0.0.1:4444'}/?token=x` }) })
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
   const realUrl = `${server.origin}/?token=opaque`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const systemRoot = process.env.SystemRoot
   if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
   t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
@@ -552,7 +696,7 @@ test('open reports non-zero opener exit, waiting for Windows even beyond the POS
       })
       return child
     }) as unknown as typeof import('node:child_process').spawn
-    const result = await run(fx, recordOf(fx.scope, server.origin), 'open', {
+    const result = await run(fx, record, 'open', {
       deps: { platform, spawn: fakeSpawn, openerWaitMs: 0 },
     })
     assert.equal(result.code, 4)
@@ -566,8 +710,11 @@ test('open reports non-zero opener exit, waiting for Windows even beyond the POS
 test('a hung Windows opener is bounded and reported as BROWSER_LAUNCH_UNAVAILABLE', async (t) => {
   const fx = fixture(t)
   const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
   const realUrl = `${server.origin}/?token=opaque`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const systemRoot = process.env.SystemRoot
   if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
   t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
@@ -582,7 +729,7 @@ test('a hung Windows opener is bounded and reported as BROWSER_LAUNCH_UNAVAILABL
     setImmediate(() => { child.emit('spawn') })
     return child
   }) as unknown as typeof import('node:child_process').spawn
-  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', {
+  const result = await run(fx, record, 'open', {
     deps: { platform: 'win32', spawn: fakeSpawn, windowsOpenerWaitMs: 25 },
   })
   assert.equal(result.code, 4)
@@ -595,8 +742,11 @@ test('a hung Windows opener is bounded and reported as BROWSER_LAUNCH_UNAVAILABL
 test('a Windows opener that never spawns is released at the spawn deadline and a late spawn cannot re-arm the timer', async (t) => {
   const fx = fixture(t)
   const server = await startServer(t, successState(UUID, 'enabled'))
+  const record = recordOf(fx.scope, server.origin)
   const realUrl = `${server.origin}/?token=opaque`
-  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  server.setReply(remoteHostThenControl(record, {
+    status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }),
+  }))
   const systemRoot = process.env.SystemRoot
   if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
   t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
@@ -616,7 +766,7 @@ test('a Windows opener that never spawns is released at the spawn deadline and a
   }) as unknown as typeof import('node:child_process').spawn
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
-    const pending = run(fx, recordOf(fx.scope, server.origin), 'open', {
+    const pending = run(fx, record, 'open', {
       deps: { platform: 'win32', spawn: fakeSpawn },
     })
     await spawnCalled

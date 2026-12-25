@@ -113,6 +113,12 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files' },
   { id: 'ui-settings', name: '@deepseek-ai/dsh-client-ui-settings' },
   { id: 'ui-settings-general', name: '@deepseek-ai/dsh-client-ui-settings-general' },
+  // Official device pairing/management Host service and its Browser surface.
+  { id: 'device-hub', name: '@deepseek-ai/dsh-device-hub' },
+  { id: 'ui-device-info', name: '@deepseek-ai/dsh-client-ui-device-info' },
+  // The Browser remote-connection Host service injects `webApp`; the toggle
+  // mounts it AFTER the SPA runtime provider is active.
+  { id: 'remote-connection', name: '@deepseek-ai/dsh-client-remote-connection' },
   { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models' },
   // Live Loader snapshot Remote for the existing Web plugin-management surface.
   { id: 'plugin-inventory', name: '@deepseek-ai/dsh-host-plugin-inventory' },

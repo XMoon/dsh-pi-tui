@@ -25,6 +25,7 @@ import { PI_TUI_HOST_CONTRIBUTION } from '../../runtime/remote/pi-tui-remote-con
 import { PI_TUI_FILE_REFERENCES_NAMESPACE } from '../../runtime/remote/pi-tui-file-reference-contract.ts'
 import { PI_TUI_TERMINAL_PROGRESS_NAMESPACE } from '../../runtime/remote/pi-tui-terminal-progress-contract.ts'
 import { PI_TUI_WEB_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-web-access-contract.ts'
+import { PI_TUI_REMOTE_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-remote-access-contract.ts'
 import { PI_TUI_ACP_ACCESS_NAMESPACE } from '../../runtime/remote/pi-tui-acp-access-contract.ts'
 import { PI_TUI_HOST_USER_SHELL_NAMESPACE } from '../../runtime/remote/pi-tui-host-user-shell-contract.ts'
 import { PI_TUI_SKILLS_NAMESPACE } from '../../runtime/remote/pi-tui-skills-contract.ts'
@@ -44,6 +45,7 @@ import {
   type LiveAgentLike as TerminalProgressLiveAgentLike,
 } from './features/terminal-progress.ts'
 import { PiTuiWebAccessHostService } from './features/web-access.ts'
+import { PiTuiRemoteAccessHostService } from './features/remote-access.ts'
 import { PiTuiAcpAccessHostService } from './features/acp-access.ts'
 import { PiTuiHostUserShellService } from './features/host-user-shell.ts'
 import type { HostShellServiceLike } from '../../runtime/host-shell-capability.ts'
@@ -237,6 +239,11 @@ export async function apply(ctx: Context): Promise<void> {
     })
     fibers.push(webAccessFiber)
     await webAccessFiber
+    const remoteAccessFiber = ctx.inject(PiTuiRemoteAccessHostService.inject, pluginCtx => {
+      new PiTuiRemoteAccessHostService(pluginCtx)
+    })
+    fibers.push(remoteAccessFiber)
+    await remoteAccessFiber
     // The local ACP listener control facade: a stateless forwarder to the
     // Host-entry-owned runtime controller (`piTuiAcpOwner`). The listener itself
     // is owned by the entry, NOT by this business fiber, so a profile
@@ -421,6 +428,7 @@ export async function apply(ctx: Context): Promise<void> {
     assertPrivateBinding(ctx, 'piTuiFileReferences', PI_TUI_FILE_REFERENCES_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiTerminalProgress', PI_TUI_TERMINAL_PROGRESS_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiWebAccess', PI_TUI_WEB_ACCESS_NAMESPACE)
+    assertPrivateBinding(ctx, PI_TUI_REMOTE_ACCESS_NAMESPACE, PI_TUI_REMOTE_ACCESS_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiAcpAccess', PI_TUI_ACP_ACCESS_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiHostUserShell', PI_TUI_HOST_USER_SHELL_NAMESPACE)
     assertPrivateBinding(ctx, 'piTuiSkills', PI_TUI_SKILLS_NAMESPACE)

@@ -683,6 +683,33 @@ test('canonical loopback origin without a port accepts HTTP port 80 and its defa
   }
 })
 
+test('a concrete LAN or IPv6 bind origin is accepted while wildcard and non-plaintext origins stay refused', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    for (const origin of ['http://192.168.1.4:41001', 'http://[::1]:41001', 'http://10.0.0.2']) {
+      const record = recordFor(scope, { origin })
+      writeLocalRecord(scope, record)
+      assert.deepEqual(readLocalRecord(scope), record)
+    }
+    for (const origin of [
+      'http://0.0.0.0:41001',
+      'http://[::]:41001',
+      'https://192.168.1.4:41001',
+      'http://localhost:41001',
+    ]) {
+      writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify(recordFor(scope, { origin }))}\n`, { mode: 0o600 })
+      assert.throws(
+        () => readLocalRecord(scope),
+        (error: unknown) => error instanceof LocalScopeError && error.code === 'LOCAL_FILE_UNSAFE',
+        origin,
+      )
+    }
+  } finally {
+    cleanup(value.root)
+  }
+})
+
 test('only the missing launch and changed launch instance are typed publication-change candidates', t => {
   const value = fixture(t)
   try {

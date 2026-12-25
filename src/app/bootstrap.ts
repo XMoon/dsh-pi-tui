@@ -2814,6 +2814,7 @@ export function applyRunnerWithRuntime(
         hostFile: backend.hostFile,
         // M5-W PR-C: the Split-Client Web frontend control (`/web`).
         webAccess: backend.webAccess,
+        remoteAccess: backend.remoteAccess,
         // PO-1B: the Split-Client local ACP listener control (Settings row).
         acpAccess: backend.acpAccess,
         // FR3: the ONE official Host MCP manager port for the Settings page.

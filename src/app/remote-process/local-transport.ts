@@ -372,7 +372,8 @@ function cookieWebSocketFactory(
   diag: Diag,
   includeCookie: boolean,
 ): (url: string) => ConnectionWebSocketLike {
-  const port = new URL(origin).port
+  const bound = new URL(origin)
+  const port = bound.port
   let created = 0
   return url => {
     const parsed = new URL(url)
@@ -380,7 +381,7 @@ function cookieWebSocketFactory(
       parsed.protocol !== 'ws:'
       || parsed.username !== ''
       || parsed.password !== ''
-      || parsed.hostname !== '127.0.0.1'
+      || parsed.hostname !== bound.hostname
       || parsed.port !== port
     ) {
       throw new Error(`local transport: refusing a WebSocket outside the authenticated Host origin (${url})`)

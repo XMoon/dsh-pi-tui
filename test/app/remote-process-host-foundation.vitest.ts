@@ -16,7 +16,7 @@ import { createRequire } from 'node:module'
 import { test } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { symbols, type Context } from '@deepseek-ai/cordis'
-import { HOST_ONLY_PATCH } from '../../src/app/remote-process/local-host-entry.ts'
+import { HOST_ONLY_PATCH, hostOnlyPatchForNetwork } from '../../src/app/remote-process/local-host-entry.ts'
 import {
   assertHostOnlyComposition,
   assertHostRuntimeColdAdmission,
@@ -54,6 +54,55 @@ const OVERLAY_ENTRIES = parseYaml(HOST_ONLY_PATCH, {
   customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
 }) as OverlayEntry[]
 const OVERLAY_ROWS = OVERLAY_ENTRIES.flatMap(entry => entry.insert ?? [entry])
+
+function overlayRowsOf(text: string): OverlayEntry[] {
+  return (parseYaml(text, {
+    customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
+  }) as OverlayEntry[]).flatMap(entry => entry.insert ?? [entry])
+}
+
+test('hostOnlyPatchForNetwork injects the two axes without changing the static baseline', () => {
+  assert.doesNotMatch(HOST_ONLY_PATCH, /publicUrl:/u, 'the static baseline keeps no network override')
+  const defaultPatch = hostOnlyPatchForNetwork({
+    listen: { kind: 'policy', bindHost: '127.0.0.1', port: 3081 },
+    publicUrl: '',
+    trustedHosts: [],
+  })
+  const defaultRows = overlayRowsOf(defaultPatch)
+  assert.deepEqual(defaultRows.find(row => row.id === 'webserver')?.config, { host: '127.0.0.1', port: 3081 })
+  assert.deepEqual(defaultRows.find(row => row.id === 'split-host-connection')?.config, { trustedHosts: [] })
+  const defaultWebRuntime = defaultRows.find(row => row.id === 'web-runtime')
+  assert.equal(defaultWebRuntime?.config?.publicUrl, undefined)
+  assert.equal(defaultWebRuntime?.config?.openBrowser, false)
+
+  const lanPatch = hostOnlyPatchForNetwork({
+    listen: { kind: 'policy', bindHost: '::1', port: 3081 },
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example', '127.0.0.1:3081'],
+  })
+  const lanRows = overlayRowsOf(lanPatch)
+  assert.deepEqual(lanRows.find(row => row.id === 'webserver')?.config, { host: '::1', port: 3081 })
+  assert.deepEqual(lanRows.find(row => row.id === 'split-host-connection')?.config, {
+    trustedHosts: ['proxy.example', '127.0.0.1:3081'],
+  })
+  const lanWebRuntime = lanRows.find(row => row.id === 'web-runtime')
+  assert.equal(lanWebRuntime?.config?.publicUrl, 'https://proxy.example/ui/')
+  assert.equal(lanWebRuntime?.config?.openBrowser, false, 'the other fixed Web values survive the publicUrl merge')
+
+  const overriddenPatch = hostOnlyPatchForNetwork({
+    listen: { kind: 'overridden' },
+    publicUrl: 'https://proxy.example/ui/',
+    trustedHosts: ['proxy.example'],
+  })
+  const overriddenRows = overlayRowsOf(overriddenPatch)
+  assert.equal(overriddenRows.find(row => row.id === 'webserver')?.config, undefined,
+    'an advanced webserver override is never rewritten')
+  assert.deepEqual(overriddenRows.find(row => row.id === 'split-host-connection')?.config, {
+    trustedHosts: ['proxy.example'],
+  })
+  assert.equal(overriddenRows.find(row => row.id === 'web-runtime')?.config?.publicUrl,
+    'https://proxy.example/ui/')
+})
 
 /** The bundle's OWN patch, read from the tracked file the profile installs. */
 const BUNDLE_ENTRIES = parseYaml(
@@ -1090,6 +1139,7 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   services.set('piTuiFileReferences', {})
   services.set('piTuiTerminalProgress', { records: new Map() })
   services.set('piTuiWebAccess', {})
+  services.set('piTuiRemoteAccess', {})
   services.set('piTuiAcpAccess', {})
   services.set('piTuiSkills', { activeSubscriptions: 0 })
   services.set('piTuiAuthorization', { activeAttempts: 0 })
@@ -1421,6 +1471,11 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
     () => collectStatus(missingPrivateService, { profile: 'pi-tui' }),
     /piTuiFileReferences/u,
     'a missing live private service must fail even when the readiness marker exists',
+  )
+  assert.throws(
+    () => collectStatus(hostContext(baselineRows(), { piTuiRemoteAccess: undefined }), { profile: 'pi-tui' }),
+    /piTuiRemoteAccess/u,
+    'the new remote-access Host service is a Ready prerequisite',
   )
 })
 

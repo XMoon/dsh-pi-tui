@@ -352,6 +352,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     readonly hostFile: TuiCommandRunner['hostFile']
     /** M5-W PR-C: the Split-Client Web frontend control (`/web`). */
     readonly webAccess: TuiCommandRunner['webAccess']
+    /** PR-1A: the Split-Client remote-access network/login-link port. */
+    readonly remoteAccess?: TuiCommandRunner['remoteAccess']
     /** PO-1B: the Split-Client local ACP listener control (`/settings → Tools`). */
     readonly acpAccess: TuiCommandRunner['acpAccess']
     /** FR3: the ONE official Host MCP manager port (Settings MCP page). */
@@ -1591,6 +1593,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       // layer owns every read/write through this ONE port; the presenters never
       // reach the Host.
       webAccess: deps.backend.webAccess,
+      ...(deps.backend.remoteAccess === undefined ? {} : { remoteAccess: deps.backend.remoteAccess }),
       // PO-1B / PR-B: the Split-Client local ACP listener control for the
       // `Settings → Host → ACP access` page (and the TSP native picker).
       acpAccess: deps.backend.acpAccess,

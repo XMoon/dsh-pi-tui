@@ -45,6 +45,11 @@ import {
   type LocalWebControlReply,
   type LocalWebControlState,
 } from './local-web-control-route.ts'
+import {
+  LOCAL_REMOTE_HOST_ROUTE,
+  parseLocalRemoteHostIdentity,
+  type LocalRemoteHostIdentity,
+} from './local-remote-host-route.ts'
 
 /** The fixed failure vocabulary of the headless Web CLI. */
 export type WebControlErrorCode =
@@ -271,6 +276,61 @@ async function callWebControl(
   }
 }
 
+/** One bounded observation of the owner-only remote-host identity route. */
+interface RemoteHostIdentityResult {
+  readonly status: number
+  readonly identity?: LocalRemoteHostIdentity
+}
+
+/**
+ * Read `GET /api/pi-tui.remote-host` with the same authenticated cookie,
+ * no-store/manual-redirect policy and bounded body used by the Web CLI route.
+ * A non-200 answer carries no parsed identity; malformed 200 stays status 200
+ * with no identity so the caller reports WEB_CLI_UNAVAILABLE.
+ */
+async function callRemoteHostIdentity(
+  verified: VerifiedLocalHost,
+  deps: LocalWebControlDeps,
+): Promise<RemoteHostIdentityResult> {
+  const signal = deps.signal === undefined
+    ? AbortSignal.timeout(LOCAL_WEB_CONTROL_TIMEOUT_MS)
+    : AbortSignal.any([deps.signal, AbortSignal.timeout(LOCAL_WEB_CONTROL_TIMEOUT_MS)])
+  const fetchImpl = deps.fetch ?? fetch
+  let response: Response
+  try {
+    const init: LocalRequestInit = {
+      method: 'GET',
+      headers: { cookie: verified.cookie },
+      redirect: 'manual',
+      cache: 'no-store',
+      signal,
+    }
+    response = await fetchImpl(`${verified.record.origin}${LOCAL_REMOTE_HOST_ROUTE}`, init)
+  } catch {
+    return { status: 0 }
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel()
+    return { status: response.status }
+  }
+  let text: string | undefined
+  try {
+    text = await readBoundedResponse(response, LOCAL_WEB_CONTROL_MAX_RESPONSE_BYTES)
+  } catch {
+    text = undefined
+  }
+  const contentType = response.headers.get('content-type') ?? ''
+  const cacheControl = response.headers.get('cache-control') ?? ''
+  if (text === undefined || !/^application\/json\b/iu.test(contentType) || !/\bno-store\b/iu.test(cacheControl)) {
+    return { status: response.status }
+  }
+  try {
+    return { status: 200, identity: parseLocalRemoteHostIdentity(JSON.parse(text) as unknown) }
+  } catch {
+    return { status: 200 }
+  }
+}
+
 /**
  * Prove the reply still belongs to the authenticated Host: the reply must echo
  * THIS instance, the same-scope registry must still name the SAME instance and
@@ -286,6 +346,15 @@ function assertReplyBelongsToAuthenticatedHost(
   if (reply.instanceId !== verified.identity.instanceId) {
     throw new WebControlError('HOST_IDENTITY_REFUSED', 'the Host reply names a different instance')
   }
+  assertAuthenticatedHostCurrent(verified, scope, deps)
+}
+
+/** Re-prove the same-scope registry record and fresh kernel identity. */
+function assertAuthenticatedHostCurrent(
+  verified: VerifiedLocalHost,
+  scope: LocalScopeIdentity,
+  deps: LocalWebControlDeps,
+): void {
   const readRecord = deps.readRecord ?? readLocalRecord
   const current = readRecord(scope)
   if (current === undefined || !sameLocalInstanceRecord(current, verified.record)) {
@@ -295,20 +364,27 @@ function assertReplyBelongsToAuthenticatedHost(
   assertKernel(verified.record)
 }
 
-/** Validate the official authenticated URL before printing/opening it. */
-function assertAuthenticatedWebUrl(raw: string, origin: string): string {
+/**
+ * Validate the official authenticated URL before printing/opening it: it must
+ * match the chosen canonical base origin AND its full entry pathname, with
+ * exactly one non-empty `token` parameter.
+ */
+function assertAuthenticatedWebUrl(raw: string, expectedBaseUrl: string): string {
   let url: URL
+  let base: URL
   try {
     url = new URL(raw)
+    base = new URL(expectedBaseUrl)
   } catch {
     throw new WebControlError('WEB_CLI_UNAVAILABLE', 'the Host returned an unparsable Web URL')
   }
   const tokens = url.searchParams.getAll('token')
   const keys = [...url.searchParams.keys()]
   if (
-    url.protocol !== 'http:'
-    || url.origin !== origin
-    || url.pathname !== '/'
+    (url.protocol !== 'http:' && url.protocol !== 'https:')
+    || url.origin !== base.origin
+    || url.pathname !== base.pathname
+    || !base.pathname.endsWith('/')
     || url.username !== ''
     || url.password !== ''
     || url.hash !== ''
@@ -484,7 +560,41 @@ export async function runLocalWebControl(
       }
       case 'url':
       case 'open': {
-        const result = await callWebControl(verified, 'url', deps)
+        // New CLI: read the remote-host authority FIRST; only an explicit 404
+        // old-Host answer falls back to the legacy bound-origin URL operation.
+        const remoteHost = await callRemoteHostIdentity(verified, deps)
+        if (remoteHost.status === 0) throw readRequestFailure(verified, scope, deps)
+        if (remoteHost.status === 401 || remoteHost.status === 403) {
+          throw new WebControlError('HOST_AUTH_FAILED', 'the Host rejected the authenticated Web CLI request')
+        }
+        if (remoteHost.status === 409) {
+          throw new WebControlError('HOST_IDENTITY_REFUSED', 'the Host reply names a different instance')
+        }
+        let expectedBaseUrl: string
+        let operation: LocalWebControlOp
+        if (remoteHost.status === 404) {
+          expectedBaseUrl = `${verified.record.origin}/`
+          operation = 'url'
+        } else if (remoteHost.status === 200 && remoteHost.identity !== undefined) {
+          const identity = remoteHost.identity
+          if (
+            identity.instanceId !== verified.identity.instanceId
+            || identity.protocol !== verified.identity.protocol
+            || identity.bundleVersion !== verified.identity.bundleVersion
+            || identity.dshVersion !== verified.identity.dshVersion
+            || identity.buildId !== verified.identity.buildId
+          ) {
+            throw new WebControlError('HOST_IDENTITY_REFUSED', 'the Host remote identity differs from the authenticated instance')
+          }
+          expectedBaseUrl = identity.advertisedBaseUrl
+          operation = 'advertised-url'
+        } else {
+          throw new WebControlError('WEB_CLI_UNAVAILABLE', 'the Host returned no readable remote identity')
+        }
+        // The same-scope record/kernel identity is re-proved after the
+        // pre-flight read and BEFORE the URL-producing POST is admitted.
+        assertAuthenticatedHostCurrent(verified, scope, deps)
+        const result = await callWebControl(verified, operation, deps)
         if (result.status === 0) throw readRequestFailure(verified, scope, deps)
         if (result.status === 401 || result.status === 403) {
           throw new WebControlError('HOST_AUTH_FAILED', 'the Host rejected the authenticated Web CLI request')
@@ -509,7 +619,7 @@ export async function runLocalWebControl(
           throw new WebControlError('WEB_CLI_UNAVAILABLE', 'the Host returned no readable authenticated Web URL')
         }
         assertReplyBelongsToAuthenticatedHost(verified, result.reply, scope, deps)
-        const url = assertAuthenticatedWebUrl(result.reply.url, verified.record.origin)
+        const url = assertAuthenticatedWebUrl(result.reply.url, expectedBaseUrl)
         if (intent.verb === 'url') return { code: 0, stdout: `${url}\n`, stderr: '' }
         await launchBrowser(url, deps)
         return { code: 0, stdout: 'browser=requested\n', stderr: '' }
