@@ -67,6 +67,10 @@ import { runDetached } from '../../runtime/process/tasks.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
+import type {
+  LocalRemoteHostIdentity,
+  LocalRemoteHostPlatform,
+} from './local-remote-host-route.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { LocalClientTransport } from './local-transport.ts'
 import type { ClientHandoffRestoreMode } from '../../runtime/session-lifecycle-port.ts'
@@ -114,6 +118,26 @@ export type LocalClientHostFacts =
   | (LocalClientHostFactsShared & { readonly schema: 2; readonly hostKernelIdentity: import('../../runtime/native-process/identity.ts').DarwinKernelProcessIdentity })
   | (LocalClientHostFactsShared & { readonly schema: 3; readonly hostKernelIdentity: import('../../runtime/native-process/identity.ts').Win32KernelProcessIdentity })
 
+/** The authenticated remote Host facts projected into Client status. It has
+ *  no fake local PID, scope or local path fields. */
+export interface RemoteClientHostFacts {
+  readonly kind: 'remote'
+  readonly baseUrl: string
+  readonly instanceId: string
+  readonly protocol: string
+  readonly bundleVersion: string
+  readonly dshVersion: string
+  readonly buildId: string
+  readonly hostPlatform: LocalRemoteHostPlatform
+}
+
+/** The discriminated Host target of one Client composition. Local targets keep
+ *  the existing kernel identity record; remote targets carry only the
+ *  authenticated remote Host identity and canonical base URL. */
+export type ClientHostTarget =
+  | { readonly kind: 'local'; readonly record: LocalInstanceRecord }
+  | { readonly kind: 'remote'; readonly identity: LocalRemoteHostIdentity; readonly baseUrl: string }
+
 /** A status snapshot built from the official Connection at call time. */
 export interface LocalClientStatus {
   readonly processRole: 'client'
@@ -147,7 +171,7 @@ export interface LocalClientStatus {
   readonly rootFiberUid?: number
   readonly extensionService: { readonly present: true }
   readonly startupFacts: { readonly sessionId?: string; readonly presetId?: string; readonly sessionLaunch?: CliSessionLaunchIntent }
-  readonly host?: LocalClientHostFacts
+  readonly host?: LocalClientHostFacts | RemoteClientHostFacts
   readonly generationId?: number
   readonly hostHome?: string
   /** Active lazy WebSocket wrappers; one while connected. */
@@ -199,8 +223,8 @@ export interface LocalClientRunnerMountInput {
 export interface LocalClientComposition {
   /** Official transport installed on this same Client Context. */
   readonly transport?: LocalClientTransport
-  /** Authenticated Host identity the transport was verified against. */
-  readonly host?: LocalInstanceRecord
+  /** Authenticated Host target the transport was verified against. */
+  readonly host?: ClientHostTarget
   /**
    * Internal mode selector: the frozen B1 `qualification` default (JSONL
    * stdin/stdout control, no Client domains, no surface) or the split
@@ -323,12 +347,32 @@ export interface LocalClientHandle {
  *  Windows Host (PowerShell); schema 1/2 keep the POSIX Bash grammar. The Client
  *  OS never participates, and a missing authenticated publication has no
  *  dialect at all. */
-export function hostShellPathLiteralDialectOf(host: Pick<LocalInstanceRecord, 'schema'>): HostShellPathLiteralDialect {
-  return host.schema === 3 ? 'powershell' : 'bash'
+export function hostShellPathLiteralDialectOf(host: ClientHostTarget): HostShellPathLiteralDialect {
+  if (host.kind === 'remote') return host.identity.hostPlatform === 'win32' ? 'powershell' : 'bash'
+  return host.record.schema === 3 ? 'powershell' : 'bash'
 }
 
-/** Project the authenticated record without the profile path. */
-function hostFacts(record: LocalInstanceRecord): LocalClientHostFacts {
+/** The remote target never authorizes a loopback-only DeepSeek Account OAuth
+ *  callback on another machine; local targets keep their exact origin. */
+function trustedHostOriginOf(host: ClientHostTarget): string | undefined {
+  return host.kind === 'local' ? host.record.origin : undefined
+}
+
+/** Project the authenticated Host without any private local path. */
+function hostFacts(target: ClientHostTarget): LocalClientHostFacts | RemoteClientHostFacts {
+  if (target.kind === 'remote') {
+    return {
+      kind: 'remote',
+      baseUrl: target.baseUrl,
+      instanceId: target.identity.instanceId,
+      protocol: target.identity.protocol,
+      bundleVersion: target.identity.bundleVersion,
+      dshVersion: target.identity.dshVersion,
+      buildId: target.identity.buildId,
+      hostPlatform: target.identity.hostPlatform,
+    }
+  }
+  const record = target.record
   const shared = {
     schema: record.schema,
     scopeId: record.scopeId,
@@ -951,7 +995,7 @@ async function startSurfaceLocalClient(
       domains,
       allocation,
       fetch: authenticatedFetch,
-      trustedHostOrigin: host.origin,
+      ...(trustedHostOriginOf(host) === undefined ? {} : { trustedHostOrigin: trustedHostOriginOf(host) }),
       // The AUTHENTICATED Host publication's schema is the ONLY dialect source.
       hostShellPathLiteralDialect: hostShellPathLiteralDialectOf(host),
       clientUi: revision.ui,

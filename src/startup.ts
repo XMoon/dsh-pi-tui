@@ -6,7 +6,7 @@
  * @module @xmoon76/dsh-pi-tui/startup
  */
 
-import { Command } from 'commander'
+import { Command, Option } from 'commander'
 import { readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -437,6 +437,30 @@ export interface TuiAcpStdioStartup {
   markCoordinatorMounted?(): void
 }
 
+/** The remote TUI Client arm: no local Host discovery or local persistence. */
+export interface TuiRemoteClientStartup {
+  readonly kind: 'remote-client'
+  /** Canonical trailing-slash remote Host base URL. */
+  readonly baseUrl: string
+  /** Force the interactive credential exchange even when a cached cookie exists. */
+  readonly relogin?: true
+  /** The public CLI Session launch intent resolved against the remote Host. */
+  readonly sessionLaunch?: CliSessionLaunchIntent
+  /** `--preset`, the agent preset a fresh remote session starts on. */
+  readonly presetId?: string
+  /** Same one-shot cold-ready handshake as the client arm. */
+  markCoordinatorMounted?(): void
+}
+
+/** The headless remote logout arm: removes one cached credential, starts no Host. */
+export interface TuiRemoteLogoutStartup {
+  readonly kind: 'remote-logout'
+  /** Canonical trailing-slash remote Host base URL. */
+  readonly baseUrl: string
+  /** Same one-shot cold-ready handshake as the client arm. */
+  markCoordinatorMounted?(): void
+}
+
 /** What the daemon-launcher row reads from {@link TUI_DAEMON_STARTUP_SERVICE}. */
 export type TuiDaemonStartupValues =
   | TuiDaemonClientStartup
@@ -444,6 +468,8 @@ export type TuiDaemonStartupValues =
   | TuiWebControlStartup
   | TuiAcpControlStartup
   | TuiAcpStdioStartup
+  | TuiRemoteClientStartup
+  | TuiRemoteLogoutStartup
 
 /** A fail-closed startup decision error: a stable code plus an actionable line.
  *  It is delivered on stderr and exits nonzero before any startup side effect. */
@@ -533,10 +559,38 @@ function withUsageExitCode(command: Command): Command {
  *  Commander parses root options before the subcommand, so a flag placed before
  *  the verb reaches this action instead of being an unknown subcommand option. */
 function rejectSessionFlags(program: Command, command: Command, family: 'daemon' | 'web' | 'acp'): void {
-  const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string }>()
-  if (options.continue === true || options.session !== undefined || options.preset !== undefined) {
-    command.error(`error: --session, --continue and --preset are only valid for a normal TUI launch, not with ${family} commands`)
+  const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+  if (options.continue === true || options.session !== undefined || options.preset !== undefined || options.relogin === true) {
+    command.error(`error: --session, --continue, --preset and --relogin are only valid for a normal TUI or remote launch, not with ${family} commands`)
   }
+}
+
+/** Inline remote URL validation for the zero-dependency startup island. */
+function canonicalRemoteHostUrl(value: string): string | undefined {
+  if (/[\u0000-\u0020\u007f]/u.test(value)) return undefined
+  if (!/^https?:\/\//iu.test(value)) return undefined
+  if (value.includes('?') || value.includes('#') || value.includes('@')) return undefined
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return undefined
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.hostname === '') return undefined
+  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') return undefined
+  if (!url.pathname.endsWith('/')) url.pathname += '/'
+  return url.href
+}
+
+function remoteSessionLaunch(options: {
+  readonly session?: string | boolean
+  readonly continue?: boolean
+}): CliSessionLaunchIntent | undefined {
+  if (options.continue === true) return { kind: 'continue' }
+  if (options.session === undefined) return undefined
+  return typeof options.session === 'string' && options.session.trim() !== ''
+    ? { kind: 'lookup', query: options.session.trim() }
+    : { kind: 'browse', query: '' }
 }
 
 /** This app's command: its flags, its description, and its help text. */
@@ -548,6 +602,7 @@ function tuiCommand(ctx: Context): Command {
     .option('--session [id-or-query]', 'open the session browser; a full session id or a listed unique prefix resumes it')
     .option('-c, --continue', 'continue the most recent session in the confirmed workspace')
     .option('--preset <id>', 'agent preset for a fresh session (falls back to $DSH_PI_TUI_PRESET, then the saved default)')
+    .addOption(new Option('--relogin', 'with remote: ignore the cached credential and sign in again').hideHelp())
 
   // The daemon management grammar is nested under the ONE existing command; it
   // never changes backend selection and never opens the TUI/Client.
@@ -723,6 +778,103 @@ Examples:
   dsh --profile pi-tui acp disable
 `)
 
+  // The remote TUI Client CLI: connect to another machine's Host over HTTP(S),
+  // or remove one cached credential. It never accepts credentials in argv.
+  const remote = withUsageExitCode(
+    program.command('remote')
+      .description('Connect to a remote Host TUI, or manage cached remote credentials.')
+      .enablePositionalOptions()
+      .argument('[host-url]', 'remote Host base URL (http:// or https://, without query, fragment or credentials)')
+      .option('--relogin', 'ignore the cached credential and sign in interactively again')
+      .option('--session [id-or-query]', 'open the session browser; a full session id or a listed unique prefix resumes it')
+      .option('--preset <id>', 'agent preset for a fresh session')
+      .option('-c, --continue', 'not supported in remote mode (no local workspace mapping)'),
+  )
+  const remoteUsage = 'Usage: dsh --profile pi-tui remote <host-url> [--relogin] [--session [id-or-query]] [--preset <id>]\n'
+    + '       dsh --profile pi-tui remote logout <host-url>\n'
+    + 'Subcommands: logout'
+  remote.action((hostUrl?: string) => {
+    const options = remote.optsWithGlobals<{
+      session?: string | boolean
+      continue?: boolean
+      preset?: string
+      relogin?: boolean
+    }>()
+    if (options.continue === true) {
+      remote.error('error: -c/--continue is not supported with remote mode: remote TUI clients have no local workspace mapping')
+      return
+    }
+    if (hostUrl === undefined || hostUrl === '') {
+      remote.error(`error: a remote command or <host-url> is required\n${remoteUsage}`)
+      return
+    }
+    if (!/^https?:\/\//iu.test(hostUrl)) {
+      remote.error(`error: unknown remote subcommand or invalid <host-url>; expected an http(s) URL or "logout"\n${remoteUsage}`)
+      return
+    }
+    const baseUrl = canonicalRemoteHostUrl(hostUrl)
+    if (baseUrl === undefined) {
+      remote.error('error: <host-url> must be an http(s) URL without query, fragment or credentials; never pass a login token on the command line')
+      return
+    }
+    if (isHostOnlyRole()) {
+      remote.error('error: remote commands are not available in a Host-only process')
+      return
+    }
+    const decision = resolveDaemonStartupDecision()
+    if (decision.kind === 'error') {
+      process.stderr.write(`\ndsh-pi-tui: cannot start (${decision.code}): ${decision.message}\n\n`)
+      ctx.get('appExit')?.(1)
+      return
+    }
+    const sessionLaunch = remoteSessionLaunch(options)
+    publishDaemonService(ctx, {
+      kind: 'remote-client',
+      baseUrl,
+      ...(options.relogin === true ? { relogin: true as const } : {}),
+      ...(sessionLaunch === undefined ? {} : { sessionLaunch }),
+      ...(typeof options.preset === 'string' ? { presetId: options.preset } : {}),
+    })
+  })
+  const remoteLogout = withUsageExitCode(
+    remote.command('logout')
+      .description('remove one cached remote credential from this machine without contacting the Host.')
+      .argument('<host-url>', 'remote Host base URL whose cached credential should be removed'),
+  )
+  remoteLogout.action((hostUrl: string, _options: unknown, command: Command) => {
+    const rootOptions = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+    const parentOptions = remote.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+    const ownOptions = command.optsWithGlobals<{
+      session?: string | boolean
+      continue?: boolean
+      preset?: string
+      relogin?: boolean
+    }>()
+    if (rootOptions.continue === true || parentOptions.continue === true || ownOptions.continue === true
+      || rootOptions.session !== undefined || parentOptions.session !== undefined || ownOptions.session !== undefined
+      || rootOptions.preset !== undefined || parentOptions.preset !== undefined || ownOptions.preset !== undefined
+      || rootOptions.relogin === true || parentOptions.relogin === true || ownOptions.relogin === true) {
+      remoteLogout.error('error: --session, --continue, --preset and --relogin are not valid with remote logout')
+      return
+    }
+    const baseUrl = canonicalRemoteHostUrl(hostUrl)
+    if (baseUrl === undefined) {
+      remoteLogout.error('error: <host-url> must be an http(s) URL without query, fragment or credentials; never pass a login token on the command line')
+      return
+    }
+    if (isHostOnlyRole()) {
+      remoteLogout.error('error: remote commands are not available in a Host-only process')
+      return
+    }
+    publishDaemonService(ctx, { kind: 'remote-logout', baseUrl })
+  })
+  remote.addHelpText('after', `
+Examples:
+  dsh --profile pi-tui remote http://192.168.1.20:3081
+  dsh --profile pi-tui remote https://proxy.example/ui/ --session mysql
+  dsh --profile pi-tui remote logout http://192.168.1.20:3081
+`)
+
   program.addHelpText('after', `
 Examples:
   dsh --profile pi-tui                       start the terminal UI
@@ -736,6 +888,7 @@ Examples:
   dsh --profile pi-tui web url               print the authenticated Web URL
   dsh --profile pi-tui acp stdio             bridge an external ACP v1 client to the local Host
   dsh --profile pi-tui acp status            inspect the Host's local ACP listener
+  dsh --profile pi-tui remote <host-url>     connect to another machine's Host
 `)
   return program
 }
@@ -763,7 +916,10 @@ export function apply(ctx: Context): void {
     // launch must fail before the compatibility notice, the readiness
     // handshake, the startup service publication or any Host Session/Workspace
     // side effect.
-    const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string }>()
+    const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+    if (options.relogin === true) {
+      program.error('error: --relogin is only valid with the remote command')
+    }
     if (options.continue === true && options.session !== undefined) {
       program.error('error: --session and --continue are mutually exclusive')
     }
@@ -846,6 +1002,26 @@ function acpControlNotMountedMessage(profile: string): string {
   ].join('\n')
 }
 
+/** The actionable error for a committed remote TUI Client startup whose
+ *  launcher row never mounted. */
+function remoteClientNotMountedMessage(profile: string): string {
+  return [
+    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for a remote TUI client, but the daemon launcher row did not mount.`,
+    'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
+    `This installation cannot start the remote TUI client; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)} remote <host-url>`,
+  ].join('\n')
+}
+
+/** The actionable error for a committed headless remote logout whose launcher
+ *  row never mounted. */
+function remoteLogoutNotMountedMessage(profile: string): string {
+  return [
+    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for remote logout, but the daemon launcher row did not mount.`,
+    'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
+    `This installation cannot run remote logout; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)} remote logout <host-url>`,
+  ].join('\n')
+}
+
 /**
  * Publish the daemon startup service. The daemon-launcher row injects it,
  * spawns exactly ONE foreground Client OS process and waits for its real exit.
@@ -880,7 +1056,11 @@ function publishDaemonService(ctx: Context, values: TuiDaemonStartupValues): voi
             ? acpControlNotMountedMessage(runningProfileName(ctx))
             : values.kind === 'acp-stdio'
               ? acpStdioNotMountedMessage()
-              : coordinatorNotMountedMessage(runningProfileName(ctx))
+              : values.kind === 'remote-client'
+                ? remoteClientNotMountedMessage(runningProfileName(ctx))
+                : values.kind === 'remote-logout'
+                  ? remoteLogoutNotMountedMessage(runningProfileName(ctx))
+                  : coordinatorNotMountedMessage(runningProfileName(ctx))
       process.stderr.write(`\n${message}\n\n`)
       ctx.get('appExit')?.(1)
     })

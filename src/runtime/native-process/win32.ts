@@ -720,16 +720,16 @@ function openExistingPath(path: string, dshAnchor?: string): Win32Handle | undef
 }
 
 /** Verify one existing product directory is a real, non-reparse, private object. */
-export function win32PrivateDirectorySafe(path: string): boolean {
-  const attributes = win32FileAttributes(path)
+export function win32PrivateDirectorySafe(path: string, dshAnchor?: string): boolean {
+  const attributes = win32FileAttributes(path, dshAnchor)
   if (attributes === undefined || !attributes.directory || attributes.reparse) return false
-  const handle = openExistingPath(path)
+  const handle = openExistingPath(path, dshAnchor)
   if (handle === undefined) return false
   try {
-    const sid = win32CurrentTokenSid()
-    return sid !== undefined && isOwnerPrivateDirectoryAcl(readSecurityInfo(handle, SE_FILE_OBJECT), sid)
+    const sid = win32CurrentTokenSid(dshAnchor)
+    return sid !== undefined && isOwnerPrivateDirectoryAcl(readSecurityInfo(handle, SE_FILE_OBJECT, dshAnchor), sid)
   } finally {
-    closeWin32Handle(handle)
+    closeWin32Handle(handle, dshAnchor)
   }
 }
 
@@ -767,11 +767,11 @@ export function win32PrivateFileStatus(path: string, dshAnchor?: string): 'missi
  * grants are proved. Created files inherit the directory's ACL and are checked
  * by the shared private-file predicate; the file itself need not carry the
  * protected bit. */
-export function ensureWin32PrivateDirectory(path: string): void {
-  const load = loadBridge()
+export function ensureWin32PrivateDirectory(path: string, dshAnchor?: string): void {
+  const load = loadBridge(dshAnchor)
   if (!load.ok) throw new Error(`native win32: ${load.code}`)
   const bridge = load.bridge
-  const sid = win32CurrentTokenSid()
+  const sid = win32CurrentTokenSid(dshAnchor)
   if (sid === undefined) throw new Error('native win32: the current token SID is unavailable')
   const security = securityAttributesForSddl(bridge, `D:P(A;OICI;FA;;;${sid})`)
   let created: boolean
@@ -784,7 +784,7 @@ export function ensureWin32PrivateDirectory(path: string): void {
   }
   if (created) return
   if (createError !== ERROR_ALREADY_EXISTS) throw new Error(`native win32: the private directory could not be created (${String(createError)})`)
-  if (!win32PrivateDirectorySafe(path)) throw new Error('native win32: an existing private directory is not private')
+  if (!win32PrivateDirectorySafe(path, dshAnchor)) throw new Error('native win32: an existing private directory is not private')
 }
 
 /** A valid Win32 handle; `CreateNamedPipeW` reports failure as INVALID_HANDLE_VALUE. */

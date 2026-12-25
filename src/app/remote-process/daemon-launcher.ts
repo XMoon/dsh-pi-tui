@@ -27,7 +27,16 @@ import type { Context } from '@deepseek-ai/cordis'
 import { installedPackageRootFromEntry, readInstalledDshVersion } from './local-scope.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { createEntryDiag } from './entry-control.ts'
-import type { TuiAcpControlStartup, TuiAcpStdioStartup, TuiDaemonClientStartup, TuiDaemonControlStartup, TuiDaemonStartupValues, TuiWebControlStartup } from '../../startup.ts'
+import type {
+  TuiAcpControlStartup,
+  TuiAcpStdioStartup,
+  TuiDaemonClientStartup,
+  TuiDaemonControlStartup,
+  TuiDaemonStartupValues,
+  TuiRemoteClientStartup,
+  TuiRemoteLogoutStartup,
+  TuiWebControlStartup,
+} from '../../startup.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { daemonProgramResumeCapability } from '../../client/program-resume/target.ts'
 import { admitProgramResume } from '../program-resume-admission.ts'
@@ -64,6 +73,9 @@ export const inject = ['tuiDaemonStartup']
 
 /** The private v1 public-launch data channel (shared shape with the Client entry). */
 const CLIENT_LAUNCH_ENVELOPE_ENV = 'SPLIT_PROCESS_CLIENT_LAUNCH_V1'
+
+/** The private one-shot remote TUI launch channel (zero credentials). */
+export const REMOTE_LAUNCH_ENVELOPE_ENV = 'SPLIT_PROCESS_REMOTE_LAUNCH_V1'
 
 /** The private ACP stdio Adapter target channel. The Parent overwrites it. */
 export const ACP_STDIO_SOCKET_ENV = 'DSH_PI_TUI_ACP_STDIO_SOCKET_V1'
@@ -130,6 +142,17 @@ interface LaunchEnvironmentLike {
 export function encodeLaunchEnvelope(startup: TuiDaemonClientStartup): string {
   return JSON.stringify({
     version: 1,
+    ...(startup.sessionLaunch === undefined ? {} : { sessionLaunch: startup.sessionLaunch }),
+    ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
+  })
+}
+
+/** Encode the dedicated zero-credential remote launch facts for the Client child. */
+export function encodeRemoteLaunchEnvelope(startup: TuiRemoteClientStartup): string {
+  return JSON.stringify({
+    version: 1,
+    baseUrl: startup.baseUrl,
+    ...(startup.relogin === true ? { relogin: true } : {}),
     ...(startup.sessionLaunch === undefined ? {} : { sessionLaunch: startup.sessionLaunch }),
     ...(startup.presetId === undefined ? {} : { presetId: startup.presetId }),
   })
@@ -237,6 +260,25 @@ export function buildChildEnvironment(
   env.SPLIT_PROCESS_PROFILE = profileContext.name
   env.SPLIT_PROCESS_CLIENT_MODE = 'surface'
   env[CLIENT_LAUNCH_ENVELOPE_ENV] = launchEnvelope
+  return env
+}
+
+/**
+ * Build the remote Client child environment at the ONE new-spawn boundary.
+ * The closed local channel stays the unchanged version-1 envelope; the remote
+ * facts ride the separate zero-credential channel and program-resume is never
+ * injected or inherited.
+ */
+export function buildRemoteChildEnvironment(
+  profileContext: ProfileContextLike,
+  startup: TuiRemoteClientStartup,
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  // buildChildEnvironment strips every inherited SPLIT_PROCESS_* first and
+  // scrubs the program-resume handoff; pass the closed local envelope's
+  // no-facts shape so baseUrl/session/preset can never enter that channel.
+  const env = buildChildEnvironment(profileContext, encodeLaunchEnvelope({ kind: 'client' }), source)
+  env[REMOTE_LAUNCH_ENVELOPE_ENV] = encodeRemoteLaunchEnvelope(startup)
   return env
 }
 
@@ -836,6 +878,14 @@ export function apply(ctx: Context): void {
     applyAcpStdio(ctx, startup, profileContext, appExit)
     return
   }
+  if (startup.kind === 'remote-client') {
+    applyRemoteClient(ctx, startup, profileContext, appExit)
+    return
+  }
+  if (startup.kind === 'remote-logout') {
+    applyRemoteLogout(ctx, startup, profileContext, appExit)
+    return
+  }
 
   const packageRoot = resolveProfilePackageRoot(profileContext.dir)
   const entry = resolveClientEntry(packageRoot)
@@ -1008,7 +1058,7 @@ function businessManagementProfile(profileContext: ProfileContextLike): {
  *  only on the real cold-ready commit, and dispose through the row fiber. */
 function mountManagementRunner(
   ctx: Context,
-  startup: TuiDaemonControlStartup | TuiWebControlStartup | TuiAcpControlStartup,
+  startup: TuiDaemonControlStartup | TuiWebControlStartup | TuiAcpControlStartup | TuiRemoteLogoutStartup,
   runner: DaemonControlRunner,
   controller: AbortController,
 ): void {
@@ -1019,7 +1069,9 @@ function mountManagementRunner(
     ? 'pi-tui-web-control'
     : startup.kind === 'acp-control'
       ? 'pi-tui-acp-control'
-      : 'pi-tui-daemon-control'
+      : startup.kind === 'remote-logout'
+        ? 'pi-tui-remote-logout'
+        : 'pi-tui-daemon-control'
   if (ready === undefined) {
     runner.start()
   } else {
@@ -1322,6 +1374,107 @@ function applyWebControl(
       code: 4,
       stdout: '',
       stderr: 'dsh-pi-tui web: WEB_CLI_UNAVAILABLE: an unexpected local web CLI failure occurred\n',
+    },
+  })
+  mountManagementRunner(ctx, startup, runner, controller)
+}
+
+/** Mount the ONE remote TUI Client Coordinator child. It never creates a
+ *  local Host, never injects program-resume and never puts a credential in
+ *  the launch channel. */
+function applyRemoteClient(
+  ctx: Context,
+  startup: TuiRemoteClientStartup,
+  profileContext: ProfileContextLike,
+  appExit: (code: number) => void,
+): void {
+  const packageRoot = resolveProfilePackageRoot(profileContext.dir)
+  const entry = resolveClientEntry(packageRoot)
+  const env = buildRemoteChildEnvironment(profileContext, startup, process.env)
+  const diag = createEntryDiag('host', () => {})
+  const reportFatal = (line: string): void => { try { process.stderr.write(`${line}\n`) } catch { /* best effort */ } }
+  const coordinator = new DaemonCoordinator({
+    spawnImpl: spawn,
+    entry,
+    env,
+    appExit,
+    diag,
+    reportFatal,
+    failureLine: safeErrno => `dsh-pi-tui: could not start the remote TUI Client process${safeErrno}; no local Host was started. Reinstall the profile and re-run: ${daemonClientRerunCommand(profileContext.name)}`,
+  })
+  startup.markCoordinatorMounted?.()
+  const ready = ctx.get('appReady') as { onReady(listener: () => void): () => void } | undefined
+  if (ready === undefined) {
+    coordinator.start()
+  } else {
+    let registrationReturned = false
+    const cancel = ready.onReady(() => {
+      if (!registrationReturned) return
+      coordinator.start()
+    })
+    registrationReturned = true
+    ctx.effect(() => () => { cancel() }, 'pi-tui-remote-client-launcher readiness')
+  }
+  ctx.effect(() => () => coordinator.dispose(), 'pi-tui-remote-client-launcher lifecycle')
+}
+
+/** The result of one headless `remote logout` action. */
+export interface RemoteLogoutResult {
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+/** Remove one exact cached credential without contacting a Host or starting one. */
+export async function runRemoteLogout(
+  dshAnchor: string,
+  baseUrl: string,
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<RemoteLogoutResult> {
+  try {
+    const { createRemoteCredentialStore, RemoteCredentialStoreError } = await import('./remote-credential-store.ts')
+    let store
+    try {
+      store = await createRemoteCredentialStore({
+        dshAnchor,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+      const outcome = await store.delete(baseUrl)
+      return outcome === 'removed'
+        ? { code: 0, stdout: 'dsh-pi-tui remote logout: removed the cached credential\n', stderr: '' }
+        : { code: 0, stdout: 'dsh-pi-tui remote logout: no cached credential was found\n', stderr: '' }
+    } catch (error) {
+      const code = error instanceof RemoteCredentialStoreError ? error.code : 'REMOTE_CREDENTIALS_IO'
+      return {
+        code: 1,
+        stdout: '',
+        stderr: `dsh-pi-tui remote logout: could not remove the cached credential (${code})\n`,
+      }
+    }
+  } catch {
+    return {
+      code: 1,
+      stdout: '',
+      stderr: 'dsh-pi-tui remote logout: could not load the credential store support\n',
+    }
+  }
+}
+
+/** Mount ONE headless remote logout operation. No Client artifact, TUI or Host is opened. */
+function applyRemoteLogout(
+  ctx: Context,
+  startup: TuiRemoteLogoutStartup,
+  profileContext: ProfileContextLike,
+  appExit: (code: number) => void,
+): void {
+  const controller = new AbortController()
+  const runner = new DaemonControlRunner({
+    run: async () => await runRemoteLogout(profileContext.installAnchor, startup.baseUrl, { signal: controller.signal }),
+    appExit,
+    fallback: {
+      code: 1,
+      stdout: '',
+      stderr: 'dsh-pi-tui remote logout: could not update the local credential cache\n',
     },
   })
   mountManagementRunner(ctx, startup, runner, controller)

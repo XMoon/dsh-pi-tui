@@ -12,6 +12,9 @@
  */
 
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyConnection, inject as connectionInject } from '@deepseek-ai/dsh-client-connection'
@@ -29,12 +32,49 @@ import {
 } from '../../src/app/remote-process/local-remote-host-route.ts'
 import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
 import {
+  authenticateRemoteClient,
+  type HiddenTtyInput,
+} from '../../src/app/remote-process/remote-auth.ts'
+import { createRemoteCredentialStore } from '../../src/app/remote-process/remote-credential-store.ts'
+import {
   PI_TUI_HOST_NETWORK_FACTS,
   type PiTuiHostNetworkFacts,
 } from '../../src/runtime/remote/pi-tui-remote-access-contract.ts'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const INSTANCE = '11111111-1111-4111-8111-111111111111'
+const ANCHOR = fileURLToPath(new URL('../../package.json', import.meta.url))
+const DSH_VERSION = '0.3.0-rc.5'
+
+class FakeTty extends EventEmitter implements HiddenTtyInput {
+  isTTY = true
+  isRaw = false
+  paused = false
+  readonly rawCalls: boolean[] = []
+  setRawMode(value: boolean): void {
+    this.rawCalls.push(value)
+    this.isRaw = value
+  }
+  pause(): void { this.paused = true }
+  resume(): void { this.paused = false }
+}
+
+class CaptureSink {
+  text = ''
+  write(text: string): boolean {
+    this.text += text
+    return true
+  }
+}
+
+async function waitUntil(label: string, predicate: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    if (await predicate()) return
+    await new Promise<void>(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
 
 /** Minimum in-memory credential owner the mounted Connection plugin needs. */
 function provideBrowserCredentialsFixture(ctx: Context): void {
@@ -237,4 +277,131 @@ test('provided baseUrl trust follows the plaintext listener trustedHosts matrix'
     /not trusted/u,
     'a plaintext Host cannot honor the explicit https-port entry; the port-less entry is the valid reverse-proxy form',
   )
+})
+
+test('real interactive exchange and cached precheck authenticate against the official Host stack', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountHost(life)
+  const identity = remoteHostIdentity(host.origin)
+  const unregister = (host.ctx.get('connection') as {
+    fetch: { register(route: unknown): () => void | Promise<void> }
+  }).fetch.register({
+    path: LOCAL_REMOTE_HOST_ROUTE,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: createLocalRemoteHostHandler(identity),
+  })
+  life.defer(async () => { await unregister() })
+  const home = life.tempDir('remote-auth-real-')
+  const baseUrl = `${host.origin}/`
+  const login = await host.service.getLoginUrl(undefined)
+  const tty = new FakeTty()
+  const stderr = new CaptureSink()
+  const auth = authenticateRemoteClient({
+    dshAnchor: ANCHOR,
+    dshVersion: DSH_VERSION,
+    baseUrl,
+    dshHome: home,
+    stdin: tty,
+    stderr,
+  })
+  await waitUntil('interactive credential prompt', () => tty.listenerCount('data') > 0)
+  tty.emit('data', `${login.url}\r`)
+  const session = await auth
+  life.defer(() => session.dispose())
+  assert.deepEqual(session.identity, identity)
+  assert.equal(session.cookieSource.current().revision, 1)
+  assert.equal(stderr.text.includes(login.url) || stderr.text.includes('?token='), false)
+  assert.deepEqual(tty.rawCalls, [true, false])
+  const cachePath = `${home}/pi-tui-remote/credentials.json`
+  if (process.platform !== 'win32') assert.equal(statSync(cachePath).mode & 0o777, 0o600)
+  const stored = await session.store.read(baseUrl)
+  assert.ok(stored !== undefined)
+  assert.match(stored.cookie, /^[^=;]+=[^;]+$/u)
+  assert.equal(stored.cookie, session.cookieSource.current().cookie)
+
+  // A fresh Client with the same cache prechecks the real Host identity and
+  // never prompts or alters the raw TTY.
+  const cachedTty = new FakeTty()
+  const cachedStderr = new CaptureSink()
+  const cached = await authenticateRemoteClient({
+    dshAnchor: ANCHOR,
+    dshVersion: DSH_VERSION,
+    baseUrl,
+    dshHome: home,
+    store: session.store,
+    stdin: cachedTty,
+    stderr: cachedStderr,
+  })
+  life.defer(() => cached.dispose())
+  assert.deepEqual(cached.identity, identity)
+  assert.equal(cached.cookieSource.current().cookie, stored.cookie)
+  assert.equal(cached.ownedCacheRevision, stored.revision)
+  assert.deepEqual(cachedTty.rawCalls, [])
+  assert.equal(cachedStderr.text, '')
+})
+
+test('background renewal exchanges a real Host login URL and conditionally updates the cache', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountHost(life)
+  const identity = remoteHostIdentity(host.origin)
+  const unregister = (host.ctx.get('connection') as {
+    fetch: { register(route: unknown): () => void | Promise<void> }
+  }).fetch.register({
+    path: LOCAL_REMOTE_HOST_ROUTE,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: createLocalRemoteHostHandler(identity),
+  })
+  life.defer(async () => { await unregister() })
+  const baseUrl = `${host.origin}/`
+  const login = await host.service.getLoginUrl(undefined)
+  const exchangeInit: RequestInit & { cache: 'no-store' } = { redirect: 'manual', cache: 'no-store' }
+  const exchange = await fetch(login.url, exchangeInit)
+  assert.equal(exchange.status, 303)
+  const setCookie = exchange.headers.getSetCookie()[0]
+  assert.ok(setCookie !== undefined)
+  await exchange.body?.cancel()
+  const cookie = setCookie.split(';', 1)[0]!
+  const home = life.tempDir('remote-auth-renew-real-')
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  const now = Date.now()
+  const seeded = await store.commit({
+    baseUrl,
+    expected: { kind: 'absent' },
+    fields: { cookie, expiresAtMs: now + 1_200, maxAgeMs: 1_200, updatedAtMs: now },
+  })
+  assert.equal(seeded.saved, true)
+  const tty = new FakeTty()
+  const session = await authenticateRemoteClient({
+    dshAnchor: ANCHOR,
+    dshVersion: DSH_VERSION,
+    baseUrl,
+    dshHome: home,
+    store,
+    stdin: tty,
+    stderr: new CaptureSink(),
+  })
+  life.defer(() => session.dispose())
+  assert.deepEqual(tty.rawCalls, [], 'fresh cached precheck does not prompt')
+  assert.equal(session.cookieSource.current().cookie, cookie)
+  const generationSnapshot = { id: 1 }
+  const renewal = session.startRenewal({
+    getLoginUrl: async request => ({ ok: true as const, value: await host.service.getLoginUrl({ baseUrl: request.baseUrl }) }),
+    generation: { getSnapshot: () => generationSnapshot, subscribe: () => () => {} },
+    onAuthFailure: error => { throw error },
+  })
+  life.defer(() => renewal.dispose())
+  await waitUntil('real Host renewal advances the memory cookie', () => session.cookieSource.current().revision >= 2, 15_000)
+  await waitUntil('real Host renewal updates the conditional cache', async () => {
+    const current = await store.read(baseUrl)
+    return current !== undefined && current.cookie !== cookie && current.revision === session.ownedCacheRevision
+  })
+  const renewed = await store.read(baseUrl)
+  assert.ok(renewed !== undefined)
+  assert.notEqual(renewed.cookie, cookie)
+  assert.equal(renewed.cookie, session.cookieSource.current().cookie)
+  assert.equal(renewed.revision, session.ownedCacheRevision)
+  assert.ok(session.expiresAtMs > now + 1_000, 'the renewed cookie carries the Host Max-Age lifetime')
+  assert.equal(tty.rawCalls.length, 0)
 })

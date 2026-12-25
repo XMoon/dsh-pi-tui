@@ -208,7 +208,7 @@ export async function runCompanionConversationSession(options: CompanionConversa
       domains: mountedDomains,
       fetch: transport.authenticatedFetch,
       trustedHostOrigin: host.identity.origin,
-      hostShellPathLiteralDialect: hostShellPathLiteralDialectOf(host.identity),
+      hostShellPathLiteralDialect: hostShellPathLiteralDialectOf({ kind: 'local', record: host.identity }),
       clientUi: ui,
       delivery: interactionDelivery,
       surfaceRevision: 1,
