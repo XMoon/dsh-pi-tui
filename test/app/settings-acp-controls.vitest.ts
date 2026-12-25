@@ -51,6 +51,7 @@ import type {
   TuiSettingsDoc,
   VisualToolsConfig,
   WebStartupPreferenceConfig,
+  WebStartupPreferenceState,
 } from '../../src/runtime/config-port.ts'
 import { RemoteConfigPort, type RemoteConfigRuntimeSource, type RemoteSettingsPathOp } from '../../src/runtime/remote/config-remote.ts'
 import { waitForFrame } from '../support/frame-wait.ts'
@@ -408,6 +409,8 @@ function setup(options: {
   readonly backendLaunchSource?: 'env' | 'profile'
   /** PR-3A: expose the RemoteAccessPort and the next-start network preference. */
   readonly remoteAccess?: boolean
+  /** PR-3A: emulate an older Host whose projected preference omits the writer. */
+  readonly remoteAccessWithoutSetNetwork?: boolean
 } = {}): Harness {
   const columns = options.columns ?? 200
   const rows = options.rows ?? 44
@@ -471,6 +474,57 @@ function setup(options: {
     network: { bindHost: '192.168.1.5', port: 'auto' as 'auto' | number, publicUrl: '', trustedHosts: [] as string[] },
     revision: 4,
     authority: settingsAuthority,
+  }
+  /**
+   * A production-shaped receiver: its state is instance state and its
+   * prototype methods read `this` — exactly like the real
+   * RemoteWebStartupPreferenceConfig (`this.mirror.namespace(...)`). A bare
+   * method extraction (`setNetwork: preference.setNetwork`) fails here.
+   */
+  class RemoteAccessNetworkPreferenceFixture implements WebStartupPreferenceConfig {
+    private readonly state = remoteAccessState
+    read(): WebStartupPreferenceState {
+      return {
+        autoStart: false,
+        revision: this.state.revision,
+        generation: this.state.authority,
+        userOverridden: false,
+        network: {
+          ...this.state.network,
+          trustedHosts: [...this.state.network.trustedHosts],
+          userOverridden: { bindHost: true, port: true, publicUrl: false, trustedHosts: false },
+        },
+      }
+    }
+    async setAutoStart(): Promise<SectionMutationOutcome> { return { kind: 'accepted' } }
+    async setNetwork(
+      value: RemoteNetworkPreferenceUpdate,
+      revision: number,
+      generation: object,
+    ): Promise<SectionMutationOutcome> {
+      this.state.networkWrites.push({ ...value, trustedHosts: [...value.trustedHosts] })
+      this.state.revisions.push(revision)
+      this.state.generations.push(generation)
+      if (!Object.is(generation, this.state.authority) || revision !== this.state.revision) {
+        return { kind: 'conflict', reason: 'stale remote network revision' }
+      }
+      this.state.network = { ...value, trustedHosts: [...value.trustedHosts] }
+      this.state.revision += 1
+      return { kind: 'accepted' }
+    }
+  }
+  const remoteAccessNetworkPreference = new RemoteAccessNetworkPreferenceFixture()
+  if (options.remoteAccessWithoutSetNetwork === true) {
+    Object.defineProperty(remoteAccessNetworkPreference, 'setNetwork', { value: undefined })
+  }
+  // `settingsDirectPageConfig` merges its own stubs through object spread, which
+  // would copy own fields only and drop this class instance's prototype methods.
+  // Install the instance after the merge so the test exercises the REAL
+  // receiver-bound prototype method (like RemoteWebStartupPreferenceConfig).
+  const configWithRemoteAccess = (own: Record<string, unknown>): Record<string, unknown> => {
+    const config = settingsDirectPageConfig(own)
+    if (options.remoteAccess === true) config.webStartupPreference = remoteAccessNetworkPreference
+    return config
   }
   const diagnostics: string[] = []
   const backendTransitions: ('daemon-to-direct' | undefined)[] = []
@@ -605,39 +659,12 @@ function setup(options: {
       },
     } : {}),
     recordBackendExitTransition: (transition: 'daemon-to-direct' | undefined) => { backendTransitions.push(transition) },
-    config: settingsDirectPageConfig({
+    config: configWithRemoteAccess({
       configReadiness: () => remote?.readiness() ?? readiness,
       ...(remote === undefined ? {} : {
         webStartupPreference: remote.configWeb,
         visualTools: remote.configVisual,
       }),
-      ...(options.remoteAccess === true ? {
-        webStartupPreference: {
-          read: () => ({
-            autoStart: false,
-            revision: remoteAccessState.revision,
-            generation: settingsAuthority,
-            userOverridden: false,
-            network: {
-              ...remoteAccessState.network,
-              trustedHosts: [...remoteAccessState.network.trustedHosts],
-              userOverridden: { bindHost: true, port: true, publicUrl: false, trustedHosts: false },
-            },
-          }),
-          setAutoStart: async () => ({ kind: 'accepted' as const }),
-          setNetwork: async (value: RemoteNetworkPreferenceUpdate, revision: number, generation: object) => {
-            remoteAccessState.networkWrites.push({ ...value, trustedHosts: [...value.trustedHosts] })
-            remoteAccessState.revisions.push(revision)
-            remoteAccessState.generations.push(generation)
-            if (!Object.is(generation, settingsAuthority) || revision !== remoteAccessState.revision) {
-              return { kind: 'conflict' as const, reason: 'stale remote network revision' }
-            }
-            remoteAccessState.network = { ...value, trustedHosts: [...value.trustedHosts] }
-            remoteAccessState.revision += 1
-            return { kind: 'accepted' as const }
-          },
-        },
-      } : {}),
       footerCustomItems: { rawForPersistence: () => ({ kind: 'available', value: undefined }) },
       permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined, approvalOverrideAvailable: () => false },
       subagentLimits: {
@@ -2257,5 +2284,29 @@ test('the Host rows include Remote access; the page saves the checked network pr
   assert.deepEqual(h.remoteAccessState!.loginGenerations.length, 1)
   assert.ok(h.copied.includes('http://192.168.1.5:3081/?token=SECRET-REMOTE-ACCESS-TOKEN'))
   assert.doesNotMatch(h.view(), /SECRET-REMOTE-ACCESS-TOKEN/u)
+  h.dispose()
+})
+
+test('an older Host preference without setNetwork keeps the honest not-saved fallback through the same assembly', async () => {
+  const h = setup({ columns: 200, rows: 44, remoteAccess: true, remoteAccessWithoutSetNetwork: true })
+  await openHostRows(h)
+  await highlightRow(h, 'Remote access')
+  await key(h, ENTER)
+  await settle(h, 'the older-Host Remote access page', frame =>
+    frame.includes('Current Host') && !frame.includes('Checking…') && frame.includes('Reachability'))
+  await highlightRow(h, 'Port')
+  await key(h, ENTER)
+  assert.match(h.view(), /Edit Port/u)
+  for (let i = 0; i < 4; i += 1) await key(h, '\x7f')
+  await key(h, '3081')
+  await key(h, ENTER)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /Save changes/u)
+  await highlightRow(h, 'Save changes')
+  await key(h, ENTER)
+  await settle(h, 'the honest older-Host not-saved outcome', frame => /Status\s+Could not save/u.test(frame))
+  assert.match(h.view(), /older Host/u, 'the not-saved reason names the missing network writer')
+  assert.equal(h.remoteAccessState!.networkWrites.length, 0, 'no dispatch without a writer')
+  assert.doesNotMatch(h.view(), /Status\s+Saved/u)
   h.dispose()
 })

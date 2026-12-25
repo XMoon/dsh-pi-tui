@@ -2212,14 +2212,25 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     update: RemoteNetworkPreferenceUpdate,
     revision: number,
     generation: object,
-  ): Promise<SettingsWorkspaceCommitOutcome> => commitRemoteAccessNetwork({
-    configReadiness: () => runner.config.configReadiness(),
-    readPreference: () => runner.config.webStartupPreference.read(),
-    setNetwork: runner.config.webStartupPreference.setNetwork,
-    update,
-    expectedRevision: revision,
-    expectedGeneration: generation,
-  })
+  ): Promise<SettingsWorkspaceCommitOutcome> => {
+    const webStartupPreference = runner.config.webStartupPreference
+    const setNetwork = webStartupPreference.setNetwork
+    return commitRemoteAccessNetwork({
+      configReadiness: () => runner.config.configReadiness(),
+      readPreference: () => webStartupPreference.read(),
+      // The real RemoteWebStartupPreferenceConfig reads `this.mirror` inside
+      // its prototype setNetwork: a bare method extraction loses `this` and
+      // turns every real Save into an indeterminate failure. Keep the receiver
+      // and preserve the older-Host undefined writer branch.
+      setNetwork: setNetwork === undefined
+        ? undefined
+        : (next, expectedRevision, expectedGeneration) =>
+            setNetwork.call(webStartupPreference, next, expectedRevision, expectedGeneration),
+      update,
+      expectedRevision: revision,
+      expectedGeneration: generation,
+    })
+  }
 
   /** The ONE General `Session log upload` row: the official
    *  `session-log-deepseek.enabled` contributor. `Reset` is a real third
