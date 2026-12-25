@@ -365,7 +365,13 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
     // A settled latch: the card must settle EXACTLY once — the first
     // authoritative event wins.
     let settled = false
-    const settle = (result: string, status: 'ok' | 'error', submitContext = true, settledAck = false): void => {
+    const settle = (
+      result: string,
+      status: 'ok' | 'error',
+      submitContext = true,
+      settledAck = false,
+      cancelled = false,
+    ): void => {
       if (deps.isCleanedUp() || settled) return
       settled = true
       card = deps.app().updateLocalMessage(card, {
@@ -376,20 +382,22 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
         result,
         status,
       })
-      // Context mode submits every settled outcome except an abort (the
-      // run was cancelled; the partial output is noise). An aborted run
-      // is also TERMINAL for the submit acknowledgement (plan D exit
-      // enumeration): the aborted gate suppresses submitResult, so the
-      // pending row would otherwise outlive the gesture forever.
-      // The aborted gate is TERMINAL for the ack in BOTH modes: `!!` arms
-      // the same gesture token (the amendment made sessionless `!!` an
-      // ensure-Session gesture), so its Submitting row must settle too.
-      if (localSignal.aborted) {
+      // Context mode submits every settled outcome except a caller
+      // cancellation (the partial output is noise). A cancelled run is also
+      // TERMINAL for the submit acknowledgement (plan D exit enumeration):
+      // the cancelled gate suppresses submitResult, so the pending row would
+      // otherwise outlive the gesture forever. The cancelled gate is
+      // TERMINAL for the ack in BOTH modes: `!!` arms the same gesture token
+      // (the amendment made sessionless `!!` an ensure-Session gesture), so
+      // its Submitting row must settle too. A rejection after Esc is NOT a
+      // cancellation by itself: its error class decides (infrastructure
+      // failures go through onError and settle truthfully).
+      if (cancelled) {
         shellTerminalAck('shell run aborted')
         settleWrite()
       }
       if (settledAck) shellTerminalAck('shell run settled')
-      if (includeInContext && submitContext && !localSignal.aborted) submitResult(result)
+      if (includeInContext && submitContext && !cancelled && !localSignal.aborted) submitResult(result)
       else settleWrite()
     }
     // The Host execution policy from the persisted preference (a policy
@@ -447,7 +455,7 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
       if (outcome.result.aborted) {
         if (localSignal.aborted) {
           // The CALLER cancelled (Esc): the bounded partial output is transient.
-          settle('aborted', 'error')
+          settle('aborted', 'error', false, false, true)
           return
         }
         // The Host terminated the managed range because the transport went
@@ -464,31 +472,28 @@ export function createUserShell<ExactAgent extends InterruptAgentLike>(
         outcome.result.exit.kind === 'exit' && outcome.result.exit.code === 0 ? 'ok' : 'error',
         true,
         !includeInContext,
+        localSignal.aborted,
       )
     }, {
       diag: deps.diag,
       sessionId: () => scope.sessionId,
-      isCancellation: () => localSignal.aborted,
       onCancel: () => {
         // A cancellation-shaped rejection before the admission settled:
         // release the controller and settle the card as aborted; the ack
         // row must end here (idempotent with the settle gate).
         releaseController()
-        settle('aborted', 'error')
-        if (!localSignal.aborted) {
-          shellTerminalAck('shell run cancelled')
-        }
+        settle('aborted', 'error', false, false, true)
       },
       onError: (error) => {
         releaseController()
         if (error instanceof HostUserShellOutcomeUnknownError) {
           settle(`${error.message}\nThe command may have executed — do not retry automatically`, 'error', false)
-          if (!localSignal.aborted) shellTerminalAck('host user-shell outcome unknown — do not retry automatically')
+          shellTerminalAck('host user-shell outcome unknown — do not retry automatically')
           return
         }
         const message = safeErrorMessage(error)
         settle(`failed: ${message}`, 'error', false)
-        if (!localSignal.aborted) shellTerminalAck('shell run failed')
+        shellTerminalAck('shell run failed')
       },
     })
   }

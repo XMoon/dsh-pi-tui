@@ -172,6 +172,13 @@ test('a cancellation aborts the one-shot Host run and cleans up the managed rang
       assert.ok(Number.isInteger(childPid) && childPid > 0, 'the background child pid was published')
       assert.equal(isAlive(childPid), true, 'the managed background child is alive before cancellation')
       controller.abort()
+      // Official gateway folding boundary (issue #908): aborting the caller
+      // fetch makes the gateway return gateway/cancelled before a late Host
+      // failure reply can be read, so today's production wire settles the
+      // cancellation here. The port mapping for a Host failure delivered after
+      // abort is pinned by the adapter mapping test below; making the failure
+      // observable end-to-end needs the official gateway to stop discarding
+      // post-abort settlements.
       await assert.rejects(pending, (error: unknown) => error instanceof Error && error.name === 'AbortError')
       await waitFor('managed background child exits', () => !isAlive(childPid), 10_000)
       assert.equal(isAlive(childPid), false, 'the managed range (including the background child) was cleaned up')
@@ -436,6 +443,51 @@ test('a Host sandbox-runner/execution failure keeps its truthful error class', a
     value: { kind: 'failed', phase: 'infrastructure', message: 'lost after start' },
   })), generationOf())
   await assert.rejects(() => infrastructure.execute(requestOf()), HostUserShellOutcomeUnknownError)
+})
+
+// Official gateway boundary (issue #908 RFL-001): the pinned Client gateway
+// folds every post-abort RPC settlement into gateway/cancelled, so today's real
+// wire never delivers a Host `failed` outcome after Esc. These cases pin the
+// adapter classification for any such non-cancellation reply that is delivered
+// (e.g. after an official gateway fix) and for the gateway-cancelled path that
+// today's abort actually produces.
+test('the Remote port keeps a Host failure delivered after abort distinct from gateway cancellation', async () => {
+  for (const outcome of [
+    { kind: 'failed' as const, phase: 'infrastructure' as const, message: 'managed range not empty after abort' },
+    { kind: 'failed' as const, phase: 'sandbox-runner' as const, message: 'runner failed after abort' },
+  ]) {
+    const controller = new AbortController()
+    const port = new RemoteHostUserShellPort(fakeNamespace(async () => {
+      controller.abort()
+      return { ok: true, value: outcome }
+    }), generationOf())
+    await assert.rejects(() => port.execute(requestOf({ signal: controller.signal })), error => {
+      if (outcome.phase === 'sandbox-runner') return error instanceof HostUserShellSandboxRunnerError
+      return error instanceof HostUserShellOutcomeUnknownError && error.message.includes('managed range not empty after abort')
+    })
+  }
+  const controller = new AbortController()
+  const gatewayFailure = new RemoteHostUserShellPort(fakeNamespace(async () => {
+    controller.abort()
+    return {
+      ok: false,
+      error: { code: 'gateway/internal', message: 'carrier failure during cancellation' },
+    } as unknown as RemoteResult<HostUserShellRunOutcome>
+  }), generationOf())
+  await assert.rejects(() => gatewayFailure.execute(requestOf({ signal: controller.signal })),
+    error => error instanceof HostUserShellOutcomeUnknownError)
+
+  const clean = new AbortController()
+  const cancelled = new RemoteHostUserShellPort(fakeNamespace(async () => {
+    clean.abort()
+    return {
+      ok: false,
+      error: { code: 'gateway/cancelled', message: 'caller aborted' },
+    } as unknown as RemoteResult<HostUserShellRunOutcome>
+  }), generationOf())
+  await assert.rejects(() => cancelled.execute(requestOf({ signal: clean.signal })),
+    error => error instanceof Error && error.name === 'AbortError',
+    'the gateway/cancelled reply that today\'s aborted wire always folds to stays a cancellation')
 })
 
 test('a settled reply that lands after the Connection generation changed is UNKNOWN, never a stale result', async () => {

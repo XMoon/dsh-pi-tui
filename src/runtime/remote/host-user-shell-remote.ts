@@ -1,4 +1,4 @@
-import { cancellationError } from '../process/tasks.ts'
+import { cancellationError, isCancellation } from '../process/tasks.ts'
 import {
   HostUserShellOutcomeUnknownError,
   HostUserShellSandboxRunnerError,
@@ -39,15 +39,16 @@ export class RemoteHostUserShellPort implements HostUserShellPort {
     try {
       call = await this.namespace.run(request.sessionId, request.cwd, request.command, request.policy, request.signal)
     } catch (error) {
-      if (request.signal.aborted) throw cancellationError('Host shell execution cancelled')
       if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
         throw new HostUserShellOutcomeUnknownError('Host shell execution belonged to a stale Connection generation')
+      }
+      if (request.signal.aborted && isCancellation(error)) {
+        throw cancellationError('Host shell execution cancelled')
       }
       throw new HostUserShellOutcomeUnknownError(
         `Host shell execution could not be verified (${error instanceof Error ? error.message : 'wire failure'})`,
       )
     }
-    request.signal.throwIfAborted()
     // The reply must belong to the generation that STARTED the run. A mux
     // drop/reconnect during the unary call does not abort that call, so a
     // late settled reply (typically the Host's transport-triggered `aborted`
@@ -57,10 +58,21 @@ export class RemoteHostUserShellPort implements HostUserShellPort {
       throw new HostUserShellOutcomeUnknownError('Host shell execution belonged to a stale Connection generation')
     }
     if (!call.ok) {
+      if (request.signal.aborted && call.error.code === 'gateway/cancelled') {
+        throw cancellationError('Host shell execution cancelled')
+      }
       throw new HostUserShellOutcomeUnknownError(`Host shell execution could not be verified (${call.error.message})`)
     }
 
     const outcome = call.value
+    // A Host-proved infrastructure/runner failure wins over the caller's
+    // aborted signal: a failed managed range after Esc is UNKNOWN, never the
+    // ordinary aborted card.
+    if (outcome.kind === 'failed') {
+      if (outcome.phase === 'sandbox-runner') throw new HostUserShellSandboxRunnerError(outcome.message)
+      throw new HostUserShellOutcomeUnknownError(`Host shell infrastructure failed after start: ${outcome.message}`)
+    }
+    if (request.signal.aborted) throw cancellationError('Host shell execution cancelled')
     if (outcome.kind === 'refused') {
       return {
         kind: 'unavailable',
@@ -69,10 +81,6 @@ export class RemoteHostUserShellPort implements HostUserShellPort {
           message: outcome.message,
         },
       }
-    }
-    if (outcome.kind === 'failed') {
-      if (outcome.phase === 'sandbox-runner') throw new HostUserShellSandboxRunnerError(outcome.message)
-      throw new HostUserShellOutcomeUnknownError(`Host shell infrastructure failed after start: ${outcome.message}`)
     }
     return { kind: 'settled', result: outcome.result }
   }
