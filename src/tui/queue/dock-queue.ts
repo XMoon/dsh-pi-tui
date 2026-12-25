@@ -20,7 +20,9 @@
  * Pointer availability: PiTui enables terminal mouse reporting on the
  * fullscreen alt screen alone. In the regular main screen this component paints
  * the same rows and receives no pointer events at all — `Alt+I` and `/queue`
- * are the keyboard entries there.
+ * are the keyboard entries there. A subagent viewer (`viewer: true`) is
+ * read-only chrome: it paints no Manage affordance and every pointer target is
+ * inert (the Queue Manager refuses a subagent).
  *
  * @module @xmoon76/dsh-pi-tui/tui/queue/dock-queue
  */
@@ -121,7 +123,9 @@ export class DockQueue implements Component {
       const available = Math.max(1, safeWidth - prefixWidth - (suffixFits ? suffixWidth : 0))
       const truncated = truncateToWidth(text, available, '…')
       lines.push(`${color.roleUser('❯')} ${truncated}${color.textDim(suffixFits ? suffix : '')}`)
-      this.hits.push(row.local ? { kind: 'row' } : { kind: 'row', id: row.id })
+      this.hits.push(this.model.viewer
+        ? { kind: 'inert' }
+        : row.local ? { kind: 'row' } : { kind: 'row', id: row.id })
     }
     // The bulk steer/recall hint addresses authoritative rows only; a pane
     // holding only local echoes keeps its `sending…` state and advertises no
@@ -142,6 +146,7 @@ export class DockQueue implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {
+    if (this.model.viewer) return undefined
     if (event.type !== 'press' && event.type !== 'click' && event.type !== 'release') return undefined
     // The fork dispatches press → release → synthesized click. A RELEASE must
     // not consume this pane's press identity: the click is the one event that
@@ -179,6 +184,10 @@ export class DockQueue implements Component {
   private headerLine(width: number): string {
     const count = this.model.rows.filter(row => !row.local).length
     const left = ` Queue · ${count}`
+    if (this.model.viewer === true) {
+      this.lastHeaderHit = { kind: 'inert' }
+      return color.textStrong(truncateToWidth(left, width, '…'))
+    }
     const right = this.model.manageKey === '' ? 'Manage' : `Manage [${this.model.manageKey}]`
     const leftWidth = visibleWidth(left)
     const rightWidth = visibleWidth(right)

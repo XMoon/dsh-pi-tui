@@ -155,6 +155,58 @@ test('tasks merges scheduled counts without a view hint for schedules alone', ()
   assert.equal(render('tasks', side), '')
 })
 
+test('subagent and side subjects render their own optional items and keep the main-only items empty', () => {
+  const optional = (snapshot: StatusSnapshot): void => {
+    assert.equal(render('reasoning', snapshot), '@high')
+    assert.equal(render('sandbox-mode', snapshot), 'workspace-write')
+    assert.equal(render('approval-policy', snapshot), 'ask')
+    assert.equal(render('run-state', snapshot), 'working')
+    assert.equal(render('queue', snapshot), '2 queued')
+  }
+  const child = snapshotWith(snap => {
+    snap.view.subject = { kind: 'subagent', id: 'child-1', label: 'research', mode: 'continuable', activity: 'running' }
+    snap.composition.model = { provider: 'deepseek', id: 'flash', displayName: 'flash', reasoningEffort: 'high' }
+    snap.access.sandbox = { mode: 'workspace-write' }
+    snap.access.approval = { policy: 'ask' }
+    snap.activity.phase = 'working'
+    snap.activity.queuedCount = 2
+    snap.activity.taskCount = 2
+    snap.activity.childAgentCount = 3
+    snap.collaboration.plan.effective = true
+  })
+  optional(child)
+  assert.equal(render('plan-state', child), '', 'plan-state stays main-only')
+  assert.equal(render('tasks', child), '', 'tasks stays main-only')
+  assert.equal(render('agents', child), '', 'agents stays main-only')
+  const ext = registry.get('ext:*')!.render(child, REF, 'preferred', { ...CONTEXT, extensionFooterText: '[EXT]' })
+  assert.equal(ext, null, 'ext:* stays main-only')
+
+  const side = snapshotWith(snap => {
+    snap.view.subject = {
+      kind: 'side',
+      id: 'side-1',
+      parentSessionId: 'main-1',
+      activity: 'running',
+      mainActivity: 'idle',
+    }
+    snap.composition.model = { provider: 'deepseek', id: 'flash', displayName: 'flash', reasoningEffort: 'high' }
+    snap.access.sandbox = { mode: 'workspace-write' }
+    snap.access.approval = { policy: 'ask' }
+    snap.activity.phase = 'working'
+    snap.activity.queuedCount = 2
+  })
+  optional(side)
+
+  const bareChild = snapshotWith(snap => {
+    snap.view.subject = { kind: 'subagent', id: 'child-1', label: 'research', mode: 'one-shot' }
+  })
+  assert.equal(render('reasoning', bareChild), '')
+  assert.equal(render('sandbox-mode', bareChild), '')
+  assert.equal(render('approval-policy', bareChild), '')
+  assert.equal(render('run-state', bareChild), '')
+  assert.equal(render('queue', bareChild), '')
+})
+
 test('cwd shortens to the last two segments; empty → nothing', () => {
   const text = render('cwd', snapshotWith(snap => { snap.workspace.cwd = '/a/b/c/d' }))
   assert.equal(text, 'c/d')

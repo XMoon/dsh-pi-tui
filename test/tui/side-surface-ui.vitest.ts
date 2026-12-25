@@ -4,6 +4,7 @@ import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { renderViewerSubjectBarLine } from '../../src/tui/presentation/viewer-subject-bar.ts'
 import { buildCommandInput } from '../../src/domain/footer/command-protocol.ts'
+import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import type { StatusSnapshot } from '../../src/domain/status/types.ts'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -91,6 +92,8 @@ function startSideApp(options: {
   readonly footerModelAvailable?: () => boolean
   readonly initialSide?: boolean
   readonly onSteer?: (text: string) => void
+  readonly onQuickTaskProbe?: (mode: 'active' | 'probe', onSettled?: (found: boolean) => void) => void
+  readonly canProbeQuickTerminals?: () => boolean
 } = {}): { vt: VirtualTerminal; app: TuiApp } {
   const vt = new VirtualTerminal(options.width ?? 100, options.height ?? 24)
   const app = new TuiApp(vt, {
@@ -106,6 +109,8 @@ function startSideApp(options: {
     historySearchRead: {},
     ...(options.onFooterModelOpen === undefined ? {} : { onFooterModelOpen: options.onFooterModelOpen }),
     ...(options.footerModelAvailable === undefined ? {} : { footerModelAvailable: options.footerModelAvailable }),
+    ...(options.onQuickTaskProbe === undefined ? {} : { onQuickTaskProbe: options.onQuickTaskProbe }),
+    ...(options.canProbeQuickTerminals === undefined ? {} : { canProbeQuickTerminals: options.canProbeQuickTerminals }),
   })
   app.start()
   startedApps.add(app)
@@ -245,6 +250,8 @@ test('Ctrl+C on idle Side with background Main working arms exit instead of canc
   vt.sendInput('\x03')
   await vt.waitForRender()
   assert.equal(cancels, 0, 'idle displayed Side does not cancel Main')
+  assert.ok(rows(vt).join('\n').includes('Press Ctrl+C again to exit'),
+    'the armed Side exit confirmation paints its footer hint')
   vt.sendInput('\x03')
   await vt.waitForRender()
   assert.equal(exits, 1, 'second Ctrl+C reaches the joint exit-intent path')
@@ -488,4 +495,106 @@ test('an active Question modal blocks the Side back glyph and Alt+S', async () =
   vt.sendInput('\x1bs')
   await vt.waitForRender()
   assert.equal(toggles, 0, 'Alt+S is inert during the Question modal')
+})
+
+function commitMainSubject(app: TuiApp): void {
+  app.commitDisplaySubject(
+    {
+      view: { subject: { kind: 'main' } },
+      composition: {},
+      access: {},
+      collaboration: { plan: { effective: false } },
+      workspace: { cwd: '/main' },
+      usage: {
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        performance: { llmMs: 0 },
+        turns: 1,
+        steps: 1,
+      },
+    },
+    {},
+    undefined,
+  )
+}
+
+test('Side default footer paints display-preset and follows the active display preset', async () => {
+  const { vt, app } = startSideApp({ width: 120, height: 30 })
+  app.commitDisplaySubject(
+    {
+      view: { subject: sideSnapshot().view.subject },
+      composition: { model: { provider: 'deepseek', id: 'deepseek-v4-flash', displayName: 'DeepSeek V4 Flash' } },
+      access: {},
+      collaboration: { plan: { effective: false } },
+      workspace: { cwd: '/side' },
+      usage: { tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, performance: { llmMs: 0 }, turns: 1, steps: 1 },
+    },
+    {},
+    { sessionId: 'side-1', workspaceRoot: '/side', title: '', todos: [], goal: undefined },
+  )
+  await vt.waitForRender()
+  const footerRow = (): string => rows(vt).find(row => row.includes('deepseek/deepseek-v4-flash')) ?? ''
+  assert.ok(footerRow().endsWith('full'), `the Side footer must paint display-preset:\n${footerRow()}`)
+  assert.equal(app.setDisplayPreset('compact').kind, 'applied')
+  await vt.waitForRender()
+  assert.ok(footerRow().endsWith('compact'), `the Side footer must follow the display preset:\n${footerRow()}`)
+  assert.equal(app.setDisplayPreset('full').kind, 'applied')
+  await vt.waitForRender()
+  assert.ok(footerRow().endsWith('full'))
+})
+
+test('Side shows the pending leader which-key hint in the footer', async () => {
+  const { vt, app } = startSideApp({ width: 100, height: 30 })
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({
+    leader: 'ctrl+x',
+    bindings: { 'app.transcript.toggleFullscreen': '<leader>n' },
+  }))
+  await vt.waitForRender()
+  vt.sendInput('\x18')
+  await vt.waitForRender()
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, true)
+  assert.ok(rows(vt).join('\n').includes('Leader: waiting for key'),
+    'the Side footer must show the pending leader hint')
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.equal(app.keybindingsManager().leaderMachine()?.pending, false)
+  assert.ok(!rows(vt).join('\n').includes('Leader: waiting for key'))
+})
+
+test('Side refuses the Work Task Quick ↓ entry and restores it after returning to Main', async () => {
+  const { vt, app } = startSideApp({ width: 120, height: 40 })
+  await vt.waitForRender()
+  app.setQuickTaskItems([{ value: 'job:job-1', label: 'pnpm build', status: 'running', source: 'job' }])
+  app.setTasks([{ id: 'job-1', label: 'pnpm build', status: 'running', kind: 'job' }])
+  await vt.waitForRender()
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), false, 'Side never enters Task Quick from the Footer down hint')
+  app.setSideMode(undefined)
+  commitMainSubject(app)
+  await vt.waitForRender()
+  assert.ok(rows(vt).join('\n').includes('↓ view'), 'Main restores the Work-only ↓ view hint')
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  assert.equal(app.taskQuickFocusedForTest(), true, 'leaving Side restores the ↓ Task Quick entry')
+})
+
+test('Side never starts the on-demand terminal probe from ↓ and Main restores it', async () => {
+  const probes: Array<'active' | 'probe'> = []
+  const { vt, app } = startSideApp({
+    width: 120,
+    height: 40,
+    canProbeQuickTerminals: () => true,
+    onQuickTaskProbe: mode => { probes.push(mode) },
+  })
+  await vt.waitForRender()
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  assert.deepEqual(probes, [], 'Side never invokes the terminal probe')
+  assert.equal(app.taskQuickFocusedForTest(), false)
+  app.setSideMode(undefined)
+  commitMainSubject(app)
+  await vt.waitForRender()
+  vt.sendInput('\x1b[B')
+  await vt.waitForRender()
+  assert.deepEqual(probes, ['probe'], 'Main restores the on-demand terminal probe entry')
 })

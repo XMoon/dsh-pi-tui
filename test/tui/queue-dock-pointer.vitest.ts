@@ -157,6 +157,37 @@ test('an empty queue paints nothing (no permanent chrome row)', () => {
 
 
 
+test('a subagent viewer paints no Manage affordance and every painted row is inert', () => {
+  const { dock, opens } = harness(model({
+    viewer: true,
+    rows: [
+      { id: 'occ-1', text: 'a long queued message that must be truncated at the narrow width', local: false },
+      { id: 'occ-2', text: 'local echo', local: true },
+      { id: 'occ-3', text: 'run the whole suite', local: false },
+    ],
+  }))
+  for (const width of [120, 80, 44]) {
+    const lines = dock.render(width)
+    assert.ok(lines.length > 0)
+    for (const line of lines) assert.ok(visibleWidth(line) <= width, `row fits ${width}:\n${line}`)
+    const plainLines = lines.map(plain)
+    assert.ok(plainLines[0]!.includes('Queue · 2'), `counts only Host occurrences at ${width}:\n${plainLines[0]}`)
+    assert.ok(plainLines.some(line => line.includes('ctrl+s to steer')), 'the steer hint stays')
+    assert.ok(!plainLines.some(line => line.includes('Manage')), 'viewer paints no Manage affordance')
+    assert.ok(!plainLines.some(line => line.includes('Alt+I')), 'viewer paints no queue-manager key')
+    assert.ok(!plainLines.some(line => line.includes('recall')), 'viewer hides the editable recall hint')
+  }
+
+  const width = 80
+  const lines = dock.render(width)
+  for (let y = 0; y < lines.length; y += 1) {
+    for (const type of ['press', 'release', 'click'] as const) {
+      assert.equal(dock.handleMouse(pointer(y, 0, width, type)), undefined, `row ${y} ${type} is inert`)
+    }
+  }
+  assert.deepEqual(opens, [], 'no header or row click opens the manager in a viewer')
+})
+
 test('Host control sequences in a queued row never reach the terminal', () => {
   const evil = 'safe\u001b[2J \u001b]52;c;ZXZpbA==\u0007 \u009b31m file\u001b[31m.bin'
   const { dock, opens } = harness(model({ rows: [{ id: 'evil', text: evil, local: false }] }))

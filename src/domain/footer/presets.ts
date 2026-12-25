@@ -5,7 +5,7 @@
  * `VIEWER_COMPACT_…`) drop the retired `view-scope` identity block and the
  * main-only facts, but KEEP the `model` placement (plan-owner revision: the
  * footer model capability is never removed; the subject bar may show the
- * same model).
+ * same model) and the VIEWER default KEEPS the `display-preset` placement.
  * @module @xmoon76/dsh-pi-tui/domain/footer/presets
  */
 
@@ -109,8 +109,9 @@ export const COMPACT_FOOTER_LAYOUT: FooterLayoutV1 = {
  * footer capability (format/responsive compact/drop and `/footer`
  * customization untouched), and showing it beside the bar is intended. The
  * footer drops only the retired viewer identity block (`view-scope`) and the
- * main-only facts. Same `FooterLayoutV1` + `FooterComposer` as every other
- * layout — never a second footer renderer. */
+ * main-only facts; the right zone keeps the passive `display-preset` indicator.
+ * Same `FooterLayoutV1` + `FooterComposer` as every other layout — never a
+ * second footer renderer. */
 export const VIEWER_DEFAULT_FOOTER_LAYOUT: FooterLayoutV1 = {
   schemaVersion: 1,
   rows: [
@@ -122,7 +123,9 @@ export const VIEWER_DEFAULT_FOOTER_LAYOUT: FooterLayoutV1 = {
         { id: 'cwd' },
         { id: 'git-branch' },
       ],
-      right: [],
+      right: [
+        { id: 'display-preset' },
+      ],
     },
     {
       left: [

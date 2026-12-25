@@ -24,22 +24,25 @@ export interface FooterInstruction {
 export interface FooterInstructionHostState {
   /** The formatted effective key whose exit confirmation is armed. */
   readonly exitConfirmKeyLabel?: string
-  /** Whether the subagent viewer is open (the exit hint is meaningless
-   * there — parent exit requests are inert inside the viewer). */
-  readonly viewing: boolean
+  /** Suppress the exit confirmation (a subagent viewer never owns the
+   * parent's exit request). */
+  readonly suppressExitConfirm?: boolean
   /** The M6 which-key hint for a PENDING leader sequence, already
    * formatted by the caller. It resolves BESIDE the exit hint (the armed
    * exit hint outranks it), and whichever wins transiently REPLACES the
    * last existing Footer physical row — it never reserves or appends a row
-   * of its own. Suppressed while viewing, like the exit hint. */
+   * of its own. */
   readonly leaderHint?: string
+  /** Suppress the which-key hint (a read-only subagent viewer never admits
+   * a leader sequence). */
+  readonly suppressLeaderHint?: boolean
 }
 
 /** Resolve the active Host instruction, if any. */
 export function resolveFooterInstruction(
   state: FooterInstructionHostState,
 ): FooterInstruction | undefined {
-  if (state.exitConfirmKeyLabel !== undefined && !state.viewing) {
+  if (state.exitConfirmKeyLabel !== undefined && state.suppressExitConfirm !== true) {
     return {
       id: 'exit-confirm',
       text: [
@@ -50,7 +53,7 @@ export function resolveFooterInstruction(
       priority: 100,
     }
   }
-  if (state.leaderHint !== undefined && !state.viewing) {
+  if (state.leaderHint !== undefined && state.suppressLeaderHint !== true) {
     return {
       id: 'leader-which-key',
       text: [{ text: state.leaderHint }],

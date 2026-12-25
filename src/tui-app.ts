@@ -22144,6 +22144,7 @@ export class TuiApp {
    *  preflight and the visual-boundary admission. */
   private quickDownHostEligible(): boolean {
     if (this.disposed) return false
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return false
     // A plugin seat loser is rejected before the visual-map or geometry probe.
     const seat = this.seatEditor()
     if (seat.id !== 'host') return false
@@ -22168,6 +22169,7 @@ export class TuiApp {
 
   /** Whether Quick may present or probe on this surface (the keymap's tasks gate). */
   private quickSurfaceReachable(): boolean {
+    if (this.viewerMode !== undefined || this.sideMode !== undefined) return false
     return this.quickEntryProjectionAvailable()
       || this.canProbeQuickTerminals?.() === true
   }
@@ -26992,6 +26994,25 @@ export class TuiApp {
         },
       )
     }
+    if (subject.kind === 'subagent') {
+      const running = subject.activity === 'running'
+      return deriveActivityStatus(
+        {
+          working: running,
+          compacting: false,
+          applyingCompaction: false,
+          approvalOpen: this.approvals.isActive(),
+          questionOpen: this.activeQuestions !== undefined,
+        },
+        running,
+        {
+          queuedCount: this.queueItems.length,
+          taskCount: 0,
+          childAgentCount: 0,
+          todoCount: this.displayTodos().length,
+        },
+      )
+    }
     return deriveActivityStatus(
       {
         working: this.workingActive,
@@ -28525,8 +28546,10 @@ export class TuiApp {
     const leader = this.keybindings.leaderMachine()
     const instruction = resolveFooterInstruction({
       exitConfirmKeyLabel: this.exitConfirmTrigger?.label,
-      viewing: this.viewerMode !== undefined || this.sideMode !== undefined,
+      suppressExitConfirm: this.viewerMode !== undefined,
       leaderHint: leader !== undefined && leader.pending ? this.leaderHint(leader) : undefined,
+      suppressLeaderHint: this.viewerMode !== undefined
+        && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access)),
     })
     if (this.commandRows !== undefined) {
       // M5: the command surface owns the Status Surface; the Host
