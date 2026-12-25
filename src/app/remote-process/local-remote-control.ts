@@ -358,12 +358,15 @@ function formatRemoteStatus(status: PiTuiRemoteAccessStatus, profile: DaemonCont
   })
   if (trustWarning !== undefined) lines.push(`warning=${trustWarning}`)
   // The live status DTO carries the bound port, not the next-cold-start port
-  // policy. The Q2 reminder therefore applies to a LAN direct listener without
-  // an advanced webserver override (which owns the port axis itself).
+  // policy (a fixed port and "auto" can bind the same number). The Q2 guidance
+  // is therefore phrased conditionally for a LAN direct listener without an
+  // advanced webserver override (which owns the port axis itself).
   const advisory = status.reachability === 'lan-direct' && !status.webserverOverridden
     ? lanAutoPortAdvisory({ bindHost: status.bindHost, port: 'auto' })
     : undefined
-  if (advisory !== undefined) lines.push(`advisory=${advisory}`)
+  if (advisory !== undefined) {
+    lines.push(`advisory=If the next Host start uses port "auto": ${advisory}. Check the policy with: dsh --profile ${shellQuote(profile.name)} daemon port`)
+  }
   lines.push(`note=Network preference changes apply on the next Host start only; run "dsh --profile ${shellQuote(profile.name)} daemon restart" when the Host is idle.`)
   return `${lines.join('\n')}\n`
 }
