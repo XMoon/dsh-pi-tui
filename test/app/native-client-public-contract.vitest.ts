@@ -60,6 +60,31 @@ import type {
   NativeReadOptions,
   NativeReadResult,
   NativeRootHistoryOptions,
+  NativeScheduleAtInput,
+  NativeScheduleCatalogEntry,
+  NativeScheduleCronInput,
+  NativeScheduleCreateInput,
+  NativeScheduleCreateResult,
+  NativeScheduleDailyInput,
+  NativeScheduleDeliveryLimits,
+  NativeScheduleDeliveryReceipt,
+  NativeScheduleDeliveryRecord,
+  NativeScheduleDeliveryRetentionBounds,
+  NativeScheduleEditInput,
+  NativeScheduleEditResult,
+  NativeScheduleHistoryInput,
+  NativeScheduleHistoryPage,
+  NativeScheduleListInput,
+  NativeScheduleListResult,
+  NativeScheduleLocalAtInput,
+  NativeSchedulePatch,
+  NativeScheduleRecord,
+  NativeScheduleRunResult,
+  NativeScheduleSessionCreateSpec,
+  NativeScheduleTarget,
+  NativeScheduleTargetRequest,
+  NativeScheduleTiming,
+  NativeScheduleWeeklyInput,
   NativeSession,
   NativeSessionChange,
   NativeSessionConfiguration,
@@ -689,6 +714,231 @@ const _listFilesSignature: AssertEqual<
   NativeClient['listFiles'],
   (sessionId: string, input: NativeFileListInput) => Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
 > = true
+type ExpectedNativeScheduleTiming =
+  | { readonly kind: 'after'; readonly after_seconds: number }
+  | { readonly kind: 'at'; readonly at: NativeScheduleAtInput }
+  | { readonly kind: 'every'; readonly every_seconds: number }
+  | { readonly kind: 'daily'; readonly daily: NativeScheduleDailyInput }
+  | { readonly kind: 'weekly'; readonly weekly: NativeScheduleWeeklyInput }
+  | { readonly kind: 'cron'; readonly cron: NativeScheduleCronInput }
+  | { readonly kind: 'rrule'; readonly rrule: string }
+type ExpectedNativeScheduleRecord =
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'after'; readonly afterSeconds: number }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'at' }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'every'; readonly everySeconds: number }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'daily'; readonly time: string; readonly timeZone: string }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'weekly'; readonly time: string; readonly timeZone: string; readonly weekdays: readonly number[] }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'cron'; readonly expression: string; readonly timeZone: string }
+  | { readonly id: string; readonly title: string; readonly prompt: string; readonly scheduledAt: string; readonly kind: 'rrule'; readonly rrule: string }
+type ExpectedNativeScheduleTargetRequest =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | { readonly kind: 'new_once'; readonly create?: NativeScheduleSessionCreateSpec }
+  | { readonly kind: 'new'; readonly create?: NativeScheduleSessionCreateSpec }
+type ExpectedNativeScheduleTarget =
+  | { readonly kind: 'session'; readonly sessionId: string }
+  | { readonly kind: 'new_once'; readonly sessionId: string; readonly create: NativeScheduleSessionCreateSpec }
+  | { readonly kind: 'new'; readonly create: NativeScheduleSessionCreateSpec }
+const _scheduleDeliveryLimitsShape: AssertEqual<
+  NativeScheduleDeliveryLimits,
+  { readonly newSessionIntervalSeconds: number }
+> = true
+const _scheduleDailyInputShape: AssertEqual<
+  NativeScheduleDailyInput,
+  { readonly time: string; readonly time_zone: string }
+> = true
+const _scheduleWeeklyInputShape: AssertEqual<
+  NativeScheduleWeeklyInput,
+  { readonly time: string; readonly time_zone: string; readonly weekdays: readonly number[] }
+> = true
+const _scheduleCronInputShape: AssertEqual<
+  NativeScheduleCronInput,
+  { readonly expression: string; readonly time_zone: string }
+> = true
+const _scheduleLocalAtInputShape: AssertEqual<
+  NativeScheduleLocalAtInput,
+  { readonly date: string; readonly time: string; readonly time_zone: string }
+> = true
+const _scheduleAtInputShape: AssertEqual<NativeScheduleAtInput, string | NativeScheduleLocalAtInput> = true
+const _scheduleTimingShape: AssertEqual<NativeScheduleTiming, ExpectedNativeScheduleTiming> = true
+const _scheduleSessionCreateSpecShape: AssertEqual<
+  NativeScheduleSessionCreateSpec,
+  { readonly cwd?: string; readonly agentPreset?: string }
+> = true
+const _scheduleTargetRequestShape: AssertEqual<NativeScheduleTargetRequest, ExpectedNativeScheduleTargetRequest> = true
+const _scheduleTargetShape: AssertEqual<NativeScheduleTarget, ExpectedNativeScheduleTarget> = true
+const _scheduleRecordShape: AssertEqual<NativeScheduleRecord, ExpectedNativeScheduleRecord> = true
+const _scheduleRecordKinds: AssertEqual<
+  NativeScheduleRecord['kind'],
+  'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron' | 'rrule'
+> = true
+const _scheduleCatalogEntryShape: AssertAssignable<NativeScheduleCatalogEntry, {
+  readonly target: NativeScheduleTarget
+  readonly involvedSessionIds: readonly string[]
+  readonly status: 'active' | 'paused' | 'ended'
+  readonly createdAt?: string
+  readonly updatedAt?: string
+  readonly executionActive?: true
+  readonly deliveryFloorEndsAt?: string
+  readonly lastDelivery?: NativeScheduleDeliveryReceipt
+}> = true
+const _scheduleCatalogEntryStatus: AssertEqual<
+  NativeScheduleCatalogEntry['status'],
+  'active' | 'paused' | 'ended'
+> = true
+const _scheduleCatalogEntryExecutionActive: AssertEqual<
+  NativeScheduleCatalogEntry['executionActive'],
+  true | undefined
+> = true
+const _scheduleDeliveryReceiptShape: AssertAssignable<NativeScheduleDeliveryReceipt, {
+  readonly scheduledAt: string
+  readonly deliveredAt: string
+  readonly messageId: string
+  readonly targetSessionId: string
+}> = true
+const _scheduleDeliveryRecordShape: AssertAssignable<NativeScheduleDeliveryRecord, {
+  readonly scheduledAt: string
+  readonly deliveredAt: string
+  readonly messageId: string
+  readonly targetSessionId: string
+  readonly prompt?: string
+}> = true
+const _scheduleRetentionShape: AssertEqual<
+  NativeScheduleDeliveryRetentionBounds,
+  { readonly days: number; readonly records: number }
+> = true
+const _scheduleListInputShape: AssertEqual<NativeScheduleListInput, {
+  readonly active?: boolean
+  readonly limit?: number
+  readonly offset?: number
+  readonly signal?: AbortSignal
+}> = true
+const _scheduleListInputKeys: AssertEqual<
+  keyof NativeScheduleListInput,
+  'active' | 'limit' | 'offset' | 'signal'
+> = true
+const _scheduleListResultShape: AssertAssignable<NativeScheduleListResult, {
+  readonly items: readonly NativeScheduleCatalogEntry[]
+  readonly shown: number
+  readonly total: number
+  readonly limit: number
+  readonly offset: number
+}> = true
+const _scheduleHistoryInputShape: AssertEqual<NativeScheduleHistoryInput, {
+  readonly limit: number
+  readonly before?: string
+  readonly signal?: AbortSignal
+}> = true
+const _scheduleHistoryInputKeys: AssertEqual<
+  keyof NativeScheduleHistoryInput,
+  'limit' | 'before' | 'signal'
+> = true
+const _scheduleHistoryPageShape: AssertAssignable<NativeScheduleHistoryPage, {
+  readonly id: string
+  readonly records: readonly NativeScheduleDeliveryRecord[]
+  readonly earlierRecordsUnavailable: boolean
+  readonly earlierRecordsPruned: boolean
+  readonly retention: NativeScheduleDeliveryRetentionBounds
+  readonly nextBefore?: string
+}> = true
+const _scheduleCreateInputShape: AssertEqual<NativeScheduleCreateInput, {
+  readonly title: string
+  readonly prompt: string
+  readonly timing: NativeScheduleTiming
+  readonly target?: NativeScheduleTargetRequest
+  readonly signal?: AbortSignal
+}> = true
+const _scheduleCreateInputKeys: AssertEqual<
+  keyof NativeScheduleCreateInput,
+  'title' | 'prompt' | 'timing' | 'target' | 'signal'
+> = true
+const _schedulePatchShape: AssertEqual<NativeSchedulePatch, {
+  readonly title?: string
+  readonly prompt?: string
+  readonly timing?: NativeScheduleTiming
+  readonly target?: NativeScheduleTargetRequest
+  readonly active?: boolean
+}> = true
+const _schedulePatchKeys: AssertEqual<
+  keyof NativeSchedulePatch,
+  'title' | 'prompt' | 'timing' | 'target' | 'active'
+> = true
+const _scheduleEditInputShape: AssertEqual<NativeScheduleEditInput, {
+  readonly patch: NativeSchedulePatch
+  readonly expectedUpdatedAt?: string | null
+  readonly signal?: AbortSignal
+}> = true
+const _scheduleEditInputKeys: AssertEqual<
+  keyof NativeScheduleEditInput,
+  'patch' | 'expectedUpdatedAt' | 'signal'
+> = true
+const _scheduleCreateResultKinds: AssertEqual<
+  NativeScheduleCreateResult['kind'],
+  'committed' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+> = true
+const _scheduleEditResultKinds: AssertEqual<
+  NativeScheduleEditResult['kind'],
+  'committed' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+> = true
+const _scheduleRunResultKinds: AssertEqual<
+  NativeScheduleRunResult['kind'],
+  'accepted' | 'not-dispatched' | 'rejected' | 'unknown' | 'unsupported' | 'unavailable' | 'stale' | 'closed'
+> = true
+const _scheduleCreateHasNoAccepted: AssertEqual<
+  Extract<NativeScheduleCreateResult, { readonly kind: 'accepted' }>,
+  never
+> = true
+const _scheduleEditHasNoAccepted: AssertEqual<
+  Extract<NativeScheduleEditResult, { readonly kind: 'accepted' }>,
+  never
+> = true
+const _scheduleRunAcceptedShape: AssertAssignable<
+  Extract<NativeScheduleRunResult, { readonly kind: 'accepted' }>,
+  { readonly value: NativeScheduleCatalogEntry }
+> = true
+const _scheduleCreateCommittedShape: AssertAssignable<
+  Extract<NativeScheduleCreateResult, { readonly kind: 'committed' }>,
+  { readonly value: NativeScheduleCatalogEntry }
+> = true
+const _scheduleEditCommittedShape: AssertAssignable<
+  Extract<NativeScheduleEditResult, { readonly kind: 'committed' }>,
+  { readonly value: NativeScheduleCatalogEntry }
+> = true
+const _scheduleReadSignatures: AssertEqual<
+  Pick<NativeClient,
+    | 'readScheduleDeliveryLimits'
+    | 'scheduleCatalog'
+    | 'listSchedules'
+    | 'readSchedule'
+    | 'readScheduleHistory'>,
+  {
+    readScheduleDeliveryLimits(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeScheduleDeliveryLimits>>
+    scheduleCatalog(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeScheduleCatalogEntry[]>>
+    listSchedules(input?: NativeScheduleListInput): Promise<NativeCancellableReadResult<NativeScheduleListResult>>
+    readSchedule(scheduleId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeScheduleCatalogEntry>>
+    readScheduleHistory(
+      scheduleId: string,
+      input: NativeScheduleHistoryInput,
+    ): Promise<NativeCancellableReadResult<NativeScheduleHistoryPage>>
+  }
+> = true
+const _scheduleWriteSignatures: AssertEqual<
+  Pick<NativeClient, 'createSchedule' | 'editSchedule' | 'runSchedule'>,
+  {
+    createSchedule(input: NativeScheduleCreateInput): Promise<NativeScheduleCreateResult>
+    editSchedule(scheduleId: string, input: NativeScheduleEditInput): Promise<NativeScheduleEditResult>
+    runSchedule(scheduleId: string, options?: NativeReadOptions): Promise<NativeScheduleRunResult>
+  }
+> = true
+const _noScheduleDeleteOrWatch: AssertEqual<
+  Extract<
+    | 'deleteSchedule'
+    | 'deleteInactiveSchedules'
+    | 'watchSchedules'
+    | 'onScheduleChanged',
+    keyof NativeClient
+  >,
+  never
+> = true
 const _storedImageShape: AssertAssignable<NativeStoredImage, {
   readonly attachment: NativeImageAttachmentRef
   readonly data: Uint8Array
@@ -816,6 +1066,68 @@ test('the packed native-client declaration exports structural listFiles types wi
   assert.doesNotMatch(declaration, /\bNativeFileListReadDeps\b|\bNativeFileListReadAdmission\b|\bNativeFileListReadOutcome\b|\bdirectoryListingOf\b|\blistRootFiles\b/)
   assert.doesNotMatch(declaration, /^import\s/m)
   assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-files\.d\.ts\n/)
+})
+
+test('the packed native-client declaration exports structural schedule types with no Host type leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  const scheduleTypes = [
+    'NativeScheduleAtInput',
+    'NativeScheduleCatalogEntry',
+    'NativeScheduleCronInput',
+    'NativeScheduleCreateInput',
+    'NativeScheduleCreateResult',
+    'NativeScheduleDailyInput',
+    'NativeScheduleDeliveryLimits',
+    'NativeScheduleDeliveryReceipt',
+    'NativeScheduleDeliveryRecord',
+    'NativeScheduleDeliveryRetentionBounds',
+    'NativeScheduleEditInput',
+    'NativeScheduleEditResult',
+    'NativeScheduleHistoryInput',
+    'NativeScheduleHistoryPage',
+    'NativeScheduleListInput',
+    'NativeScheduleListResult',
+    'NativeScheduleLocalAtInput',
+    'NativeSchedulePatch',
+    'NativeScheduleRecord',
+    'NativeScheduleRunResult',
+    'NativeScheduleSessionCreateSpec',
+    'NativeScheduleTarget',
+    'NativeScheduleTargetRequest',
+    'NativeScheduleTiming',
+    'NativeScheduleWeeklyInput',
+  ]
+  for (const name of scheduleTypes) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration,
+    /readScheduleDeliveryLimits\(options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<NativeScheduleDeliveryLimits>>;/)
+  assert.match(declaration,
+    /scheduleCatalog\(options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<readonly NativeScheduleCatalogEntry\[\]>>;/)
+  assert.match(declaration,
+    /listSchedules\(input\?: NativeScheduleListInput\): Promise<NativeCancellableReadResult<NativeScheduleListResult>>;/)
+  assert.match(declaration,
+    /readSchedule\(scheduleId: string, options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<NativeScheduleCatalogEntry>>;/)
+  assert.match(declaration,
+    /readScheduleHistory\(scheduleId: string, input: NativeScheduleHistoryInput\): Promise<NativeCancellableReadResult<NativeScheduleHistoryPage>>;/)
+  assert.match(declaration,
+    /createSchedule\(input: NativeScheduleCreateInput\): Promise<NativeScheduleCreateResult>;/)
+  assert.match(declaration,
+    /editSchedule\(scheduleId: string, input: NativeScheduleEditInput\): Promise<NativeScheduleEditResult>;/)
+  assert.match(declaration,
+    /runSchedule\(scheduleId: string, options\?: NativeReadOptions\): Promise<NativeScheduleRunResult>;/)
+  assert.match(declaration, /readonly executionActive\?: true;/)
+  assert.match(declaration, /readonly expectedUpdatedAt\?: string \| null;/)
+  assert.match(declaration, /readonly kind: 'after';\s+readonly after_seconds: number;/)
+  assert.doesNotMatch(declaration,
+    /@deepseek-ai|RemoteResult|\bScheduleCatalogEntry\b|\bScheduleCreateRequest\b|\bScheduleDeliveryHistoryResult\b|\bScheduleEditRequest\b|\bScheduleListRequest\b|\bScheduleTiming\b|\bScheduleTargetRequest\b|\bScheduleId\b/)
+  assert.doesNotMatch(declaration,
+    /\bNativeScheduleDeps\b|\bNativeScheduleRemoteNamespace\b|\bNativeScheduleReadAdmission\b|\bNativeScheduleReadOutcome\b|\bscheduleCatalogEntryOf\b|\bcreateRootSchedule\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
+  assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-schedule\.d\.ts\n/)
 })
 
 describe('shared Session create fact decoder', () => {

@@ -231,6 +231,8 @@ The public operations are:
 - `readSubagentModelSettings`, `setSubagentModelSettings`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
 - `readFile`, `listFiles`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
+- `readScheduleDeliveryLimits`, `scheduleCatalog`, `listSchedules`, `readSchedule`,
+  `readScheduleHistory`, `createSchedule`, `editSchedule`, `runSchedule`
 - `NativeSession.snapshot`, `history`, `subscribe`
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
@@ -287,6 +289,18 @@ the root, and entries carry `{ name, type, size? }`. Listing is passive and
 never activates a Session. An entry's `type: 'file'` may describe a symlink
 target and does not promise `readFile` permission. A known expired native child
 is `stale`, with no fallback to the ordinary Session.
+
+Host Schedule management uses the one official `schedule` namespace: the
+`readScheduleDeliveryLimits`, `scheduleCatalog`, `listSchedules`, `readSchedule`
+and `readScheduleHistory` reads are passive and never activate a target Session,
+while `createSchedule` and `editSchedule` apply one atomic Host update using the
+official `expectedUpdatedAt` CAS and `active` pause/resume. `runSchedule`
+returns a real delivery admission (`accepted` with its receipt), not a Turn
+terminal. Value-level `schedule_not_found`, `delivery_cursor_not_found`,
+`schedule_conflict` and `schedule_execution_pending` results are `rejected`; a
+missing `schedule` namespace or method is `unsupported` (never an empty
+catalog). Single/bulk deletion and the `schedule/changed` subscription are not
+exposed.
 
 `command({ line, attachments?, signal? })` dispatches one explicit Host command
 on the owned Session. `line` is the complete slash command line; the Client
