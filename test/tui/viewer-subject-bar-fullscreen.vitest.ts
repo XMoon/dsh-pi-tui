@@ -250,7 +250,7 @@ test('a glyph press then a Question modal never exits through the bar', async ()
   app.stop()
 })
 
-test('an active child viewer refuses both transcript Find scopes and keeps its subject bar', async () => {
+test('an active child viewer accepts both transcript Find scopes and keeps its subject bar', async () => {
   const { vt, app } = startApp(24, 24)
   app.setTranscript(longUserMessage().messages())
   enterChildDisplaySubject(app, { ...CHILD })
@@ -260,11 +260,14 @@ test('an active child viewer refuses both transcript Find scopes and keeps its s
 
   for (const scope of ['view', 'full'] as const) {
     app.startTranscriptSearch(scope)
-    assert.equal(app.isSearching(), false, `${scope}: another display subject owns the viewer`)
+    await rows(vt)
+    assert.equal(app.isSearching(), true, `${scope}: the viewed child owns the active folder`)
+    assert.ok((await rows(vt)).join('\n').includes('‹'), `${scope}: the child subject bar stays visible`)
+    app.closeTranscriptSearch()
+    await rows(vt)
   }
-  await rows(vt)
   const after = (await rows(vt)).join('\n')
-  assert.ok(after.includes('‹'), `refused Search leaves the active subject bar visible:\n${after}`)
+  assert.ok(after.includes('‹'), `leaving Search leaves the active subject bar visible:\n${after}`)
   app.setFullscreen(false)
   app.stop()
 })

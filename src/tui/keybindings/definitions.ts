@@ -646,23 +646,29 @@ export const VIEWER_BLOCKED_PARENT_ACTIONS: ReadonlySet<AppKeybindingId> = new S
   'app.input.queue',
   'app.input.dequeue',
   'app.permission.cycle',
-  'app.transcript.search',
-  'app.transcript.search.view',
-  // PR2.5: the published-visual actions target the PARENT transcript; a
-  // subagent viewer must consume them instead of copying/opening the parent.
-  'app.visual.selectNext',
-  'app.visual.copySelected',
-  'app.visual.openSelected',
   'app.exit.request',
-  'app.editor.external',
-  'app.todo.toggle',
-  'app.transcript.toggleThinking',
   'app.tasks.open',
   // Interrupting the PARENT agent from inside a subagent viewer would
   // cancel the very session the child is part of — meaningless and
   // destructive. The viewer's OWN exit is the fixed Esc lifecycle key,
   // independent of the user-configurable interrupt (PR review finding).
   'app.agent.interrupt',
+])
+
+/** Read-only subagent viewers keep the viewed transcript readable: these
+ * actions operate on the displayed child and its own mounted window. The
+ * editor seat remains locked, so editor actions (including the external
+ * editor) are deliberately absent. Resolution still goes through the
+ * effective keymap, following user remaps. */
+export const READONLY_VIEWER_ALLOWED_ACTIONS: ReadonlySet<AppKeybindingId> = new Set([
+  'app.transcript.toggleExpand',
+  'app.transcript.toggleThinking',
+  'app.transcript.search',
+  'app.transcript.search.view',
+  'app.todo.toggle',
+  'app.visual.selectNext',
+  'app.visual.copySelected',
+  'app.visual.openSelected',
 ])
 
 /** The actions whose keys are Host-owned overlay contracts for the first
