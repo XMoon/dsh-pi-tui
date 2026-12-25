@@ -44,6 +44,7 @@ import { DraftFileStore } from '../../src/client/media/attachment/file-draft.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import { HostUserShellOutcomeUnknownError } from '../../src/runtime/host-user-shell-port.ts'
 import type { HostUserShellOutcome, HostUserShellResult } from '../../src/runtime/host-user-shell-port.ts'
+import { cancellationError } from '../../src/runtime/process/tasks.ts'
 import type { WriteOutcome } from '../../src/runtime/session-writer-port.ts'
 
 const DIAG = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} }
@@ -357,6 +358,8 @@ interface ShellHarness {
   readonly ackReasons: string[]
   /** The REAL user-shell owner's in-flight read (the exit facts source). */
   readonly shellRunning: () => boolean
+  /** Abort the active Host shell through the REAL owner (Esc). */
+  cancelShell(): boolean
 }
 
 function shellOk(stdout = ''): HostUserShellResult {
@@ -657,6 +660,7 @@ function startShellHarness(composerOverride?: unknown): ShellHarness {
     get executions() { return executions },
     ackReasons,
     shellRunning: () => shell.isRunning(),
+    cancelShell: () => shell.cancelRun(),
   }
 }
 
@@ -725,6 +729,38 @@ test('an unknown ! outcome writes no Session result and is never replayed', asyn
     'the unknown ! outcome still settles the gesture lifetime')
   assert.deepEqual(harness.ackReasons, ['host user-shell outcome unknown — do not retry automatically'],
     'the unknown outcome keeps its specific terminal reason without a generic settled acknowledgement')
+})
+
+test('an infrastructure rejection after Esc stays unknown, while a clean caller cancellation stays aborted', async () => {
+  const harness = startShellHarness()
+  harness.controller.submit('! echo managed-range')
+  await drainMicrotasks()
+  assert.equal(harness.cancelShell(), true, 'Esc aborts the active Host shell run')
+  harness.failShell(new HostUserShellOutcomeUnknownError(
+    'Host shell infrastructure failed after start: the managed range was not confirmed empty',
+  ))
+  await drainMicrotasks()
+  assert.equal(harness.writes.length, 0, 'a failed managed-range outcome never writes a Session result')
+  assert.equal(harness.card()?.status, 'error')
+  assert.notEqual(harness.card()?.result, 'aborted',
+    'an infrastructure rejection after the abort is not mislabeled as ordinary cancellation')
+  assert.match(harness.card()?.result ?? '', /managed range was not confirmed empty/u)
+  assert.match(harness.card()?.result ?? '', /may have executed/u)
+  assert.match(harness.card()?.result ?? '', /do not retry automatically/u)
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false,
+    'the unknown post-cancellation failure still settles the gesture lifetime')
+  assert.deepEqual(harness.ackReasons, ['host user-shell outcome unknown — do not retry automatically'])
+
+  harness.controller.submit('! echo caller-cancelled')
+  await drainMicrotasks()
+  assert.equal(harness.cancelShell(), true, 'Esc aborts the clean-cancellation run')
+  harness.failShell(cancellationError('Host shell execution cancelled'))
+  await drainMicrotasks()
+  assert.equal(harness.writes.length, 0, 'a clean caller cancellation writes no Session result')
+  assert.equal(harness.card()?.result, 'aborted')
+  assert.equal(harness.card()?.status, 'error')
+  assert.equal(harness.controller.hasUnsettledClientWrite(), false)
+  assert.deepEqual(harness.ackReasons.slice(1), ['shell run aborted'])
 })
 
 test('an Alt+Up queue mutation keeps the write lifetime until its queue write settles', async () => {

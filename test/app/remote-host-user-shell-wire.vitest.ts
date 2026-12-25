@@ -438,6 +438,44 @@ test('a Host sandbox-runner/execution failure keeps its truthful error class', a
   await assert.rejects(() => infrastructure.execute(requestOf()), HostUserShellOutcomeUnknownError)
 })
 
+test('a Host infrastructure failure after the caller aborted stays unknown, not cancel-classified', async () => {
+  for (const outcome of [
+    { kind: 'failed' as const, phase: 'infrastructure' as const, message: 'managed range not empty after abort' },
+    { kind: 'failed' as const, phase: 'sandbox-runner' as const, message: 'runner failed after abort' },
+  ]) {
+    const controller = new AbortController()
+    const port = new RemoteHostUserShellPort(fakeNamespace(async () => {
+      controller.abort()
+      return { ok: true, value: outcome }
+    }), generationOf())
+    await assert.rejects(() => port.execute(requestOf({ signal: controller.signal })), error => {
+      if (outcome.phase === 'sandbox-runner') return error instanceof HostUserShellSandboxRunnerError
+      return error instanceof HostUserShellOutcomeUnknownError && error.message.includes('managed range not empty after abort')
+    })
+  }
+  const controller = new AbortController()
+  const gatewayFailure = new RemoteHostUserShellPort(fakeNamespace(async () => {
+    controller.abort()
+    return {
+      ok: false,
+      error: { code: 'gateway/internal', message: 'carrier failure during cancellation' },
+    } as unknown as RemoteResult<HostUserShellRunOutcome>
+  }), generationOf())
+  await assert.rejects(() => gatewayFailure.execute(requestOf({ signal: controller.signal })),
+    error => error instanceof HostUserShellOutcomeUnknownError)
+
+  const clean = new AbortController()
+  const cancelled = new RemoteHostUserShellPort(fakeNamespace(async () => {
+    clean.abort()
+    return {
+      ok: false,
+      error: { code: 'gateway/cancelled', message: 'caller aborted' },
+    } as unknown as RemoteResult<HostUserShellRunOutcome>
+  }), generationOf())
+  await assert.rejects(() => cancelled.execute(requestOf({ signal: clean.signal })),
+    error => error instanceof Error && error.name === 'AbortError')
+})
+
 test('a settled reply that lands after the Connection generation changed is UNKNOWN, never a stale result', async () => {
   const snapshot = {}
   let current: unknown = snapshot
