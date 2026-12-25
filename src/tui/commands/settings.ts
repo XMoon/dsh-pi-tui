@@ -3419,13 +3419,20 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
    */
   const commitDefaultPermission = async (value: string): Promise<SettingsWorkspaceCommitOutcome> => {
     const permissions = runner.config.permissions
-    const roster = [...permissions.presetNames()]
-    if (!roster.includes(value)) {
-      return { outcome: 'not-saved', reason: `"${value}" is not an available permission preset` }
-    }
     const readiness = runner.config.configReadiness()
     if (readiness !== 'ready') {
       return { outcome: 'not-saved', reason: `the configuration is ${readiness}; the permission default was not changed` }
+    }
+    const catalogFailure = permissions.catalogFailure?.()
+    if (catalogFailure !== undefined) {
+      return { outcome: 'not-saved', reason: `the permission preset catalog could not be read: ${catalogFailure}` }
+    }
+    const roster = permissions.presetNames()
+    if (roster === undefined) {
+      return { outcome: 'not-saved', reason: 'the permission preset catalog is unavailable' }
+    }
+    if (!roster.includes(value)) {
+      return { outcome: 'not-saved', reason: `"${value}" is not an available permission preset` }
     }
     const base = permissions.defaultPreset()
     try {
@@ -3859,16 +3866,23 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     // snapshot: the row's candidates are the raw ids in Host order, and
     // `[current]` follows the Host's EFFECTIVE default (this port exposes no
     // separate raw USER override, and none is claimed).
-    const permissionNames = [...runner.config.permissions.presetNames()]
+    const permissionNamesRaw = runner.config.permissions.presetNames()
+    const permissionNames = permissionNamesRaw === undefined ? [] : [...permissionNamesRaw]
+    const permissionCatalogFailure = runner.config.permissions.catalogFailure?.()
+    const permissionCatalogFailed = permissionCatalogFailure !== undefined
+    const permissionRowVisible = permissionCatalogFailed || (permissionNamesRaw !== undefined && permissionNames.length > 0)
+    const permissionFreshness: SettingsWorkspaceFreshness = permissionCatalogFailed
+      ? (permissionNames.length > 0 ? 'last-known' : 'unavailable')
+      : configReadiness === 'ready' ? 'ready' : configReadiness === 'stale' ? 'last-known' : 'unavailable'
     const defaultPermission = runner.config.permissions.defaultPreset()
-    const defaultPermissionRow: SettingsWorkspaceRow[] = permissionNames.length === 0 ? [] : [{
+    const defaultPermissionRow: SettingsWorkspaceRow[] = !permissionRowVisible ? [] : [{
       id: 'default-permission',
       category: 'agent',
       label: 'Default permission',
       summary: defaultPermission ?? 'unknown',
       ...defaultPermission === undefined ? {} : { value: defaultPermission },
       scope: 'DSH Host profile · permission default for new sessions',
-      freshness: configReadiness === 'ready' ? 'ready' : configReadiness === 'stale' ? 'last-known' : 'unavailable',
+      freshness: permissionFreshness,
       description: 'The permission preset a NEWLY created Session starts with. '
         + 'It applies to new sessions only: the running session keeps its current preset, sandbox and approval knobs. '
         + 'Persisted: Host permission default; the raw USER override is not independently exposed by this port.',
@@ -3878,7 +3892,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         // A non-ready backend cannot confirm a permission default write (the
         // writer refuses before dispatch), so it offers NO confirmable
         // candidate while keeping the row and its truthful facts.
-        options: configReadiness === 'ready' ? permissionNames.map(value => ({
+        options: configReadiness === 'ready' && !permissionCatalogFailed ? permissionNames.map(value => ({
           value,
           label: value,
           available: true,

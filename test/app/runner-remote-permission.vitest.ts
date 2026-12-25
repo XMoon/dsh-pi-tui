@@ -177,7 +177,7 @@ test('Remote permission cycle — projection current, one semantic apply, pushed
     return current !== undefined && current !== before
   }, 20_000)
   const after = app.statusStore.snapshot().access!.permissionPreset!.id!
-  const names = [...aggregate.selected.backend.config.permissions.presetNames()]
+  const names = [...(aggregate.selected.backend.config.permissions.presetNames() ?? [])]
   assert.equal(after, names[(names.indexOf(before) + 1) % names.length]!,
     'the cycle followed the ConfigPort catalog order')
 
@@ -1100,7 +1100,7 @@ test('a same-session-id transport rollover suppresses the stale permission notic
   await waitFor('the baseline projection rendered', () =>
     app.statusStore.snapshot().access?.permissionPreset?.id !== undefined, 20_000)
   const before = app.statusStore.snapshot().access!.permissionPreset!.id!
-  const names = [...aggregate.selected.backend.config.permissions.presetNames()]
+  const names = [...(aggregate.selected.backend.config.permissions.presetNames() ?? [])]
   const next = names[(names.indexOf(before) + 1) % names.length]!
   assert.notEqual(next, before, 'the cycle has a real catalog successor')
 
@@ -1266,7 +1266,7 @@ test('a post-dispatch Remote failure stays indeterminate, notifies once and neve
   await waitFor('the baseline projection rendered', () =>
     app.statusStore.snapshot().access?.permissionPreset?.id !== undefined, 20_000)
   const before = app.statusStore.snapshot().access!.permissionPreset!.id!
-  const names = [...aggregate.selected.backend.config.permissions.presetNames()]
+  const names = [...(aggregate.selected.backend.config.permissions.presetNames() ?? [])]
   const next = names[(names.indexOf(before) + 1) % names.length]!
   assert.notEqual(next, before, 'the cycle has a real catalog successor')
 

@@ -144,6 +144,8 @@ interface HarnessOptions {
   doc?: Partial<TuiSettingsDoc>
   settingsService?: boolean
   readiness?: 'ready' | 'stale' | 'unavailable'
+  /** The Remote permission-catalog read failed (the last-known roster stays readable). */
+  permissionCatalogFailure?: string
   throwOnGet?: boolean
   displayPreset?: string
   themes?: ThemeRegistry
@@ -640,6 +642,8 @@ interface Harness {
   readonly notices: () => readonly string[]
   /** Move the LIVE backend readiness the ConfigPort answers. */
   readonly setReadiness: (next: 'ready' | 'stale' | 'unavailable') => void
+  /** Fail/clear the permission-catalog read the ConfigPort answers. */
+  readonly setPermissionCatalogFailure: (next: string | undefined) => void
   /** PR-A: replace the persisted next-start preference the ConfigPort reads
    *  (a reconnected Host's mirror committing a changed value/revision). The
    *  harness projects its CURRENT Host authority onto the read. */
@@ -713,6 +717,7 @@ function setup(options: HarnessOptions = {}): Harness {
     : options.backendStartupPreference ?? { backend: 'direct', revision: 1, userOverridden: false }
   /** The LIVE backend readiness the ConfigPort answers (a case can move it). */
   let readiness = options.readiness ?? 'ready'
+  let permissionCatalogFailure = options.permissionCatalogFailure
   let externalVisualChange = options.visualToolsExternalChange
   let visualState: VisualToolsStateInput | undefined = options.visualToolsUnavailable === true
     ? undefined
@@ -1300,6 +1305,7 @@ function setup(options: HarnessOptions = {}): Harness {
       // and its writers mutate exactly these objects.
       permissions: {
         presetNames: () => agent.permissionNames ?? [],
+        catalogFailure: () => permissionCatalogFailure,
         defaultPreset: () => agent.permissionDefault?.value,
         setDefaultPreset: async (name: string) => {
           permissionWrites.push(name)
@@ -1750,6 +1756,7 @@ function setup(options: HarnessOptions = {}): Harness {
       for (const run of list) run()
     },
     setReadiness: (next: 'ready' | 'stale' | 'unavailable') => { readiness = next },
+    setPermissionCatalogFailure: next => { permissionCatalogFailure = next },
     setWebStartupPreference: (state) => { webStartupState = state },
     replaceConfigAuthority: (next) => { configGeneration = next },
     /** Resolves once the first held document write really started. */
@@ -2679,6 +2686,37 @@ test('a Host permission default that could not be written is never reported as V
   const view = h.view()
   assert.doesNotMatch(view, /Verified/u, `a failed default write must not claim Verified:\n${view}`)
   assert.match(view, /Not saved|Outcome unknown/u, `the refusal is stated truthfully:\n${view}`)
+  h.dispose()
+})
+
+test('a catalog failure during a permission choice refuses with the real catalog reason, not a missing preset', async () => {
+  const h = setup({
+    columns: 120,
+    rows: 40,
+    agent: {
+      sessionId: 'session-live',
+      approvalAvailable: true,
+      permissionNames: ['workspace-write', 'danger-full-access'],
+      permissionDefault: { value: 'workspace-write' },
+    },
+  })
+  await openAgentRow(h, 'Default permission')
+  await key(h, '\r') // the Detail opens its inline choice
+  assert.match(h.view(), /Choose value/u)
+  // The catalog read starts failing after the choice was painted: Confirm
+  // still reaches commitDefaultPermission with the painted candidate.
+  h.setPermissionCatalogFailure('catalog temporarily unavailable')
+  await key(h, '\r') // explicit Confirm
+  await h.vt.waitForRender()
+  const detail = detailPaneText(h)
+  assert.ok(detail.includes('Not saved · the permission preset catalog could not be read: catalog temporarily unavailable'),
+    `the real catalog failure is the refusal reason:\n${h.view()}`)
+  assert.doesNotMatch(detail, /is not an available permission preset/u, 'a real preset is never reported as absent')
+  assert.deepEqual(h.permissionWrites(), [], 'the non-current catalog never reaches the write')
+  await key(h, 'r')
+  await h.vt.waitForRender()
+  assert.match(h.view(), /Default permission/u, 'the last-known roster keeps the row visible')
+  assert.match(h.view(), /Last-known/u, 'the last-known facts are labelled non-current')
   h.dispose()
 })
 

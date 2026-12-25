@@ -50,6 +50,10 @@ export interface PaneHostAdapter {
   matchesEnvironment(): boolean
   probe(signal?: AbortSignal): Promise<PaneHostProbeResult | undefined>
   split(request: PaneSplitRequest, signal?: AbortSignal): Promise<PaneHandle>
+  /** `true` = the host's current pane list contains the handle; `false` = a
+   *  successful listing proves it absent. A command failure/timeout/invalid
+   *  output rejects with PaneHostError (cancellation stays a cancellation) and
+   *  is never a confirmed death. */
   isAlive(handle: PaneHandle, signal?: AbortSignal): Promise<boolean>
   focus(handle: PaneHandle, signal?: AbortSignal): Promise<void>
   close(handle: PaneHandle, signal?: AbortSignal): Promise<void>

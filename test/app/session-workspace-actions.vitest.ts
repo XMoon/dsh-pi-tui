@@ -866,6 +866,26 @@ test('a Folder move whose follow lands AFTER the ACK stays a real success and se
   assert.equal(await outcome.followed, 'order-observed')
 })
 
+test('a Folder move whose follow is interleaved with a member upsert still settles and releases its observer', async (t) => {
+  const f = folderHarness(t)
+  await f.h.publish([])
+  const listenerCount = (): number =>
+    (f.h.observation as unknown as { listeners: Set<unknown> }).listeners.size
+  const beforeListeners = listenerCount()
+  const outcome = await f.h.owner.moveWorkspace(folderTarget(f.h, 'ws-a'), 'down')
+  if (outcome.kind !== 'moved') assert.fail('moved')
+  assert.equal(outcome.settled, false, 'the follow has not landed yet')
+  await f.h.pushFrame({
+    type: 'upsert',
+    workspace: { workspaceId: 'ws-new', path: '/new', title: 'New', sessionIds: [] },
+  })
+  await f.h.pushFrame({ type: 'order', workspaceIds: ['ws-b', 'ws-a', 'ws-c'] })
+  assert.equal(await outcome.followed, 'order-observed',
+    'an interleaved member upsert cannot make the acknowledged order unmatchable')
+  assert.equal(listenerCount(), beforeListeners,
+    'the completed follow releases its observation subscription')
+})
+
 test('a Folder move whose target disappears or whose proof is lost while waiting settles truthfully', async (t) => {
   const gone = folderHarness(t)
   await gone.h.publish([])

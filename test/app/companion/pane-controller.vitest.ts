@@ -621,6 +621,60 @@ test('same-target focus, dead self-heal, in-place replacement and closure fallba
   assert.ok(closeFailure.state.diagnostics.some(line => line.level === 'debug' && line.message.includes('close failed')))
 })
 
+test('an isAlive failure keeps the tracked pane and never splits a duplicate', async () => {
+  let aliveQueryFails = false
+  const host = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    isAlive: async () => {
+      if (aliveQueryFails) throw new PaneHostError('wezterm', 'timeout', 'wezterm list timed out')
+      return true
+    },
+  })
+  const h = createHarness({ hosts: [host] })
+  const spec = makeSpec('job:keep')
+  assert.equal((await h.controller.open(spec.spec)).kind, 'opened-pane')
+  aliveQueryFails = true
+  assert.deepEqual(await h.controller.open(spec.spec), {
+    kind: 'opened-fullscreen',
+    reason: 'split-failed',
+  }, 'the unconfirmed liveness check falls back without claiming the pane is dead')
+  assert.equal(host.calls.split.length, 1, 'no duplicate pane is split for the still-tracked target')
+  assert.equal(host.calls.close.length, 0, 'the still-tracked pane is never closed')
+  aliveQueryFails = false
+  assert.deepEqual(await h.controller.open(spec.spec), {
+    kind: 'focused-existing', host: 'wezterm', paneId: 'wezterm-p1',
+  }, 'the retained entry is still tracked after the failed liveness query')
+  assert.equal(host.calls.split.length, 1)
+})
+
+test('a transient isAlive failure keeps every tracked pane for the next surviving anchor', async () => {
+  let aliveQueryFails = false
+  const host = createFakeHost({
+    id: 'wezterm',
+    tier: 'terminal',
+    isAlive: async () => {
+      if (aliveQueryFails) throw new PaneHostError('wezterm', 'command-failed', 'wezterm list failed')
+      return true
+    },
+  })
+  const h = createHarness({ hosts: [host] })
+  assert.equal((await h.controller.open(makeSpec('job:i1').spec)).kind, 'opened-pane')
+  assert.equal((await h.controller.open(makeSpec('job:i2').spec)).kind, 'opened-pane')
+  assert.equal(host.calls.split.length, 2)
+  aliveQueryFails = true
+  assert.deepEqual(await h.controller.open(makeSpec('job:i3').spec), {
+    kind: 'opened-fullscreen',
+    reason: 'split-failed',
+  })
+  assert.equal(host.calls.split.length, 2, 'a failed sweep splits nothing and drops no entry')
+  aliveQueryFails = false
+  const retried = await h.controller.open(makeSpec('job:i3').spec)
+  assert.equal(retried.kind, 'opened-pane')
+  assert.equal(host.calls.split[2]?.anchorPaneId, 'wezterm-p2',
+    'both retained panes survive the transient failure and supply the surviving anchor')
+})
+
 test('interactive panes stack without a cap and use the last surviving pane as anchor', async () => {
   const dead = new Set<string>()
   const host = createFakeHost({

@@ -368,6 +368,10 @@ export function createAuthorizationFlow(
   }
   /** Handle one event of the BOUND attempt (the switch). */
   const handle = (event: AuthorizationFlowEvent): void => {
+    // A closed flow accepts no further events: the replay path calls this
+    // directly (bypassing onEvent's closed guard), and every terminal event
+    // (settled OR unconfirmed) settles + closes the flow.
+    if (closed) return
     switch (event.kind) {
       case 'notice':
         showNotice(event.notice)
@@ -418,7 +422,7 @@ export function createAuthorizationFlow(
       if (pending !== undefined) {
         for (const event of pending) {
           handle(event)
-          if (event.kind === 'settled') break
+          if (event.kind === 'settled' || event.kind === 'unconfirmed') break
         }
       }
       buffered.clear()

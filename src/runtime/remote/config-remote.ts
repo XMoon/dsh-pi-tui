@@ -415,9 +415,18 @@ interface RemoteConfigSnapshot {
    * refuse to present a failed read as an authoritative catalog.
    */
   readonly providersFailure: string | undefined
-  readonly permissionPresetNames: readonly string[]
+  /** The permission-catalog names, or undefined when no catalog read has
+   *  succeeded yet. A failed read keeps the LAST KNOWN list readable. */
+  readonly permissionPresetNames: readonly string[] | undefined
   readonly permissionDefaultPreset: string | undefined
   readonly presetRosterDefault: string | undefined
+  /** The permission-catalog read failure of this snapshot, if the last
+   *  catalog read failed. The last-known names stay readable but are not an
+   *  authoritative catalog. */
+  readonly permissionCatalogFailure: string | undefined
+  /** The agent-preset roster read failure of this snapshot, if the last
+   *  roster read failed (the last-known default stays readable). */
+  readonly presetRosterFailure: string | undefined
 }
 
 /** Bounded re-describe attempts when an invalidation races a read. 5 is
@@ -593,8 +602,18 @@ class RemoteConfigMirror {
     return this.snapshot?.providersFailure
   }
 
-  permissionPresetNames(): readonly string[] {
-    return this.snapshot?.permissionPresetNames ?? []
+  permissionPresetNames(): readonly string[] | undefined {
+    return this.snapshot?.permissionPresetNames
+  }
+
+  /** The permission-catalog read failure of the last committed snapshot. */
+  permissionCatalogFailure(): string | undefined {
+    return this.snapshot?.permissionCatalogFailure
+  }
+
+  /** The agent-preset roster read failure of the last committed snapshot. */
+  presetRosterFailure(): string | undefined {
+    return this.snapshot?.presetRosterFailure
   }
 
   permissionDefaultPreset(): string | undefined {
@@ -688,8 +707,9 @@ class RemoteConfigMirror {
       if (generation === undefined) return
       const invalidation = this.invalidation
       // The mandatory read plus the auxiliary directory/catalog/roster reads
-      // happen inside one fence; aux failures degrade to undefined (the
-      // Direct adapter's fail-soft fallbacks), the settings read does not.
+      // happen inside one fence; an aux failure keeps its LAST-KNOWN values
+      // readable and records its own failure (never an authoritative empty
+      // catalog or roster), the settings read does not.
       const [settingsResult, providersResult, catalogResult, presetsResult] = await Promise.all([
         settledResult(this.settings.describe()),
         settledResult(this.llm.listConfigurableProviders()),
@@ -713,6 +733,18 @@ class RemoteConfigMirror {
         : settingsResult.ok
           ? new Error('settings.describe returned an unusable namespace list')
           : new Error(`settings.describe failed: ${remoteFailureMessage(settingsResult.error)}`)
+      const catalogUsable = catalogResult.ok && Array.isArray(catalogResult.value?.options)
+      const presetsUsable = presetsResult.ok && Array.isArray(presetsResult.value?.presets)
+      const permissionCatalogFailure = catalogUsable
+        ? undefined
+        : catalogResult.ok
+          ? 'permissionPresets.catalog returned an unusable option list'
+          : `permissionPresets.catalog failed: ${remoteFailureMessage(catalogResult.error)}`
+      const presetRosterFailure = presetsUsable
+        ? undefined
+        : presetsResult.ok
+          ? 'agentPresets.list returned an unusable preset roster'
+          : `agentPresets.list failed: ${remoteFailureMessage(presetsResult.error)}`
       let namespaces: ReadonlyMap<string, RemoteSettingsNamespaceView> | undefined
       if (settingsResult.ok && Array.isArray(settingsResult.value.namespaces)) {
         const committed = new Map<string, RemoteSettingsNamespaceView>()
@@ -747,13 +779,15 @@ class RemoteConfigMirror {
           : remoteFailureMessage(providersResult.error),
         permissionPresetNames: catalogResult.ok && Array.isArray(catalogResult.value?.options)
           ? catalogResult.value.options.flatMap(option => typeof option?.value === 'string' ? [option.value] : [])
-          : [],
-        permissionDefaultPreset: catalogResult.ok && typeof catalogResult.value?.defaultPreset === 'string'
-          ? catalogResult.value.defaultPreset
-          : undefined,
+          : this.snapshot?.permissionPresetNames,
+        permissionDefaultPreset: catalogResult.ok && Array.isArray(catalogResult.value?.options)
+          ? typeof catalogResult.value.defaultPreset === 'string' ? catalogResult.value.defaultPreset : undefined
+          : this.snapshot?.permissionDefaultPreset,
         presetRosterDefault: presetsResult.ok && Array.isArray(presetsResult.value?.presets)
           ? presetsResult.value.presets.find(preset => preset.isDefault === true)?.id
-          : undefined,
+          : this.snapshot?.presetRosterDefault,
+        permissionCatalogFailure,
+        presetRosterFailure,
       }
       // Report AFTER the commit: the aux domains are already authoritative
       // for their own consumers, while a settings caller still sees the
@@ -1692,8 +1726,12 @@ class RemotePermissionConfig implements PermissionConfig {
     this.commands = commands
   }
 
-  presetNames(): readonly string[] {
+  presetNames(): readonly string[] | undefined {
     return this.mirror.permissionPresetNames()
+  }
+
+  catalogFailure(): string | undefined {
+    return this.mirror.permissionCatalogFailure()
   }
 
   defaultPreset(): string | undefined {
@@ -1720,7 +1758,10 @@ class RemotePermissionConfig implements PermissionConfig {
     // The preset id is validated against the composed catalog BEFORE it
     // reaches the official command line: an unknown (or hostile) id can never
     // be interpolated into an arbitrary /permission invocation.
-    if (!this.presetNames().includes(presetId)) return { kind: 'unavailable', cause: 'permission' }
+    const names = this.presetNames()
+    if (names === undefined || this.catalogFailure() !== undefined || !names.includes(presetId)) {
+      return { kind: 'unavailable', cause: 'permission' }
+    }
     const result = await this.commands.execute(sessionId, `/permission ${presetId}`, [], signal)
     if (!result.ok) {
       // §6.3: a post-dispatch failure is NOT proof the switch did not
@@ -1770,6 +1811,10 @@ class RemotePresetDefaultConfig implements PresetDefaultConfig {
     return this.mirror.presetRosterDefault()
   }
 
+  rosterFailure(): string | undefined {
+    return this.mirror.presetRosterFailure()
+  }
+
   async set(id: string): Promise<void> {
     await this.mirror.mutate(PRESET_REGISTRY_NS, [
       { op: 'set', path: ['selectedDefault'], value: id },
@@ -1784,6 +1829,9 @@ class RemotePresetDefaultConfig implements PresetDefaultConfig {
    */
   readDecision(): PresetDefaultDecision | undefined {
     if (this.mirror.readiness() !== 'ready') return undefined
+    // A failed roster read leaves only a LAST-KNOWN default; it cannot
+    // authorize a guarded write.
+    if (this.mirror.presetRosterFailure() !== undefined) return undefined
     const generation = this.mirror.readyGeneration()
     if (generation === undefined) return undefined
     const view = this.mirror.namespace(PRESET_REGISTRY_NS)

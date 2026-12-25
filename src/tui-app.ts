@@ -6466,8 +6466,13 @@ export class TuiApp {
    * P3: starting also CLAIMS the process's single live-TUI slot (the fork
    * keybindings are process-global) — a second concurrently live surface
    * deterministically rejects here instead of silently sharing keybinding
-   * state. A stop() releases the slot, so start/stop round-trips (the
-   * external-editor suspend, tests) simply re-claim on the next start. */
+   * state. The slot is claimed on the FIRST start only: stop() does NOT
+   * release it (a stopped-but-not-disposed surface still owns the
+   * process-global keybinding namespace), so a start/stop round-trip does
+   * not re-claim or re-sync the fork submit keys. It is released only after
+   * the FINAL dispose() completes its teardown (fail-closed; see
+   * tui/process-slot.ts). The external-editor round-trip uses the
+   * screen-level suspend/resume pair, never this process slot. */
   start(): void {
     // A disposed surface can never become live again (M0 — dispose is
     // latched). Starting it would claim the process live-TUI slot with no

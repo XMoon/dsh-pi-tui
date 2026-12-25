@@ -54,6 +54,10 @@ interface FakeState {
   readonly permissionOptions: { value: string; name: string }[]
   permissionDefaultPreset: string | undefined
   readonly presetRoster: { id: string; isDefault?: boolean }[]
+  permissionCatalogFailure: { code: string; message: string } | undefined
+  permissionCatalogMalformed: boolean
+  presetRosterFailure: { code: string; message: string } | undefined
+  presetRosterMalformed: boolean
   describeCalls: number
   describeGate: (() => void | Promise<void>) | undefined
   describeFailure: { code: string; message: string } | undefined
@@ -184,6 +188,10 @@ function createBackend(seed?: (state: FakeState) => void, options: { readonly au
     permissionOptions: [],
     permissionDefaultPreset: undefined,
     presetRoster: [],
+    permissionCatalogFailure: undefined,
+    permissionCatalogMalformed: false,
+    presetRosterFailure: undefined,
+    presetRosterMalformed: false,
     describeCalls: 0,
     describeGate: undefined,
     describeFailure: undefined,
@@ -322,16 +330,28 @@ function createBackend(seed?: (state: FakeState) => void, options: { readonly au
       },
     },
     permissionPresets: {
-      catalog: async () => ({
-        ok: true as const,
-        value: {
-          options: state.permissionOptions.map(option => ({ ...option })),
-          ...state.permissionDefaultPreset === undefined ? {} : { defaultPreset: state.permissionDefaultPreset },
-        },
-      }),
+      catalog: async () => {
+        if (state.permissionCatalogFailure !== undefined) {
+          return { ok: false as const, error: state.permissionCatalogFailure }
+        }
+        if (state.permissionCatalogMalformed) return { ok: true as const, value: { options: undefined } }
+        return {
+          ok: true as const,
+          value: {
+            options: state.permissionOptions.map(option => ({ ...option })),
+            ...state.permissionDefaultPreset === undefined ? {} : { defaultPreset: state.permissionDefaultPreset },
+          },
+        }
+      },
     },
     agentPresets: {
-      list: async () => ({ ok: true as const, value: { presets: state.presetRoster.map(row => ({ ...row })) } }),
+      list: async () => {
+        if (state.presetRosterFailure !== undefined) {
+          return { ok: false as const, error: state.presetRosterFailure }
+        }
+        if (state.presetRosterMalformed) return { ok: true as const, value: { presets: undefined } }
+        return { ok: true as const, value: { presets: state.presetRoster.map(row => ({ ...row })) } }
+      },
       select: async () => ({ ok: true as const, value: 'x' }),
     },
     llm: {
@@ -747,7 +767,7 @@ test('permission presets map the catalog, the settings default, and the official
     current.permissionDefaultPreset = 'workspace-write'
   })
   await port.describe()
-  assert.deepEqual([...port.permissions.presetNames()], ['workspace-write', 'danger-full-access'])
+  assert.deepEqual(port.permissions.presetNames(), ['workspace-write', 'danger-full-access'])
   assert.equal(port.permissions.defaultPreset(), 'workspace-write')
 
   // A saved user preference shadows the catalog default.
@@ -789,6 +809,50 @@ test('permission presets map the catalog, the settings default, and the official
   })
 })
 
+test('a failed permission catalog read keeps the last-known roster and records the failure', async () => {
+  const { port, state } = createBackend(current => {
+    current.permissionOptions.push(
+      { value: 'workspace-write', name: 'Workspace write' },
+      { value: 'danger-full-access', name: 'Danger' },
+    )
+    current.permissionDefaultPreset = 'workspace-write'
+  })
+  // No committed catalog read yet: unknown is NOT an authoritative empty list.
+  assert.equal(port.permissions.presetNames(), undefined)
+  await port.describe()
+  const lastKnown = ['workspace-write', 'danger-full-access']
+  assert.deepEqual(port.permissions.presetNames(), lastKnown)
+  assert.equal(port.permissions.catalogFailure(), undefined)
+
+  for (const mode of ['error', 'malformed'] as const) {
+    if (mode === 'error') {
+      state.permissionCatalogFailure = { code: 'gateway/service-unavailable', message: 'catalog temporarily down' }
+    } else {
+      state.permissionCatalogFailure = undefined
+      state.permissionCatalogMalformed = true
+    }
+    await port.describe()
+    assert.deepEqual(port.permissions.presetNames(), lastKnown,
+      `${mode}: the last-known roster is preserved, never an authoritative empty list`)
+    assert.notEqual(port.permissions.catalogFailure(), undefined,
+      `${mode}: the failed catalog read is observable`)
+    if (mode === 'error') assert.match(port.permissions.catalogFailure() ?? '', /catalog temporarily down/u)
+    assert.equal(port.permissions.defaultPreset(), 'workspace-write',
+      `${mode}: the last-known catalog default is preserved`)
+    assert.deepEqual(
+      await port.permissions.applyPermissionPreset('session-a', 'danger-full-access', new AbortController().signal),
+      { kind: 'unavailable', cause: 'permission' },
+      `${mode}: a non-current catalog is not a write authority`,
+    )
+    assert.equal(state.executeCalls.length, 0, `${mode}: nothing is dispatched on a non-current catalog`)
+    state.permissionCatalogFailure = undefined
+    state.permissionCatalogMalformed = false
+    await port.describe()
+    assert.equal(port.permissions.catalogFailure(), undefined, `${mode}: a successful read clears the failure`)
+    assert.deepEqual(port.permissions.presetNames(), lastKnown)
+  }
+})
+
 /* ------------------------------------------------------------------------- *
  * Preset default + subagent model selection.
  * ------------------------------------------------------------------------- */
@@ -817,6 +881,42 @@ test('presetDefault falls back to the roster default and round-trips the saved v
   })
   // The authoritative refresh committed the persisted value.
   assert.equal(port.presetDefault.get(), 'alpha')
+})
+
+test('a failed agent-preset roster read keeps the last-known default and denies a guarded decision', async () => {
+  const { port, state } = createBackend(current => {
+    current.presetRoster.push({ id: 'alpha', isDefault: true })
+    current.namespaces.set('agent-preset-registry', {
+      ns: 'agent-preset-registry',
+      value: {},
+      revision: 1,
+    })
+  })
+  await port.describe()
+  assert.equal(port.presetDefault.get(), 'alpha')
+  assert.notEqual(port.presetDefault.readDecision!(), undefined)
+  assert.equal(port.presetDefault.rosterFailure?.(), undefined)
+
+  for (const mode of ['error', 'malformed'] as const) {
+    if (mode === 'error') {
+      state.presetRosterFailure = { code: 'gateway/service-unavailable', message: 'roster temporarily down' }
+    } else {
+      state.presetRosterFailure = undefined
+      state.presetRosterMalformed = true
+    }
+    await port.describe()
+    assert.equal(port.presetDefault.get(), 'alpha',
+      `${mode}: the last-known roster default is preserved, never collapsed to absent`)
+    assert.notEqual(port.presetDefault.rosterFailure?.(), undefined,
+      `${mode}: the failed roster read is observable`)
+    assert.equal(port.presetDefault.readDecision!(), undefined,
+      `${mode}: a last-known default cannot authorize a guarded write`)
+    state.presetRosterFailure = undefined
+    state.presetRosterMalformed = false
+    await port.describe()
+    assert.equal(port.presetDefault.rosterFailure?.(), undefined)
+    assert.notEqual(port.presetDefault.readDecision!(), undefined)
+  }
 })
 
 test('presetDefault readDecision is current-only and setGuarded dispatches ONE exact revision', async () => {

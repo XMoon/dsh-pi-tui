@@ -147,7 +147,11 @@ export function createTernPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdapte
       throwIfPaneAborted(signal)
       const result = await run(['ls', '--json', '--window', handle.auxId], signal)
       throwIfPaneAborted(signal)
-      if (result.exitCode !== 0 || result.timedOut || result.notFound) return false
+      if (result.exitCode !== 0 || result.timedOut || result.notFound) throwCommandFailure(result, 'ls')
+      const root = parseJsonObject(result.stdout)
+      if (root === undefined || !Array.isArray(root.sessions)) {
+        throw new PaneHostError('tern', 'invalid-output', 'tern ls returned invalid JSON')
+      }
       return findLiveBlock(result.stdout, handle.paneId)
     },
 

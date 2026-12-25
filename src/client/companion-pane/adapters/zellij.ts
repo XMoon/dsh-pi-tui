@@ -94,14 +94,6 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
   const matchesEnvironment = (): boolean =>
     (deps.env.ZELLIJ ?? '') !== '' && (deps.env.ZELLIJ_PANE_ID ?? '') !== ''
 
-  const listAliveTerminalPanes = async (signal?: AbortSignal): Promise<LiveTerminalPane[]> => {
-    throwIfPaneAborted(signal)
-    const result = await run(['action', 'list-panes', '--json'], signal)
-    throwIfPaneAborted(signal)
-    if (result.exitCode !== 0 || result.timedOut || result.notFound) return []
-    return parseLiveTerminalPanes(result.stdout) ?? []
-  }
-
   const requireLiveTerminalPanes = async (signal?: AbortSignal): Promise<LiveTerminalPane[]> => {
     throwIfPaneAborted(signal)
     const result = await run(['action', 'list-panes', '--json'], signal)
@@ -129,7 +121,16 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
       if (versionResult.exitCode !== 0 || versionResult.timedOut || versionResult.notFound) return undefined
       const parsedVersion = parseZellijVersion(versionResult.stdout)
       if (parsedVersion === undefined || compareVersion(parsedVersion, ZELLIJ_MIN_VERSION) < 0) return undefined
-      const panes = await listAliveTerminalPanes(signal)
+      let panes: LiveTerminalPane[]
+      try {
+        panes = await requireLiveTerminalPanes(signal)
+      } catch (error) {
+        // The probe's availability check stays fail-soft (it proves only
+        // "this host is usable here"); isAlive uses requireLiveTerminalPanes
+        // directly so a failed list never reads as a dead pane.
+        if (error instanceof PaneHostError) return undefined
+        throw error
+      }
       if (!panes.some(pane => pane.paneId === anchorPaneId)) return undefined
       const supportsNoFocus = compareVersion(parsedVersion, ZELLIJ_NO_FOCUS_VERSION) >= 0
       probedSupportsNoFocus = supportsNoFocus
@@ -206,7 +207,7 @@ export function createZellijPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdap
     },
 
     async isAlive(handle: PaneHandle, signal?: AbortSignal): Promise<boolean> {
-      const panes = await listAliveTerminalPanes(signal)
+      const panes = await requireLiveTerminalPanes(signal)
       return panes.some(pane => pane.paneId === handle.paneId)
     },
 

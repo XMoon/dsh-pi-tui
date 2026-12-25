@@ -793,7 +793,7 @@ test('herdr-app maps HC_TERMINAL_ID, never passes --json and rejects error paylo
     exec: scripted(() => fail(2, 'herdr-app: no Herdr window')).exec,
   })
   assert.equal(await unavailable.probe(), undefined)
-  assert.equal(await unavailable.isAlive({ host: 'herdr-app', paneId: 'p2' }), false)
+  await expectHostError(unavailable.isAlive({ host: 'herdr-app', paneId: 'p2' }), 'herdr-app', 'command-failed')
 
   const rejected = createHerdrAppPaneHostAdapter({
     env,
@@ -933,5 +933,33 @@ test('all adapters reject short argv, propagate cancellation and classify timeou
       },
     })
     await expectHostError(timeoutAdapter.split(hostCase.request), hostCase.id, 'timeout')
+  }
+})
+
+test('all adapters reject an isAlive command failure, timeout or unusable output instead of reporting a dead pane', async () => {
+  const scenarios: readonly [string, PaneExecResult, PaneHostError['code']][] = [
+    ['command failure', fail(1, 'host is busy'), 'command-failed'],
+    ['timeout', timed(), 'timeout'],
+    ['missing binary', { exitCode: null, stdout: '', stderr: '', timedOut: false, notFound: true }, 'command-failed'],
+    ['invalid output', ok('not-json\n'), 'invalid-output'],
+  ]
+  for (const hostCase of COMMON_CASES) {
+    for (const [label, listResult, code] of scenarios) {
+      const adapter = hostCase.create({
+        ...COMMON_DEPS,
+        env: hostCase.env,
+        exec: async (_file, args) => {
+          if (hostCase.id === 'wezterm' && args[0] === '--version') {
+            return ok('wezterm 20261121-002403-ee6f3044\n')
+          }
+          if (hostCase.id === 'rex' && args[0] === 'version') {
+            return ok('rex 1.0.1\napi: revision 31\n')
+          }
+          return listResult
+        },
+      })
+      await expectHostError(adapter.isAlive(hostCase.handle), hostCase.id, code)
+      assert.notEqual(code, undefined, `${hostCase.id} ${label}: alive-check failure is not a death verdict`)
+    }
   }
 })

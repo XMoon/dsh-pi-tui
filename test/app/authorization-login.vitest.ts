@@ -565,6 +565,43 @@ test('repeated pre-bind SETTLED events keep at most one terminal event; replay s
   assert.equal(opened, 1, 'the notice before the terminal event opened the panel once; post-settle notices never reopen it')
 })
 
+test('replay stops at an unconfirmed terminal event: buffered prompts and notices never reopen UI', async () => {
+  let opened = 0
+  let pickers = 0
+  let closedPickers = 0
+  const answered: Array<string | null> = []
+  const surface: AuthorizationSurface = {
+    openOutputViewer: () => { opened += 1; return () => {} },
+    askQuestions: async () => [{ id: 'answer', selected: [], custom: 'late' }],
+    openPicker: () => { pickers += 1; return { close: () => { closedPickers += 1 } } },
+  }
+  const flow = createAuthorizationFlow(surface, {
+    respond: async (_attemptId, _promptId, answer) => { answered.push(answer) },
+    cancel: async () => {},
+  })
+  flow.onEvent({
+    kind: 'prompt',
+    attemptId: 'a',
+    promptId: 'p1',
+    prompt: { kind: 'select', message: 'late prompt', options: [{ id: 'x', label: 'X' }] },
+  })
+  flow.onEvent({ kind: 'unconfirmed', attemptId: 'a', reason: 'transport lost' })
+  flow.onEvent({ kind: 'notice', attemptId: 'a', notice: { message: 'late notice' } })
+  flow.onEvent({
+    kind: 'prompt',
+    attemptId: 'a',
+    promptId: 'p2',
+    prompt: { kind: 'select', message: 'after unconfirmed', options: [{ id: 'y', label: 'Y' }] },
+  })
+  flow.bind('a')
+  await flushAuthEvents()
+  assert.equal((await flow.outcome).status, 'unconfirmed')
+  assert.equal(pickers, 1, 'the prompt buffered before the terminal event is replayed once; the later prompt never opens')
+  assert.equal(closedPickers, 1, 'the terminal close withdraws that prompt')
+  assert.equal(opened, 0, 'the notice buffered after unconfirmed never reopens the flow UI')
+  assert.deepEqual(answered, [], 'the withdrawn prompt never reaches the dead attempt')
+})
+
 test('bind() is ONE-SHOT: rebinding to another attempt is refused', async () => {
   const surface: AuthorizationSurface = {
     openOutputViewer: () => () => {},

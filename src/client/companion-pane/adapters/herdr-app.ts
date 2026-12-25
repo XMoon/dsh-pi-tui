@@ -144,9 +144,17 @@ export function createHerdrAppPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAd
       throwIfPaneAborted(signal)
       const result = await run(['ls'], signal)
       throwIfPaneAborted(signal)
-      if (result.exitCode !== 0 || result.timedOut || result.notFound) return false
+      if (result.exitCode !== 0 || result.timedOut || result.notFound) throwFailure(result, 'ls')
       const root = parseJsonObject(result.stdout)
-      if (root === undefined) return false
+      if (root === undefined) {
+        throw new PaneHostError('herdr-app', 'invalid-output', 'herdr-app ls returned invalid JSON')
+      }
+      if (typeof root.error === 'string' || root.ok === false) {
+        throw new PaneHostError('herdr-app', 'command-failed', 'herdr-app ls was rejected')
+      }
+      if (!Array.isArray(root.spaces)) {
+        throw new PaneHostError('herdr-app', 'invalid-output', 'herdr-app ls returned an unusable payload')
+      }
       return terminalEntries(root).some(terminal => terminal.pane === handle.paneId)
     },
 

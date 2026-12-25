@@ -119,7 +119,12 @@ export function createTmuxPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdapte
       throwIfPaneAborted(signal)
       const result = await run(['list-panes', '-a', '-F', '#{pane_id}'], signal)
       throwIfPaneAborted(signal)
-      return result.exitCode === 0 && linesOf(result.stdout).has(handle.paneId)
+      if (result.timedOut || result.exitCode !== 0) throwCommandFailure(result, 'list-panes')
+      const ids = linesOf(result.stdout)
+      if ([...ids].some(id => !/^%\d+$/u.test(id))) {
+        throw new PaneHostError('tmux', 'invalid-output', 'tmux list-panes returned an invalid pane id')
+      }
+      return ids.has(handle.paneId)
     },
 
     async focus(handle: PaneHandle, signal?: AbortSignal): Promise<void> {

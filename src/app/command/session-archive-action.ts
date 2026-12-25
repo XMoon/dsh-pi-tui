@@ -112,6 +112,23 @@ function folderKey(workspaceId: string): string {
   return `workspace:${workspaceId}`
 }
 
+/**
+ * Whether an ACCEPTED order proves this move's ACK after unrelated membership
+ * changes: only the relative order of the ids the two orders share must
+ * agree. A concurrent Folder registration/deletion adds or removes ids
+ * without reordering the shared ones, while any different real order of the
+ * shared ids still fails.
+ */
+function sharedOrderMatches(acceptedIds: readonly string[], ackIds: readonly string[]): boolean {
+  const accepted = new Set(acceptedIds)
+  const acknowledged = new Set(ackIds)
+  const acceptedShared = acceptedIds.filter(id => acknowledged.has(id))
+  if (acceptedShared.length === 0) return false
+  const ackShared = ackIds.filter(id => accepted.has(id))
+  return acceptedShared.length === ackShared.length
+    && acceptedShared.every((id, index) => id === ackShared[index])
+}
+
 /** The pre-editor admission of one selected Rename gesture. */
 export type SessionRenameAdmissionOutcome =
   | { readonly kind: 'editable'; readonly intent: SessionRenameIntent }
@@ -634,30 +651,34 @@ export class SessionArchiveActionOwner {
     }
     const observation = this.deps.observation
     // The operation-local witness: every real order the root accepted while
-    // this gesture was pending (order content only; never archive/upsert).
-    // It lives until the ACK order has been accepted (or the proof/target is
-    // gone), so it also covers the window where the follow lands AFTER the ACK.
-    const acceptedOrders: string[] = []
+    // this gesture was pending. It compares the shared-id relative order, so
+    // an interleaved member upsert/remove cannot make the ACK's order
+    // permanently unmatchable. It lives until the ACK order has been accepted
+    // (or the proof/target is gone), so it also covers the window where the
+    // follow lands AFTER the ACK.
+    const acceptedOrders: (readonly string[])[] = []
+    const acceptedOrderKeys: string[] = []
     const record = (ids: readonly string[]): void => {
       const key = ids.join('\u0000')
-      if (acceptedOrders.at(-1) !== key) acceptedOrders.push(key)
+      if (acceptedOrderKeys.at(-1) !== key) {
+        acceptedOrderKeys.push(key)
+        acceptedOrders.push([...ids])
+      }
     }
     // The witness records the orders the ROOT really accepted (the committed
     // view, after the observation merged the frame), never a raw payload.
     record(observation.snapshot().items.map(item => item.workspaceId))
     let resolveFollowed!: (value: 'order-observed' | 'invalidated' | 'target-gone' | 'abandoned') => void
     const followed = new Promise<'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'>(resolve => { resolveFollowed = resolve })
-    const unsubscribe = observation.subscribe(frame => {
+    const unsubscribe = observation.subscribe(() => {
       // Every notification arrives AFTER the observation committed its frame:
-      // the committed view is the accepted order content (an unrelated
-      // archive/pin frame leaves it unchanged, so nothing is recorded).
-      if (frame !== undefined && (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'order')) {
-        const current = observation.snapshot()
-        if (current.state === 'ready') record(current.items.map(item => item.workspaceId))
-      }
+      // the committed view is the accepted order content. Recording on every
+      // frame (de-duplicated) keeps an interleaved member change in the
+      // witness as well as the pure order frames.
+      const current = observation.snapshot()
+      if (current.state === 'ready') record(current.items.map(item => item.workspaceId))
       const pending = pendingAck
       if (pending === undefined) return
-      const current = observation.snapshot()
       if (current.state !== 'ready') {
         finish('invalidated')
         return
@@ -668,9 +689,9 @@ export class SessionArchiveActionOwner {
       }
       // The view presented the ACK order, or accepted it and then a NEWER
       // real order: either way this page may derive its next legal move.
-      if (acceptedOrders.includes(pending)) finish('order-observed')
+      if (acceptedOrders.some(ids => sharedOrderMatches(ids, pending))) finish('order-observed')
     })
-    let pendingAck: string | undefined
+    let pendingAck: readonly string[] | undefined
     let finished = false
     const finish = (value: 'order-observed' | 'invalidated' | 'target-gone' | 'abandoned'): void => {
       if (finished) return
@@ -684,11 +705,12 @@ export class SessionArchiveActionOwner {
     ), result => {
       switch (result.kind) {
         case 'moved': {
-          pendingAck = result.workspaceIds.join('\u0000')
+          const ack = result.workspaceIds
+          pendingAck = ack
           const view = observation.snapshot()
           // The ACK is a real success even when the follow has not landed:
           // never downgrade it to indeterminate, never replay it.
-          if (view.state === 'ready' && acceptedOrders.includes(pendingAck)) {
+          if (view.state === 'ready' && acceptedOrders.some(ids => sharedOrderMatches(ids, ack))) {
             finish('order-observed')
             return { kind: 'moved', workspaceIds: result.workspaceIds, settled: true, followed, abandon: undefined, notice: WORKSPACE_MOVED_NOTICE }
           }
