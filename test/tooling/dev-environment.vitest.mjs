@@ -420,6 +420,7 @@ test('doctor is read-only, Source Mode only, and reports an unmaterialized sourc
   })
   assert.equal(context.mode, 'source')
   assert.notEqual(details.status, 'READY')
+  assert.equal(details.workspaceResolution, 'not checked')
   assert.match(details.diagnostics.map(item => item.message).join('\n'), /distribution helper|state/u)
   assert.equal(readFileSync(join(root, 'package.json'), 'utf8'), packageBefore)
   assert.equal(readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8'), lockBefore)

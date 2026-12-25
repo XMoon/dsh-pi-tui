@@ -66,6 +66,25 @@ function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`
 }
 
+function shellQuotedLiteral(text) {
+  if (!text.startsWith("'") || !text.endsWith("'") || text.length < 2) return undefined
+  const inner = text.slice(1, -1)
+  for (let index = 0; index < inner.length;) {
+    if (inner[index] === "'") {
+      if (inner.slice(index, index + 4) !== "'\\''") return undefined
+      index += 4
+    } else {
+      index += 1
+    }
+  }
+  return text
+}
+
+function exportedShellLiteral(line, name) {
+  const prefix = `export ${name}=`
+  return line.startsWith(prefix) ? shellQuotedLiteral(line.slice(prefix.length)) : undefined
+}
+
 export function npmInstallEnvironment(base = process.env) {
   const environment = { ...base }
   for (const name of SOURCE_ENVIRONMENT_NAMES) delete environment[name]
@@ -100,13 +119,12 @@ function isGeneratedEnvironment(content, context, sourceState) {
     "export pnpm_config_verify_deps_before_run='false'",
   ]
   if (fixed.some((line, index) => lines[2 + index] !== line)) return false
-  const configLine = lines[6]
-  if (!configLine.startsWith("export DSH_SOURCE_CONFIG='") || !configLine.endsWith("'")) return false
+  if (exportedShellLiteral(lines[6], 'DSH_SOURCE_CONFIG') === undefined) return false
   if (sourceState !== undefined) {
     if (lines[7] !== `export DSH_SOURCE_DISTRIBUTION=${shellQuote(sourceState.distribution)}`) return false
     if (lines[8] !== `export DSH_DEV_EPHEMERAL=${shellQuote(sourceState.ephemeral === true ? '1' : '0')}`) return false
   } else {
-    if (!lines[7].startsWith("export DSH_SOURCE_DISTRIBUTION='") || !lines[7].endsWith("'")) return false
+    if (exportedShellLiteral(lines[7], 'DSH_SOURCE_DISTRIBUTION') === undefined) return false
     if (lines[8] !== "export DSH_DEV_EPHEMERAL='0'" && lines[8] !== "export DSH_DEV_EPHEMERAL='1'") return false
   }
   return lines[9] === "export TARBALL_SMOKE_SKIP_INSTALL='1'"

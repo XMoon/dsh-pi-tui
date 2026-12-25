@@ -224,7 +224,7 @@ async function inspect(context) {
   const warnings = environment.ok ? [] : [environment.message]
 
   let sourcePack = 'missing'
-  let workspaceResolution = 'incorrect'
+  let workspaceResolution = 'not checked'
   let distributionPath
   const helperResult = await loadHelper(context)
   if (helperResult.error !== undefined) {

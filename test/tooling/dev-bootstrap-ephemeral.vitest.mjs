@@ -322,6 +322,42 @@ test('setup transition preserves user-modified shell files while retiring genera
   assert.equal(readFileSync(join(root, '.envrc'), 'utf8'), 'USER-ENVRC\n', 'non-generated .envrc is user-owned')
 })
 
+test('setup transition preserves a generated env edited in place with shell chaining', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
+  const { root, context } = sourceFixture(life)
+  const generation = bootstrapTest.ephemeralSourcePackRoot(context)
+  commitEphemeralState(context, generation)
+  const chainedConfig = `export DSH_SOURCE_CONFIG='${context.sourceConfigPath}'; export USER_FLAG='keep'`
+  const editedEnvironment = generatedSourceEnvironment(context, generation)
+    .split('\n')
+    .map(line => line.startsWith('export DSH_SOURCE_CONFIG=') ? chainedConfig : line)
+    .join('\n')
+  writeFileSync(context.envPath, editedEnvironment)
+  const pnpm = fakePnpm(life)
+  await runMiseSetup({ root, environment: setupEnvironment(root, pnpm) })
+  assert.equal(existsSync(generation), false, 'the owned ephemeral generation is still reclaimed')
+  assert.equal(existsSync(join(root, DEV_STATE_FILE)), false)
+  assert.equal(readFileSync(context.envPath, 'utf8'), editedEnvironment, 'a chained in-place edit is user-owned')
+})
+
+test('setup transition preserves an orphan generated env with chained distribution syntax', async (t) => {
+  if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
+  const life = ownedGenerationLifecycle(t)
+  const { root, context } = sourceFixture(life)
+  const orphanPack = join(root, 'orphan-generation', 'pack')
+  const chainedDistribution = `export DSH_SOURCE_DISTRIBUTION='${orphanPack}'; export USER_FLAG='keep'`
+  const editedEnvironment = generatedSourceEnvironment(context, join(root, 'orphan-generation'))
+    .split('\n')
+    .map(line => line.startsWith('export DSH_SOURCE_DISTRIBUTION=') ? chainedDistribution : line)
+    .join('\n')
+  writeFileSync(context.envPath, editedEnvironment)
+  const pnpm = fakePnpm(life)
+  await runMiseSetup({ root, environment: setupEnvironment(root, pnpm) })
+  assert.equal(existsSync(join(root, DEV_STATE_FILE)), false)
+  assert.equal(readFileSync(context.envPath, 'utf8'), editedEnvironment, 'chained orphan env content is user-owned')
+})
+
 test('setup transition still completes and reclaims when generated environment cleanup cannot read the file', async (t) => {
   if (!chmodEnforced) t.skip('chmod permission enforcement unavailable')
   if (process.platform === 'win32') t.skip('ephemeral source ownership requires POSIX')
