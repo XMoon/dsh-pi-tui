@@ -912,7 +912,14 @@ export function createClientReexecRequestHandler(options: ClientReexecRequestOpt
         }
       }
       intent = prepared
-      options.onAccepted?.(prepared)
+      try {
+        options.onAccepted?.(prepared)
+      } catch (error) {
+        // The accepted hook failed before the stop request: release the latch
+        // so a later request can retry instead of being refused as stopping.
+        intent = undefined
+        throw error
+      }
       options.emit({
         m4r: 'handoff-requested',
         processRole: 'client',
@@ -2904,8 +2911,6 @@ async function runLocalClientEntryBody(
                     ? { title: captured.target.title }
                     : {}),
                 }
-          handoffRecoveryContext = { target }
-          reexecIntent = accepted
           // The synchronous accepted hook runs BEFORE the stop request: hold
           // the exact main-view claims across the parent teardown so the child
           // can prove the handoff transfer. The preflight read the same bound
@@ -2914,6 +2919,8 @@ async function runLocalClientEntryBody(
           if (accepted.sessionId !== undefined && handle?.holdSessionForHandoff(accepted.sessionId) !== true) {
             throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
           }
+          handoffRecoveryContext = { target }
+          reexecIntent = accepted
           // A replacement that cannot consume v1 must not leave the old
           // supervisor record pointing at a Session the old build can no
           // longer report. This runs at ACCEPTANCE while the old surface still

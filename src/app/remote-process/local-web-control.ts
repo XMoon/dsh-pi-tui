@@ -72,6 +72,9 @@ const EXIT_CODE: Readonly<Record<WebControlErrorCode, number>> = {
   BROWSER_LAUNCH_UNAVAILABLE: 4,
 }
 
+/** Windows waits for PowerShell's Start-Process, but a hung opener must not park the CLI. */
+const WINDOWS_OPENER_WAIT_MS = 10_000
+
 /** One stable failure with its fixed exit class and a local-only reason. */
 class WebControlError extends Error {
   readonly code: WebControlErrorCode
@@ -98,6 +101,8 @@ export interface LocalWebControlDeps {
   readonly spawn?: typeof spawn
   /** How long an accepted POSIX opener may run before `browser=requested` is reported. */
   readonly openerWaitMs?: number
+  /** How long a Windows opener may run before the launch is reported unavailable. */
+  readonly windowsOpenerWaitMs?: number
   readonly signal?: AbortSignal
 }
 
@@ -336,6 +341,10 @@ async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<vo
     let settled = false
     let spawnTimer: ReturnType<typeof setTimeout> | undefined
     let exitTimer: ReturnType<typeof setTimeout> | undefined
+    const releaseChild = (): void => {
+      try { child.unref() } catch { /* already released */ }
+      try { child.kill() } catch { /* the CLI must still be released */ }
+    }
     const finish = (failure?: string): void => {
       if (settled) return
       settled = true
@@ -343,6 +352,7 @@ async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<vo
       if (exitTimer !== undefined) clearTimeout(exitTimer)
       child.removeListener('error', onError)
       child.removeListener('exit', onExit)
+      child.removeListener('spawn', onSpawn)
       if (failure === undefined) resolve()
       else reject(new WebControlError('BROWSER_LAUNCH_UNAVAILABLE', failure))
     }
@@ -353,18 +363,29 @@ async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<vo
       if (code === 0) finish()
       else finish('the local browser opener exited with an error')
     }
-    child.once('error', onError)
-    child.once('exit', onExit)
-    // The timer is only the abnormal "no spawn/error reported" fallback; a real
-    // spawn event cancels it. Only POSIX starts the short exit observation.
-    spawnTimer = setTimeout(() => { finish('the local browser opener did not accept the request') }, 2_000)
-    child.once('spawn', () => {
+    const onSpawn = (): void => {
       if (spawnTimer !== undefined) clearTimeout(spawnTimer)
-      // Windows must keep the CLI alive until PowerShell finishes Start-Process.
-      if (!detached) return
+      if (!detached) {
+        // Windows must keep the CLI alive until PowerShell finishes Start-Process,
+        // but a hung PowerShell must not hold the CLI forever.
+        exitTimer = setTimeout(() => {
+          finish('the local browser opener did not finish')
+          releaseChild()
+        }, deps.windowsOpenerWaitMs ?? WINDOWS_OPENER_WAIT_MS)
+        return
+      }
       try { child.unref() } catch { /* already released */ }
       exitTimer = setTimeout(() => { finish() }, deps.openerWaitMs ?? 250)
-    })
+    }
+    child.once('error', onError)
+    child.once('exit', onExit)
+    child.once('spawn', onSpawn)
+    // The timer is only the abnormal "no spawn/error reported" fallback; a real
+    // spawn event cancels it. Only POSIX starts the short exit observation.
+    spawnTimer = setTimeout(() => {
+      finish('the local browser opener did not accept the request')
+      if (!detached) releaseChild()
+    }, 2_000)
   })
 }
 

@@ -15,7 +15,7 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import { join } from 'node:path'
-import { test, type TestContext } from 'vitest'
+import { test, vi, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   inspectInstalledProfileScope,
@@ -560,6 +560,80 @@ test('open reports non-zero opener exit, waiting for Windows even beyond the POS
     assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
     assert.equal(detached, platform !== 'win32')
     assert.equal(unrefs, platform === 'win32' ? 0 : 1)
+  }
+})
+
+test('a hung Windows opener is bounded and reported as BROWSER_LAUNCH_UNAVAILABLE', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const realUrl = `${server.origin}/?token=opaque`
+  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  const systemRoot = process.env.SystemRoot
+  if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
+  t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
+  let unrefs = 0
+  let kills = 0
+  class FakeChild extends EventEmitter {
+    unref(): void { unrefs += 1 }
+    kill(): boolean { kills += 1; return true }
+  }
+  const fakeSpawn = (() => {
+    const child = new FakeChild()
+    setImmediate(() => { child.emit('spawn') })
+    return child
+  }) as unknown as typeof import('node:child_process').spawn
+  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', {
+    deps: { platform: 'win32', spawn: fakeSpawn, windowsOpenerWaitMs: 25 },
+  })
+  assert.equal(result.code, 4)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
+  assert.equal(unrefs, 1, 'the timed-out Windows child must not keep the CLI alive')
+  assert.equal(kills, 1, 'the timed-out PowerShell child is terminated')
+})
+
+test('a Windows opener that never spawns is released at the spawn deadline and a late spawn cannot re-arm the timer', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const realUrl = `${server.origin}/?token=opaque`
+  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  const systemRoot = process.env.SystemRoot
+  if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
+  t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
+  let unrefs = 0
+  let kills = 0
+  let child: EventEmitter | undefined
+  let spawned!: () => void
+  const spawnCalled = new Promise<void>(resolve => { spawned = resolve })
+  class FakeChild extends EventEmitter {
+    unref(): void { unrefs += 1 }
+    kill(): boolean { kills += 1; return true }
+  }
+  const fakeSpawn = (() => {
+    child = new FakeChild()
+    spawned()
+    return child
+  }) as unknown as typeof import('node:child_process').spawn
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const pending = run(fx, recordOf(fx.scope, server.origin), 'open', {
+      deps: { platform: 'win32', spawn: fakeSpawn },
+    })
+    await spawnCalled
+    await vi.advanceTimersByTimeAsync(2_000)
+    const result = await pending
+    assert.equal(result.code, 4)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
+    assert.equal(unrefs, 1, 'the timed-out Windows child must not keep the CLI alive')
+    assert.equal(kills, 1, 'the timed-out Windows child is terminated')
+    assert.ok(child !== undefined)
+    assert.equal(child.listenerCount('spawn'), 0, 'the timed-out spawn listener is removed')
+    const timersAfterTimeout = vi.getTimerCount()
+    child.emit('spawn')
+    assert.equal(vi.getTimerCount(), timersAfterTimeout, 'a late spawn cannot arm another exit timer')
+  } finally {
+    vi.useRealTimers()
   }
 })
 

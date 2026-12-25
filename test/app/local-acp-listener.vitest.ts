@@ -2225,11 +2225,12 @@ test('an unknown or closed Session answers the standard not-active error on ever
     }
     assert.deepEqual(fake.sessionHistoryReads(), [], 'a definite not-found load reads no history')
     // An EMPTY Session id is malformed request shape, never a not-active
-    // Session: the same three methods keep -32602 with no Host dispatch.
+    // Session: every session-scoped method keeps -32602 with no Host dispatch.
     for (const [id, method, params] of [
       [10, 'session/prompt', { sessionId: '', prompt: [{ type: 'text', text: 'x' }] }],
       [11, 'session/set_mode', { sessionId: '', modeId: 'plan' }],
       [12, 'session/set_config_option', { sessionId: '', configId: 'model', value: '["p1","b"]' }],
+      [13, 'session/close', { sessionId: '' }],
     ] as const) {
       client.send({ jsonrpc: '2.0', id, method, params })
       const frame = (await client.next()) as { id?: number; error?: { code: number; data?: { code?: string; sessionId?: unknown } } }

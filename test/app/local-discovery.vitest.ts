@@ -1936,6 +1936,22 @@ test('the schema 3 registry rejects wrong fields, overflow and foreign identitie
   }
 })
 
+test('an unknown registry schema refusal names every supported schema', t => {
+  const value = fixture(t)
+  try {
+    const scope = scopeFor(value)
+    writeFileSync(join(scope.dir, 'instance.json'), `${JSON.stringify({ schema: 4 })}\n`, { mode: 0o600 })
+    assert.throws(
+      () => readLocalRecord(scope),
+      (error: unknown) => error instanceof LocalScopeError
+        && error.code === 'LOCAL_FILE_UNSAFE'
+        && error.message === 'local discovery: registry.schema must be 1, 2 or 3',
+    )
+  } finally {
+    cleanup(value.root)
+  }
+})
+
 test('sameKernelProcess distinguishes Win32 SID and creation FILETIME exactly', () => {
   const identity: Win32KernelProcessIdentity = {
     platform: 'win32',

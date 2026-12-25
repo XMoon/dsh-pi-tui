@@ -1021,6 +1021,32 @@ test('the reexec request latches one intent and keeps a refused Client running',
   assert.equal(stoppingRecords.filter(record => record.m4r === 'handoff-request-ignored' && record.reason === 'stopping').length, 1)
 })
 
+test('a throwing accepted hook leaves the reexec latch free for a later request', t => {
+  const fixture = reexecFixture(t)
+  const records: Array<Record<string, unknown>> = []
+  let stops = 0
+  let hookCalls = 0
+  const handler = createClientReexecRequestHandler({
+    status: () => CONNECTED_STATUS,
+    prepare: () => fixture.intent,
+    requestStop: () => { stops += 1 },
+    emit: record => { records.push(record) },
+    onAccepted: () => {
+      hookCalls += 1
+      if (hookCalls === 1) {
+        throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
+      }
+    },
+  })
+  assert.throws(() => handler.request('manual'), /the open Session claim disappeared/u)
+  assert.equal(handler.intent, undefined, 'a failed accepted hook must not latch the intent')
+  assert.equal(stops, 0, 'a failed accepted hook must not stop the Client')
+  assert.equal(records.filter(record => record.m4r === 'handoff-requested').length, 0)
+  assert.deepEqual(handler.request('manual'), { kind: 'accepted' })
+  assert.equal(handler.intent, fixture.intent)
+  assert.equal(stops, 1)
+})
+
 test('the ONE reexec latch separates the manual command from the qualification source', t => {
   const fixture = reexecFixture(t)
   const sources: string[] = []
