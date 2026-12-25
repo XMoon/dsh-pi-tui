@@ -1052,6 +1052,8 @@ class SixelImage implements Component {
   }
 
   private dropOccurrence(): void {
+    this.inFlight?.controller.abort()
+    this.inFlight = undefined
     if (this.occurrence !== undefined) this.owner.removeOccurrence(this.occurrence)
     this.occurrence = undefined
   }

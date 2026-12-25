@@ -56,3 +56,42 @@ test('leaves ordinary commands alone', () => {
     assert.equal(dangerCommand(command), false, `should not flag: ${command}`)
   }
 })
+
+test('dangerCommand unwraps bash JSON arguments and keeps shell boundaries', () => {
+  for (const command of [
+    // The production bash approval path passes the tool arguments as JSON.
+    JSON.stringify({ command: 'rm --recursive --force' }),
+    JSON.stringify({ command: 'rm --recursive --force', workdir: '/tmp' }),
+    JSON.stringify({ command: 'rm /tmp/x --recursive --force' }),
+    JSON.stringify({ command: 'rm /tmp/x -r --force' }),
+    JSON.stringify({ command: 'rm --recursive --force; echo ok' }),
+    JSON.stringify({ command: 'rm \\\n-rf /srv/data' }),
+    JSON.stringify({ command: 'rm -- a.txt; rm -rf /' }),
+    JSON.stringify({ command: 'shutdown -h now' }),
+    JSON.stringify({ command: 'bash -c "rm --recursive --force; echo ok"' }),
+    JSON.stringify({ command: '(rm --recursive --force)' }),
+    // Subshells, nested shell strings, and quoted separators are shell boundaries too.
+    '(rm --recursive --force)',
+    'bash -c "rm --recursive --force; echo ok"',
+    "bash -lc 'rm -R -f /srv/data'",
+    'rm -r "/tmp/a;b" -f',
+    'rm -r ./build && (rm --recursive --force)',
+  ]) {
+    assert.equal(dangerCommand(command), true, `should flag: ${command}`)
+  }
+
+  for (const command of [
+    JSON.stringify({ command: 'rm first.txt && grep -rf patterns.txt src' }),
+    JSON.stringify({ command: 'rm -r /tmp/a', description: 'use -f carefully' }),
+    JSON.stringify({ command: 'rm -r /tmp/a; echo -f' }),
+    JSON.stringify({ command: 'ls -la', description: 'shutdown -h now' }),
+    JSON.stringify({ command: 'bash -c "rm -r /tmp/a; echo -f"' }),
+    'not json',
+    'rm -r "/tmp/a;b"',
+    'bash -c "rm -r /tmp/a; echo -f"',
+    '(rm -r ./build)',
+    'rm --force file.txt',
+  ]) {
+    assert.equal(dangerCommand(command), false, `should not flag: ${command}`)
+  }
+})

@@ -908,6 +908,48 @@ test('owner disposal aborts the in-flight full encode without a failure warning'
   }
 })
 
+test('dropping an occurrence aborts its in-flight full encode before rebinding', async (t) => {
+  const harness = await readyHarness(t)
+  const originalEncode = SixelEncoder.prototype.encode
+  const signals: AbortSignal[] = []
+  SixelEncoder.prototype.encode = function patched(request) {
+    signals.push(request.signal)
+    return new Promise<never>((_resolve, reject) => {
+      request.signal.addEventListener('abort', () => {
+        reject(new SixelEncodeRejectedError('The encode request was aborted.'))
+      }, { once: true })
+    })
+  }
+  const sink = (harness.graphics as unknown as {
+    diagnosticSink: { warn(message: string, fields?: Record<string, unknown>): void }
+  }).diagnosticSink
+  const warn = vi.spyOn(sink, 'warn')
+  const image = harness.graphics.image(
+    { pngBase64: await TWO_BAND_PNG(), widthPx: 40, heightPx: 40 },
+    { maxWidthCells: 8, fallback: 'fallback' },
+  )
+  try {
+    assert.equal(paint(harness, image, 40)[0], 'fallback')
+    assert.equal(signals.length, 1)
+    assert.equal(signals[0]?.aborted, false)
+
+    image.render(48)
+    assert.equal(signals[0]?.aborted, true, 'dropOccurrence aborts the old full encode')
+    await nextTurn()
+    assert.equal(warn.mock.calls.length, 0, 'dropping the occurrence is not an encode failure')
+
+    paint(harness, image, 48)
+    assert.equal(signals.length, 2, 'the rebound occurrence starts its own full encode')
+    assert.equal(signals[1]?.aborted, false)
+  } finally {
+    image.dispose?.()
+    harness.graphics.dispose()
+    await nextTurn()
+    SixelEncoder.prototype.encode = originalEncode
+    warn.mockRestore()
+  }
+})
+
 
 test('a same-width background change without an intermediate render never re-emits the old composite (E1)', async (t) => {
   const harness = await readyHarness(t, { background: { r: 0, g: 0, b: 255 } })
