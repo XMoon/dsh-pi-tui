@@ -237,6 +237,35 @@ test('InputRouter: CSI-u + modifyOtherKeys normalize (v0.1.8 matrix)', () => {
   assert.deepEqual(r.normalize('\t'), { key: 'tab', ctrl: false, alt: false, shift: false, super: false })
 })
 
+test("InputRouter: '+' normalizes as a base key and bare '+' stays with the editor", () => {
+  const r = router()
+  assert.deepEqual(r.normalize('+'), { key: '+', ctrl: false, alt: false, shift: false, super: false })
+  assert.deepEqual(r.normalize('\x1b+'), { key: '+', ctrl: false, alt: true, shift: false, super: false })
+  assert.deepEqual(r.normalize('\x1b[43;5u'), { key: '+', ctrl: true, alt: false, shift: false, super: false })
+
+  let calls = 0
+  const binding = (key: NormalizedKey): TuiAction => {
+    calls += 1
+    assert.equal(key.key, '+')
+    return 'open-search'
+  }
+  assert.equal(r.route('+', context(), binding).kind, 'editor',
+    "a bare '+' produces text and must not reach the plugin stage")
+  assert.equal(calls, 0)
+  const ctrlPlus = r.route('\x1b[43;5u', context(), binding)
+  assert.equal(ctrlPlus.kind, 'plugin-action')
+  if (ctrlPlus.kind === 'plugin-action') {
+    assert.equal(ctrlPlus.action, 'open-search')
+    assert.deepEqual(ctrlPlus.key, { key: '+', ctrl: true, alt: false, shift: false, super: false })
+  }
+  const altPlus = r.route('\x1b+', context(), binding)
+  assert.equal(altPlus.kind, 'plugin-action')
+  if (altPlus.kind === 'plugin-action') {
+    assert.deepEqual(altPlus.key, { key: '+', ctrl: false, alt: true, shift: false, super: false })
+  }
+  assert.equal(calls, 2)
+})
+
 // ── TuiApp integration: a plugin keybinding fires through the host ─────────
 
 test('TuiApp: a throwing plugin action is isolated and reported with its contribution id', async () => {

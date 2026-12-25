@@ -5859,7 +5859,6 @@ export class TuiApp {
       question: () => this.activeQuestions,
       saveLocation: () => this.activeSaveLocation,
       approval: () => this.approvals.activeSuspension(),
-      setFocusSeat: (seat) => this.setFocusSeat(seat),
       // The close path re-derives the final seat from the LIVE surface: a
       // restored dependent capturing overlay keeps keyboard ownership; the
       // editor owns it only when no capturing overlay remains.

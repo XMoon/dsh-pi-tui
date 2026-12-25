@@ -12,6 +12,7 @@
 import { isKeyRelease, isKeyRepeat, parseKey } from '@xmoon76/pi-tui'
 import type { AdvancedInputEvent } from '../advanced-types.ts'
 import type { NormalizedKey } from '../public-types.ts'
+import { parseKeyId } from '../../tui/keybindings/key-identity.ts'
 
 /** The bracketed-paste open marker. */
 const BRACKETED_PASTE_START = '\x1b[200~'
@@ -29,14 +30,14 @@ export function parseBracketedPaste(data: string): string | undefined {
 /** Convert a fork key-id string (`ctrl+shift+f`, `up`, `alt+up`) into the
  * public normalized shape. */
 export function keyIdToNormalized(keyId: string): NormalizedKey {
-  const parts = keyId.toLowerCase().split('+')
-  const key = parts[parts.length - 1] ?? ''
+  const parsed = parseKeyId(keyId)
+  if (parsed === null) return { key: '', ctrl: false, alt: false, shift: false, super: false }
   return {
-    key,
-    ctrl: parts.includes('ctrl'),
-    alt: parts.includes('alt'),
-    shift: parts.includes('shift'),
-    super: parts.includes('super'),
+    key: parsed.base,
+    ctrl: parsed.ctrl,
+    alt: parsed.alt,
+    shift: parsed.shift,
+    super: parsed.super,
   }
 }
 

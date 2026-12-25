@@ -8,7 +8,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { APP_KEYBINDINGS } from '../../src/tui/keybindings/definitions.ts'
-import { isValidKeyId, LEADER_PREFIX, parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
+import { isPlainPrintableKey, isValidKeyId, LEADER_PREFIX, parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
+import { canonicalizeKeyId, isRuntimeBindableKeyId, isTextProducingKeyId } from '../../src/tui/keybindings/key-identity.ts'
+import { formatKeyId, matchesKeyId } from '../../src/tui/keybindings/hints.ts'
 
 test('KeyId validation accepts the fork grammar', () => {
   assert.ok(isValidKeyId('ctrl+s'))
@@ -270,4 +272,66 @@ test('question.toggleSelection is a fixed, non-configurable action with default 
   const parsed = parseUserKeybindings({ 'question.toggleSelection': 'ctrl+t' })
   assert.deepEqual(parsed.bindings, {})
   assert.ok(parsed.diagnostics.some(message => message.includes('not user-configurable')))
+})
+
+test("the '+' base key is validated, canonicalized, formatted and matched", () => {
+  for (const key of ['+', 'shift++', 'ctrl++', 'alt++', 'ctrl+shift++']) {
+    assert.ok(isValidKeyId(key), `"${key}" must be a valid KeyId`)
+  }
+  assert.ok(!isValidKeyId('++'))
+  assert.ok(!isValidKeyId('ctrl+++'))
+  assert.equal(canonicalizeKeyId('ALT++' as never), 'alt++')
+  assert.equal(canonicalizeKeyId('shift+ctrl++' as never), 'ctrl+shift++')
+  assert.equal(canonicalizeKeyId('+' as never), '+')
+  assert.equal(isTextProducingKeyId('+' as never), true)
+  assert.equal(isTextProducingKeyId('shift++' as never), true)
+  assert.equal(isTextProducingKeyId('ctrl++' as never), false)
+  assert.equal(isTextProducingKeyId('alt++' as never), false)
+  assert.equal(isRuntimeBindableKeyId('ctrl++' as never), true)
+  assert.equal(isRuntimeBindableKeyId('alt++' as never), true)
+  assert.equal(isPlainPrintableKey('+' as never), true)
+  assert.equal(isPlainPrintableKey('ctrl++' as never), false)
+  assert.equal(formatKeyId('+' as never), '+')
+  assert.equal(formatKeyId('shift++' as never), 'Shift++')
+  assert.equal(formatKeyId('ctrl++' as never), 'Ctrl++')
+  assert.equal(formatKeyId('alt++' as never), 'Alt++')
+  assert.equal(matchesKeyId({ name: '+' }, '+'), true)
+  assert.equal(matchesKeyId({ name: '+', ctrl: true }, 'ctrl++'), true)
+  assert.equal(matchesKeyId({ name: '+', alt: true }, 'ctrl++'), false)
+})
+
+test("a bare '+' stays editor text while modified plus chords and <leader>+ parse", () => {
+  const plain = parseUserKeybindings({ 'app.todo.toggle': '+' })
+  assert.deepEqual(plain.bindings, {})
+  assert.ok(plain.diagnostics.some(message => message.includes('text-producing')))
+
+  const direct = parseUserKeybindings({ 'app.todo.toggle': 'ctrl++' })
+  assert.deepEqual(direct.bindings, { 'app.todo.toggle': 'ctrl++' })
+  assert.deepEqual(direct.diagnostics, [])
+
+  const leader = parseUserKeybindings({
+    leader: 'ctrl+x',
+    bindings: { 'app.todo.toggle': '<leader>+' },
+  })
+  assert.deepEqual(leader.leaderBindings, [{ action: 'app.todo.toggle', key: '+' }])
+  assert.deepEqual(leader.bindings, { 'app.todo.toggle': [] })
+  assert.deepEqual(leader.diagnostics, [])
+})
+
+test("the plugin registry canonicalizes a '+' chord key", async () => {
+  const { KeybindingRegistry } = await import('../../src/extension/internal/keybinding-registry.ts')
+  const registry = new KeybindingRegistry()
+  registry.register({
+    id: 'alt-plus',
+    key: { key: '+', ctrl: false, alt: true, shift: false, super: false },
+    action: 'open-search',
+    description: 'alt plus',
+  }, 'plugin')
+  assert.equal(registry.actionFor({ key: '+', ctrl: false, alt: true, shift: false, super: false }), 'open-search')
+  assert.throws(() => registry.register({
+    id: 'bare-plus',
+    key: { key: '+', ctrl: false, alt: false, shift: false, super: false },
+    action: 'open-search',
+    description: 'bare plus',
+  }, 'plugin'), /text-producing/)
 })

@@ -1141,23 +1141,23 @@ test('closing a viewer with Esc disarms the main-session double-Esc window (PR r
   app.stop()
 })
 
-test('a SHADOWED leader-only submit is inert — no fabricated Enter fallback (review round 37)', () => {
+test('a leader-prefix collision restores a leader-only submit builtin (Enter) fail-soft', () => {
   const manager = new HostKeybindingManager()
   // leader: ctrl+f collides with app.transcript.search.view — the leader is
-  // shadowed, so the <leader>s submit sequence can never fire. The
-  // leader-only declaration REPLACED the builtin Enter in the unified
-  // model, so a dead leader leaves submit with NO trigger — the
-  // diagnostic explains why (no fabricated fallback: the codebase rule
-  // for conflicted/shadowed overrides, convergence §4.4; a restored
-  // Enter would silently re-add a key the user explicitly removed).
+  // disabled, so the <leader>s submit sequence can never fire. The
+  // leader-only declaration's empty-array marker must not keep suppressing
+  // the builtin when the whole leader machine is disabled by an external
+  // live-key collision (otherwise submit has NO trigger at all). This is
+  // the same fail-soft rule as a dead completion; user-vs-user ambiguous
+  // completions remain inert below (convergence §4.4).
   manager.setUserConfiguration(parseUserKeybindings({
     leader: 'ctrl+f',
     bindings: { 'app.input.submit': '<leader>s' },
   }))
   assert.equal(manager.leaderMachine(), undefined, 'the colliding leader is disabled')
   assert.ok(manager.diagnosticsList().some(message => message.includes('active host key')))
-  assert.deepEqual(manager.editorSubmitKeysFor(), [], 'the dead leader-only submit is inert (no fabricated Enter)')
-  assert.equal(manager.keyHint('app.input.submit'), '', 'the UI advertises nothing for the dead leader-only submit')
+  assert.deepEqual(manager.editorSubmitKeysFor(), ['enter'], 'the collision must not leave submit without a trigger')
+  assert.equal(manager.keyHint('app.input.submit'), 'Enter', 'the UI advertises the restored builtin Enter')
 })
 
 test('an AMBIGUOUS leader-only submit is inert — no fabricated Enter fallback (review round 37)', () => {

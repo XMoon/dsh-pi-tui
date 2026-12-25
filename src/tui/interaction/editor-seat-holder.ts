@@ -940,6 +940,7 @@ export class EditorSeatHolder {
    * becomes inert and every listener stops delivering. Called by TuiApp
    * from its own dispose() (the surface's final teardown). */
   dispose(): void {
+    if (this.disposed) return
     this.disposed = true
     this.pendingHandoff = undefined
     if (this.currentHostLease !== undefined) this.invalidateLease(this.currentHostLease)

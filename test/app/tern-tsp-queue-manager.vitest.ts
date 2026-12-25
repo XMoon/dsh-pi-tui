@@ -25,6 +25,7 @@ import type { PendingInputItem, PendingInputReader } from '../../src/runtime/pen
 import type { SessionWriter } from '../../src/runtime/session-writer-port.ts'
 import type { TspRenderer } from '../../src/tui/tsp/session.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
+import { TspQueueManager } from '../../src/tui/tsp/queue-manager.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
 import {
@@ -982,4 +983,16 @@ test('native Queue: a REAL bracketed paste is safe in every committed editor fra
     assert.equal(all.includes('\u001b[2J'), false, 'no committed frame carries the pasted CSI clear')
     assert.equal(all.includes(']52;'), false, 'no committed frame carries the pasted OSC 52')
   }
+})
+
+test('native Queue: a ctrl++ effective open chord matches the + base key', () => {
+  const presenter = new TspQueueManager({
+    controller: {} as QueueManagerController,
+    render: () => {},
+    canInteract: () => true,
+    queueOpenKeys: () => ['ctrl++'],
+    notify: () => {},
+  })
+  assert.equal(presenter.matchesOpenKey({ name: '+', ctrl: true, alt: false, shift: false, meta: false }), true)
+  assert.equal(presenter.matchesOpenKey({ name: 'i', ctrl: false, alt: true, shift: false, meta: false }), false)
 })

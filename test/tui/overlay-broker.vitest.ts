@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
-import { OverlayBroker } from '../../src/tui/interaction/overlay-broker.ts'
+import { OverlayBroker, type OverlayBrokerDeps } from '../../src/tui/interaction/overlay-broker.ts'
 import type { OverlayHandle } from '@xmoon76/pi-tui'
 
 
@@ -904,6 +904,62 @@ test('OverlayBroker: a blur inside an explicit focus callback keeps the node unf
   bHandle.focus()
   broker.close(bHandle)
   assert.equal(a.isFocused(), false, 'the released intent must survive the sibling close')
+})
+
+test('OverlayBroker: a mount focus callback that closes, hides or unfocuses the overlay keeps focusedSeat aligned', () => {
+  for (const action of ['close', 'hide', 'unfocus'] as const) {
+    let seat: 'editor' | 'overlay' = 'editor'
+    const deps = {
+      focusSeatOwner: () => { fakeFocused = undefined },
+      reconcileFocusSeat: () => { seat = broker.hasFocusedOverlay() ? 'overlay' : 'editor' },
+    } as OverlayBrokerDeps & { setFocusSeat?: (seat: 'overlay') => void }
+    // The pre-fix mount wrote this coarse seat after the callback; keep the
+    // legacy dependency observable so the regression is a real seat mismatch,
+    // not merely a call-count assertion.
+    deps.setFocusSeat = () => { seat = 'overlay' }
+    const broker = new OverlayBroker(deps)
+    const prepared = broker.prepareMount()
+    const raw = fakeHandle(action)
+    const handle = prepared.node.wrapper
+    const baseFocus = raw.focus.bind(raw)
+    raw.focus = (options?: Parameters<OverlayHandle['focus']>[0]) => {
+      baseFocus(options)
+      if (action === 'close') broker.close(handle)
+      else if (action === 'hide') broker.setExplicitHidden(handle, true)
+      else broker.unfocus(handle)
+    }
+    broker.commitMount(prepared, raw)
+    assert.equal(raw.isFocused(), false, `${action}: the callback released the new overlay`)
+    assert.equal(broker.hasFocusedOverlay(), false)
+    assert.equal(seat, 'editor', `${action}: commitMount must not re-assert the overlay seat after the callback`)
+  }
+})
+
+test('OverlayBroker: an old overlay blur callback that unfocuses the mounting overlay keeps focusedSeat aligned', () => {
+  let seat: 'editor' | 'overlay' = 'editor'
+  const deps = {
+    focusSeatOwner: () => { fakeFocused = undefined },
+    reconcileFocusSeat: () => { seat = broker.hasFocusedOverlay() ? 'overlay' : 'editor' },
+  } as OverlayBrokerDeps & { setFocusSeat?: (seat: 'overlay') => void }
+  deps.setFocusSeat = () => { seat = 'overlay' }
+  const broker = new OverlayBroker(deps)
+  mountOverlay(broker, fakeHandle('old'))
+  assert.equal(seat, 'overlay')
+
+  const prepared = broker.prepareMount()
+  const next = fakeHandle('next')
+  const nextHandle = prepared.node.wrapper
+  const baseFocus = next.focus.bind(next)
+  next.focus = (options?: Parameters<OverlayHandle['focus']>[0]) => {
+    baseFocus(options)
+    // The fork blurs the previous owner synchronously during focusPhysical;
+    // its plugin callback releases the incoming overlay again.
+    broker.unfocus(nextHandle)
+  }
+  broker.commitMount(prepared, next)
+  assert.equal(next.isFocused(), false)
+  assert.equal(broker.hasFocusedOverlay(), false)
+  assert.equal(seat, 'editor', 'the blur callback wins over the mount seat assertion')
 })
 
 test('OverlayBroker: a hidden capturing focus whose show mounts a nonCapturing HUD keeps the HUD in front', () => {

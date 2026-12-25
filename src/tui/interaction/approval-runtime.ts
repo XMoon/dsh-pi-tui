@@ -324,8 +324,16 @@ export class ApprovalRuntime {
     // caller's owned workflow classifies it and notifies nothing) — the
     // approval must never be left unanswerable behind the prompt's input
     // routing (the same rule as presenting a question).
-    this.host.cancelActiveSaveLocation()
-    this.host.clearFullscreenPointerGestures()
+    try {
+      this.host.cancelActiveSaveLocation()
+      this.host.clearFullscreenPointerGestures()
+    } catch (error) {
+      // The Save Location disposal runs synchronous plugin/focus callbacks and
+      // may throw after it has already cleared its own state. The approval is
+      // already committed as active, so this failure must release exactly its
+      // own resources instead of leaving a frameless ghost owner.
+      this.rollbackFailedPresentation('approval save-location cancel rollback', pending, error)
+    }
     // The prompt's disposal aborts its completion port, whose subscribers can
     // synchronously settle or replace THIS approval: a replaced prompt must not
     // project its sheet over the newer owner (the post-mount fence below cannot

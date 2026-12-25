@@ -65,7 +65,7 @@
 import { isKeyRelease, isKeyRepeat, matchesKey, parseKey } from '@xmoon76/pi-tui'
 import type { KeyId } from '@xmoon76/pi-tui'
 import type { NormalizedKey, TuiAction } from '../../extension/public-types.ts'
-import { isTextProducingKeyId } from '../keybindings/key-identity.ts'
+import { isTextProducingKeyId, parseKeyId } from '../keybindings/key-identity.ts'
 
 /** The live surface context the router reads (provided by TuiApp). */
 export interface InputRouterContext {
@@ -278,13 +278,13 @@ export class InputRouter {
 /** Convert a fork key-id string (`ctrl+shift+f`, `up`, `alt+up`) into the
  * public normalized shape. */
 function keyIdToNormalized(keyId: string): NormalizedKey {
-  const parts = keyId.toLowerCase().split('+')
-  const key = parts[parts.length - 1] ?? ''
+  const parsed = parseKeyId(keyId)
+  if (parsed === null) return { key: '', ctrl: false, alt: false, shift: false, super: false }
   return {
-    key,
-    ctrl: parts.includes('ctrl'),
-    alt: parts.includes('alt'),
-    shift: parts.includes('shift'),
-    super: parts.includes('super'),
+    key: parsed.base,
+    ctrl: parsed.ctrl,
+    alt: parsed.alt,
+    shift: parsed.shift,
+    super: parsed.super,
   }
 }

@@ -1441,6 +1441,75 @@ test('a live plugin key disables a colliding leader prefix (never a silent swall
   assert.ok(manager.keysFor('app.tasks.open').includes('ctrl+alt+x'), 'the plugin binding stays effective')
 })
 
+test('a leader prefix colliding with a live host key restores leader-only builtin defaults', () => {
+  const syncs: (readonly string[])[] = []
+  const manager = new HostKeybindingManager({ onEditorSubmitSync: keys => syncs.push([...keys]) })
+  try {
+    manager.setUserConfiguration(parseUserKeybindings({
+      leader: 'ctrl+f',
+      bindings: {
+        'app.input.submit': '<leader>s',
+        'app.agent.interrupt': '<leader>i',
+        'app.todo.toggle': '<leader>t',
+      },
+    }))
+    assert.equal(manager.leaderMachine(), undefined, 'the direct host key keeps the prefix')
+    assert.deepEqual(manager.leaderKeysFor('app.input.submit'), [])
+    assert.deepEqual(manager.keysFor('app.input.submit'), ['enter'])
+    assert.deepEqual(manager.editorSubmitKeysFor(), ['enter'])
+    assert.deepEqual(syncs.at(-1), ['enter'], 'the fork editor submit seam gets the restored Enter')
+    assert.deepEqual(manager.keysFor('app.agent.interrupt'), ['escape'])
+    assert.equal(manager.physicalEscapeEnabled(), true)
+    assert.deepEqual(manager.keysFor('app.todo.toggle'), ['ctrl+t'])
+    assert.ok(manager.diagnosticsList().some(message => message.includes('leader key') && message.includes('active host key')))
+    const todo = manager.snapshot().bindings.find(entry => entry.action === 'app.todo.toggle')
+    assert.deepEqual(todo?.keys, ['ctrl+t'], 'the read model advertises the restored builtin')
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('a leader prefix colliding with the editor submit key restores leader-only builtin defaults', () => {
+  const manager = new HostKeybindingManager()
+  try {
+    manager.setUserConfiguration(parseUserKeybindings({
+      leader: 'enter',
+      bindings: { 'app.todo.toggle': '<leader>t' },
+    }))
+    assert.equal(manager.leaderMachine(), undefined)
+    assert.deepEqual(manager.editorSubmitKeysFor(), ['enter'])
+    assert.deepEqual(manager.keysFor('app.todo.toggle'), ['ctrl+t'])
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('a plugin key loaded after the config disables the leader prefix and restores leader-only builtins', () => {
+  const manager = new HostKeybindingManager()
+  try {
+    manager.setUserConfiguration(parseUserKeybindings({
+      leader: 'alt+x',
+      bindings: {
+        'app.input.submit': '<leader>s',
+        'app.agent.interrupt': '<leader>i',
+        'app.todo.toggle': '<leader>t',
+      },
+    }))
+    assert.ok(manager.leaderMachine() !== undefined, 'the configured leader prefix arms before the plugin loads')
+    manager.setPluginRules([{ id: 'plugin-x', action: 'open-search', key: 'alt+x' }])
+    assert.equal(manager.leaderMachine(), undefined)
+    assert.ok(manager.diagnosticsList().some(message => message.includes('leader key') && message.includes('plugin key')))
+    assert.deepEqual(manager.leaderKeysFor('app.input.submit'), [])
+    assert.deepEqual(manager.editorSubmitKeysFor(), ['enter'])
+    assert.deepEqual(manager.keysFor('app.input.submit'), ['enter'])
+    assert.deepEqual(manager.keysFor('app.agent.interrupt'), ['escape'])
+    assert.equal(manager.physicalEscapeEnabled(), true)
+    assert.deepEqual(manager.keysFor('app.todo.toggle'), ['ctrl+t'])
+  } finally {
+    manager.dispose()
+  }
+})
+
 test('legacy C0 aliases are rejected everywhere (ctrl+i / ctrl+h / ctrl+_ / ctrl+-)', () => {
   // On legacy terminals Ctrl+I is the Tab byte (0x09), Ctrl+H is
   // Backspace (0x08) and Ctrl+_ / Ctrl+- are 0x1f — indistinguishable

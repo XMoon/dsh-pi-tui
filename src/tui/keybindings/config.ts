@@ -28,7 +28,7 @@
  */
 
 import type { KeyId } from '@xmoon76/pi-tui'
-import { canonicalizeKeyId, EDITOR_OWNED_KEY_IDS, EDITOR_POST_SUBMIT_KEYS, isRuntimeBindableKeyId, isTextProducingKeyId, isValidKeyId } from './key-identity.ts'
+import { canonicalizeKeyId, EDITOR_OWNED_KEY_IDS, EDITOR_POST_SUBMIT_KEYS, isRuntimeBindableKeyId, isTextProducingKeyId, isValidKeyId, parseKeyId } from './key-identity.ts'
 import { APP_KEYBINDINGS, NON_CONFIGURABLE_ACTIONS } from './definitions.ts'
 import type { AppKeybindingId, LeaderBinding, LeaderConfig, UserKeybindingValue, UserKeybindingsConfig } from './types.ts'
 
@@ -81,9 +81,10 @@ export function isEditorSubmitPreSubmitKey(key: KeyId): boolean {
  * terminals, so a Host binding on it would steal typing); this helper is
  * kept for the exact "no modifier" classification. */
 export function isPlainPrintableKey(key: KeyId): boolean {
-  if (key.includes('+')) return false
-  if (key === 'space') return true
-  return key.length === 1 && key.charCodeAt(0) >= 32 && key.charCodeAt(0) <= 126
+  const parsed = parseKeyId(key)
+  if (parsed === null || parsed.modifiers.length > 0) return false
+  if (parsed.base === 'space') return true
+  return parsed.base.length === 1 && parsed.base.charCodeAt(0) >= 32 && parsed.base.charCodeAt(0) <= 126
 }
 
 /** TERMINAL-AMBIGUOUS KEYS — REJECTED, never warned (convergence §4.5
