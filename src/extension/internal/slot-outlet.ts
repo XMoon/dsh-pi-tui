@@ -11,6 +11,7 @@
  */
 
 import { truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
+import { singlePhysicalLine } from '../../tui/presentation/lines.ts'
 import { color } from '../../tui/theme/runtime.ts'
 import { ExtensionLedger } from './ledger.ts'
 import type { HeaderBadge, StyledSpan } from '../public-types.ts'
@@ -84,7 +85,7 @@ export class HeaderBadgeOutlet {
  * at this choke point too (a badge text with a control sequence must never
  * reach the terminal — plan §19 item 10). */
 function styleBadge(badge: HeaderBadge): string {
-  const text = sanitizeSpanText(badge.text)
+  const text = sanitizeSingleLineText(badge.text)
   if (text === '') return ''
   switch (badge.tone) {
     case 'warning': return color.warning(`[${text}]`)
@@ -145,7 +146,7 @@ export class DockItemOutlet {
     for (const record of snapshot.records) {
       try {
         const item = record.value as { label?: readonly StyledSpan[]; detail?: readonly StyledSpan[]; importance?: number }
-        const label = item.label === undefined ? '' : truncateToWidth(renderSpans(item.label), lineBudget, '…')
+        const label = item.label === undefined ? '' : truncateToWidth(renderSingleLineSpans(item.label), lineBudget, '…')
         // Visually-empty check (review finding 7): ANSI-styled spans (or
         // whitespace-only spans) can render to a non-empty string that is
         // still ZERO visible cells — a valid no-display abdication. It must
@@ -154,7 +155,7 @@ export class DockItemOutlet {
           this.ledger.clearError('input.dock.item', record.id, record.owner)
           continue
         }
-        const detail = item.detail === undefined ? '' : truncateToWidth(renderSpans(item.detail), lineBudget, '…')
+        const detail = item.detail === undefined ? '' : truncateToWidth(renderSingleLineSpans(item.detail), lineBudget, '…')
         items.push({ label, detail, importance: item.importance ?? 0 })
         // A successful render clears any earlier failure (P2: recovery).
         this.ledger.clearError('input.dock.item', record.id, record.owner)
@@ -251,7 +252,7 @@ export class FooterSegmentOutlet {
         // Extension spans are PLAIN DATA (the Stable contract): strip any
         // terminal control the plugin smuggled in before the host renders.
         const spans = (segment.spans ?? []).map(span => ({ ...span, text: sanitizeSpanText(span.text) }))
-        const rendered = renderSpans(spans)
+        const rendered = renderSingleLineSpans(spans)
         if (rendered !== '') segments.push({
           text: rendered,
           importance: segment.importance ?? 0,
@@ -355,6 +356,14 @@ export function sanitizeSpanText(text: string): string {
   return text.replace(CONTROL_SEQUENCE, '')
 }
 
+/** Sanitize plugin-supplied text for a SINGLE-LINE chrome slot: terminal
+ * controls are stripped AND embedded CR/LF line breaks collapse to spaces.
+ * The host's row budgets count physical rows; width alone does not bound an
+ * embedded newline (it measures zero cells). */
+export function sanitizeSingleLineText(text: string): string {
+  return singlePhysicalLine(sanitizeSpanText(text))
+}
+
 /** Render styled spans through the host's semantic color helpers. Plugins
  * provide tokens only — the host owns ANSI compilation. Plugin-supplied
  * text is sanitized at this single choke point (no ESC/CSI/OSC can reach
@@ -370,6 +379,13 @@ export function renderSpans(spans: readonly StyledSpan[]): string {
       default: return base
     }
   }).join('')
+}
+
+/** Single-line sibling of {@link renderSpans} for chrome slots whose host
+ * budget is one physical row per baked line (header badge / dock item /
+ * footer segment). */
+function renderSingleLineSpans(spans: readonly StyledSpan[]): string {
+  return singlePhysicalLine(renderSpans(spans))
 }
 
 function styleTone(text: string, tone: StyledSpan['tone']): string {

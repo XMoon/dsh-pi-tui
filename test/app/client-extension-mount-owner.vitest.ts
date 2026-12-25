@@ -189,7 +189,15 @@ interface MountHarness {
 async function mountHarness(
   life: TestLifecycle,
   packages: readonly FixturePackage[],
-  options: { readonly configs?: ReadonlyMap<string, unknown>; readonly baseUrl?: string; readonly root?: string; readonly notifyReloadRequired?: (packageName: string, reason: string) => void } = {},
+  options: {
+    readonly configs?: ReadonlyMap<string, unknown>
+    readonly baseUrl?: string
+    readonly root?: string
+    readonly notifyReloadRequired?: (packageName: string, reason: string) => void
+    readonly disposalTimeoutMs?: number
+    readonly activationTimeoutMs?: number
+    readonly diag?: import('../../src/runtime/process/diagnostics.ts').Diag
+  } = {},
 ): Promise<MountHarness> {
   const root = options.root ?? life.tempDir('dsh-r8-pr3-mount-')
   const sentinel = join(root, 'sentinel.jsonl')
@@ -227,6 +235,9 @@ async function mountHarness(
     config,
     parentURL: baseUrl,
     ...(options.notifyReloadRequired === undefined ? {} : { notifyReloadRequired: options.notifyReloadRequired }),
+    ...(options.disposalTimeoutMs === undefined ? {} : { disposalTimeoutMs: options.disposalTimeoutMs }),
+    ...(options.activationTimeoutMs === undefined ? {} : { activationTimeoutMs: options.activationTimeoutMs }),
+    ...(options.diag === undefined ? {} : { diag: options.diag }),
   })
   life.defer(() => owner.dispose())
   return {
@@ -368,6 +379,41 @@ test('an unchanged package keeps its Fiber and applies a changed Config through 
   const observed = harness.owner.observation().find(entry => entry.packageName === a.name)
   assert.equal(observed?.phase, 'active')
   assert.equal(observed?.configRevision, 2)
+})
+
+test('a Config revision changed during activation is recorded truthfully and applied by the next reconcile', async (t) => {
+  const { life, root, a } = await packagePair(testLifecycle({ after: t.onTestFinished }))
+  const harness = await mountHarness(life, [a], {
+    root,
+    baseUrl: pathToFileURL(join(root, 'package.json')).href,
+    configs: new Map([[a.name, { label: 'v1' }]]),
+  })
+  const originalRead = harness.config.read
+  let reads = 0
+  harness.config.read = (packageName) => {
+    reads += 1
+    if (reads === 2) {
+      const current = harness.config.values.get(a.name)!
+      harness.config.values.set(a.name, {
+        revision: 2,
+        effective: { label: 'v2' },
+        generation: current.generation,
+      })
+    }
+    return originalRead.call(harness.config, packageName)
+  }
+
+  await harness.owner.reconcile(snapshotOf([a]))
+  const observed = harness.owner.observation().find(entry => entry.packageName === a.name)
+  assert.equal(observed?.phase, 'active')
+  assert.equal(observed?.configRevision, 1, 'ACTIVE must report the revision actually passed to the Fiber')
+  const entryId = observed!.entryId!
+  assert.deepEqual(fiberOf(harness.loader, entryId).effectiveConfig, { label: 'v1' })
+
+  await harness.owner.reconcile(snapshotOf([a]))
+  assert.deepEqual(fiberOf(harness.loader, entryId).effectiveConfig, { label: 'v2' },
+    'the next reconcile must detect the concurrent Config write and apply it')
+  assert.equal(harness.owner.observation().find(entry => entry.packageName === a.name)?.configRevision, 2)
 })
 
 test('changed ./tui bytes become reload-required without hot-importing the new file', async (t) => {
@@ -593,6 +639,108 @@ export function apply(ctx) {
 }
 `
 }
+
+const HANG_DISPOSE_GATE = '__R8_PR3_HANG_DISPOSE_GATE__'
+
+/** A fixture whose Cordis cleanup hook waits for the test-owned gate. */
+function hangingDisposeTui(label: string): string {
+  return `export const name = '${label}-tui'
+export const inject = ['piTuiExtensions']
+export function apply(ctx) {
+  ctx.effect(() => () => globalThis['${HANG_DISPOSE_GATE}'].promise)
+  ctx.piTuiExtensions.register('chrome.footer.status', { id: '${label}-footer', order: 0 }, { spans: [{ text: '${label.toUpperCase()}-LIVE' }] })
+}
+`
+}
+
+/** A fixture whose apply throws after registering the hanging cleanup hook. */
+function hangingFailureTui(label: string): string {
+  return `export const name = '${label}-tui'
+export const inject = ['piTuiExtensions']
+export function apply(ctx) {
+  ctx.effect(() => () => globalThis['${HANG_DISPOSE_GATE}'].promise)
+  throw new Error('activation boom before the hanging cleanup')
+}
+`
+}
+
+function installHangGate(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  const gate = Promise.withResolvers<void>()
+  ;(globalThis as Record<string, unknown>)[HANG_DISPOSE_GATE] = gate
+  return gate
+}
+
+function releaseHangGate(life: TestLifecycle, gate: { readonly resolve: () => void }): void {
+  life.defer(() => {
+    gate.resolve()
+    delete (globalThis as Record<string, unknown>)[HANG_DISPOSE_GATE]
+  })
+}
+
+test('a hanging dispose hook is bounded during reconcile and cannot freeze the serialized chain', async (t) => {
+  const { life, root, b } = await packagePair(testLifecycle({ after: t.onTestFinished }))
+  const hanging = writePackage(root, `${FIXTURE_ROOT}/hang-dispose`, hangingDisposeTui('hang'))
+  const gate = installHangGate()
+  const warnings: string[] = []
+  const harness = await mountHarness(life, [hanging, b], {
+    root,
+    baseUrl: pathToFileURL(join(root, 'package.json')).href,
+    disposalTimeoutMs: 25,
+    diag: { warn: (message: string) => { warnings.push(message) } } as never,
+  })
+  releaseHangGate(life, gate)
+  await harness.owner.reconcile(snapshotOf([hanging, b]))
+  assert.equal(harness.owner.observation().find(entry => entry.packageName === hanging.name)?.phase, 'active')
+
+  await harness.owner.reconcile(snapshotOf([hanging, b], new Set([hanging.name])))
+  assert.equal(harness.owner.observation().find(entry => entry.packageName === hanging.name), undefined)
+  assert.equal(harness.owner.observation().find(entry => entry.packageName === b.name)?.phase, 'active')
+  assert.ok(warnings.some(message => /cleanup|dispose/i.test(message)), `a timeout must be warned: ${JSON.stringify(warnings)}`)
+})
+
+test('owner.dispose bounds a hanging dispose hook and still unloads siblings', async (t) => {
+  const { life, root, b } = await packagePair(testLifecycle({ after: t.onTestFinished }))
+  const hanging = writePackage(root, `${FIXTURE_ROOT}/hang-owner-dispose`, hangingDisposeTui('hangowner'))
+  const gate = installHangGate()
+  const warnings: string[] = []
+  const harness = await mountHarness(life, [hanging, b], {
+    root,
+    baseUrl: pathToFileURL(join(root, 'package.json')).href,
+    disposalTimeoutMs: 25,
+    diag: { warn: (message: string) => { warnings.push(message) } } as never,
+  })
+  releaseHangGate(life, gate)
+  await harness.owner.reconcile(snapshotOf([hanging, b]))
+  const ids = harness.owner.observation().flatMap(entry => entry.entryId === undefined ? [] : [entry.entryId])
+  assert.equal(ids.length, 2)
+
+  await harness.owner.dispose()
+  assert.deepEqual(harness.owner.observation(), [])
+  for (const id of ids) assert.equal(Object.hasOwn(harness.loader.store, id), false)
+  assert.ok(warnings.some(message => /cleanup|dispose/i.test(message)), `a timeout must be warned: ${JSON.stringify(warnings)}`)
+})
+
+test('a failed activation with a hanging cleanup hook is bounded and cleans its entry', async (t) => {
+  const { life, root } = await packagePair(testLifecycle({ after: t.onTestFinished }))
+  const hanging = writePackage(root, `${FIXTURE_ROOT}/hang-apply`, hangingFailureTui('hangapply'))
+  const gate = installHangGate()
+  const warnings: string[] = []
+  const harness = await mountHarness(life, [hanging], {
+    root,
+    baseUrl: pathToFileURL(join(root, 'package.json')).href,
+    disposalTimeoutMs: 25,
+    activationTimeoutMs: 25,
+    diag: { warn: (message: string) => { warnings.push(message) } } as never,
+  })
+  releaseHangGate(life, gate)
+
+  await harness.owner.reconcile(snapshotOf([hanging]))
+  const observed = harness.owner.observation().find(entry => entry.packageName === hanging.name)
+  assert.equal(observed?.phase, 'error')
+  assert.ok(observed?.entryId !== undefined)
+  assert.equal(Object.hasOwn(harness.loader.store, observed.entryId), false)
+  assert.ok(warnings.some(message => /activation failed/i.test(message)), `the bounded failure must be warned: ${JSON.stringify(warnings)}`)
+})
 
 test('a stable thin ./tui entry with a changed implementation and package version becomes reload-required', async (t) => {
   const { life, root } = await packagePair(testLifecycle({ after: t.onTestFinished }))

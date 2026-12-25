@@ -187,9 +187,18 @@ export class SurfaceStateStore {
   subscribe<T>(selector: StateSelector<T>): StateDisposable {
     const wrapped = selector as StateSelector<unknown>
     this.subscribers.add(wrapped)
-    const initial = wrapped.select(this.values)
-    this.lastDelivered.set(wrapped, initial)
-    wrapped.notify(initial)
+    try {
+      const initial = wrapped.select(this.values)
+      this.lastDelivered.set(wrapped, initial)
+      wrapped.notify(initial)
+    } catch (error) {
+      // A failed synchronous initial delivery must not leave a live
+      // subscription behind: the caller sees the error and no later state
+      // change can re-invoke the rejected listener.
+      this.subscribers.delete(wrapped)
+      this.lastDelivered.delete(wrapped)
+      throw error
+    }
     return () => {
       this.subscribers.delete(wrapped)
       this.lastDelivered.delete(wrapped)
@@ -214,8 +223,17 @@ export class SurfaceStateStore {
         const last = this.lastDelivered.get(subscriber)
         if (next === last) continue
         this.lastDelivered.set(subscriber, next)
-        subscriber.notify(next)
+        // The delivered slice changed even if its callback throws. The
+        // service bridge reports the failure through the health ledger
+        // before rethrowing; the store isolates it here so one listener can
+        // never starve the rest of the batch or skip the repaint below.
         anyChanged = true
+        try {
+          subscriber.notify(next)
+        } catch {
+          // Per-subscriber error isolation (the health record is owned by
+          // the listener boundary that supplied the callback).
+        }
       }
       if (anyChanged) this.sink.requestRender()
     })

@@ -22,6 +22,9 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
+import { Text } from '@xmoon76/pi-tui'
+import { SurfaceHost } from '../../src/extension/internal/surface-host.ts'
+import type { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
 import type {
   AutocompleteProviderContribution,
   ContributionHealth,
@@ -555,6 +558,158 @@ test('a duplicate subscribeState listener is rejected loudly (round-4 finding)',
     assert.equal(service._listenerUnsubscribersSize(), 1)
     release2()
     assert.equal(service._listenerUnsubscribersSize(), 0)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+interface StateSubscriptionService {
+  _ledger(): ExtensionLedger
+  attachSurface(
+    bridge: { subscribe(listener: (state: unknown) => void): () => void },
+    capabilities: ReadonlySet<string>,
+    surfaceId: string,
+  ): void
+  subscribeState(listener: (state: unknown) => void): () => void
+  _listenerUnsubscribersSize(): number
+}
+
+/** Attach a REAL SurfaceHost to the real service's state bridge. */
+function attachStateHost(service: StateSubscriptionService): SurfaceHost {
+  const host = new SurfaceHost(service._ledger(), () => {})
+  host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
+    surfaceId: host.surfaceId, generation: 1, width: 80, height: 24, fullscreen: false,
+    focusedSeat: 'editor', themeId: 'dark', themeRevision: 0,
+  })
+  service.attachSurface(
+    { subscribe: listener => host.subscribeState(listener as never) },
+    host.capabilitiesOf() as ReadonlySet<string>,
+    host.surfaceId,
+  )
+  return host
+}
+
+async function flushStateNotifications(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+test('a throwing subscribeState delivery is isolated, recorded in health, and does not starve siblings', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Loader)
+    await mount(ctx, startupPlugin)
+    await mount(ctx, applyExtensionHost)
+    const service = ctx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as StateSubscriptionService
+    const host = attachStateHost(service)
+    let badCalls = 0
+    let goodCalls = 0
+    service.subscribeState(() => {
+      badCalls += 1
+      if (badCalls === 2 || badCalls === 4) throw new Error('state listener boom')
+    })
+    service.subscribeState(() => { goodCalls += 1 })
+    assert.equal(badCalls, 1)
+    assert.equal(goodCalls, 1)
+
+    host.updateActivity({ working: true })
+    await flushStateNotifications()
+
+    assert.equal(badCalls, 2)
+    assert.equal(goodCalls, 2, 'the listener after the throwing one still receives the batched state')
+    const failed = service._ledger().healthSnapshot().find(record => record.extensionPoint === 'state.subscription')
+    assert.equal(failed?.state, 'failed')
+    assert.ok(failed?.lastError?.includes('state listener boom'))
+
+    // A successful delivery clears the failure generation, and the next
+    // failure is recorded again.
+    host.updateActivity({ working: false })
+    await flushStateNotifications()
+    const recovered = service._ledger().healthSnapshot().find(record => record.extensionPoint === 'state.subscription')
+    assert.equal(recovered?.state, 'active', 'a successful delivery must clear the recorded failure')
+    assert.equal(recovered?.errorGeneration, undefined)
+
+    host.updateActivity({ working: true })
+    await flushStateNotifications()
+    assert.equal(goodCalls, 4, 'subsequent batched changes still reach the sibling listener')
+    assert.equal(badCalls, 4)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('a throwing subscribeState initial delivery is rolled back with no store leak', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Loader)
+    await mount(ctx, startupPlugin)
+    await mount(ctx, applyExtensionHost)
+    const service = ctx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as StateSubscriptionService
+    const host = attachStateHost(service)
+    let calls = 0
+    assert.throws(
+      () => service.subscribeState(() => { calls += 1; throw new Error('initial state listener boom') }),
+      /initial state listener boom/,
+    )
+    assert.equal(calls, 1)
+    assert.equal(service._listenerUnsubscribersSize(), 0, 'a failed initial delivery must not leave a service record')
+    host.updateActivity({ working: true })
+    await flushStateNotifications()
+    assert.equal(calls, 1, 'the rolled-back listener must not be invoked by later state changes')
+    assert.equal(
+      service._ledger().healthSnapshot().some(record => record.extensionPoint === 'state.subscription'),
+      false,
+      'a rolled-back subscription must not leave a health ghost',
+    )
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+test('a throwing listener during attachSurface migration cannot abort the rest of the migration', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Loader)
+    await mount(ctx, startupPlugin)
+    await mount(ctx, applyExtensionHost)
+    const service = ctx.get(PI_TUI_EXTENSIONS_SERVICE) as unknown as StateSubscriptionService
+    const host1 = attachStateHost(service)
+    let badCalls = 0
+    let goodCalls = 0
+    service.subscribeState(() => {
+      badCalls += 1
+      if (badCalls === 3) throw new Error('migration listener boom')
+    })
+    service.subscribeState(() => { goodCalls += 1 })
+    assert.equal(badCalls, 1)
+    assert.equal(goodCalls, 1)
+
+    host1.updateActivity({ working: true })
+    await flushStateNotifications()
+    assert.equal(badCalls, 2)
+    assert.equal(goodCalls, 2)
+
+    // Migration delivers the new host's initial snapshot synchronously: the
+    // first listener throws, yet the sibling must still migrate to host2 and
+    // the failed listener's record must stay pending (not lost).
+    const host2 = attachStateHost(service)
+    assert.equal(badCalls, 3)
+    assert.equal(goodCalls, 3)
+    assert.equal(service._listenerUnsubscribersSize(), 2)
+
+    host2.updateActivity({ working: true })
+    await flushStateNotifications()
+    assert.equal(badCalls, 3, 'the rolled-back migration must not subscribe the throwing listener')
+    assert.equal(goodCalls, 4, 'the sibling listener migrated and receives host2 state changes')
+
+    // The pending record is re-bound by the next attach and can recover.
+    const host3 = attachStateHost(service)
+    assert.equal(badCalls, 4, 'the pending listener was delivered host3 state')
+    assert.equal(goodCalls, 5)
+    host3.updateActivity({ working: true })
+    await flushStateNotifications()
+    assert.equal(badCalls, 5)
+    assert.equal(goodCalls, 6, 'the recovered listener and its sibling both receive host3 updates')
   } finally {
     await ctx.fiber.dispose()
   }

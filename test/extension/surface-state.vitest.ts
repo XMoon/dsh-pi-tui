@@ -131,3 +131,48 @@ test('selectors fire only on slice CHANGE and delivery is batched', async () => 
   await flushStateNotifications()
   assert.equal(count, 2)
 })
+
+test('a throwing initial notification is rolled back and never leaks a subscription', async () => {
+  const { store, renders } = makeStore()
+  let calls = 0
+  assert.throws(() => store.subscribe({
+    select: state => state.activity,
+    notify: () => { calls += 1; throw new Error('initial listener boom') },
+  }), /initial listener boom/)
+  assert.equal(calls, 1)
+  store.set({ activity: { working: true, queuedCount: 0, taskCount: 0, childAgentCount: 0, todoCount: 0 } })
+  await flushStateNotifications()
+  assert.equal(calls, 1, 'the rolled-back listener must not be notified again')
+  assert.equal(renders.length, 0, 'no live subscriber changed → no render request')
+})
+
+test('a throwing subscriber in a batched delivery is isolated; later subscribers and requestRender still run', async () => {
+  const { store, renders } = makeStore()
+  let throwing = 0
+  let after = 0
+  let last: string | undefined
+  store.subscribe({
+    select: state => state.activity,
+    notify: () => {
+      throwing += 1
+      if (throwing > 1) throw new Error('batched listener boom')
+    },
+  })
+  store.subscribe({
+    select: state => state.activity,
+    notify: () => { after += 1 },
+  })
+  store.subscribe({
+    select: state => state.session,
+    notify: session => { last = session.workspaceRoot },
+  })
+  store.set({
+    activity: { working: true, queuedCount: 0, taskCount: 0, childAgentCount: 0, todoCount: 0 },
+    session: { ...store.get().session, workspaceRoot: '/after-throw' },
+  })
+  await flushStateNotifications()
+  assert.equal(throwing, 2)
+  assert.equal(after, 2, 'a listener after the throwing one still receives the change')
+  assert.equal(last, '/after-throw', 'a listener selected on another slice still receives the change')
+  assert.equal(renders.length, 1, 'the loop still requests a render after isolating the throw')
+})

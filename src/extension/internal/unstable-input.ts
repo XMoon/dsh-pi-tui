@@ -25,7 +25,8 @@
  * - a rewrite replaces the sequence for the Host decoder; the replacement
  *   NEVER re-enters the chain (each sequence passes the chain at
  *   most once — the Host applies the result and continues);
- * - a throwing handler (or `when` gate) is isolated and FAILS OPEN: the
+ * - a throwing handler (or `when` gate), or a handler returning an outcome
+ *   outside the documented shape, is isolated and FAILS OPEN: the
  *   sequence passes through, and the failure is recorded in the extension
  *   health ledger (`unstable.input.raw` slot).
  * @module @xmoon76/dsh-pi-tui/extension/unstable-input
@@ -242,10 +243,27 @@ export class UnstableInputRegistry {
     try {
       const outcome = record.handle(event)
       if (outcome === undefined || outcome === null) return { action: 'pass' }
-      if (outcome.action === 'consume' || outcome.action === 'rewrite') {
-        this.health?.clearError(record.id, record.owner)
+      const action = (outcome as { action?: unknown }).action
+      if (action !== 'pass' && action !== 'consume' && action !== 'rewrite') {
+        // A value that is not the documented three-value action shape is a
+        // handler failure at the wire boundary: fail open and record it.
+        this.health?.recordError(record.id, record.owner, 'invalid raw input outcome: unknown action')
+        return { action: 'pass' }
       }
-      return outcome
+      if (action === 'rewrite') {
+        const data = (outcome as { data?: unknown }).data
+        if (typeof data !== 'string') {
+          this.health?.recordError(record.id, record.owner, 'invalid raw input outcome: rewrite requires string data')
+          return { action: 'pass' }
+        }
+        this.health?.clearError(record.id, record.owner)
+        return { action: 'rewrite', data }
+      }
+      if (action === 'consume') {
+        this.health?.clearError(record.id, record.owner)
+        return { action: 'consume' }
+      }
+      return { action: 'pass' }
     } catch (error) {
       // Fail-open: a throwing handler never consumes or rewrites; the
       // chunk passes through. Recorded for Plugin Manager diagnostics.

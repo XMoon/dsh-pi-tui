@@ -17,7 +17,7 @@
  */
 
 import type { Text } from '@xmoon76/pi-tui'
-import { sanitizeSpanText } from './slot-outlet.ts'
+import { sanitizeSingleLineText } from './slot-outlet.ts'
 import type { ContributionRecord, FooterItemContribution, PiTuiCapability, SurfaceSnapshot, SurfaceStateValues } from '../public-types.ts'
 import type { ExtensionLedger } from './ledger.ts'
 import { InvalidateBatcher } from './batcher.ts'
@@ -349,8 +349,8 @@ export class SurfaceHost {
       const description = typeof contribution.description === 'string' ? contribution.description : undefined
       return {
         id,
-        label: sanitizeSpanText(label),
-        ...description === undefined ? {} : { description: sanitizeSpanText(description) },
+        label: sanitizeSingleLineText(label),
+        ...description === undefined ? {} : { description: sanitizeSingleLineText(description) },
         defaultZone: contribution.defaultZone === 'right' ? 'right' : 'left',
         defaultImportance: typeof contribution.importance === 'number' ? contribution.importance : 0,
         ...minWidth === undefined ? {} : { minWidth },
@@ -367,7 +367,7 @@ export class SurfaceHost {
         render: (snapshot) => {
           if (snapshot.view.subject.kind !== 'main') return { spans: [] }
           return {
-            spans: spans.map(span => ({ ...span as object, text: sanitizeSpanText(span.text as string) })),
+            spans: spans.map(span => ({ ...span as object, text: sanitizeSingleLineText(span.text as string) })),
           }
         },
       }
