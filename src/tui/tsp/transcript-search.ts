@@ -472,6 +472,7 @@ export function createTspTranscriptSearch(
     if (!operable(owner)) return
     switch (intent.kind) {
       case 'focus-query':
+        owner.focusControl = 'query'
         ports.setFocus()
         return
       case 'next':
@@ -525,7 +526,9 @@ export function createTspTranscriptSearch(
     // `Shift+Enter` steps BACKWARD and must be matched before the plain Enter
     // (the frozen keyboard journey: Enter/Shift+Enter cycle the card targets).
     if (key.name === 'enter') {
-      act(key.shift === true ? { kind: 'previous', serial, revision } : { kind: 'next', serial, revision })
+      if (owner.focusControl === 'prev') act({ kind: 'previous', serial, revision })
+      else if (owner.focusControl === 'close') act({ kind: 'close', serial, revision })
+      else act(key.shift === true ? { kind: 'previous', serial, revision } : { kind: 'next', serial, revision })
       return true
     }
     // `Tab`/`Shift+Tab` cycle the seat's OWN focus ring (Query → Prev → Next →
@@ -539,9 +542,17 @@ export function createTspTranscriptSearch(
     }
     const edited = editQuery(owner.query, owner.queryCursor, key)
     if (edited === undefined) return true
+    const textChanged = edited.query !== owner.query
+    const cursorChanged = edited.cursor !== owner.queryCursor
+    const controlChanged = owner.focusControl !== 'query'
     owner.query = edited.query
     owner.queryCursor = edited.cursor
-    schedule(owner)
+    // Any edit gesture takes the ring back to the query; a caret-only change
+    // must not bump queryRevision or re-run the Folder search.
+    owner.focusControl = 'query'
+    if (textChanged) schedule(owner)
+    else if (cursorChanged) change(owner)
+    else if (controlChanged) ports.setFocus()
     return true
   }
 

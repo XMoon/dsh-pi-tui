@@ -32,6 +32,9 @@ import { SVG_TOOL_NAME } from '../../src/domain/visual/tools.ts'
 import { setAssistantVisualPresentation } from '../../src/domain/visual/presentation.ts'
 import { mountTspRenderer, type TspInputHandlers, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { readTspBlobMessages } from '../support/tsp-blob-wire.ts'
+import { runOwned } from '../../src/runtime/process/tasks.ts'
+import type { WebAccessRequest } from '../../src/app/command/web-access-presentation.ts'
+import type { AcpAccessRequest } from '../../src/app/command/acp-access-presentation.ts'
 import {
   TSP_VISUAL_CHORDS,
   TSP_VISUAL_COPY_LABEL,
@@ -967,6 +970,50 @@ test('the Work Details Reader preempts the pointer action and both visual chords
     handle.close()
   } finally {
     await harness.dispose()
+  }
+})
+
+const VISUAL_PICKER_DIAG = { debug() {}, info() {}, warn() {}, error() {}, dispose() {} }
+
+function visualWebRequest(): WebAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: VISUAL_PICKER_DIAG }),
+  }
+}
+
+function visualAcpRequest(): AcpAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: VISUAL_PICKER_DIAG }),
+  }
+}
+
+test('an open /web or /acp picker preempts the Assistant visual Copy pointer action', async () => {
+  const withPicker = { ...HELLO, features: [...HELLO.features, 'scroll'] }
+  for (const kind of ['web', 'acp'] as const) {
+    const harness = await mountHarness({ hello: withPicker })
+    try {
+      harness.commit(bothFiguresAnswer().messages, {})
+      const handle = kind === 'web'
+        ? harness.renderer.webPresentation?.open(visualWebRequest())
+        : harness.renderer.acpPresentation?.open(visualAcpRequest())
+      assert.ok(handle !== undefined, `the pane exposes the native /${kind} picker`)
+      await until(`the /${kind} picker is painted`, () =>
+        nodesWhere(harness.tern, node => node.kind === 'picker').length > 0)
+      const button = copyButtonIds(harness.tern)[0]
+      assert.ok(button !== undefined, 'the Assistant visual Copy button is still painted')
+      harness.tern.event({ ev: 'action', sf: surfaceId(harness.tern), id: button, act: 'dsh-visual-copy' })
+      await new Promise(resolve => setTimeout(resolve, 50)) // reason: a rejected click owes no frame; bounded absence observation
+      assert.equal(harness.copies.length, 0,
+        `the visual Copy button cannot act behind the /${kind} picker`)
+    } finally {
+      await harness.dispose()
+    }
   }
 })
 

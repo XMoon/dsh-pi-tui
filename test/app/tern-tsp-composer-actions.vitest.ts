@@ -31,7 +31,10 @@ import { emptyStatusSnapshot, type StatusSnapshot, type StatusSnapshotReader } f
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
 import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import { resolveTspNativeFooterConfig } from '../../src/domain/footer/tsp-native-config.ts'
-import { surfaceNodes, pickerNode, type WireNode } from '../support/tsp-picker-wire.ts'
+import { runOwned } from '../../src/runtime/process/tasks.ts'
+import type { WebAccessRequest } from '../../src/app/command/web-access-presentation.ts'
+import type { AcpAccessRequest } from '../../src/app/command/acp-access-presentation.ts'
+import { surfaceFocusOps, surfaceNodes, pickerNode, type WireNode } from '../support/tsp-picker-wire.ts'
 
 /** The live wire nodes of the base surface's dock region. */
 function dockNodes(pane: TspPane): WireNode[] {
@@ -111,6 +114,8 @@ interface Mounted {
     readonly modelEntries: Array<'models' | 'effort'>
     /** TSP-7 PR-G: every reach of the combined trigger's quick entry. */
     readonly quickEntries: number[]
+    readonly permissions: string[]
+    readonly semanticQueries: string[]
   }
   /** Replace the committed status snapshot and wait a frame. */
   commitStatus(snapshot: StatusSnapshot): Promise<void>
@@ -126,6 +131,8 @@ async function mountComposerActions(t: TestContext, options: {
   /** The real `/model` UI entry availability (default true for this row
    *  fixture; a Host-owned `/model` supplies false). */
   readonly modelPickerAvailable?: boolean
+  /** Bind the Session Search seat so the composer paints its Search session entry. */
+  readonly transcriptSearch?: boolean
 } = {}): Promise<Mounted> {
   const pane = installTspPane({
     // The composer row needs `el` + `styles`; the model picker needs its own
@@ -160,6 +167,8 @@ async function mountComposerActions(t: TestContext, options: {
     cancels: 0,
     modelEntries: [] as Array<'models' | 'effort'>,
     quickEntries: [] as number[],
+    permissions: [] as string[],
+    semanticQueries: [] as string[],
   }
   renderer.bindInput({
     exit() {},
@@ -178,7 +187,24 @@ async function mountComposerActions(t: TestContext, options: {
     openSessionBrowser: () => {},
     sessionBrowserAvailable: () => true, openTasksBrowserUi() {}, tasksBrowserUiAvailable: () => true,
     modelPickerAvailable: () => options.modelPickerAvailable ?? true,
+    permissionOptions: () => ['read-only', 'workspace-write', 'danger-full-access'],
+    selectPermission: id => { calls.permissions.push(id) },
   })
+  if (options.transcriptSearch === true) {
+    const source = { token: 'composer-guard-search' }
+    renderer.bindTranscriptSemanticSearch({
+      snapshot: (query) => {
+        calls.semanticQueries.push(query)
+        return {
+          source, subjectKind: 'main', subjectId: 'session-guard', revision: 1,
+          matches: [], coverage: 'entire-session',
+        }
+      },
+      resolve: () => undefined,
+      current: (candidate) => candidate === source,
+      revision: (candidate) => (candidate === source ? 1 : undefined),
+    })
+  }
   let current = snapshotFor({})
   const reader: StatusSnapshotReader = { snapshot: () => current }
   renderer.bindStatusReader(reader)
@@ -640,3 +666,100 @@ test('composer actions: a disposed renderer never acts on a late click', async (
   assert.equal(calls.submits.length, 0)
   assert.equal(calls.modelEntries.length, 0)
 })
+
+const PICKER_DIAG = { debug() {}, info() {}, warn() {}, error() {}, dispose() {} }
+
+function webPickerRequest(): WebAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: PICKER_DIAG }),
+  }
+}
+
+function acpPickerRequest(): AcpAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: PICKER_DIAG }),
+  }
+}
+
+function inlineSurfaceId(pane: TspPane): string {
+  const sf = pane.openSurfaces().find(surface => surface.mode === 'inline')?.id
+  assert.ok(sf !== undefined, 'the base inline surface is open')
+  return sf
+}
+
+for (const kind of ['web', 'acp'] as const) {
+  test(`an open /${kind} picker blocks Send, Stop, Permission and Search session clicks and keeps focus`, async (t) => {
+    const m = await mountComposerActions(t, {
+      kinds: QUICK_KINDS,
+      features: ['flow', 'styles', 'scroll'],
+      transcriptSearch: true,
+    })
+    const { pane, calls, renderer } = m
+    const status = {
+      ...snapshotFor({ busy: true, model: { displayName: 'luna-fast', id: 'luna-fast' } }),
+      access: { permissionPreset: { id: 'workspace-write', label: 'Workspace Write', matched: true } },
+    } as StatusSnapshot
+    await m.commitStatus(status)
+    pane.key('draft to send')
+    await waitUntil('the draft reached the composer', () => renderer.composer.getDraft() === 'draft to send')
+    await waitUntil('the composer controls are painted', () => {
+      const buttons = composerButtons(pane)
+      return ['composer-send', 'composer-stop', 'composer-permission', 'composer-search']
+        .every(key => buttons.has(key))
+    })
+
+    const handle = kind === 'web'
+      ? renderer.webPresentation?.open(webPickerRequest())
+      : renderer.acpPresentation?.open(acpPickerRequest())
+    assert.ok(handle !== undefined, 'the pane exposes the native picker presentation')
+    await waitUntil(`the /${kind} picker is ready`,
+      () => pickerNode(pane, kind === 'web' ? 'web-' : 'acp-') !== undefined)
+    const sf = inlineSurfaceId(pane)
+    await waitUntil('opening the picker moved hardware focus into it', () => {
+      const last = surfaceFocusOps(pane, sf).at(-1)
+      return typeof last === 'string' && last !== 'dock.quiet-composer.composer'
+    })
+    const pickerFocus = surfaceFocusOps(pane, sf).at(-1)
+    const buttons = composerButtons(pane)
+    const send = buttons.get('composer-send')
+    const stop = buttons.get('composer-stop')
+    const permission = buttons.get('composer-permission')
+    const search = buttons.get('composer-search')
+    assert.ok(send !== undefined && stop !== undefined && permission !== undefined && search !== undefined,
+      'the background composer controls stay painted behind the picker')
+
+    click(pane, send)
+    await waitFixedSlice(80) // reason: a rejected click owes no frame; bounded absence observation
+    assert.equal(calls.submits.length, 0, 'Send cannot submit behind the open picker')
+    assert.equal(renderer.composer.getDraft(), 'draft to send', 'the refused Send kept the draft')
+
+    click(pane, stop)
+    await waitFixedSlice(80) // reason: a rejected click owes no frame; bounded absence observation
+    assert.equal(calls.cancels, 0, 'Stop cannot cancel the running Turn behind the open picker')
+
+    click(pane, permission)
+    await waitFixedSlice(80) // reason: a rejected click owes no frame; bounded absence observation
+    assert.equal(dockNodes(pane).some(node => String(node.p.key ?? '').includes('composer-permission-option-')), false,
+      'Permission cannot open its menu behind the open picker')
+    assert.deepEqual(calls.permissions, [], 'no permission write was reached')
+
+    click(pane, search)
+    await waitFixedSlice(80) // reason: a rejected click owes no frame; bounded absence observation
+    assert.equal(dockNodes(pane).some(node => String(node.id).includes('search-card')), false,
+      'Search session cannot open a concurrent semantic-search card behind the picker')
+    assert.deepEqual(calls.semanticQueries, [], 'no semantic search snapshot ran')
+
+    const focusBefore = surfaceFocusOps(pane, sf).length
+    pane.event({ ev: 'focus', sf, id: 'dock.quiet-composer.composer' })
+    await waitUntil('a base focus event re-asserts the picker focus', () =>
+      surfaceFocusOps(pane, sf).length > focusBefore)
+    assert.equal(surfaceFocusOps(pane, sf).at(-1), pickerFocus,
+      'the hardware focus returns to the picker owner, not the background Composer')
+  })
+}

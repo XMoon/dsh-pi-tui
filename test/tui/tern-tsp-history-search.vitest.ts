@@ -85,6 +85,7 @@ const TAB = '\t'
 const SHIFT_TAB = '\u001b[27;2Z'
 const UP = '\u001b[A'
 const LEFT = '\u001b[D'
+const RIGHT = '\u001b[C'
 const DOWN = '\u001b[B'
 const PAGE_DOWN = '\u001b[6~'
 const F2 = '\u001bOQ'
@@ -92,6 +93,9 @@ const ALT_UP = '\u001b[1;3A'
 const ALT_DOWN = '\u001b[1;3B'
 const ALT_C = '\u001bc'
 const BACKSPACE = '\u007f'
+const DELETE = '\u001b[3~'
+const HOME = '\u001b[H'
+const END = '\u001b[F'
 
 const QUIET_DIAG: Diag = {
   debug: () => {},
@@ -1565,4 +1569,51 @@ test('a read that answers after its captured scope died is refused by the settle
   assert.equal(fixture.port.searchSignals.length, 2, 'a reopened card starts its own read')
   assert.notEqual(fixture.port.held().signal, firstSignal, 'with a fresh controller')
   assert.equal(fixture.seat.renderState()?.rows.length, 0, 'and nothing from the dead scope is in it')
+})
+
+test('uppercase letters and CSI-u shift symbols edit the History query', async (t) => {
+  const h = await mountHistoryPane(t)
+  h.key(CTRL_R)
+  await h.painted(() => h.cardPainted(), 'the card opened')
+  h.key('A')
+  await h.painted(() => h.queryField()?.text === 'A', 'the uppercase literal from the terminal decoded')
+  h.key('\u001b[65;2u')
+  await h.painted(() => h.queryField()?.text === 'AA', 'the CSI-u shifted letter appended')
+  h.key('\u001b[95;2u')
+  await h.painted(() => h.queryField()?.text === 'AA_', 'the CSI-u shifted underscore appended')
+  await h.painted(() => h.requests.at(-1)?.query === 'AA_', 'the filtered Remote round carried the shifted query')
+  assert.deepEqual(h.queryField(), { text: 'AA_', cursor: 3 })
+})
+
+test('pure cursor motion and edge deletes keep the loaded History results, selection and preview', async (t) => {
+  const h = await mountHistoryPane(t)
+  h.key(CTRL_R)
+  await h.painted(() => h.requests.length === 1, 'the first round')
+  h.key('a')
+  await h.painted(() => h.queryField()?.text === 'a' && h.requests.at(-1)?.query === 'a',
+    'the filtered round')
+  await h.painted(() => h.selected().length === 1 && h.actionsEnabled(), 'the selected exact body is ready')
+  const requestsBefore = h.requests.length
+  const selection = h.selected()
+
+  h.key(LEFT)
+  await h.painted(() => h.queryField()?.cursor === 0, 'Left moved the caret only')
+  assert.deepEqual(h.selected(), selection, 'the selection survived pure cursor motion')
+  h.key(BACKSPACE)
+  h.key(END)
+  await h.painted(() => h.queryField()?.cursor === 1 && h.queryField()?.text === 'a',
+    'Backspace at the start changed nothing and End moved the caret')
+  assert.deepEqual(h.selected(), selection)
+  h.key(DELETE)
+  h.key(HOME)
+  await h.painted(() => h.queryField()?.cursor === 0 && h.queryField()?.text === 'a',
+    'Delete at the end changed nothing and Home moved the caret')
+  assert.deepEqual(h.selected(), selection)
+  h.key(RIGHT)
+  await h.painted(() => h.queryField()?.cursor === 1, 'Right moved the caret back')
+
+  await h.observeAbsence()
+  assert.equal(h.requests.length, requestsBefore, 'pure caret motion schedules no redundant Remote search')
+  assert.equal(h.actionsEnabled(), true, 'the loaded exact preview stayed ready')
+  assert.deepEqual(h.selected(), selection)
 })

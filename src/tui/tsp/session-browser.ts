@@ -2078,6 +2078,7 @@ export class TspSessionBrowser {
     if (this.current() !== panel) return
     if (panel.request.initialDirectoryChooser === true) return
     if (panel.request.onSetViewOption === undefined) return
+    retireActionsPage(panel)
     panel.viewPage = { index: 0 }
     panel.page = 'view'
     panel.pageVisit += 1
@@ -2854,7 +2855,7 @@ export class TspSessionBrowser {
    *  follow) changed the facts the menu is made of. */
   private refreshFolderMenu(panel: SessionBrowserPanel): void {
     const page = panel.actionsPage
-    if (page === undefined) return
+    if (panel.page !== 'actions' || page === undefined) return
     if (!this.projectFolderMenu(panel, page)) {
       if (page.follow !== undefined) { page.follow.abandon(); page.follow = undefined }
       this.finishMenuPage(panel, 'Workspace unavailable')
@@ -2877,6 +2878,7 @@ export class TspSessionBrowser {
     const set = panel.request.onSetViewOption
     if (set === undefined) return
     // The page state is committed BEFORE the shared owner notifies subscribers.
+    retireActionsPage(panel)
     panel.page = 'browse'
     panel.viewPage = undefined
     panel.zone = 'list'
@@ -2908,6 +2910,7 @@ export class TspSessionBrowser {
           this.finishMenuPage(panel, 'The selected session is no longer available.', 'error')
           return
         }
+        retireActionsPage(panel)
         panel.page = 'details'
         panel.readerEpoch++
         panel.zone = 'list'
@@ -2951,6 +2954,7 @@ export class TspSessionBrowser {
         this.openView(panel)
         return
       case 'add-directory':
+        retireActionsPage(panel)
         panel.page = 'browse'
         panel.directoryEntry = true
         panel.directoryPath = ''

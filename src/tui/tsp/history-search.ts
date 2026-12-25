@@ -659,8 +659,17 @@ export function createTspHistorySearch(
         return
       }
       case 'query': {
+        const textChanged = intent.query !== owner.query
+        const cursorChanged = intent.cursor !== owner.queryCursor
         owner.query = intent.query
         owner.queryCursor = intent.cursor
+        if (!textChanged) {
+          // A caret move (or a no-op boundary delete) is local presentation
+          // only. Restarting the Remote round would clear rows, pagination,
+          // selection and the exact Preview for an unchanged query.
+          if (cursorChanged) change(owner)
+          return
+        }
         // The shared Remote owner debounces, aborts the old read and cancels its
         // body; the local caret/query text stays this seat's.
         owner.remote.setQuery(intent.query)
@@ -819,7 +828,10 @@ export function createTspHistorySearch(
     if (key.name === 'down') return { kind: 'browse', step: 'down', serial, revision, pageRevision }
     if (key.name === 'page_up') return { kind: 'browse', step: 'page-up', serial, revision, pageRevision }
     if (key.name === 'page_down') return { kind: 'browse', step: 'page-down', serial, revision, pageRevision }
-    if (key.shift === true) return undefined
+    // Shift is part of ordinary text: uppercase ASCII letters and CSI-u Shift
+    // symbols carry `shift: true` with a printable `text`. Block only modified
+    // non-text editing keys (Shift+Left/Right/Backspace).
+    if (key.text === undefined && key.shift === true) return undefined
     const edited = editQuery(owner.query, owner.queryCursor, key)
     if (edited !== undefined) return { kind: 'query', query: edited.query, cursor: edited.cursor, serial, revision, pageRevision }
     return undefined
