@@ -323,6 +323,16 @@ export interface PiTuiExtensionService {
   registerEditor(contribution: EditorContribution): EditorHandle
 }
 
+/** One caller-owned state subscription record (the listener-map value). */
+interface StateSubscriptionRecord {
+  bridgeUnsubscribe?: () => void
+  /** Diagnostic identity: a state subscription is not a ledger contribution,
+   * so its health record is created only if the listener actually fails. */
+  readonly healthId: string
+  readonly healthOwner: string
+  healthTracked: boolean
+}
+
 /**
  * Concrete implementation bound to one surface host. The SurfaceHost (M2)
  * attaches a render sink; until then invalidations coalesce into a no-op
@@ -486,8 +496,10 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
    */
   private readonly stateSubscriptions = new Map<
     (state: SurfaceStateValues) => void,
-    { bridgeUnsubscribe?: () => void }
+    StateSubscriptionRecord
   >()
+  /** Monotonic id for lazily-tracked state-listener health records. */
+  private stateListenerSequence = 0
 
   constructor(ctx: Context, hostVersion: string, requestRender: () => void, staticCommandCatalog?: ReadonlySet<string>) {
     super(ctx, PI_TUI_EXTENSIONS_SERVICE)
@@ -605,7 +617,21 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
     }
     // The initial record: bound to the live bridge when one exists, else
     // pending (re-bound by the next attachSurface).
-    this.bindStateListener(listener)
+    const record: StateSubscriptionRecord = {
+      healthId: `state-listener-${++this.stateListenerSequence}`,
+      healthOwner: `${caller.fiber.uid}:${caller.fiber.name}`,
+      healthTracked: false,
+    }
+    this.stateSubscriptions.set(listener, record)
+    try {
+      this.bindStateListener(listener)
+    } catch (error) {
+      // A throwing initial delivery rolled the store subscription back; the
+      // service record and any lazily-created diagnostic must not outlive it.
+      this.stateSubscriptions.delete(listener)
+      this.releaseStateListenerHealth(record)
+      throw error
+    }
     let released = false
     const teardown = (): void => {
       if (released) return
@@ -617,6 +643,7 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
       // release; P1-3).
       this.unbindStateListener(listener)
       this.stateSubscriptions.delete(listener)
+      this.releaseStateListenerHealth(record)
     }
     // Fiber-bound teardown (same pattern as register()): unload runs the
     // disposer, so a stale listener never survives its owner. A failed
@@ -638,13 +665,28 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
    * Idempotent: an already-bound listener keeps its binding. */
   private bindStateListener(listener: (state: SurfaceStateValues) => void): void {
     const record = this.stateSubscriptions.get(listener)
-    if (record !== undefined && record.bridgeUnsubscribe !== undefined) return
+    if (record === undefined || record.bridgeUnsubscribe !== undefined) return
     const bridge = this.stateBridge
-    if (bridge === undefined) {
-      if (record === undefined) this.stateSubscriptions.set(listener, {})
-      return
+    if (bridge === undefined) return
+    // The listener is the plugin callback: a throw is recorded against this
+    // subscription's health record, then rethrown so the store can roll back
+    // the initial subscription or isolate one subscriber in a batched loop.
+    const guarded = (state: SurfaceStateValues): void => {
+      try {
+        listener(state)
+      } catch (error) {
+        if (!record.healthTracked) {
+          this.ledger.trackHealth('state.subscription', record.healthId, record.healthOwner)
+          record.healthTracked = true
+        }
+        this.ledger.recordExternalError('state.subscription', record.healthId, record.healthOwner, safeHealthMessage(error))
+        throw error
+      }
+      if (record.healthTracked) {
+        this.ledger.clearExternalError('state.subscription', record.healthId, record.healthOwner)
+      }
     }
-    const unsubscribe = bridge.subscribe(listener)
+    const unsubscribe = bridge.subscribe(guarded)
     // The binding is the ONLY way the bridge subscription is released.
     // Callers (unbindStateListener / migrateStateListener / teardown)
     // detach the record's reference FIRST, so this runs at most once per
@@ -655,11 +697,14 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
     const binding = (): void => {
       unsubscribe()
     }
-    if (record === undefined) {
-      this.stateSubscriptions.set(listener, { bridgeUnsubscribe: binding })
-    } else {
-      record.bridgeUnsubscribe = binding
-    }
+    record.bridgeUnsubscribe = binding
+  }
+
+  /** Drop the lazily-created health record of a released state listener. */
+  private releaseStateListenerHealth(record: StateSubscriptionRecord): void {
+    if (!record.healthTracked) return
+    record.healthTracked = false
+    this.ledger.untrackHealth('state.subscription', record.healthId, record.healthOwner)
   }
 
   /** Migrate one listener to the CURRENT bridge — used by attachSurface to
@@ -669,7 +714,10 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
    * abort the migration AND must not leave the old subscription live —
    * the record's binding is dropped FIRST, the old teardown runs
    * best-effort, and the listener subscribes to the new bridge
-   * regardless. */
+   * regardless. A throwing NEW-bridge initial delivery is also isolated:
+   * the store rolls its subscription back, the guarded listener records the
+   * failure in health, and the record stays pending (the remaining
+   * listeners still migrate). */
   private migrateStateListener(listener: (state: SurfaceStateValues) => void): void {
     const record = this.stateSubscriptions.get(listener)
     if (record === undefined) return
@@ -684,7 +732,13 @@ export class PiTuiExtensionServiceImpl extends Service implements PiTuiExtension
         // subscribes to the new bridge below.
       }
     }
-    this.bindStateListener(listener)
+    try {
+      this.bindStateListener(listener)
+    } catch {
+      // The guarded listener already recorded the failure in the health
+      // ledger and the store rolled back its subscription. Keep this record
+      // pending (unbound) and keep migrating the remaining listeners.
+    }
   }
 
   /** Unbind one listener from the bridge WITHOUT deleting the record: the

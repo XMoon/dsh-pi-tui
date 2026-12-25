@@ -86,6 +86,18 @@ test('raw stage: a rewrite replaces the chunk for the Host decoder', async () =>
   app.stop()
 })
 
+test('raw stage: a malformed rewrite fails open to the Host decoder instead of crashing input', async () => {
+  const { vt, app, registry } = await appWithUnstableRoute()
+  registry.register({
+    id: 'bad-rewrite',
+    handle: () => ({ action: 'rewrite' }) as never,
+  }, 'owner')
+  vt.sendInput('a')
+  await vt.waitForRender()
+  assert.equal(app.seatTextForTest(), 'a', 'the original chunk must reach the Host decoder after a malformed rewrite')
+  app.stop()
+})
+
 test('raw stage: a passing capture lets the chunk continue to the host', async () => {
   const { vt, app, registry } = await appWithUnstableRoute()
   const capture = rawCapture('pass-all')

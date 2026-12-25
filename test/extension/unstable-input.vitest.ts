@@ -134,6 +134,45 @@ test('a throwing EXCLUSIVE handler fails open to the Host (never stalls the ladd
   assert.deepEqual(registry.route(event('x')), { action: 'pass' }, 'a throwing exclusive never consumes')
 })
 
+test('a malformed rewrite outcome fails open and is recorded (never reaches the Host decoder)', () => {
+  const malformedOutcomes: unknown[] = [
+    { action: 'rewrite' },
+    { action: 'rewrite', data: 7 },
+    { action: 'rewrite', data: null },
+    { action: 'bogus' },
+    'rewrite',
+    7,
+  ]
+  for (const bad of malformedOutcomes) {
+    const errors: string[] = []
+    const registry = new UnstableInputRegistry(() => {}, {
+      track: () => {},
+      untrack: () => {},
+      recordError: (id, _owner, message) => errors.push(`${id}:${message}`),
+      clearError: () => {},
+    })
+    registry.register({
+      id: 'bad',
+      mode: 'capture',
+      priority: 0,
+      handle: () => bad as never,
+    }, 'owner')
+    const fallback = capture('fallback', 'capture', { decide: { action: 'consume' } })
+    registry.register(fallback.spec, 'owner')
+    assert.deepEqual(registry.route(event('a')), { action: 'consume' },
+      `a malformed outcome must fall through (${JSON.stringify(bad)})`)
+    assert.equal(fallback.events.length, 1, `the fallback capture must see the chunk (${JSON.stringify(bad)})`)
+    assert.equal(errors.length, 1, `a malformed outcome must be recorded (${JSON.stringify(bad)})`)
+    assert.ok(errors[0]!.includes('bad'), 'the health record must name the capture')
+  }
+})
+
+test('a valid rewrite outcome is returned with its data intact', () => {
+  const registry = new UnstableInputRegistry()
+  registry.register(capture('ok', 'capture', { decide: { action: 'rewrite', data: 'B' } }).spec, 'owner')
+  assert.deepEqual(registry.route(event('a')), { action: 'rewrite', data: 'B' })
+})
+
 test('the when gate controls consultation; a throwing gate is skipped and recorded', () => {
   const registry = new UnstableInputRegistry()
   const gated = capture('gated', 'capture', { when: () => false, decide: { action: 'consume' } })

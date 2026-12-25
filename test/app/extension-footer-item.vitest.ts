@@ -167,6 +167,32 @@ test('a plugin registers a configurable footer item; the composer renders it und
   }
 })
 
+test('line breaks in a chrome.footer.item segment cannot add rows beyond the footer budget', async () => {
+  const ctx = new Context()
+  try {
+    const { service } = await mountTree(ctx)
+    const { vt, app } = attachApp(service)
+    service.register<FooterItemContribution>('chrome.footer.item', { id: 'newline-item', order: 200 }, {
+      label: 'Newline item',
+      defaultZone: 'right',
+      importance: 50,
+      segment: { spans: [{ text: 'one\ntwo\nthree\nfour' }] },
+    })
+    const key = 'ext:root/newline-item'
+    app.setFooterLayout({ schemaVersion: 1, rows: [{ left: [{ id: 'model' }], right: [{ id: key }] }] })
+    app.setStatus({ model: 'm', cwd: 'c' })
+    await waitForPaint(vt, view => view.includes('one'))
+    const rows = app.footerRenderRowsForTest()
+    assert.equal(rows.length, 1, `a right-zone footer row is budgeted as one physical line:\n${rows.join('\n')}`)
+    assert.ok(rows[0]?.includes('one two three four'), `the segment text stays visible on that row:\n${rows[0]}`)
+    app.stop()
+  } finally {
+    for (const runtime of [...ctx.registry.values()]) {
+      for (const fiber of runtime.fibers) await Promise.resolve(fiber.dispose())
+    }
+  }
+})
+
 test('the configurator lists extension items in the Available section and can add them', async () => {
   const ctx = new Context()
   try {

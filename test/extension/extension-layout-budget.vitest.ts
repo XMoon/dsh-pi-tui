@@ -342,6 +342,35 @@ test('a footer segment with minWidth is never truncated below it (round-3 findin
   assert.ok(visibleWidth(text2) <= 20, `footer must fit the budget:\n${text2}`)
 })
 
+test('embedded line breaks in chrome spans cannot add physical rows beyond the host budgets', async () => {
+  const ledger = new ExtensionLedger(() => {})
+  const { vt, app, host } = makeApp(ledger)
+  await vt.waitForRender()
+  attach(host, 60)
+  host.setDockMaxRows(2)
+  const multiline = 'one\ntwo\r\nthree\nfour'
+  ledger.register('chrome.header.badge', { id: 'nl-badge' }, { text: multiline }, 'p1')
+  ledger.register('input.dock.item', { id: 'nl-dock' }, {
+    label: [{ text: multiline }],
+    detail: [{ text: multiline }],
+  }, 'p1')
+  ledger.register('chrome.footer.status', { id: 'nl-footer' }, {
+    spans: [{ text: multiline }],
+  }, 'p1')
+  host.refreshOutlets()
+  app.refreshChrome()
+  await vt.waitForRender()
+
+  assert.ok(!/[\r\n]/.test(host.headerBadgeText()), `badge text must stay a single row: ${JSON.stringify(host.headerBadgeText())}`)
+  assert.ok(!host.dockText().includes('\r'), `dock text must have no raw CR break: ${JSON.stringify(host.dockText())}`)
+  assert.ok(!/[\r\n]/.test(host.footerText()), `footer text must stay a single row: ${JSON.stringify(host.footerText())}`)
+  assert.ok(host.dockText().split('\n').length <= 2, `the dock must stay inside its 2-row budget:\n${host.dockText()}`)
+  assert.equal(app.headerRenderRowsForTest().length, 1, 'the header must stay one physical line')
+  assert.ok(visibleWidth(host.headerBadgeText()) <= 60, 'the badge still fits the host width budget')
+  assert.ok(visibleWidth(host.footerText()) <= 60, 'the footer still fits the host width budget')
+  app.stop()
+})
+
 test('chrome slots strip terminal control sequences from plugin text (plan §19 item 10)', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)

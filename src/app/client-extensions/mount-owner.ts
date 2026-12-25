@@ -57,6 +57,14 @@ const FIBER_ACTIVE = 2
  */
 const ACTIVATION_TIMEOUT_MS = 15_000
 
+/**
+ * Bound on ONE third-party plugin's terminal cleanup. A dispose hook can
+ * return a promise that never settles; without a bound one broken plugin
+ * would freeze the whole serialized reconcile chain and client exit. This
+ * matches the activation bound's failure-bound (not success-window) role.
+ */
+const DISPOSAL_TIMEOUT_MS = 15_000
+
 /** The PiTui-only runtime state of one package in THIS Client. `pending` is a
  *  REAL Loader activation transient (entry created / fiber settling), never a
  *  guess from the Host's `enabled` flag. */
@@ -97,6 +105,10 @@ export interface ClientExtensionMountOwnerOptions {
   readonly parentURL: string
   readonly signal?: AbortSignal
   readonly diag?: Diag
+  /** Bound on ONE plugin's activation wait (defaults to 15s). */
+  readonly activationTimeoutMs?: number
+  /** Bound on ONE plugin's terminal cleanup wait (defaults to 15s). */
+  readonly disposalTimeoutMs?: number
   /** One actionable user notice when a package first becomes reload-required. */
   readonly notifyReloadRequired?: (packageName: string, reason: string) => void
 }
@@ -156,6 +168,26 @@ async function awaitActiveFiber(
   await Promise.race([fiber.await(), aborted])
   if (fiber.state !== FIBER_ACTIVE) {
     throw new Error(`./tui fiber is not active after activation (state ${String(fiber.state)})`)
+  }
+}
+
+/** Whether a promise settles within the bound (true = settled, false = timeout).
+ * A rejection is propagated unchanged. */
+async function settlesWithin(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  let onAbort: (() => void) | undefined
+  const timedOut = new Promise<false>((resolve) => {
+    if (timeout.aborted) {
+      resolve(false)
+      return
+    }
+    onAbort = () => resolve(false)
+    timeout.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([work.then(() => true), timedOut])
+  } finally {
+    if (onAbort !== undefined) timeout.removeEventListener('abort', onAbort)
   }
 }
 
@@ -248,6 +280,8 @@ export function createClientExtensionMountOwner(
   options: ClientExtensionMountOwnerOptions,
 ): ClientExtensionMountOwner {
   const { loader, pluginPackages, config, parentURL } = options
+  const activationTimeoutMs = options.activationTimeoutMs ?? ACTIVATION_TIMEOUT_MS
+  const disposalTimeoutMs = options.disposalTimeoutMs ?? DISPOSAL_TIMEOUT_MS
   const mounted = new Map<string, MountedEntry>()
   /**
    * The code identity this Client has ALREADY imported for a package, even
@@ -302,8 +336,20 @@ export function createClientExtensionMountOwner(
     loader.remove(entry.entryId)
     unmarkOwnedClientExtensionEntry(loader, entry.entryId)
     if (fiber !== undefined) {
-      await fiber.dispose()
-      await fiber.await()
+      const settled = await settlesWithin(
+        (async () => {
+          await fiber.dispose()
+          await fiber.await()
+        })(),
+        disposalTimeoutMs,
+      )
+      if (!settled) {
+        warn('client extension: fiber terminal cleanup timed out; continuing', {
+          packageName: entry.packageName,
+          entryId: entry.entryId,
+          timeoutMs: disposalTimeoutMs,
+        })
+      }
     }
     if (Object.hasOwn(loader.store, entry.entryId)) {
       throw new Error(`client extension: entry "${entry.entryId}" survived its removal`)
@@ -327,7 +373,16 @@ export function createClientExtensionMountOwner(
     if (fiber !== undefined) {
       // Cordis' disposer may return `undefined` when no cleanup was
       // registered; normalize before attaching the error handler.
-      await Promise.resolve(fiber.dispose()).catch(() => undefined)
+      const settled = await settlesWithin(
+        Promise.resolve().then(() => fiber.dispose()).catch(() => undefined),
+        disposalTimeoutMs,
+      )
+      if (!settled) {
+        warn('client extension: discarded entry cleanup timed out; continuing', {
+          entryId,
+          timeoutMs: disposalTimeoutMs,
+        })
+      }
     }
   }
 
@@ -338,7 +393,7 @@ export function createClientExtensionMountOwner(
     if (fiber === undefined) {
       throw new Error(`./tui entry "${entryId}" produced no live Fiber`)
     }
-    await awaitActiveFiber(fiber, options.signal)
+    await awaitActiveFiber(fiber, options.signal, activationTimeoutMs)
     if (!isCurrent(epoch)) throw new Error('client extension activation was superseded')
     return fiber
   }
@@ -577,11 +632,17 @@ export function createClientExtensionMountOwner(
           })
           continue
         }
+        // Record the Config snapshot that was ACTUALLY passed to
+        // loader.create (read.*), never the post-activation re-read: a write
+        // committed during activation must remain a real record-vs-live
+        // diff for the next reconcile to detect and apply. Recording the
+        // newer revision here would publish a false ACTIVE claim and hide
+        // that update forever.
         mounted.set(packageName, {
           packageName,
           entryId,
-          configRevision: verified.revision,
-          configValue: verified.effective,
+          configRevision: read.revision,
+          configValue: read.effective,
           codeIdentity: identity,
           packageVersion,
         })
@@ -589,7 +650,7 @@ export function createClientExtensionMountOwner(
           packageName,
           phase: 'active',
           entryId,
-          configRevision: verified.revision,
+          configRevision: read.revision,
           ...(identity === undefined ? {} : { codeIdentity: identity }),
         })
       } catch (error) {
