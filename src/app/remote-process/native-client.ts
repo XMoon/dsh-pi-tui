@@ -113,6 +113,16 @@ import type {
   NativeScheduleListResult,
   NativeScheduleRunResult,
 } from './native-client-schedule.ts'
+import {
+  listMcpServers as listNativeMcpServers,
+  probeMcpServer as probeNativeMcpServer,
+  restartMcpServer as restartNativeMcpServer,
+  type NativeMcpProbeDeps,
+  type NativeMcpProbeResult,
+  type NativeMcpRestartResult,
+  type NativeMcpServerView,
+  type NativeMcpSource,
+} from './native-client-mcp.ts'
 import { projectSubagentModelSelection } from '../../runtime/subagent-settings.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import {
@@ -187,6 +197,16 @@ export type {
   NativeScheduleTiming,
   NativeScheduleWeeklyInput,
 } from './native-client-schedule.ts'
+export type {
+  NativeMcpAuthorizationReason,
+  NativeMcpCloseResult,
+  NativeMcpProbeFailure,
+  NativeMcpProbeResult,
+  NativeMcpProbeSuccess,
+  NativeMcpRestartResult,
+  NativeMcpServerStatus,
+  NativeMcpServerView,
+} from './native-client-mcp.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -1036,6 +1056,9 @@ export interface NativeClient {
   createSchedule(input: NativeScheduleCreateInput): Promise<NativeScheduleCreateResult>
   editSchedule(scheduleId: string, input: NativeScheduleEditInput): Promise<NativeScheduleEditResult>
   runSchedule(scheduleId: string, options?: NativeReadOptions): Promise<NativeScheduleRunResult>
+  listMcpServers(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeMcpServerView[]>>
+  probeMcpServer(name: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeMcpProbeResult>>
+  restartMcpServer(name: string, options?: NativeReadOptions): Promise<NativeMcpRestartResult>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -5363,6 +5386,20 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       generation: activeState.generation,
       schedule: activeState.remote.schedule as unknown as NativeScheduleRemoteNamespace | undefined,
     }
+    const nativeMcpSource: NativeMcpSource = {
+      mcpManager: activeState.remote.mcpManager,
+      generation: activeState.generation,
+      lifetime: activeState.lifetime.signal,
+      isClosed: () => activeState.closed,
+    }
+    const nativeMcpProbeRead: NativeMcpProbeDeps = {
+      admitRootRead: signal => admitRootRead(activeState, signal),
+      hasProbe: () => typeof nativeMcpSource.mcpManager?.probe === 'function',
+      probe: (name, signal) => nativeMcpSource.mcpManager!.probe!(name, signal),
+      awaitRootRead,
+      rootReadCandidate,
+      finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
+    }
     const client: NativeClient = {
       status,
       subscribeStatus: listener => {
@@ -5427,6 +5464,15 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       runSchedule: (scheduleId, options) => trackClientOperation(
         activeState,
         runRootSchedule(nativeSchedule, scheduleId, options),
+      ),
+      listMcpServers: options => trackClientOperation(activeState, listNativeMcpServers(nativeMcpSource, options)),
+      probeMcpServer: (name, options) => trackClientOperation(
+        activeState,
+        probeNativeMcpServer(name, options, nativeMcpProbeRead),
+      ),
+      restartMcpServer: (name, options) => trackClientOperation(
+        activeState,
+        restartNativeMcpServer(name, options, nativeMcpSource),
       ),
       readAttachment: (sessionId, attachment, options) => trackClientOperation(
         activeState,
