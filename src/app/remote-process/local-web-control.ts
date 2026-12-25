@@ -72,6 +72,9 @@ const EXIT_CODE: Readonly<Record<WebControlErrorCode, number>> = {
   BROWSER_LAUNCH_UNAVAILABLE: 4,
 }
 
+/** Windows waits for PowerShell's Start-Process, but a hung opener must not park the CLI. */
+const WINDOWS_OPENER_WAIT_MS = 10_000
+
 /** One stable failure with its fixed exit class and a local-only reason. */
 class WebControlError extends Error {
   readonly code: WebControlErrorCode
@@ -98,6 +101,8 @@ export interface LocalWebControlDeps {
   readonly spawn?: typeof spawn
   /** How long an accepted POSIX opener may run before `browser=requested` is reported. */
   readonly openerWaitMs?: number
+  /** How long a Windows opener may run before the launch is reported unavailable. */
+  readonly windowsOpenerWaitMs?: number
   readonly signal?: AbortSignal
 }
 
@@ -360,8 +365,16 @@ async function launchBrowser(url: string, deps: LocalWebControlDeps): Promise<vo
     spawnTimer = setTimeout(() => { finish('the local browser opener did not accept the request') }, 2_000)
     child.once('spawn', () => {
       if (spawnTimer !== undefined) clearTimeout(spawnTimer)
-      // Windows must keep the CLI alive until PowerShell finishes Start-Process.
-      if (!detached) return
+      if (!detached) {
+        // Windows must keep the CLI alive until PowerShell finishes Start-Process,
+        // but a hung PowerShell must not hold the CLI forever.
+        exitTimer = setTimeout(() => {
+          finish('the local browser opener did not finish')
+          try { child.unref() } catch { /* already released */ }
+          try { child.kill() } catch { /* the CLI must still be released */ }
+        }, deps.windowsOpenerWaitMs ?? WINDOWS_OPENER_WAIT_MS)
+        return
+      }
       try { child.unref() } catch { /* already released */ }
       exitTimer = setTimeout(() => { finish() }, deps.openerWaitMs ?? 250)
     })

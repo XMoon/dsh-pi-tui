@@ -10,6 +10,9 @@ const mocked = vi.hoisted(() => ({
   applicationInput: undefined as Record<string, unknown> | undefined,
   uiInput: undefined as Record<string, unknown> | undefined,
   loaderPending: false,
+  awaitTransportReady: undefined as
+    | ((options: { readonly signal?: AbortSignal } | undefined) => Promise<unknown>)
+    | undefined,
 }))
 
 vi.mock('../../../src/app/remote-process/local-transport.ts', () => ({
@@ -20,7 +23,8 @@ vi.mock('../../../src/app/remote-process/local-transport.ts', () => ({
       dispose: async () => { mocked.calls.push('installedTransport.dispose') },
     }
   },
-  awaitLocalTransportReady: async () => {
+  awaitLocalTransportReady: async (_installed: unknown, options?: { readonly signal?: AbortSignal }) => {
+    if (mocked.awaitTransportReady !== undefined) return await mocked.awaitTransportReady(options)
     mocked.calls.push('transport.ready')
     return {
       authenticatedFetch: async () => { throw new Error('unused') },
@@ -98,6 +102,7 @@ afterEach(() => {
   mocked.applicationInput = undefined
   mocked.uiInput = undefined
   mocked.loaderPending = false
+  mocked.awaitTransportReady = undefined
   vi.restoreAllMocks()
 })
 
@@ -286,7 +291,7 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
           mocked.calls.push('loader.plugin')
           return Object.assign(new Promise<void>((_resolve, reject) => {
             mocked.loaderPending = true
-            startupAbort.signal.addEventListener('abort', () => reject(new Error('aborted by shutdown')), { once: true })
+            startupAbort.signal.addEventListener('abort', () => reject(startupAbort.signal.reason), { once: true })
           }), { dispose: async () => {} })
         }
         throw new Error('runner must not mount')
@@ -327,6 +332,119 @@ test('startup cancellation via stdin EOF or a process signal exits cleanly and r
       assert.equal(process.listeners(source).length, before.size, `${source}: listener removed`)
     }
   }
+})
+
+test('a real startup failure after host abort is rejected instead of exiting cleanly', async () => {
+  const stdin = new FakeStdin()
+  const startupAbort = new AbortController()
+  let waiting!: () => void
+  const readyWaiting = new Promise<void>(resolve => { waiting = resolve })
+  mocked.awaitTransportReady = async options => {
+    waiting()
+    await new Promise<void>(resolve => {
+      options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+    })
+    throw new Error('the official Client domain readiness failed')
+  }
+  const loader = { builtins: {}, create: async () => {} }
+  const Loader = class Loader {}
+  const context = {
+    plugin: (plugin: unknown) => {
+      if (plugin === Loader) {
+        return Object.assign(Promise.resolve(), {
+          dispose: async () => { mocked.calls.push('loaderFiber.dispose') },
+        })
+      }
+      throw new Error('runner must not mount')
+    },
+    get: (name: string) => {
+      if (name === 'loader') return loader
+      if (name === 'typert') return { contexts: { getClient: () => ({}) } }
+      return undefined
+    },
+    provide: () => {},
+    fiber: { dispose: async () => {} },
+  } as unknown as Context
+  const options = {
+    payload: payload(),
+    host: { identity: { schema: 2, origin: 'http://127.0.0.1:41001' } },
+    scope: {},
+    context,
+    diag,
+    startupAbort,
+    profileDir: '/profile',
+    Loader,
+    stdin,
+    stdout: { isTTY: true },
+    stderr: { write: () => {} },
+    loadBootstrapModule: async () => { throw new Error('bootstrap must not load after the abort') },
+  }
+  const { runCompanionSubagentSession } = await import('../../../src/app/remote-process/companion-subagent-entry.ts')
+  const pending = runCompanionSubagentSession(options as never)
+  await readyWaiting
+  stdin.emit('end')
+  await assert.rejects(pending, /the official Client domain readiness failed/u)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
+test('a settled nonzero companion exit is not overridden by a concurrent host abort', async () => {
+  const stdin = new FakeStdin()
+  const startupAbort = new AbortController()
+  let appExit: ((code: number) => void) | undefined
+  const loader = { builtins: {}, create: async () => {} }
+  const Loader = class Loader {}
+  const context = {
+    plugin: (plugin: unknown) => {
+      if (plugin === Loader) {
+        return Object.assign(Promise.resolve(), {
+          dispose: async () => { mocked.calls.push('loaderFiber.dispose') },
+        })
+      }
+      ;(plugin as (ctx: unknown) => void)({})
+      return Object.assign(Promise.resolve(), {
+        dispose: async () => { mocked.calls.push('runnerFiber.dispose') },
+      })
+    },
+    get: (name: string) => {
+      if (name === 'loader') return loader
+      if (name === 'typert') return { contexts: { getClient: () => ({}) } }
+      return undefined
+    },
+    provide: (name: string, value: unknown) => {
+      if (name === 'appExit') appExit = value as (code: number) => void
+    },
+    fiber: { dispose: async () => {} },
+  } as unknown as Context
+  const options = {
+    payload: payload(),
+    host: { identity: { schema: 2, origin: 'http://127.0.0.1:41001' } },
+    scope: {},
+    context,
+    diag,
+    startupAbort,
+    profileDir: '/profile',
+    Loader,
+    stdin,
+    stdout: { isTTY: true },
+    stderr: { write: () => {} },
+    loadBootstrapModule: async () => ({
+      applyRunnerWithRuntime: (
+        _ctx: unknown,
+        _config: unknown,
+        _override: unknown,
+        settlement: { surfaceReady(): void },
+      ) => {
+        settlement.surfaceReady()
+        appExit?.(1)
+        stdin.emit('end')
+      },
+    }),
+  }
+  const { runCompanionSubagentSession } = await import('../../../src/app/remote-process/companion-subagent-entry.ts')
+  assert.equal(await runCompanionSubagentSession(options as never), 1)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
 })
 
 test('a surfaceFailed startup error rejects after releasing the owned subagent resources', async () => {

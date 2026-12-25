@@ -511,7 +511,7 @@ function parseRecord(value: unknown, scope: RecordScope): LocalInstanceRecord {
       buildId: shared.buildId,
     }
   }
-  throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: registry.schema must be 1 or 2')
+  throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'local discovery: registry.schema must be 1, 2 or 3')
 }
 
 /** Reject a schema that cannot belong to the running local platform. A Linux

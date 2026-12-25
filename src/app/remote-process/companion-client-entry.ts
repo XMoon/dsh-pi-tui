@@ -28,6 +28,7 @@ import type { CompanionLaunchPayloadV1 } from '../companion/launch-payload.ts'
 import {
   combinePrimaryAndCleanup,
   disposeStepsWithinDeadline,
+  isCompanionAbortCascade,
 } from '../companion/teardown-deadline.ts'
 import type { RemoteApplicationOverride, RunnerStartupSettlement } from '../application-runtime.ts'
 import type { RemoteCompanionPanelCapability } from '../application-runtime.ts'
@@ -209,7 +210,9 @@ export async function runCompanionClientSession(options: RunCompanionClientSessi
     }
     if (fatalError !== undefined) throw fatalError
   } catch (error) {
-    if (hostAbort.signal.aborted && fatalError === undefined) {
+    if (hostAbort.signal.aborted
+      && fatalError === undefined
+      && isCompanionAbortCascade(error, [hostAbort.signal, startupAbort.signal])) {
       exitCode = 0
     } else {
       primaryError = fatalError ?? error

@@ -657,6 +657,107 @@ test('TTY EOF, SIGTERM and SIGHUP abort the host and run the reverse teardown on
   }
 })
 
+test('an aborted transport startup remains a clean cancellation for its own abort reason', async (t) => {
+  const f = fixture(t)
+  for (const shape of ['reason', 'wrapped-cause'] as const) {
+    const calls: string[] = []
+    const stdin = new FakeStdin()
+    let waiting!: () => void
+    const transportWaiting = new Promise<void>(resolve => { waiting = resolve })
+    mocked.startTransport = async (_context, options) => {
+      calls.push('transport.start')
+      waiting()
+      await new Promise<void>(resolve => {
+        options.signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      if (shape === 'reason') throw options.signal?.reason
+      throw new Error('remote client runtime: aborted before initial readiness', { cause: options.signal?.reason })
+    }
+    const options = baseSessionOptions(f, {
+      kind: 'terminal',
+      sessionId: 'session-1',
+      terminalId: 'terminal-1',
+    }, calls, stdin, async () => {
+      throw new Error('bootstrap must not load after the abort')
+    })
+    const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+    const pending = runCompanionClientSession(options)
+    await transportWaiting
+    stdin.emit('end')
+    assert.equal(await pending, 0, `${shape}: the signal's own abort cascade is a clean cancellation`)
+    assert.equal(stdin.paused, 1)
+    assert.equal(stdin.listenerCount(), 0)
+  }
+})
+
+test('a real transport startup failure after host abort is rejected instead of exiting 0', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let waiting!: () => void
+  const transportWaiting = new Promise<void>(resolve => { waiting = resolve })
+  mocked.startTransport = async (_context, options) => {
+    calls.push('transport.start')
+    waiting()
+    await new Promise<void>(resolve => {
+      options.signal?.addEventListener('abort', () => resolve(), { once: true })
+    })
+    throw new Error('companion terminal remote module is corrupt')
+  }
+  const options = baseSessionOptions(f, {
+    kind: 'terminal',
+    sessionId: 'session-1',
+    terminalId: 'terminal-1',
+  }, calls, stdin, async () => {
+    throw new Error('bootstrap must not load after the abort')
+  })
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  const pending = runCompanionClientSession(options)
+  await transportWaiting
+  stdin.emit('end')
+  await assert.rejects(pending, /companion terminal remote module is corrupt/u)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
+test('a runner failure after host abort is not reclassified as a clean cancellation', async (t) => {
+  const f = fixture(t)
+  const calls: string[] = []
+  const stdin = new FakeStdin()
+  let started!: () => void
+  const hostStarted = new Promise<void>(resolve => { started = resolve })
+  mocked.startTransport = async () => {
+    calls.push('transport.start')
+    return fakeTransport(calls)
+  }
+  const options = baseSessionOptions(f, {
+    kind: 'terminal',
+    sessionId: 'session-1',
+    terminalId: 'terminal-1',
+  }, calls, stdin, async () => {
+    calls.push('bootstrap.load')
+    return {
+      runCompanionTerminalHost: async (hostOptions: { readonly signal?: AbortSignal }) => {
+        calls.push('host.run')
+        started()
+        await new Promise<void>(resolve => {
+          hostOptions.signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+        throw new Error('terminal screen failed to start')
+      },
+      runCompanionJobHost: async () => { throw new Error('job host must not run') },
+    }
+  })
+  const { runCompanionClientSession } = await import('../../../src/app/remote-process/companion-client-entry.ts')
+  const pending = runCompanionClientSession(options)
+  await hostStarted
+  stdin.emit('end')
+  await assert.rejects(pending, /terminal screen failed to start/u)
+  assert.equal(calls.filter(call => call === 'transport.dispose').length, 1)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
 test('a transport fatal aborts the host, returns exit code 1, and tears down in reverse order', async (t) => {
   const f = fixture(t)
   const calls: string[] = []

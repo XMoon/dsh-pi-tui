@@ -34,6 +34,7 @@ import type { CompanionLaunchPayloadV1 } from '../companion/launch-payload.ts'
 import {
   combinePrimaryAndCleanup,
   disposeStepsWithinDeadline,
+  isCompanionAbortCascade,
 } from '../companion/teardown-deadline.ts'
 import {
   hostShellPathLiteralDialectOf,
@@ -278,10 +279,10 @@ export async function runCompanionConversationSession(options: CompanionConversa
       exitCode = 0
     }
     if (fatalError !== undefined) throw fatalError
-    if (hostAbort.signal.aborted) exitCode = 0
   } catch (error) {
     if (fatalError !== undefined) primaryError = fatalError
-    else if (hostAbort.signal.aborted) exitCode = 0
+    else if (hostAbort.signal.aborted
+      && isCompanionAbortCascade(error, [hostAbort.signal, startupAbort.signal])) exitCode = 0
     else primaryError = error
   } finally {
     const steps: Array<() => Promise<void> | void> = []

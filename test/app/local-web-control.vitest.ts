@@ -563,6 +563,35 @@ test('open reports non-zero opener exit, waiting for Windows even beyond the POS
   }
 })
 
+test('a hung Windows opener is bounded and reported as BROWSER_LAUNCH_UNAVAILABLE', async (t) => {
+  const fx = fixture(t)
+  const server = await startServer(t, successState(UUID, 'enabled'))
+  const realUrl = `${server.origin}/?token=opaque`
+  server.setReply({ status: 200, body: JSON.stringify({ schema: 1, instanceId: UUID, url: realUrl }) })
+  const systemRoot = process.env.SystemRoot
+  if (systemRoot === undefined) process.env.SystemRoot = 'D:\\Windows'
+  t.onTestFinished(() => { if (systemRoot === undefined) delete process.env.SystemRoot })
+  let unrefs = 0
+  let kills = 0
+  class FakeChild extends EventEmitter {
+    unref(): void { unrefs += 1 }
+    kill(): boolean { kills += 1; return true }
+  }
+  const fakeSpawn = (() => {
+    const child = new FakeChild()
+    setImmediate(() => { child.emit('spawn') })
+    return child
+  }) as unknown as typeof import('node:child_process').spawn
+  const result = await run(fx, recordOf(fx.scope, server.origin), 'open', {
+    deps: { platform: 'win32', spawn: fakeSpawn, windowsOpenerWaitMs: 25 },
+  })
+  assert.equal(result.code, 4)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /BROWSER_LAUNCH_UNAVAILABLE/u)
+  assert.equal(unrefs, 1, 'the timed-out Windows child must not keep the CLI alive')
+  assert.equal(kills, 1, 'the timed-out PowerShell child is terminated')
+})
+
 // ── unsupported platform ───────────────────────────────────────────────────
 
 test('a genuinely unsupported platform fails closed with exit 3', async (t) => {

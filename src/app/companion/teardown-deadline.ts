@@ -1,13 +1,15 @@
 /**
- * Shared 10-second teardown marker for the companion Client session and its
- * caller-owned Context disposal. A timeout must stay distinguishable from an
- * ordinary cleanup rejection so the entry can force process exit instead of
- * leaving hung fibers and ref'd handles parked indefinitely.
+ * Shared 10-second teardown marker and abort-cascade classification for the
+ * companion Client session and its caller-owned Context disposal. A timeout
+ * must stay distinguishable from an ordinary cleanup rejection so the entry
+ * can force process exit instead of leaving hung fibers and ref'd handles
+ * parked indefinitely.
  *
  * @module @xmoon76/dsh-pi-tui/app/companion/teardown-deadline
  */
 
 import type { Diag } from '../../runtime/process/diagnostics.ts'
+import { isCancellation } from '../../runtime/process/tasks.ts'
 import { mergeCause } from '../remote/dispose-cause.ts'
 
 export const COMPANION_TEARDOWN_DEADLINE_MS = 10_000
@@ -22,6 +24,37 @@ export function isCompanionTeardownTimeout(error: unknown): boolean {
   return typeof error === 'object'
     && error !== null
     && (error as { readonly companionTeardownTimedOut?: unknown }).companionTeardownTimedOut === true
+}
+
+/**
+ * Whether a companion rejection is only the cascade of its own host abort: a
+ * cancellation/AbortError, one of the armed abort reasons itself, or a wrapper
+ * whose cause chain (including AggregateError members) reaches one of those.
+ * An independent failure that happens to land after the abort is never a
+ * cancellation.
+ */
+export function isCompanionAbortCascade(error: unknown, signals: readonly AbortSignal[]): boolean {
+  const reasons = new Set<unknown>()
+  for (const signal of signals) {
+    if (signal.aborted) reasons.add(signal.reason)
+  }
+  const seen = new Set<unknown>()
+  const pending: unknown[] = [error]
+  while (pending.length > 0 && seen.size < 32) {
+    const current = pending.pop()
+    if (current === undefined || seen.has(current)) continue
+    seen.add(current)
+    if (reasons.has(current) || isCancellation(current)) return true
+    if (typeof current !== 'object' || current === null) continue
+    try {
+      const record = current as { readonly cause?: unknown; readonly errors?: unknown }
+      if (record.cause !== undefined) pending.push(record.cause)
+      if (Array.isArray(record.errors)) pending.push(...record.errors)
+    } catch {
+      // A hostile thrown value cannot defeat cancellation classification.
+    }
+  }
+  return false
 }
 
 export async function disposeStepsWithinDeadline(

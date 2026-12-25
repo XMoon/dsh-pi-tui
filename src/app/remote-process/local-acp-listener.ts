@@ -1062,7 +1062,7 @@ function buildAgentApp(
       { sessionId },
     )
     /**
-     * The three View-borrowing methods keep the ACP request-shape contract: a
+     * Session-scoped methods keep the ACP request-shape contract: a
      * Session id is opaque and non-empty, so an empty id is malformed
      * parameters (`-32602`) before any routing or Host lookup — never the
      * standard not-active Session, which names a real requested id.
@@ -1475,6 +1475,7 @@ function buildAgentApp(
       let view: ConnectionViewState | undefined
       try {
         requireInitialized()
+        requireSessionId(params.sessionId)
         view = routeOwnedView(slots, views, params.sessionId)
         // Unknown, inactive or foreign Session: the standard idempotent `{}`
         // without any Host operation.
