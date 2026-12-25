@@ -314,6 +314,7 @@ interface RevealPane {
 const CTRL_C = '\u0003'
 const ESCAPE = '\u001b'
 const ENTER = '\r'
+const LEFT = '\u001b[D'
 const ALT_SHIFT_S = '\u001b[115;4u'
 
 async function mountSearchPane(
@@ -680,6 +681,35 @@ test('a second search chord or a query focus returns the ring to the query, and 
   await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-close'), 'Tab reached Close')
   h.key(ENTER)
   await h.painted(() => !h.cardPainted(), 'Enter on Close closed the card')
+})
+
+test('typing after Tab moves the hardware focus back to the query field', async (t) => {
+  const h = await mountSearchPane(t)
+  h.key(ALT_SHIFT_S)
+  await h.painted(() => h.cardPainted(), 'the card painted')
+  h.key('\t')
+  await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-prev'),
+    'Tab moved the hardware focus to Prev')
+  const focusBefore = h.focusOps().length
+  h.key('x')
+  await h.painted(() => h.queryField()?.text === 'x' && h.focusOps().length > focusBefore
+    && String(h.focusOps().at(-1) ?? '').endsWith('-query'),
+  'typing after Tab sent the focus op back to the query field')
+})
+
+test('a cursor-only edit after Tab moves the hardware focus back to the query field', async (t) => {
+  const h = await mountSearchPane(t)
+  h.key(ALT_SHIFT_S)
+  await h.painted(() => h.cardPainted(), 'the card painted')
+  h.key('\t')
+  await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-prev'),
+    'Tab moved the hardware focus to Prev')
+  const focusBefore = h.focusOps().length
+  h.key(LEFT)
+  await h.painted(() => h.focusOps().length > focusBefore
+    && String(h.focusOps().at(-1) ?? '').endsWith('-query'),
+  'Left at the query boundary sent the focus op back to the query field')
+  assert.equal(h.queryField()?.text, '', 'the cursor-only edit changed no query text')
 })
 
 test('the Tasks footer action is NOT advertised while the Search card owns the Dock', async (t) => {

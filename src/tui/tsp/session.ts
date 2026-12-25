@@ -6589,7 +6589,11 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
           // query takes the hardware caret; a button focus is the client's to
           // grant or decline, and the ring position is tracked either way.
           const id = transcriptSearch?.controlFocusId(control)
-          if (id !== undefined) surface.focus(id)
+          if (id !== undefined) {
+            lastAppliedFocusId = id
+            composer.setFocused(false)
+            surface.focus(id)
+          }
         },
         requestReveal: () => revealCurrentSearchTarget(),
         // T3-B1: the ONE point a search disclosure grant is ever granted. The

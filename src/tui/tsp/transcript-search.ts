@@ -551,7 +551,8 @@ export function createTspTranscriptSearch(
     // must not bump queryRevision or re-run the Folder search.
     owner.focusControl = 'query'
     if (textChanged) schedule(owner)
-    else if (cursorChanged || controlChanged) change(owner)
+    else if (cursorChanged) change(owner)
+    else if (controlChanged) ports.setFocus()
     return true
   }
 

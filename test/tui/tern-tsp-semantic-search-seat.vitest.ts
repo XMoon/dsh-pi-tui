@@ -534,6 +534,29 @@ test('focus-query resets the ring to the query, and typing after Tab takes the r
     'typing after Tab puts the ring back on the query field')
 })
 
+test('a cursor-only edit from a button focus hands the ring back through setFocus', () => {
+  const { binding } = scriptedBinding([match(1, { kind: 'message' })])
+  const seen: (string | undefined)[] = []
+  const { ports: seatPorts, renders } = ports({ setFocus: (control) => { seen.push(control) } })
+  const seat = createTspTranscriptSearch(seatPorts, binding, () => true)
+  const index = (): void => {
+    const state = seat.renderState()
+    assert.ok(state !== undefined)
+    seat.indexFrame(transcriptSearchView({ state, onIntent: () => {} }))
+  }
+  seat.open()
+  index()
+  seat.handleKey(key('tab'))
+  index()
+  assert.equal(seat.desiredFocusId(), seat.controlFocusId('prev'))
+  seen.length = 0
+  const rendersBefore = renders()
+  seat.handleKey(key('left'))
+  assert.deepEqual(seen, [undefined], 'the pure ring return asks the mount to re-focus the query')
+  assert.equal(renders(), rendersBefore, 'an unchanged query text and boundary cursor need no repaint')
+  assert.equal(seat.desiredFocusId(), seat.controlFocusId('query'))
+})
+
 test('Enter on the focused Prev or Close control triggers that control, not Next', () => {
   const { binding } = scriptedBinding([
     match(1, { kind: 'message' }),
