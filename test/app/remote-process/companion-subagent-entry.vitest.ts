@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { afterEach, test, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CompanionLaunchPayloadV1 } from '../../../src/app/companion/launch-payload.ts'
+import type { ClientHostTarget } from '../../../src/app/remote-process/client-bootstrap.ts'
 
 const mocked = vi.hoisted(() => ({
   calls: [] as string[],
@@ -37,8 +38,8 @@ vi.mock('../../../src/app/remote-process/local-transport.ts', () => ({
 }))
 
 vi.mock('../../../src/app/remote-process/client-bootstrap.ts', () => ({
-  hostShellPathLiteralDialectOf: (host: { schema: number }) => {
-    mocked.calls.push(`host.dialect:${String(host.schema)}`)
+  hostShellPathLiteralDialectOf: (host: ClientHostTarget) => {
+    mocked.calls.push(`host.dialect:${String(host.kind === 'local' ? host.record.schema : host.identity.hostPlatform)}`)
     return 'bash'
   },
   mountSurfaceClientDomainPrerequisites: async () => {
