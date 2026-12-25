@@ -48,7 +48,16 @@ import {
   type StartupErrorConstructor,
 } from './local-host-port.ts'
 import { isConcreteBindHost, parseLocalBindOrigin, resolveAdvertisedBaseUrl } from '../../runtime/remote/network-policy.ts'
-import { PI_TUI_HOST_NETWORK_FACTS, type PiTuiHostNetworkFacts } from '../../runtime/remote/pi-tui-remote-access-contract.ts'
+import {
+  PI_TUI_HOST_NETWORK_FACTS,
+  PI_TUI_REMOTE_ACCESS_NAMESPACE,
+  type PiTuiHostNetworkFacts,
+  type PiTuiRemoteAccessStatus,
+} from '../../runtime/remote/pi-tui-remote-access-contract.ts'
+import {
+  LOCAL_REMOTE_CONTROL_ROUTE,
+  createLocalRemoteControlHandler,
+} from './local-remote-control-route.ts'
 import {
   LOCAL_REMOTE_HOST_ROUTE,
   createLocalRemoteHostHandler,
@@ -2193,12 +2202,19 @@ interface HostWebAccessService {
   getAuthenticatedUrl(): Promise<{ readonly url: string }>
 }
 
+/** The narrow existing remote access authority the headless remote CLI adapter borrows. */
+interface HostRemoteAccessService {
+  getStatusForOwnerRoute(): Promise<PiTuiRemoteAccessStatus>
+  getLoginUrlForOwnerRoute(): Promise<{ readonly url: string }>
+}
+
 export interface PublishedLocalHost {
   readonly identity: LocalInstanceRecord
   /** Release ALL entry-owned exact routes (identity echo, the read-only
    *  workspace-object observation, the read-only ACP status observation, the
-   *  headless ACP CLI adapter and the headless Web CLI adapter) before the
-   *  official shutdown runs. */
+   *  headless ACP CLI adapter, the headless Web CLI adapter, the headless
+   *  remote CLI adapter and the remote-host identity route) before the official
+   *  shutdown runs. */
   unregisterRoutes(): Promise<void>
 }
 
@@ -2231,6 +2247,12 @@ export async function publishLocalHost(
   const webAccess = context.get(PI_TUI_WEB_ACCESS_NAMESPACE) as unknown as HostWebAccessService | undefined
   if (webAccess === undefined) {
     throw new Error('local host entry: the private piTuiWebAccess Host service is not live')
+  }
+  // The SAME remote-access authority the TUI Remote access settings page and
+  // the remote Client contract use; `/web` OFF still composes it.
+  const remoteAccess = context.get(PI_TUI_REMOTE_ACCESS_NAMESPACE) as unknown as HostRemoteAccessService | undefined
+  if (remoteAccess === undefined) {
+    throw new Error('local host entry: the private piTuiRemoteAccess Host service is not live')
   }
   const rawOrigin = webServer.getOrigin()
   const parsedOrigin = parseLocalBindOrigin(rawOrigin)
@@ -2282,6 +2304,7 @@ export async function publishLocalHost(
   let unregisterAcpControl: (() => Promise<void>) | undefined
   let unregisterWebControl: (() => Promise<void>) | undefined
   let unregisterRemoteHost: (() => Promise<void>) | undefined
+  let unregisterRemoteControl: (() => Promise<void>) | undefined
   try {
     unregisterIdentity = connection.fetch.register({
       path: '/api/pi-tui.local-host',
@@ -2339,6 +2362,15 @@ export async function publishLocalHost(
       requestBody: 'buffered',
       fetch: createLocalRemoteHostHandler(remoteHostIdentity),
     })
+    // The headless remote CLI adapter joins the SAME official Owner-only
+    // admission and the SAME publication lifetime. It borrows the existing
+    // remote-access service and never holds status, tokens or a network state.
+    unregisterRemoteControl = connection.fetch.register({
+      path: LOCAL_REMOTE_CONTROL_ROUTE,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: createLocalRemoteControlHandler(instanceId, remoteAccess),
+    })
     // The READY commit re-proves BOTH authorities immediately before the
     // registry becomes discoverable: the kernel process identity is still the
     // one this Host captured, and the singleton seat is still held. A replaced
@@ -2359,6 +2391,11 @@ export async function publishLocalHost(
       await waitForQualificationBarrier(barrier)
     }
   } catch (error) {
+    try {
+      await unregisterRemoteControl?.()
+    } catch {
+      // The registry was never committed; cleanup continues below.
+    }
     try {
       await unregisterRemoteHost?.()
     } catch {
@@ -2395,6 +2432,7 @@ export async function publishLocalHost(
   return {
     identity,
     async unregisterRoutes(): Promise<void> {
+      await unregisterRemoteControl?.()
       await unregisterRemoteHost?.()
       await unregisterWebControl?.()
       await unregisterAcpControl?.()

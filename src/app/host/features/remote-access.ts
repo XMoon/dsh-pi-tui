@@ -54,6 +54,20 @@ export class PiTuiRemoteAccessHostService extends TypertRemoteService {
   /** The live runtime network/reachability status (no token, no URL query). */
   async getStatus(): Promise<PiTuiRemoteAccessStatus> {
     this.assertOwner()
+    return this.readStatus()
+  }
+
+  /**
+   * The owner-only exact Fetch route's view of the live status. The official
+   * Connection route admission already restricted the route to an Owner peer,
+   * and exact Fetch handlers have no Typert Remote invocation on this Context;
+   * this entry point is not a registered Remote endpoint.
+   */
+  async getStatusForOwnerRoute(): Promise<PiTuiRemoteAccessStatus> {
+    return this.readStatus()
+  }
+
+  private readStatus(): PiTuiRemoteAccessStatus {
     const webServer = this.webServer()
     const facts = this.networkFacts()
     const bindHost = webServer.host
@@ -78,6 +92,15 @@ export class PiTuiRemoteAccessHostService extends TypertRemoteService {
    */
   async getLoginUrl(request: PiTuiRemoteAccessLoginUrlRequest | undefined): Promise<PiTuiRemoteAccessLoginUrl> {
     this.assertOwner()
+    return this.readLoginUrl(request)
+  }
+
+  /** The owner-only exact Fetch route's login link for the frozen advertised base. */
+  async getLoginUrlForOwnerRoute(): Promise<PiTuiRemoteAccessLoginUrl> {
+    return this.readLoginUrl(undefined)
+  }
+
+  private readLoginUrl(request: PiTuiRemoteAccessLoginUrlRequest | undefined): PiTuiRemoteAccessLoginUrl {
     const parsed = parsePiTuiRemoteAccessLoginUrlRequest(request)
     const webServer = this.webServer()
     const facts = this.networkFacts()

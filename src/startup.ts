@@ -461,6 +461,22 @@ export interface TuiRemoteLogoutStartup {
   markCoordinatorMounted?(): void
 }
 
+/** The headless remote Host CLI verbs (PR-3B). */
+export type RemoteControlVerb = 'status' | 'link'
+
+/** One immutable headless remote control intent parsed by the nested CLI grammar. */
+export interface RemoteControlIntent {
+  readonly verb: RemoteControlVerb
+}
+
+/** The headless remote Host CLI arm: no TUI, no Client, no Host start. */
+export interface TuiRemoteControlStartup {
+  readonly kind: 'remote-control'
+  readonly control: RemoteControlIntent
+  /** Same one-shot cold-ready handshake as the client arm. */
+  markCoordinatorMounted?(): void
+}
+
 /** What the daemon-launcher row reads from {@link TUI_DAEMON_STARTUP_SERVICE}. */
 export type TuiDaemonStartupValues =
   | TuiDaemonClientStartup
@@ -470,6 +486,7 @@ export type TuiDaemonStartupValues =
   | TuiAcpStdioStartup
   | TuiRemoteClientStartup
   | TuiRemoteLogoutStartup
+  | TuiRemoteControlStartup
 
 /** A fail-closed startup decision error: a stable code plus an actionable line.
  *  It is delivered on stderr and exits nonzero before any startup side effect. */
@@ -562,6 +579,24 @@ function rejectSessionFlags(program: Command, command: Command, family: 'daemon'
   const options = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
   if (options.continue === true || options.session !== undefined || options.preset !== undefined || options.relogin === true) {
     command.error(`error: --session, --continue, --preset and --relogin are only valid for a normal TUI or remote launch, not with ${family} commands`)
+  }
+}
+
+/** Reject the Session launch flags on a headless remote management verb. */
+function rejectRemoteManagementFlags(program: Command, remote: Command, command: Command, verb: string): void {
+  const rootOptions = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+  const parentOptions = remote.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
+  const ownOptions = command.optsWithGlobals<{
+    session?: string | boolean
+    continue?: boolean
+    preset?: string
+    relogin?: boolean
+  }>()
+  if (rootOptions.continue === true || parentOptions.continue === true || ownOptions.continue === true
+    || rootOptions.session !== undefined || parentOptions.session !== undefined || ownOptions.session !== undefined
+    || rootOptions.preset !== undefined || parentOptions.preset !== undefined || ownOptions.preset !== undefined
+    || rootOptions.relogin === true || parentOptions.relogin === true || ownOptions.relogin === true) {
+    command.error(`error: --session, --continue, --preset and --relogin are not valid with remote ${verb}`)
   }
 }
 
@@ -792,7 +827,9 @@ Examples:
   )
   const remoteUsage = 'Usage: dsh --profile pi-tui remote <host-url> [--relogin] [--session [id-or-query]] [--preset <id>]\n'
     + '       dsh --profile pi-tui remote logout <host-url>\n'
-    + 'Subcommands: logout'
+    + '       dsh --profile pi-tui remote status\n'
+    + '       dsh --profile pi-tui remote link\n'
+    + 'Subcommands: logout, status, link'
   remote.action((hostUrl?: string) => {
     const options = remote.optsWithGlobals<{
       session?: string | boolean
@@ -842,21 +879,7 @@ Examples:
       .argument('<host-url>', 'remote Host base URL whose cached credential should be removed'),
   )
   remoteLogout.action((hostUrl: string, _options: unknown, command: Command) => {
-    const rootOptions = program.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
-    const parentOptions = remote.opts<{ session?: string | boolean; continue?: boolean; preset?: string; relogin?: boolean }>()
-    const ownOptions = command.optsWithGlobals<{
-      session?: string | boolean
-      continue?: boolean
-      preset?: string
-      relogin?: boolean
-    }>()
-    if (rootOptions.continue === true || parentOptions.continue === true || ownOptions.continue === true
-      || rootOptions.session !== undefined || parentOptions.session !== undefined || ownOptions.session !== undefined
-      || rootOptions.preset !== undefined || parentOptions.preset !== undefined || ownOptions.preset !== undefined
-      || rootOptions.relogin === true || parentOptions.relogin === true || ownOptions.relogin === true) {
-      remoteLogout.error('error: --session, --continue, --preset and --relogin are not valid with remote logout')
-      return
-    }
+    rejectRemoteManagementFlags(program, remote, command, 'logout')
     const baseUrl = canonicalRemoteHostUrl(hostUrl)
     if (baseUrl === undefined) {
       remoteLogout.error('error: <host-url> must be an http(s) URL without query, fragment or credentials; never pass a login token on the command line')
@@ -868,11 +891,28 @@ Examples:
     }
     publishDaemonService(ctx, { kind: 'remote-logout', baseUrl })
   })
+  // The headless remote Host CLI: one short-lived management call against the
+  // already-running Host. Like the other headless verbs it skips the
+  // interactive TTY prerequisite, never starts a Host and reports fixed exit
+  // classes for a missing/dead/unverifiable Host.
+  const addRemoteControlVerb = (name: RemoteControlVerb, description: string): Command => {
+    const command = withUsageExitCode(remote.command(name).description(description))
+    command.action((_options: unknown, command: Command) => {
+      rejectRemoteManagementFlags(program, remote, command, name)
+      if (isHostOnlyRole()) command.error('error: remote commands are not available in a Host-only process')
+      publishDaemonService(ctx, { kind: 'remote-control', control: { verb: name } })
+    })
+    return command
+  }
+  addRemoteControlVerb('status', 'show the running Host\'s remote access diagnostics (no token)')
+  addRemoteControlVerb('link', 'print the authenticated remote login URL of the running Host')
   remote.addHelpText('after', `
 Examples:
   dsh --profile pi-tui remote http://192.168.1.20:3081
   dsh --profile pi-tui remote https://proxy.example/ui/ --session mysql
   dsh --profile pi-tui remote logout http://192.168.1.20:3081
+  dsh --profile pi-tui remote status
+  dsh --profile pi-tui remote link
 `)
 
   program.addHelpText('after', `
@@ -889,6 +929,8 @@ Examples:
   dsh --profile pi-tui acp stdio             bridge an external ACP v1 client to the local Host
   dsh --profile pi-tui acp status            inspect the Host's local ACP listener
   dsh --profile pi-tui remote <host-url>     connect to another machine's Host
+  dsh --profile pi-tui remote status         inspect the running Host's remote access
+  dsh --profile pi-tui remote link           print the authenticated remote login URL
 `)
   return program
 }
@@ -1022,6 +1064,16 @@ function remoteLogoutNotMountedMessage(profile: string): string {
   ].join('\n')
 }
 
+/** The actionable error for a committed headless remote CLI verb whose
+ *  launcher row never mounted. */
+function remoteControlNotMountedMessage(profile: string, verb: RemoteControlVerb): string {
+  return [
+    `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} was invoked for a remote ${verb} CLI command, but the daemon launcher row did not mount.`,
+    'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
+    `This installation cannot run remote ${verb}; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)} remote ${verb}`,
+  ].join('\n')
+}
+
 /**
  * Publish the daemon startup service. The daemon-launcher row injects it,
  * spawns exactly ONE foreground Client OS process and waits for its real exit.
@@ -1060,7 +1112,9 @@ function publishDaemonService(ctx: Context, values: TuiDaemonStartupValues): voi
                 ? remoteClientNotMountedMessage(runningProfileName(ctx))
                 : values.kind === 'remote-logout'
                   ? remoteLogoutNotMountedMessage(runningProfileName(ctx))
-                  : coordinatorNotMountedMessage(runningProfileName(ctx))
+                  : values.kind === 'remote-control'
+                    ? remoteControlNotMountedMessage(runningProfileName(ctx), values.control.verb)
+                    : coordinatorNotMountedMessage(runningProfileName(ctx))
       process.stderr.write(`\n${message}\n\n`)
       ctx.get('appExit')?.(1)
     })

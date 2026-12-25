@@ -34,6 +34,13 @@ This document owns the Profile-scoped Host process manager, Host startup environ
 - Uses the same Host readiness/liveness authority as `daemon status`.
 - **Fail-closed exit code**: A missing, dead, or unverifiable Host exits with status **`3`**.
 
+### Headless Remote CLI
+
+- `dsh-pi-tui remote status` and `remote link` query the running Host headlessly: they skip the interactive TTY prerequisite and never start a Host, Client, TUI or Session.
+- `remote status` reports the live reachability, listen origin and bound address/port, `publicUrl`, `trustedHosts`, `advertisedBaseUrl`, webserver override state, plaintext non-loopback HTTP warning, `publicUrl` trust warning, LAN auto-port advisory and the restart reminder. It never contains a token or URL query.
+- `remote link` prints only the official authenticated login URL for the frozen `advertisedBaseUrl`. It works with `/web` OFF; `web url` and `web open` still require `/web` ON.
+- A missing, dead or unverifiable Host exits **`3`**. Parent/root `--session`, `--continue`, `--preset` and `--relogin` flags are rejected with exit **`2`**.
+
 ### Headless ACP CLI
 
 - `dsh-pi-tui acp ...` runs on the same headless launcher path and never resolves a Client UI artifact or opens a TUI.

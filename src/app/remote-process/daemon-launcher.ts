@@ -34,6 +34,7 @@ import type {
   TuiDaemonControlStartup,
   TuiDaemonStartupValues,
   TuiRemoteClientStartup,
+  TuiRemoteControlStartup,
   TuiRemoteLogoutStartup,
   TuiWebControlStartup,
 } from '../../startup.ts'
@@ -886,6 +887,10 @@ export function apply(ctx: Context): void {
     applyRemoteLogout(ctx, startup, profileContext, appExit)
     return
   }
+  if (startup.kind === 'remote-control') {
+    applyRemoteControl(ctx, startup, profileContext, appExit)
+    return
+  }
 
   const packageRoot = resolveProfilePackageRoot(profileContext.dir)
   const entry = resolveClientEntry(packageRoot)
@@ -1058,7 +1063,7 @@ function businessManagementProfile(profileContext: ProfileContextLike): {
  *  only on the real cold-ready commit, and dispose through the row fiber. */
 function mountManagementRunner(
   ctx: Context,
-  startup: TuiDaemonControlStartup | TuiWebControlStartup | TuiAcpControlStartup | TuiRemoteLogoutStartup,
+  startup: TuiDaemonControlStartup | TuiWebControlStartup | TuiAcpControlStartup | TuiRemoteLogoutStartup | TuiRemoteControlStartup,
   runner: DaemonControlRunner,
   controller: AbortController,
 ): void {
@@ -1071,7 +1076,9 @@ function mountManagementRunner(
       ? 'pi-tui-acp-control'
       : startup.kind === 'remote-logout'
         ? 'pi-tui-remote-logout'
-        : 'pi-tui-daemon-control'
+        : startup.kind === 'remote-control'
+          ? 'pi-tui-remote-control'
+          : 'pi-tui-daemon-control'
   if (ready === undefined) {
     runner.start()
   } else {
@@ -1374,6 +1381,32 @@ function applyWebControl(
       code: 4,
       stdout: '',
       stderr: 'dsh-pi-tui web: WEB_CLI_UNAVAILABLE: an unexpected local web CLI failure occurred\n',
+    },
+  })
+  mountManagementRunner(ctx, startup, runner, controller)
+}
+
+/** Assemble ONE headless remote CLI operation for this official Profile. It
+ *  never resolves a Client artifact, never spawns a Client or Host and never
+ *  opens the TUI. */
+function applyRemoteControl(
+  ctx: Context,
+  startup: TuiRemoteControlStartup,
+  profileContext: ProfileContextLike,
+  appExit: (code: number) => void,
+): void {
+  const profile = businessManagementProfile(profileContext)
+  const controller = new AbortController()
+  const runner = new DaemonControlRunner({
+    run: async () => {
+      const { runLocalRemoteControl } = await import('./local-remote-control.ts')
+      return await runLocalRemoteControl(startup.control, profile, { signal: controller.signal })
+    },
+    appExit,
+    fallback: {
+      code: 4,
+      stdout: '',
+      stderr: 'dsh-pi-tui remote: REMOTE_CLI_UNAVAILABLE: an unexpected local remote CLI failure occurred\n',
     },
   })
   mountManagementRunner(ctx, startup, runner, controller)
