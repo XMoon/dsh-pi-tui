@@ -161,9 +161,12 @@ export function createWeztermPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAda
       throwIfPaneAborted(signal)
       const result = await run(resolved.bin, ['cli', '--no-auto-start', 'list', '--format', 'json'], signal)
       throwIfPaneAborted(signal)
-      if (result.exitCode !== 0 || result.timedOut || result.notFound) return false
+      if (result.exitCode !== 0 || result.timedOut || result.notFound) throwCommandFailure(result, 'list')
       const items = parsedPaneList(result.stdout)
-      return items !== undefined && containsPaneId(items, handle.paneId)
+      if (items === undefined) {
+        throw new PaneHostError('wezterm', 'invalid-output', 'wezterm list returned invalid JSON')
+      }
+      return containsPaneId(items, handle.paneId)
     },
 
     async focus(handle: PaneHandle, signal?: AbortSignal): Promise<void> {

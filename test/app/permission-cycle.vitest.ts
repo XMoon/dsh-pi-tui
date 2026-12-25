@@ -48,6 +48,8 @@ function harness(options: {
   readonly current?: string
   readonly withLiveAgent?: boolean
   readonly names?: readonly string[]
+  /** The catalog read failed / never succeeded: the authority reports unknown. */
+  readonly unknownCatalog?: boolean
   readonly outcome?: { kind: 'applied' } | { kind: 'unavailable'; cause: 'commands' | 'permission' } | { kind: 'indeterminate'; reason: string } | { kind: 'throw'; error: Error }
   readonly staleAfterApply?: boolean
   /** The transport token flips stale during the apply await (scope stays
@@ -102,7 +104,9 @@ function harness(options: {
       captureTransportToken: () => ({ token: 'transport-identity' }),
       isTransportTokenCurrent: () => transportCurrent,
       currentPermission: () => options.current,
-      presetNames: () => options.names ?? ['read-only', 'workspace-write', 'danger-full-access'],
+      presetNames: () => options.unknownCatalog === true
+        ? undefined
+        : (options.names ?? ['read-only', 'workspace-write', 'danger-full-access']),
       apply: async (sessionId: string, presetId: string, signal?: AbortSignal) => {
         applied.push({ sessionId, presetId })
         applySignals.push(signal)
@@ -139,6 +143,18 @@ test('no live scope / empty catalog / single current preset dispatch NOTHING', a
     assert.deepEqual(h.applied, [], 'an unservable gesture never reaches the official /permission line')
     assert.deepEqual(h.notices, [], 'and it reports no fabricated outcome')
   }
+})
+
+test('an unknown permission catalog reports unavailable instead of treating it as an empty catalog', async () => {
+  const h = harness({ unknownCatalog: true, current: 'workspace-write' })
+  h.runtime.cyclePermission()
+  h.runtime.selectPermission('workspace-write')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(h.applied, [], 'an unknown catalog never dispatches an apply')
+  assert.equal(h.notices.length, 2)
+  assert.ok(h.notices.every(notice => notice.kind === 'error' && /catalog could not be read/u.test(notice.message)),
+    'the gesture reports the unreadable catalog instead of silently behaving like an empty one')
+  assert.deepEqual(h.runtime.permissionOptions(), [], 'the menu offers no fabricated options')
 })
 
 test('the cycle computes next from the projection current and dispatches EXACTLY ONE apply', async () => {

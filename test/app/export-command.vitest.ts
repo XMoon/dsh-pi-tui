@@ -171,6 +171,7 @@ function stubRunner(ctx: Context, app: TuiApp): TuiCommandRunner {
       },
       permissions: {
         presetNames: () => [],
+        catalogFailure: () => undefined,
         defaultPreset: () => undefined,
         setDefaultPreset: async () => {},
         applyPermissionPreset: async () => ({ kind: 'applied' as const }),

@@ -955,11 +955,25 @@ export function pullBackQueue(deps: PullBackQueueDeps): void {
       commit: () => {
         discardStaged()
         releaseRecalled()
+        // The owner publication already committed: the live draft belongs to
+        // the NEW session, so this text has no restorable owner. Never drop a
+        // user's recalled text silently.
+        if (!deps.isDisposed() && restoreText !== '') {
+          deps.notify('a session transition completed while pulling messages back — the recalled text was discarded', 'error')
+        }
       },
       abort: () => {
-        if (deps.isDisposed() || !deps.isOwnerTokenCurrent(queuedSubject)) {
+        if (deps.isDisposed()) {
           discardStaged()
           releaseRecalled()
+          return
+        }
+        if (!deps.isOwnerTokenCurrent(queuedSubject)) {
+          discardStaged()
+          releaseRecalled()
+          if (restoreText !== '') {
+            deps.notify('the session changed while pulling messages back — the recalled text was discarded', 'error')
+          }
           return
         }
         if (restoreText !== '') {

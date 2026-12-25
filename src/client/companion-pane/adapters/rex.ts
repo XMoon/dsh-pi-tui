@@ -190,7 +190,11 @@ export function createRexPaneHostAdapter(deps: PaneAdapterDeps): PaneHostAdapter
         signal,
       )
       throwIfPaneAborted(signal)
-      if (result.exitCode !== 0 || result.timedOut || result.notFound) return false
+      if (result.exitCode !== 0 || result.timedOut || result.notFound) throwCommandFailure(result, 'block ls')
+      const root = parseJsonObject(result.stdout)
+      if (root === undefined || !Array.isArray(root.blocks)) {
+        throw new PaneHostError('rex', 'invalid-output', 'rex block ls returned invalid JSON')
+      }
       return hasBlockId(result.stdout, handle.paneId)
     },
 

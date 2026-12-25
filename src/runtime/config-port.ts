@@ -522,8 +522,15 @@ export interface AuthorizationConfig {
  * `SessionPolicyPort` (M6-1 F8); this sub-domain carries no approval
  * contract. */
 export interface PermissionConfig {
-  /** The advertised preset names, in the preset table's declaration order. */
-  presetNames(): readonly string[]
+  /** The advertised preset names, in the preset table's declaration order.
+   *  `undefined` means NO catalog read has succeeded yet (unknown). A failed
+   *  catalog read keeps the LAST-KNOWN list readable and is reported through
+   *  {@link catalogFailure}; an empty array is an authoritative empty catalog. */
+  presetNames(): readonly string[] | undefined
+  /** The permission-catalog read failure of the last committed snapshot, or
+   *  undefined when the last read succeeded. While set, {@link presetNames}
+   *  is last-known, never an authoritative write/candidate authority. */
+  catalogFailure(): string | undefined
   /** The persisted default preset (settings), undefined when absent or
    * unreadable. */
   defaultPreset(): string | undefined
@@ -790,6 +797,10 @@ export interface PresetDefaultConfig {
   /** The saved default preset id (settings), falling back to the roster
    * default when no user value is saved. */
   get(): string | undefined
+  /** The agent-preset roster read failure of the last committed snapshot, if
+   *  any. While set, get() keeps the last-known roster default and
+   *  readDecision() offers no write authorization. */
+  rosterFailure?(): string | undefined
   /** Persist the default preset for future sessions. */
   set(id: string): Promise<void>
   /**

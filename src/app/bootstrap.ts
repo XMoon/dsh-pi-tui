@@ -3032,7 +3032,12 @@ export function applyRunnerWithRuntime(
           if (sessionId === undefined) return undefined
           return backend.sessionReader.sessionStatus(sessionId)?.permission
         },
-        presetNames: () => [...backend.config.permissions.presetNames()],
+        presetNames: () => {
+          const permissions = backend.config.permissions
+          if (permissions.catalogFailure?.() !== undefined) return undefined
+          const names = permissions.presetNames()
+          return names === undefined ? undefined : [...names]
+        },
         apply: (sessionId, presetId, signal) => {
           const side = resolveActiveSurfaceWriterTarget(
             sideSurfaceRef?.activeSideRef(),

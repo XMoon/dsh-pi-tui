@@ -216,8 +216,10 @@ export interface StatusRuntimeDeps {
     /** The projection-authoritative current permission of the CURRENT
      *  session (absent = unavailable — never guessed). */
     currentPermission(): string | undefined
-    /** The advertised preset names, in cycle order. */
-    presetNames(): readonly string[]
+    /** The advertised preset names, in cycle order. `undefined` = the
+     *  catalog could not be read (report unavailable — never treat it as an
+     *  authoritative empty catalog). */
+    presetNames(): readonly string[] | undefined
     /** The semantic write (ConfigPort → the official Host command path). An
      *  `indeterminate` outcome means the write was DISPATCHED but its settle
      *  is unobservable (e.g. a post-dispatch transport cancellation) — it is
@@ -1112,6 +1114,10 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     if (scope === undefined) return
     const transportToken = authority.captureTransportToken()
     const names = authority.presetNames()
+    if (names === undefined) {
+      deps.surface.display.notify('permission presets unavailable — the catalog could not be read', 'error')
+      return
+    }
     if (!names.includes(id)) return
     const current = authority.currentPermission()
     if (id === current) return
@@ -1175,6 +1181,10 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     if (deps.permissionCycle !== undefined) {
       const authority = deps.permissionCycle
       const names = authority.presetNames()
+      if (names === undefined) {
+        deps.surface.display.notify('permission presets unavailable — the catalog could not be read', 'error')
+        return
+      }
       if (names.length === 0) return
       const current = authority.currentPermission()
       const index = current === undefined ? -1 : names.indexOf(current)
@@ -1214,13 +1224,21 @@ export function createStatusRuntime(deps: StatusRuntimeDeps): StatusRuntime {
     const authority = deps.permissionCycle
     if (authority === undefined) return
     if (!SELECTABLE_PERMISSION_PRESETS.has(id)) return
-    if (!authority.presetNames().includes(id)) return
+    const names = authority.presetNames()
+    if (names === undefined) {
+      deps.surface.display.notify('permission presets unavailable — the catalog could not be read', 'error')
+      return
+    }
+    if (!names.includes(id)) return
     if (authority.currentPermission() === id) return
     applySelectedPermission(authority, id, 'permission select')
   }
 
   /** The live preset catalog for the Quiet Composer menu (a new array). */
-  const permissionOptions = (): readonly string[] => [...(deps.permissionCycle?.presetNames() ?? [])]
+  const permissionOptions = (): readonly string[] => {
+    const names = deps.permissionCycle?.presetNames()
+    return names === undefined ? [] : [...names]
+  }
 
   // PR D2: the explicit, event-driven context measurement path. Call
   // sites FIRST mark the cache dirty (markContextDirty — only
