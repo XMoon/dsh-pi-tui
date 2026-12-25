@@ -26,11 +26,26 @@ export function dangerCommand(command: string): boolean {
   // Slice the flags from the WORD-BOUNDED rm match itself: slicing from the
   // first "rm" substring (e.g. inside "alarm") would read flags from the
   // wrong offset and both miss and misfire depending on what follows.
-  const rm = /\brm\b/i.exec(command)
-  if (rm !== null) {
-    const flags = command.slice(rm.index + rm[0].length)
-    const combined = flags.match(/-\w+/g)?.join('') ?? ''
-    if (combined.includes('r') && combined.includes('f')) return true
+  const normalized = command.replace(/\\\r?\n/g, '')
+  const invocations = normalized.match(/(?:[^;&|\n'"]+|'[^']*'|"[^"]*")+/g) ?? []
+  for (const invocation of invocations) {
+    const rm = /\brm\b/i.exec(invocation)
+    if (rm === null) continue
+    const flags = invocation.slice(rm.index + rm[0].length)
+    let recursive = false
+    let force = false
+    for (const raw of flags.trim().split(/\s+/)) {
+      const token = raw.replace(/^['"]|['"]$/g, '')
+      if (token === '--') break
+      if (token === '--recursive') recursive = true
+      else if (token === '--force') force = true
+      else if (token.startsWith('-') && !token.startsWith('--')) {
+        const short = token.slice(1)
+        if (/[rR]/.test(short)) recursive = true
+        if (short.includes('f')) force = true
+      }
+      if (recursive && force) return true
+    }
   }
   return DANGER_PATTERNS.some(pattern => pattern.test(command))
 }

@@ -10,8 +10,21 @@ import type { AssistantLiveChunk } from '../../src/runtime/assistant-stream-port
 import { isDiffResult } from '../../src/tui/transcript/diff-projection.ts'
 import { renderDiffLine } from '../../src/tui/components/transcript/diff.ts'
 import {
-  foldedCallPreview, genericRawInputLines, parseReadEnvelopes, parseSkillEnvelope, resultTextLines, subagentModelDisplay, systemContextBody, toolCardHeader, toolIconSemantic, toolPresenterFrom, webCardLines,
+  focusToolDisplay,
+  foldedCallPreview,
+  genericRawInputLines,
+  parseReadEnvelopes,
+  parseSkillEnvelope,
+  readFoldedPreview,
+  resultTextLines,
+  subagentModelDisplay,
+  systemContextBody,
+  toolCardHeader,
+  toolIconSemantic,
+  toolPresenterFrom,
+  webCardLines,
 } from '../../src/tui/transcript/tool-presentation.ts'
+import { sanitizedPhysicalLine } from '../../src/tui/presentation/lines.ts'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { HostKeybindingManager } from '../../src/tui/keybindings/manager.ts'
@@ -1465,6 +1478,59 @@ test('read envelopes parse single, merged, and non-envelope results', () => {
   assert.equal(parseReadEnvelopes('').length, 0)
 })
 
+test('read envelopes keep literal closing tags and envelope-shaped file text intact', () => {
+  const embeddedEnvelope = '<path>fake.ts</path><type>file</type><content>1: fake</content>'
+  const single = [
+    '<path>/ws/a.ts</path>',
+    '<type>file</type>',
+    '<content>',
+    '1: first',
+    "2: const closing = '</content>'",
+    `3: const sample = '${embeddedEnvelope}'`,
+    '4: last',
+    '',
+    '(End of file - total 4 lines)',
+    '</content>',
+  ].join('\n')
+
+  const envelopes = parseReadEnvelopes(single)
+  assert.equal(envelopes.length, 1, 'a literal </content> or embedded envelope is file text, not framing')
+  assert.equal(envelopes[0]?.path, '/ws/a.ts')
+  assert.deepEqual(envelopes[0]?.lines, [
+    { number: 1, text: 'first' },
+    { number: 2, text: "const closing = '</content>'" },
+    { number: 3, text: `const sample = '${embeddedEnvelope}'` },
+    { number: 4, text: 'last' },
+  ])
+  assert.equal(envelopes[0]?.totalLines, 4)
+  assert.equal(readFoldedPreview(single), ' — 4 lines')
+
+  const merged = `${single}\n\n${single.replace('/ws/a.ts', '/ws/b.ts')}`
+  const mergedEnvelopes = parseReadEnvelopes(merged)
+  assert.equal(mergedEnvelopes.length, 2, 'only the real boundary separates two merged read results')
+  assert.deepEqual(mergedEnvelopes.map(envelope => envelope.path), ['/ws/a.ts', '/ws/b.ts'])
+  assert.deepEqual(mergedEnvelopes.map(envelope => envelope.lines.length), [4, 4])
+  assert.equal(readFoldedPreview(merged), '', 'a merged group card keeps its file-count header')
+})
+
+test('a paged read envelope reads the footer total after the count', () => {
+  const paged = [
+    '<path>/ws/a.ts</path>',
+    '<type>file</type>',
+    '<content>',
+    '8: line eight',
+    '9: line nine',
+    '',
+    '(Showing lines 8-9 of 20. Use offset=10 to continue.)',
+    '</content>',
+  ].join('\n')
+  const envelopes = parseReadEnvelopes(paged)
+  assert.equal(envelopes.length, 1)
+  assert.equal(envelopes[0]?.totalLines, 20)
+  assert.deepEqual(envelopes[0]?.lines.map(line => line.number), [8, 9])
+  assert.equal(readFoldedPreview(paged), ' — 20 lines')
+})
+
 test('skill and read_image cards fold their envelope summaries, never the raw XML', async () => {
   const { vt, app } = startApp()
   const skillBody = 'Follow these instructions.\n\nStep one.\nStep two.'
@@ -1933,6 +1999,35 @@ test('read cards preview their envelope summary, never the raw XML', async () =>
   assert.ok(view.includes('Read /ws/a.ts [ok] — 2 lines'), `summary preview missing:\n${view}`)
   assert.ok(!view.includes('<path>'), `raw envelope leaked into the folded row:\n${view}`)
   assert.ok(!view.includes('<content>'), `raw content leaked into the folded row:\n${view}`)
+})
+
+test('a read card shows every line after a literal closing tag in file content', async () => {
+  const { vt, app } = startApp()
+  const embeddedEnvelope = '<path>b.ts</path><type>file</type><content>1: x</content>'
+  const result = [
+    '<path>/ws/a.ts</path>',
+    '<type>file</type>',
+    '<content>',
+    '1: first',
+    "2: const closing = '</content>'",
+    `3: const sample = '${embeddedEnvelope}'`,
+    '4: last',
+    '',
+    '(End of file - total 4 lines)',
+    '</content>',
+  ].join('\n')
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'read',
+    args: '{"file_path":"/ws/a.ts"}',
+    result,
+    status: 'ok',
+  }])
+  let view = stripTerminalSequences(await viewport(vt))
+  assert.ok(view.includes('Read /ws/a.ts [ok] — 4 lines'), `the folded card kept the full total:\n${view}`)
+  app.setTranscriptDetailExpanded(true)
+  view = stripTerminalSequences(await viewport(vt))
+  assert.ok(view.includes('4 │ last'), `expanded content was not cut at a literal closing tag:\n${view}`)
+  assert.ok(!view.includes('├─'), `one read must not turn into a fabricated multi-file tree:\n${view}`)
 })
 
 test('merged read groups expand into one tree row per file', async () => {
@@ -2810,12 +2905,14 @@ test('askAnswersLines renders one line per answer, skipped entries dimmed', asyn
     { id: 'q1', selected: ['x', 'y'] },
     { id: 'q2', selected: [], custom: 'freeform' },
     { id: 'q3', selected: [], custom: '' },
+    { id: 'q4', selected: ['a', 'b'], custom: 'extra' },
     // Non-string selected members are dropped.
     { id: 'q5', selected: [1, 'ok'] },
   ] })), [
     { text: '● q1 → x, y', skipped: false },
     { text: '● q2 → freeform', skipped: false },
     { text: '○ q3 — skipped', skipped: true },
+    { text: '● q4 → a, b, extra', skipped: false },
     { text: '● q5 → ok', skipped: false },
   ])
   // Unparseable / non-answer text: undefined (caller falls back).
@@ -3304,6 +3401,29 @@ test('first-party job, subagent-model and Cordis inspection tools keep explicit 
   assert.equal(toolIconSemantic('job_kill'), 'tool-generic')
   assert.equal(toolIconSemantic('list_subagent_models'), 'tool-read')
   assert.equal(toolIconSemantic('cordis_inspect'), 'tool-read')
+})
+
+test('prototype-named unknown tools keep safe string titles and Focus lines', async () => {
+  for (const name of ['toString', 'constructor', 'valueOf', 'hasOwnProperty']) {
+    const header = toolCardHeader(name, '{}')
+    assert.equal(typeof header.title, 'string')
+    assert.equal(header.title, 'Tool call')
+    assert.equal(header.summary, `${name} · {}`)
+    assert.doesNotThrow(() => sanitizedPhysicalLine(header.title))
+    assert.doesNotThrow(() => sanitizedPhysicalLine(header.summary))
+    assert.equal(focusToolDisplay({ name, args: '{}' }), `${name} {}`)
+    assert.doesNotThrow(() => sanitizedPhysicalLine(focusToolDisplay({ name, args: '{}' })))
+    assert.deepEqual(toolCardHeader(name, ''), { title: 'Tool call', summary: '' })
+    assert.equal(focusToolDisplay({ name, args: '' }), name)
+  }
+
+  const { vt, app } = startApp()
+  app.setTranscript([{
+    kind: 'tool', turn: 0, name: 'toString',
+    args: '{}', result: 'ok', status: 'ok',
+  }])
+  const view = stripTerminalSequences(await viewport(vt))
+  assert.ok(view.includes('Tool call'), `the prototype-named card must still render safely:\n${view}`)
 })
 
 test('subagentModelDisplay extracts model/provider from subagent-family calls only', () => {

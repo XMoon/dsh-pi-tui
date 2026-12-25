@@ -235,15 +235,24 @@ export class SvgRasterLoader {
   /** Commit only the exact request that produced this result. */
   private settle(request: Queued, epoch: number, state: SvgRasterState): void {
     if (this.active === request) this.active = undefined
-    if (epoch === this.epoch && this.entries.get(request.key) === request.entry) {
-      this.entries.set(request.key, { controller: request.entry.controller, state })
-      this.notify(request.key)
+    try {
+      if (epoch === this.epoch && this.entries.get(request.key) === request.entry) {
+        this.entries.set(request.key, { controller: request.entry.controller, state })
+        this.notify(request.key)
+      }
+    } finally {
+      this.pump()
     }
-    this.pump()
   }
 
   private notify(key: string): void {
-    for (const listener of this.listeners.get(key) ?? []) listener()
+    for (const listener of this.listeners.get(key) ?? []) {
+      try {
+        listener()
+      } catch {
+        // A throwing subscriber must not break the settle fan-out.
+      }
+    }
   }
 
   private evict(): void {
