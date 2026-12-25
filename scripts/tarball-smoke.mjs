@@ -385,7 +385,7 @@ function main() {
     symlinkSync(extracted, nativePackageLink, 'dir')
     writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
     writeFileSync(join(nativeConsumer, 'index.ts'), [
-      "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+      "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
                   'const version: 1 = NATIVE_CLIENT_API_VERSION',
           'async function scopedOpen(client: NativeClient, sessionId: string) {',
           '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
@@ -442,6 +442,16 @@ function main() {
 '  if (result.kind === "committed") { const value: NativeForkSessionValue = result.value; return value.sessionId }',
 '  if (result.kind === "published-with-error") { const workspaceId: string | undefined = result.workspaceId; return [result.sessionId, workspaceId, result.code, result.message] as const }',
 '  return [result.kind, result.code] as const',
+'}',
+'async function listWorkspaceFiles(client: NativeClient, sessionId: string, signal: AbortSignal) {',
+'  const input: NativeFileListInput = { path: ".", signal }',
+'  const result: NativeCancellableReadResult<NativeFileDirectoryListing> = await client.listFiles(sessionId, input)',
+'  if (result.kind !== "ok") return [result.kind, result.code] as const',
+'  const listing: NativeFileDirectoryListing = result.value',
+'  const entries: readonly NativeFileDirectoryEntry[] = listing.entries',
+'  const first: NativeFileDirectoryEntry | undefined = entries[0]',
+'  const size: number | undefined = first?.size',
+'  return [listing.path, listing.truncated, entries.length, size] as const',
 '}',
       'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
       'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',
@@ -830,7 +840,7 @@ function main() {
         const match = /\/\/#region\s+(\S+)/.exec(line)
         if (match) {
           const regionPath = match[1]
-          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-fork|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
+          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-files|app\/remote-process\/native-client-fork|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
           const rootAllowed = isRoot && /^src\/tui-app\.d\.ts$/.test(regionPath)
           const internalHostOwnerAllowed = isInternalHostOwner && /^src\/app\/host\/pi-tui-host-runtime-owner\.d\.ts$/.test(regionPath)
           if (!allowed && !rootAllowed && !internalHostOwnerAllowed) dtsLeaks.push(`${name}: region ${regionPath}`)
@@ -907,7 +917,7 @@ function main() {
         check('installed Native Client imports through its public subpath',
           installedImport.status === 0, installedImport.stderr.trim())
         writeFileSync(join(probeDir, 'native-client-types.mts'), [
-          "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeHostKernelIdentity, type NativeCreateResult, type NativeFileBytes, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+          "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeHostKernelIdentity, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
           'const version: 1 = NATIVE_CLIENT_API_VERSION',
           'function windowsKernelBirth(kernel: NativeHostKernelIdentity): { pid: number; ownerSid: string; creationFiletime: string } | undefined {',
           '  if (kernel.platform !== "win32") return undefined',
@@ -970,6 +980,16 @@ function main() {
 '  if (result.kind === "committed") { const value: NativeForkSessionValue = result.value; return value.sessionId }',
 '  if (result.kind === "published-with-error") { const workspaceId: string | undefined = result.workspaceId; return [result.sessionId, workspaceId, result.code, result.message] as const }',
 '  return [result.kind, result.code] as const',
+'}',
+'async function listWorkspaceFiles(client: NativeClient, sessionId: string, signal: AbortSignal) {',
+'  const input: NativeFileListInput = { path: ".", signal }',
+'  const result: NativeCancellableReadResult<NativeFileDirectoryListing> = await client.listFiles(sessionId, input)',
+'  if (result.kind !== "ok") return [result.kind, result.code] as const',
+'  const listing: NativeFileDirectoryListing = result.value',
+'  const entries: readonly NativeFileDirectoryEntry[] = listing.entries',
+'  const first: NativeFileDirectoryEntry | undefined = entries[0]',
+'  const size: number | undefined = first?.size',
+'  return [listing.path, listing.truncated, entries.length, size] as const',
 '}',
       'async function createInHostCwd(cwd: string): Promise<NativeCreateResult> { return await client.createSession({ cwd, agentPreset: "standard" }) }',
       'async function archiveSession(sessionId: string): Promise<NativeSessionArchiveResult | undefined> { const result = await client.setSessionArchived(sessionId, true); return result.kind === "committed" ? result.value : undefined }',

@@ -801,6 +801,23 @@ test('the packed native-client declaration exports structural fork types with no
   assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-fork\.d\.ts\n/)
 })
 
+test('the packed native-client declaration exports structural listFiles types with no Host type leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of ['NativeFileListInput', 'NativeFileDirectoryEntry', 'NativeFileDirectoryListing']) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /listFiles\(sessionId: string, input: NativeFileListInput\): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>;/)
+  assert.match(declaration, /readonly entries: readonly NativeFileDirectoryEntry\[\];/)
+  assert.match(declaration, /readonly type: 'file' \| 'directory' \| 'other';/)
+  assert.doesNotMatch(declaration, /@deepseek-ai|RemoteResult|\bSessionId\b/)
+  assert.doesNotMatch(declaration, /\bNativeFileListReadDeps\b|\bNativeFileListReadAdmission\b|\bNativeFileListReadOutcome\b|\bdirectoryListingOf\b|\blistRootFiles\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
+  assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-files\.d\.ts\n/)
+})
+
 describe('shared Session create fact decoder', () => {
   test('recognizes only the exact official partial error with a non-empty actual id', () => {
     assert.equal(publishedSessionIdOfCreateError({
