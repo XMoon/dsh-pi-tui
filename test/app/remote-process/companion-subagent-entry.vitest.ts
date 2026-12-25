@@ -10,6 +10,9 @@ const mocked = vi.hoisted(() => ({
   applicationInput: undefined as Record<string, unknown> | undefined,
   uiInput: undefined as Record<string, unknown> | undefined,
   loaderPending: false,
+  completeDomains: undefined as
+    | ((options: { readonly signal?: AbortSignal } | undefined) => Promise<unknown>)
+    | undefined,
   awaitTransportReady: undefined as
     | ((options: { readonly signal?: AbortSignal } | undefined) => Promise<unknown>)
     | undefined,
@@ -43,7 +46,8 @@ vi.mock('../../../src/app/remote-process/client-bootstrap.ts', () => ({
     return {
       remote: {},
       sessions: {},
-      complete: async () => {
+      complete: async (options?: { readonly signal?: AbortSignal }) => {
+        if (mocked.completeDomains !== undefined) return await mocked.completeDomains(options)
         mocked.calls.push('domains.complete')
         return { dispose: async () => { mocked.calls.push('domains.dispose') } }
       },
@@ -102,6 +106,7 @@ afterEach(() => {
   mocked.applicationInput = undefined
   mocked.uiInput = undefined
   mocked.loaderPending = false
+  mocked.completeDomains = undefined
   mocked.awaitTransportReady = undefined
   vi.restoreAllMocks()
 })
@@ -384,6 +389,65 @@ test('a real startup failure after host abort is rejected instead of exiting cle
   await readyWaiting
   stdin.emit('end')
   await assert.rejects(pending, /the official Client domain readiness failed/u)
+  assert.equal(stdin.paused, 1)
+  assert.equal(stdin.listenerCount(), 0)
+})
+
+test('an abort whose AggregateError cause carries an independent failure keeps a non-zero exit', async () => {
+  const stdin = new FakeStdin()
+  const startupAbort = new AbortController()
+  let waiting!: () => void
+  const completeWaiting = new Promise<void>(resolve => { waiting = resolve })
+  mocked.completeDomains = async options => {
+    waiting()
+    await new Promise<void>(resolve => {
+      options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+    })
+    throw new Error('remote client runtime: aborted before initial readiness', {
+      cause: new AggregateError(
+        [options?.signal?.reason, new Error('contribution disposer failed')],
+        'remote composition: aggregated failure causes',
+      ),
+    })
+  }
+  const loader = { builtins: {}, create: async () => {} }
+  const Loader = class Loader {}
+  const context = {
+    plugin: (plugin: unknown) => {
+      if (plugin === Loader) {
+        return Object.assign(Promise.resolve(), {
+          dispose: async () => { mocked.calls.push('loaderFiber.dispose') },
+        })
+      }
+      throw new Error('runner must not mount')
+    },
+    get: (name: string) => {
+      if (name === 'loader') return loader
+      if (name === 'typert') return { contexts: { getClient: () => ({}) } }
+      return undefined
+    },
+    provide: () => {},
+    fiber: { dispose: async () => {} },
+  } as unknown as Context
+  const options = {
+    payload: payload(),
+    host: { identity: { schema: 2, origin: 'http://127.0.0.1:41001' } },
+    scope: {},
+    context,
+    diag,
+    startupAbort,
+    profileDir: '/profile',
+    Loader,
+    stdin,
+    stdout: { isTTY: true },
+    stderr: { write: () => {} },
+    loadBootstrapModule: async () => { throw new Error('bootstrap must not load after the abort') },
+  }
+  const { runCompanionSubagentSession } = await import('../../../src/app/remote-process/companion-subagent-entry.ts')
+  const pending = runCompanionSubagentSession(options as never)
+  await completeWaiting
+  stdin.emit('end')
+  await assert.rejects(pending, /aborted before initial readiness/u)
   assert.equal(stdin.paused, 1)
   assert.equal(stdin.listenerCount(), 0)
 })

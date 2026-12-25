@@ -27,41 +27,51 @@ export function isCompanionTeardownTimeout(error: unknown): boolean {
 }
 
 /**
- * Whether a companion rejection is only the cascade of its own host abort: a
- * cancellation/AbortError, one of the armed abort reasons itself, or a wrapper
- * whose cause chain (including AggregateError members) reaches one of those.
- * An independent failure that happens to land after the abort is never a
- * cancellation, and a cleanup failure attached to an abort error stays a
- * failure.
+ * Whether a companion rejection is only the cascade of its own host abort:
+ * every reachable cause and every AggregateError member must itself be a
+ * cancellation (or an armed abort reason). An independent failure, cleanup
+ * marker, cycle, hostile accessor, or truncated graph is not a cancellation.
  */
 export function isCompanionAbortCascade(error: unknown, signals: readonly AbortSignal[]): boolean {
   const reasons = new Set<unknown>()
   for (const signal of signals) {
     if (signal.aborted) reasons.add(signal.reason)
   }
-  const seen = new Set<unknown>()
-  const pending: unknown[] = [error]
-  let aborted = false
-  while (pending.length > 0 && seen.size < 32) {
-    const current = pending.pop()
-    if (current === undefined || seen.has(current)) continue
-    seen.add(current)
-    if (reasons.has(current) || isCancellation(current)) aborted = true
-    if (typeof current !== 'object' || current === null) continue
+  const visiting = new Set<object>()
+  let visits = 0
+  const check = (value: unknown): boolean => {
+    if (visits >= 32) return false
+    visits += 1
+    if (typeof value !== 'object' || value === null) {
+      return reasons.has(value) || isCancellation(value)
+    }
+    if (visiting.has(value)) return false
+    visiting.add(value)
     try {
-      const record = current as {
+      const record = value as {
         readonly cause?: unknown
         readonly errors?: unknown
         readonly cleanupFailed?: unknown
       }
       if (record.cleanupFailed === true) return false
-      if (record.cause !== undefined) pending.push(record.cause)
-      if (Array.isArray(record.errors)) pending.push(...record.errors)
+      const cause = record.cause
+      const errors = record.errors
+      if (Array.isArray(errors)) {
+        if (errors.length === 0 || !errors.every(check)) return false
+        return cause === undefined || check(cause)
+      }
+      if (reasons.has(value) || isCancellation(value)) {
+        return cause === undefined || check(cause)
+      }
+      return cause !== undefined && check(cause)
     } catch {
       // A hostile thrown value cannot defeat cancellation classification.
+      return false
+    } finally {
+      visiting.delete(value)
     }
   }
-  return aborted
+  return check(error)
 }
 
 export async function disposeStepsWithinDeadline(
