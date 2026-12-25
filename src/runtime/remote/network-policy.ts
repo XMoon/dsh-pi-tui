@@ -245,9 +245,9 @@ export interface TrustedBasePolicy {
 export function isTrustedBaseUrl(
   baseUrl: URL,
   policy: TrustedBasePolicy,
+  protocol: 'http:' | 'https:',
 ): boolean {
-  const protocol = baseUrl.protocol
-  if (protocol !== 'http:' && protocol !== 'https:') return false
+  if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') return false
   if (isLoopbackHostname(baseUrl.hostname)) return true
   if (isBindAddressAuthority(baseUrl, policy.bindHost)) return true
   return isTrustedAuthority(baseUrl, policy.trustedHosts, protocol)
@@ -283,6 +283,8 @@ export interface PublicUrlTrustWarningInput {
   readonly bindHost: string
   readonly publicUrl: string
   readonly trustedHosts: readonly string[]
+  /** The LISTENER protocol, matching the official Host fence's protocol argument. */
+  readonly protocol?: 'http:' | 'https:'
 }
 
 /**
@@ -297,7 +299,7 @@ export function publicUrlTrustWarning(input: PublicUrlTrustWarningInput): string
   } catch {
     return undefined
   }
-  if (isTrustedBaseUrl(url, input)) return undefined
+  if (isTrustedBaseUrl(url, input, input.protocol ?? 'http:')) return undefined
   return `publicUrl host ${url.host} is not trusted by loopback, bindHost or trustedHosts; add it to trustedHosts explicitly (publicUrl is never added automatically)`
 }
 

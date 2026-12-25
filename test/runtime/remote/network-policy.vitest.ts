@@ -119,7 +119,7 @@ test('the login base trust gate accepts loopback, bindHost and trustedHosts only
     'https://proxy.example/ui/',
     'https://explicit.example:8443/',
   ]) {
-    assert.equal(isTrustedBaseUrl(new URL(url), policy), true, url)
+    assert.equal(isTrustedBaseUrl(new URL(url), policy, 'http:'), true, url)
   }
   for (const url of [
     'https://untrusted.example/',
@@ -127,34 +127,45 @@ test('the login base trust gate accepts loopback, bindHost and trustedHosts only
     'https://explicit.example/',
     'https://192.168.1.5/',
   ]) {
-    assert.equal(isTrustedBaseUrl(new URL(url), policy), false, url)
+    assert.equal(isTrustedBaseUrl(new URL(url), policy, 'http:'), false, url)
   }
 })
 
-test('explicit trustedHosts ports are matched in the base URL protocol, not a caller-supplied scheme', () => {
+test('explicit trustedHosts ports follow the listener-protocol fence, not the base URL scheme', () => {
   const loopbackBind = '127.0.0.1'
+  const httpsPolicy = (trustedHosts: readonly string[]) => ({ bindHost: loopbackBind, trustedHosts })
   assert.equal(
-    isTrustedBaseUrl(new URL('https://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:80'] }),
+    isTrustedBaseUrl(new URL('https://example.com/'), httpsPolicy(['example.com:443']), 'http:'),
     false,
-    'https://example.com/ must not match the http-port entry example.com:80',
+    'a plaintext Host cannot honor the explicit https-port entry example.com:443',
   )
   assert.equal(
-    isTrustedBaseUrl(new URL('https://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:443'] }),
+    isTrustedBaseUrl(new URL('https://example.com/'), httpsPolicy(['example.com']), 'http:'),
     true,
-    'the default https port stays trusted by example.com:443',
+    'the port-less entry is the plaintext reverse-proxy trust form',
   )
   assert.equal(
-    isTrustedBaseUrl(new URL('http://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:443'] }),
+    isTrustedBaseUrl(new URL('http://example.com/'), httpsPolicy(['example.com:443']), 'http:'),
     false,
     'http://example.com/ must not match the https-port entry example.com:443',
   )
   assert.equal(
-    isTrustedBaseUrl(new URL('http://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:80'] }),
+    isTrustedBaseUrl(new URL('http://example.com/'), httpsPolicy(['example.com:80']), 'http:'),
     true,
     'the default http port stays trusted by example.com:80',
   )
   assert.equal(
-    isTrustedBaseUrl(new URL('ftp://127.0.0.1/'), { bindHost: loopbackBind, trustedHosts: ['example.com'] }),
+    isTrustedBaseUrl(new URL('https://example.com/'), httpsPolicy(['example.com:443']), 'https:'),
+    true,
+    'with an https listener the explicit 443 entry matches (same protocol both sides)',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('https://example.com/'), httpsPolicy(['example.com:80']), 'http:'),
+    true,
+    'probed upstream fence: listener http treats example.com:80 as the default http port for Host example.com',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('ftp://127.0.0.1/'), httpsPolicy(['example.com']), 'http:'),
     false,
     'a non-http(s) protocol is refused even for a loopback hostname',
   )
@@ -203,11 +214,17 @@ test('publicUrl is never auto-trusted: the Q1 warning names the host when untrus
   assert.match(warning ?? '', /trustedHosts/u)
   assert.match(warning ?? '', /never added automatically/u)
   assert.match(publicUrlTrustWarning({
-    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com:80'],
+    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com:443'],
   }) ?? '', /example\.com/u, 'the wrong explicit port cannot silence the Q1 warning')
   assert.equal(publicUrlTrustWarning({
-    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com:443'],
+    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com'],
   }), undefined)
+  assert.equal(publicUrlTrustWarning({
+    bindHost: '127.0.0.1',
+    publicUrl: 'https://example.com/',
+    trustedHosts: ['example.com:443'],
+    protocol: 'https:',
+  }), undefined, 'an explicit https listener trusts the explicit 443 entry')
 })
 
 test('Q2 advises a fixed port only for the LAN + auto combination', () => {
