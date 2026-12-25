@@ -192,6 +192,11 @@ function servingWord(status: WebAccessStatus): { readonly text: string; readonly
   }
 }
 
+/** A URL-style host:port (IPv6 literals keep their brackets). */
+function hostPort(bindHost: string, port: number): string {
+  return bindHost.includes(':') ? `[${bindHost}]:${port}` : `${bindHost}:${port}`
+}
+
 /** The access fact of the CURRENT Host. Never a guessed address: only an
  *  enabled listener is stated with its real binding. */
 function accessWord(
@@ -203,8 +208,8 @@ function accessWord(
       if (remoteAccessStatus === undefined) return { text: 'This machine · 127.0.0.1', tone: 'text' }
       switch (remoteAccessStatus.reachability) {
         case 'public-url': return { text: `Public · ${remoteAccessStatus.publicUrl}`, tone: 'text' }
-        case 'lan-direct': return { text: `LAN · ${remoteAccessStatus.bindHost}:${remoteAccessStatus.port}`, tone: 'text' }
-        case 'local-only': return { text: `This machine · ${remoteAccessStatus.bindHost}:${remoteAccessStatus.port}`, tone: 'text' }
+        case 'lan-direct': return { text: `LAN · ${hostPort(remoteAccessStatus.bindHost, remoteAccessStatus.port)}`, tone: 'text' }
+        case 'local-only': return { text: `This machine · ${hostPort(remoteAccessStatus.bindHost, remoteAccessStatus.port)}`, tone: 'text' }
       }
     }
     case 'disabled': return { text: 'Not serving', tone: 'dim' }
@@ -1504,7 +1509,7 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
     const access = accessWord(host.status, host.remoteAccessStatus)
     lines.push(...this.factLines(
       'Access',
-      valueInk(access.tone === 'dim' ? 'dim' : access.tone === 'error' ? 'error' : 'text', access.text),
+      valueInk(access.tone === 'dim' ? 'dim' : access.tone === 'error' ? 'error' : 'text', sanitizedPhysicalLine(access.text)),
       width,
     ))
     if (host.status.state === 'unavailable') lines.push(...this.wrapped(host.status.reason, 'error', width))

@@ -952,6 +952,19 @@ test('the enabled access word derives the live bindHost/publicUrl facts from Rem
   })
   assert.match(flat(local.frame()), /Access This machine · 127\.0\.0\.1:4321/u)
   local.close()
+
+  const ipv6 = await mount({
+    status: { state: 'enabled' },
+    remoteStatus: remoteStatus({
+      bindHost: '::1',
+      port: 4321,
+      listenOrigin: 'http://[::1]:4321',
+      advertisedBaseUrl: 'http://[::1]:4321/',
+      reachability: 'local-only',
+    }),
+  })
+  assert.match(flat(ipv6.frame()), /Access This machine · \[::1\]:4321/u, 'IPv6 keeps its URL brackets')
+  ipv6.close()
 })
 
 test('an older Host without piTuiRemoteAccess keeps the historical loopback access word', async () => {

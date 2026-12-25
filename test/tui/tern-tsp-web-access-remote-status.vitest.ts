@@ -154,6 +154,24 @@ test('the Details Host fact states the live LAN bind address from RemoteAccessPo
   handle.close()
 })
 
+test('the Details Host fact brackets an IPv6 bind address with its port', async (t) => {
+  const h = await mounted({ after: t.onTestFinished }, {
+    status: { state: 'enabled' },
+    remote: {
+      ...LIVE_STATUS,
+      bindHost: '::1',
+      listenOrigin: 'http://[::1]:3081',
+      advertisedBaseUrl: 'http://[::1]:3081/',
+      reachability: 'local-only',
+    },
+  })
+  const handle = h.open()
+  await h.ready(handle)
+  await h.openDetails()
+  assert.match(layerText(h.pane), /\[::1\]:3081 · local-only/u)
+  handle.close()
+})
+
 test('the Details Host fact states the live publicUrl and reachability', async (t) => {
   const remote: RemoteAccessStatus = {
     ...LIVE_STATUS,

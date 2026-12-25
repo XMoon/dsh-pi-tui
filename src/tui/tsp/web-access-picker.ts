@@ -157,13 +157,16 @@ export function webAccessStatusDetail(
  */
 export function webAccessHostFact(remoteStatus: RemoteAccessStatus | undefined): string {
   if (remoteStatus === undefined) return '127.0.0.1 (this machine only; no LAN, proxy or SSH tunnel)'
+  const hostPort = remoteStatus.bindHost.includes(':')
+    ? `[${remoteStatus.bindHost}]:${remoteStatus.port}`
+    : `${remoteStatus.bindHost}:${remoteStatus.port}`
   switch (remoteStatus.reachability) {
     case 'local-only':
-      return `${remoteStatus.bindHost}:${remoteStatus.port} · local-only (no LAN, proxy or SSH tunnel)`
+      return `${hostPort} · local-only (no LAN, proxy or SSH tunnel)`
     case 'lan-direct':
-      return `${remoteStatus.bindHost}:${remoteStatus.port} · LAN direct`
+      return `${hostPort} · LAN direct`
     case 'public-url':
-      return `${remoteStatus.publicUrl} · public-url (listener ${remoteStatus.bindHost}:${remoteStatus.port})`
+      return `${remoteStatus.publicUrl} · public-url (listener ${hostPort})`
   }
 }
 

@@ -969,7 +969,11 @@ export class RemoteAccessSettingsPage implements EmbeddedSpecialistPage {
       if (matchesKey(data, 'enter')) { this.activateRow('edit-apply'); return }
       const editing = this.editing
       if (editing === undefined) return
-      editing.input.handleInput(data)
+      // The vendored Input strips newlines from a bracketed paste. The trusted
+      // hosts list explicitly accepts newline-separated authorities, so turn
+      // them into the list separator BEFORE the editor can drop them.
+      const payload = editing.field === 'trustedHosts' ? data.replace(/\r?\n|\r/gu, ',') : data
+      editing.input.handleInput(payload)
       if (this.editError !== undefined) this.editError = undefined
       this.changed()
       return

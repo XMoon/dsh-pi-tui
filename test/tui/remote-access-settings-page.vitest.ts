@@ -475,6 +475,24 @@ test('invalid port, publicUrl and trustedHosts candidates are refused inline wit
 
 // ── save & outcome states ─────────────────────────────────────────────────
 
+test('a newline-separated trusted hosts paste becomes separate host authorities', async () => {
+  const h = await mount()
+  await beginFieldEdit(h, 'Trusted hosts')
+  // The real bracketed-paste route: the vendored editor would otherwise strip
+  // the newline and merge the two hosts into one bogus authority.
+  h.vt.sendInput('\x1b[200~proxy.example\nother.example\x1b[201~')
+  await h.flush()
+  assert.match(flat(h.frame()), /proxy\.example,other\.example/u)
+  await h.key('\r')
+  assert.match(flat(h.frame()), /Save changes/u)
+  await focusPaintedRow(h, 'Save changes')
+  await h.key('\r')
+  await h.settleOwned()
+  assert.equal(h.commits().length, 1)
+  assert.deepEqual(h.commits()[0]!.value.trustedHosts, ['proxy.example', 'other.example'])
+  h.close()
+})
+
 test('a valid edit stages a draft and Save commits it once with the read revision and generation', async () => {
   const h = await mount()
   await editField(h, 'Port', '3081')
