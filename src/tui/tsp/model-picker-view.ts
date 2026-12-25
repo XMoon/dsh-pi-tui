@@ -37,6 +37,7 @@ import {
   STRIP_LABEL,
   actionBase,
   actionKeyboardLive,
+  catalogueModelsInDisplayOrder,
   detailReaderGroups,
   draftedEffort,
   failureRowId,
@@ -113,15 +114,15 @@ const UNAVAILABLE_GROUP_LABEL = 'Unavailable providers'
  * is invented.
  */
 function modelOrder(panel: ModelPickerPanel): (string | PickerGroup)[] {
-  const visible = visibleModels(panel)
+  const ordered = catalogueModelsInDisplayOrder(panel)
   const order: (string | PickerGroup)[] = []
-  const pinned = visible.filter((row) => row.isCurrent || row.isDefault)
+  const pinned = ordered.filter((row) => row.isCurrent || row.isDefault)
   if (pinned.length > 0) {
     order.push({ group: PINNED_GROUP_ID, label: PINNED_GROUP_LABEL, count: pinned.length })
     for (const row of pinned) order.push(modelRowId(row))
   }
   for (const group of panel.directory?.directory.groups ?? []) {
-    const rows = visible.filter((row) => row.providerId === group.id && !pinned.includes(row))
+    const rows = ordered.filter((row) => row.providerId === group.id && !pinned.includes(row))
     if (rows.length === 0) continue
     order.push({ group: group.id, label: sanitizedPhysicalLine(group.name), count: rows.length })
     for (const row of rows) order.push(modelRowId(row))

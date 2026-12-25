@@ -564,10 +564,21 @@ export function createTspInputCompletion(
     // whoever produced that answer must not be able to move the `@`, eat the
     // prose, rewrite the command token or overwrite another line — an
     // out-of-window result is refused here rather than written and undone.
+    // The shared inline-reference apply reuses an existing separator within the
+    // same logical line instead of inserting another one, and lands the caret
+    // one column past `seat.end` (after that reused separator). Let the window
+    // admit exactly that one column. A LF is not part of the logical line (the
+    // Provider sees an empty tail there and inserts its own space), so only the
+    // same-line tail counts; a CRLF line keeps its CR on the line.
+    const lineStart = document.cursor - document.cursorCol
+    const reusedSeparator = seat.kind === 'inline-reference'
+      && /^\s/.test(document.lines[document.cursorLine]?.slice(seat.end - lineStart) ?? '')
+      ? 1
+      : 0
     const withinSeatWindow = nextText.startsWith(document.text.slice(0, seat.start))
       && nextText.endsWith(document.text.slice(seat.end))
       && nextCursor >= seat.start
-      && nextCursor <= nextText.length - (document.text.length - seat.end)
+      && nextCursor <= nextText.length - (document.text.length - seat.end) + reusedSeparator
     // The Provider handing the document back unchanged, or an answer whose
     // replacement reaches outside the admitted window, writes nothing.
     const writes = withinSeatWindow

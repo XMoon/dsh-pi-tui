@@ -1382,6 +1382,63 @@ test('an inline skill row shares the /name seat with the attachment actions but 
   assert.deepEqual(m.calls.submits, [], 'a skill accept is accept-only')
 })
 
+test('an inline action or skill accept reuses a same-line separator before following prose', async (t) => {
+  const m = await mountSlashPane(t, {
+    chrome: true,
+    localCwd: localWorkspace(t, ['notes.txt']),
+    commands: [],
+    skillReferences: [{ name: 'skill', description: 'A plain skill reference' }],
+  })
+  const staged = captureStager(m)
+
+  // The provider reuses the space after `/im` and places the caret one column
+  // past the old seat boundary, ahead of the untouched word `world`.
+  await m.type('hi /im world')
+  await m.caretLeft(6, 6)
+  await m.key(TAB)
+  await waitUntil('the inline action list painted', () => m.rows().length > 0)
+  await m.key(ENTER)
+  await waitUntil('the inline action accepts before the prose', () => m.editor().text === 'hi /image world')
+  assert.deepEqual(m.editor(), { text: 'hi /image world', cursor: 10 })
+  await waitUntil('the accepted action opens its path seat', () => m.rows().length > 0)
+  assert.deepEqual(m.rows().map(node => m.rowText(node)), ['›notes.txt'])
+
+  // The caret sits inside the word: the provider replaces `/image` up to the
+  // cursor and reuses the separator after the word.
+  await m.type('hi /image world')
+  await m.caretLeft(9, 6)
+  await m.key(TAB)
+  await waitUntil('the mid-word action list painted', () => m.rows().length > 0)
+  assert.equal(m.rowText(m.rows()[0]!), '›/imageInsert local image')
+  await m.click(m.rows()[0]!, true)
+  await waitUntil('the mid-word click accepts before the prose', () => {
+    const editor = m.editor()
+    return editor.text === 'hi /image world' && editor.cursor === 10
+  })
+  assert.deepEqual(m.editor(), { text: 'hi /image world', cursor: 10 })
+
+  // The same seat contract for an inline skill reference, accepted by Tab.
+  await m.type('hi /sk world')
+  await m.caretLeft(6, 6)
+  await m.key(TAB)
+  await waitUntil('the inline skill row painted', () => m.rows().length === 1)
+  assert.equal(m.rowText(m.rows()[0]!), '›/skillA plain skill reference')
+  await m.key(TAB)
+  await waitUntil('the single skill candidate is accepted', () => m.editor().text === 'hi /skill world')
+  assert.deepEqual(m.editor(), { text: 'hi /skill world', cursor: 10 })
+
+  // A trailing whitespace-only separator (no following prose) is the same case.
+  await m.type('hi /im ')
+  await m.caretLeft(1, 6)
+  await m.key(TAB)
+  await waitUntil('the trailing-separator action list painted', () => m.rows().length > 0)
+  await m.key(ENTER)
+  await waitUntil('the trailing separator was reused', () => m.editor().text === 'hi /image ')
+  assert.deepEqual(m.editor(), { text: 'hi /image ', cursor: 10 })
+  assert.equal(staged.length, 0, 'an inline action or skill accept never stages a file')
+  assert.deepEqual(m.calls.submits, [], 'an inline accept never submits the draft')
+})
+
 // ── Observable committed frame sequence ────
 
 test('a WRITING completion commits exactly one frame, and a continuation commits its write and its re-query as two distinct states', async (t) => {

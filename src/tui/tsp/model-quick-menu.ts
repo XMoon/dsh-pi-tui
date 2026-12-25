@@ -254,8 +254,14 @@ function currentChoices(panel: QuickPanel): readonly InlineEffortChoice[] {
 /** The effort the committed selection really carries: the explicit one, or the
  *  provider default when the Session names none. */
 function currentEffortValue(panel: QuickPanel): string {
-  const explicit = panel.directory?.current?.reasoningEffort
-  return explicit === undefined ? PROVIDER_DEFAULT : explicit
+  const row = currentRow(panel)
+  const choices = currentChoices(panel)
+  // The same initial value as the full /model picker: the explicit effort when
+  // advertised, else the model's own defaultEffort, else the first candidate.
+  // Never return the provider-default sentinel when the model does not offer it.
+  return (row === undefined ? undefined : initialEffortOf(row, choices))
+    ?? panel.directory?.current?.reasoningEffort
+    ?? PROVIDER_DEFAULT
 }
 
 /** The ↑/↓ ring of the CURRENT page, in paint order: the body rows, or — while
@@ -832,21 +838,20 @@ export class TspModelQuickMenu {
       isCancellation: () => panel.disposed,
       onResult: (outcome) => {
         // A retired panel, a moved subject or a newer surface owns nothing here:
-        // no reopen, no backfill, no notice, no repaint.
-        if (this.current() !== panel) return
+        // no reopen, no backfill, no notice, no second dispatch.
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent() || outcome === 'superseded') {
+          // The subject or the surface moved while the write was in flight: this
+          // panel still leaves the frame through the identity-guarded closer, so
+          // a revoked menu is never left painted.
+          this.close(panel)
+          return
+        }
         if (outcome === 'committed' || outcome === 'indeterminate') {
           // `committed` follows the authoritative Status projection; an
           // indeterminate settle already carries the command's own do-not-retry
           // notice, so this panel states no success of its own.
           this.close(panel)
-          return
-        }
-        if (outcome === 'superseded') {
-          // The subject or the surface moved while the write was in flight: this
-          // panel owns no backfill, no notice and no second dispatch — but it
-          // still leaves the frame, so a revoked menu is never left painted.
-          this.retire()
-          this.render()
           return
         }
         // A refusal, a cancellation or an unsupported write keeps the page the
@@ -859,7 +864,11 @@ export class TspModelQuickMenu {
         this.change(panel)
       },
       onError: () => {
-        if (this.current() !== panel) return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent()) {
+          this.close(panel)
+          return
+        }
         panel.phase = 'ready'
         panel.notice = undefined
         alignHighlight(panel)

@@ -422,9 +422,10 @@ async function mounted(
   let resolve!: (outcome: ModelApplyOutcome) => void
   let reject!: (reason: unknown) => void
   let retries = 0
+  let subjectCurrent = true
   const handle = renderer.modelPresentation.open({
     entry,
-    isCurrent: () => true,
+    isCurrent: () => subjectCurrent,
     retry: () => {
       retries += 1
     },
@@ -448,6 +449,7 @@ async function mounted(
     handle,
     writes,
     retries: () => retries,
+    revoke: () => { subjectCurrent = false },
     settleWrite: (outcome: ModelApplyOutcome) => resolve(outcome),
     failWrite: () => reject(new Error('the model writer threw')),
     ready: async (d: ModelPickerDirectory = directory) => {
@@ -583,6 +585,82 @@ test('native Model: the catalogue browses, drafts in its own strip and writes on
   pane.key('\r')
   await waitUntil('one admitted write', () => m.writes.length === 1)
   assert.deepEqual(m.writes, [{ provider: 'a', model: 'same', reasoningEffort: 'low' }])
+})
+
+test('native Model: the keyboard cursor walks the same pinned-then-provider order the picker paints', async (t) => {
+  const m = await mounted(t)
+  const rowId = (provider: string, model: string): string => JSON.stringify([provider, model])
+  const pinnedFirst: ModelPickerDirectory = {
+    current: { provider: 'b', model: 'b1' },
+    directory: {
+      default: { provider: 'b', model: 'b1' },
+      routableProviders: ['a', 'b'],
+      groups: [
+        { id: 'a', name: 'A', models: [{ id: 'a1', name: 'A1' }, { id: 'a2', name: 'A2' }] },
+        { id: 'b', name: 'B', models: [{ id: 'b1', name: 'B1' }, { id: 'b2', name: 'B2' }] },
+      ],
+      failures: [],
+    },
+  }
+  await m.ready(pinnedFirst)
+  const { pane } = m
+  assert.equal(props(pane).selected, rowId('b', 'b1'), 'the current row starts highlighted')
+  assert.deepEqual(props(pane).order, [
+    { group: '\u0000current-default', label: 'Current · Default', count: 1 },
+    rowId('b', 'b1'),
+    { group: 'a', label: 'A', count: 2 },
+    rowId('a', 'a1'),
+    rowId('a', 'a2'),
+    { group: 'b', label: 'B', count: 1 },
+    rowId('b', 'b2'),
+  ], 'the painted order pins the configured row before the provider groups')
+  for (const next of [rowId('a', 'a1'), rowId('a', 'a2'), rowId('b', 'b2'), rowId('b', 'b1')]) {
+    pane.key('\u001b[B')
+    await waitUntil(`the cursor follows the painted order to ${next}`, () => props(pane).selected === next)
+  }
+
+  // The query fallback (`align`) uses the same order: with no current match it
+  // seeds the pinned visible row, not the first provider row in raw order.
+  const pinnedQuery: ModelPickerDirectory = {
+    current: { provider: 'b', model: 'b1' },
+    directory: {
+      default: { provider: 'b', model: 'b1' },
+      routableProviders: ['a', 'b'],
+      groups: [
+        { id: 'a', name: 'A', models: [{ id: 'a1', name: 'Twin' }, { id: 'a2', name: 'Solo' }] },
+        { id: 'b', name: 'B', models: [{ id: 'b1', name: 'Twin' }, { id: 'b2', name: 'Solo' }] },
+      ],
+      failures: [],
+    },
+  }
+  await m.ready(pinnedQuery)
+  browse(pane, rowId('b', 'b2'))
+  await waitUntil('Solo highlighted', () => props(pane).selected === rowId('b', 'b2'))
+  pane.key('t')
+  await waitUntil('the query filters to the two Twin rows', () => props(pane).query === 't')
+  assert.equal(props(pane).selected, rowId('b', 'b1'), 'the query fallback seeds the pinned Twin, not provider A first')
+
+  // Single-provider catalogue: the same pinned-first walk holds when the
+  // current model is not the provider's first row.
+  pane.key('\u001b')
+  await waitUntil('the query cleared', () => props(pane).query === '')
+  const singleProvider: ModelPickerDirectory = {
+    current: { provider: 'a', model: 'a2' },
+    directory: {
+      default: { provider: 'a', model: 'a2' },
+      routableProviders: ['a'],
+      groups: [
+        { id: 'a', name: 'A', models: [{ id: 'a1', name: 'A1' }, { id: 'a2', name: 'A2' }, { id: 'a3', name: 'A3' }] },
+      ],
+      failures: [],
+    },
+  }
+  await m.ready(singleProvider)
+  assert.equal(props(pane).selected, rowId('a', 'a2'), 'the single-provider current row starts highlighted')
+  for (const next of [rowId('a', 'a1'), rowId('a', 'a3'), rowId('a', 'a2')]) {
+    pane.key('\u001b[B')
+    await waitUntil(`the single-provider cursor follows the painted order to ${next}`, () => props(pane).selected === next)
+  }
 })
 
 test('native Model: a row select only highlights, and only a real row can act', async (t) => {
@@ -972,7 +1050,7 @@ test('native Model: the Reader is entered from the catalogue and Back returns to
 
 /* ----------------------------------------------------------- writes/lifecycle */
 
-test('native Model: proven refusal stays usable, uncertain settlement closes, supersession stays silent', async (t) => {
+test('native Model: proven refusal stays usable, uncertain and superseded settlements close', async (t) => {
   const pane = installTspPane({ modelPicker: true })
   t.onTestFinished(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
@@ -1005,12 +1083,9 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
     pane.key('\u001b[Z')
     pane.key('\r')
     await waitUntil('pending ' + outcome, () => resolve !== undefined)
-    const pendingId = picker(pane)!.id
     resolve(outcome)
-    if (outcome === 'indeterminate') await waitUntil('uncertain closes', () => picker(pane) === undefined)
-    else if (outcome === 'superseded') {
-      await waitFixedSlice(30)
-      assert.equal(picker(pane)!.id, pendingId)
+    if (outcome === 'indeterminate' || outcome === 'superseded') {
+      await waitUntil(`${outcome} closes`, () => picker(pane) === undefined)
     } else {
       await waitUntil('refusal clears pending', () => picker(pane) !== undefined && props(pane).state === 'ready')
       assert.ok(!actionOf(pane, 'apply')?.disabled, 'a refusal restores the primary action')
@@ -1022,6 +1097,22 @@ test('native Model: proven refusal stays usable, uncertain settlement closes, su
     handle.close()
     await waitUntil('retired', () => picker(pane) === undefined)
   }
+})
+
+test('native Model: a pending selection whose subject moved closes instead of staying Selecting…', async (t) => {
+  const m = await mounted(t)
+  await m.ready()
+  const { pane } = m
+  browse(pane, SAME_B)
+  await waitUntil('highlight B', () => props(pane).selected === SAME_B)
+  pane.key('\u001b[Z')
+  pane.key('\r')
+  await waitUntil('selection pending', () => m.writes.length === 1)
+  await waitUntil('Selecting is painted', () => actionOf(pane, 'apply')?.label === 'Selecting…')
+  m.revoke()
+  m.settleWrite('committed')
+  await waitUntil('the stale pending panel is dismissed', () => picker(pane) === undefined)
+  assert.equal(m.writes.length, 1, 'the stale settlement dispatched no new write')
 })
 
 test('native Model: a refusal keeps the catalogue and the draft the strip chose', async (t) => {

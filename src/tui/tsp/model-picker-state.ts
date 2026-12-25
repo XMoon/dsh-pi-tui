@@ -165,11 +165,30 @@ export function retryRowOffered(panel: ModelPickerPanel): boolean {
   return panel.phase === 'ready' && panel.failures.length > 0
 }
 
-/** Every row id the catalogue offers, in display order (the group heads are the view's
- *  own insertion into this sequence, so the window counts ROWS). */
+/**
+ * The catalogue models in the exact order the picker paints them: the pinned
+ * Current/Default rows first, then each provider group's remaining visible rows,
+ * each model exactly once. The view's group heads and the keyboard walk both
+ * read this ONE order.
+ */
+export function catalogueModelsInDisplayOrder(panel: ModelPickerPanel): readonly ModelPickerModelRow[] {
+  const visible = visibleModels(panel)
+  const pinned = visible.filter((row) => row.isCurrent || row.isDefault)
+  const ordered: ModelPickerModelRow[] = [...pinned]
+  for (const group of panel.directory?.directory.groups ?? []) {
+    for (const row of visible) {
+      if (row.providerId === group.id && !pinned.includes(row)) ordered.push(row)
+    }
+  }
+  return ordered
+}
+
+/** Every row id the catalogue offers, in the same display order as the view (the
+ *  group heads are the view's own insertion into this sequence, so the window
+ *  counts ROWS). */
 export function catalogueRowIds(panel: ModelPickerPanel): readonly string[] {
   return [
-    ...visibleModels(panel).map(modelRowId),
+    ...catalogueModelsInDisplayOrder(panel).map(modelRowId),
     ...(retryRowOffered(panel) ? [FAILURE_RETRY_ID] : []),
   ]
 }

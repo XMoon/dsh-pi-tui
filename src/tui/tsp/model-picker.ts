@@ -24,6 +24,7 @@ import {
   FAILURE_RETRY_ID,
   retryRowOffered,
   applyOffered,
+  catalogueModelsInDisplayOrder,
   draftedEffort,
   focusedAction,
   highlightedModel,
@@ -250,7 +251,7 @@ export class TspModelPicker {
   /** Keep the highlight on a row the current query can actually reach. */
   private align(panel: ModelPickerPanel): void {
     if (highlightedModel(panel) !== undefined) return
-    const first = visibleModels(panel)[0]
+    const first = catalogueModelsInDisplayOrder(panel)[0]
     panel.selected = first === undefined ? undefined : modelRowId(first)
   }
 
@@ -445,7 +446,14 @@ export class TspModelPicker {
     panel.request.runOwned('model selection', () => panel.request.apply(selection), {
       isCancellation: () => panel.disposed,
       onResult: (outcome) => {
-        if (this.current() !== panel || outcome === 'superseded') return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent() || outcome === 'superseded') {
+          // The request no longer owns this surface: retire THIS exact panel
+          // through the identity-guarded closer so a stale Selecting… never
+          // stays mounted on keys/pointer, and a successor is never closed.
+          this.close(panel)
+          return
+        }
         if (outcome === 'committed' || outcome === 'indeterminate') {
           this.close(panel)
           return
@@ -464,7 +472,11 @@ export class TspModelPicker {
         this.change(panel)
       },
       onError: () => {
-        if (this.current() !== panel) return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent()) {
+          this.close(panel)
+          return
+        }
         panel.phase = 'ready'
         panel.zone = 'models'
         panel.notice = { text: 'Failed.', tone: 'error' }
