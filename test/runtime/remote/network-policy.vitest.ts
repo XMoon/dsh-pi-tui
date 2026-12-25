@@ -38,6 +38,8 @@ test('only concrete non-wildcard IP literals are bind hosts', () => {
     '0:0:0:0:0:0:0:0',
     '::ffff:0.0.0.0',
     '::ffff:0:0',
+    '127.0.0.1%lo0',
+    '::1%bad zone',
     'fe80::1%en0',
     '2001:db8::1%en0',
     '[::1]',
@@ -129,6 +131,35 @@ test('the login base trust gate accepts loopback, bindHost and trustedHosts only
   }
 })
 
+test('explicit trustedHosts ports are matched in the base URL protocol, not a caller-supplied scheme', () => {
+  const loopbackBind = '127.0.0.1'
+  assert.equal(
+    isTrustedBaseUrl(new URL('https://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:80'] }),
+    false,
+    'https://example.com/ must not match the http-port entry example.com:80',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('https://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:443'] }),
+    true,
+    'the default https port stays trusted by example.com:443',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('http://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:443'] }),
+    false,
+    'http://example.com/ must not match the https-port entry example.com:443',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('http://example.com/'), { bindHost: loopbackBind, trustedHosts: ['example.com:80'] }),
+    true,
+    'the default http port stays trusted by example.com:80',
+  )
+  assert.equal(
+    isTrustedBaseUrl(new URL('ftp://127.0.0.1/'), { bindHost: loopbackBind, trustedHosts: ['example.com'] }),
+    false,
+    'a non-http(s) protocol is refused even for a loopback hostname',
+  )
+})
+
 test('advertised base uses publicUrl when set and otherwise the bound origin', () => {
   assert.equal(
     resolveAdvertisedBaseUrl({ bindOrigin: 'http://127.0.0.1:3081', publicUrl: 'https://proxy.example/ui' }),
@@ -171,6 +202,12 @@ test('publicUrl is never auto-trusted: the Q1 warning names the host when untrus
   assert.match(warning ?? '', /proxy\.example/u)
   assert.match(warning ?? '', /trustedHosts/u)
   assert.match(warning ?? '', /never added automatically/u)
+  assert.match(publicUrlTrustWarning({
+    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com:80'],
+  }) ?? '', /example\.com/u, 'the wrong explicit port cannot silence the Q1 warning')
+  assert.equal(publicUrlTrustWarning({
+    bindHost: '127.0.0.1', publicUrl: 'https://example.com/', trustedHosts: ['example.com:443'],
+  }), undefined)
 })
 
 test('Q2 advises a fixed port only for the LAN + auto combination', () => {

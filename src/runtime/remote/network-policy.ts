@@ -66,6 +66,10 @@ function isWildcardIpv6(words: readonly number[]): boolean {
 
 /** Parse one concrete IPv4/IPv6 literal (an optional IPv6 interface zone is retained for the caller). */
 function parseAddress(host: string): ParsedAddress | undefined {
+  // Match upstream `webserver` (`isIP(host)` before zone stripping): Node's
+  // isIP accepts an IPv6 zone only as part of the full host text, so a zoned
+  // IPv4 literal or a zone containing invalid characters is refused here.
+  if (isIP(host) === 0) return undefined
   const zoneAt = host.indexOf('%')
   if (zoneAt !== -1) {
     if (zoneAt === 0 || zoneAt === host.length - 1 || host.indexOf('%', zoneAt + 1) !== -1) return undefined
@@ -241,8 +245,9 @@ export interface TrustedBasePolicy {
 export function isTrustedBaseUrl(
   baseUrl: URL,
   policy: TrustedBasePolicy,
-  protocol: 'http:' | 'https:' = 'http:',
 ): boolean {
+  const protocol = baseUrl.protocol
+  if (protocol !== 'http:' && protocol !== 'https:') return false
   if (isLoopbackHostname(baseUrl.hostname)) return true
   if (isBindAddressAuthority(baseUrl, policy.bindHost)) return true
   return isTrustedAuthority(baseUrl, policy.trustedHosts, protocol)
@@ -278,7 +283,6 @@ export interface PublicUrlTrustWarningInput {
   readonly bindHost: string
   readonly publicUrl: string
   readonly trustedHosts: readonly string[]
-  readonly protocol?: 'http:' | 'https:'
 }
 
 /**
@@ -293,7 +297,7 @@ export function publicUrlTrustWarning(input: PublicUrlTrustWarningInput): string
   } catch {
     return undefined
   }
-  if (isTrustedBaseUrl(url, input, input.protocol ?? 'http:')) return undefined
+  if (isTrustedBaseUrl(url, input)) return undefined
   return `publicUrl host ${url.host} is not trusted by loopback, bindHost or trustedHosts; add it to trustedHosts explicitly (publicUrl is never added automatically)`
 }
 

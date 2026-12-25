@@ -218,3 +218,23 @@ test('an IPv6 loopback listener round-trips through status and the official logi
   assert.equal(exchange.status, 303)
   await exchange.body?.cancel()
 })
+
+test('provided baseUrl trust matches an explicit trustedHosts port in the base URL protocol', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const allowed = await mountHost(life, {
+    publicUrl: 'https://dsh.example.com/',
+    trustedHosts: ['dsh.example.com:443'],
+  })
+  const login = await allowed.service.getLoginUrl({ baseUrl: 'https://dsh.example.com/' })
+  assert.match(login.url, /^https:\/\/dsh\.example\.com\/\?token=.+/u)
+
+  const denied = await mountHost(life, {
+    publicUrl: 'https://dsh.example.com/',
+    trustedHosts: ['dsh.example.com:80'],
+  })
+  await assert.rejects(
+    denied.service.getLoginUrl({ baseUrl: 'https://dsh.example.com/' }),
+    /not trusted/u,
+    'the https default port must not match an http-port trustedHosts entry',
+  )
+})

@@ -36,7 +36,6 @@ import {
 interface HostWebServerLike {
   readonly host: string
   readonly port: number
-  readonly protocol?: string
   getOrigin(): string
 }
 
@@ -86,8 +85,7 @@ export class PiTuiRemoteAccessHostService extends TypertRemoteService {
       baseUrl = facts.advertisedBaseUrl
     } else {
       const url = parsePublicUrl(parsed.baseUrl)
-      const protocol = webServer.protocol === 'https:' ? 'https:' : 'http:'
-      if (!isTrustedBaseUrl(url, { bindHost: webServer.host, trustedHosts: facts.trustedHosts }, protocol)) {
+      if (!isTrustedBaseUrl(url, { bindHost: webServer.host, trustedHosts: facts.trustedHosts })) {
         throw new Error('piTuiRemoteAccess: the requested login URL base is not trusted by loopback, bindHost or trustedHosts')
       }
       baseUrl = url.href

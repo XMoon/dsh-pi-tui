@@ -89,6 +89,15 @@ test('hostOnlyPatchForNetwork injects the two axes without changing the static b
   assert.equal(lanWebRuntime?.config?.publicUrl, 'https://proxy.example/ui/')
   assert.equal(lanWebRuntime?.config?.openBrowser, false, 'the other fixed Web values survive the publicUrl merge')
 
+  const dollarPublicUrl = "https://proxy.example/a$&b/$$/c$`d/$'e/"
+  const dollarRows = overlayRowsOf(hostOnlyPatchForNetwork({
+    listen: { kind: 'overridden' },
+    publicUrl: dollarPublicUrl,
+    trustedHosts: [],
+  }))
+  assert.equal(dollarRows.find(row => row.id === 'web-runtime')?.config?.publicUrl, dollarPublicUrl,
+    'a publicUrl with $ replacement patterns is emitted literally, never expanded by String.replace')
+
   const overriddenPatch = hostOnlyPatchForNetwork({
     listen: { kind: 'overridden' },
     publicUrl: 'https://proxy.example/ui/',

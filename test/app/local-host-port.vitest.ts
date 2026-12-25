@@ -20,6 +20,7 @@ import {
   WEBSERVER_ID,
   WEBSERVER_PACKAGE,
   analyzeHostNetworkStack,
+  HostPortConfigurationError,
   analyzeHostPortStack,
   bundleLayerOverridesWebserver,
   hostPortStackOverridden,
@@ -332,7 +333,7 @@ test('a malformed network field fails the network stack closed while daemon port
     const overrides = { profilePatch: { id: HOST_PORT_PREFERENCE_ID, config: { bindHost } } }
     assert.throws(
       () => analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)),
-      /bindHost/u,
+      (error: unknown) => error instanceof HostPortConfigurationError && /bindHost/u.test(error.message),
       `bindHost=${JSON.stringify(bindHost)}`,
     )
   }
@@ -340,7 +341,7 @@ test('a malformed network field fails the network stack closed while daemon port
     const overrides = { profilePatch: { id: HOST_PORT_PREFERENCE_ID, config: { publicUrl } } }
     assert.throws(
       () => analyzeHostNetworkStack(patchesFor(overrides), rowsFor(overrides)),
-      /publicUrl/u,
+      (error: unknown) => error instanceof HostPortConfigurationError && /publicUrl/u.test(error.message),
       `publicUrl=${publicUrl}`,
     )
   }

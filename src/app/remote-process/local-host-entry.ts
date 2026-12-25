@@ -340,26 +340,30 @@ export interface HostNetworkOverlayPolicy {
 export function hostOnlyPatchForNetwork(network: HostNetworkOverlayPolicy): string {
   let patch = HOST_ONLY_PATCH
   if (network.listen.kind === 'policy') {
+    const { bindHost, port } = network.listen
     const webserver = '- id: webserver\n  inject: []'
     if (!patch.includes(webserver)) throw new Error('local host entry: the Host-only overlay lost its webserver anchor')
-    patch = patch.replace(webserver, [
+    patch = patch.replace(webserver, () => [
       webserver,
       '  config:',
-      `    host: ${JSON.stringify(network.listen.bindHost)}`,
-      `    port: ${String(network.listen.port)}`,
+      `    host: ${JSON.stringify(bindHost)}`,
+      `    port: ${String(port)}`,
     ].join('\n'))
   }
   const trustedAnchor = '        trustedHosts: []'
   if (!patch.includes(trustedAnchor)) {
     throw new Error('local host entry: the Host-only overlay lost its trustedHosts anchor')
   }
-  patch = patch.replace(trustedAnchor, `        trustedHosts: ${JSON.stringify(network.trustedHosts)}`)
+  patch = patch.replace(trustedAnchor, () => `        trustedHosts: ${JSON.stringify(network.trustedHosts)}`)
   if (network.publicUrl !== '') {
     const publicAnchor = '    surfaceContext: false'
     if (!patch.includes(publicAnchor)) {
       throw new Error('local host entry: the Host-only overlay lost its web-runtime config anchor')
     }
-    patch = patch.replace(publicAnchor, `${publicAnchor}\n    publicUrl: ${JSON.stringify(network.publicUrl)}`)
+    patch = patch.replace(
+      publicAnchor,
+      () => `${publicAnchor}\n    publicUrl: ${JSON.stringify(network.publicUrl)}`,
+    )
   }
   return patch
 }

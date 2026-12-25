@@ -213,7 +213,11 @@ function readHostBindHost(rawConfig: RawStoreRow | undefined): string {
   if (!Object.hasOwn(rawConfig, 'bindHost') || rawConfig.bindHost === undefined) return DEFAULT_HOST_BIND_HOST
   const bindHost = rawConfig.bindHost
   if (typeof bindHost !== 'string') throw new HostPortConfigurationError(INVALID_BIND_HOST_MESSAGE)
-  assertConcreteBindHost(bindHost, INVALID_BIND_HOST_MESSAGE)
+  try {
+    assertConcreteBindHost(bindHost, INVALID_BIND_HOST_MESSAGE)
+  } catch (error) {
+    throw new HostPortConfigurationError(error instanceof Error ? error.message : INVALID_BIND_HOST_MESSAGE)
+  }
   return bindHost
 }
 
@@ -223,7 +227,12 @@ function readHostPublicUrl(rawConfig: RawStoreRow | undefined): string {
   if (!Object.hasOwn(rawConfig, 'publicUrl') || rawConfig.publicUrl === undefined) return ''
   const value = rawConfig.publicUrl
   if (typeof value !== 'string') throw new HostPortConfigurationError(INVALID_PUBLIC_URL_MESSAGE)
-  return value === '' ? '' : parsePublicUrl(value, INVALID_PUBLIC_URL_MESSAGE).href
+  if (value === '') return ''
+  try {
+    return parsePublicUrl(value, INVALID_PUBLIC_URL_MESSAGE).href
+  } catch (error) {
+    throw new HostPortConfigurationError(error instanceof Error ? error.message : INVALID_PUBLIC_URL_MESSAGE)
+  }
 }
 
 /** Read and validate the extra trusted host authorities (verbatim canonical entries). */
