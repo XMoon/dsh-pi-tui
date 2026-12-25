@@ -125,12 +125,23 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
     })
   }
 
-  /** The ONE Host status read; a transport failure is an unreadable state. */
-  const readStatus = async (): Promise<WebAccessReadOutcome> => {
+  /**
+   * One status read as the command's read owner reports it, plus the Connection
+   * generation captured BEFORE that read. A successful read binds the returned
+   * state to that generation; a failed read binds nothing.
+   */
+  interface BoundRead {
+    readonly outcome: WebAccessReadOutcome
+    readonly generation: unknown
+  }
+
+  /** ONE Host status read bound to the generation observed when it was issued. */
+  const readBound = async (): Promise<BoundRead> => {
+    const generation = runner.webAccess.currentGeneration()
     try {
-      return { kind: 'status', status: await runner.webAccess.getStatus() }
+      return { outcome: { kind: 'status', status: await runner.webAccess.getStatus() }, generation }
     } catch (error) {
-      return { kind: 'unavailable', message: safeErrorMessage(error) }
+      return { outcome: { kind: 'unavailable', message: safeErrorMessage(error) }, generation }
     }
   }
 
@@ -140,12 +151,25 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
     const previous = menu
     menu = undefined
     previous?.close()
+    /**
+     * The generation this menu's CURRENT state fact belongs to. It is only
+     * stored after an authoritative read settled; setEnabled/getAuthenticatedUrl
+     * are then fenced by the port, so an old menu can never write to or fetch a
+     * URL from a newly connected Host. A post-action re-read rebinds the menu to
+     * the then-current generation.
+     */
+    let observedGeneration: unknown
+    const readStatus = async (): Promise<WebAccessReadOutcome> => {
+      const read = await readBound()
+      if (read.outcome.kind === 'status') observedGeneration = read.generation
+      return read.outcome
+    }
     const request: WebAccessRequest = {
       isCurrent: () => token === menuToken,
       readStatus,
       act: (action) => {
         if (token !== menuToken) return
-        dispatch(presentation, action)
+        dispatch(presentation, action, observedGeneration, readStatus)
       },
       runOwned: (label, task, options) => {
         runOwned(label, task, { ...options, diag: runner.diag, sessionId: () => runner.currentSessionId })
@@ -155,7 +179,11 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
   }
 
   /** Re-read the authoritative status and reproject the SAME menu. */
-  const refreshMenu = (handle: WebAccessMenuHandle, notice?: WebAccessNotice): void => {
+  const refreshMenu = (
+    handle: WebAccessMenuHandle,
+    readStatus: () => Promise<WebAccessReadOutcome>,
+    notice?: WebAccessNotice,
+  ): void => {
     runOwned('web status', readStatus, {
       diag: runner.diag,
       sessionId: () => runner.currentSessionId,
@@ -178,7 +206,12 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
    * projection while the request runs; the settled status (or the failure
    * notice) is always the Host's own answer, never the requested boolean.
    */
-  const dispatch = (presentation: WebAccessPresentation, action: WebAccessActionId): void => {
+  const dispatch = (
+    presentation: WebAccessPresentation,
+    action: WebAccessActionId,
+    expectedGeneration: unknown,
+    readStatus: () => Promise<WebAccessReadOutcome>,
+  ): void => {
     const handle = menu
     if (handle === undefined || handle.isDisposed()) return
     handle.setPending(pendingLabel(action))
@@ -187,20 +220,20 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
       let notice: WebAccessNotice | undefined
       switch (action) {
         case 'enable':
-          await runner.webAccess.setEnabled(true)
+          await runner.webAccess.setEnabled(true, expectedGeneration)
           break
         case 'disable':
-          await runner.webAccess.setEnabled(false)
+          await runner.webAccess.setEnabled(false, expectedGeneration)
           break
         case 'open-browser': {
-          const { url } = await runner.webAccess.getAuthenticatedUrl()
+          const { url } = await runner.webAccess.getAuthenticatedUrl(expectedGeneration)
           // Client-local opener only: the Host never runs a browser opener.
           openUrl(url)
           notice = { message: 'Opening browser… (use Copy Link if it does not open)', kind: 'info' }
           break
         }
         case 'copy-link': {
-          const { url } = await runner.webAccess.getAuthenticatedUrl()
+          const { url } = await runner.webAccess.getAuthenticatedUrl(expectedGeneration)
           const copied = await runner.copyToClipboard(url)
           // Only the boolean acknowledgement counts; the URL never becomes a
           // notice/transcript fallback.
@@ -230,7 +263,7 @@ export function createWebAccessCommands(deps: WebAccessCommandDeps): WebAccessCo
         presentation.notify(failure, 'error')
         // The Host may have settled the request and failed only the read; the
         // ONE authoritative status re-read is what the menu shows either way.
-        if (!handle.isDisposed()) refreshMenu(handle, { message: failure, kind: 'error' })
+        if (!handle.isDisposed()) refreshMenu(handle, readStatus, { message: failure, kind: 'error' })
       },
     })
   }

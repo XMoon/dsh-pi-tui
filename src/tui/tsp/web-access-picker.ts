@@ -195,7 +195,9 @@ function stepActionFocus(panel: WebAccessPickerPanel, delta: -1 | 1): string | u
 
 /** The rendered footer: the current frame's token in every id. */
 function renderedActions(panel: WebAccessPickerPanel): PickerAction[] {
-  const focused = panel.zone === 'actions' ? focusedAction(panel)?.id : undefined
+  const focused = panel.phase === 'ready' && panel.zone === 'actions'
+    ? focusedAction(panel)?.id
+    : undefined
   return offeredActions(panel).map((action) => ({
     id: actionId(panel, action.id),
     label: action.id === focused ? `${action.label} [Enter]` : action.label,

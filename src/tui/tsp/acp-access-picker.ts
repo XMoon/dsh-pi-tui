@@ -147,7 +147,9 @@ function menuPicker(panel: Panel): Node {
     { id: DETAILS_ROW, label: 'Details…', detail: 'Host, current state and the limits of the local ACP listener.' },
   ]
   const offered = actions(panel)
-  const focused = panel.zone === 'actions' ? offered[focusIndex(panel)]?.[0] : undefined
+  const focused = panel.phase === 'ready' && panel.zone === 'actions'
+    ? offered[focusIndex(panel)]?.[0]
+    : undefined
   const rendered: PickerAction[] = offered.map(([base, label]) => ({
     id: wired(panel, base),
     label: base === focused ? `${label} [Enter]` : label,
@@ -241,9 +243,8 @@ function keyIntent(panel: Panel, key: Key): Intent | undefined {
 }
 
 function rowIntent(panel: Panel, item: string, kind: 'select' | 'activate'): Intent | undefined {
-  if (panel.page !== 'menu') return undefined
-  if (item === DETAILS_ROW) return kind === 'activate' ? { k: 'details' } : { k: 'browse', row: item }
-  return item === STATUS_ROW && kind === 'select' ? { k: 'browse', row: item } : undefined
+  if (panel.page !== 'menu' || item !== DETAILS_ROW) return undefined
+  return kind === 'activate' ? { k: 'details' } : { k: 'browse', row: item }
 }
 
 function actionIntent(panel: Panel, act: string): Intent | undefined {
@@ -438,7 +439,7 @@ export class TspAcpAccessPicker {
         this.run(panel, intent.base)
         return
       case 'browse':
-        if (intent.row !== DETAILS_ROW && intent.row !== STATUS_ROW) return
+        if (intent.row !== DETAILS_ROW) return
         panel.selected = intent.row
         panel.zone = 'list'
         this.change(panel)

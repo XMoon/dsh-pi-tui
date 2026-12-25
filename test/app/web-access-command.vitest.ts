@@ -83,11 +83,15 @@ function setup(options: {
 }) {
   const url = 'http://127.0.0.1:4321/?token=SECRET-LAUNCH-TOKEN'
   let status = options.status ?? { state: 'disabled' }
+  /** The live Connection generation: a reconnect swaps this object identity. */
+  let liveGeneration: unknown = { host: 'generation-1' }
   const enabledRequests: boolean[] = []
+  const enabledGenerations: unknown[] = []
   const statusReads: number[] = []
   const copied: string[] = []
   const openedUrls: string[] = []
   const urlReads: number[] = []
+  const urlGenerations: unknown[] = []
   const runner: WebAccessCommandRunner = {
     backendKind: 'remote',
     webAccess: {
@@ -96,18 +100,26 @@ function setup(options: {
         if (options.readFailure !== undefined) throw new Error(options.readFailure)
         return status
       },
-      setEnabled: async (enabled: boolean) => {
+      setEnabled: async (enabled: boolean, expectedGeneration?: unknown) => {
+        if (expectedGeneration !== undefined && !Object.is(liveGeneration, expectedGeneration)) {
+          throw new Error('web access toggle superseded: the Host generation changed before dispatch')
+        }
         if (options.toggleFailure !== undefined) throw new Error(options.toggleFailure)
         enabledRequests.push(enabled)
+        enabledGenerations.push(expectedGeneration)
         status = options.settledStatus ?? (enabled ? { state: 'enabled' } : { state: 'disabled' })
         return options.toggleReply ?? status
       },
-      getAuthenticatedUrl: async () => {
+      getAuthenticatedUrl: async (expectedGeneration?: unknown) => {
+        if (expectedGeneration !== undefined && !Object.is(liveGeneration, expectedGeneration)) {
+          throw new Error('web access link superseded: the Host generation changed before dispatch')
+        }
+        urlGenerations.push(expectedGeneration)
         urlReads.push(1)
         if (options.urlFailure !== undefined) throw new Error(options.urlFailure)
         return { url }
       },
-      currentGeneration: () => undefined,
+      currentGeneration: () => liveGeneration,
       subscribeGeneration: () => () => {},
     },
     copyToClipboard: async (text: string) => {
@@ -143,7 +155,11 @@ function setup(options: {
     assert.ok(handler !== undefined, '/web must be registered')
     return await handler({ rawInput: '' }) as { kind: string; text?: string }
   }
-  return { runner, recording, invoke, enabledRequests, statusReads, copied, openedUrls, url, urlReads, settingsOpens }
+  return {
+    runner, recording, invoke, enabledRequests, enabledGenerations, statusReads,
+    copied, openedUrls, url, urlReads, urlGenerations, settingsOpens,
+    switchGeneration: () => { liveGeneration = { host: 'generation-2' } },
+  }
 }
 
 async function readInto(entry: MenuRecord): Promise<void> {
@@ -190,6 +206,58 @@ test('Disable Web trusts the authoritative re-read, not the toggle reply', async
   assert.deepEqual(h.enabledRequests, [false])
   assert.deepEqual(entry.outcomes, [{ kind: 'status', status: { state: 'changing' } }],
     'a Host that has not settled is reported as changing')
+})
+
+test('a Host generation change fences the toggle before dispatch and reprojects the authoritative re-read', async () => {
+  const h = setup({ status: { state: 'disabled' } })
+  await h.invoke()
+  const entry = h.recording.menus[0]!
+  await readInto(entry)
+  entry.outcomes.length = 0
+  entry.request.act('enable')
+  await entry.settled()
+  assert.deepEqual(h.enabledRequests, [true], 'the observed-generation toggle dispatches once')
+  assert.deepEqual(entry.outcomes, [{ kind: 'status', status: { state: 'enabled' } }])
+
+  // A reconnect replaces the Host generation while the menu still shows the old state.
+  h.switchGeneration()
+  entry.request.act('disable')
+  await entry.settled()
+  assert.deepEqual(h.enabledRequests, [true], 'a choice from the old Host generation never reaches the new Host')
+  assert.equal(entry.notices.at(-1)?.kind, 'error')
+  assert.match(entry.notices.at(-1)?.message ?? '', /superseded/u)
+  assert.deepEqual(entry.outcomes.at(-1), { kind: 'status', status: { state: 'enabled' } },
+    'the authoritative re-read is shown after the refusal')
+
+  // The re-read rebinds the menu to the new generation: a fresh explicit action works.
+  entry.request.act('disable')
+  await entry.settled()
+  assert.deepEqual(h.enabledRequests, [true, false])
+  assert.equal(h.enabledGenerations[1], h.runner.webAccess.currentGeneration(),
+    'the dispatched write carries the new generation observed by the re-read')
+})
+
+test('a launch URL observed on an old Host generation is neither requested nor opened or copied', async () => {
+  for (const action of ['open-browser', 'copy-link'] as const) {
+    const h = setup({ status: { state: 'enabled' } })
+    await h.invoke()
+    const entry = h.recording.menus[0]!
+    await readInto(entry)
+    h.switchGeneration()
+    entry.request.act(action)
+    await entry.settled()
+    assert.deepEqual(h.urlReads, [], `${action}: no URL request reached the new Host`)
+    assert.deepEqual(h.openedUrls, [], `${action}: no old-Host URL was opened`)
+    assert.deepEqual(h.copied, [], `${action}: no old-Host URL was copied`)
+    assert.equal(entry.notices.at(-1)?.kind, 'error')
+    assert.match(entry.notices.at(-1)?.message ?? '', /superseded/u)
+    assert.deepEqual(entry.outcomes.at(-1), { kind: 'status', status: { state: 'enabled' } })
+
+    // The authoritative re-read rebinds the menu, so the next explicit action works.
+    entry.request.act(action)
+    await entry.settled()
+    assert.deepEqual(h.urlReads, [1], `${action}: the re-bound action requests the new Host's URL once`)
+  }
 })
 
 test('Open Browser requests the official URL only on the explicit action and never prints it', async () => {

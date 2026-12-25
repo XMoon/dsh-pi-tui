@@ -1331,7 +1331,7 @@ test('native Preset: a modal seat suspends the panel, and hydration/dispose reti
   assert.equal(m.applies.length, 0, 'no retirement path ever writes')
 })
 
-test('native Preset: a settlement after the subject moved commits no frame, and a late read never hydrates', async (t) => {
+test('native Preset: a stale-subject settlement dismisses the pending panel, and a late read never hydrates', async (t) => {
   const m = await mounted(t)
   await m.ready()
   const { pane } = m
@@ -1342,17 +1342,16 @@ test('native Preset: a settlement after the subject moved commits no frame, and 
   await waitUntil('write admitted', () => m.applies.length === 1)
   await waitUntil('the pending frame is committed', () => props(pane).message === 'Applying preset…')
   const frames = pane.frameCount()
-  const admitted = picker(pane)!.id
   m.moveSubject()
   m.settleApply({ kind: 'switched', preset: 'ptc' })
-  // Observe completion through the existing handle's retirement, which the real result callback owns.
-  await waitUntil('stale settlement retired its owner', () => m.handle.isDisposed())
-  assert.equal(pane.frameCount(), frames, 'a stale settlement commits no frame')
-  assert.equal(picker(pane)?.id, admitted, 'and it never repaints the panel')
-  m.handle.setRoster(roster({}))
+  await waitUntil('stale settlement dismisses its pending panel', () => picker(pane) === undefined)
+  assert.ok(pane.frameCount() > frames, 'a dismissal frame withdraws the stale pending state')
   assert.equal(m.handle.isDisposed(), true, 'the moved subject retired the panel')
+  m.handle.setRoster(roster({}))
+  assert.equal(m.handle.isDisposed(), true, 'a late read is refused after the panel was dismissed')
+  assert.equal(picker(pane), undefined)
   m.renderer.display.beginSessionHydration()
-  await waitUntil('the renderer drops the retired layer', () => picker(pane) === undefined)
+  await waitUntil('the renderer keeps the retired layer absent', () => picker(pane) === undefined)
   assert.equal(m.applies.length, 1, 'the settled write was never re-entered')
 
   const late = await mounted(t)
@@ -1364,6 +1363,34 @@ test('native Preset: a settlement after the subject moved commits no frame, and 
   assert.equal(late.pane.frameCount(), lateFrames, 'a late read commits no frame')
   assert.equal(props(late.pane).state, 'loading', 'and it never hydrates the moved panel')
   assert.equal(late.handle.isDisposed(), true)
+})
+
+test('native Preset: a superseded apply or default write dismisses the pending panel', async (t) => {
+  const applied = await mounted(t)
+  await applied.ready()
+  browse(applied.pane, 'reviewer')
+  await waitUntil('browse', () => props(applied.pane).selected === 'preset:reviewer')
+  await tabToCatalogueAction(applied.pane, 'use')
+  applied.pane.key('\r')
+  await waitUntil('apply admitted', () => applied.applies.length === 1)
+  await waitUntil('pending apply message', () => props(applied.pane).message === 'Applying preset…')
+  applied.settleApply({ kind: 'superseded' })
+  await waitUntil('superseded apply dismisses the panel', () => picker(applied.pane) === undefined)
+  assert.equal(applied.handle.isDisposed(), true)
+  assert.equal(applied.applies.length, 1)
+
+  const saved = await mounted(t)
+  await saved.ready()
+  browse(saved.pane, 'reviewer')
+  await waitUntil('browse', () => props(saved.pane).selected === 'preset:reviewer')
+  await tabToCatalogueAction(saved.pane, 'set-default')
+  saved.pane.key('\r')
+  await waitUntil('default admitted', () => saved.defaults.length === 1)
+  await waitUntil('pending default message', () => props(saved.pane).message === 'Saving default…')
+  saved.settleDefault({ kind: 'superseded' })
+  await waitUntil('superseded default dismisses the panel', () => picker(saved.pane) === undefined)
+  assert.equal(saved.handle.isDisposed(), true)
+  assert.equal(saved.defaults.length, 1)
 })
 
 test('native Preset: a late settlement never touches the panel that replaced it', async (t) => {

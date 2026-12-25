@@ -465,8 +465,19 @@ export function createTspComposer(
     // those accepts; requiring the line keeps the real invariant (a completion
     // never parks the caret on another line or outside the token it wrote).
     let lineEnd = start
+    let minCursor = start
+    if (next.text === expected.text) {
+      // Accepting a candidate that already equals the token (a caret inside
+      // `/im|age` completed to the SAME `/image` text) has no changed span:
+      // the Provider only moves the caret onto the reused separator. Keep that
+      // caret on the completed line instead of the degenerate empty span at
+      // the end of the whole document.
+      minCursor = expected.cursor
+      while (minCursor > 0 && next.text.charCodeAt(minCursor - 1) !== 0x0a) minCursor -= 1
+      lineEnd = expected.cursor
+    }
     while (lineEnd < next.text.length && next.text.charCodeAt(lineEnd) !== 0x0a) lineEnd += 1
-    if (next.cursor < start || next.cursor > lineEnd) return false
+    if (next.cursor < minCursor || next.cursor > lineEnd) return false
     // The splice is EXACTLY known, so every OTHER paste lease follows it through
     // the tracker (never a re-derivation from path text), and the ↑/↓ browse this
     // draft may have come from is retired with it: a recalled row is ordinary

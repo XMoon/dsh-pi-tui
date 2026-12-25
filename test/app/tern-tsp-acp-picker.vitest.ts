@@ -254,6 +254,21 @@ test('the Back navigation row is equivalent to Esc', async t => {
   assert.deepEqual(h.actions, [], 'the Back row is navigation, never a write')
 })
 
+test('clicking the disabled status row never steals the keyboard from Details', async t => {
+  const h = await mounted({ after: t.onTestFinished })
+  const handle = h.open({ state: 'disabled' })
+  await h.ready(handle, { state: 'disabled' })
+  assert.equal(props(h.pane).selected, 'acp-details', 'the selectable row starts selected')
+  sendSelect(h.pane, 'acp-status', picker(h.pane)!.id)
+  // reason: the refused select is admitted without a state change or frame;
+  // this bounded observation window proves the disabled status row was ignored.
+  await waitFixedSlice()
+  assert.equal(props(h.pane).selected, 'acp-details', 'the disabled status row never becomes selected')
+  h.pane.key('\r')
+  await waitUntil('Enter still opens Details', () => layerText(h.pane).includes('Back to ACP'))
+  assert.equal(pickerNode(h.pane, A), undefined, 'the Details reading replaced the picker')
+})
+
 test('a narrow pane keeps the fact, the Details row and the native action', async t => {
   const h = await mounted({ after: t.onTestFinished })
   const handle = h.open({ state: 'enabled' })
@@ -302,6 +317,23 @@ test('a settled action result is painted INSIDE the native picker', async t => {
     && items(h.pane).every(row => row.id !== 'acp-notice'))
   assert.equal(items(h.pane).some(row => row.id === 'acp-notice'), false)
   assert.deepEqual(actionIds(h.pane), ['close'], 'pending offers no concurrent write')
+})
+
+test('a pending or loading action bar never advertises Enter for its Close entry', async t => {
+  const h = await mounted({ after: t.onTestFinished })
+  const handle = h.open({ state: 'enabled' })
+  await h.ready(handle, { state: 'enabled' })
+  h.pane.key('\t')
+  await waitUntil('the actions own Enter', () => JSON.stringify(props(h.pane).actions).includes('[Enter]'))
+  const actionLabel = (): string => String(((props(h.pane).actions ?? []) as Array<Record<string, unknown>>)[0]?.label ?? '')
+  handle.setPending('Disabling ACP…')
+  await waitUntil('pending view', () => props(h.pane).message === 'Disabling ACP…')
+  assert.equal(actionLabel(), 'Close', 'pending Close never promises the Enter that keyIntent refuses')
+  handle.setLoading()
+  await waitUntil('loading view', () => props(h.pane).state === 'loading')
+  assert.equal(actionLabel(), 'Close', 'loading Close never promises the Enter that keyIntent refuses')
+  h.pane.key('\u001b')
+  await waitUntil('Esc still closes', () => pickerNode(h.pane, A) === undefined)
 })
 
 /** One minimal request spy for an interleaving open. */

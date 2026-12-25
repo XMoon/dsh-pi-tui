@@ -409,7 +409,14 @@ export class TspPresetPicker {
     panel.request.runOwned('preset selection', () => panel.request.apply(row.id), {
       isCancellation: () => panel.disposed,
       onResult: (outcome) => {
-        if (this.current() !== panel || outcome.kind === 'superseded') return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent() || outcome.kind === 'superseded') {
+          // The request no longer owns this surface: retire THIS exact panel
+          // through the identity-guarded closer so a stale Applying preset…
+          // never stays mounted on keys/pointer, and a successor is never closed.
+          this.close(panel)
+          return
+        }
         // A staged/committed switch and a true indeterminate settle all dismiss the
         // panel: the authoritative display reconciles from the Host, and the command
         // has already notified the outcome.
@@ -425,7 +432,11 @@ export class TspPresetPicker {
         )
       },
       onError: () => {
-        if (this.current() !== panel) return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent()) {
+          this.close(panel)
+          return
+        }
         this.restoreAfterRefusal(panel, 'Failed.')
       },
     })
@@ -444,14 +455,22 @@ export class TspPresetPicker {
     panel.request.runOwned('preset default', () => panel.request.setDefault(row.id), {
       isCancellation: () => panel.disposed,
       onResult: (outcome) => {
-        if (this.current() !== panel || outcome.kind === 'superseded') return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent() || outcome.kind === 'superseded') {
+          this.close(panel)
+          return
+        }
         // `saved` AND `unconfirmed` both dismiss the panel: a settings write that raised
         // proves neither commit nor rollback, so the next read — not this panel's
         // snapshot — is authoritative. The command already notified.
         this.close(panel)
       },
       onError: () => {
-        if (this.current() !== panel) return
+        if (this.panel !== panel || panel.disposed) return
+        if (!panel.request.isCurrent()) {
+          this.close(panel)
+          return
+        }
         this.restoreAfterRefusal(panel, 'Failed.')
       },
     })

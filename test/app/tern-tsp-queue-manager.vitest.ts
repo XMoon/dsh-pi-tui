@@ -27,7 +27,7 @@ import type { TspRenderer } from '../../src/tui/tsp/session.ts'
 import { mountTspRenderer } from '../../src/tui/tsp/session.ts'
 import { TspQueueManager } from '../../src/tui/tsp/queue-manager.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
 import {
   clickNodeById,
   layerNodes,
@@ -307,6 +307,62 @@ test('native Queue: the Dock queue lane and Manage open the Browse sheet', async
   assert.equal(m.controller.view().selectedId, 'occ-2')
 })
 
+test('native Queue: PageDown and PageUp move the Browse selection', async (t) => {
+  const many = Array.from({ length: 12 }, (_unused, index) =>
+    queued(`occ-${index + 1}`, [{ type: 'text', text: `queued ${index + 1}` }]))
+  const m = await mounted(t, many)
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  assert.equal(sheetProps(m.pane).selected, 'occ-1')
+  m.pane.key('\u001b[6~')
+  await waitUntil('PageDown moved the selection by five', () => sheetProps(m.pane).selected === 'occ-6')
+  m.pane.key('\u001b[5~')
+  await waitUntil('PageUp moved the selection back by five', () => sheetProps(m.pane).selected === 'occ-1')
+})
+
+test('native Queue: a bare backdrop close dismisses Browse, Edit and the Delete confirmation', async (t) => {
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
+  const backdropClose = (id: string): void => {
+    m.pane.event({
+      ev: 'action',
+      sf: m.pane.frames().at(-1)!.sf,
+      id,
+      act: 'close',
+      value: { reason: 'backdrop' },
+    })
+  }
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  backdropClose(sheetPicker(m.pane)!.id)
+  await waitUntil('bare close dismisses Browse', () => !m.controller.isOpen() && sheetPicker(m.pane) === undefined)
+
+  m.controller.open()
+  await waitUntil('the Browse sheet again', () => sheetPicker(m.pane) !== undefined)
+  clickAction(m.pane, 'edit')
+  await waitUntil('the Edit page', () => sheetNode(m.pane, 'overlay') !== undefined)
+  backdropClose(sheetNode(m.pane, 'overlay')!.id)
+  await waitUntil('bare close dismisses Edit', () => !m.controller.isOpen() && sheetNode(m.pane, 'overlay') === undefined)
+
+  m.controller.open()
+  await waitUntil('the Browse sheet for delete', () => sheetPicker(m.pane) !== undefined)
+  clickAction(m.pane, 'delete')
+  await waitUntil('the Delete confirmation', () => sheetNode(m.pane, 'overlay') !== undefined)
+  backdropClose(sheetNode(m.pane, 'overlay')!.id)
+  await waitUntil('bare close dismisses Delete confirmation', () => !m.controller.isOpen() && sheetNode(m.pane, 'overlay') === undefined)
+})
+
+test('native Queue: Close stays accepted after a background frame revision', async (t) => {
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  const closeBefore = String(sheetAction(m.pane, 'close')!.id)
+  sendSelect(m.pane, 'occ-2', sheetPicker(m.pane)!.id)
+  await waitUntil('selection repainted', () => sheetProps(m.pane).selected === 'occ-2')
+  sendAction(m.pane, closeBefore, undefined, sheetPicker(m.pane)!.id)
+  await waitUntil('the Close action captured before the repaint still dismisses',
+    () => !m.controller.isOpen() && sheetPicker(m.pane) === undefined)
+})
+
 test('native Queue: the raw Alt+I chord opens and closes the sheet', async (t) => {
   const m = await mounted(t, [TEXT_ONE, TEXT_TWO])
   m.pane.key('\u001bi')
@@ -359,6 +415,41 @@ test('native Queue: Edit types into the controlled editor and Ctrl+S writes one 
     kind: 'edit',
     content: [{ type: 'text', text: 'first queuedXY\n' }],
   }], 'Ctrl+S commits exactly ONE official edit with the controlled draft')
+})
+
+test('native Queue: edits typed while a save is pending are ignored instead of silently rolled back', async (t) => {
+  const m = await mounted(t, [TEXT_ONE])
+  m.controller.open()
+  await waitUntil('the Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  clickAction(m.pane, 'edit')
+  await waitUntil('the Edit page', () => sheetNode(m.pane, 'editor') !== undefined)
+  m.pane.key('A')
+  await waitUntil('typed A', () => m.controller.view().draft === 'first queuedA')
+  const write = m.holdNextWrite()
+  m.pane.key('\u0013')
+  await write.started
+  await waitUntil('pending save', () => m.controller.view().pending)
+  const draftBefore = m.controller.view().draft
+  m.pane.key('B')
+  // reason: a pending key must produce no local editor rewrite; wait out the
+  // bounded window in which a divergent local edit would have painted.
+  await waitFixedSlice()
+  assert.equal(m.controller.view().draft, draftBefore, 'the controller draft stays at the admitted value')
+  assert.equal(sheetNode(m.pane, 'editor')?.p.text, draftBefore,
+    'the visible editor never diverges from the controller while the save is pending')
+  m.pane.key('\u0013')
+  // reason: a refused second save is a no-op in this bounded window; it cannot roll back the pending draft.
+  await waitFixedSlice()
+  assert.equal(sheetNode(m.pane, 'editor')?.p.text, draftBefore, 'a refused second save cannot roll the editor draft back')
+  write.release()
+  await m.drain()
+  await waitUntil('returned to Browse after the edit settles', () => m.controller.view().mode === 'browse')
+  assert.deepEqual(m.writes, [{
+    sessionId: 'session-a',
+    id: 'occ-1',
+    kind: 'edit',
+    content: [{ type: 'text', text: 'first queuedA' }],
+  }])
 })
 
 test('native Queue: an action whose frame token is stale is refused', async (t) => {

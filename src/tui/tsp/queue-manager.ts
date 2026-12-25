@@ -173,8 +173,8 @@ export class TspQueueManager {
       this.moveSelection(view, delta)
       return true
     }
-    if (key.name === 'pageUp' || key.name === 'pageDown') {
-      this.moveSelection(view, key.name === 'pageUp' ? -5 : 5)
+    if (key.name === 'page_up' || key.name === 'page_down') {
+      this.moveSelection(view, key.name === 'page_up' ? -5 : 5)
       return true
     }
     if (key.name === 'escape' && !key.ctrl && !key.alt && !key.meta) {
@@ -207,6 +207,10 @@ export class TspQueueManager {
       this.deps.controller.save()
       return true
     }
+    // An admitted write owns the draft: the controller refuses every setDraft
+    // until it settles, so a local editor write now would only paint text that
+    // the next present()/syncEditor() would silently overwrite.
+    if (view.pending) return true
     const composer = this.editComposer
     if (composer === undefined) return true
     const edit = composer.applyKey(key)
@@ -220,7 +224,6 @@ export class TspQueueManager {
       const raw = this.deps.controller.view().draft ?? ''
       this.deps.controller.setDraft(safe === sanitizeDisplayText(raw) ? raw : safe)
     }
-    void view
     return true
   }
 
@@ -268,7 +271,7 @@ export class TspQueueManager {
       editor: editorState === undefined || safeEditorText === undefined
         ? undefined
         : { text: safeEditorText, cursor: Math.min(editorState.cursor, safeEditorText.length) },
-      actionId: base => `${base}${ACTION_TOKEN}${revision}`,
+      actionId: base => base === 'close' ? base : `${base}${ACTION_TOKEN}${revision}`,
       bind: intent => () => this.act(intent, revision),
     })
     if (layer === undefined) return undefined
@@ -404,6 +407,7 @@ function paintedTarget(view: QueueManagerView): string {
 
 /** The base of a revision-bound action id, or undefined for a stale token. */
 function actionBase(act: string, revision: number): 'edit' | 'steer' | 'delete' | 'close' | undefined {
+  if (act === 'close') return 'close'
   const at = act.lastIndexOf(ACTION_TOKEN)
   if (at === -1) return undefined
   if (act.slice(at + 1) !== String(revision)) return undefined

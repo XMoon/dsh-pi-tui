@@ -234,6 +234,8 @@ interface QuickHarness {
   openAndHydrate(current: ModelSelectionDto): Promise<number>
   /** Settle the in-flight quick write with a real outcome kind. */
   settle(outcome: ModelApplyOutcome): void
+  /** The captured-subject fence moved: the request is no longer current. */
+  revoke(): void
 }
 
 async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, options: {
@@ -259,6 +261,7 @@ async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, opti
   const entries = { full: [] as Array<'models' | 'effort'>, quick: 0 }
   const counts = { retries: 0, cancels: 0, submits: 0 }
   let settleWrite: ((outcome: ModelApplyOutcome) => void) | undefined
+  let subjectCurrent = true
   life.defer(async () => {
     try {
       await renderer.dispose()
@@ -281,7 +284,7 @@ async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, opti
   // semantic settlement for the presenter.
   const buildRequest = (): ModelPickerRequest => ({
     entry: 'models',
-    isCurrent: () => true,
+    isCurrent: () => subjectCurrent,
     retry: () => { counts.retries += 1 },
     apply: (selection) => new Promise<ModelApplyOutcome>((resolve) => {
       applied.push(selection)
@@ -345,6 +348,7 @@ async function mountedQuick(t: { onTestFinished(fn: () => unknown): void }, opti
       assert.ok(resolve, 'a quick write is in flight')
       resolve(outcome)
     },
+    revoke: () => { subjectCurrent = false },
   }
 }
 
@@ -586,6 +590,24 @@ test('the Effort page writes real advertised ids and omits the sentinel', async 
   assert.deepEqual(m.applied[1], { provider: 'alpha', model: 'a-two' })
 })
 
+test('the model default effort is current when the Session names no explicit effort', async (t) => {
+  const m = await mountedQuick(t)
+  const { pane } = m
+  await m.openAndHydrate({ provider: 'alpha', model: 'a-one' })
+  assert.deepEqual(bodyLabels(pane), ['Model Alpha One ›', 'Reasoning Effort High ›'],
+    'the root shows the effective default effort instead of an empty value')
+  click(pane, menuAction(pane, 'o1'))
+  await waitUntil('the effort page mounted with its current mark', () => bodyLabels(pane).includes('High ✓'))
+  assert.deepEqual(bodyLabels(pane), ['Low', 'High ✓'],
+    'the model default carries the ✓ current mark and no provider-default sentinel exists')
+  const highlighted = menuBodyRows(pane).filter(node => attrOf(node, 'data-highlight') === 'true')
+  assert.equal(highlighted.length, 1)
+  assert.equal(text(pane, highlighted[0]), 'High ✓', 'the highlighted candidate is the effective default')
+  click(pane, highlighted[0]!)
+  await waitUntil('choosing the current default effort dismisses', () => !menuMounted(pane))
+  assert.deepEqual(m.applied, [], 'an unchanged effective effort performs no write')
+})
+
 /* ================================ Q09/Q10/Q12: outcomes, handoff, staleness */
 
 const selectionOutcomes: Array<{ readonly outcome: ModelApplyOutcome; readonly closes: boolean }> = [
@@ -628,6 +650,21 @@ for (const testCase of selectionOutcomes) {
     await waitUntil('the second selection closes', () => !menuMounted(pane))
   })
 }
+
+test('a pending quick selection whose request is no longer current closes instead of leaving Selecting…', async (t) => {
+  const m = await mountedQuick(t)
+  const { pane } = m
+  await m.openAndHydrate({ provider: 'alpha', model: 'a-two', reasoningEffort: 'low' })
+  click(pane, menuAction(pane, 'o1'))
+  await waitUntil('the effort page mounted', () => bodyLabels(pane).includes('Max'))
+  click(pane, menuAction(pane, 'o2'))
+  await waitUntil('the write started', () => m.applied.length === 1)
+  await waitUntil('the pending frame painted', () => text(pane, menuNode(pane, 'notice')) === 'Selecting…')
+  m.revoke()
+  m.settle('committed')
+  await waitUntil('the stale pending menu closes', () => !menuMounted(pane))
+  assert.equal(m.applied.length, 1, 'the stale settlement dispatched no new write')
+})
 
 test('the Full handoff revokes the quick identity before the panel opens', async (t) => {
   const m = await mountedQuick(t)
