@@ -2317,7 +2317,7 @@ function messageDescriptor(
     : key
   return {
     key: descriptorKey,
-    stamp: messageStampOf(message, key, options),
+    stamp: [...messageStampOf(message, key, options), truncated ? 1 : 0],
     owners: [message],
     materialize: () => messageNode(message, key, options, truncated),
   }
@@ -3026,7 +3026,7 @@ function compactMainBlocks(
     slot.members.push(messageDescriptor(block.message, keys.keyFor(block.message), options))
   }
   const out: TranscriptMainBlockDescriptor[] = rows.map(row => 'draft' in row
-    ? compactWorkDescriptor(row, options)
+    ? compactWorkDescriptor(row, keys, options)
     : row)
   out.push(...standalone)
   return out
@@ -3046,7 +3046,13 @@ function compactWorkDescriptor(slot: {
   readonly lifetimeStartedAt: number | undefined
   readonly lifetimeEndedAt: number | undefined
   readonly hasNewer: boolean | undefined
-}, options: TranscriptPresetViewOptions): TranscriptMainBlockDescriptor {
+}, keys: TranscriptNodeKeys, options: TranscriptPresetViewOptions): TranscriptMainBlockDescriptor {
+  const summary = summarizeWorkSpan(slot.span)
+  const previewAdmitted = workPreviewAdmitted(slot.span, slot.tail, slot.previews.length > 0, options)
+  const thought = !previewAdmitted
+    && summary.think !== undefined
+    && summary.action === undefined
+    && summary.actionStats.total === 0
   const stamp: TranscriptMainStampPart[] = [
     'work',
     slot.key,
@@ -3062,19 +3068,38 @@ function compactWorkDescriptor(slot: {
   ]
   for (const preview of slot.previews) stamp.push(...preparingStampOf(preview, options.cwd))
   for (const member of slot.members) stamp.push(...member.stamp)
+  // A collapsed Work emits no member descriptors, yet `compactWorkHead()`
+  // reads the span's own summary and every member's display revision. Stamp
+  // both so an in-place streaming reasoning tail, a settled Tool body or a
+  // merged read group's callCount change always invalidates the head.
+  for (const part of slot.span.parts) {
+    stamp.push(...(part.kind === 'message'
+      ? messageStampOf(part.message, keys.keyFor(part.message), options)
+      : clusterStampOf(part.cluster, keys, options)))
+  }
+  stamp.push(
+    thought ? 1 : 0,
+    summary.think === undefined ? '' : boundedThinkPreview(summary.think.text) ?? '',
+    summary.think?.running === true ? 1 : 0,
+    summary.timing?.startedAt,
+    summary.timing?.endedAt,
+    summary.timing?.running === true ? 1 : 0,
+  )
+  for (const part of compactActionStatParts(summary.actionStats)) stamp.push(sanitizedPhysicalLine(part))
+  const actionBody = focusRootActionBody(summary.action, options)
+  if (actionBody !== undefined) stamp.push(actionBody)
   // R13: a Work whose Action slot is a real Tool/Action paints a path through
   // `options.cwd` in its collapsed Activity head, so the root is its display
   // input (the Tool members already carry their own cwd-aware stamps; a
   // path-bearing Preparing summary rides `preparingStampOf` above).
-  if (summarizeWorkSpan(slot.span).action !== undefined) stamp.push(options.cwd ?? '')
+  if (summary.action !== undefined) stamp.push(options.cwd ?? '')
   return {
     key: slot.key,
     stamp,
     owners: [slot.owner, ...slot.members.flatMap(member => member.owners)],
     materialize: () => {
-      const previewAdmitted = workPreviewAdmitted(slot.span, slot.tail, slot.previews.length > 0, options)
       const head = compactWorkHead(
-        summarizeWorkSpan(slot.span),
+        summary,
         slot.lifetimeEndedAt,
         previewAdmitted,
         slot.expanded,

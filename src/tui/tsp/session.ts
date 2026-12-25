@@ -2427,16 +2427,17 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   ): ReadonlySet<TranscriptMessage> => {
     const displayState = options.displayState
     if (displayState === undefined) return visibleTranscriptMembers(messages, { preset: 'full' }, keys)
+    const effective = effectiveDisclosure()
     return visibleTranscriptMembers(messages, {
       preset: displayState.preset,
-      expandedWorkOwners,
-      expandedFocusTurns,
-      expandedToolKeys,
+      expandedWorkOwners: effective.workOwners,
+      expandedFocusTurns: effective.focusTurns,
+      expandedToolKeys: effective.toolKeys,
       innerDisclosure: {
-        expandedThinkingOwners,
-        expandedContextRowOwners,
-        expandedClusterOwners,
-        expandedCommandCompactionOwners,
+        expandedThinkingOwners: effective.thinkingOwners,
+        expandedContextRowOwners: effective.contextRowOwners,
+        expandedClusterOwners: effective.clusterOwners,
+        expandedCommandCompactionOwners: effective.commandCompactionOwners,
       },
       turnActivities: lastTurnActivities,
       ...(lastWindowState === undefined ? {} : { window: lastWindowState }),
@@ -4622,13 +4623,12 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     if (detailsSlot !== undefined || openingDetails) return false
     if (workHub?.isOpen() === true || sessionBrowser?.isOpen() === true
       || presetPicker?.isOpen() === true || modelPicker?.isOpen() === true
-      || queueManagerPresenter?.isOpen() === true) return false
+      || queueManagerPresenter?.isOpen() === true
+      || webPicker?.isOpen() === true || acpPicker?.isOpen() === true) return false
     return true
   }
 
   const transcriptCopyAdmitted = (): boolean => visualActionsAdmitted()
-    && webPicker?.isOpen() !== true
-    && acpPicker?.isOpen() !== true
     && modelQuick?.isOpen() !== true
     && historySearch?.isOpen() !== true
     && !historyHoldsComposerSeat()
@@ -5658,7 +5658,6 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       // Without the live activity fact retain the legacy cancel-only route.
       if (activity !== undefined && !forwardedSearchCancel && !menuOwnedKey
         && composerActionsAdmitted() && !historyHoldsComposerSeat()
-        && webPicker?.isOpen() !== true && acpPicker?.isOpen() !== true
         && !composerHeld() && composer.state().text !== '') {
         composer.clearDraftStateOnly()
         lastExitKey = activity === 'idle' ? { identity: 'interrupt', at } : undefined
@@ -6226,6 +6225,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
         if ((workHub?.isOpen() === true || sessionBrowser?.isOpen() === true
           || presetPicker?.isOpen() === true || modelPicker?.isOpen() === true
           || queueManagerPresenter?.isOpen() === true
+          || webPicker?.isOpen() === true || acpPicker?.isOpen() === true
           || modelQuick?.isOpen() === true || historySearch?.isOpen() === true)
           && input.event.ev === 'focus') applyFocus(true)
       }

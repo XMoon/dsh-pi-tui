@@ -24,11 +24,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test, type TestContext } from 'vitest'
 import { connect } from '@stencil-hq/tern'
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { TranscriptFolder } from '../../src/domain/transcript/folder.ts'
+import { ImageLoader } from '../../src/client/media/image/loader.ts'
 import type { TranscriptSearchMatch } from '../../src/domain/transcript/search.ts'
 import type { TranscriptMessage } from '../../src/domain/transcript/types.ts'
 import type {
@@ -50,6 +52,16 @@ const WORKFLOW_MARKER = 'T3B1_WF_RUN_ONLY'
 /** Inside a NESTED PTC sub-call's result body only. */
 const NESTED_ONLY = 'T3B1_NESTED_SUBCALL_ONLY'
 const WORKFLOW_MEMBER_MARKER = 'T3B1_WF_MEMBER_LABEL'
+const IMAGE_MARKER = 'T3B1_IMAGE_RESULT_ONLY'
+const IMAGE_BYTES = readFileSync(new URL('../fixtures/images/transcript-sample.png', import.meta.url))
+const IMAGE_ATTACHMENT = {
+  attachmentId: 't3b1-search-image',
+  mediaType: 'image/png',
+  bytes: IMAGE_BYTES.byteLength,
+  width: 120,
+  height: 80,
+  name: 'shot.png',
+} as const
 
 function ev(type: string, data: Record<string, unknown>, seq: number): SessionEvent {
   return { type, seq: SessionSeq(seq), time: T0 + seq * 1000, data } as SessionEvent
@@ -204,6 +216,44 @@ function seedFolder(): TranscriptFolder {
   return folder
 }
 
+function seedImageFolder(): TranscriptFolder {
+  const folder = new TranscriptFolder()
+  const events: SessionEvent[] = []
+  let seq = 0
+  events.push(ev('turn/start', { turn: 1 }, seq++))
+  events.push(ev('user/message', {
+    id: MessageId('t3b1-image-u'), role: 'user',
+    content: [{ type: 'text', text: 'inspect the captured screenshot' }], source: { kind: 'user' },
+  }, seq++))
+  events.push(ev('tool/call', {
+    turn: 1, step: 0, callId: ToolCallId('call-t3b1-image'), name: 'read_image',
+    arguments: JSON.stringify({ file_path: 'shot.png' }),
+  }, seq++))
+  events.push(ev('tool/result', {
+    turn: 1, step: 0,
+    message: {
+      id: MessageId('t3b1-image-result'), role: 'tool', toolCallId: ToolCallId('call-t3b1-image'),
+      content: [
+        { type: 'text', text: `the screenshot result carries ${IMAGE_MARKER}` },
+        { type: 'image', attachment: IMAGE_ATTACHMENT },
+      ],
+      source: { kind: 'tool', callId: ToolCallId('call-t3b1-image') },
+    },
+  }, seq++))
+  events.push(ev('assistant/message', {
+    turn: 1, step: 1,
+    message: {
+      id: MessageId('t3b1-image-final'), role: 'assistant',
+      content: [{ type: 'text', text: 'the screenshot was inspected' }],
+      source: { kind: 'model', provider: 'scripted', model: 'scripted' },
+    },
+    stream: [],
+  }, seq++))
+  events.push(ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, seq++))
+  folder.apply(events)
+  return folder
+}
+
 const SOURCE = { token: 'surface-source' }
 
 /** The narrow production-shaped binding over the REAL Folder. */
@@ -254,6 +304,7 @@ interface RevealPane {
   composerNode: () => { text: string; cursor: number } | undefined
   focusOps: () => (string | null)[]
   revealOps: () => { id: string; at: string }[]
+  imageReads: () => number
   key(bytes: string): void
   click(id: string): void
   painted(predicate: () => boolean, label: string): Promise<void>
@@ -275,6 +326,7 @@ async function mountSearchPane(
     /** The display preset this mount presents (the Focus cases need the real
      *  Focus projection, which is a display-state fact, never a renderer flag). */
     readonly preset?: 'full' | 'compact' | 'focus'
+    readonly nativeImages?: boolean
   } = {},
 ): Promise<RevealPane> {
   const life = testLifecycle({ after: t.onTestFinished })
@@ -283,6 +335,7 @@ async function mountSearchPane(
     ...(options.cols === undefined ? {} : { cols: options.cols }),
     ...(options.transcriptSearch === false ? {} : { transcriptSearch: true }),
     ...(options.nativeInteraction === true ? { nativeInteraction: true } : {}),
+    ...(options.nativeImages === true ? { nativeImages: true } : {}),
   })
   life.defer(() => pane.restore())
   const session = await connect({ timeout: 500, exitHooks: false })
@@ -321,6 +374,17 @@ async function mountSearchPane(
     tasksBrowserUiAvailable: () => false,
   })
   renderer.bindStatusReader({ snapshot: () => emptyStatusSnapshot() })
+  let imageReads = 0
+  if (options.nativeImages === true) {
+    renderer.bindImages({
+      imageLoader: new ImageLoader(async (ref) => {
+        imageReads += 1
+        return { ref, data: IMAGE_BYTES }
+      }),
+      imageScope: () => ({ kind: 't3b1-semantic-reveal', source: SOURCE }),
+      draftImages: { occurrences: () => [] },
+    })
+  }
   // The ONE formal transcript commit: the REAL Folder's own messages.
   renderer.display.commitDisplaySubject({}, {}, undefined)
   renderer.display.setTranscript(folder.messages(), folder.turnActivities(), { mode: 'latest', hasNewer: false }, [], undefined, SOURCE)
@@ -357,6 +421,7 @@ async function mountSearchPane(
     revealOps: () => pane.frames().filter(frame => frame.sf === 's1')
       .flatMap(frame => frame.ops.filter(op => op[0] === 'reveal'))
       .map(op => ({ id: String(op[1]), at: String(op[2] ?? 'nearest') })),
+    imageReads: () => imageReads,
     key(bytes: string) { pane.key(bytes) },
     click(id: string) { clickNodeById(pane, id) },
     async painted(predicate, label) { await waitUntil(label, predicate) },
@@ -584,6 +649,37 @@ test('the Tab ring survives a repaint: the caret is not pulled back to the query
   const afterRepaint = h.focusOps().at(-1)
   assert.equal(afterRepaint, afterTab,
     `the ring survived the repaint :: ${String(afterRepaint)}`)
+})
+
+test('a second search chord or a query focus returns the ring to the query, and Enter on Close closes', async (t) => {
+  const h = await mountSearchPane(t)
+  h.key(ALT_SHIFT_S)
+  await h.painted(() => h.cardPainted(), 'the card painted')
+  h.key('a')
+  await h.painted(() => h.queryField()?.text === 'a', 'the query field accepted the key')
+  h.key('\t')
+  await h.absent()
+  const afterTab = String(h.focusOps().at(-1) ?? '')
+  assert.ok(!afterTab.endsWith('-query'), `Tab moved the ring to a button :: ${afterTab}`)
+
+  h.key(ALT_SHIFT_S)
+  await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-query'),
+    'the second chord put the hardware caret back on the query field')
+
+  h.key('\t')
+  await h.absent()
+  const queryNode = surfaceNodes(h.pane, 's1').find(node => /-query$/u.test(node.id))
+  assert.ok(queryNode !== undefined, 'the query field has a committed wire id')
+  h.pane.event({ ev: 'focus', sf: 's1', id: queryNode.id })
+  await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-query'),
+    'a query focus event put the ring back on the query field')
+
+  h.key('\t')
+  h.key('\t')
+  h.key('\t')
+  await h.painted(() => String(h.focusOps().at(-1) ?? '').endsWith('-close'), 'Tab reached Close')
+  h.key(ENTER)
+  await h.painted(() => !h.cardPainted(), 'Enter on Close closed the card')
 })
 
 test('the Tasks footer action is NOT advertised while the Search card owns the Dock', async (t) => {
@@ -815,6 +911,30 @@ test('a hit inside a NESTED PTC sub-call opens EVERY disclosure level of its anc
   await h.painted(() => h.composerNode() !== undefined, 'the Composer restored')
   assert.equal(h.texts().some(text => text.includes(NESTED_ONLY)), false,
     'closing the search retracts both levels of the ancestry grant')
+})
+
+test('a Session Search grant expands a collapsed image Tool and loads its native image', async (t) => {
+  const h = await mountSearchPane(t, { preset: 'full', folder: seedImageFolder(), nativeImages: true })
+  assert.equal(h.imageReads(), 0, 'the collapsed image Tool demands no read before the search')
+  assert.equal(h.texts().some(text => text.includes(IMAGE_MARKER)), false,
+    'the collapsed Tool hides its searchable result body')
+  assert.equal(surfaceNodes(h.pane, 's1').some(node => node.k === 'image'), false,
+    'no image node is materialized while the Tool is collapsed')
+
+  h.key(ALT_SHIFT_S)
+  await h.painted(() => h.cardPainted(), 'the search card painted')
+  for (const ch of IMAGE_MARKER.toLowerCase()) h.key(ch)
+  await h.painted(() => (h.queryField()?.text ?? '') === IMAGE_MARKER.toLowerCase(), 'the query installed')
+  await h.painted(() => h.texts().some(text => text.includes('/1 targets')), 'the image hit is a target')
+  h.key(ENTER)
+  await h.painted(() => h.texts().some(text => text.includes(IMAGE_MARKER)),
+    'the search grant opens the collapsed Tool and materializes its body')
+  await h.painted(() => h.imageReads() === 1, 'the visible image row requests its image read')
+  await h.painted(() => surfaceNodes(h.pane, 's1').some(node =>
+    node.k === 'image' && typeof node.p.blob === 'string' && node.p.blob !== '0'.repeat(64)),
+  'the native image node settles to the real blob')
+  assert.equal(h.texts().some(text => text.includes('Native image display unavailable in this Tern pane')), false,
+    'the search-expanded image row is not misreported as unsupported by the pane')
 })
 
 // ── E. Currentness: a dead source retires the card ───────────────────────────

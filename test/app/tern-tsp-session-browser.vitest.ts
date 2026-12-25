@@ -4751,6 +4751,98 @@ test('a Folder Move whose ACK lands before its follow: a second Move waits, the 
   assert.equal(m.fatals.length, 0)
 })
 
+test('Add directory after a follow-only Move ends the wait and the late follow leaves the path editor intact', async (t) => {
+  let abandoned = 0
+  let releaseFollow!: () => void
+  const moves: string[] = []
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onAddDirectory: () => {},
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+      return {
+        kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: false,
+        followed, abandon: () => { abandoned += 1 }, notice: 'Workspace moved',
+      }
+    },
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  await waitUntil('the follow-only wait withdrew the Move rows', () =>
+    String(props(pane).title) === 'Folder Actions'
+    && !items(pane).some((item) => String(item.id).startsWith('action:move-')))
+
+  await chooseMenuItem(pane, 'Add directory')
+  await waitUntil('the path editor is open', () => String(props(pane).title) === 'Add directory')
+  assert.equal(abandoned, 1, 'leaving the Actions page released the pending follow wait')
+  const noticesBefore = (sheetText(pane, 'dock').match(/Workspace unavailable/g) ?? []).length
+  releaseFollow()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(String(props(pane).title), 'Add directory',
+    'the late follow never changes the Add directory page')
+  assert.equal((sheetText(pane, 'dock').match(/Workspace unavailable/g) ?? []).length, noticesBefore,
+    'the late follow shows no misleading Workspace unavailable notice')
+  pane.key('/srv/new')
+  await waitUntil('the path editor still accepts input', () =>
+    String(props(pane).title) === 'Add directory' && props(pane).query === '/srv/new')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('View Options after a follow-only Move ends the wait and the late follow cannot repaint the view', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  let abandoned = 0
+  let releaseFollow!: () => void
+  const moves: string[] = []
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onAddDirectory: () => {},
+    sessionBrowserView: view,
+    onMoveWorkspace: async (target, direction) => {
+      moves.push(`${target.workspaceId}:${direction}`)
+      const followed = new Promise<'order-observed'>((resolve) => { releaseFollow = () => resolve('order-observed') })
+      return {
+        kind: 'moved', workspaceIds: ['ws-folder-a', 'ws-folder-b', 'ws-folder-c'], settled: false,
+        followed, abandon: () => { abandoned += 1 }, notice: 'Workspace moved',
+      }
+    },
+    ...folderProbes(['ws-folder-a', 'ws-folder-b', 'ws-folder-c']),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Move up [U]')
+  await waitUntil('the Move reached the shared owner', () => moves.length === 1)
+  await waitUntil('the follow-only wait withdrew the Move rows', () =>
+    String(props(pane).title) === 'Folder Actions'
+    && !items(pane).some((item) => String(item.id).startsWith('action:move-')))
+
+  await chooseMenuItem(pane, 'View Options [F4]')
+  await waitUntil('View Options opened from the pending Menu', () => String(props(pane).title) === 'View Options')
+  assert.equal(abandoned, 1, 'opening the view page released the pending follow wait')
+  await chooseMenuItem(pane, 'Flat')
+  await waitUntil('Flat repaints the corpus without Folders', () =>
+    view.groupMode() === 'flat' && String(props(pane).title) === 'Sessions'
+    && !items(pane).some((item) => String(item.id).startsWith('workspace:')))
+  const noticesBefore = (sheetText(pane, 'dock').match(/Workspace unavailable/g) ?? []).length
+  releaseFollow()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(String(props(pane).title), 'Sessions', 'the late follow does not kick the view back to Browse')
+  assert.equal((sheetText(pane, 'dock').match(/Workspace unavailable/g) ?? []).length, noticesBefore,
+    'the late follow shows no misleading Workspace unavailable notice')
+  assert.equal(items(pane).some((item) => String(item.id).startsWith('workspace:')), false,
+    'the Flat projection remains the current view')
+  assert.equal(m.fatals.length, 0)
+})
+
 test('an external accepted order re-projects the open Folder Actions page: the real position, the legal verbs and the fresh gesture\'s decision', async (t) => {
   const moves: string[] = []
   // The Host order and the order the root PUBLISHED differ until a frame lands.

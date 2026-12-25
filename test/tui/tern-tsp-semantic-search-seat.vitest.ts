@@ -36,6 +36,7 @@ import {
   transcriptSearchSourceLabel,
   type TspTranscriptSearchPorts,
 } from '../../src/tui/tsp/transcript-search.ts'
+import { transcriptSearchView } from '../../src/tui/tsp/transcript-search-view.ts'
 
 const SOURCE = { token: 'source-1' }
 
@@ -465,4 +466,90 @@ test('refresh is a NO-OP while the Folder revision is unchanged, and re-queries 
   seat.refresh()
   assert.equal(scripted.calls.length, before + 1, 'a real revision change re-queries')
   assert.equal(scripted.calls.at(-1)?.query, 'x', 'the current query is preserved')
+})
+
+test('cursor-only edits keep the query revision, current target and preview without re-running the query', () => {
+  const scripted = scriptedBinding([
+    match(1, { kind: 'message' }),
+    match(2, { kind: 'message' }),
+    match(3, { kind: 'message' }),
+  ])
+  const { ports: seatPorts, navigations, renders } = ports()
+  const seat = createTspTranscriptSearch(seatPorts, scripted.binding, () => true)
+  seat.open()
+  seat.handleKey(key('x', { text: 'x' }))
+  seat.handleKey(key('enter'))
+  assert.equal(seat.currentTarget()?.representativeId, 2)
+  const calls = scripted.calls.length
+  const nav = navigations()
+  const revision = seat.renderState()!.revision
+  const target = seat.currentTarget()
+
+  seat.handleKey(key('left'))
+  assert.equal(seat.renderState()?.queryCursor, 0)
+  assert.equal(seat.renderState()?.revision, revision, 'a caret-only edit is not a query round')
+  assert.equal(scripted.calls.length, calls, 'the Folder query is not re-run for a caret move')
+  assert.equal(navigations(), nav, 'a caret move is not a navigation change')
+  assert.equal(seat.currentTarget(), target, 'the current target is preserved')
+
+  seat.handleKey(key('backspace'))
+  seat.handleKey(key('end'))
+  seat.handleKey(key('delete'))
+  assert.equal(seat.renderState()?.query, 'x')
+  assert.equal(seat.renderState()?.revision, revision, 'a boundary delete changes nothing')
+  assert.equal(scripted.calls.length, calls)
+  assert.equal(navigations(), nav)
+  assert.equal(seat.currentTarget(), target)
+  assert.ok(renders() > 0)
+})
+
+test('focus-query resets the ring to the query, and typing after Tab takes the ring back', () => {
+  const { binding } = scriptedBinding([match(1, { kind: 'message' }), match(2, { kind: 'message' })])
+  const seen: (string | undefined)[] = []
+  const { ports: seatPorts } = ports({ setFocus: (control) => { seen.push(control) } })
+  const seat = createTspTranscriptSearch(seatPorts, binding, () => true)
+  const index = (): void => {
+    const state = seat.renderState()
+    assert.ok(state !== undefined)
+    seat.indexFrame(transcriptSearchView({ state, onIntent: () => {} }))
+  }
+  seat.open()
+  index()
+  const queryId = seat.controlFocusId('query')
+  assert.ok(queryId !== undefined)
+  seat.handleKey(key('tab'))
+  index()
+  const prevId = seat.controlFocusId('prev')
+  assert.ok(prevId !== undefined)
+  assert.equal(seat.desiredFocusId(), prevId, 'Tab moved the ring to Prev')
+  const state = seat.renderState()!
+  seat.handleIntent({ kind: 'focus-query', serial: state.serial, revision: state.revision })
+  assert.equal(seen.at(-1), undefined, 'focus-query asks the mount for its no-control focus')
+  assert.equal(seat.desiredFocusId(), queryId, 'focus-query returns the ring to the query field')
+
+  seat.handleKey(key('tab'))
+  seat.handleKey(key('x', { text: 'x' }))
+  index()
+  assert.equal(seat.desiredFocusId(), seat.controlFocusId('query'),
+    'typing after Tab puts the ring back on the query field')
+})
+
+test('Enter on the focused Prev or Close control triggers that control, not Next', () => {
+  const { binding } = scriptedBinding([
+    match(1, { kind: 'message' }),
+    match(2, { kind: 'message' }),
+    match(3, { kind: 'message' }),
+  ])
+  const { ports: seatPorts } = ports()
+  const seat = createTspTranscriptSearch(seatPorts, binding, () => true)
+  seat.open()
+  seat.handleKey(key('x', { text: 'x' }))
+  assert.equal(seat.renderState()?.countLabel, '1/3 targets')
+  seat.handleKey(key('tab'))
+  seat.handleKey(key('enter'))
+  assert.equal(seat.renderState()?.countLabel, '3/3 targets', 'Enter on Prev steps backward, not Next')
+  seat.handleKey(key('tab'))
+  seat.handleKey(key('tab'))
+  seat.handleKey(key('enter'))
+  assert.equal(seat.isOpen(), false, 'Enter on Close closes the card')
 })

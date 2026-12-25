@@ -489,3 +489,183 @@ test('tail commits queued behind exhausted SDK credit converge after acknowledge
   harness.ackAll()
   assert.equal(harness.frames.length, cursor, 'no further queued operations remain')
 })
+
+test('a collapsed Compact Work follows in-place thinking stream updates', () => {
+  const harness = mountJournal()
+  const keys = new TranscriptNodeKeys()
+  const folder = new TranscriptFolder()
+  const compact = (): TranscriptPresetViewOptions => ({
+    preset: 'compact',
+    scopePrefix: 's1-',
+    window: { mode: 'latest', hasNewer: false },
+    turnActivities: folder.turnActivities(),
+  })
+  const commit = (): { materialized: readonly string[]; ops: number } => {
+    const options = compact()
+    const before = harness.frames.length
+    const stats = harness.journal.commit(describeTranscriptMainBlocksForPreset(folder.messages(), keys, options))
+    foldFrames(harness, before)
+    assertWireEqualsProjection(harness, folder.messages(), options)
+    return stats
+  }
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    userMessage(1, 1, 'user-stream', 'stream a thought'),
+  ])
+  const live = (time: number, chunk: Record<string, unknown>): void => {
+    folder.applyLiveInput({
+      kind: 'chunk', sessionId: 's1', attemptId: 'a1', turn: 1, step: 0, time, chunk,
+    } as never)
+  }
+  live(T0 + 5000, { type: 'block-start', index: 0, blockType: 'reasoning' })
+  live(T0 + 5100, { type: 'reasoning-delta', index: 0, text: 'first token' })
+  assert.ok(commit().materialized.length > 0)
+  assert.ok(JSON.stringify(harness.main).includes('Think: first token'))
+
+  live(T0 + 5200, { type: 'reasoning-delta', index: 0, text: ' second token' })
+  const stats = commit()
+  assert.ok(stats.materialized.some(key => key.includes('work-')),
+    'the collapsed Work stamp changes with its existing member even though span.parts.length did not')
+  assert.ok(stats.ops > 0, 'the journal sends incremental update ops for the new Think preview')
+  assert.ok(JSON.stringify(harness.main).includes('Think: first token second token'))
+})
+
+test('a collapsed Compact Work follows a running tool member settling in place', () => {
+  const harness = mountJournal()
+  const keys = new TranscriptNodeKeys()
+  const folder = new TranscriptFolder()
+  const compact = (): TranscriptPresetViewOptions => ({
+    preset: 'compact',
+    scopePrefix: 's1-',
+    window: { mode: 'latest', hasNewer: false },
+    turnActivities: folder.turnActivities(),
+  })
+  const commit = (): { materialized: readonly string[]; ops: number } => {
+    const options = compact()
+    const before = harness.frames.length
+    const stats = harness.journal.commit(describeTranscriptMainBlocksForPreset(folder.messages(), keys, options))
+    foldFrames(harness, before)
+    assertWireEqualsProjection(harness, folder.messages(), options)
+    return stats
+  }
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    userMessage(1, 1, 'user-tool', 'run a command'),
+    toolCall(2, 1, 'call-settle', 'bash', 0),
+  ])
+  assert.ok(commit().materialized.length > 0)
+  const running = JSON.stringify(harness.main)
+  assert.ok(running.includes('Action: Bash echo hi'))
+
+  folder.apply([toolResult(3, 1, 'call-settle', 'settled output', 0)])
+  const stats = commit()
+  assert.ok(stats.materialized.some(key => key.includes('work-')),
+    'the collapsed Work stamp changes when its running member settles')
+  assert.ok(stats.ops > 0, 'the journal sends incremental update ops for the settled Action')
+  assert.notEqual(JSON.stringify(harness.main), running)
+  assert.ok(JSON.stringify(harness.main).includes('Action: ✓ Bash echo hi'))
+})
+
+test('a collapsed Compact Work follows a merged read group whose callCount grows in place', () => {
+  const harness = mountJournal()
+  const keys = new TranscriptNodeKeys()
+  const folder = new TranscriptFolder()
+  const compact = (): TranscriptPresetViewOptions => ({
+    preset: 'compact',
+    scopePrefix: 's1-',
+    window: { mode: 'latest', hasNewer: false },
+    turnActivities: folder.turnActivities(),
+  })
+  const commit = (): { materialized: readonly string[]; ops: number } => {
+    const options = compact()
+    const before = harness.frames.length
+    const stats = harness.journal.commit(describeTranscriptMainBlocksForPreset(folder.messages(), keys, options))
+    foldFrames(harness, before)
+    assertWireEqualsProjection(harness, folder.messages(), options)
+    return stats
+  }
+  const readCall = (seq: number, callId: string, filePath: string): SessionEvent =>
+    ev('tool/call', {
+      turn: 1, step: 0, callId: ToolCallId(callId), name: 'read',
+      arguments: JSON.stringify({ file_path: filePath }),
+    }, seq)
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    userMessage(1, 1, 'user-read', 'read three files'),
+    readCall(2, 'read-a', 'src/a.ts'),
+    toolResult(3, 1, 'read-a', 'A', 0),
+    readCall(4, 'read-b', 'src/b.ts'),
+    toolResult(5, 1, 'read-b', 'B', 0),
+  ])
+  commit()
+  const twoReads = describeTranscriptMainBlocksForPreset(folder.messages(), keys, compact())
+  const workKey = twoReads.find(descriptor => descriptor.key.includes('work-'))!.key
+  assert.ok(JSON.stringify(harness.main).includes('2 files'))
+
+  folder.apply([
+    readCall(6, 'read-c', 'src/c.ts'),
+    toolResult(7, 1, 'read-c', 'C', 0),
+  ])
+  const stats = commit()
+  assert.ok(stats.materialized.includes(workKey),
+    'the merged read group keeps its key but its callCount/stats change the collapsed Work stamp')
+  assert.ok(stats.ops > 0)
+  assert.ok(JSON.stringify(harness.main).includes('3 files'))
+})
+
+test('a max-tokens Assistant without stats re-renders its truncated note across focus and full', () => {
+  const harness = mountJournal()
+  const keys = new TranscriptNodeKeys()
+  const folder = new TranscriptFolder()
+  folder.apply([
+    ev('turn/start', { turn: 1 }, 0),
+    userMessage(1, 1, 'user-max', 'answer until the limit'),
+    ev('assistant/message', {
+      turn: 1,
+      step: 0,
+      message: {
+        id: MessageId('assistant-max'),
+        role: 'assistant',
+        content: [{ type: 'text', text: 'the truncated answer' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        stream: [],
+      },
+    }, 2),
+    ev('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, 3),
+  ])
+  const activity = {
+    ...structuredClone(folder.turnActivities().get(1)!),
+    startedAt: undefined,
+    endedAt: undefined,
+    usage: undefined,
+    totalTokens: undefined,
+  }
+  const base = {
+    scopePrefix: 's1-',
+    window: { mode: 'latest' as const, hasNewer: false },
+    turnActivities: new Map([[1, activity]]),
+  }
+  const commit = (preset: 'focus' | 'full'): { materialized: readonly string[]; ops: number } => {
+    const options: TranscriptPresetViewOptions = { ...base, preset }
+    const before = harness.frames.length
+    const stats = harness.journal.commit(describeTranscriptMainBlocksForPreset(folder.messages(), keys, options))
+    foldFrames(harness, before)
+    assertWireEqualsProjection(harness, folder.messages(), options)
+    return stats
+  }
+  const assistant = folder.messages().find(message => message.kind === 'assistant')!
+  const assistantKey = describeTranscriptMainBlocksForPreset(folder.messages(), keys, { ...base, preset: 'full' })
+    .find(descriptor => descriptor.owners.includes(assistant))!.key
+  commit('full')
+  assert.equal(JSON.stringify(harness.main).includes('Output truncated (max tokens)'), false)
+
+  const focused = commit('focus')
+  assert.ok(focused.materialized.includes(assistantKey),
+    'the same Assistant key/stats changes its truncated note on the preset switch')
+  assert.ok(focused.ops > 0)
+  assert.ok(JSON.stringify(harness.main).includes('Output truncated (max tokens)'))
+
+  const back = commit('full')
+  assert.ok(back.materialized.includes(assistantKey))
+  assert.equal(JSON.stringify(harness.main).includes('Output truncated (max tokens)'), false)
+})

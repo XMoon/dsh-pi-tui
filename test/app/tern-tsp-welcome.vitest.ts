@@ -37,7 +37,10 @@ import { emptyStatusSnapshot } from '../../src/domain/status/types.ts'
 import type { DisplayWelcomeEligibility, DisplayWelcomeFacts } from '../../src/app/surface/display-seam.ts'
 import { mountTspRenderer, type TspRenderer } from '../../src/tui/tsp/session.ts'
 import { installTspPane, type TspPane } from '../support/tsp-terminal-fixture.ts'
-import { waitUntil } from '../support/tsp-runner-harness.ts'
+import { waitFixedSlice, waitUntil } from '../support/tsp-runner-harness.ts'
+import { runOwned } from '../../src/runtime/process/tasks.ts'
+import type { WebAccessRequest } from '../../src/app/command/web-access-presentation.ts'
+import type { AcpAccessRequest } from '../../src/app/command/acp-access-presentation.ts'
 async function waitForInputDelivery(_pane: TspPane): Promise<void> {
   await new Promise<void>(resolve => setTimeout(resolve, 20))
 }
@@ -405,6 +408,50 @@ test('the Resume action forwards exactly once to the registered UI entry and is 
   await paintProbe(m, 'higher seat observation')
   assert.equal(m.state.browserOpens, 1, 'the second reach is refused before any new listing')
   assert.ok(m.node('session-browser-') !== undefined, 'the Browser stays painted')
+})
+
+const WELCOME_PICKER_DIAG = { debug() {}, info() {}, warn() {}, error() {}, dispose() {} }
+
+function welcomeWebPickerRequest(): WebAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: WELCOME_PICKER_DIAG }),
+  }
+}
+
+function welcomeAcpPickerRequest(): AcpAccessRequest {
+  return {
+    isCurrent: () => true,
+    readStatus: async () => ({ kind: 'status', status: { state: 'enabled' } }),
+    act: () => {},
+    runOwned: (label, task, options) => runOwned(label, task, { ...options, diag: WELCOME_PICKER_DIAG }),
+  }
+}
+
+test('an open /web or /acp picker refuses the painted Welcome Resume click', async (t) => {
+  for (const kind of ['web', 'acp'] as const) {
+    const m = await mountWelcome()
+    try {
+      await m.commit({ source: {}, eligibility: 'blank-session' })
+      const button = m.node('welcome-resume')
+      assert.ok(button !== undefined, 'the Welcome carries its Resume action')
+      const handle = kind === 'web'
+        ? m.renderer.webPresentation?.open(welcomeWebPickerRequest())
+        : m.renderer.acpPresentation?.open(welcomeAcpPickerRequest())
+      assert.ok(handle !== undefined, `the pane exposes the native /${kind} picker`)
+      await waitUntil(`the /${kind} picker is painted`,
+        () => m.nodes('layer.').some(node => node.k === 'picker' && node.id.includes(kind === 'web' ? 'web-' : 'acp-')))
+      clickNode(m.pane, button)
+      await waitFixedSlice(80) // reason: a rejected click owes no frame; bounded absence observation
+      assert.equal(m.state.browserOpens, 0, `Resume cannot open a Session Browser behind the /${kind} picker`)
+      assert.ok(m.nodes('layer.').some(node => node.k === 'picker' && node.id.includes(kind === 'web' ? 'web-' : 'acp-')),
+        `the /${kind} picker stays the visible owner`)
+    } finally {
+      await m.dispose()
+    }
+  }
 })
 
 test('an unavailable Session Browser paints a genuinely disabled action with a readable reason', async (t) => {
