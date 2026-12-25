@@ -452,7 +452,7 @@ test('the Client status is projected from the official state/generation at call 
   }
   const handle = await startLocalClient(context, {}, 'start', {
     transport: transport as never,
-    host,
+    host: { kind: 'local', record: host },
   })
   try {
     assert.equal(handle.status.transport, 'connecting')
@@ -506,7 +506,7 @@ test('a disposing transport failure is primary and the Client root failure rides
     dshVersion: '0.2.1-rc.4',
     buildId: 'b'.repeat(64),
   }
-  const handle = await startLocalClient(context, {}, 'start', { transport: transport as never, host })
+  const handle = await startLocalClient(context, {}, 'start', { transport: transport as never, host: { kind: 'local', record: host } })
   const root = context.fiber as unknown as { dispose: () => Promise<void> }
   const originalRootDispose = root.dispose
   root.dispose = async () => { throw new Error('root dispose exploded') }
@@ -1933,9 +1933,9 @@ test('the handoff expectation is a surface-only UUID and rejects every SIGUSR2 c
 })
 
 test('the authenticated Host publication decides the Client shell literal dialect', () => {
-  assert.equal(hostShellPathLiteralDialectOf({ schema: 3 }), 'powershell', 'the Windows schema-3 Host owns the PowerShell literal grammar')
-  assert.equal(hostShellPathLiteralDialectOf({ schema: 2 }), 'bash', 'the macOS schema-2 Host keeps Bash')
-  assert.equal(hostShellPathLiteralDialectOf({ schema: 1 }), 'bash', 'the Linux schema-1 Host keeps Bash')
+  assert.equal(hostShellPathLiteralDialectOf({ kind: 'local', record: { schema: 3 } as never }), 'powershell', 'the Windows schema-3 Host owns the PowerShell literal grammar')
+  assert.equal(hostShellPathLiteralDialectOf({ kind: 'local', record: { schema: 2 } as never }), 'bash', 'the macOS schema-2 Host keeps Bash')
+  assert.equal(hostShellPathLiteralDialectOf({ kind: 'local', record: { schema: 1 } as never }), 'bash', 'the Linux schema-1 Host keeps Bash')
 })
 
 

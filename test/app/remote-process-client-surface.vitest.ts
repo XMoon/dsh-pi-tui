@@ -100,7 +100,7 @@ test('surface mode rejects every missing composition input before mounting any g
       startLocalClient(context, {}, undefined, {
         mode: 'surface',
         transport: TRANSPORT,
-        host: HOST_RECORD,
+        host: { kind: 'local', record: HOST_RECORD },
       }),
       /surface mode requires the installed DSH anchor/u,
     )
@@ -108,7 +108,7 @@ test('surface mode rejects every missing composition input before mounting any g
       startLocalClient(context, {}, undefined, {
         mode: 'surface',
         transport: TRANSPORT,
-        host: HOST_RECORD,
+        host: { kind: 'local', record: HOST_RECORD },
         dshAnchor: '/installed/dsh/package.json',
       }),
       /surface mode requires the authenticated Host fetch/u,
@@ -117,7 +117,7 @@ test('surface mode rejects every missing composition input before mounting any g
       startLocalClient(context, {}, undefined, {
         mode: 'surface',
         transport: TRANSPORT,
-        host: HOST_RECORD,
+        host: { kind: 'local', record: HOST_RECORD },
         dshAnchor: '/installed/dsh/package.json',
         authenticatedFetch: async () => new Response(null, { status: 204 }),
       }),
@@ -127,7 +127,7 @@ test('surface mode rejects every missing composition input before mounting any g
       startLocalClient(context, {}, undefined, {
         mode: 'bogus' as never,
         transport: TRANSPORT,
-        host: HOST_RECORD,
+        host: { kind: 'local', record: HOST_RECORD },
       }),
       /unknown Client mode/u,
     )

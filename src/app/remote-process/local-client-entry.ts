@@ -37,7 +37,7 @@ import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import { canonicalFullSessionId } from '../../domain/session/browser.ts'
-import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
+import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, diagFromEnv, routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
@@ -102,15 +102,20 @@ import {
 import type {
   LocalClientComposition,
   LocalClientHandle,
+  LocalClientStartupFacts,
   LocalClientStatus,
   MountedLocalClientRunner,
   MountedRemoteClientDomains,
   MountedRemoteClientDomainPrerequisites,
 } from './client-bootstrap.ts'
 import type { InstalledLocalClientTransport, LocalClientTransport } from './local-transport.ts'
+import type { HiddenTtyInput, RemoteAuthSession, RemoteRenewalController } from './remote-auth.ts'
+import { createRemoteLeaseOwner, type RemoteLeaseOwner } from '../remote/remote-lease-owner.ts'
+import type { PiTuiRemoteClientNamespace } from '../../runtime/remote/pi-tui-remote-client-contract.ts'
 import {
   createSplitClientInteractionDelivery,
   type SplitClientInteractionDeliveryOwner,
+  type SplitClientInteractionEventsSource,
 } from './client-interaction-delivery.ts'
 import { createLocalClientSurfaceBridge } from './local-client-surface.ts'
 import {
@@ -128,7 +133,7 @@ export {
 import { runDetached } from '../../runtime/process/tasks.ts'
 import { nameMainThread } from '../../runtime/process/thread-name.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
-import type { ClientReloadProcessRefusal, ClientReloadRequestResult } from '../application-runtime.ts'
+import type { ClientReloadProcessRefusal, ClientReloadRequestResult, RunnerStartupSettlement } from '../application-runtime.ts'
 import {
   decodeCompanionLaunchPayload,
   filterCompanionNodeExecArgv,
@@ -2960,7 +2965,7 @@ async function runLocalClientEntryBody(
           mode: 'surface',
           signal: startupAbort.signal,
           transport,
-          host: host.identity,
+          host: { kind: 'local', record: host.identity },
           dshAnchor: options.dshAnchor,
           authenticatedFetch: transport.authenticatedFetch,
           domains: mountedDomains,
@@ -2986,7 +2991,7 @@ async function runLocalClientEntryBody(
             emit({ m4b2s: 'qualification', ...record })
           },
         }
-      : { mode: 'qualification', transport, host: host.identity }
+      : { mode: 'qualification', transport, host: { kind: 'local', record: host.identity } }
     try {
       // Qualification-only hold in the pre-assignment window (the dynamic
       // import and the composition are already resolved, but `startupPromise`
@@ -3824,6 +3829,551 @@ async function disposeCompanionContextWithinDeadline(
   }
 }
 
+/** The private one-shot remote launch channel set by the daemon launcher. */
+const REMOTE_LAUNCH_ENVELOPE_ENV = 'SPLIT_PROCESS_REMOTE_LAUNCH_V1'
+
+/** The strictly decoded zero-credential remote launch facts. */
+export interface RemoteLaunchPayload {
+  readonly baseUrl: string
+  readonly relogin?: boolean
+  readonly sessionLaunch?: CliSessionLaunchIntent
+  readonly presetId?: string
+}
+
+/** Decode the dedicated remote launch envelope fail-closed. */
+export function decodeRemoteLaunchEnvelope(raw: string): RemoteLaunchPayload {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_CLIENT_LAUNCH_ENVELOPE_BYTES) {
+    throw new Error('remote client entry: the remote launch envelope exceeds 16 KiB')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw) as unknown
+  } catch {
+    throw new Error('remote client entry: the remote launch envelope is not valid JSON')
+  }
+  if (!isRecord(parsed)) throw new Error('remote client entry: the remote launch envelope must be a JSON object')
+  for (const key of Object.keys(parsed)) {
+    if (key !== 'version' && key !== 'baseUrl' && key !== 'relogin' && key !== 'sessionLaunch' && key !== 'presetId') {
+      throw new Error('remote client entry: unexpected remote launch envelope key')
+    }
+  }
+  if (parsed.version !== 1) throw new Error('remote client entry: the remote launch envelope version must be 1')
+  if (typeof parsed.baseUrl !== 'string' || parsed.baseUrl === '') {
+    throw new Error('remote client entry: the remote launch envelope baseUrl must be a non-empty string')
+  }
+  const rawUrl = parsed.baseUrl
+  if (/[\u0000-\u0020\u007f]/u.test(rawUrl) || rawUrl.includes('?') || rawUrl.includes('#') || rawUrl.includes('@')
+    || !/^https?:\/\//iu.test(rawUrl)) {
+    throw new Error('remote client entry: the remote launch envelope baseUrl is invalid')
+  }
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error('remote client entry: the remote launch envelope baseUrl is malformed')
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.hostname === ''
+    || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    throw new Error('remote client entry: the remote launch envelope baseUrl is not canonical')
+  }
+  if (!url.pathname.endsWith('/')) url.pathname += '/'
+  const payload: {
+    baseUrl: string
+    relogin?: boolean
+    sessionLaunch?: CliSessionLaunchIntent
+    presetId?: string
+  } = { baseUrl: url.href }
+  if ('relogin' in parsed) {
+    if (typeof parsed.relogin !== 'boolean') throw new Error('remote client entry: the remote launch relogin must be boolean')
+    if (parsed.relogin) payload.relogin = true
+  }
+  if ('sessionLaunch' in parsed) {
+    let launch: CliSessionLaunchIntent
+    try {
+      launch = decodeLaunchIntent(parsed.sessionLaunch)
+    } catch {
+      throw new Error('remote client entry: the remote launch envelope sessionLaunch is invalid')
+    }
+    if (launch.kind === 'continue') {
+      throw new Error('remote client entry: remote mode has no local workspace mapping for --continue')
+    }
+    payload.sessionLaunch = launch
+  }
+  if ('presetId' in parsed) {
+    if (typeof parsed.presetId !== 'string' || parsed.presetId.trim() === '') {
+      throw new Error('remote client entry: the remote launch presetId must be a non-empty string')
+    }
+    payload.presetId = parsed.presetId
+  }
+  return payload
+}
+
+/** The launcher-supplied facts one remote TUI Client process needs. */
+export interface RemoteLocalClientEntryOptions extends RemoteLaunchPayload {
+  readonly dshAnchor: string
+  readonly profile: string
+}
+
+/** Injectable composition seams for the remote Client entry tests. */
+export interface RemoteLocalClientEntryDeps {
+  readonly env?: NodeJS.ProcessEnv
+  readonly hostModules?: Pick<
+    OfficialClientHostModules,
+    'Context' | 'PluginPackages' | 'Loader' | 'loadProfile' | 'createRuntimeResolution' | 'resolveDshHome' | 'resolveProfileDir'
+  >
+  readonly dshHome?: string
+  readonly stdin?: HiddenTtyInput
+  readonly stderr?: { write(text: string): unknown }
+  readonly fetch?: typeof fetch
+  readonly store?: import('./remote-credential-store.ts').RemoteCredentialStore
+  readonly diag?: import('../../runtime/process/diagnostics.ts').Diag
+  /** Test-only module seams for the process composition boundaries. */
+  readonly modules?: RemoteLocalClientEntryModuleOverrides
+}
+
+/** Injectable process-composition modules for deterministic entry tests. */
+export interface RemoteLocalClientEntryModuleOverrides {
+  readonly authenticateRemoteClient?: typeof import('./remote-auth.ts').authenticateRemoteClient
+  readonly installLocalTransport?: typeof import('./local-transport.ts').installLocalTransport
+  readonly awaitLocalTransportReady?: typeof import('./local-transport.ts').awaitLocalTransportReady
+  readonly mountSurfaceClientDomainPrerequisites?: typeof import('./client-bootstrap.ts').mountSurfaceClientDomainPrerequisites
+  readonly startLocalClient?: typeof import('./client-bootstrap.ts').startLocalClient
+  readonly createRemoteLeaseOwner?: typeof import('../remote/remote-lease-owner.ts').createRemoteLeaseOwner
+}
+
+/** The remote surface runner settlement: no local-only implicit capability. */
+export function remoteRunnerStartupSettlement(input: {
+  readonly surfaceReady: () => void
+  readonly surfaceFailed: (error: unknown) => void
+  readonly presencePeerScope: object
+}): RunnerStartupSettlement {
+  return {
+    surfaceReady: input.surfaceReady,
+    surfaceFailed: input.surfaceFailed,
+    presencePeerScope: input.presencePeerScope,
+  }
+}
+
+/** A remote Client cwd is never a verified Host workspace proof. */
+export const REMOTE_CLIENT_LAUNCH_WORKSPACE: LaunchWorkspaceVerdict = Object.freeze({
+  kind: 'unverified',
+  reason: 'Remote TUI client cwd is not on the Host machine',
+})
+
+function sanitizeRemoteEntryText(text: string): string {
+  return text
+    .replace(/\b(Authorization|Cookie|Set-Cookie)\s*:\s*[^\r\n]*/giu, '$1: <redacted>')
+    .replace(/https?:\/\/[^\s'"]+/giu, '<url>')
+    .replace(/([?&](?:token|cookie|access_token)=)[^&#\s]+/giu, '$1<redacted>')
+    .replace(/[\r\n]+/gu, ' ')
+    .trim()
+    .slice(0, 512)
+}
+
+function isRemoteLoginCancellation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.name === 'RemoteLoginCancelledError' || (error as Error & { code?: unknown }).code === 'REMOTE_LOGIN_CANCELLED'
+}
+
+function remoteEntryFailureLine(error: unknown): string {
+  if (isRemoteLoginCancellation(error)) return 'dsh-pi-tui remote: sign-in cancelled'
+  if (error instanceof Error && (error.name === 'RemoteAuthFailureError' || (error as Error & { code?: unknown }).code === 'HOST_AUTH_FAILED')) {
+    const message = error.message
+    const line = sanitizeRemoteEntryText(message)
+    return `dsh-pi-tui remote: ${line.includes('--relogin') ? line : `${line} (retry with --relogin)`}`
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  const sanitized = sanitizeRemoteEntryText(message)
+  return `dsh-pi-tui remote: ${sanitized === '' ? 'startup failed' : sanitized}`
+}
+
+function remoteEntryExitCode(error: unknown): number {
+  return isRemoteLoginCancellation(error) ? 130 : 1
+}
+
+/**
+ * The remote TUI Client process body: authenticate to the remote Host with
+ * the local 0600 cache, assemble the SAME official Client Domain/UI/runtime
+ * graph as the local surface, await the first exact remote Lease before any
+ * surface mount, and dispose strictly in the trap-1 order. It never calls
+ * `ensureLocalHost`, never creates local discovery/singleton files and never
+ * supplies local-only resume/admin/reload/companion capabilities.
+ */
+export async function runRemoteLocalClientEntry(
+  options: RemoteLocalClientEntryOptions,
+  deps: RemoteLocalClientEntryDeps = {},
+): Promise<number> {
+  const env = deps.env ?? process.env
+  const ownsDiag = deps.diag === undefined
+  const releaseDiagnosticScope = acquireDiagnosticScope('client', env)
+  const diag = deps.diag ?? diagFromEnv(env, 'client')
+  const stderr = deps.stderr ?? process.stderr
+  const startupAbort = new AbortController()
+  let stopping: Promise<number> | undefined
+  let startupPromise: Promise<void> | undefined
+  let resolveStopped: ((code: number) => void) | undefined
+  const stopped = new Promise<number>(resolve => { resolveStopped = resolve })
+  let terminalError: unknown
+  let compositionDone = false
+  let handle: LocalClientHandle | undefined
+  let context: import('@deepseek-ai/cordis').Context | undefined
+  let loaderFiber: Fiber | undefined
+  let clientLoader: import('@deepseek-ai/cordis-plugin-loader').Loader | undefined
+  let startupGate: InteractionStartupGate | undefined
+  let installedTransport: InstalledLocalClientTransport | undefined
+  let transport: LocalClientTransport | undefined
+  let domainPrerequisites: MountedRemoteClientDomainPrerequisites | undefined
+  let mountedDomains: MountedRemoteClientDomains | undefined
+  let interactionDelivery: SplitClientInteractionDeliveryOwner | undefined
+  let leaseOwner: RemoteLeaseOwner | undefined
+  let authSession: RemoteAuthSession | undefined
+  let renewal: RemoteRenewalController | undefined
+  let clientPluginPackages: import('../client-extensions/discovery.ts').CurrentClientPackageLookup | undefined
+  let activeBridge: import('./local-client-surface.ts').LocalClientSurfaceBridge | undefined
+  const fatalReported = { done: false }
+
+  const reportFatalOnce = (error: unknown): void => {
+    if (fatalReported.done) return
+    fatalReported.done = true
+    routeTerminalOutput(2, `${remoteEntryFailureLine(error)}\n`, text => {
+      try { stderr.write(text) } catch { /* best effort */ }
+    })
+  }
+
+  const disposePartial = async (errors: unknown[]): Promise<void> => {
+    const attempt = async (dispose: (() => void | Promise<void>) | undefined): Promise<void> => {
+      if (dispose === undefined) return
+      try { await dispose() } catch (error) { errors.push(error) }
+    }
+    try { interactionDelivery?.dispose() } catch (error) { errors.push(error) }
+    interactionDelivery = undefined
+    if (leaseOwner !== undefined) {
+      try { leaseOwner.dispose() } catch (error) { errors.push(error) }
+      leaseOwner = undefined
+    }
+    if (renewal !== undefined) {
+      const current = renewal
+      renewal = undefined
+      await attempt(() => current.dispose())
+    }
+    if (authSession !== undefined) {
+      const current = authSession
+      authSession = undefined
+      await attempt(() => current.dispose())
+    }
+    if (transport !== undefined) {
+      const current = transport
+      transport = undefined
+      installedTransport = undefined
+      await attempt(() => current.dispose())
+    }
+    if (domainPrerequisites !== undefined) {
+      const current = domainPrerequisites
+      domainPrerequisites = undefined
+      await attempt(() => current.dispose())
+    }
+    if (mountedDomains !== undefined) {
+      const current = mountedDomains
+      mountedDomains = undefined
+      await attempt(() => current.dispose())
+    }
+    try { startupGate?.cancel(terminalError ?? new Error('remote client entry: stop requested during startup')) } catch (error) { errors.push(error) }
+    if (loaderFiber !== undefined) {
+      const current = loaderFiber
+      loaderFiber = undefined
+      await attempt(() => current.dispose())
+    }
+    if (context !== undefined) {
+      const current = context
+      context = undefined
+      await attempt(() => current.fiber.dispose())
+    }
+  }
+
+  const stop = (requestedCode: number, failure?: unknown): Promise<number> => {
+    if (stopping !== undefined) return stopping
+    if (failure !== undefined) terminalError ??= failure
+    startupAbort.abort(failure ?? new Error('remote client entry: stop requested'))
+    stopping = (async (): Promise<number> => {
+      if (startupPromise !== undefined) {
+        try { await startupPromise } catch { /* startup owns no uncaught rejection */ }
+      }
+      const errors: unknown[] = []
+      if (handle !== undefined) {
+        const current = handle
+        handle = undefined
+        try { await current.dispose() } catch (error) { errors.push(error) }
+      } else {
+        await disposePartial(errors)
+      }
+      const fatal = failure ?? terminalError
+      if (fatal !== undefined) reportFatalOnce(fatal)
+      for (const error of errors) {
+        try { diag.warn('remote client entry cleanup failed', { error: sanitizeRemoteEntryText(error instanceof Error ? error.message : String(error)) }) } catch { /* diagnostics never throw */ }
+      }
+      let code = requestedCode
+      if (errors.length > 0 && code === 0) code = 1
+      try { process.stdin.pause() } catch { /* best effort */ }
+      resolveStopped?.(code)
+      resolveStopped = undefined
+      return code
+    })()
+    return stopping
+  }
+
+  const onRemoteSigTerm = (): void => {
+    runDetached('remote client: SIGTERM shutdown', () => stop(0), { diag })
+  }
+  const onRemoteSigInt = (): void => {
+    runDetached('remote client: SIGINT shutdown', () => stop(130), { diag })
+  }
+  const onRemoteTerminalEnd = (): void => {
+    runDetached('remote client: terminal EOF shutdown', () => stop(0), { diag })
+  }
+  process.on('SIGTERM', onRemoteSigTerm)
+  process.on('SIGINT', onRemoteSigInt)
+  const inputStream = (deps.stdin ?? process.stdin) as unknown as {
+    on(event: string, listener: (...args: any[]) => void): unknown
+    removeListener(event: string, listener: (...args: any[]) => void): unknown
+  }
+  inputStream.on('end', onRemoteTerminalEnd)
+  inputStream.on('close', onRemoteTerminalEnd)
+
+  let transportModule: typeof import('./local-transport.ts') | undefined
+  const onTransportFatal = (error: unknown): void => {
+    terminalError ??= error
+    if (stopping !== undefined) return
+    if (!compositionDone) {
+      // A current 401/403 or identity fatal during Domain completion must abort
+      // the pending readiness wait instead of stranding startup.
+      startupAbort.abort(terminalError)
+      return
+    }
+    runDetached('remote client: terminal transport failure', () => stop(1, terminalError), { diag })
+  }
+
+  const start = async (): Promise<void> => {
+    const hostModules = deps.hostModules ?? await loadOfficialClientHost(options.dshAnchor)
+    const dshHome = deps.dshHome ?? hostModules.resolveDshHome()
+    const profileDir = hostModules.resolveProfileDir(options.profile, dshHome)
+    const installedDshVersion = readInstalledDshVersion(options.dshAnchor)
+    const authenticateRemoteClient = deps.modules?.authenticateRemoteClient
+      ?? (await import('./remote-auth.ts')).authenticateRemoteClient
+    transportModule = await import('./local-transport.ts')
+    const auth = await authenticateRemoteClient({
+      dshAnchor: options.dshAnchor,
+      dshVersion: installedDshVersion,
+      dshHome,
+      baseUrl: options.baseUrl,
+      ...(options.relogin === true ? { relogin: true } : {}),
+      ...(deps.store === undefined ? {} : { store: deps.store }),
+      ...(deps.stdin === undefined ? {} : { stdin: deps.stdin }),
+      ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+      stderr,
+      diag,
+      signal: startupAbort.signal,
+    })
+    authSession = auth
+    startupAbort.signal.throwIfAborted()
+    const loadedProfile = hostModules.loadProfile('split-process-client', options.profile, options.dshAnchor)
+    const resolution = await hostModules.createRuntimeResolution({
+      installAnchor: options.dshAnchor,
+      profile: loadedProfile,
+    })
+    context = new hostModules.Context()
+    const clientContext = context
+    const packageFiber = clientContext.plugin(hostModules.PluginPackages as never, { resolution } as never)
+    await packageFiber
+    clientPluginPackages = clientContext.get('pluginPackages') as unknown as
+      import('../client-extensions/discovery.ts').CurrentClientPackageLookup | undefined
+    startupAbort.signal.throwIfAborted()
+    loaderFiber = clientContext.plugin(hostModules.Loader as never, {
+      baseUrl: pathToFileURL(join(profileDir, 'package.json')).href,
+    } as never)
+    await loaderFiber
+    const loader = clientContext.get('loader') as import('@deepseek-ai/cordis-plugin-loader').Loader | undefined
+    if (loader === undefined) throw new Error('remote client entry: the official Cordis Loader did not install')
+    clientLoader = loader
+    startupGate = createInteractionStartupGate()
+    loader.builtins[INTERACTION_STARTUP_GATE] = startupGate.plugin as never
+    await loader.create({ name: `cordis:${INTERACTION_STARTUP_GATE}` })
+    startupAbort.signal.throwIfAborted()
+    if (!startupGate.pending) throw new Error('remote client entry: the interaction startup gate failed before the transport install')
+    const transportApi = transportModule
+    const installLocalTransport = deps.modules?.installLocalTransport ?? transportApi.installLocalTransport
+    installedTransport = await installLocalTransport(clientContext, {
+      mode: 'remote',
+      baseUrl: options.baseUrl,
+      cookieSource: auth.cookieSource,
+      dshVersion: installedDshVersion,
+      dshAnchor: options.dshAnchor,
+      diag,
+      signal: startupAbort.signal,
+      onFatal: onTransportFatal,
+    })
+    transport = installedTransport
+    startupAbort.signal.throwIfAborted()
+    const bootstrap = await import('./client-bootstrap.ts')
+    const mountDomainPrerequisites = deps.modules?.mountSurfaceClientDomainPrerequisites
+      ?? bootstrap.mountSurfaceClientDomainPrerequisites
+    domainPrerequisites = await mountDomainPrerequisites(clientContext, {
+      dshAnchor: options.dshAnchor,
+      profileDir,
+    })
+    const remote = clientContext.get('remote') as unknown as SplitClientInteractionEventsSource | undefined
+    if (remote === undefined) throw new Error('remote client entry: the official Client Remote service did not install')
+    interactionDelivery = createSplitClientInteractionDelivery({
+      remote,
+      sessions: domainPrerequisites.sessions,
+      generation: installedTransport.connection.generation,
+    })
+    const typert = clientContext.get('typert') as unknown as {
+      contexts: { getClient(name: string): unknown }
+    } | undefined
+    const agentResolver = typert?.contexts.getClient('agent')
+    assertInteractionStartupReady(startupGate, agentResolver)
+    startupGate.release()
+    const awaitLocalTransportReady = deps.modules?.awaitLocalTransportReady ?? transportApi.awaitLocalTransportReady
+    transport = await awaitLocalTransportReady(installedTransport, { signal: startupAbort.signal })
+    startupAbort.signal.throwIfAborted()
+    if (terminalError !== undefined) throw terminalError
+    mountedDomains = await domainPrerequisites.complete({ signal: startupAbort.signal })
+    domainPrerequisites = undefined
+    startupAbort.signal.throwIfAborted()
+    if (terminalError !== undefined) throw terminalError
+    const mounted = mountedDomains
+    const remoteClientNamespace = (mounted.remote as unknown as {
+      readonly piTuiRemoteClient?: PiTuiRemoteClientNamespace
+    }).piTuiRemoteClient
+    if (remoteClientNamespace === undefined) {
+      throw new Error('remote client entry: the Host does not provide the required piTuiRemoteClient namespace')
+    }
+    const makeRemoteLeaseOwner = deps.modules?.createRemoteLeaseOwner ?? createRemoteLeaseOwner
+    leaseOwner = makeRemoteLeaseOwner({
+      capability: remoteClientNamespace,
+      generation: transport.connection.generation,
+      diag,
+    })
+    await leaseOwner.ensureLease(startupAbort.signal)
+    startupAbort.signal.throwIfAborted()
+    const remoteAccess = (mounted.remote as unknown as {
+      readonly piTuiRemoteAccess?: {
+        getLoginUrl(request?: { readonly baseUrl?: string }): Promise<import('../../runtime/remote/session-writer-remote.ts').RemoteResultLike<{ readonly url: string }>>
+      }
+    }).piTuiRemoteAccess
+    renewal = auth.startRenewal({
+      getLoginUrl: remoteAccess === undefined
+        ? async () => { throw new Error('the Host does not provide the piTuiRemoteAccess namespace') }
+        : request => remoteAccess.getLoginUrl(request),
+      generation: transport.connection.generation,
+      onAuthFailure: error => {
+        terminalError ??= error
+        if (stopping !== undefined) return
+        if (!compositionDone) {
+          startupAbort.abort(terminalError)
+          return
+        }
+        runDetached('remote client: renewal authentication failure', () => stop(1, error), { diag })
+      },
+      diag,
+      signal: startupAbort.signal,
+    })
+    startupAbort.signal.throwIfAborted()
+    const clientContextForRunner = clientContext
+    const mountRunner: NonNullable<LocalClientComposition['mountRunner']> = async input => {
+      const bridge = createLocalClientSurfaceBridge(code => {
+        runDetached('remote client: surface exit', () => stop(code), { diag })
+      })
+      activeBridge = bridge
+      const { applyRunnerWithRuntime } = await loadBootstrapModule()
+      let runnerFiber: Fiber | undefined
+      try {
+        runnerFiber = clientContextForRunner.plugin(pluginContext => {
+          applyRunnerWithRuntime(pluginContext, input.config, input.override, remoteRunnerStartupSettlement({
+            surfaceReady: () => bridge.markMounted(),
+            surfaceFailed: error => bridge.fail(error),
+            presencePeerScope: clientContextForRunner,
+          }), REMOTE_CLIENT_LAUNCH_WORKSPACE)
+        })
+        await runnerFiber
+      } catch (error) {
+        bridge.fail(error)
+        throw error
+      }
+      const fiber = runnerFiber
+      return {
+        ready: bridge.ready,
+        stopped: bridge.stopped,
+        dispose: async (): Promise<void> => { await fiber.dispose() },
+        ...(fiber.uid == null ? {} : { fiberUid: fiber.uid }),
+      }
+    }
+    clientContextForRunner.provide('appExit', (code: number) => { activeBridge?.requestStop(code) })
+    const startupFacts: LocalClientStartupFacts = {
+      ...(options.sessionLaunch === undefined ? {} : { sessionLaunch: options.sessionLaunch }),
+      ...(options.presetId === undefined ? {} : { presetId: options.presetId }),
+    }
+    const composition: LocalClientComposition = {
+      mode: 'surface',
+      signal: startupAbort.signal,
+      transport,
+      host: { kind: 'remote', identity: auth.identity, baseUrl: auth.baseUrl },
+      dshAnchor: options.dshAnchor,
+      authenticatedFetch: transport.authenticatedFetch,
+      domains: mounted,
+      interactionDelivery,
+      mountRunner,
+      diag,
+      leaseSource: leaseOwner,
+      disposeLeaseSource: async (): Promise<void> => {
+        leaseOwner?.dispose()
+        leaseOwner = undefined
+        if (renewal !== undefined) {
+          const current = renewal
+          renewal = undefined
+          await current.dispose()
+        }
+      },
+      ...(clientLoader === undefined || clientPluginPackages === undefined
+        ? {}
+        : {
+            clientExtensions: {
+              loader: clientLoader,
+              pluginPackages: clientPluginPackages,
+              parentURL: import.meta.url,
+            },
+          }),
+    }
+    const startLocalClientSurface = deps.modules?.startLocalClient ?? bootstrap.startLocalClient
+    const started = await startLocalClientSurface(clientContextForRunner, startupFacts, undefined, composition)
+    handle = started
+    startupAbort.signal.throwIfAborted()
+  }
+
+  try {
+    startupPromise = start()
+    try {
+      await startupPromise
+    } catch (error) {
+      if (stopping !== undefined) return await stopping
+      const failure = terminalError ?? error
+      return await stop(isRemoteLoginCancellation(failure) ? 130 : 1, failure)
+    }
+    if (stopping !== undefined) return await stopping
+    if (terminalError !== undefined) return await stop(1, terminalError)
+    compositionDone = true
+    const code = await stopped
+    return code
+  } finally {
+    process.removeListener('SIGTERM', onRemoteSigTerm)
+    process.removeListener('SIGINT', onRemoteSigInt)
+    inputStream.removeListener('end', onRemoteTerminalEnd)
+    inputStream.removeListener('close', onRemoteTerminalEnd)
+    try { if (ownsDiag) diag.dispose() } catch { /* diagnostics never throw */ }
+    releaseDiagnosticScope()
+  }
+}
+
 export interface CompanionLocalClientEntryDeps {
   readonly env?: NodeJS.ProcessEnv
   readonly hostModules?: Pick<
@@ -3970,78 +4520,92 @@ export async function runCompanionClientLaunch(
 }
 
 if (import.meta.main) {
-  let companionEncoded: string | undefined
-  let companionArgvError: unknown
-  try {
-    companionEncoded = parseCompanionLaunchArgv(process.argv)
-  } catch (error) {
-    companionArgvError = error
-  }
-  if (companionArgvError !== undefined) {
-    process.stderr.write(`companion client failed: ${singleLineCompanionError(companionArgvError)}\n`)
-    process.exitCode = 1
-  } else if (companionEncoded !== undefined) {
-    process.exitCode = await runCompanionClientLaunch(companionEncoded, {
-      onTeardownTimeout: () => {
-        abandonDiagnosticScope()
-        process.stdin.pause()
-        setImmediate(() => { process.exit(1) })
-      },
-    })
-  } else {
+  const remoteEncoded = process.env[REMOTE_LAUNCH_ENVELOPE_ENV]
+  if (remoteEncoded !== undefined && remoteEncoded !== '') {
     try {
-      await runLocalClientEntry(optionsFromEnvironment())
+      const payload = decodeRemoteLaunchEnvelope(remoteEncoded)
+      const { dshAnchor, profile } = optionsFromEnvironment()
+      process.exitCode = await runRemoteLocalClientEntry({ dshAnchor, profile, ...payload })
     } catch (error) {
-      const record = {
-        m4a0: 'failure',
-        processRole: 'client',
-        phase: 'startup',
-        pid: process.pid,
-        ...(error instanceof LocalScopeError ? { code: error.code } : {}),
-        error: error instanceof Error ? error.message : String(error),
-        ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
+      routeTerminalOutput(2, `${remoteEntryFailureLine(error)}\n`, text => {
+        try { process.stderr.write(text) } catch { /* best effort */ }
+      })
+      process.exitCode = remoteEntryExitCode(error)
+    }
+  } else {
+    let companionEncoded: string | undefined
+    let companionArgvError: unknown
+    try {
+      companionEncoded = parseCompanionLaunchArgv(process.argv)
+    } catch (error) {
+      companionArgvError = error
+    }
+    if (companionArgvError !== undefined) {
+      process.stderr.write(`companion client failed: ${singleLineCompanionError(companionArgvError)}\n`)
+      process.exitCode = 1
+    } else if (companionEncoded !== undefined) {
+      process.exitCode = await runCompanionClientLaunch(companionEncoded, {
+        onTeardownTimeout: () => {
+          abandonDiagnosticScope()
+          process.stdin.pause()
+          setImmediate(() => { process.exit(1) })
+        },
+      })
+    } else {
+      try {
+        await runLocalClientEntry(optionsFromEnvironment())
+      } catch (error) {
+        const record = {
+          m4a0: 'failure',
+          processRole: 'client',
+          phase: 'startup',
+          pid: process.pid,
+          ...(error instanceof LocalScopeError ? { code: error.code } : {}),
+          error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof Error && error.stack !== undefined ? { stack: error.stack } : {}),
+        }
+        if (process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface') {
+          // Surface mode owns the tty: a launcher/startup failure is a human line
+          // on stderr plus ONE private Client artifact, never a JSON record on the
+          // terminal. This outer catch covers failures before the body try
+          // (environment/anchor/early assembly), so it owns the `pre-entry` phase
+          // even when no Client Context or record sink exists.
+          const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
+          const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
+          const handoffActive = handoff !== undefined && handoff !== '' && !startupHandoffRestoredInProcess
+          const confirmedHandoff = handoffActive && INSTANCE_ID_PATTERN.test(handoff)
+            && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
+          const exact = confirmedHandoff
+            && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
+            && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
+            ? process.env.SPLIT_PROCESS_CLIENT_SESSION
+            : undefined
+          const line = reportSurfaceClientFatal(
+            error,
+            process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
+            'pre-entry',
+            handoffActive,
+            process.env,
+            error,
+            {
+              target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
+              ...(exact === undefined ? {} : { strictTarget: true }),
+              ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
+                ? { handoffMode: 'host-replacement' as const }
+                : {}),
+              ...(!handoffActive
+                ? {}
+                : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
+              hostDiagnostics: isLocalScopeErrorValue(error),
+              hostRestartHint: false,
+            },
+          )
+          routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
+        } else {
+          writeEntryRecord(record)
+        }
+        process.exit(1)
       }
-      if (process.env.SPLIT_PROCESS_CLIENT_MODE === 'surface') {
-        // Surface mode owns the tty: a launcher/startup failure is a human line
-        // on stderr plus ONE private Client artifact, never a JSON record on the
-        // terminal. This outer catch covers failures before the body try
-        // (environment/anchor/early assembly), so it owns the `pre-entry` phase
-        // even when no Client Context or record sink exists.
-        const handoff = process.env.SPLIT_PROCESS_CLIENT_EXPECTED_INSTANCE_ID
-        const rawHandoffMode = process.env.SPLIT_PROCESS_CLIENT_HANDOFF_MODE
-        const handoffActive = handoff !== undefined && handoff !== '' && !startupHandoffRestoredInProcess
-        const confirmedHandoff = handoffActive && INSTANCE_ID_PATTERN.test(handoff)
-          && (rawHandoffMode === undefined || rawHandoffMode === '' || rawHandoffMode === 'host-replacement')
-        const exact = confirmedHandoff
-          && process.env.SPLIT_PROCESS_CLIENT_SESSION !== undefined
-          && canonicalFullSessionId(process.env.SPLIT_PROCESS_CLIENT_SESSION)
-          ? process.env.SPLIT_PROCESS_CLIENT_SESSION
-          : undefined
-        const line = reportSurfaceClientFatal(
-          error,
-          process.env.SPLIT_PROCESS_PROFILE ?? 'pi-tui',
-          'pre-entry',
-          handoffActive,
-          process.env,
-          error,
-          {
-            target: exact === undefined ? { kind: 'unknown' } : { kind: 'committed', sessionId: exact },
-            ...(exact === undefined ? {} : { strictTarget: true }),
-            ...(confirmedHandoff && rawHandoffMode === 'host-replacement'
-              ? { handoffMode: 'host-replacement' as const }
-              : {}),
-            ...(!handoffActive
-              ? {}
-              : { automatic: { kind: 'failed' as const, detail: 'the replacement Client did not start; it is not retried automatically' } }),
-            hostDiagnostics: isLocalScopeErrorValue(error),
-            hostRestartHint: false,
-          },
-        )
-        routeTerminalOutput(2, `${line}\n`, text => { process.stderr.write(text) })
-      } else {
-        writeEntryRecord(record)
-      }
-      process.exit(1)
     }
   }
 }
