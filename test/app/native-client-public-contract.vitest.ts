@@ -35,7 +35,17 @@ import type {
   NativeForkSessionValue,
   NativeHostIdentity,
   NativeImageAttachmentRef,
+  NativeInteractionMode,
+  NativeInteractionRef,
+  NativeInteractionRespondResult,
   NativeJob,
+  NativeLiveApprovalDecision,
+  NativeObservedApproval,
+  NativeObservedInteraction,
+  NativeObservedInteractionsSnapshot,
+  NativeObservedQuestion,
+  NativeReadPendingInteractionsOptions,
+  NativeRespondInteractionOptions,
   NativeJobChunk,
   NativeJobFollowFrame,
   NativeJsonValue,
@@ -223,8 +233,71 @@ const _sessionShape: AssertAssignable<NativeSession, {
   command(input: NativeCommandInput): Promise<NativeCommandOutcome>
   skills(): Promise<NativeReadResult<readonly NativeSkillDescriptor[]>>
   observeSubagents(listener: (result: NativeReadResult<unknown>) => void): () => void
+  readPendingInteractions(
+    options?: NativeReadPendingInteractionsOptions,
+  ): Promise<NativeCancellableReadResult<NativeObservedInteractionsSnapshot>>
+  answerQuestion(
+    ref: NativeInteractionRef,
+    answer: NativeQuestionAnswer,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult>
+  respondApproval(
+    ref: NativeInteractionRef,
+    decision: NativeLiveApprovalDecision,
+    options?: NativeRespondInteractionOptions,
+  ): Promise<NativeInteractionRespondResult>
   close(): Promise<void>
 }> = true
+const _interactionModeShape: AssertEqual<
+  NativeAttachOptions['interactionMode'],
+  'callbacks' | 'live-query' | undefined
+> = true
+const _interactionRefShape: AssertEqual<NativeInteractionRef, {
+  readonly scopeId: string
+  readonly instanceId: string
+  readonly sessionId: string
+  readonly kind: 'question' | 'approval'
+  readonly eventId: string
+  readonly callId?: string
+}> = true
+const _interactionRefHasNoPrivateWireIdentity: AssertEqual<
+  Extract<'clientId' | 'cookie' | 'Cookie' | 'agent' | 'agentId', keyof NativeInteractionRef>,
+  never
+> = true
+const _observedQuestionShape: AssertAssignable<NativeObservedQuestion, {
+  readonly ref: NativeInteractionRef & { readonly kind: 'question' }
+  readonly timed?: boolean
+  readonly questions: readonly NativeQuestionItem[]
+}> = true
+const _observedApprovalShape: AssertAssignable<NativeObservedApproval, {
+  readonly ref: NativeInteractionRef & { readonly kind: 'approval' }
+  readonly toolName: string
+  readonly reason?: string
+  readonly displayReason?: { readonly en: string; readonly [locale: string]: string }
+}> = true
+const _observedSnapshotCompleteness: AssertEqual<
+  NativeObservedInteractionsSnapshot['completeness'],
+  'observed-only'
+> = true
+const _observedInteractions: AssertEqual<NativeObservedInteraction, NativeObservedQuestion | NativeObservedApproval> = true
+const _liveApprovalDecision: AssertEqual<NativeLiveApprovalDecision, 'allowed-once' | 'rejected'> = true
+const _respondResultKinds: AssertEqual<
+  NativeInteractionRespondResult['kind'],
+  | 'acknowledged-unconfirmed'
+  | 'not-observed'
+  | 'revoked'
+  | 'not-dispatched'
+  | 'rejected'
+  | 'unsupported'
+  | 'unavailable'
+  | 'stale'
+  | 'closed'
+  | 'unknown'
+> = true
+const _respondHasNoWinnerClaim: AssertEqual<
+  Extract<NativeInteractionRespondResult, { readonly kind: 'accepted' | 'won' }>,
+  never
+> = true
 const _skillDescriptorShape: AssertAssignable<NativeSkillDescriptor, {
   readonly name: string
   readonly description: string
@@ -1247,6 +1320,51 @@ test('the packed native-client declaration exports structural MCP manager types 
   for (const field of ['authorization', 'authorizationUrl', 'env', 'headers', 'token', 'config', 'credentials', 'command', 'url', 'args']) {
     assert.doesNotMatch(mcpRegion, new RegExp(`\\b${field}\\??\\s*:`), `the MCP declaration must not expose ${field}`)
   }
+})
+
+test('the packed native-client declaration exports structural live interaction types with no Host or wire identity leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of [
+    'NativeInteractionMode',
+    'NativeInteractionRef',
+    'NativeObservedQuestion',
+    'NativeObservedApproval',
+    'NativeObservedInteraction',
+    'NativeReadPendingInteractionsOptions',
+    'NativeObservedInteractionsSnapshot',
+    'NativeLiveApprovalDecision',
+    'NativeRespondInteractionOptions',
+    'NativeInteractionRespondResult',
+  ]) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /readonly interactionMode\?: NativeInteractionMode;/)
+  assert.match(declaration,
+    /readPendingInteractions\(options\?: NativeReadPendingInteractionsOptions\): Promise<NativeCancellableReadResult<NativeObservedInteractionsSnapshot>>;/)
+  assert.match(declaration,
+    /answerQuestion\(ref: NativeInteractionRef, answer: NativeQuestionAnswer, options\?: NativeRespondInteractionOptions\): Promise<NativeInteractionRespondResult>;/)
+  assert.match(declaration,
+    /respondApproval\(ref: NativeInteractionRef, decision: NativeLiveApprovalDecision, options\?: NativeRespondInteractionOptions\): Promise<NativeInteractionRespondResult>;/)
+
+  const regionStart = declaration.indexOf('//#region src/app/remote-process/native-client-interactions.d.ts')
+  assert.notEqual(regionStart, -1)
+  const regionEnd = declaration.indexOf('//#endregion', regionStart)
+  assert.notEqual(regionEnd, -1)
+  const interactionRegion = declaration.slice(regionStart, regionEnd)
+  assert.match(interactionRegion, /readonly completeness: 'observed-only';/)
+  assert.match(interactionRegion, /type NativeLiveApprovalDecision = 'allowed-once' \| 'rejected';/)
+  assert.match(interactionRegion, /readonly kind: 'acknowledged-unconfirmed';/)
+  assert.match(interactionRegion, /readonly kind: 'not-observed';/)
+  assert.match(interactionRegion, /readonly kind: 'revoked';/)
+  assert.doesNotMatch(interactionRegion, /readonly kind: 'accepted'|readonly kind: 'won'/)
+  assert.doesNotMatch(interactionRegion, /\bclientId\b|\bCookie\b|\bcookie\b|\bagentId\b|\bagent\b/)
+  assert.doesNotMatch(interactionRegion,
+    /\bNativeLiveInteractionWire\b|\bNativeLiveInteractions\b|\bNativeLiveInteractionView\b|\bcreateNativeLiveInteractions\b|\bNativeLiveInteractionResultOutbound\b|\bNativeLiveInteractionWireMeta\b|\bofficialQuestionAnswers\b/)
+  assert.doesNotMatch(declaration, /@deepseek-ai|RemoteResult|\bSessionId\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
 })
 
 describe('shared Session create fact decoder', () => {

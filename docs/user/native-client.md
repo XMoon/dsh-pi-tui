@@ -238,6 +238,7 @@ The public operations are:
 - `prompt`, `cancel`, `updateQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
 - `commands`, `command`, `skills`, `observeSubagents`
+- `readPendingInteractions`, `answerQuestion`, `respondApproval` (owned handle, `interactionMode: 'live-query'` only)
 
 The root passive reads never open, retain or activate a Session.
 `readSessionInfo` consumes one real official `follow` opening as metadata: its
@@ -618,6 +619,27 @@ an eligible handle for the same Session binding and generation may receive the
 still-pending invocation. The callback signal revokes that local delivery; root
 close, generation loss or official settlement prevents a late answer. Continued
 answers still require their official keyed continued state.
+
+Attaching with `interactionMode: 'live-query'` (mutually exclusive with
+`onQuestion`/`onApproval`; the default `'callbacks'` mode is unchanged) exposes
+`readPendingInteractions({ waitMs?, signal? })`,
+`answerQuestion(ref, answer, { signal? })` and
+`respondApproval(ref, 'allowed-once' | 'rejected', { signal? })` on the owned
+handle. Its snapshot is `completeness: 'observed-only'` for this exact Session
+handle, never a complete pending enumeration and an empty snapshot never proves
+nothing is pending. A copyable `NativeInteractionRef` carries `scopeId`,
+`instanceId`, `sessionId`, `kind`, the official Host `eventId` and an optional
+`callId` — never a client id, Cookie or Agent reference. Other Sessions'
+deliveries stay parked: this Client never calls `next()` for them and never
+answers on their behalf. `respondApproval` accepts only `'allowed-once' |
+'rejected'`. An unknown `eventId` is `not-observed` (a reference for another
+scope, instance, Session or kind is `rejected`) with no outbound RPC;
+`revoked` means the official delivery ended before any response was dispatched;
+`acknowledged-unconfirmed` means only that the Host acknowledged the
+`$events/result` request and never that this Client's answer won. Any dispatched
+outcome that cannot be confirmed is `unknown` and is never retried. Authoritative
+full pending enumeration, a strong winner receipt, and cross-process continued
+Question responses are not claimed by this mode.
 
 ## Official semantics and limits
 
