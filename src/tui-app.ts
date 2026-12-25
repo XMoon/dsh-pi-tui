@@ -2690,7 +2690,9 @@ export interface TuiAppOptions {
    * progress state so the FIRST terminal acquisition asserts the FINAL state
    * directly: without it a fresh TuiApp starts idle, writes `clear` at the
    * mount and only then receives the latched `running` — a sub-frame
-   * idle -> working flash on the pane (plan addendum §25). Defaults to false.
+   * idle -> working flash on the pane (plan addendum §25). This latch holds
+   * the main-Agent running truth only; compaction and Task Center active work
+   * enter through their own setters after the mount. Defaults to false.
    */
   initialTerminalProgress?: boolean
   /**
@@ -4012,14 +4014,20 @@ export class TuiApp {
   /**
    * The authoritative main-Agent RUNNING truth (OSC 9;4 — plan §6). It is the
    * fence that keeps a retired/child Agent from ever showing progress, and one
-   * of the inputs {@link convergeTerminalPresentation} folds (this truth,
-   * the canonical `RunPhase` and the lifecycle-owned `agentInputWait` fact).
-   * Presentation state only, never a second Agent lifecycle authority: it
-   * survives a stop() because ProcessTerminal.stop() clears the physical
-   * indicator and its keepalive, and every TuiApp-owned screen (re)start
-   * re-asserts the effective value.
+   * of the inputs {@link convergeTerminalPresentation} folds (main Agent
+   * running, unsuspended compaction and Task Center active work via
+   * {@link effectiveTerminalProgressActive}). Presentation state only, never a
+   * second Agent lifecycle authority: it survives a stop() because
+   * ProcessTerminal.stop() clears the physical indicator and its keepalive,
+   * and every TuiApp-owned screen (re)start re-asserts the effective value.
    */
   private terminalProgressActive = false
+  /** Presentation-only fail-closed fences: set on Remote connection loss /
+   *  progress-stream failure so stale pre-outage Task/Compaction facts never
+   *  pin OSC 9;4 / 7501 to `working` or poison Herdr on requalification. Each
+   *  clears automatically on its next authoritative setter commit. */
+  private terminalProgressTaskSuspended = false
+  private terminalProgressCompactionSuspended = false
   /**
    * The optional READ-ONLY logical-status observer (an external Pane reporter).
    * It receives the already-derived main-Agent status after a fact commit and
@@ -6844,10 +6852,13 @@ export class TuiApp {
   /**
    * Project the authoritative main-Agent running truth and the ALREADY SETTLED
    * outcome of the current interval onto the terminal's native presentation
-   * (plan §4.4). The terminal protocols — OSC 9;4 plus its keepalive, and the
-   * OSC 7501 record — stay owned by the injected `Terminal` and this writer;
-   * the application evidence fold owns the OUTCOME decision, so this method
-   * never classifies a turn itself.
+   * (plan §4.4). This writer holds the main-Agent truth only — background
+   * compaction and Task Center active work enter through
+   * {@link setCompactionPhase} / {@link setTaskSummary}. The terminal
+   * protocols — OSC 9;4 plus its keepalive, and the OSC 7501 record — stay
+   * owned by the injected `Terminal` and this writer; the application evidence
+   * fold owns the OUTCOME decision, so this method never classifies a turn
+   * itself.
    *
    * ONE atomic commit: `active` and `outcome` are the two halves of one
    * semantic presentation. `active=true` forces the stale settled outcome back
@@ -6868,6 +6879,27 @@ export class TuiApp {
     if (this.terminalProgressActive === active && this.terminalProgressOutcome === settled) return
     this.terminalProgressActive = active
     this.terminalProgressOutcome = settled
+    this.publishProgramStatus()
+    this.convergeTerminalPresentation(false)
+  }
+
+  /**
+   * Atomically fail-close terminal progress after a Remote connection loss
+   * or progress-stream failure: retires main `(active, outcome)` to
+   * `(false, 'idle')` AND suspends stale background task/compaction truths
+   * in ONE commit (no stuck `working`, no transient `done`/`error` flash,
+   * and no Task Browser teardown).
+   */
+  failClosedTerminalProgress(): void {
+    const changed = this.terminalProgressActive
+      || this.terminalProgressOutcome !== 'idle'
+      || !this.terminalProgressTaskSuspended
+      || !this.terminalProgressCompactionSuspended
+    if (!changed) return
+    this.terminalProgressTaskSuspended = true
+    this.terminalProgressCompactionSuspended = true
+    this.terminalProgressActive = false
+    this.terminalProgressOutcome = 'idle'
     this.publishProgramStatus()
     this.convergeTerminalPresentation(false)
   }
@@ -7003,34 +7035,54 @@ export class TuiApp {
   }
 
   /**
-   * The effective pane state for the current inputs: the main-Agent running
-   * truth alone for every ordinary terminal, refined for Tern by the canonical
-   * phase AND the lifecycle-owned `agentInputWait` fact (whether the Agent is
-   * BLOCKED on the presented wait). The canonical `RunPhase` only says "a
-   * question/approval is on screen": a Client-local flow (`/login` authorization,
-   * a plugin confirm) and a CONTINUED late-answer form whose Agent already
-   * continued leave the pane working while the Agent keeps running. Pure.
+   * The effective terminal-progress active truth: the main Agent running
+   * truth, an unsuspended in-flight compaction (including standalone idle
+   * compaction), or the unsuspended Task Center's active work. The main
+   * Agent's proven outcome stays in `terminalProgressOutcome` and is exposed
+   * again only when this is false.
+   */
+  private effectiveTerminalProgressActive(): boolean {
+    const compactionActive = !this.terminalProgressCompactionSuspended
+      && this.compactionPhase !== 'idle'
+    const taskActive = !this.terminalProgressTaskSuspended
+      && this.taskSummaryRich
+      && (this.taskSummary.runningJobs > 0 || this.taskSummary.runningAgents > 0)
+    return this.terminalProgressActive || compactionActive || taskActive
+  }
+
+  /**
+   * The effective pane state for the current inputs: the effective active-work
+   * truth (main running + compaction + Task Center active work) for every
+   * ordinary terminal, refined for Tern by the canonical phase AND the
+   * lifecycle-owned `agentInputWait` fact. `blocked`/`paused` still require
+   * the main Agent itself to be running AND blocked on the presented wait. The
+   * canonical `RunPhase` only says "a question/approval is on screen": a
+   * Client-local flow (`/login` authorization, a plugin confirm) and a
+   * CONTINUED late-answer form whose Agent already continued leave the pane
+   * working while the Agent keeps running. Pure.
    */
   private effectiveTerminalProgressState(
     phase: RunPhase = this.statusStore.snapshot().activity.phase,
   ): TerminalProgressState {
-    if (!this.ternTerminal) return this.terminalProgressActive ? 'indeterminate' : 'clear'
-    return ternProgressState(this.terminalProgressActive, phase, this.agentInputWaitActive())
+    const active = this.effectiveTerminalProgressActive()
+    if (!this.ternTerminal) return active ? 'indeterminate' : 'clear'
+    return ternProgressState(active, phase, this.terminalProgressActive && this.agentInputWaitActive())
   }
 
   /**
-   * The effective OSC 7501 record for the current inputs: the running truth,
-   * the canonical phase, the lifecycle-owned `agentInputWait` fact and the
-   * already-settled outcome. Pure projection — the classification stays with
-   * the application evidence fold.
+   * The effective OSC 7501 record for the current inputs: the effective
+   * active-work truth (main running + compaction + Task Center active work),
+   * the canonical phase, the lifecycle-owned `agentInputWait` fact (gated by
+   * the main Agent's own running truth) and the already-settled outcome. Pure
+   * projection — the classification stays with the application evidence fold.
    */
   private effectiveProgramStatus(
     phase: RunPhase = this.statusStore.snapshot().activity.phase,
   ): ProgramStatus {
     return deriveProgramStatus(
-      this.terminalProgressActive,
+      this.effectiveTerminalProgressActive(),
       phase,
-      this.agentInputWaitActive(),
+      this.terminalProgressActive && this.agentInputWaitActive(),
       this.terminalProgressOutcome,
     )
   }
@@ -15705,7 +15757,12 @@ export class TuiApp {
    * a standalone one clears the row).
    */
   setCompactionPhase(phase: CompactionPhase): void {
-    if (this.compactionPhase === phase) return
+    const wasSuspended = this.terminalProgressCompactionSuspended
+    this.terminalProgressCompactionSuspended = false
+    if (this.compactionPhase === phase) {
+      if (wasSuspended) this.projectActivity()
+      return
+    }
     this.compactionPhase = phase
     this.reconcileWorkingRow()
     // The activity projection's store notify re-renders the footer.
@@ -27057,15 +27114,21 @@ export class TuiApp {
     // status is derived from, so the read-only external observer runs after it
     // and before the terminal projection (which re-reads the newest inputs).
     this.publishProgramStatus()
-    // The activity phase is an input of BOTH projections: a wait that opens or
-    // settles while the main Agent keeps running moves the Tern pane state AND
-    // the OSC 7501 blocked record immediately. Convergence reads the phase from
-    // the store at WRITE time (the commit above is synchronous), so a
-    // re-entrant write that moves the phase again also invalidates this
-    // projection's remaining branches. On a non-Tern terminal whose mode does
-    // not select OSC 7501 the effective 9;4 state does not depend on the phase,
-    // so this stays inert there (each protocol dedupes before any write).
-    if (this.ternTerminal || emitsOsc7501(this.terminalProgressMode)) {
+    // The activity phase and the effective active-work truth are inputs of
+    // BOTH projections: a wait that opens or settles while the main Agent keeps
+    // running moves the Tern pane state AND the OSC 7501 blocked record
+    // immediately, and a Task summary / compaction change moves the 9;4 state
+    // too. Convergence reads the phase from the store at WRITE time (the commit
+    // above is synchronous), so a re-entrant write that moves the phase again
+    // also invalidates this projection's remaining branches. Every selected
+    // protocol converges here; a non-Tern terminal without OSC 7501 still needs
+    // the 9;4 convergence, and the per-protocol dedupe keeps repeated inputs
+    // inert.
+    if (
+      emitsOsc94(this.terminalProgressMode)
+      || this.ternTerminal
+      || emitsOsc7501(this.terminalProgressMode)
+    ) {
       this.convergeTerminalPresentation(false)
     }
   }
@@ -27449,6 +27512,7 @@ export class TuiApp {
 
   /** Commit the runtime-owned Task Center totals and failure attention. */
   setTaskSummary(summary: TaskBrowserSummary): void {
+    this.terminalProgressTaskSuspended = false
     this.taskSummary = { ...summary }
     this.taskSummaryRich = true
     this.tasksActive = this.questionAttentionCount > 0

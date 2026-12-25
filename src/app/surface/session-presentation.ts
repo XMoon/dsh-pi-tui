@@ -409,6 +409,11 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     // so the old session's running badge must not hang on the footer until
     // it lands (a failed listing must never leave a stale badge either).
     deps.surface.resetTasks()
+    // The old session's compaction bracket is session-scoped too: clear the
+    // routing's compacting id and the app's compaction phase together with the
+    // Task Center reset, so the new session's async hydrate window can never
+    // inherit the old `working`.
+    deps.surface.applyResumedCompaction(undefined, false, 'idle', false)
     // The pending-input presentation is session-scoped too: clear old
     // semantic rows AND local submission echoes at the synchronous
     // generation boundary before the new subject is published. The
@@ -445,6 +450,7 @@ export function createSessionPresentation<Event extends SessionPresentationEvent
     statsFolder = new StatsFolder()
     deps.surface.display.setSearchResult(0, 0)
     deps.surface.resetTasks()
+    deps.surface.applyResumedCompaction(undefined, false, 'idle', false)
     deps.submission.clearPending()
     deps.surface.resetPendingPresentation()
     deps.viewer.teardownForSessionSwap()

@@ -2263,6 +2263,11 @@ export function applyRunnerWithRuntime(
       // committed by `Surface.applyRemoteMainProgress` (never notified).
       surface.setCompletionOwner(sessionId)
       surface.setScheduledTaskCount(sessionScheduleObserver?.countForSession(sessionId) ?? 0)
+      /** Whether this owner attempt's generation-lifecycle fail-closed has
+       *  suspended background progress, so the next watch's start must
+       *  re-hydrate the Task Center once. A stream failure recovers through
+       *  the next generation change, whose fail-closed always runs first. */
+      let progressFailedClosed = false
       /** Start the ONE progress watch pinned to one official generation. */
       const startProgressWatch = (watchedGeneration: unknown): void => {
         remoteProgressHandle?.dispose()
@@ -2311,10 +2316,7 @@ export function applyRunnerWithRuntime(
               && !progressController.signal.aborted
               && Object.is(remoteSources.commandSource.connectionGeneration(), watchedGeneration)) {
               herdrReporter?.setQualified(false)
-              surface.applyRemoteMainProgress(
-                { kind: 'snapshot', restart: true, running: false, outcome: 'idle' },
-                sessionId,
-              )
+              surface.failClosedRemoteProgress(sessionId)
             }
           }
         }, { diag, sessionId: () => sessionId })
@@ -2337,16 +2339,22 @@ export function applyRunnerWithRuntime(
         // through the next watch's authoritative Host snapshot.
         revokeQualification: () => { herdrReporter?.setQualified(false) },
         failClosedPresentation: () => {
-          surface.applyRemoteMainProgress(
-            { kind: 'snapshot', restart: true, running: false, outcome: 'idle' },
-            sessionId,
-          )
+          progressFailedClosed = true
+          surface.failClosedRemoteProgress(sessionId)
         },
         disposeWatch: () => {
           remoteProgressHandle?.dispose()
           remoteProgressHandle = undefined
         },
-        startWatch: generation => { startProgressWatch(generation) },
+        startWatch: generation => {
+          const recovering = progressFailedClosed
+          progressFailedClosed = false
+          startProgressWatch(generation)
+          if (recovering) {
+            surface.refreshTasks()
+            surface.refreshAgents()
+          }
+        },
       })
       remoteProgressGenerationHandle = progressGeneration
       progressGeneration.observeCurrent()

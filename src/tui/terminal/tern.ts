@@ -32,16 +32,18 @@ export function ternCwdSequence(cwd: string): string | undefined {
 }
 
 /**
- * The OSC 9;4 state Tern should show for the authoritative main-Agent running
- * truth, the canonical surface `RunPhase` and the lifecycle-owned `agentInputWait`
- * fact (whether the Agent is BLOCKED on the wait that owns the response surface)
+ * The OSC 9;4 state Tern should show for the effective active-work truth, the
+ * canonical surface `RunPhase` and the lifecycle-owned `agentInputWait` fact
+ * (whether the Agent is BLOCKED on the wait that owns the response surface)
  * — plan §6.2 + the Agent-blocking-wait addendum §20.
- * This is a presentation-only mapping — the running flag stays PR #230's
- * main-Agent fence and no second semantic authority is introduced:
+ * This is a presentation-only mapping — the active flag folds the main Agent
+ * running truth with unsuspended compaction and Task Center active work, and
+ * `agentInputWait` is gated by the main Agent's own running truth; no second
+ * semantic authority is introduced:
  *
- * - not running               -> `clear`
- * - running + an Agent-BLOCKING wait phase -> `paused` (Tern `waiting_input`)
- * - running + anything else   -> `indeterminate` (Tern `working`)
+ * - not active               -> `clear`
+ * - active + an Agent-BLOCKING wait phase -> `paused` (Tern `waiting_input`)
+ * - active + anything else   -> `indeterminate` (Tern `working`)
  *
  * The phase alone is NOT enough: `waiting-question` only means "a question owns
  * the response surface", which is also true for a Client-local flow (`/login`
@@ -51,11 +53,11 @@ export function ternCwdSequence(cwd: string): string | undefined {
  * local dialog nor a continued question can claim the pane's `waiting_input`.
  */
 export function ternProgressState(
-  running: boolean,
+  active: boolean,
   phase: RunPhase,
   agentInputWait: boolean,
 ): TerminalProgressState {
-  if (!running) return 'clear'
+  if (!active) return 'clear'
   const waitPhase = phase === 'waiting-approval' || phase === 'waiting-question'
   return waitPhase && agentInputWait ? 'paused' : 'indeterminate'
 }
