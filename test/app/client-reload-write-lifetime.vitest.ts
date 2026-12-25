@@ -731,7 +731,13 @@ test('an unknown ! outcome writes no Session result and is never replayed', asyn
     'the unknown outcome keeps its specific terminal reason without a generic settled acknowledgement')
 })
 
-test('an infrastructure rejection after Esc stays unknown, while a clean caller cancellation stays aborted', async () => {
+// Owner/port contract: when the shell port delivers an infrastructure
+// rejection after Esc, the user-shell task must not relabel it as ordinary
+// cancellation. (The pinned official Client gateway currently folds post-abort
+// RPC settlements into gateway/cancelled before they reach the port; the
+// adapter boundary and this limitation are pinned in
+// remote-host-user-shell-wire.vitest.ts.)
+test('an infrastructure rejection delivered after Esc stays unknown, while a clean caller cancellation stays aborted', async () => {
   const harness = startShellHarness()
   harness.controller.submit('! echo managed-range')
   await drainMicrotasks()
