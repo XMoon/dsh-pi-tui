@@ -45,6 +45,7 @@ import type {
   LinuxKernelProcessIdentity,
   Win32KernelProcessIdentity,
 } from '../native-process/identity.ts'
+import { parsePiTuiRemoteLeaseId } from './pi-tui-remote-client-contract.ts'
 
 /** The npm package that owns the private Remote methods. */
 export const PI_TUI_SESSION_ALLOCATION_PACKAGE = '@xmoon76/dsh-pi-tui'
@@ -63,6 +64,18 @@ export const PI_TUI_SESSION_ALLOCATION_RESERVE_ENDPOINT =
 /** The sync endpoint's stable identity. */
 export const PI_TUI_SESSION_ALLOCATION_SYNC_ENDPOINT =
   '@xmoon76/dsh-pi-tui#piTuiSessionAllocation/sync'
+
+/** The lease-aware allocate endpoint's stable identity. */
+export const PI_TUI_SESSION_ALLOCATION_ALLOCATE_REMOTE_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiSessionAllocation/allocateRemote'
+
+/** The lease-aware reserve endpoint's stable identity. */
+export const PI_TUI_SESSION_ALLOCATION_RESERVE_REMOTE_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiSessionAllocation/reserveRemote'
+
+/** The lease-aware sync endpoint's stable identity. */
+export const PI_TUI_SESSION_ALLOCATION_SYNC_REMOTE_ENDPOINT =
+  '@xmoon76/dsh-pi-tui#piTuiSessionAllocation/syncRemote'
 
 /** The closed Host refusal vocabulary. Every one is a PROVEN pre-create or
  *  pre-transfer refusal: no official Session create/reserve happened. */
@@ -141,10 +154,51 @@ export interface SessionAllocationReserved {
   readonly claimId: number
 }
 
+/** One remote Lease's claim cut: the exact lease, revision and kept tokens.
+ *  It NEVER carries a kernel process identity — a remote Client has no
+ *  authoritative local process birth on the Host. */
+export interface SessionAllocationRemoteClaimCut {
+  readonly leaseId: string
+  readonly revision: number
+  readonly keep: readonly number[]
+}
+
+/** One remote atomic automatic allocation intent. */
+export type SessionAllocationRemoteAllocate =
+  | (SessionAllocationRemoteClaimCut & {
+      readonly kind: 'workspace-new'
+      readonly workspaceId: string
+      readonly agentPreset?: string
+      readonly candidateIds: readonly string[]
+    })
+  | (SessionAllocationRemoteClaimCut & {
+      readonly kind: 'fresh'
+      readonly workspaceId: string
+      readonly agentPreset?: string
+      readonly sessionId: string
+    })
+
+/** One remote explicit main-surface reservation (no handoff on remote). */
+export interface SessionAllocationRemoteReserve extends SessionAllocationRemoteClaimCut {
+  readonly sessionId: string
+}
+
+/** One successful remote allocation: the ACTUAL Host identity, the optional
+ *  claim token (present ONLY when the captured lease was still current when
+ *  the create settled) and the requested candidate correlation. */
+export interface SessionAllocationRemoteAllocated {
+  readonly sessionId: string
+  readonly claimId?: number
+  readonly requestedSessionId?: string
+}
+
 /** The wire result envelopes as the Client generated Remote receives them. */
 export type PiTuiSessionAllocationAllocateCall = RemoteResult<SessionAllocationAllocated>
 export type PiTuiSessionAllocationReserveCall = RemoteResult<SessionAllocationReserved>
 export type PiTuiSessionAllocationSyncCall = RemoteResult<void>
+export type PiTuiSessionAllocationAllocateRemoteCall = RemoteResult<SessionAllocationRemoteAllocated>
+export type PiTuiSessionAllocationReserveRemoteCall = RemoteResult<SessionAllocationReserved>
+export type PiTuiSessionAllocationSyncRemoteCall = RemoteResult<void>
 
 /** The mounted Client namespace slice this adapter consumes. */
 export interface PiTuiSessionAllocationNamespace {
@@ -160,6 +214,18 @@ export interface PiTuiSessionAllocationNamespace {
     request: SessionAllocationClaimCut,
     signal?: AbortSignal,
   ): Promise<PiTuiSessionAllocationSyncCall>
+  allocateRemote(
+    request: SessionAllocationRemoteAllocate,
+    signal?: AbortSignal,
+  ): Promise<PiTuiSessionAllocationAllocateRemoteCall>
+  reserveRemote(
+    request: SessionAllocationRemoteReserve,
+    signal?: AbortSignal,
+  ): Promise<PiTuiSessionAllocationReserveRemoteCall>
+  syncRemote(
+    request: SessionAllocationRemoteClaimCut,
+    signal?: AbortSignal,
+  ): Promise<PiTuiSessionAllocationSyncRemoteCall>
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
@@ -176,6 +242,18 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       request: SessionAllocationClaimCut,
       signal?: AbortSignal,
     ) => Promise<PiTuiSessionAllocationSyncCall>
+    'piTuiSessionAllocation/allocateRemote': (
+      request: SessionAllocationRemoteAllocate,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiSessionAllocationAllocateRemoteCall>
+    'piTuiSessionAllocation/reserveRemote': (
+      request: SessionAllocationRemoteReserve,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiSessionAllocationReserveRemoteCall>
+    'piTuiSessionAllocation/syncRemote': (
+      request: SessionAllocationRemoteClaimCut,
+      signal?: AbortSignal,
+    ) => Promise<PiTuiSessionAllocationSyncRemoteCall>
   }
 
   interface TypertRemoteNamespaceMap {
@@ -192,6 +270,18 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
         request: SessionAllocationClaimCut,
         signal?: AbortSignal,
       ) => Promise<PiTuiSessionAllocationSyncCall>
+      allocateRemote: (
+        request: SessionAllocationRemoteAllocate,
+        signal?: AbortSignal,
+      ) => Promise<PiTuiSessionAllocationAllocateRemoteCall>
+      reserveRemote: (
+        request: SessionAllocationRemoteReserve,
+        signal?: AbortSignal,
+      ) => Promise<PiTuiSessionAllocationReserveRemoteCall>
+      syncRemote: (
+        request: SessionAllocationRemoteClaimCut,
+        signal?: AbortSignal,
+      ) => Promise<PiTuiSessionAllocationSyncRemoteCall>
     }
   }
 }
@@ -523,6 +613,171 @@ export const PI_TUI_SESSION_ALLOCATION_SYNC: InvocationDescriptor = {
   invocation: { kind: 'direct' },
   parameters: [
     { name: 'request', wire: 'request', source: 'json', codec: CLAIM_CUT_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: VOID_CODEC,
+}
+
+/** Validate and detach one remote Lease claim cut. */
+export function parseSessionAllocationRemoteClaimCut(
+  value: unknown,
+  label = 'piTuiSessionAllocation remote claim cut',
+): SessionAllocationRemoteClaimCut {
+  const record = recordOf(value, label)
+  exactKeys(record, ['leaseId', 'revision', 'keep'], label)
+  requiredKeys(record, ['leaseId', 'revision', 'keep'], label)
+  const keep = record.keep
+  if (!Array.isArray(keep)) throw new TypeError(`${label}: keep must be an array`)
+  const tokens: number[] = []
+  for (const token of keep) {
+    const parsed = positiveSafeInteger(token, `${label} keep token`)
+    if (tokens.includes(parsed)) throw new TypeError(`${label}: keep contains a duplicate token`)
+    tokens.push(parsed)
+  }
+  return {
+    leaseId: parsePiTuiRemoteLeaseId(record.leaseId),
+    revision: positiveSafeInteger(record.revision, `${label} revision`),
+    keep: tokens,
+  }
+}
+
+/** Validate and detach one remote `allocate` request. */
+export function parseSessionAllocationRemoteAllocate(value: unknown): SessionAllocationRemoteAllocate {
+  const label = 'piTuiSessionAllocation remote allocate request'
+  const record = recordOf(value, label)
+  requiredKeys(record, ['kind', 'workspaceId'], label)
+  const workspaceId = nonEmptyString(record.workspaceId, `${label} workspaceId`)
+  const agentPreset = record.agentPreset === undefined
+    ? undefined
+    : nonEmptyString(record.agentPreset, `${label} agentPreset`)
+  const cut = parseSessionAllocationRemoteClaimCut({
+    leaseId: record.leaseId,
+    revision: record.revision,
+    keep: record.keep,
+  }, label)
+  if (record.kind === 'workspace-new') {
+    exactKeys(record, ['kind', 'leaseId', 'revision', 'keep', 'workspaceId', 'agentPreset', 'candidateIds'], label)
+    return {
+      ...cut,
+      kind: 'workspace-new',
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      candidateIds: parseCandidateIds(record.candidateIds, label),
+    }
+  }
+  if (record.kind === 'fresh') {
+    exactKeys(record, ['kind', 'leaseId', 'revision', 'keep', 'workspaceId', 'agentPreset', 'sessionId'], label)
+    return {
+      ...cut,
+      kind: 'fresh',
+      workspaceId,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      sessionId: nonEmptyString(record.sessionId, `${label} sessionId`),
+    }
+  }
+  throw new TypeError(`${label}: unknown kind ${JSON.stringify(record.kind)}`)
+}
+
+/** Validate and detach one remote `reserve` request (handoff is not a remote
+ *  path: an unknown field is rejected by the strict codec). */
+export function parseSessionAllocationRemoteReserve(value: unknown): SessionAllocationRemoteReserve {
+  const label = 'piTuiSessionAllocation remote reserve request'
+  const record = recordOf(value, label)
+  exactKeys(record, ['leaseId', 'revision', 'keep', 'sessionId'], label)
+  requiredKeys(record, ['leaseId', 'revision', 'keep', 'sessionId'], label)
+  return {
+    ...parseSessionAllocationRemoteClaimCut({
+      leaseId: record.leaseId,
+      revision: record.revision,
+      keep: record.keep,
+    }, label),
+    sessionId: nonEmptyString(record.sessionId, `${label} sessionId`),
+  }
+}
+
+/** Validate and detach one remote allocation receipt: the claim token is
+ *  optional because the Host may have created the Session after the exact
+ *  lease was invalidated. */
+export function parseSessionAllocationRemoteAllocated(value: unknown): SessionAllocationRemoteAllocated {
+  const label = 'piTuiSessionAllocation remote allocate result'
+  const record = recordOf(value, label)
+  exactKeys(record, ['sessionId', 'claimId', 'requestedSessionId'], label)
+  requiredKeys(record, ['sessionId'], label)
+  const requested = record.requestedSessionId === undefined
+    ? undefined
+    : nonEmptyString(record.requestedSessionId, `${label} requestedSessionId`)
+  return {
+    sessionId: nonEmptyString(record.sessionId, `${label} sessionId`),
+    ...(record.claimId === undefined ? {} : { claimId: positiveSafeInteger(record.claimId, `${label} claimId`) }),
+    ...(requested === undefined ? {} : { requestedSessionId: requested }),
+  }
+}
+
+const REMOTE_CLAIM_CUT_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_SESSION_ALLOCATION_NAMESPACE}:remoteClaimCut`,
+  create: () => ({ parse: parseSessionAllocationRemoteClaimCut }),
+  decode: parseSessionAllocationRemoteClaimCut,
+}
+
+const REMOTE_ALLOCATE_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_SESSION_ALLOCATION_NAMESPACE}:allocateRemote`,
+  create: () => ({ parse: parseSessionAllocationRemoteAllocate }),
+  decode: parseSessionAllocationRemoteAllocate,
+}
+
+const REMOTE_RESERVE_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_SESSION_ALLOCATION_NAMESPACE}:reserveRemote`,
+  create: () => ({ parse: parseSessionAllocationRemoteReserve }),
+  decode: parseSessionAllocationRemoteReserve,
+}
+
+const REMOTE_ALLOCATED_CODEC: TypertCodec = {
+  mode: 'strict',
+  typeSymbol: `${PI_TUI_SESSION_ALLOCATION_NAMESPACE}:remoteAllocated`,
+  create: () => ({ parse: parseSessionAllocationRemoteAllocated }),
+  decode: parseSessionAllocationRemoteAllocated,
+}
+
+/** The ONE shared lease-aware `allocateRemote` descriptor. */
+export const PI_TUI_SESSION_ALLOCATION_ALLOCATE_REMOTE: InvocationDescriptor = {
+  id: PI_TUI_SESSION_ALLOCATION_ALLOCATE_REMOTE_ENDPOINT,
+  service: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  namespace: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  method: 'allocateRemote',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'request', wire: 'request', source: 'json', codec: REMOTE_ALLOCATE_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: REMOTE_ALLOCATED_CODEC,
+}
+
+/** The ONE shared lease-aware `reserveRemote` descriptor. */
+export const PI_TUI_SESSION_ALLOCATION_RESERVE_REMOTE: InvocationDescriptor = {
+  id: PI_TUI_SESSION_ALLOCATION_RESERVE_REMOTE_ENDPOINT,
+  service: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  namespace: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  method: 'reserveRemote',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'request', wire: 'request', source: 'json', codec: REMOTE_RESERVE_CODEC },
+  ],
+  cancellation: { parameter: 'signal' },
+  result: RESERVED_CODEC,
+}
+
+/** The ONE shared lease-aware `syncRemote` descriptor. */
+export const PI_TUI_SESSION_ALLOCATION_SYNC_REMOTE: InvocationDescriptor = {
+  id: PI_TUI_SESSION_ALLOCATION_SYNC_REMOTE_ENDPOINT,
+  service: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  namespace: PI_TUI_SESSION_ALLOCATION_NAMESPACE,
+  method: 'syncRemote',
+  invocation: { kind: 'direct' },
+  parameters: [
+    { name: 'request', wire: 'request', source: 'json', codec: REMOTE_CLAIM_CUT_CODEC },
   ],
   cancellation: { parameter: 'signal' },
   result: VOID_CODEC,

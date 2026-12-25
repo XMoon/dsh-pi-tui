@@ -1149,6 +1149,7 @@ function hostContext(rows: FixtureRow[], overrides: Record<string, unknown> = {}
   services.set('piTuiTerminalProgress', { records: new Map() })
   services.set('piTuiWebAccess', {})
   services.set('piTuiRemoteAccess', {})
+  services.set('piTuiRemoteClient', {})
   services.set('piTuiAcpAccess', {})
   services.set('piTuiSkills', { activeSubscriptions: 0 })
   services.set('piTuiAuthorization', { activeAttempts: 0 })
@@ -1485,6 +1486,11 @@ test('a missing foundation row, a missing binding or a duplicate row fails the a
     () => collectStatus(hostContext(baselineRows(), { piTuiRemoteAccess: undefined }), { profile: 'pi-tui' }),
     /piTuiRemoteAccess/u,
     'the new remote-access Host service is a Ready prerequisite',
+  )
+  assert.throws(
+    () => collectStatus(hostContext(baselineRows(), { piTuiRemoteClient: undefined }), { profile: 'pi-tui' }),
+    /piTuiRemoteClient/u,
+    'the remote Client lease authority is a Ready prerequisite',
   )
 })
 

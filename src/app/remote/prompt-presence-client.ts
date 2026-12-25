@@ -53,6 +53,7 @@
 import type { DisplayPreset } from '../../domain/display/preset.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { runDetached } from '../../runtime/process/tasks.ts'
+import type { ActiveRemoteLease, RemoteLeaseSource } from '../../runtime/remote/remote-lease-source.ts'
 import type {
   RemotePromptPresenceAck,
   RemotePromptPresenceCapability,
@@ -134,6 +135,10 @@ export interface PromptPresenceClientOptions {
   readonly transport?: PromptPresenceTransportProbe
   /** The runner diagnostics channel (the owned-task sink). */
   readonly diag: Diag
+  /** Remote-only: the exact Client-root lease source. When present, every
+   *  vote, revision and commitment is fenced by the exact (generation, leaseId)
+   *  snapshot (never by the shared Peer alone). */
+  readonly leaseSource?: RemoteLeaseSource
 }
 
 /** One per-Peer presence revision scope (keyed by the Peer-lifetime identity). */
@@ -191,8 +196,14 @@ const ACK_SETTLE_ROUNDS = 3
  * Build the Client-local presence owner over the mounted capability.
  */
 export function createPromptPresenceClient(options: PromptPresenceClientOptions): PromptPresenceClient {
-  const { capability, localView, signal, peerScope, transport, diag } = options
+  const { capability, localView, signal, peerScope, transport, diag, leaseSource } = options
   const lifetime = new AbortController()
+  /** The exact lease snapshot the current commitment was acknowledged on. */
+  let committedLease: ActiveRemoteLease | undefined
+  /** Whether the committed ACK still belongs to the CURRENT live lease. */
+  const committedLeaseIsCurrent = (): boolean =>
+    leaseSource === undefined
+    || (committedLease !== undefined && Object.is(leaseSource.getSnapshot(), committedLease))
   /** The Peer-lifetime revision scope (survives a same-Peer Surface replacement). */
   const revisions = presenceRevisionScopeOf(peerScope)
   let committed: (PromptPresenceLocalView & { revision: number }) | undefined
@@ -219,6 +230,15 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
     const { view, revision } = item
     active += 1
     try {
+      // Remote-only: capture the exact lease snapshot at dispatch. Without a
+      // live lease the view has no authority and is not dispatched at all.
+      const capturedLease = leaseSource === undefined ? undefined : leaseSource.getSnapshot()
+      if (leaseSource !== undefined && capturedLease === undefined) {
+        committed = undefined
+        committedToken = undefined
+        committedLease = undefined
+        return { kind: 'unconfirmed' }
+      }
       const captured = tokenFor(view)
       // BEFORE any projection: a view has no authority until its Session's
       // official retained main-view binding exists on the current generation.
@@ -234,17 +254,37 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
       }
       let answer: Awaited<ReturnType<RemotePromptPresenceCapability['syncView']>>
       try {
-        answer = await capability.syncView(view.viewedSessionId, view.displayPreset, revision, lifetime.signal)
+        if (leaseSource !== undefined) {
+          const syncRemoteView = capability.syncRemoteView
+          if (syncRemoteView === undefined) {
+            committed = undefined
+            committedToken = undefined
+            committedLease = undefined
+            return { kind: 'unconfirmed' }
+          }
+          answer = await syncRemoteView.call(
+            capability,
+            capturedLease!.leaseId,
+            view.viewedSessionId,
+            view.displayPreset,
+            revision,
+            lifetime.signal,
+          )
+        } else {
+          answer = await capability.syncView(view.viewedSessionId, view.displayPreset, revision, lifetime.signal)
+        }
       } catch {
         // A transport failure, cancellation or thrown boundary validation:
         // no ACK evidence exists, so the outcome is the truthful UNKNOWN.
         committed = undefined
         committedToken = undefined
+        committedLease = undefined
         return { kind: 'unconfirmed' }
       }
       if (answer.ok === false) {
         committed = undefined
         committedToken = undefined
+        committedLease = undefined
         return { kind: 'unconfirmed' }
       }
       const value = answer.value
@@ -255,6 +295,16 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
       if (value.revision !== revision) {
         committed = undefined
         committedToken = undefined
+        committedLease = undefined
+        return { kind: 'unconfirmed' }
+      }
+      // Remote-only: the exact lease captured before dispatch must still be
+      // the current snapshot; a lease change during the round trip makes the
+      // ACK unconfirmed (it was recorded for a dead lease generation).
+      if (leaseSource !== undefined && !Object.is(leaseSource.getSnapshot(), capturedLease)) {
+        committed = undefined
+        committedToken = undefined
+        committedLease = undefined
         return { kind: 'unconfirmed' }
       }
       // The record lives on the connection that acknowledged it: an ACK carried
@@ -266,10 +316,12 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
           || !transport.mainViewRetained(captured.sessionId))) {
         committed = undefined
         committedToken = undefined
+        committedLease = undefined
         return { kind: 'unconfirmed' }
       }
       committed = { viewedSessionId: view.viewedSessionId, displayPreset: view.displayPreset, revision }
       committedToken = captured?.token
+      committedLease = capturedLease
       return { kind: 'applied', revision }
     } finally {
       active -= 1
@@ -306,6 +358,26 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
     return attempt
   }
 
+  let unsubscribeLease: (() => void) | undefined
+  const resampleNow = (): void => {
+    runDetached('prompt presence resample', () => enqueue(localView()).then(() => undefined), { diag })
+  }
+  if (leaseSource !== undefined) {
+    let observed = leaseSource.getSnapshot()
+    unsubscribeLease = leaseSource.subscribe(() => {
+      const next = leaseSource.getSnapshot()
+      if (Object.is(next, observed)) return
+      observed = next
+      // A lease invalidation/changed snapshot IMMEDIATELY clears the old
+      // commitment. A ready lease resamples the CURRENT view through the
+      // existing coalescing chain; never an ensureLease loop.
+      committed = undefined
+      committedToken = undefined
+      committedLease = undefined
+      if (next !== undefined && !disposed) resampleNow()
+    })
+  }
+
   /** Stop the chain and never dispatch again (idempotent). */
   const dispose = (): void => {
     if (disposed) return
@@ -313,6 +385,8 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
     desired = undefined
     lifetime.abort()
     signal.removeEventListener('abort', retire)
+    unsubscribeLease?.()
+    unsubscribeLease = undefined
   }
 
   /** The teardown sequence: best-effort withdraw, then the local retirement. */
@@ -340,14 +414,24 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
       // commit a different view before the prompt goes out). A superseded
       // generation or a released binding falls through to the settle loop and
       // re-projects on the current connection.
-      const view = localView()
+      if (leaseSource !== undefined) {
+        // The explicit presence submit is the ONE demand path that may open a
+        // lease after a same-generation logical cancel.
+        try {
+          await leaseSource.ensureLease(lifetime.signal)
+        } catch {
+          return { kind: 'unconfirmed' }
+        }
+      }
+      const currentView = localView()
       const committedCurrent = committed !== undefined
-        && committed.viewedSessionId === view.viewedSessionId
-        && committed.displayPreset === view.displayPreset
-      const tokenStillCurrent = transport === undefined || view.viewedSessionId === null
+        && committed.viewedSessionId === currentView.viewedSessionId
+        && committed.displayPreset === currentView.displayPreset
+        && committedLeaseIsCurrent()
+      const tokenStillCurrent = transport === undefined || currentView.viewedSessionId === null
         || (committedToken !== undefined
-          && transport.isCurrent(view.viewedSessionId, committedToken)
-          && transport.mainViewRetained(view.viewedSessionId))
+          && transport.isCurrent(currentView.viewedSessionId, committedToken)
+          && transport.mainViewRetained(currentView.viewedSessionId))
       const settled = active === 0 && !queued && desired === undefined
       if (committedCurrent && tokenStillCurrent && settled) return { kind: 'confirmed' }
       for (let round = 0; round < ACK_SETTLE_ROUNDS; round += 1) {
@@ -360,15 +444,14 @@ export function createPromptPresenceClient(options: PromptPresenceClientOptions)
         const now = localView()
         if (committed !== undefined
           && committed.viewedSessionId === now.viewedSessionId
-          && committed.displayPreset === now.displayPreset) {
+          && committed.displayPreset === now.displayPreset
+          && committedLeaseIsCurrent()) {
           return { kind: 'confirmed' }
         }
       }
       return { kind: 'unconfirmed' }
     },
-    resample: () => {
-      runDetached('prompt presence resample', () => enqueue(localView()).then(() => undefined), { diag })
-    },
+    resample: () => { resampleNow() },
     inFlight: () => active > 0,
     dispose,
   }

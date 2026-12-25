@@ -510,6 +510,7 @@ export function applyRunnerWithRuntime(
         }),
         signal: lifecycleController.signal,
         peerScope: startupSettlement?.presencePeerScope ?? ctx,
+        ...(override.remoteLeaseSource === undefined ? {} : { leaseSource: override.remoteLeaseSource }),
         transport: {
           capture: (sessionId) => override.presentation.sessionFacts.captureTransportToken(sessionId) as
             | { readonly generation: unknown; readonly binding: unknown }
@@ -5023,6 +5024,7 @@ export function applyRunnerWithRuntime(
         },
         currentSessionId: () => ownership.currentSessionId(),
         insertIntoLiveMainDraft: text => surface.app.insertIntoLiveMainDraft(text),
+        ...(override.remoteLeaseSource === undefined ? {} : { leaseSource: override.remoteLeaseSource }),
         diag,
         signal: lifecycleController.signal,
       })
