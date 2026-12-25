@@ -926,11 +926,23 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
         cleanups.push(view.generation.subscribe(wake))
       }
       if (!settled) {
-        timer = setTimeout(() => {
-          if (settled) return
-          if (finishIfCurrent()) return
-          finish({ kind: 'ok', value: snapshotFor(view) })
-        }, waitMs)
+        // Node clamps a timeout above 2^31-1 ms to 1 ms. Preserve the
+        // caller's safe-integer wait by chaining bounded timer steps.
+        let remaining = waitMs
+        const armTimer = (): void => {
+          const step = Math.min(remaining, 2_147_483_647)
+          timer = setTimeout(() => {
+            if (settled) return
+            remaining -= step
+            if (remaining > 0) {
+              armTimer()
+              return
+            }
+            if (finishIfCurrent()) return
+            finish({ kind: 'ok', value: snapshotFor(view) })
+          }, step)
+        }
+        armTimer()
       }
       if (!settled) evaluate()
     })

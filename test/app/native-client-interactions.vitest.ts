@@ -129,6 +129,7 @@ interface LiveHarness {
   }
   readonly handleSignal: AbortController
   readonly rootSignal: AbortController
+  nextCalls(): number
   notifyGeneration(): void
   deliver(
     event: 'user-questions/request' | 'approval/request',
@@ -148,6 +149,7 @@ function createHarness(): LiveHarness {
   const generationListeners = new Set<() => void>()
   const handleSignal = new AbortController()
   const rootSignal = new AbortController()
+  let nextCalls = 0
   const viewState = {
     handleClosed: false,
     rootClosed: false,
@@ -197,6 +199,7 @@ function createHarness(): LiveHarness {
     viewState,
     handleSignal,
     rootSignal,
+    nextCalls: () => nextCalls,
     notifyGeneration(): void { for (const listener of [...generationListeners]) listener() },
     deliver(event, request, record = target): Delivery {
       const handler = handlers.get(event)
@@ -204,6 +207,7 @@ function createHarness(): LiveHarness {
       const controller = new AbortController()
       const fullRequest = { ...request, agent: record.session, signal: controller.signal }
       const promise = handler.call(record.owner, fullRequest, async () => {
+        nextCalls += 1
         throw new Error('the live-query receiver must never call next()')
       })
       return { promise, controller }
@@ -432,6 +436,7 @@ test('non-target deliveries stay parked and never leak into this handle snapshot
     const otherSnapshot = await h.manager.readPendingInteractions(otherView)
     assert(otherSnapshot.kind === 'ok')
     expectObservedSnapshot(otherSnapshot.value, 1)
+    assert.equal(h.nextCalls(), 0, 'a non-target delivery must never call next()')
     otherDelivery.controller.abort(new Error('test cleanup'))
   } finally {
     h.dispose()
@@ -471,6 +476,7 @@ test('answerQuestion and respondApproval validate input and reject mismatched or
     assert.equal(wrongSession.kind, 'rejected')
     const approvalRef = await h.manager.respondApproval(h.view, refOf('evt-q', { kind: 'approval' }), 'rejected')
     assert.equal(approvalRef.kind, 'not-observed')
+    assert.equal(h.nextCalls(), 0, 'rejected local references must never call next()')
 
     const first = h.manager.answerQuestion(h.view, refOf('evt-q', { callId: 'call-1' }), answer)
     const second = await h.manager.answerQuestion(h.view, refOf('evt-q', { callId: 'call-1' }), answer)
@@ -644,6 +650,7 @@ test('a mismatched payload fingerprint fails closed and never associates a wrong
     expectObservedSnapshot(snapshot.value, 0)
     const respond = await h.manager.answerQuestion(h.view, refOf('evt-mismatch'), answer)
     assert.equal(respond.kind, 'not-observed')
+    assert.equal(h.nextCalls(), 0, 'a correlation mismatch must fail closed without next()')
     delivery.controller.abort(new Error('test cleanup'))
   } finally {
     h.dispose()
@@ -705,5 +712,62 @@ test('respondApproval accepts only allowed-once or rejected and settles acknowle
     assert.equal(sent, 1)
   } finally {
     h.dispose()
+  }
+})
+
+test('respond interruptions distinguish pre-dispatch cancellation, closed, stale and root close', async () => {
+  {
+    const h = createHarness()
+    try {
+      const preAborted = new AbortController()
+      preAborted.abort()
+      const result = await h.manager.answerQuestion(h.view, refOf('evt-pre'), answer, { signal: preAborted.signal })
+      assert.equal(result.kind, 'not-dispatched')
+    } finally {
+      h.dispose()
+    }
+  }
+  for (const mode of ['caller', 'handle', 'generation', 'root'] as const) {
+    const h = createHarness()
+    try {
+      const facts = openEventsStream(h.wire)
+      pushWaterfall(facts, 'user-questions/request', `evt-${mode}`, h.target.sessionId, questionRequest())
+      const delivery = h.deliver('user-questions/request', questionRequest())
+      delivery.promise.catch(() => {})
+      const caller = new AbortController()
+      const response = h.manager.answerQuestion(h.view, refOf(`evt-${mode}`), answer,
+        mode === 'caller' ? { signal: caller.signal } : undefined)
+      await delivery.promise
+      if (mode === 'caller') caller.abort()
+      if (mode === 'handle') {
+        h.viewState.handleClosed = true
+        h.handleSignal.abort()
+      }
+      if (mode === 'generation') {
+        h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
+        h.notifyGeneration()
+      }
+      if (mode === 'root') {
+        h.viewState.rootClosed = true
+        h.rootSignal.abort()
+      }
+      const result = await response
+      if (mode === 'caller') {
+        assert.equal(result.kind, 'unavailable')
+        assert.equal(result.kind === 'unavailable' ? result.code : '', 'NATIVE_OPERATION_CANCELLED')
+      }
+      if (mode === 'handle') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_SESSION_CLOSED')
+      }
+      if (mode === 'generation') assert.equal(result.kind, 'stale')
+      if (mode === 'root') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_CLIENT_CLOSED')
+      }
+      assert.equal(h.nextCalls(), 0)
+    } finally {
+      h.dispose()
+    }
   }
 })
