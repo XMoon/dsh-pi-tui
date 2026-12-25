@@ -226,8 +226,8 @@ The public operations are:
 - `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
   `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`,
   `resolvePrompt`
-- `listWorkspaces`, `createWorkspace`, `createSession`, `setSessionArchived`,
-  `openSession`
+- `listWorkspaces`, `createWorkspace`, `createSession`, `forkSession`,
+  `setSessionArchived`, `openSession`
 - `readSubagentModelSettings`, `setSubagentModelSettings`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
 - `readFile`, `readAttachment`, `observeJobs`, `followJob`, `stopJob`
@@ -462,6 +462,23 @@ result type.
   published Session id; or a truthful failure. An `unknown` create never
   invents a published id, never retries and may be reconciled through the
   Session roster.
+- `forkSession(sourceSessionId, { atSeq?, signal? })` dispatches one official
+  `session.fork` with `allowMigration: false`: omitting `atSeq` selects the
+  Host's latest completed-turn cut, and an explicit `atSeq` must be a
+  non-negative safe integer; the Host owns the actual cut resolution.
+  `NativeForkResult` is detached:
+  `committed({sessionId})` for a real receipt; `published-with-error` only when
+  the official `session/workspace-attach-failed` carries the actual published
+  `sessionId`, preserving its optional `workspaceId`;
+  `not-dispatched` only for a caller signal already aborted before dispatch;
+  `unsupported` when the Host does not expose `session.fork` or the Gateway
+  reports the method or invocation unavailable; `rejected` only for proven
+  pre-effect refusals; `unknown` for every post-dispatch or indeterminate
+  outcome (never retried); and the root `closed`/`unavailable` failures. A
+  real fork receipt stays that receipt even if the Connection generation is
+  replaced while it is in flight. The method never goes through ClientSessions,
+  changes title or selection, renames the child, copies local history, or
+  implicitly migrates or activates the source.
 - `openSession` returns `NativeOpenResult` (`ok(NativeSession)` or the actual
   open failure). Prompt and prompt resolution keep their accepted / unknown
   request-id contract.

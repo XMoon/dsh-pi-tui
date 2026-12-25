@@ -27,6 +27,9 @@ import type {
   NativeCreateResult,
   NativeFileBytes,
   NativeFileReadInput,
+  NativeForkResult,
+  NativeForkSessionOptions,
+  NativeForkSessionValue,
   NativeHostIdentity,
   NativeImageAttachmentRef,
   NativeJob,
@@ -335,6 +338,38 @@ const _openUnknownRequiresRequestedId: AssertEqual<
 const _createUnknownRequestedShape: AssertAssignable<
   { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
   NativeCreateResult
+> = true
+const _forkSessionOptionsShape: AssertEqual<NativeForkSessionOptions, {
+  readonly atSeq?: number
+  readonly signal?: AbortSignal
+}> = true
+const _forkSessionValueShape: AssertEqual<NativeForkSessionValue, { readonly sessionId: string }> = true
+const _forkResultKinds: AssertEqual<NativeForkResult['kind'],
+  'committed' | 'published-with-error' | 'not-dispatched' | 'rejected' | 'unsupported' | 'unavailable' | 'closed' | 'unknown'> = true
+const _forkResultHasNoStale: AssertEqual<Extract<NativeForkResult, { readonly kind: 'stale' }>, never> = true
+const _forkCommittedShape: AssertAssignable<
+  Extract<NativeForkResult, { readonly kind: 'committed' }>,
+  { readonly value: NativeForkSessionValue }
+> = true
+const _forkPublishedShape: AssertAssignable<
+  Extract<NativeForkResult, { readonly kind: 'published-with-error' }>,
+  { readonly sessionId: string; readonly workspaceId?: string; readonly code: string; readonly message: string }
+> = true
+const _forkPublishedWorkspaceOptional: AssertEqual<
+  {} extends Pick<Extract<NativeForkResult, { readonly kind: 'published-with-error' }>, 'workspaceId'> ? true : false,
+  true
+> = true
+const _forkPublishedWorkspaceType: AssertEqual<
+  Extract<NativeForkResult, { readonly kind: 'published-with-error' }>['workspaceId'],
+  string | undefined
+> = true
+const _forkUnknownHasNoRequestedSessionId: AssertEqual<
+  Extract<'requestedSessionId', keyof UnknownOf<NativeForkResult>>,
+  never
+> = true
+const _forkMethodShape: AssertEqual<
+  NativeClient['forkSession'],
+  (sourceSessionId: string, options?: NativeForkSessionOptions) => Promise<NativeForkResult>
 > = true
 const _openUnknownRequestedShape: AssertAssignable<
   { readonly kind: 'unknown'; readonly code: string; readonly message: string; readonly requestedSessionId: string },
@@ -724,6 +759,22 @@ test('the headless entry exports the frozen API version and attach factory', () 
   assert.equal(typeof attachNativeClient, 'function')
   // The DTO assignments above are verified by the existing TypeScript check,
   // not by asserting their constant runtime value.
+})
+
+test('the packed native-client declaration exports structural fork types with no Host type leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of ['NativeForkSessionOptions', 'NativeForkSessionValue', 'NativeForkResult']) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /forkSession\(sourceSessionId: string, options\?: NativeForkSessionOptions\): Promise<NativeForkResult>;/)
+  assert.match(declaration, /readonly workspaceId\?: string;/)
+  assert.doesNotMatch(declaration, /@deepseek-ai|SessionForkRequest|SessionForkValue|RemoteResult|\bSessionId\b/)
+  assert.doesNotMatch(declaration, /\bNativeForkSessionSource\b|\bexecuteNativeForkSession\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
+  assert.match(declaration, /\/\/#region src\/app\/remote-process\/native-client-fork\.d\.ts\n/)
 })
 
 describe('shared Session create fact decoder', () => {
