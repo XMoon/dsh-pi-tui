@@ -77,6 +77,8 @@ import {
   type NativeContinuedQuestionReceiver,
 } from './native-client-continued.ts'
 import { abortable } from './native-client-operations.ts'
+import { executeNativeForkSession } from './native-client-fork.ts'
+import type { NativeForkResult, NativeForkSessionOptions } from './native-client-fork.ts'
 import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
 import { nativeSessionIdListOf, readNativeWorkspaceBaseline } from './native-client-workspace.ts'
@@ -121,6 +123,7 @@ import {
 import type { NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-types.ts'
 
 export type { NativeScopedMcpEntry, NativeScopedMcpServer } from '../../runtime/remote/pi-tui-native-contributions-types.ts'
+export type { NativeForkResult, NativeForkSessionOptions, NativeForkSessionValue } from './native-client-fork.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -988,6 +991,10 @@ export interface NativeClient {
     readonly sessionId?: string
     readonly agentPreset?: string
   }): Promise<NativeCreateResult>
+  forkSession(
+    sourceSessionId: string,
+    options?: NativeForkSessionOptions,
+  ): Promise<NativeForkResult>
   setSessionArchived(sessionId: string, archived: boolean): Promise<NativeMutationResult<NativeSessionArchiveResult>>
   readSubagentModelSettings(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSubagentModelSettings>>
   setSubagentModelSettings(input: NativeSubagentModelSettingsInput): Promise<NativeSubagentModelSettingsMutationResult>
@@ -5410,6 +5417,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           )
         }
       })()),
+      forkSession: (sourceSessionId, options) => trackClientOperation(activeState, executeNativeForkSession(activeState, sourceSessionId, options)),
       setSessionArchived: (sessionId, archived) => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
         if (typeof archived !== 'boolean') {
