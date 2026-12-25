@@ -88,6 +88,31 @@ import {
   type NativeFileListInput,
   type NativeFileListReadDeps,
 } from './native-client-files.ts'
+import {
+  createRootSchedule,
+  editRootSchedule,
+  readRootSchedule,
+  readRootScheduleCatalog,
+  readRootScheduleDeliveryLimits,
+  readRootScheduleHistory,
+  readRootScheduleList,
+  runRootSchedule,
+  type NativeScheduleDeps,
+  type NativeScheduleRemoteNamespace,
+} from './native-client-schedule.ts'
+import type {
+  NativeScheduleCatalogEntry,
+  NativeScheduleCreateInput,
+  NativeScheduleCreateResult,
+  NativeScheduleDeliveryLimits,
+  NativeScheduleEditInput,
+  NativeScheduleEditResult,
+  NativeScheduleHistoryInput,
+  NativeScheduleHistoryPage,
+  NativeScheduleListInput,
+  NativeScheduleListResult,
+  NativeScheduleRunResult,
+} from './native-client-schedule.ts'
 import { projectSubagentModelSelection } from '../../runtime/subagent-settings.ts'
 import { publishedSessionIdOfCreateError } from './session-create-facts.ts'
 import {
@@ -135,6 +160,33 @@ export type {
   NativeFileDirectoryListing,
   NativeFileListInput,
 } from './native-client-files.ts'
+export type {
+  NativeScheduleAtInput,
+  NativeScheduleCatalogEntry,
+  NativeScheduleCronInput,
+  NativeScheduleCreateInput,
+  NativeScheduleCreateResult,
+  NativeScheduleDailyInput,
+  NativeScheduleDeliveryLimits,
+  NativeScheduleDeliveryReceipt,
+  NativeScheduleDeliveryRecord,
+  NativeScheduleDeliveryRetentionBounds,
+  NativeScheduleEditInput,
+  NativeScheduleEditResult,
+  NativeScheduleHistoryInput,
+  NativeScheduleHistoryPage,
+  NativeScheduleListInput,
+  NativeScheduleListResult,
+  NativeScheduleLocalAtInput,
+  NativeSchedulePatch,
+  NativeScheduleRecord,
+  NativeScheduleRunResult,
+  NativeScheduleSessionCreateSpec,
+  NativeScheduleTarget,
+  NativeScheduleTargetRequest,
+  NativeScheduleTiming,
+  NativeScheduleWeeklyInput,
+} from './native-client-schedule.ts'
 
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
@@ -973,6 +1025,17 @@ export interface NativeClient {
   readSession(sessionId: string, options?: NativeRootHistoryOptions): Promise<NativeCancellableReadResult<NativeHistoryPage>>
   readFile(sessionId: string, input: NativeFileReadInput): Promise<NativeCancellableReadResult<NativeFileBytes>>
   listFiles(sessionId: string, input: NativeFileListInput): Promise<NativeCancellableReadResult<NativeFileDirectoryListing>>
+  readScheduleDeliveryLimits(options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeScheduleDeliveryLimits>>
+  scheduleCatalog(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeScheduleCatalogEntry[]>>
+  listSchedules(input?: NativeScheduleListInput): Promise<NativeCancellableReadResult<NativeScheduleListResult>>
+  readSchedule(scheduleId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeScheduleCatalogEntry>>
+  readScheduleHistory(
+    scheduleId: string,
+    input: NativeScheduleHistoryInput,
+  ): Promise<NativeCancellableReadResult<NativeScheduleHistoryPage>>
+  createSchedule(input: NativeScheduleCreateInput): Promise<NativeScheduleCreateResult>
+  editSchedule(scheduleId: string, input: NativeScheduleEditInput): Promise<NativeScheduleEditResult>
+  runSchedule(scheduleId: string, options?: NativeReadOptions): Promise<NativeScheduleRunResult>
   readAttachment(
     sessionId: string,
     attachment: NativeImageAttachmentRef,
@@ -5290,6 +5353,16 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       hasList: () => typeof activeState.remote.workspaceFiles?.list === 'function',
       list: (sessionId, path, signal) => activeState.remote.workspaceFiles.list(sessionId as SessionId, path, signal),
     }
+    const nativeSchedule: NativeScheduleDeps = {
+      admitRootRead: signal => admitRootRead(activeState, signal),
+      awaitRootRead,
+      rootReadCandidate,
+      finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
+      get closed() { return activeState.closed },
+      lifetime: activeState.lifetime,
+      generation: activeState.generation,
+      schedule: activeState.remote.schedule as unknown as NativeScheduleRemoteNamespace | undefined,
+    }
     const client: NativeClient = {
       status,
       subscribeStatus: listener => {
@@ -5332,6 +5405,29 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options)),
       readFile: (sessionId, input) => trackClientOperation(activeState, readRootFile(activeState, sessionId, input)),
       listFiles: (sessionId, input) => trackClientOperation(activeState, listRootFiles(sessionId, input, nativeFileListRead)),
+      readScheduleDeliveryLimits: options => trackClientOperation(
+        activeState,
+        readRootScheduleDeliveryLimits(nativeSchedule, options),
+      ),
+      scheduleCatalog: options => trackClientOperation(activeState, readRootScheduleCatalog(nativeSchedule, options)),
+      listSchedules: input => trackClientOperation(activeState, readRootScheduleList(nativeSchedule, input)),
+      readSchedule: (scheduleId, options) => trackClientOperation(
+        activeState,
+        readRootSchedule(nativeSchedule, scheduleId, options),
+      ),
+      readScheduleHistory: (scheduleId, input) => trackClientOperation(
+        activeState,
+        readRootScheduleHistory(nativeSchedule, scheduleId, input),
+      ),
+      createSchedule: input => trackClientOperation(activeState, createRootSchedule(nativeSchedule, input)),
+      editSchedule: (scheduleId, input) => trackClientOperation(
+        activeState,
+        editRootSchedule(nativeSchedule, scheduleId, input),
+      ),
+      runSchedule: (scheduleId, options) => trackClientOperation(
+        activeState,
+        runRootSchedule(nativeSchedule, scheduleId, options),
+      ),
       readAttachment: (sessionId, attachment, options) => trackClientOperation(
         activeState,
         readRootAttachment(activeState, sessionId, attachment, options),

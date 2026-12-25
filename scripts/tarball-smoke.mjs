@@ -74,6 +74,44 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 /** The dsh-pi-tui package root (the workspace checkout). */
 const PACKAGE_ROOT = join(SCRIPT_DIR, '..')
 
+/** The packed Native Client schedule typecheck consumer block, shared by both probes. */
+const NATIVE_SCHEDULE_CONSUMER_LINES = [
+  'async function scheduleOperations(client: NativeClient, signal: AbortSignal) {',
+  '  const limits: NativeCancellableReadResult<NativeScheduleDeliveryLimits> = await client.readScheduleDeliveryLimits({ signal })',
+  '  const catalog: NativeCancellableReadResult<readonly NativeScheduleCatalogEntry[]> = await client.scheduleCatalog({ signal })',
+  '  const list: NativeCancellableReadResult<NativeScheduleListResult> = await client.listSchedules({ active: true, limit: 10, offset: 0, signal })',
+  '  const view: NativeCancellableReadResult<NativeScheduleCatalogEntry> = await client.readSchedule("schedule-1", { signal })',
+  '  const history: NativeCancellableReadResult<NativeScheduleHistoryPage> = await client.readScheduleHistory("schedule-1", { limit: 10, before: "message-1", signal })',
+  '  const timing: NativeScheduleTiming = { kind: "weekly", weekly: { time: "09:00:00", time_zone: "UTC", weekdays: [1, 3] } }',
+  '  const createInput: NativeScheduleCreateInput = { title: "Reminder", prompt: "Ping", timing, target: { kind: "new_once", create: { cwd: "/host/workspace" } }, signal }',
+  '  const created: NativeScheduleCreateResult = await client.createSchedule(createInput)',
+  '  const editInput: NativeScheduleEditInput = { patch: { title: "Renamed", active: false }, expectedUpdatedAt: null, signal }',
+  '  const edited: NativeScheduleEditResult = await client.editSchedule("schedule-1", editInput)',
+  '  const ran: NativeScheduleRunResult = await client.runSchedule("schedule-1", { signal })',
+  '  if (ran.kind === "accepted") {',
+  '    const receipt: NativeScheduleDeliveryReceipt | undefined = ran.value.lastDelivery',
+  '    const records: readonly NativeScheduleDeliveryRecord[] = history.kind === "ok" ? history.value.records : []',
+  '    const retention: NativeScheduleDeliveryRetentionBounds = history.kind === "ok" ? history.value.retention : { days: 1, records: 1 }',
+  '    const record: NativeScheduleRecord = ran.value',
+  '    return [record.id, receipt?.messageId, records.length, retention.days, ran.value.involvedSessionIds.length] as const',
+  '  }',
+  '  return [limits.kind, catalog.kind, list.kind, view.kind, created.kind, edited.kind, ran.kind] as const',
+  '}',
+  'type ScheduleAcceptedValue = Extract<NativeScheduleRunResult, { readonly kind: "accepted" }>["value"]',
+  'const scheduleAcceptedValue: ScheduleAcceptedValue | undefined = undefined',
+  'type ScheduleCommittedValue = Extract<NativeScheduleCreateResult, { readonly kind: "committed" }>["value"]',
+  'const scheduleCommittedValue: ScheduleCommittedValue | undefined = undefined',
+  'type ScheduleDtoAliases = [NativeScheduleAtInput, NativeScheduleCronInput, NativeScheduleDailyInput, NativeScheduleHistoryInput, NativeScheduleListInput, NativeScheduleLocalAtInput, NativeSchedulePatch, NativeScheduleSessionCreateSpec, NativeScheduleTarget, NativeScheduleTargetRequest, NativeScheduleWeeklyInput, NativeScheduleDeliveryLimits]',
+  'const scheduleDtoAliases: ScheduleDtoAliases | undefined = undefined',
+  'type ScheduleNoDeleteOrWatch = Extract<"deleteSchedule" | "deleteInactiveSchedules" | "watchSchedules" | "onScheduleChanged", keyof NativeClient> extends never ? true : false',
+  'const scheduleNoDeleteOrWatch: ScheduleNoDeleteOrWatch = true',
+  'void scheduleOperations',
+  'void scheduleAcceptedValue',
+  'void scheduleCommittedValue',
+  'void scheduleDtoAliases',
+  'void scheduleNoDeleteOrWatch',
+].join('\n')
+
 /**
  * The exact pinned Darwin prebuilds (upstream earendil-works/pi v1.5.0 @
  * f9a26365), identified by their Git blob IDs. The values are deliberately
@@ -385,7 +423,7 @@ function main() {
     symlinkSync(extracted, nativePackageLink, 'dir')
     writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
     writeFileSync(join(nativeConsumer, 'index.ts'), [
-      "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+      "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeScheduleAtInput, type NativeScheduleCatalogEntry, type NativeScheduleCronInput, type NativeScheduleCreateInput, type NativeScheduleCreateResult, type NativeScheduleDailyInput, type NativeScheduleDeliveryLimits, type NativeScheduleDeliveryReceipt, type NativeScheduleDeliveryRecord, type NativeScheduleDeliveryRetentionBounds, type NativeScheduleEditInput, type NativeScheduleEditResult, type NativeScheduleHistoryInput, type NativeScheduleHistoryPage, type NativeScheduleListInput, type NativeScheduleListResult, type NativeScheduleLocalAtInput, type NativeSchedulePatch, type NativeScheduleRecord, type NativeScheduleRunResult, type NativeScheduleSessionCreateSpec, type NativeScheduleTarget, type NativeScheduleTargetRequest, type NativeScheduleTiming, type NativeScheduleWeeklyInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
                   'const version: 1 = NATIVE_CLIENT_API_VERSION',
           'async function scopedOpen(client: NativeClient, sessionId: string) {',
           '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
@@ -562,6 +600,7 @@ function main() {
       'void catalogKinds',
       'void rootResources',
       'void sessionOwnedResourcesRetired',
+      NATIVE_SCHEDULE_CONSUMER_LINES,
       '',
     ].join('\n'))
     const nativeImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
@@ -840,7 +879,7 @@ function main() {
         const match = /\/\/#region\s+(\S+)/.exec(line)
         if (match) {
           const regionPath = match[1]
-          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-files|app\/remote-process\/native-client-fork|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
+          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-files|app\/remote-process\/native-client-fork|app\/remote-process\/native-client-schedule|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
           const rootAllowed = isRoot && /^src\/tui-app\.d\.ts$/.test(regionPath)
           const internalHostOwnerAllowed = isInternalHostOwner && /^src\/app\/host\/pi-tui-host-runtime-owner\.d\.ts$/.test(regionPath)
           if (!allowed && !rootAllowed && !internalHostOwnerAllowed) dtsLeaks.push(`${name}: region ${regionPath}`)
@@ -917,7 +956,7 @@ function main() {
         check('installed Native Client imports through its public subpath',
           installedImport.status === 0, installedImport.stderr.trim())
         writeFileSync(join(probeDir, 'native-client-types.mts'), [
-          "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeHostKernelIdentity, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
+          "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeHostKernelIdentity, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeScheduleAtInput, type NativeScheduleCatalogEntry, type NativeScheduleCronInput, type NativeScheduleCreateInput, type NativeScheduleCreateResult, type NativeScheduleDailyInput, type NativeScheduleDeliveryLimits, type NativeScheduleDeliveryReceipt, type NativeScheduleDeliveryRecord, type NativeScheduleDeliveryRetentionBounds, type NativeScheduleEditInput, type NativeScheduleEditResult, type NativeScheduleHistoryInput, type NativeScheduleHistoryPage, type NativeScheduleListInput, type NativeScheduleListResult, type NativeScheduleLocalAtInput, type NativeSchedulePatch, type NativeScheduleRecord, type NativeScheduleRunResult, type NativeScheduleSessionCreateSpec, type NativeScheduleTarget, type NativeScheduleTargetRequest, type NativeScheduleTiming, type NativeScheduleWeeklyInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
           'const version: 1 = NATIVE_CLIENT_API_VERSION',
           'function windowsKernelBirth(kernel: NativeHostKernelIdentity): { pid: number; ownerSid: string; creationFiletime: string } | undefined {',
           '  if (kernel.platform !== "win32") return undefined',
@@ -1100,6 +1139,7 @@ function main() {
           'void catalogKinds',
       'void rootResources',
       'void sessionOwnedResourcesRetired',
+      NATIVE_SCHEDULE_CONSUMER_LINES,
           '',
         ].join('\n'))
         const installedTsc = createRequire(import.meta.url).resolve('typescript/bin/tsc')
