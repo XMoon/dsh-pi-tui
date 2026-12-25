@@ -2189,7 +2189,7 @@ interface HostWebAccessService {
   getAuthenticatedUrl(): Promise<{ readonly url: string }>
 }
 
-interface PublishedLocalHost {
+export interface PublishedLocalHost {
   readonly identity: LocalInstanceRecord
   /** Release ALL entry-owned exact routes (identity echo, the read-only
    *  workspace-object observation, the read-only ACP status observation, the
@@ -2203,7 +2203,7 @@ interface PublishedLocalHost {
  * the registry as the Ready step. The route is registered before the registry
  * so no Client can observe a registry whose identity route is missing.
  */
-async function publishLocalHost(
+export async function publishLocalHost(
   context: import('@deepseek-ai/cordis').Context,
   scope: LocalScope,
   hostIdentity: HostProcessIdentity,
