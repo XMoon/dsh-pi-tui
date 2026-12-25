@@ -1282,3 +1282,33 @@ test('EditorSeatHolder: restoring the host releases the plugin compiled componen
   // owner release — the final dispose stays a no-op for it.
   holder.dispose()
 })
+
+test('EditorSeatHolder: repeated and reentrant dispose release the replacement editor and compiled view once', () => {
+  const holder = new EditorSeatHolder({
+    hostAdapter: () => seatHostAdapter(),
+    surfaceId: 'test-surface',
+    generation: () => 1,
+    actionSink: () => false,
+    notifyError: () => {},
+    viewSwap: () => {},
+  })
+  let editorDisposeCalls = 0
+  const editor = rowsFixture(['plugin row'])
+  editor.dispose = () => {
+    editorDisposeCalls += 1
+    if (editorDisposeCalls === 1) holder.dispose()
+  }
+  holder.handoff({ id: 'plugin', create: () => editor })
+  const compiled = holder.currentEditor().component as unknown as { dispose?: () => void }
+  let componentDisposeCalls = 0
+  const originalDispose = compiled.dispose?.bind(compiled)
+  compiled.dispose = () => {
+    componentDisposeCalls += 1
+    originalDispose?.()
+  }
+
+  holder.dispose()
+  holder.dispose()
+  assert.equal(editorDisposeCalls, 1, 'the replacement editor is disposed exactly once')
+  assert.equal(componentDisposeCalls, 1, 'the compiled view is disposed exactly once')
+})

@@ -20,6 +20,7 @@ import type { QueueManagerController, QueueManagerPresentation, QueueManagerView
 import { createTspComposer, type TspComposer } from './editor.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { queueManagerLayer, type QueueManagerIntent } from './queue-manager-view.ts'
+import { parseKeyId } from '../keybindings/key-identity.ts'
 
 /** What the presenter needs from the mounted renderer. */
 export interface TspQueueManagerDeps {
@@ -415,11 +416,11 @@ function matchesChord(
   key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean; readonly meta?: boolean },
   chord: string,
 ): boolean {
-  const parts = chord.split('+')
-  const base = parts[parts.length - 1] as string
-  return key.name === base
-    && (key.ctrl === true) === parts.includes('ctrl')
-    && (key.alt === true) === parts.includes('alt')
-    && (key.shift === true) === parts.includes('shift')
-    && (key.meta === true) === parts.includes('super')
+  const parsed = parseKeyId(chord)
+  if (parsed === null) return false
+  return key.name === parsed.base
+    && (key.ctrl === true) === parsed.ctrl
+    && (key.alt === true) === parsed.alt
+    && (key.shift === true) === parsed.shift
+    && (key.meta === true) === parsed.super
 }

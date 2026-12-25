@@ -232,3 +232,18 @@ test('a paste chunk is delivered as a paste event; a printable run as text', () 
   registry.route('a', normalize)
   assert.equal(observer.events[2]?.kind, 'key')
 })
+
+test("normalizeInputEvent keeps '+' as the base key for bare and modified plus", () => {
+  assert.deepEqual(normalize('+'), {
+    kind: 'key',
+    key: { key: '+', ctrl: false, alt: false, shift: false, super: false },
+  })
+  assert.deepEqual(normalize('\x1b+'), {
+    kind: 'key',
+    key: { key: '+', ctrl: false, alt: true, shift: false, super: false },
+  })
+  assert.deepEqual(normalize('\x1b[43;5u'), {
+    kind: 'key',
+    key: { key: '+', ctrl: true, alt: false, shift: false, super: false },
+  })
+})

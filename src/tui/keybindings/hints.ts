@@ -7,6 +7,7 @@
  */
 
 import type { KeyId } from '@xmoon76/pi-tui'
+import { parseKeyId } from './key-identity.ts'
 
 /**
  * The TSP renderer's FIXED parked-Question inspection chord (PR3-B B3 §3.8).
@@ -150,16 +151,16 @@ const BASE_KEY_LABELS: Record<string, string> = {
 
 /** Format one KeyId as a human label (`ctrl+shift+f` → `Ctrl+Shift+F`). */
 export function formatKeyId(key: KeyId): string {
-  const parts = key.split('+')
+  const parsed = parseKeyId(key)
+  if (parsed === null) return key as string
   const mods: string[] = []
-  let base = ''
-  for (const part of parts) {
+  for (const part of parsed.modifiers) {
     if (part === 'ctrl') mods.push('Ctrl')
     else if (part === 'alt') mods.push('Alt')
     else if (part === 'shift') mods.push('Shift')
     else if (part === 'super') mods.push('Super')
-    else base = part
   }
+  const base = parsed.base
   const baseLabel = BASE_KEY_LABELS[base] ?? (base.length === 1 || /^f\d+$/u.test(base) ? base.toUpperCase() : base)
   return [...mods, baseLabel].join('+')
 }
@@ -213,13 +214,13 @@ export function matchesKeyId(
   key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean; readonly meta?: boolean },
   chord: KeyId,
 ): boolean {
-  const parts = chord.split('+')
-  const base = parts[parts.length - 1] as string
-  return key.name === base
-    && (key.ctrl === true) === parts.includes('ctrl')
-    && (key.alt === true) === parts.includes('alt')
-    && (key.shift === true) === parts.includes('shift')
-    && (key.meta === true) === parts.includes('super')
+  const parsed = parseKeyId(chord)
+  if (parsed === null) return false
+  return key.name === parsed.base
+    && (key.ctrl === true) === parsed.ctrl
+    && (key.alt === true) === parsed.alt
+    && (key.shift === true) === parsed.shift
+    && (key.meta === true) === parsed.super
 }
 
 /**

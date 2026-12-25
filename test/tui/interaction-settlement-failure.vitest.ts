@@ -23,6 +23,7 @@ import type { EmbeddedPluginPage } from '../../src/tui/plugin-manager/workspace.
 import { liveTuiCountForTest } from '../../src/tui/process-slot.ts'
 import type { SaveLocationDeps } from '../../src/tui/interaction/save-location.ts'
 import { SaveLocationPrompt } from '../../src/tui/interaction/save-location.ts'
+import { ApprovalRuntime, type ApprovalRuntimeHost } from '../../src/tui/interaction/approval-runtime.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
@@ -152,6 +153,114 @@ test('a throwing SaveLocationPrompt.dispose() still settles the save-location pr
     'the save-location promise settles cancelled')
 
   vi.restoreAllMocks()
+})
+
+test('a throwing save-location cancellation during approval promotion rejects the promoted approval and promotes the next queued one', async () => {
+  const failure = new Error('save-location cancel failed')
+  let cancelArmed = false
+  const mounted: string[] = []
+  const resumed: string[] = []
+  const host: ApprovalRuntimeHost = {
+    isDisposed: () => false,
+    routeSettlementFailure: () => {},
+    cancelActiveSaveLocation: () => {
+      if (!cancelArmed) return
+      cancelArmed = false
+      throw failure
+    },
+    clearFullscreenPointerGestures: () => {},
+    cancelLeader: () => {},
+    projectActivity: () => {},
+    requestRender: () => {},
+    notify: () => {},
+    terminalSize: () => ({ columns: 80, rows: 24 }),
+    mountApprovalFrame: pending => { mounted.push(pending.request.toolName) },
+    releaseApprovalFrame: () => {},
+    resumeApprovalSuspension: pending => { resumed.push(pending.request.toolName) },
+    rollbackApprovalFrame: () => {},
+    approvalSeatRows: () => 6,
+    approvalMouseEnabled: () => false,
+    copyApprovalArguments: () => {},
+    beforeApprovalMount: () => {},
+    afterApprovalQueueDrained: () => {},
+    rollbackApprovalPark: () => {},
+  }
+  const runtime = new ApprovalRuntime(host)
+  const first = runtime.showPrompt({ toolName: 'first' })
+  const second = runtime.showPrompt({ toolName: 'second' })
+  const third = runtime.showPrompt({ toolName: 'third' })
+  const firstOutcome = settleOutcome(first)
+  const secondOutcome = settleOutcome(second)
+  const thirdOutcome = settleOutcome(third)
+  assert.deepEqual(mounted, ['first'])
+
+  cancelArmed = true
+  assert.throws(() => runtime.handleKey('y'), (error: unknown) => error === failure)
+  assert.deepEqual(await firstOutcome, { kind: 'resolved', value: 'allowed-once' })
+  assert.deepEqual(await secondOutcome, { kind: 'rejected', error: failure },
+    'the approval promoted into the failing presentation must reject, not leak')
+  assert.deepEqual(mounted, ['first', 'third'],
+    'after the rollback the next queued approval is presented normally')
+  assert.equal(runtime.isActive(), true)
+  assert.ok(resumed.includes('second'), 'the failed approval resumes the suspension it owned')
+
+  runtime.handleKey('n')
+  assert.deepEqual(await thirdOutcome, { kind: 'resolved', value: 'rejected' })
+  assert.equal(runtime.isActive(), false)
+})
+
+test('a throwing save-location dispose during approval preemption releases the approval stage and restores the suspended overlay', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  await vt.waitForRender()
+  let focusCount = 0
+  let blurCount = 0
+  app.showAdvancedInteractiveOverlay({
+    render: () => ({ kind: 'text', spans: [{ text: 'suspended-overlay' }] }),
+    handleInput: () => false,
+    onFocus: () => { focusCount += 1 },
+    onBlur: () => { blurCount += 1 },
+    dispose: () => {},
+  })
+  await vt.waitForRender()
+  assert.equal(focusCount, 1, 'the overlay owns the keyboard first')
+
+  const save = app.askSaveLocation(
+    { title: 'Save session archive', filename: 'dsh-session-abc.zip', initialDirectory: './' },
+    SAVE_DEPS,
+  )
+  await vt.waitForRender()
+  assert.equal(blurCount, 1, 'the save prompt suspends the overlay')
+  const failure = new Error('save location prompt dispose failed during approval preemption')
+  vi.spyOn(SaveLocationPrompt.prototype, 'dispose').mockImplementation(() => {
+    throw failure
+  })
+  try {
+    const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'preempt the save location' })
+    const approvalOutcome = settleOutcome(approval)
+    const saveOutcome = settleOutcome(save)
+    assert.deepEqual(await saveOutcome, { kind: 'resolved', value: { kind: 'cancelled' } })
+    assert.deepEqual(await approvalOutcome, { kind: 'rejected', error: failure })
+
+    await vt.waitForRender()
+    assert.equal(app.approvalFrameForTest(), undefined, 'no half-presented approval frame remains')
+    assert.equal(app.focusSeatForTest(), 'overlay', 'the live focused seat matches the restored overlay')
+    assert.equal(focusCount, 2, 'the suspended overlay is restored and re-focused exactly once')
+    assert.ok(vt.getViewport().some(line => line.includes('suspended-overlay')),
+      `the restored overlay must be painted:\n${vt.getViewport().join('\n')}`)
+
+    // The released stage accepts the next approval: no ghost owner swallows it.
+    const next = app.showApprovalPrompt({ toolName: 'fs', reason: 'next after rollback' })
+    await vt.waitForRender()
+    assert.ok(vt.getViewport().some(line => line.includes('next after rollback')),
+      `the next approval must mount:\n${vt.getViewport().join('\n')}`)
+    vt.sendInput('n')
+    assert.equal(await next, 'rejected')
+  } finally {
+    vi.restoreAllMocks()
+  }
 })
 
 /* TERMINAL fail-closed case — keep LAST in this file. */

@@ -50,28 +50,57 @@ export const KEY_ID_BASE_KEYS = new Set([
   'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
 ])
 
-const KEY_ID_MODIFIERS = new Set(['ctrl', 'shift', 'alt', 'super'])
+/** The fork parser's modifier strip order. */
+const KEY_ID_MODIFIER_PREFIXES: readonly string[] = ['shift', 'alt', 'ctrl', 'super']
 
 /** Case-insensitive view of the base-key grammar: `pageUp` and `pageup`
  * are the SAME physical key (the canonical identity is lowercase). */
 const BASE_KEYS_LOWER = new Set([...KEY_ID_BASE_KEYS].map(key => key.toLowerCase()))
+
+/** The parsed identity of one KeyId, aligned with the fork's `parseKeyId`
+ * (packages/pi-tui/src/keys.ts): modifier prefixes are stripped in a loop
+ * and the remaining tail is the base key. `+` is a valid base key
+ * (`+`, `shift++`, `ctrl++`), so splitting on every `+` is not the grammar. */
+export interface ParsedKeyId {
+  readonly base: string
+  readonly modifiers: readonly string[]
+  readonly ctrl: boolean
+  readonly shift: boolean
+  readonly alt: boolean
+  readonly super: boolean
+}
+
+/** Parse one KeyId with the fork's prefix grammar. Returns null for an
+ * empty/duplicate-modifier/unknown-tail shape. */
+export function parseKeyId(keyId: string): ParsedKeyId | null {
+  let rest = keyId.toLowerCase()
+  const modifiers: string[] = []
+  while (true) {
+    const modifier = KEY_ID_MODIFIER_PREFIXES.find(name => rest.startsWith(`${name}+`))
+    if (modifier === undefined) break
+    if (modifiers.includes(modifier)) return null
+    modifiers.push(modifier)
+    rest = rest.slice(modifier.length + 1)
+  }
+  if (rest === '' || (rest.includes('+') && rest !== '+')) return null
+  return {
+    base: rest,
+    modifiers,
+    ctrl: modifiers.includes('ctrl'),
+    shift: modifiers.includes('shift'),
+    alt: modifiers.includes('alt'),
+    super: modifiers.includes('super'),
+  }
+}
 
 /** Whether a string is a valid KeyId (the fork's grammar) — the SHARED
  * grammar policy of the config parser and the plugin registry. Named
  * keys are case-insensitive at parse time (pageUp/pageup), and the
  * modifiers must be unique. */
 export function isValidKeyId(value: string): value is KeyId {
-  if (value === '') return false
-  const parts = value.split('+')
-  if (parts.length === 0) return false
-  const base = parts[parts.length - 1]!
-  if (!BASE_KEYS_LOWER.has(base.toLowerCase())) return false
-  const modifiers = parts.slice(0, -1).map(modifier => modifier.toLowerCase())
-  for (const modifier of modifiers) {
-    if (!KEY_ID_MODIFIERS.has(modifier)) return false
-  }
-  // No duplicate modifiers (case-insensitively).
-  return new Set(modifiers).size === modifiers.length
+  const parsed = parseKeyId(value)
+  if (parsed === null) return false
+  return BASE_KEYS_LOWER.has(parsed.base)
 }
 
 /** Whether a key is TEXT-PRODUCING — it types a character into the
@@ -89,12 +118,12 @@ export function isValidKeyId(value: string): value is KeyId {
  * rejection). */
 export function isTextProducingKeyId(key: KeyId): boolean {
   const canonical = canonicalizeKeyId(key)
-  const parts = canonical.split('+')
-  const base = parts[parts.length - 1]!
-  const hasNonShiftModifier = parts.slice(0, -1).some(modifier => modifier !== 'shift')
+  const parsed = parseKeyId(canonical)
+  if (parsed === null) return false
+  const hasNonShiftModifier = parsed.modifiers.some(modifier => modifier !== 'shift')
   if (hasNonShiftModifier) return false
-  if (base === 'space') return true
-  return base.length === 1 && base.charCodeAt(0) >= 32 && base.charCodeAt(0) <= 126
+  if (parsed.base === 'space') return true
+  return parsed.base.length === 1 && parsed.base.charCodeAt(0) >= 32 && parsed.base.charCodeAt(0) <= 126
 }
 
 /** The fork matcher's RUNTIME MODIFIER CAPABILITY per base key (keys.ts
@@ -129,10 +158,11 @@ const RUNTIME_MODIFIER_CAPABILITY: Readonly<Record<string, ReadonlySet<string>>>
 export function isRuntimeBindableKeyId(key: KeyId): boolean {
   const canonical = canonicalizeKeyId(key)
   if (!isValidKeyId(canonical)) return false
-  const parts = canonical.split('+')
-  if (parts.length === 1) return true
-  const base = parts[parts.length - 1]!
-  const modifiers = parts.slice(0, -1)
+  const parsed = parseKeyId(canonical)
+  if (parsed === null) return false
+  if (parsed.modifiers.length === 0) return true
+  const base = parsed.base
+  const modifiers = parsed.modifiers
   // The F-keys are unconditionally unmodifiable.
   if (/^f\d+$/.test(base)) return false
   const capability = RUNTIME_MODIFIER_CAPABILITY[base]
@@ -211,33 +241,25 @@ export function isEditorOwnedKeyId(key: KeyId): boolean {
  */
 export function canonicalizeKeyId(key: KeyId): KeyId {
   const raw = key as string
-  if (raw === '' || !raw.includes('+')) {
-    // LOWERCASE FIRST, then apply the alias map: `ESC` → `esc` →
-    // `escape`, `RETURN` → `return` → `enter`, `A` → `a`. Order matters —
-    // an uppercase alias must collapse onto the canonical base
-    // (convergence finding). Single characters lowercase too (a bare
-    // letter is one physical key regardless of its spelling).
+  const parsed = parseKeyId(raw)
+  if (parsed === null) {
+    // Malformed keys are not in the grammar; keep a deterministic lowercase
+    // transform (the validation gates reject them before use).
     const lowered = raw.toLowerCase()
     const aliased = BASE_KEY_ALIASES[lowered] ?? lowered
     return aliased as KeyId
   }
-  const parts = raw.split('+')
-  const base = parts[parts.length - 1]!
-  const modifiers = parts.slice(0, -1)
-  // Collapse the base alias first (case-insensitive: lowercase the base
-  // BEFORE the alias lookup so `ESC` collapses to `escape`), then order
-  // the modifiers. Named keys canonicalize to LOWERCASE so the keymap
-  // identity matches the runtime parser's lowercased normalized keys
-  // (pageUp/pageup are the same key). Single-character bases lowercase
-  // too — `ctrl+A` and `ctrl+a` are ONE physical key (the fork's
-  // matchesKey lowercases everything).
-  const loweredBase = base.toLowerCase()
-  const canonicalBase = BASE_KEY_ALIASES[loweredBase] ?? loweredBase
-  const loweredMods = modifiers.map(m => m.toLowerCase())
-  const ordered = MODIFIER_ORDER.filter(modifier => loweredMods.includes(modifier))
+  // Collapse the base alias first (parse lowercased everything, so `ESC`
+  // collapses to `escape`), then order the modifiers. Named keys
+  // canonicalize to LOWERCASE so the keymap identity matches the runtime
+  // parser's lowercased normalized keys (pageUp/pageup are the same key).
+  // Single-character bases lowercase too — `ctrl+A` and `ctrl+a` are ONE
+  // physical key (the fork's matchesKey lowercases everything).
+  const canonicalBase = BASE_KEY_ALIASES[parsed.base] ?? parsed.base
+  const ordered = MODIFIER_ORDER.filter(modifier => parsed.modifiers.includes(modifier))
   // A modifier not in the fixed order is impossible per the fork grammar,
   // but keep it appended (defensive — never drop an unknown modifier).
-  const extra = loweredMods.filter(modifier => !MODIFIER_ORDER.includes(modifier))
+  const extra = parsed.modifiers.filter(modifier => !MODIFIER_ORDER.includes(modifier))
   return [...ordered, ...extra, canonicalBase].join('+') as KeyId
 }
 

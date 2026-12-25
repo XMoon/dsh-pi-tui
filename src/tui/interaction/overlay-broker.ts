@@ -74,10 +74,6 @@ export interface OverlayBrokerDeps {
   saveLocation?: () => SaveLocationSuspension | undefined
   /** The currently active Approval prompt, or undefined. */
   approval?: () => ApprovalSuspension | undefined
-  /** Report the focused seat (the host's setFocusSeat — broker reports
-   * 'overlay' on capturing mounts). Coarse mount-time signal; the host
-   * re-derives the final seat from physical focus. */
-  setFocusSeat?: (seat: 'editor' | 'overlay' | 'editor-panel' | 'none') => void
   /** Re-derive the host's final focused seat from the LIVE surface. */
   reconcileFocusSeat?: () => void
   /** Restore PHYSICAL keyboard focus to the host's CURRENT seat owner (used
@@ -228,7 +224,10 @@ export class OverlayBroker {
     // fork's hide fallback cannot fire).
     this.focusPhysical(node)
     for (const child of node.children) child.raw?.setHidden(true)
-    this.deps.setFocusSeat?.('overlay')
+    // focusPhysical runs the fork's synchronous onFocus/old-onBlur callbacks;
+    // a callback may have closed, hidden or unfocused this overlay since, so
+    // derive the seat from the LIVE physical focus rather than overwriting it.
+    this.deps.reconcileFocusSeat?.()
     return node.wrapper
   }
 

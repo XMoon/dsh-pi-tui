@@ -206,7 +206,6 @@ export class HostKeybindingManager {
       finalDiagnostics = rebuiltDiagnostics
     }
     this.keymap = finalKeymap
-    this.diagnostics.push(...finalDiagnostics)
 
     // Leader bindings: a duplicate completing key across DIFFERENT
     // actions is ambiguous — neither fires (plan §6 M6: ambiguous prefix
@@ -259,12 +258,11 @@ export class HostKeybindingManager {
         || this.editorSubmitKeysFor().some(key => key === leaderKey)
         || pluginCollision
       : false
+    let collisionDiagnostic: string | undefined
     if (leaderCollision && leaderKey !== undefined) {
-      this.diagnostics.push(
-        pluginCollision
-          ? `keybinding: leader key ${formatKeyId(leaderKey)} is also a live plugin key — the leader machine is disabled (the plugin binding wins)`
-          : `keybinding: leader key ${formatKeyId(leaderKey)} is also an active host key — the leader machine is disabled (the direct key wins)`,
-      )
+      collisionDiagnostic = pluginCollision
+        ? `keybinding: leader key ${formatKeyId(leaderKey)} is also a live plugin key — the leader machine is disabled (the plugin binding wins)`
+        : `keybinding: leader key ${formatKeyId(leaderKey)} is also an active host key — the leader machine is disabled (the direct key wins)`
       // Disable the leader machine AND its advertised bindings: the
       // direct key wins (never a silent shadow — PR review finding). The
       // effectiveLeaderBindings are cleared here so keyHint /
@@ -274,6 +272,27 @@ export class HostKeybindingManager {
       this.effectiveLeaderBindings = []
       this.leader?.dispose()
       this.leader = undefined
+      // A leader-only declaration suppressed its builtin direct default with
+      // an empty-array marker. With the leader machine disabled the marker is
+      // inert, so restore those builtins and rebuild the map/editor seam
+      // (the same fail-soft rule as a dead completion above).
+      const restoredUserBindings = { ...this.userBindings }
+      let restored = false
+      for (const action of new Set(configuredLeaderBindings.map(binding => binding.action))) {
+        const configured = restoredUserBindings[action]
+        if (Array.isArray(configured) && configured.length === 0) {
+          delete restoredUserBindings[action]
+          restored = true
+        }
+      }
+      if (restored) {
+        const rebuiltDiagnostics: string[] = []
+        this.keymap = this.buildKeymap(
+          restoredUserBindings,
+          message => rebuiltDiagnostics.push(message),
+        )
+        finalDiagnostics = rebuiltDiagnostics
+      }
     } else {
       this.leaderConfigShadowed = false
       this.leader?.dispose()
@@ -297,6 +316,8 @@ export class HostKeybindingManager {
         })
       }
     }
+    this.diagnostics.push(...finalDiagnostics)
+    if (collisionDiagnostic !== undefined) this.diagnostics.push(collisionDiagnostic)
     // Sync the effective submit keys into the fork editor's binding
     // (review finding): a user remap or `false` of app.input.submit must
     // REALLY move/remove the editor's submission — the fork editor routes

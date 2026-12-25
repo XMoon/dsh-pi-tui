@@ -40,7 +40,7 @@
 
 import { describeKey, type NormalizedKey, type TuiAction, type TuiKeybindingContribution, type TuiKeybindingHandle, type TuiKeybindingRegistrySnapshot } from '../public-types.ts'
 import type { KeyId } from '@xmoon76/pi-tui'
-import { canonicalizeKeyId, isEditorOwnedKeyId, isRuntimeBindableKeyId, isTextProducingKeyId, isValidKeyId } from '../../tui/keybindings/key-identity.ts'
+import { canonicalizeKeyId, isEditorOwnedKeyId, isRuntimeBindableKeyId, isTextProducingKeyId, isValidKeyId, parseKeyId } from '../../tui/keybindings/key-identity.ts'
 import { isTerminalAmbiguousKeyId } from '../../tui/keybindings/config.ts'
 import { PROTECTED_HOST_ACTIONS } from '../../tui/keybindings/definitions.ts'
 
@@ -168,14 +168,14 @@ function canonicalNormalizedKeyId(key: NormalizedKey): KeyId {
  * NormalizedKey contract is unchanged. */
 function canonicalNormalizedKey(key: NormalizedKey): NormalizedKey {
   const canonicalKeyId = canonicalNormalizedKeyId(key)
-  const canonicalParts = canonicalKeyId.split('+')
-  const base = canonicalParts[canonicalParts.length - 1]!
+  const parsed = parseKeyId(canonicalKeyId)
+  if (parsed === null) return { ...key }
   return {
-    key: base,
-    ctrl: canonicalParts.includes('ctrl'),
-    shift: canonicalParts.includes('shift'),
-    alt: canonicalParts.includes('alt'),
-    super: canonicalParts.includes('super'),
+    key: parsed.base,
+    ctrl: parsed.ctrl,
+    shift: parsed.shift,
+    alt: parsed.alt,
+    super: parsed.super,
   }
 }
 
