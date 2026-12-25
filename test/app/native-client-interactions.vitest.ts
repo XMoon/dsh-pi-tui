@@ -715,27 +715,68 @@ test('respondApproval accepts only allowed-once or rejected and settles acknowle
   }
 })
 
-test('respond interruptions distinguish pre-dispatch cancellation, closed, stale and root close', async () => {
-  {
+test('pre-handoff refusals keep the delivery parked and post-handoff interruptions never claim pre-dispatch cancellation', async () => {
+  type RespondResult = Awaited<ReturnType<NativeLiveInteractions['answerQuestion']>>
+  // Before the payload is handed to the official waterfall, a local refusal
+  // leaves the parked delivery unresolved.
+  for (const mode of ['signal', 'handle', 'root', 'stale'] as const) {
     const h = createHarness()
     try {
+      const facts = openEventsStream(h.wire)
+      const eventId = `evt-pre-${mode}`
+      pushWaterfall(facts, 'user-questions/request', eventId, h.target.sessionId, questionRequest())
+      const delivery = h.deliver('user-questions/request', questionRequest())
+      let settled = false
+      delivery.promise.then(() => { settled = true }, () => { settled = true })
       const preAborted = new AbortController()
       preAborted.abort()
-      const result = await h.manager.answerQuestion(h.view, refOf('evt-pre'), answer, { signal: preAborted.signal })
-      assert.equal(result.kind, 'not-dispatched')
+      const call = (): Promise<RespondResult> => {
+        if (mode === 'signal') {
+          return h.manager.answerQuestion(h.view, refOf(eventId), answer, { signal: preAborted.signal })
+        }
+        if (mode === 'handle') h.viewState.handleClosed = true
+        if (mode === 'root') h.viewState.rootClosed = true
+        if (mode === 'stale') {
+          h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
+        }
+        return h.manager.answerQuestion(h.view, refOf(eventId), answer)
+      }
+      const result = await call()
+      if (mode === 'signal') {
+        assert.equal(result.kind, 'not-dispatched')
+        assert.equal(result.kind === 'not-dispatched' ? result.code : '', 'NATIVE_OPERATION_CANCELLED')
+      }
+      if (mode === 'handle') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_SESSION_CLOSED')
+      }
+      if (mode === 'root') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_CLIENT_CLOSED')
+      }
+      if (mode === 'stale') assert.equal(result.kind, 'stale')
+      await Promise.resolve()
+      assert.equal(settled, false, `${mode}: a pre-handoff refusal must leave the parked delivery pending`)
+      delivery.controller.abort(new Error('test cleanup'))
+      await assert.rejects(delivery.promise, /test cleanup/)
     } finally {
       h.dispose()
     }
   }
-  for (const mode of ['caller', 'handle', 'generation', 'root'] as const) {
+  // After entry.deferred.resolve(payload), only entry.official can stop the
+  // official answer before its $events/result POST. Any other interruption may
+  // still dispatch, so it must be unknown after dispatch, never a
+  // pre-dispatch failure claim.
+  for (const mode of ['caller', 'handle', 'root', 'generation', 'generation-official-aborted'] as const) {
     const h = createHarness()
     try {
       const facts = openEventsStream(h.wire)
-      pushWaterfall(facts, 'user-questions/request', `evt-${mode}`, h.target.sessionId, questionRequest())
+      const eventId = `evt-post-${mode}`
+      pushWaterfall(facts, 'user-questions/request', eventId, h.target.sessionId, questionRequest())
       const delivery = h.deliver('user-questions/request', questionRequest())
       delivery.promise.catch(() => {})
       const caller = new AbortController()
-      const response = h.manager.answerQuestion(h.view, refOf(`evt-${mode}`), answer,
+      const response = h.manager.answerQuestion(h.view, refOf(eventId), answer,
         mode === 'caller' ? { signal: caller.signal } : undefined)
       await delivery.promise
       if (mode === 'caller') caller.abort()
@@ -743,27 +784,22 @@ test('respond interruptions distinguish pre-dispatch cancellation, closed, stale
         h.viewState.handleClosed = true
         h.handleSignal.abort()
       }
-      if (mode === 'generation') {
-        h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
-        h.notifyGeneration()
-      }
       if (mode === 'root') {
         h.viewState.rootClosed = true
         h.rootSignal.abort()
       }
+      if (mode === 'generation' || mode === 'generation-official-aborted') {
+        if (mode === 'generation-official-aborted') delivery.controller.abort(new Error('Host revoked'))
+        h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
+        h.notifyGeneration()
+      }
       const result = await response
-      if (mode === 'caller') {
-        assert.equal(result.kind, 'unavailable')
-        assert.equal(result.kind === 'unavailable' ? result.code : '', 'NATIVE_OPERATION_CANCELLED')
-      }
-      if (mode === 'handle') {
-        assert.equal(result.kind, 'closed')
-        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_SESSION_CLOSED')
-      }
-      if (mode === 'generation') assert.equal(result.kind, 'stale')
-      if (mode === 'root') {
-        assert.equal(result.kind, 'closed')
-        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_CLIENT_CLOSED')
+      if (mode === 'generation-official-aborted') {
+        assert.equal(result.kind, 'revoked')
+        assert.equal(result.kind === 'revoked' ? result.code : '', 'NATIVE_INTERACTION_REVOKED')
+      } else {
+        assert.equal(result.kind, 'unknown', mode)
+        assert.equal(result.kind === 'unknown' ? result.code : '', 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH', mode)
       }
       assert.equal(h.nextCalls(), 0)
     } finally {

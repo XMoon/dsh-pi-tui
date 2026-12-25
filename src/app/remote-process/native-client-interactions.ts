@@ -235,15 +235,7 @@ function readCancelledResult(): NativeUnavailableFailure {
   }
 }
 
-function responseCancelledResult(): NativeUnavailableFailure {
-  return {
-    kind: 'unavailable',
-    code: 'NATIVE_OPERATION_CANCELLED',
-    message: 'The interaction response was cancelled before dispatch.',
-  }
-}
-
-function revokedResult(eventId: string): NativeInteractionRespondResult {
+function revokedResult(): NativeInteractionRespondResult {
   return {
     kind: 'revoked',
     code: 'NATIVE_INTERACTION_REVOKED',
@@ -959,6 +951,7 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
     let resolveResult!: (result: NativeInteractionRespondResult) => void
     const result = new Promise<NativeInteractionRespondResult>(resolve => { resolveResult = resolve })
     let done = false
+    let handedOff = false
     const cleanups: Array<() => void> = []
     const responder: ActiveResponder = {
       dispatched: false,
@@ -975,14 +968,24 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
     responders.set(key, responder)
 
     const onOfficialAbort = (): void => {
-      finish(responder.dispatched ? unknownAfterDispatchResult() : revokedResult(entry.eventId))
+      finish(responder.dispatched ? unknownAfterDispatchResult() : revokedResult())
+    }
+    /**
+     * Once the payload is handed to the official waterfall, only
+     * `entry.official` can stop `ClientRemoteEvents.answer()` before its
+     * `$events/result` POST. Every other interruption may still dispatch, so
+     * it can never claim a pre-dispatch cancellation.
+     */
+    const postHandoffInterruption = (): NativeInteractionRespondResult => {
+      if (entry.official.aborted && !responder.dispatched) return revokedResult()
+      return unknownAfterDispatchResult()
     }
     const onCallerAbort = (): void => {
-      finish(responder.dispatched ? unknownAfterDispatchResult() : responseCancelledResult())
+      finish(handedOff ? postHandoffInterruption() : notDispatchedResult())
     }
     const onHandleAbort = (): void => {
-      if (responder.dispatched) {
-        finish(unknownAfterDispatchResult())
+      if (handedOff) {
+        finish(postHandoffInterruption())
         return
       }
       const failure = view.isHandleClosed()
@@ -1010,6 +1013,7 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
     cleanups.push(view.generation.subscribe(onGenerationChange))
     if (done) return await result
 
+    handedOff = true
     entry.deferred.resolve(payload)
     return await result
   }
