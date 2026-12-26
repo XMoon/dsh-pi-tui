@@ -12,6 +12,8 @@
 
 import { createRequire } from 'node:module'
 import { realpathSync } from 'node:fs'
+import { request as httpRequest, type IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
@@ -390,12 +392,165 @@ async function loadLocalTransportModules(dshAnchor: string): Promise<LoadedLocal
 /** Node's `RequestInit` omits the cache mode; B1 requires `no-store` explicitly. */
 type LocalRequestInit = RequestInit & { readonly cache?: 'no-store' }
 
+/**
+ * Complete ONE official Local `POST /api/session/wait` unary exchange on a
+ * dedicated node:http request.
+ *
+ * The global fetch dispatcher applies its 300s headers timeout to this passive
+ * wait. This carrier sets no deadline of its own; it owns the request, response
+ * and socket through the whole unary body and destroys them on abort or a
+ * non-final status. Normal `Response` semantics are rebuilt from the wire
+ * bytes once the exchange is complete.
+ */
+function nodeHttpWait(url: URL, init: LocalRequestInit): Promise<Response> {
+  const signal = init.signal ?? undefined
+  if (signal?.aborted === true) return Promise.reject(abortReasonOf(signal, undefined))
+  const body = init.body as string
+  const headers = new Headers(init.headers)
+  headers.set('accept-encoding', 'identity')
+  if (!headers.has('content-length')) {
+    headers.set('content-length', String(Buffer.byteLength(body, 'utf8')))
+  }
+  const requestHeaders: Record<string, string> = {}
+  for (const [name, value] of headers) requestHeaders[name] = value
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false
+    let request: ReturnType<typeof httpRequest> | undefined
+    let response: IncomingMessage | undefined
+    const chunks: Buffer[] = []
+
+    function cleanup(): void {
+      signal?.removeEventListener('abort', onAbort)
+      request?.off('response', onResponse)
+      request?.off('error', onRequestError)
+      request?.off('upgrade', onUpgrade)
+      response?.off('data', onData)
+      response?.off('end', onEnd)
+      response?.off('close', onClose)
+      response?.off('aborted', onAborted)
+      response?.off('error', onResponseError)
+    }
+
+    function fail(error: unknown): void {
+      if (settled) return
+      settled = true
+      // Socket teardown after this settlement can still emit an error event;
+      // absorb that late event instead of turning the transport failure uncaught.
+      response?.on('error', () => {})
+      request?.on('error', () => {})
+      cleanup()
+      response?.destroy()
+      request?.destroy()
+      reject(error instanceof Error ? error : new Error(String(error)))
+    }
+
+    function succeed(result: Response): void {
+      if (settled) return
+      settled = true
+      response?.on('error', () => {})
+      request?.on('error', () => {})
+      cleanup()
+      response?.destroy()
+      request?.destroy()
+      resolve(result)
+    }
+
+    function onAbort(): void {
+      fail(abortReasonOf(signal, undefined))
+    }
+
+    function onRequestError(error: Error): void {
+      fail(error)
+    }
+
+    function onResponseError(error: Error): void {
+      fail(error)
+    }
+
+    function onData(chunk: Buffer): void {
+      chunks.push(chunk)
+    }
+
+    function onAborted(): void {
+      fail(new Error('local transport: the Local wait response was aborted before the complete body arrived'))
+    }
+
+    function onClose(): void {
+      fail(new Error('local transport: the Local wait response closed before the complete body arrived'))
+    }
+
+    function onEnd(): void {
+      if (settled || response === undefined) return
+      if (response.complete !== true) {
+        fail(new Error('local transport: the Local wait response ended before the complete body arrived'))
+        return
+      }
+      const status = response.statusCode ?? 0
+      const responseHeaders = new Headers()
+      for (let index = 0; index + 1 < response.rawHeaders.length; index += 2) {
+        responseHeaders.append(response.rawHeaders[index]!, response.rawHeaders[index + 1]!)
+      }
+      const nullBody = status === 204 || status === 205 || status === 304
+      let result: Response
+      try {
+        result = new Response(nullBody ? null : Buffer.concat(chunks), {
+          status,
+          statusText: response.statusMessage ?? '',
+          headers: responseHeaders,
+        })
+      } catch (error) {
+        fail(error)
+        return
+      }
+      succeed(result)
+    }
+
+    function onUpgrade(upgradeResponse: IncomingMessage, socket: Duplex): void {
+      socket.destroy()
+      upgradeResponse.destroy()
+      fail(new Error('local transport: the Local wait response must not change protocol'))
+    }
+
+    function onResponse(incoming: IncomingMessage): void {
+      response = incoming
+      const status = incoming.statusCode ?? 0
+      if (status < 200 || status > 599) {
+        fail(new Error(`local transport: the Local wait response has a non-final HTTP status ${String(status)}`))
+        return
+      }
+      incoming.on('data', onData)
+      incoming.on('end', onEnd)
+      incoming.on('close', onClose)
+      incoming.on('aborted', onAborted)
+      incoming.on('error', onResponseError)
+    }
+
+    try {
+      request = httpRequest(url, {
+        method: 'POST',
+        headers: requestHeaders,
+        agent: false,
+        timeout: 0,
+      })
+      request.on('response', onResponse)
+      request.on('error', onRequestError)
+      request.on('upgrade', onUpgrade)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      request.end(body)
+    } catch (error) {
+      fail(error)
+    }
+  })
+}
+
 /** Resolve a relative logical route and require the authenticated Host origin. */
-function cookieFetch(
+export function cookieFetch(
   origin: string,
   currentCookie: () => string,
   includeCookie: boolean,
   qualificationPromptAckDropped?: () => void,
+  longWaitTransport = false,
 ): (input: string | URL, init?: RequestInit) => Promise<Response> {
   // Qualification-only post-dispatch prompt ACK drop (T35): the request reaches
   // the Host, then the response is discarded so the caller observes a real
@@ -428,6 +583,15 @@ function cookieFetch(
         qualificationPromptAckDropped?.()
         throw new Error('local transport: qualification dropped the session/prompt ACK after Host receipt')
       }
+    }
+    if (
+      longWaitTransport
+      && (request.method ?? 'GET').toUpperCase() === 'POST'
+      && url.pathname === '/api/session/wait'
+      && typeof request.body === 'string'
+      && url.protocol === 'http:'
+    ) {
+      return await nodeHttpWait(url, request)
     }
     return await fetch(url, request)
   }
@@ -1055,6 +1219,7 @@ async function installLocalTransportLocal(
     () => cookie,
     includeCookie,
     options.qualificationPromptAckDropped,
+    true,
   )
   /** Borrowed-route send; re-assigned below once the Connection exists. */
   let sendAuthenticated: (input: string | URL, init?: RequestInit) => Promise<Response> = fetchAuthenticated
