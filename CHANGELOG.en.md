@@ -7,6 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### Compatibility and upgrade
+
+0.7.1 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. The recommended exact pairing is DSH **0.3.0-rc.5** (this release adds qualification for DSH 0.3.0-rc.4 and rc.5 inside the supported window).
+
+Finish in-flight Turns and Jobs, back up the Profile, Sessions and required data, and explicitly stop the old Host with its matching CLI before installing the matched new DSH and TUI; changing DSH runtime is not a hot upgrade. A compatible Host within the same DSH runtime and wire protocol can keep serving after a plugin update; explicitly run `daemon restart` to adopt new Host code. See the [compatibility guide](docs/user/dsh-compatibility.md) for data migration and rollback.
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.1
+dsh --profile pi-tui
+```
+
+The companion CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) can also install or upgrade PiTUI:
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.3
+dsh-pi-ctl install 0.7.1
+dsh-pi-ctl tui
+```
+
+For an existing PiTUI installation:
+
+```sh
+dsh-pi-ctl upgrade 0.7.1 --check
+dsh-pi-ctl upgrade 0.7.1
+```
+
+CTL does not upgrade DSH or start, stop or restart the Host automatically. In 0.1.3, capabilities such as `session fork`, `file list`, `interaction`, Schedule/MCP and long-wait behavior require PiTUI 0.7.1.
+
+Historical compatible pairings: `@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`; `@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`.
+
+### Breaking changes and migration
+
+- **`/model` and `/preset` require a live Session:** the sessionless empty state no longer opens Session-scoped pickers or stages writes; it asks you to select a Workspace or Session (`/sessions`) first. Commands and Skills are discovered only through a live Session.
+- **Daemon CLI output and error contract converge:** on POSIX, `daemon uninstall` prints only `profile=<name>` and `unit=none` instead of filling unknown Host/manager fields; `daemon enable` / `disable` return `SERVICE_NOT_INSTALLED` (exit 3) when no unit is installed; a successful `daemon port <value>` write prints a stderr notice that the policy applies at the next cold start; Linux `daemon install --autostart` now installs and enables together, keeps the installed unit on enablement failure and points to retrying `daemon enable`; interruption notices from `daemon stop` / `restart` / `uninstall` appear only when a live Host or managed service was actually stopped.
+
+### Added
+
+#### Remote TUI and remote access
+
+- **Remote access settings and Host network policy:** `/settings → Host → Remote access` shows the current Host's bind address, port, `publicUrl`, `trustedHosts`, reachability and plaintext HTTP warning, and edits them in the next-Host-start editor (`bindHost` accepts a concrete IPv4/IPv6 literal; `port` accepts `auto` / `0` / `1–65535`). `publicUrl` is never added to `trustedHosts` automatically, saving affects the next cold start only and requires an explicit `daemon restart`. `Copy login link` works with `/web` off; the `/web` settings page shows live address facts, and authenticated ready `daemon status` prints `bind-host=<actual>` and `port=<actual>`.
+- **Remote TUI client:** `dsh --profile pi-tui remote <host-url> [--relogin] [--session ...] [--preset ...]` connects to another machine's Host with interactive login (the token is never echoed), background renewal before expiry and a private credential cache at `$DSH_HOME/pi-tui-remote/credentials.json` (0700 directory, 0600 file); `remote logout <host-url>` removes only that local target's cache entry. Supports IPv4/IPv6 and reverse-proxy subpaths (such as `/ui/`), and multiple windows/clients independently hold their own remote Sessions, drafts and presence. Remote mode does not support `-c/--continue` and has no local Host administration, recovery, reload or Companion capabilities; malformed or unsafe cache files fail closed.
+- **Headless Remote management commands:** `dsh --profile pi-tui remote status` and `remote link` require no TTY and never start a Host, TUI or Session. `status` reports reachability, the bound address/port, `publicUrl`, `trustedHosts` and plaintext HTTP/port-policy advisories without any token; `link` prints only the running Host's authenticated login URL, even with `/web` off.
+
+#### Session Hub, Side Chat and Companion panes
+
+- **Session Hub:** `/tasks`, `/side list` and `/terminals` (`/term`) share Work / Side / Terminals / Team tabs; Work keeps the stable DSH order and folds finished terminal branches into `Finished`; the Side tab supports search, rename, archive/undo and Session ID copy; Team is a read-only board. Task Quick projects Work, active Sides and on-demand running Terminals and offers an entry into Session Hub. The Footer `tasks` badge combines Jobs, Subagents, Questions and active schedules of the current main Session (for example `1 scheduled`), and a click opens `/schedule` directly when schedules are the only work; the Session Browser marks active fixed-Session schedules as `[scheduled]`.
+- **Side conversations:** adds `/side [prompt|list|quote]`, `/back` (alias `/main`) and `Alt+S` fullscreen Side Chat. A Side has its own model, draft, queue, permission and approval context; inherited parent history is folded by default and toggled with `Alt+H`; `/side quote` quotes a completed reply back to the main draft. Sides cannot nest, and `/preset`, `/fork`, `/rewind` and `Ctrl+R` are unavailable inside a Side. The Side Footer/subject bar shows `Main: Waiting/Running/idle` and a dynamic toggle hint.
+- **Companion splits and plugin panels:** adds Companion panes with six host adapters (tmux, zellij, wezterm, tern, rex, herdr-app); `/settings → Input & Terminal → Companion pane…` configures the open mode, host, minimum column threshold, split percentage and the four built-in `terminal` / `job` / `subagent` / `side` panel toggles. Session Hub rows can open in a right-hand split or fullscreen with `Shift+F`; Sides and Subagents can run in a Companion window with ownership-based cleanup on close. The Advanced extension tier adds `advanced.companion.panel` with `ui.companion.registerPanel` / `openPanel`; the main Client remains the execution and state authority while plugin panels render in a split through a slim Companion renderer (see the [Advanced guide](docs/extensions/advanced.md)).
+- **Terminal management:** `/terminals` (`/term`) opens the Session Hub Terminals tab with terminal creation (`n`), `[agent]` / `[user control]` markers, fullscreen attach/detach and a status bar (`Ctrl+]` detach); terminal rows show title, shell, working directory and size, with clickable fallbacks in empty and narrow layouts.
+- **Subagent default model and viewer capabilities:** `Settings → Agent → Subagent settings` adds default-model setting and reset; in an interactive continuable Subagent viewer, `/model` switches the child model without touching the parent, and `Ctrl+V` pastes images into the child draft. The viewer supports `Ctrl+F` / `Ctrl+Shift+F` child search, `Ctrl+T` Todo, `Alt+T` Thinking and published visual actions; `$EDITOR` is available only to interactive direct children while one-shot and read-only nested viewers stay read-only. The Footer/status bar shows the child's own model and activity.
+- **Host Schedule:** argument-free `/schedule` opens the Host Schedule manager for browsing, creating, editing, pausing/resuming, history and template-based creation (a template closes the current workspace first and then fills the main composer); `/schedule <text>` is rejected explicitly instead of being submitted to the model.
+- **Auto-resume:** with the official optional `@deepseek-ai/dsh-session-auto-resume` plugin enabled, a new `/auto-resume` surface reviews and handles interrupted Sessions; the command is hidden from completions while unavailable, and actionable state changes only produce a non-intrusive notice.
+
+#### Native Client and extension API
+
+- **Native Client additions:** `forkSession(sourceSessionId, { atSeq? })` (delegates to official `session.fork` without activating or renaming the new Session), `listFiles(sessionId, { path })` (reads a Host workspace directory; use `'.'` for the root), Host Schedule reads/writes (`readScheduleDeliveryLimits` / `scheduleCatalog` / `listSchedules` / `readSchedule` / `readScheduleHistory` / `createSchedule` / `editSchedule` / `runSchedule`), Host MCP manager (`listMcpServers` / `probeMcpServer` / `restartMcpServer`), and `readPendingInteractions` / `answerQuestion` / `respondApproval` under `interactionMode: 'live-query'`. See the [Native Client guide](docs/user/native-client.md).
+
+### Changed
+
+- **Plugin Manager:** adds `U` for a read-only batch Registry update check (serial progress, abortable, pruned by inventory version with a truthful summary) and an explicit retry for plugins whose pending builds need approval on the Update result; aligns the DSH 0.3.0-rc.3 official base bundles (`@deepseek-ai/dsh-sdk-preset`, `@deepseek-ai/dsh-cua-mcp`, `@deepseek-ai/dsh-desktop-host`) and support copy; terminal tool calls (`terminal_open`, `terminal_close`, `terminal_list`, `user_terminal_list`, `user_terminal_read`) get clearer titles, summaries and safe fallback rendering.
+- **Daemon setup and systemd state:** `daemon status` shows the actual `bind-host=` / `port=` and reports a loaded failed unit as `unit-state=failed`; install/uninstall clears verified failed systemd residuals on Linux. `/settings → Host → Daemon setup` performs one read-only `daemon status` first and offers platform/state-valid actions (Linux install/enable/disable/uninstall, macOS install/remove, Windows login-task install/remove without auto-querying Task Scheduler); in-TUI uninstall is withheld for a managed Host, and the Host is never started or stopped implicitly.
+- **Workspaces and search:** the Session Workspace panel adds `Archive all sessions [A]` (second confirmation, reports active-Session refusals, deletes neither directories nor registrations); `/sessions`, `/tasks`, `/schedule`, pickers, keybindings, model directories and plugin lists use the official text-search index (fuzzy matching while preserving group order and within-group ranking); archived Sessions are hidden from history search and exact-text recall and return after unarchive.
+- **Command experience:** optional `/side` and `/auto-resume` are hidden from PiTui command completion while unavailable; command errors no longer depend on a static allowlist, so non-empty errors and ordinary `info` notices render normally.
+- **TUI / TSP panels and keybindings:** key IDs containing `+` work (such as `shift++`, `ctrl++`, `alt++`), and built-in defaults are restored after a leader-prefix collision; audit fixes cover overlay focus callback reentrancy, approval-queue transitions, Action Cards pointer dispatch, the MCP configuration form, model authorization lifecycle, Companion pane inline editing and Schedule preview sanitization. TSP native surfaces fix Work/History search state, shifted input history, image tool row refresh, folder-action exit, output-truncation markers, model/preset panels stuck in Selecting on superseded writes, Queue Manager paging/close and `/web` / `/acp` focus fences.
+- **Extension and runtime robustness:** extension subscription listener errors are isolated, single-line chrome text budgets are enforced and mount cleanup is bounded; permission/preset roster failures are no longer treated as authoritative empty results; queue pull-back that loses recalled draft text after a Session switch now reports an error; Companion pane host adapters distinguish a confirmed absent pane from a failed query and avoid duplicate splits.
+
+### Fixed
+
+- **Shell and terminal progress:** fixes Shell cancellation versus infrastructure-failure classification (the official DSH gateway still folds post-abort RPC settlements into cancellation, so the distinction takes effect on the production path only once the gateway delivers a precise post-abort result; issue #908 stays open). After the main Agent finishes, a running background Job, child Agent or compaction keeps terminal progress in `working`; Remote disconnect or progress-stream failure atomically fails closed to idle and clears progress.
+- **Remote / Host lifecycle:** fixes automatic Host-replacement recovery and client reexec rejecting the target package inside the compatible window when the running DSH version differs from the devDependency pin; local Native Client official Session waits are no longer truncated at the ~300-second HTTP response-header timeout and can complete longer single waits; fixes Remote 401/403 handling, the Windows Web opener timeout, empty-ID validation on `session/close`, ACP schema diagnostics and abort classification.
+- **Sessions and Schedule:** fixes cleanup after a failed `/schedule` open and the schedule count/click route in the Footer `tasks` badge; fixes stale `Preparing` tool rows after a refold and dropped durable events for Companion Subagents; fixes Queue Manager and TSP model/preset panels getting stuck, paging and closing.
+- **Rendering, media and Shell safety:** fixes SIXEL cancellations counted as encode failures or retries, SVG raster subscriber exceptions stopping later listeners, prototype-named tool titles rendering incorrectly, Focus timing pause windows lost across reloads, dropped custom Question answers, multiline read envelope parsing, and both missed and false danger-command detections for `rm` quoting, subshells, backslash-newline continuations and `--force` text.
+- **Interaction and audit fixes:** fixes TUI panels/settings/Action Cards, overlay focus and approval transitions, key parsing and leader collisions, TSP native surface state/guards, extension error isolation and mount cleanup, and terminal-rendering interaction (long-line ANSI wrap copying, overlay text selection and click ownership, Settings list wheel/hover, Container/Box focus cleanup, Kitty graphics preemption and redraw).
+
 ## [0.7.0] - 2026-12-17
 
 ### Compatibility and upgrade
@@ -2510,7 +2591,8 @@ Users who must keep DSH `0.1.1-rc.2` should use `@xmoon76/dsh-pi-tui@0.3`.
 - Fullscreen layout, Ctrl+F transcript search, theme system.
 - Single-package release model.
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
 [0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9

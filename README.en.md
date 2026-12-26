@@ -15,7 +15,7 @@ English | [简体中文](README.md)
 
 ![One Daemon Host and multiple clients](docs/dsh-pi-tui-shared-session.svg)
 
-> **Shared Sessions, not shared terminal screens.** Clients use the same official Host Session/Agent capabilities; writes, approvals and cancellation remain subject to Host permissions and concurrency rules. Daemon access is local and same-user, not a public TCP remote service.
+> **Shared Sessions, not shared terminal screens.** Clients use the same official Host Session/Agent capabilities; writes, approvals and cancellation remain subject to Host permissions and concurrency rules. Daemon listens on loopback by default; configure LAN/remote binding and trusted hosts explicitly in `/settings → Host → Remote access`, then connect with the authenticated Remote TUI described below.
 
 ## Installation and upgrade
 
@@ -27,25 +27,25 @@ dsh --profile pi-tui daemon stop
 
 If the TUI was already updated, follow the controlled stop/restart procedure in the [Daemon guide](docs/user/daemon.md).
 
-### Exact version pairing (0.7.0)
+### Exact version pairing (0.7.1)
 
-**0.7.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. DSH 0.3.0-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.7.1 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.3.0-rc.2 <0.3.1-0`. DSH 0.3.0-rc.5 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.0
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.1
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.7.0` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.5` | **This release** |
+| `0.7.1` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.5` | **This release** |
 | `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | Historical compatible release |
 | `0.5.6` | `0.2.2-rc.1` | Historical compatible release |
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.7.0 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
+The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.7.1 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
 
 ### Install and upgrade with dsh-pi-ctl
 
@@ -66,7 +66,7 @@ dsh-pi-ctl upgrade --check
 dsh-pi-ctl upgrade
 ~~~
 
-To pin installation or upgrade to 0.7.0, use `dsh-pi-ctl install 0.7.0` or `dsh-pi-ctl upgrade 0.7.0` (with a compatible DSH installed). CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+To pin installation or upgrade to 0.7.1, use `dsh-pi-ctl install 0.7.1` or `dsh-pi-ctl upgrade 0.7.1` (with a compatible DSH installed). CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
 
 ### Next / npm line (validation)
 
@@ -81,10 +81,10 @@ dsh --profile pi-tui
 ## Companion CLI: management and agent automation
 
 [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) is an optional, independently installed CLI for everyday management, shell scripts and AI agents.
-It supports launching, installing and upgrading PiTUI, Daemon management, Session queries and prompt submission, live observation and explicit live Question / Approval interaction.
+It supports launching, installing and upgrading PiTUI, Daemon management, Session queries/fork/deliverables, prompt submission, live observation, explicit live Question / Approval interaction, Host Schedule / MCP management and agent automation.
 Native commands attach to an existing same-user local Daemon Host and share Sessions with the TUI without installing another Agent Runtime.
 
-Supports Linux, macOS and Windows x64. The native commands in `dsh-pi-ctl` 0.1.1 require stable PiTUI ≥0.6.0 and Native API 1; the installed SDK decides DSH runtime and Host wire compatibility. See the companion project for compatibility details and usage.
+Supports Linux, macOS and Windows x64. The native commands in `dsh-pi-ctl` 0.1.3 keep a base floor of stable PiTUI ≥0.6.0 and Native API 1; the 0.7.1 SDK capabilities (`session fork`, `file list`, `interaction`, Schedule/MCP and long-wait behavior) require PiTUI 0.7.1. The installed SDK decides DSH runtime and Host wire compatibility, and missing capabilities return `CTL_SDK_CAPABILITY`. See the companion project for compatibility details and usage.
 
 See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for available commands.
 
@@ -93,13 +93,18 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 ### Agents, tasks and sessions
 
 - **Agent and tools:** streamed Markdown, Thinking / Tool / Context disclosure, approvals and Questions, model/reasoning-effort selection, Plan, Goal and Todo; `apply_patch` multi-file diffs, `web_search` / `web_fetch` metadata and semantic-tone model badges are shown.
-- **Session Browser and workspaces:** `/sessions` offers Workspace/Tree/Flat views, Activity/Updated sorting, archive filters, pin/unpin, rename and fork. `F2` opens Details; `Space` reads the committed Transcript without switching Sessions. Select a registered Workspace and press `F3` to rename, reorder or remove its registration without deleting files or Sessions. Supports `/new`, `/resume`, `/fork`, `/rewind`, `--session` and `--continue`. Automatic new Sessions may reuse eligible unclaimed blanks, while explicit resume permits intentional sharing.
-- **Team / Subagent / Job:** toggle Root Agent Team in `/model`; `/tasks` displays Work/Team, nested Subagents and Jobs. Subagents are expanded by default; retained Job history is optionally disclosed.
+- **Session Browser and workspaces:** `/sessions` offers Workspace/Tree/Flat views, Activity/Updated sorting, archive filters, pin/unpin, rename and fork. `F2` opens Details; `Space` reads the committed Transcript without switching Sessions. Select a registered Workspace and press `F3` to rename, reorder, remove its registration, or archive all of its Sessions (`Archive all sessions [A]`, with a second confirmation; files and Sessions are not deleted). Supports `/new`, `/resume`, `/fork`, `/rewind`, `--session` and `--continue`. Automatic new Sessions may reuse eligible unclaimed blanks, while explicit resume permits intentional sharing.
+- **Session Hub, terminals and Side:** `/tasks`, `/side list` and `/terminals` (`/term`) share Work / Side / Terminals / Team tabs; Work keeps the stable DSH order and folds finished terminal branches into `Finished`, while Side offers search, rename, archive/undo and Session ID copy. Task Quick projects Work, active Sides and running Terminals. `/terminals` supports creating a terminal (`n`), Agent/user-control markers and fullscreen attach, with a status bar showing `Ctrl+]` detach. Team is read-only; Subagents are expanded by default and retained Job history is optionally disclosed.
+- **Side conversations:** `/side [prompt]` starts, `/side list` lists, `/side quote` quotes a reply; `/back` (alias `/main`) and `Alt+S` return to the main conversation or switch back to the latest Side. A Side has its own model, draft, queue, permission and approval context; inherited parent history is folded by default (`Alt+H` toggles it). Sides cannot nest, and `/preset`, `/fork`, `/rewind` and `Ctrl+R` are unavailable inside a Side.
+- **Companion panes:** `/settings → Input & Terminal → Companion pane…` configures the split open mode, host adapter (tmux, zellij, wezterm, tern, rex, herdr-app), minimum column threshold, split width percentage and built-in `terminal` / `job` / `subagent` / `side` toggles. Session Hub rows can open in a right-hand split or fullscreen with `Shift+F`. Plugins can register and open custom Companion panels through the Advanced `advanced.companion.panel` capability (see the [Advanced guide](docs/extensions/advanced.md)).
+- **Subagent:** `Settings → Agent → Subagent settings` supports a default model and reset; in an interactive continuable Subagent viewer, `/model` switches the child model, `Ctrl+V` pastes images into the child draft, and `Ctrl+F` / `Ctrl+Shift+F`, `Ctrl+T`, `Alt+T` and published visual actions remain available. Only interactive direct children allow `$EDITOR`; one-shot and read-only nested viewers stay read-only.
+- **Schedule:** argument-free `/schedule` opens the Host Schedule manager (browse, create, edit, history and templates; `/schedule <text>` is rejected). An active fixed-Session schedule marks the Session `[scheduled]` in the Session Browser; the main Session's active schedules contribute to the Footer `tasks` badge, whose click opens `/schedule` when schedules are the only work.
+- **Auto-resume:** with the official optional `@deepseek-ai/dsh-session-auto-resume` plugin enabled, `/auto-resume` reviews and handles interrupted Sessions. The command is hidden from completions while unavailable, and actionable state changes only produce a non-intrusive notice.
 - **Presets:** bare `/preset` opens a two-page Catalog + Details surface — search, Built-in/Custom groups and state chips; browsing and reading Details never write. Only the explicit bottom actions `Use next` / `Use session` and `Set default` apply a preset or save the new-session default. `/preset status`, `/preset default [<id>]` and `/preset <id>` remain available; the official built-in catalog includes the `chat` preset.
 - **Action Cards:** completed root-Session answers can surface official proposals, with `/card` for Details, approval, dismissal or enabling; `Settings → Conversation → Action cards` controls the Host switch.
 - **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. On Windows, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
-- **Reading and search:** `/display` switches Full / Focus / Compact (Compact by default when unset; explicit preferences are preserved), with Transcript View / Full search, folding and `Ctrl+R` prompt history search. Daemon uses Host history with cross-Client search, progressive results and automatic paging; Up/Down recalls the current Session, and an unused blank Session can temporarily borrow same-directory history.
-- **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches (including OAuth diagnostics), Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading.
+- **Reading and search:** `/display` switches Full / Focus / Compact (Compact by default when unset; explicit preferences are preserved), with Transcript View / Full search, folding and `Ctrl+R` prompt history search. Daemon uses Host history with cross-Client search, progressive results and automatic paging; Up/Down recalls the current Session, and an unused blank Session can temporarily borrow same-directory history. Search in `/sessions`, `/tasks`, `/schedule`, pickers, keybindings, model settings and plugin lists uses the official text-search index; archived Sessions are excluded from history search.
+- **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches (including OAuth diagnostics), Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading. Plugin Manager supports read-only batch Registry update checks with uppercase `U` and an explicit retry for pending build approvals on the Update result; `/settings → Host` adds Remote access and a status-first Daemon setup page.
 - **Images and delivery:** terminal-gated image/static SVG/charts, `/view-image`, `/deliverables`, `/export`; Kitty, SIXEL and supported iTerm2 paths.
 
 ### Useful commands and default keys
@@ -107,7 +112,9 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 | Command / key | Use |
 |---|---|
 | `/sessions` · `/resume` · `/new` | Find or start sessions |
+| `/side` · `/side list` · `/back` (`/main`) | Side sessions and return; `Alt+S` toggles, `Alt+H` folds inherited history |
 | `/model` · `/tasks` · `/plan` · `/goal` | Models, jobs and Agent modes |
+| `/terminals` (`/term`) · `/schedule` · `/auto-resume` | Session terminals, Host schedules and interrupted-session recovery |
 | `/preset` | Browse/apply a session preset or save the new-session default |
 | `/card` | View, approve, enable or dismiss Action Cards |
 | `/settings` · `/plugins` · `/keybindings` | Configuration and extensions |
@@ -115,6 +122,7 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 | `Ctrl+F` · `Ctrl+Shift+F` | Rendered-view / available Session-history search |
 | `Ctrl+R` · `Ctrl+G` | Prompt history / external editor |
 | `F2` · `Space` (in `/sessions`) | Session Details / full committed Transcript |
+| `Shift+F` (Session Hub / Companion) | Open the selected item fullscreen |
 | `Ctrl+O` · `Alt+T` | Tool/Context and Thinking disclosure |
 | `Ctrl+C` · `Ctrl+D` | Ctrl+C clears editable drafts first, then cancels work or confirms exit (three-second window); Ctrl+D retains its editor/exit behavior |
 | `!` · `!!` | Host Shell with / without Session persistence |
@@ -140,15 +148,15 @@ dsh --profile pi-tui daemon restart
 dsh --profile pi-tui daemon install   # Linux / macOS
 dsh --profile pi-tui daemon enable    # Linux login startup
 dsh --profile pi-tui daemon disable   # Linux withdraw login startup
-dsh --profile pi-tui daemon install --autostart  # macOS login + recovery; Windows login-only
+dsh --profile pi-tui daemon install --autostart  # Linux install + enable; macOS login + recovery; Windows login-only
 dsh --profile pi-tui daemon uninstall # Linux / macOS; Windows login task
 ~~~
 
-The Host HTTP port defaults to `auto`, preferring `127.0.0.1:3081`; use `daemon port 0` to always request an OS-assigned port, or specify a fixed port. `daemon port` saves the next-cold-start policy without changing a running Host and takes effect after an explicit `daemon restart`; authenticated ready `daemon status` prints the actual port. See the [Daemon guide](docs/user/daemon.md#inspect-and-manage-one-profile).
+The Host HTTP port defaults to `auto`, preferring `127.0.0.1:3081`; use `daemon port 0` to always request an OS-assigned port, or specify a fixed port. `daemon port` saves the next-cold-start policy without changing a running Host and prints a stderr notice about the next cold start; it takes effect after an explicit `daemon restart`, and authenticated ready `daemon status` prints the actual `bind-host=<address>` and `port=<port>`. `daemon enable` / `disable` return `SERVICE_NOT_INSTALLED` (exit 3) without an installed unit; failed systemd residuals are cleared on install/uninstall, and `daemon status` reports a loaded failed unit as `unit-state=failed`. See the [Daemon guide](docs/user/daemon.md#inspect-and-manage-one-profile).
 
 Windows supports the independent Host, interactive Daemon Client, management commands, official Web frontend and local ACP (Named Pipe). Plain `daemon install` is unavailable; `daemon install --autostart` registers a login task for the current ordinary user, and `daemon uninstall` removes the task without stopping the independent Host. Windows does not support `/reload-client`; use `/exit` and relaunch to adopt an updated build.
 
-`daemon install` only creates or verifies the optional Profile service definition or login task; it does **not** start, enable or migrate the Host. Linux uses install then explicit enable; macOS supports `--autostart` on a fresh install (login and abnormal-exit recovery); Windows `--autostart` is login-only. Existing service definitions are not automatically rewritten. `daemon stop` and `restart` may interrupt in-flight Turns/Jobs across Clients; a running manager is not Host readiness. See the [Daemon guide](docs/user/daemon.md#optional-os-supervision).
+`daemon install` only creates or verifies the optional Profile service definition or login task; it does **not** start or migrate the Host. On Linux, `daemon install --autostart` installs and enables login startup (preserving an existing unit's bytes; an enablement failure keeps the unit and points to retrying `daemon enable`); macOS supports `--autostart` on a fresh install (login and abnormal-exit recovery); Windows `--autostart` is login-only. Existing service definitions are not automatically rewritten. Interruption notices from `daemon stop` / `restart` / `uninstall` appear only when a live Host or managed service was actually stopped. `/settings → Host → Daemon setup` performs one read-only `daemon status` on open and offers platform/state-valid service actions (it withholds in-TUI uninstall of a managed Host and never starts or stops the Host). `daemon stop` and `restart` may interrupt in-flight Turns/Jobs across Clients; a running manager is not Host readiness. See the [Daemon guide](docs/user/daemon.md#optional-os-supervision).
 
 On Linux and macOS, after an explicit `daemon stop` or `daemon restart` stops or replaces the Host, a safe idle PiTui Client waits up to 60 seconds to attach to a compatible new Host in the same Profile and reopens the same committed Session or sessionless view without starting or stopping a Host or replaying work; Windows remains manual. See the [Daemon guide](docs/user/daemon.md).
 
@@ -159,6 +167,29 @@ Only within the same DSH runtime and compatible wire protocol can an existing Ho
 ### TUI
 
 In Daemon mode, run `dsh --profile pi-tui` in another terminal to attach to the same Profile's Host. Start a separate Session or explicitly open an existing one with `/sessions`.
+
+### Remote TUI (LAN / remote access)
+
+The Host binds `127.0.0.1` by default. In `/settings → Host → Remote access`, inspect and edit the **next-Host-start** `bindHost` (a concrete IPv4/IPv6 literal), `port` (`auto` / `0` / `1–65535`), `publicUrl` (an advertised base URL for a reverse proxy, Tailscale Serve or a tunnel) and `trustedHosts`. Saving does not change the running Host and takes effect after an explicit `daemon restart`. `publicUrl` is never added to `trustedHosts` automatically, and plaintext HTTP on a non-loopback bind shows a credential warning. `Copy login link` works while `/web` is off.
+
+Connect to a remote Host from another machine (the URL contains no query, fragment or credentials; the login token is exchanged only through interactive login):
+
+~~~sh
+dsh --profile pi-tui remote http://192.168.1.20:3081
+dsh --profile pi-tui remote https://proxy.example/ui/ --session mysql
+dsh --profile pi-tui remote logout http://192.168.1.20:3081
+~~~
+
+The Remote TUI supports interactive login, `--relogin`, `--session` and `--preset`; it caches credentials in `$DSH_HOME/pi-tui-remote/credentials.json` (0700 directory, 0600 file) and renews them in the background. `remote logout <host-url>` removes one local cache entry without contacting the Host. `-c/--continue` is not supported in Remote mode, and a Remote Client has no local Host administration, recovery, reload or Companion capabilities.
+
+Headless read/management commands never start a Host, TUI or Session:
+
+~~~sh
+dsh --profile pi-tui remote status
+dsh --profile pi-tui remote link
+~~~
+
+`remote status` reports reachability, the actual bound address/port, `publicUrl`, `trustedHosts` and plaintext HTTP/port-policy advisories without any token; `remote link` prints only the running Host's authenticated login URL (even with `/web` off).
 
 ### Official Web frontend
 
@@ -190,13 +221,15 @@ Web and ACP management commands do not start a Host. The TUI's `/web` and `/acp`
 
 `@xmoon76/dsh-pi-tui/native-client` is a typed, headless ESM API for third-party applications and automation. Supports Linux, macOS and Windows x64, with Node.js `^24.22.3 || >=26.13.1` and an installed DSH runtime inside the [DSH compatibility window](docs/user/dsh-compatibility.md#semver-window-matching).
 
-Use `attachNativeClient` to connect to an already running same-user local Host, access official Session, Workspace, Prompt, Command, Job, file and attachment capabilities, subscribe to Session state, and optionally provide approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
+Use `attachNativeClient` to connect to an already running same-user local Host and access official Session, Workspace, Prompt, Command, Job, file/directory, attachment, Host Schedule and MCP manager capabilities. It supports `forkSession`, `listFiles`, and `readPendingInteractions` / `answerQuestion` / `respondApproval` under `interactionMode: 'live-query'`, subscribes to Session state, and optionally provides approval/question handling, Session-scoped MCP and System Prompt. It does not start the Host, TUI, Web or ACP; closing the Client does not stop the Host.
 
 See the [Native Client guide](docs/user/native-client.md) for the API, installation anchor, identity verification and outcome semantics.
 
 ### Terminal integration
 
 When launched inside [Herdr](https://github.com/herdrdev/herdr), the TUI can report Agent status and provide Profile-pinned recovery commands for durable Sessions where the Herdr Client supports them.
+
+Companion panes support the tmux, zellij, wezterm, tern, rex and herdr-app host adapters and can carry terminals, Jobs, Subagents, Sides and Advanced extension panels in a split; `/terminals` (`/term`) manages Session terminals, creation and fullscreen attach.
 
 Terminals supporting the [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume), such as Rex, receive an exact resume command for the committed main Session when they inject `OSC7577_TOKEN`. Compatible Client reload retains the record and normal manual exit clears it. Signals, terminal loss, crashes and HMR do not clear the record. Record acceptance was verified with Rex 0.1.0-preview.25; manual command replay on the retired Direct mode is historical verification. Automatic restart recovery, persistence across Server restart and automatic trust-rule execution remain unverified.
 
@@ -206,9 +239,9 @@ Daemon is the sole runtime mode on Linux, macOS and Windows; unsupported platfor
 
 ## Settings, extensions and development
 
-`/settings` is the unified adaptive fullscreen Settings workspace, with grouped editing, Web Search / Fetch and MCP Servers workbenches, and Computer Use application management. `/plugins`, `/footer` and `/keybindings` are shortcuts; `/keybindings conflicts` opens the Keyboard shortcuts Conflicts view. Host configuration uses official readback; an enabled Host package is not necessarily an active `./tui` extension in the current Client.
+`/settings` is the unified adaptive fullscreen Settings workspace, with grouped editing, Web Search / Fetch and MCP Servers workbenches, Computer Use application management, Remote access, Daemon setup, Subagent settings and Companion pane configuration. `/plugins`, `/footer` and `/keybindings` are shortcuts; `/keybindings conflicts` opens the Keyboard shortcuts Conflicts view. Host configuration uses official readback; an enabled Host package is not necessarily an active `./tui` extension in the current Client.
 
-Public extensions have **Stable / Advanced / Unstable** tiers: see the [authoring guide](docs/extensions/authoring.md), [Stable API](docs/extensions/stable.md) and [tier contract](docs/extensions/tiers.md). Client-local `./tui` loading and per-package persisted settings are supported; Forge and a Plugin Marketplace are not delivered.
+Public extensions have **Stable / Advanced / Unstable** tiers: see the [authoring guide](docs/extensions/authoring.md), [Stable API](docs/extensions/stable.md) and [tier contract](docs/extensions/tiers.md). The Advanced tier provides `advanced.companion.panel`; plugins can register and open Companion panels through `ui.companion.registerPanel` / `openPanel` (see the [Advanced guide](docs/extensions/advanced.md)). Client-local `./tui` loading and per-package persisted settings are supported; Forge and a Plugin Marketplace are not delivered.
 
 For development:
 
