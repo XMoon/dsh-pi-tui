@@ -7,6 +7,87 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### 兼容性与升级
+
+0.7.1 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.3.0-rc.2 <0.3.1-0`，推荐固定使用 DSH **0.3.0-rc.5**（本版本在兼容窗口内新增验证 DSH 0.3.0-rc.4 与 rc.5）。
+
+升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 显式停止旧 Host，再安装匹配的新 DSH 与 TUI；跨 DSH Runtime 不是热升级。同一 DSH Runtime 且协议兼容的 Host 可在更新插件后继续服务，需要采用新 Host 代码时显式执行 `daemon restart`。数据迁移与回退见[兼容性指南](docs/user/dsh-compatibility.md)。
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.1
+dsh --profile pi-tui
+```
+
+也可使用配套 CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 安装或升级：
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.1.3
+dsh-pi-ctl install 0.7.1
+dsh-pi-ctl tui
+```
+
+已有 PiTUI 时可改用：
+
+```sh
+dsh-pi-ctl upgrade 0.7.1 --check
+dsh-pi-ctl upgrade 0.7.1
+```
+
+CTL 不会自动升级 DSH，也不会自动启停或重启 Host。0.1.3 中 `session fork`、`file list`、`interaction`、Schedule/MCP 等能力以及长等待行为需要 PiTUI 0.7.1。
+
+历史兼容配对：`@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`；`@deepseek-ai/dsh@0.2.2-rc.1` + `@xmoon76/dsh-pi-tui@0.5.6`。
+
+### 破坏性变更与迁移
+
+- **`/model` 与 `/preset` 需要活动 Session**：无 Session 的空白状态不再打开会话级选择器或暂存写入，而是提示先选择 Workspace 或 Session（`/sessions`）；命令与 Skill 目录只从活动 Session 发现。
+- **Daemon CLI 输出与错误契约收敛**：`daemon uninstall` 在 POSIX 上只输出 `profile=<名称>` 与 `unit=none`，不再填充未知的 Host/manager 字段；`daemon enable` / `disable` 在未安装单位时统一返回 `SERVICE_NOT_INSTALLED`（退出码 3）；`daemon port <value>` 保存成功后在 stderr 提示策略于下次冷启动生效；`daemon install --autostart` 在 Linux 同时执行安装与启用，启用失败不回滚已安装 unit 并提示重试 `daemon enable`；`daemon stop` / `restart` / `uninstall` 仅在确实停止 live Host 或受管服务时输出中断提示。
+
+### 新增
+
+#### Remote TUI 与远程访问
+
+- **Remote access 设置与 Host 网络策略**：`/settings → Host → Remote access` 展示当前 Host 的绑定地址、端口、`publicUrl`、`trustedHosts`、可达性与明文 HTTP 警告，并可在「Next Host Start」编辑这些选项（`bindHost` 仅接受具体 IPv4/IPv6 地址，`port` 支持 `auto` / `0` / `1–65535`）；`publicUrl` 不会自动加入 `trustedHosts`，保存只影响下次冷启动，需显式 `daemon restart`。`Copy login link` 在 `/web` 关闭时也可用；`/web` 设置页显示实时地址信息，认证就绪的 `daemon status` 输出 `bind-host=<实际地址>` 与 `port=<实际端口>`。
+- **Remote TUI 客户端**：`dsh --profile pi-tui remote <host-url> [--relogin] [--session ...] [--preset ...]` 连接另一台机器的 Host，支持交互式登录（不回显令牌）、后台到期前续期与本地凭据缓存 `$DSH_HOME/pi-tui-remote/credentials.json`（目录 0700、文件 0600）；`remote logout <host-url>` 只移除本机该目标的缓存。支持 IPv4/IPv6 与反向代理子路径（如 `/ui/`）；多窗口/多客户端可独立持有各自的远程会话、草稿与在线状态。Remote 模式不支持 `-c/--continue`，也不提供本地 Host 管理、恢复、重载或 Companion 能力；非法或不安全的缓存文件会 fail-closed。
+- **无头 Remote 管理命令**：`dsh --profile pi-tui remote status` 与 `remote link` 无需 TTY，且不会启动 Host、TUI 或 Session；`status` 输出可达性、绑定地址/端口、`publicUrl`、`trustedHosts`、明文 HTTP 与端口策略提示（不含令牌），`link` 只输出当前运行 Host 的已认证登录 URL（`/web` 关闭时也可用）。
+
+#### Session Hub、Side Chat 与 Companion 面板
+
+- **Session Hub**：`/tasks`、`/side list`、`/terminals`（`/term`）共用 Work / Side / Terminals / Team 标签页；Work 保持 DSH 稳定顺序并将已结束的终端分支折叠到 `Finished`；Side 标签支持搜索、重命名、归档/撤销与复制 Session ID；Team 为只读面板。Task Quick 汇总 Work、活跃 Side 与按需探测的运行中终端，并提供进入 Session Hub 的入口。Footer `tasks` 徽标合并 Job/Subagent/Question 与当前主会话的活动计划（如 `1 scheduled`），仅有计划任务时点击徽标直接打开 `/schedule`；Session Browser 对活跃固定会话计划显示 `[scheduled]`。
+- **Side 会话**：新增 `/side [prompt|list|quote]`、`/back`（别名 `/main`）与 `Alt+S` 全屏 Side Chat。Side 拥有独立的模型、草稿、队列、权限与审批上下文；继承的父会话历史默认折叠并由 `Alt+H` 切换；`/side quote` 可把已完成的回复引用回主草稿；Side 不可嵌套，Side 内 `/preset`、`/fork`、`/rewind` 与 `Ctrl+R` 不可用。Side 的 Footer/主题栏显示 `Main: Waiting/Running/idle` 状态与动态切换提示。
+- **Companion 分栏与插件面板**：新增 Companion pane 机制，支持 tmux、zellij、wezterm、tern、rex、herdr-app 六种宿主适配器；`/settings → Input & Terminal → Companion pane…` 配置打开模式、宿主、最小列宽、分栏比例与四个内置面板（`terminal` / `job` / `subagent` / `side`）开关。Session Hub 中的相应行可右分栏打开，`Shift+F` 全屏；Side/Subagent 可在 Companion 窗口中独立运行，关闭时按所有权清理。Advanced 扩展新增 `advanced.companion.panel` 能力与 `ui.companion.registerPanel` / `openPanel`，插件面板由主 Client 作为执行与状态权威，在分栏中通过独立 Companion 渲染进程显示（见 [Advanced 指南](docs/extensions/advanced.md)）。
+- **终端管理**：`/terminals`（`/term`）进入 Session Hub 的 Terminals 标签，支持创建终端（`n`）、`[agent]` / `[user control]` 状态标记、全屏附加/分离与状态栏（`Ctrl+]` detach）；终端行显示标题、shell、工作目录与尺寸，空状态与窄宽度提供可点击的回退操作。
+- **Subagent 默认模型与查看器能力**：`Settings → Agent → Subagent settings` 增加默认模型设置与重置；在交互式可续聊 Subagent 查看器中可用 `/model` 切换子会话模型（不影响父会话），可用 `Ctrl+V` 粘贴图片到子会话草稿；查看器支持 `Ctrl+F` / `Ctrl+Shift+F` 子会话搜索、`Ctrl+T` Todo、`Alt+T` Thinking 与已发布的视觉操作；`$EDITOR` 仅对交互式直系子会话开放，one-shot 与只读嵌套查看器保持只读。Footer/状态栏在查看器中显示子会话自己的模型与活动状态。
+- **Host Schedule**：无参数 `/schedule` 打开 Host Schedule 管理界面，支持浏览、创建、编辑、暂停/恢复、查看历史与从模板创建（模板会先关闭当前工作区再填充主输入框）；`/schedule <text>` 明确报错而不提交给模型。
+- **自动恢复**：安装并启用官方可选插件 `@deepseek-ai/dsh-session-auto-resume` 后，新增 `/auto-resume` 界面查看并处理被中断的 Session；插件不可用时命令从补全中隐藏，出现可操作状态时只显示非侵入通知。
+
+#### Native Client 与扩展 API
+
+- **Native Client 新增能力**：`forkSession(sourceSessionId, { atSeq? })`（委托官方 `session.fork`，不激活或重命名新会话）、`listFiles(sessionId, { path })`（读取 Host 工作区目录，根路径使用 `'.'`）、Host Schedule 读写（`readScheduleDeliveryLimits` / `scheduleCatalog` / `listSchedules` / `readSchedule` / `readScheduleHistory` / `createSchedule` / `editSchedule` / `runSchedule`）、Host MCP manager（`listMcpServers` / `probeMcpServer` / `restartMcpServer`），以及 `interactionMode: 'live-query'` 下的 `readPendingInteractions` / `answerQuestion` / `respondApproval`。详见 [Native Client 指南](docs/user/native-client.md)。
+
+### 改进
+
+- **Plugin Manager**：新增 `U` 批量只读检查 Registry 更新（串行进度、可中止、按 inventory 版本裁剪并汇总结果），并在 Update 完成页为需要批准构建的插件提供显式重试；同步 DSH 0.3.0-rc.3 官方基础包（`@deepseek-ai/dsh-sdk-preset`、`@deepseek-ai/dsh-cua-mcp`、`@deepseek-ai/dsh-desktop-host`）与支持说明；终端工具调用（`terminal_open`、`terminal_close`、`terminal_list`、`user_terminal_list`、`user_terminal_read`）提供更清晰的标题、摘要与安全回退显示。
+- **Daemon setup 与 systemd 状态**：`daemon status` 显示实际 `bind-host=` / `port=`，并把已加载但失败的单位报告为 `unit-state=failed`；安装/卸载会清理 Linux 已验证的 failed systemd 残留。`/settings → Host → Daemon setup` 先只读查询一次 `daemon status`，按平台与状态给出可用操作（Linux 安装/启用/禁用/卸载，macOS 安装/移除，Windows 登录任务安装/移除且不自动查询 Task Scheduler）；受管 Host 不在 TUI 内提供卸载，不隐式启停 Host。
+- **Workspace 与搜索**：Session Workspace 面板新增 `Archive all sessions [A]`（需二次确认，输出活跃会话拒绝计数，不删除目录或注册）；`/sessions`、`/tasks`、`/schedule`、选择器、键位、模型目录与插件列表统一使用官方文本搜索索引（模糊匹配并保留分组顺序与组内排序）；归档会话从历史搜索与精确文本召回中隐藏，取消归档后恢复。
+- **命令体验**：可选能力对应的 `/side` 与 `/auto-resume` 不可用时从 PiTui 命令补全中隐藏；命令错误不再依赖静态白名单，非空错误与普通 `info` 通知会正常显示。
+- **TUI / TSP 面板与键位**：支持包含 `+` 的键位 ID（如 `shift++`、`ctrl++`、`alt++`）；修复 leader 前缀冲突后内置默认键恢复；修复覆盖层焦点回调重入、审批队列切换、Action Cards 指针分发、MCP 配置表单、模型授权生命周期、Companion pane 内联编辑、Schedule 预览清理等审计问题。TSP 原生界面修复 Work/History 搜索状态、输入历史 Shift 输入、图片工具行刷新、文件夹操作退出、输出截断标记、模型/预设面板在写入被取代时卡在 Selecting、Queue Manager 翻页/关闭与 `/web`、`/acp` 焦点门禁。
+- **扩展与运行时健壮性**：扩展订阅监听异常隔离、单行 chrome 文本预算与挂载清理超时保护；权限/预设目录读取失败不再被当作权威空结果；队列回召在会话切换后丢失草稿时给出错误通知；Companion pane 宿主区分“已确认不存在”与“查询失败”，避免重复分栏。
+
+### 修复
+
+- **Shell 与终端进度**：修复 Shell 取消与基础设施失败的分类（当前官方 DSH gateway 仍会把取消后的 RPC 结算折叠为取消结果，因此该区分需等官方网关传递更精确的 post-abort 结果后才会在生产路径生效；issue #908 保持 open）；主 Agent 结束后，后台 Job、子 Agent 或压缩仍保持终端进度为 `working`，Remote 断开或进度流失败时原子 fail-closed 为 idle 并清除进度。
+- **Remote / Host 生命周期**：修复 Host 自动替换恢复与客户端 reexec 在兼容窗口内（运行 DSH 版本与 devDependency pin 不同）误拒绝目标包的问题；本地 Native Client 对官方会话等待请求不再被约 300 秒的 HTTP 响应头超时截断，可完成更长的单次等待；修复 Remote 401/403 处理、Windows Web 打开器超时、`session/close` 空 ID 校验、ACP schema 诊断与 abort 取消分类等问题。
+- **Session 与 Schedule**：修复 `/schedule` 打开失败后的清理与 Footer `tasks` 徽标中的计划计数/点击路由；修复 `Preparing` 工具行在 refold 后残留以及 Companion Subagent 持久事件丢失；修复 Queue Manager 与 TSP 模型/预设面板的卡住、翻页与关闭问题。
+- **渲染、媒体与 Shell 安全**：修复 SIXEL 取消被计为编码失败或重试、SVG 栅格订阅异常导致后续监听中断、原型名工具标题显示错误、Focus 计时暂停窗口跨重载丢失、问题自定义答案丢失、多行读取 envelope 解析错误，以及危险命令检测对 `rm` 参数、引号、子 shell、续行的漏判与 `--force` 误报。
+- **交互与审计修复**：修复 TUI 面板/设置/Action Cards、覆盖层焦点与审批切换、键位解析与 leader 冲突、TSP 原生界面状态/守卫、扩展错误隔离与挂载清理，以及终端渲染交互（长行 ANSI 换行复制、覆盖层文本选择与点击归属、设置列表滚轮/悬停、Container/Box 焦点清理、Kitty 图形覆盖与重绘）等问题。
+
 ## [0.7.0] - 2026-12-17
 
 ### 兼容性与升级
@@ -2047,7 +2128,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
 [0.5.9]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.8...v0.5.9
