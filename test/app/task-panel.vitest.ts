@@ -2,7 +2,7 @@
  * Session Hub Work / Team presentation and interaction over supplied runtime
  * rows. Catalog and business routing have their own evidence.
  *
- * Migrated from the retired TaskBrowserPanel suite (PR4): Work 2-line rows,
+ * Migrated from the retired TaskBrowserPanel suite: Work single-line rows,
  * Finished folding, explicit type list, inline confirmations, marquee, mouse
  * parity, Team read-only details and responsive chrome.
  */
@@ -216,7 +216,7 @@ test('a 1-row search-mode grant paints only the search input and acks nothing', 
   assert.deepEqual(exposed, [])
 })
 
-test('rows render shared status words, kind subrows and elapsed durations', () => {
+test('rows render shared status words, inline kind metadata and elapsed durations', () => {
   const items = [
     runningJob({ value: 'job:run', label: 'build' }),
     doneJob({ value: 'job:done', label: 'lint' }),
@@ -225,12 +225,22 @@ test('rows render shared status words, kind subrows and elapsed durations', () =
   const panel = createPanel(items, 10, { enableSearch: false })
   const view = panel.render(100).map(strip).join('\n')
   assert.ok(view.includes('‣ Running'), `running marker:\n${view}`)
-  assert.ok(view.includes('job · bash · 5s'), `job subrow:\n${view}`)
-  assert.ok(view.includes('subagent · continuable'), `subagent subrow:\n${view}`)
+  const buildLine = view.split('\n').find(line => line.includes('build'))!
+  assert.ok(buildLine.includes('bash · 5s') && buildLine.includes('‣ Running'),
+    `job kind/elapsed/status stay on the single row:\n${view}`)
+  const reviewLine = view.split('\n').find(line => line.includes('review'))!
+  assert.ok(reviewLine.includes('continuable') && reviewLine.includes('‣ Running') && !reviewLine.includes('subagent · '),
+    `subagent mode stays on the single row without the redundant prefix:\n${view}`)
   assert.ok(view.includes('Finished (1)') && !view.includes(' ‣ Done'), `terminal Job folds by default:\n${view}`)
   panel.handleInput('h')
-  const expanded = panel.render(100).map(strip).join('\n')
+  const expandedLines = panel.render(100).map(strip)
+  const expanded = expandedLines.join('\n')
   assert.ok(expanded.includes('‣ Done'), `Finished expands to Done:\n${expanded}`)
+  const buildIndex = expandedLines.findIndex(line => line.includes('build'))
+  const finishedIndex = expandedLines.findIndex(line => line.includes('Finished (1)') && line.includes('h to hide'))
+  const lintIndex = expandedLines.findIndex(line => line.includes('lint'))
+  assert.ok(buildIndex >= 0 && finishedIndex > buildIndex && lintIndex > finishedIndex,
+    `Finished sits between active and expanded terminal rows:\n${expanded}`)
 })
 
 test('all Work statuses use the shared marker and readable Title Case words', () => {

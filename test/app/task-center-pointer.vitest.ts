@@ -222,13 +222,18 @@ test('real Fullscreen Tracked Work paints every retained settled Subagent branch
   await vt.waitForRender()
   const viewport = vt.getViewport()
   const joined = viewport.join('\n')
-  const parentIndex = viewport.findIndex(line => line.includes('parent') && !line.includes('subagent ·'))
-  const childIndex = viewport.findIndex(line => line.includes('child') && !line.includes('subagent ·'))
-  const leafIndex = viewport.findIndex(line => line.includes('nested leaf') && !line.includes('subagent ·'))
+  const parentIndex = viewport.findIndex(line => line.includes('parent') && line.includes('‣ Inactive'))
+  const childIndex = viewport.findIndex(line => line.includes('child') && !line.includes('nested') && line.includes('‣ Inactive'))
+  const leafIndex = viewport.findIndex(line => line.includes('nested leaf'))
   assert.ok(parentIndex >= 0 && childIndex > parentIndex && leafIndex > childIndex,
     `the settled tree paints in catalog pre-order:\n${joined}`)
-  assert.ok(viewport[parentIndex + 1]!.includes('subagent · continuable'), `the parent keeps its mode subrow:\n${viewport[parentIndex + 1]}`)
-  assert.ok(viewport[childIndex + 1]!.includes('subagent · one-shot'), `the nested child keeps its mode subrow:\n${viewport[childIndex + 1]}`)
+  const finishedIndex = viewport.findIndex(line => line.includes('Finished (3)') && line.includes('h to hide'))
+  assert.ok(finishedIndex >= 0 && finishedIndex < parentIndex,
+    `the expanded Finished header sits above its rows:\n${joined}`)
+  assert.ok(viewport[parentIndex]!.includes('continuable') && !viewport[parentIndex]!.includes('subagent · '),
+    `the parent keeps its mode inline:\n${viewport[parentIndex]}`)
+  assert.ok(viewport[childIndex]!.includes('one-shot') && !viewport[childIndex]!.includes('subagent · '),
+    `the nested child keeps its mode inline:\n${viewport[childIndex]}`)
   app.stop()
 })
 
@@ -256,6 +261,11 @@ test('real Fullscreen job history: Show → history Job → Job Workspace → ba
   const expanded = vt.getViewport().join('\n')
   assert.ok(expanded.includes('h to hide'), `the real SGR release expands history:\n${expanded}`)
   assert.ok(expanded.includes('bash · lint') && expanded.includes('bash · failed'))
+  const expandedLines = vt.getViewport()
+  const hideIndex = expandedLines.findIndex(line => line.includes('h to hide'))
+  const lintIndex = expandedLines.findIndex(line => line.includes('bash · lint'))
+  assert.ok(hideIndex >= 0 && lintIndex > hideIndex,
+    `the Finished toggle sits above the expanded history rows:\n${expanded}`)
 
   await clickText(vt, 'bash · failed')
   await waitFrame(vt, frame => frame.includes('Job · job-3 · bash'), 'the selected Job Workspace mounts')
@@ -367,8 +377,7 @@ test('task browser keeps the selected row and hint visible after a height shrink
       label: `task ${index}`,
       status: 'running',
       group: 'jobs',
-      // Real task rows carry detail lines under the main row; a tiny-grant
-      // fallback must keep the SELECTED MAIN row, not its detail tail.
+    // A tiny-grant fallback must keep the selected Work row visible.
       detail: `detail line ${index}`,
     })),
     () => 'close',

@@ -18,6 +18,7 @@ import { SelectedMarquee } from '../../components/marquee.ts'
 import { sanitizedPhysicalLine } from '../../presentation/lines.ts'
 import { sanitizeDisplayLog } from '../../presentation/terminal-text.ts'
 import { formatElapsed } from '../../presentation/format-elapsed.ts'
+import { shortSessionId } from '../../../domain/session/browser.ts'
 import {
   isTaskItemActive,
   isTaskItemFailure,
@@ -64,6 +65,8 @@ export interface WorkPresenterInit {
 
 const STATUS_MARKER = '‣'
 const POINTER = '>'
+const MIN_LABEL_BUDGET = 24
+const META_STATUS_GAP = '  '
 
 function statusWordOf(status: string): string {
   switch (status) {
@@ -118,6 +121,72 @@ function elapsedSeconds(item: TaskPanelItem, now: number): number | undefined {
   if (item.startedAt === undefined) return undefined
   const end = item.finishedAt ?? now
   return Math.max(0, Math.floor((end - item.startedAt) / 1000))
+}
+
+function stripAgentPrefix(id: string): string {
+  return id.startsWith('agent:') ? id.slice('agent:'.length) : id
+}
+
+function inlineMetaParts(
+  item: TaskPanelItem,
+  rawLabel: string,
+  statusWord: string,
+  now: number,
+): { readonly primary: readonly string[]; readonly elapsed: string } {
+  const elapsed = elapsedText(item, now)
+  if (item.source === 'subagent') {
+    const mode = sanitizedPhysicalLine(item.suffix ?? item.mode ?? '')
+    const primary = mode !== '' && mode.toLowerCase() !== statusWord.toLowerCase() ? [mode] : []
+    return { primary, elapsed }
+  }
+  if (item.source === 'question') {
+    return { primary: ['question'], elapsed }
+  }
+  const kind = item.type === undefined || item.type === '' ? '' : sanitizedPhysicalLine(item.type)
+  const hasKindPrefix = kind !== '' && rawLabel.toLowerCase().startsWith(`${kind.toLowerCase()} · `)
+  const primary: string[] = []
+  if (kind !== '' && !hasKindPrefix) primary.push(kind)
+  if (item.suffix !== undefined && item.suffix !== '') primary.push(sanitizedPhysicalLine(item.suffix))
+  return { primary, elapsed }
+}
+
+function subagentAuthorityWords(
+  item: TaskPanelItem,
+  mode: string,
+  level: string,
+  depth: number,
+): readonly string[] {
+  if (item.access === undefined || item.access.trim() === '') return []
+  const blocked = new Set(
+    [mode, level, ...(depth > 1 ? ['nested'] : [])]
+      .map(value => value.toLowerCase())
+      .filter(value => value !== ''),
+  )
+  const seen = new Set<string>()
+  const words: string[] = []
+  for (const raw of sanitizedPhysicalLine(item.access).split(' · ')) {
+    const word = raw.trim()
+    if (word === '') continue
+    const key = word.toLowerCase()
+    if (blocked.has(key) || seen.has(key)) continue
+    seen.add(key)
+    words.push(word)
+  }
+  return words
+}
+
+function formatPreviewFact(
+  key: string,
+  value: string,
+  width: number,
+  valueTone: (text: string) => string = color.text,
+): string {
+  const safeKey = sanitizedPhysicalLine(key)
+  const safeValue = sanitizedPhysicalLine(value)
+  const prefix = `${safeKey}: `
+  const prefixWidth = visibleWidth(prefix)
+  if (prefixWidth >= width) return color.textDim(truncateToWidth(prefix, width, '…'))
+  return `${color.textDim(prefix)}${valueTone(truncateToWidth(safeValue, Math.max(1, width - prefixWidth), '…'))}`
 }
 
 /** Input row rendered as `' ' + stripped Input render`. */
@@ -475,20 +544,42 @@ export class WorkPresenter implements HubTabPresenter {
 
   // ── Geometry / selection ─────────────────────────────────────────────────
 
-  private itemRows(item: TaskPanelItem, selected: boolean, width: number): readonly [string, string] {
+  private itemRow(item: TaskPanelItem, selected: boolean, width: number): string {
     const depth = Math.max(1, item.depth ?? 1)
     const indent = item.treePrefix !== undefined && item.treePrefix !== ''
       ? sanitizedPhysicalLine(item.treePrefix)
       : '  '.repeat(depth - 1)
+    const indentStyled = indent === '' ? '' : color.textDim(indent)
     const pointerPlain = selected ? `${POINTER} ` : '  '
     const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
+    const rawLabel = sanitizedPhysicalLine(item.label)
     const statusWord = statusWordOf(item.status)
     const statusPlain = `${STATUS_MARKER} ${sanitizedPhysicalLine(statusWord)}`
     const statusStyled = statusColorOf(item.status)(statusPlain)
     const prefixWidth = visibleWidth(pointerPlain) + visibleWidth(indent)
-    const tailWidth = visibleWidth(statusPlain)
+    const statusWidth = visibleWidth(statusPlain)
+    const { primary, elapsed } = inlineMetaParts(item, rawLabel, statusWord, this.now)
+    const fullMeta = [...primary, ...(elapsed === '' ? [] : [elapsed])].join(' · ')
+    const noElapsedMeta = primary.join(' · ')
+    const candidates: string[] = []
+    if (fullMeta !== '') candidates.push(fullMeta)
+    if (noElapsedMeta !== '' && noElapsedMeta !== fullMeta) candidates.push(noElapsedMeta)
+    candidates.push('')
+    const minLabelFloor = Math.min(visibleWidth(rawLabel), MIN_LABEL_BUDGET)
+    const fits = (candidate: string): boolean => {
+      const tail = candidate === ''
+        ? statusWidth
+        : visibleWidth(candidate) + visibleWidth(META_STATUS_GAP) + statusWidth
+      return width - prefixWidth - tail - 1 >= minLabelFloor
+    }
+    const chosenMeta = candidates.find(fits) ?? ''
+    const tailWidth = chosenMeta === ''
+      ? statusWidth
+      : visibleWidth(chosenMeta) + visibleWidth(META_STATUS_GAP) + statusWidth
+    const tailStyled = chosenMeta === ''
+      ? statusStyled
+      : `${color.textDim(chosenMeta)}${META_STATUS_GAP}${statusStyled}`
     const labelBudget = Math.max(0, width - prefixWidth - tailWidth - 1)
-    const rawLabel = sanitizedPhysicalLine(item.label)
     const label = this.marquee.render({
       key: item.value,
       text: rawLabel,
@@ -499,38 +590,16 @@ export class WorkPresenter implements HubTabPresenter {
       ? color.textDim
       : selected ? color.textStrong : color.text
     const leftPlain = pointerPlain + indent + label
-    const leftStyled = pointerStyled + indent + tone(label)
+    const leftStyled = pointerStyled + indentStyled + tone(label)
     const leftWidth = visibleWidth(leftPlain)
-    let mainLine: string
-    if (tailWidth <= width - leftWidth) {
-      const pad = Math.max(1, width - leftWidth - tailWidth)
-      mainLine = truncateToWidth(`${leftStyled}${' '.repeat(pad)}${statusStyled}`, width, '…')
-    } else if (labelBudget === 0) {
-      const room = Math.max(1, width - prefixWidth)
-      mainLine = truncateToWidth(`${pointerStyled}${indent}${statusStyled}`, width, '…')
-      void room
-    } else {
-      mainLine = truncateToWidth(`${leftStyled} ${statusStyled}`, width, '…')
+    if (tailWidth + 1 <= width - leftWidth) {
+      const pad = width - leftWidth - tailWidth
+      return truncateToWidth(`${leftStyled}${' '.repeat(pad)}${tailStyled}`, width, '…')
     }
-    const elapsed = elapsedText(item, this.now)
-    let kindFacts: string
-    if (item.source === 'subagent') {
-      const mode = item.suffix ?? item.mode ?? 'subagent'
-      kindFacts = mode === 'external' || item.type === 'external'
-        ? `subagent · external${elapsed === '' ? '' : ` · ${elapsed}`}`
-        : `subagent · ${sanitizedPhysicalLine(mode)}${elapsed === '' ? '' : ` · ${elapsed}`}`
-    } else if (item.source === 'job') {
-      const kind = sanitizedPhysicalLine(item.type ?? 'job')
-      const suffix = item.suffix === undefined || item.suffix === '' ? '' : ` · ${sanitizedPhysicalLine(item.suffix)}`
-      kindFacts = `job · ${kind}${suffix}${elapsed === '' ? '' : ` · ${elapsed}`}`
-    } else if (item.source === 'question') {
-      kindFacts = `question${item.status === 'awaiting answer' ? ' · needs answer' : ''}`
-    } else {
-      kindFacts = `${sanitizedPhysicalLine(item.type ?? 'task')}${elapsed === '' ? '' : ` · ${elapsed}`}`
+    if (labelBudget === 0) {
+      return truncateToWidth(`${pointerStyled}${indentStyled}${statusStyled}`, width, '…')
     }
-    const subIndent = '  '.repeat(depth)
-    const subLine = color.textDim(truncateToWidth(`${subIndent}${kindFacts}`, width, '…'))
-    return [mainLine, subLine]
+    return truncateToWidth(`${leftStyled} ${tailStyled}`, width, '…')
   }
 
   private historyControl(width: number): { line: string; plain: string } | undefined {
@@ -788,7 +857,7 @@ export class WorkPresenter implements HubTabPresenter {
       return { lines, hits }
     }
     const available = maxRows - chromeCount
-    if (available < 2) {
+    if (available < 1) {
       const minimal = this.minimalRows(width, maxRows)
       const paintedValues = new Set<string>()
       for (const row of minimal) {
@@ -801,30 +870,35 @@ export class WorkPresenter implements HubTabPresenter {
       this.commitPainted(this.filtered.filter(item => paintedValues.has(item.value)))
       return { lines, hits }
     }
-    const itemCount = Math.min(this.filtered.length, this.configuredMaxVisible, Math.floor(available / 2))
+    const itemCount = Math.min(this.filtered.length, this.configuredMaxVisible, available)
     if (this.selected < this.scroll) this.scroll = this.selected
     else if (this.selected >= this.scroll + itemCount) this.scroll = this.selected - itemCount + 1
     this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, this.filtered.length - itemCount)))
     const start = this.scroll
     const end = Math.min(this.filtered.length, start + itemCount)
+    const activeCount = this.activeRows.length
+    let historyPushed = false
+    const pushHistory = (): void => {
+      if (history === undefined || historyPushed) return
+      push(history.line, { kind: 'history', value: 'finished' })
+      this.historyLineIndex = lines.length - 1
+      historyPushed = true
+    }
     if (searchRow !== undefined) {
       push(searchRow.line, { kind: 'search' })
       this.searchLineIndex = lines.length - 1
     }
     if (filterChrome !== undefined) push(filterChrome.line, filterChrome.hit)
+    if (this.jobHistoryExpanded && start >= activeCount) pushHistory()
     const paintedItems: TaskPanelItem[] = []
     for (let index = start; index < end; index += 1) {
+      if (this.jobHistoryExpanded && index === activeCount) pushHistory()
       const item = this.filtered[index]!
       paintedItems.push(item)
-      const [mainLine, subLine] = this.itemRows(item, index === this.selected, width)
-      push(mainLine, { kind: 'item', value: item.value })
-      push(subLine, { kind: 'item', value: item.value })
+      push(this.itemRow(item, index === this.selected, width), { kind: 'item', value: item.value })
     }
     if (prompt !== undefined) push(prompt.line, prompt.hit)
-    if (history !== undefined) {
-      push(history.line, { kind: 'history', value: 'finished' })
-      this.historyLineIndex = lines.length - 1
-    }
+    pushHistory()
     for (const notice of notices) push(notice.line, notice.hit)
     // Trim to the actual grant (defensive; normally exact).
     while (lines.length > maxRows) { lines.pop(); hits.pop() }
@@ -866,17 +940,21 @@ export class WorkPresenter implements HubTabPresenter {
     const prompt = this.promptLine(safeWidth)
     if (prompt !== undefined) rows.push({ line: prompt.line, priority: 1.5, hit: prompt.hit })
     const selected = this.selectedItem()
+    const history = this.historyControl(safeWidth)
+    const historyAboveSelected = history !== undefined
+      && this.jobHistoryExpanded
+      && selected !== undefined
+      && this.selected >= this.activeRows.length
+    if (historyAboveSelected) {
+      rows.push({ line: history.line, priority: 4, hit: { kind: 'history', value: 'finished' } })
+    }
     if (selected !== undefined) {
-      const [mainLine, subLine] = this.itemRows(selected, true, safeWidth)
-      rows.push({ line: mainLine, priority: 1, hit: { kind: 'item', value: selected.value } })
-      // At extreme height keep the main row first; the sub-row is lowest priority.
-      rows.push({ line: subLine, priority: 6, hit: { kind: 'item', value: selected.value } })
+      rows.push({ line: this.itemRow(selected, true, safeWidth), priority: 1, hit: { kind: 'item', value: selected.value } })
     } else if (this.filtered.length === 0) {
       const message = this.emptyMessage(safeWidth)
       rows.push({ line: message.line, priority: 2, hit: message.hit })
     }
-    const history = this.historyControl(safeWidth)
-    if (history !== undefined) {
+    if (history !== undefined && !historyAboveSelected) {
       rows.push({ line: history.line, priority: 4, hit: { kind: 'history', value: 'finished' } })
     }
     for (const notice of this.noticeLines(safeWidth)) {
@@ -924,30 +1002,43 @@ export class WorkPresenter implements HubTabPresenter {
     const lines: string[] = [
       `${color.textDim('Preview · ')}${color.textStrong(truncateToWidth(label, Math.max(1, safeWidth - 10), '…'))}`,
     ]
-    const push = (text: string, tone: (v: string) => string = color.text): void => {
-      lines.push(truncateToWidth(tone(sanitizedPhysicalLine(text)), safeWidth, '…'))
+    const pushFact = (key: string, value: string, valueTone: (v: string) => string = color.text): void => {
+      lines.push(formatPreviewFact(key, value, safeWidth, valueTone))
+    }
+    const pushStatusSummary = (rawStatus: string, extras: readonly string[]): void => {
+      const statusBadge = statusColorOf(rawStatus)(
+        `${STATUS_MARKER} ${sanitizedPhysicalLine(statusWordOf(rawStatus))}`,
+      )
+      if (extras.length === 0) {
+        lines.push(truncateToWidth(statusBadge, safeWidth, '…'))
+      } else {
+        lines.push(truncateToWidth(
+          `${statusBadge}${color.textMuted(' · ')}${color.textDim(extras.map(sanitizedPhysicalLine).join(' · '))}`,
+          safeWidth,
+          '…',
+        ))
+      }
     }
     if (item.source === 'job' && item.value.startsWith('job:')) {
       const jobId = item.value.slice('job:'.length)
       const current = previewState !== undefined && previewState.jobId === jobId ? previewState : undefined
-      const status = statusWordOf(current?.status ?? item.status)
-      push(`Status: ${status}`, statusColorOf(current?.status ?? item.status))
-      push(`Kind: ${current?.kind ?? item.type ?? 'job'}`)
-      const elapsed = elapsedSeconds(item, Date.now())
-      if (elapsed !== undefined) push(`Elapsed: ${formatElapsed(elapsed)}`)
+      const rawStatus = current?.status ?? item.status
+      const elapsed = elapsedSeconds(item, this.now)
+      pushStatusSummary(rawStatus, elapsed === undefined ? [] : [formatElapsed(elapsed)])
+      const kindBase = current?.kind ?? item.type ?? 'job'
+      const kindText = item.suffix !== undefined && item.suffix !== '' ? `${kindBase} · ${item.suffix}` : kindBase
+      pushFact('Kind', kindText)
       const detail = current?.detail ?? item.detail
-      if (detail !== undefined && detail !== '') push(`Detail: ${detail}`)
+      if (detail !== undefined && detail !== '') pushFact('Detail', detail)
       if (current?.observationError !== undefined) {
-        push(`Observation error: ${current.observationError}`, color.error)
+        pushFact('Observation error', current.observationError, color.error)
       } else if (current?.observed !== undefined) {
         const sanitized = sanitizeDisplayLog(current.observed.text)
         const tail = sanitized.split('\n')
-        const budget = Math.max(0, maxRows - lines.length)
-        const take = Math.min(8, budget, tail.length)
-        if (take > 0) {
-          lines.push(color.textDim('Latest:'))
-          const available = Math.max(0, maxRows - lines.length)
-          for (const line of tail.slice(tail.length - Math.min(take, available))) {
+        if (maxRows - lines.length >= 2 && tail.length > 0) {
+          lines.push(color.textDim('Latest'))
+          const take = Math.min(8, Math.max(0, maxRows - lines.length), tail.length)
+          for (const line of tail.slice(tail.length - take)) {
             lines.push(truncateToWidth(line, safeWidth, '…'))
           }
         }
@@ -956,24 +1047,46 @@ export class WorkPresenter implements HubTabPresenter {
     }
     if (item.source === 'subagent') {
       const depth = item.depth ?? 1
-      push(`Level: ${depth > 1 ? `nested (depth ${depth})` : 'direct child'}`)
-      push(`Mode: ${item.suffix ?? item.mode ?? 'unknown'}`)
-      push(`Status: ${statusWordOf(item.status)}`, statusColorOf(item.status))
-      if (item.access !== undefined) push(`Access: ${item.access}`)
-      if (item.parentLabel !== undefined) push(`Parent: ${item.parentLabel}`)
-      else if (item.parentId !== undefined) push(`Parent: ${item.parentId}`)
-      const elapsed = elapsedSeconds(item, Date.now())
-      if (elapsed !== undefined) push(`Elapsed: ${formatElapsed(elapsed)}`)
-      if (item.detail !== undefined && item.detail !== '') push(`Detail: ${item.detail}`)
+      const level = depth > 1 ? `nested (depth ${depth})` : 'direct child'
+      const mode = sanitizedPhysicalLine(item.suffix ?? item.mode ?? '')
+      const statusWord = statusWordOf(item.status)
+      const isExternal = item.mode === 'external'
+        || item.suffix === 'external'
+        || item.type === 'external'
+        || item.status.toLowerCase() === 'external'
+      pushStatusSummary(item.status, [
+        ...(mode !== '' && mode.toLowerCase() !== statusWord.toLowerCase() ? [mode] : []),
+        level,
+      ])
+      if (isExternal) {
+        pushFact('Access', 'no local session')
+      } else {
+        const authority = subagentAuthorityWords(item, mode, level, depth)
+        if (authority.length > 0) pushFact('Access', authority.join(' · '))
+      }
+      if (item.parentLabel !== undefined && item.parentLabel.trim() !== '') {
+        pushFact('Parent', item.parentLabel)
+      } else if (depth > 1 && item.parentId !== undefined && item.parentId.trim() !== '') {
+        pushFact('Parent', shortSessionId(stripAgentPrefix(item.parentId)))
+      }
+      if (!isExternal && item.value.startsWith('agent:')) {
+        pushFact('Session', shortSessionId(stripAgentPrefix(item.value)))
+      }
+      if (isExternal && item.value.startsWith('agent:')) {
+        pushFact('ID', shortSessionId(stripAgentPrefix(item.value)))
+      }
+      const elapsed = elapsedSeconds(item, this.now)
+      if (elapsed !== undefined) pushFact('Elapsed', formatElapsed(elapsed))
+      if (item.detail !== undefined && item.detail !== '') pushFact('Detail', item.detail)
       return { lines: lines.slice(0, Math.max(1, maxRows)) }
     }
     if (item.source === 'question') {
-      push(`Status: ${statusWordOf(item.status)}`, statusColorOf(item.status))
-      if (item.detail !== undefined && item.detail !== '') push(`Detail: ${item.detail}`)
+      pushStatusSummary(item.status, item.status === 'awaiting answer' ? ['needs answer'] : [])
+      if (item.detail !== undefined && item.detail !== '') pushFact('Detail', item.detail)
       return { lines: lines.slice(0, Math.max(1, maxRows)) }
     }
-    push(`Status: ${statusWordOf(item.status)}`)
-    if (item.detail !== undefined && item.detail !== '') push(`Detail: ${item.detail}`)
+    pushStatusSummary(item.status, [])
+    if (item.detail !== undefined && item.detail !== '') pushFact('Detail', item.detail)
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 

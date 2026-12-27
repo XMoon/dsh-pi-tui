@@ -412,14 +412,14 @@ test('`/tasks` renders the REAL Remote descendant tree and the child row opens t
   await openTasksCenter(fixture, app, viewport)
   await waitFor('the full Task Center rendered the tree', () => viewport().includes(LABEL_A), 20_000)
   // Every direct child is a rendered `<label>` row with the durable mode on
-  // its second line; the expanded Finished disclosure shows the nested C.
+  // the same line; the expanded Finished disclosure shows the nested C.
   const tracked = viewport()
   const trackedLines = tracked.split('\n')
   const lineIndexOfText = (needle: string): number => trackedLines.findIndex(line => line.includes(needle))
-  assert.ok(trackedLines[lineIndexOfText(LABEL_A) + 1]?.includes('continuable'),
-    `the direct continuable child A row must render its mode subrow:\n${tracked}`)
-  assert.ok(trackedLines[lineIndexOfText(LABEL_B) + 1]?.includes('one-shot'),
-    `the direct one-shot child B row must render its mode subrow:\n${tracked}`)
+  assert.ok(trackedLines[lineIndexOfText(LABEL_A)]?.includes('continuable'),
+    `the direct continuable child A row must render its mode inline:\n${tracked}`)
+  assert.ok(trackedLines[lineIndexOfText(LABEL_B)]?.includes('one-shot'),
+    `the direct one-shot child B row must render its mode inline:\n${tracked}`)
   const trackedIndexA = lineIndexOf(tracked, LABEL_A)
   const trackedIndexC = lineIndexOf(tracked, LABEL_C)
   const trackedIndexB = lineIndexOf(tracked, LABEL_B)
@@ -895,8 +895,8 @@ test('the RENDERED /tasks row and badge follow the official Client Session runni
   const runningView = viewport()
   assert.match(runningView, /child A m3-5-pr2-child-a[^\n]*‣ Running/u,
     `the row's own status tail must show the shared marker and Running word:\n${runningView}`)
-  assert.match(runningView, /subagent · continuable/u,
-    `the running child's second line keeps its durable mode:\n${runningView}`)
+  assert.match(runningView, /child A m3-5-pr2-child-a[^\n]*continuable[^\n]*‣ Running/u,
+    `the running child's row keeps its durable mode inline:\n${runningView}`)
   // The dock/agents badge (the StatusStore activity projection) arms from the
   // same projected activity.
   assert.equal(app.statusStore.snapshot().activity?.childAgentCount, 1,
