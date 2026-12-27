@@ -28,20 +28,25 @@ const client = await attachNativeClient({
 })
 ```
 
-`NATIVE_CLIENT_API_VERSION` is `1`; it is independent of the Host wire version.
+`NATIVE_CLIENT_API_VERSION` is `2`; it is independent of the Host wire version.
+Native API version 2 follows the official Host file-location contract:
+`readFile`/`listFiles` take an absolute Host `path` and optional `hostId`
+(omitted means local), and a relative `readFile` path requires an explicit
+absolute `baseFile`. This is incompatible with Native API version 1 file
+inputs, so consumers must explicitly adapt and check the version.
 
-Beginning with the stable 0.6.0 Native Client baseline, releases retaining
-Native API version 1 preserve the public methods, option semantics, DTO/result
-meanings and ownership/currentness guarantees available at that baseline and
-in subsequent compatible API-1 additions. Additive methods or options may be
-unavailable in older API-1 releases; consumers must use the actual public API
-and its documented capability or unsupported results, not infer a new option's
-semantics from a method name alone. An incompatible change to an established
-public contract requires a new Native API version and explicit consumer
-adaptation. The installed SDK owns its supported DSH runtime and Host wire
-compatibility; those may evolve without a Native API version change when the
-public contract remains compatible. A callable method or successful attach
-does not guarantee that a particular Host, target or operation is available.
+Within an established Native API version, releases preserve the public
+methods, option semantics, DTO/result meanings and ownership/currentness
+guarantees available at that baseline and in subsequent compatible additions.
+Additive methods or options may be unavailable in older releases of the same
+API version; consumers must use the actual public API and its documented
+capability or unsupported results, not infer a new option's semantics from a
+method name alone. An incompatible change to an established public contract
+requires a new Native API version and explicit consumer adaptation. The
+installed SDK owns its supported DSH runtime and Host wire compatibility;
+those may evolve without a Native API version change when the public contract
+remains compatible. A callable method or successful attach does not guarantee
+that a particular Host, target or operation is available.
 
 The DSH anchor must be the real installed `@deepseek-ai/dsh/package.json` for
 the qualified runtime. The package root is derived from the installed Native
@@ -200,7 +205,7 @@ handle:
 
 ```ts
 const file = await client.readFile(sessionId, {
-  path: 'reports/summary.bin',
+  path: '/absolute/host/workspace/reports/summary.bin',
   range: { offset: 0, length: 4096 },
   signal,
 })
@@ -248,7 +253,13 @@ snapshot. `readSessionState` and `waitSession` expose the official passive state
 and wait samples: `queue` is `null` for a Session with no live Agent, and a wait
 reports the official `idle`, `input-required` or `timeout` stopping reason, never
 a prompt or Turn outcome. `searchSessions` is the official literal, host-bounded
-message-content search. `readConfiguration` consumes only exact sequenced
+message-content search over the streamed search provider, covering archived
+Sessions with the all-visible `include` choice. It collects ranked `matches`
+batches until the single `done` frame and returns `{ items, hasMore, available,
+complete }`: `available: false` is the official no-index answer, not a
+transport failure; `complete: false` means some stored history is not indexed
+yet; a stream that ends without `done` is an unavailable read, never a
+successful empty list. `readConfiguration` consumes only exact sequenced
 projections; a cached migration hint or an absent baseline stays unavailable.
 `readSessionPolicy` is the separate live-only policy read: a cold Session is
 `unavailable`, a Host that does not expose the optional method is `unsupported`,
@@ -269,11 +280,14 @@ late result. Cancelling a read never cancels or stops the Agent.
 Host upload/receipt path inside the same authorized request; there is no public
 generic upload-receipt maker.
 
-`client.readFile(sessionId, { path, baseFile?, range?, signal? })` reads bytes
-through the Host's official workspace file service. The Host resolves the
-workspace path, `baseFile`, byte range, regular-file check, cap and version; the
-Client never resolves or stats a Client path and never opens, retains or
-activates the Session. `client.readAttachment(sessionId, ref, { signal? })`
+`client.readFile(sessionId, { path, hostId?, baseFile?, range?, signal? })`
+reads bytes through the Host's official workspace file service. `path` is an
+absolute path on `hostId` (omitted `hostId` means the local Host filesystem);
+a relative `path` is accepted only with an explicit absolute `baseFile`, and
+resolves from its directory. The Host validates the location grammar and
+authorization, byte range, regular-file check, cap and version; the Client
+never resolves or stats a Client path and never opens, retains or activates
+the Session. `client.readAttachment(sessionId, ref, { signal? })`
 reads one complete official image reference under the Session's authorization
 scope. The Session id is the permission scope, not a promise that the Session
 exists or that the reference appears in its history; the official Attachment
@@ -282,15 +296,17 @@ business signal: a caller cancellation settles the local wait and publication,
 not the Host Attachment Store read. A known native child uses its real id
 directly, and a known expired child is `stale` with no parent fallback.
 
-`client.listFiles(sessionId, { path, signal? })` lists the direct children of
-one Host workspace path through the official `workspaceFiles.list` service.
-`path` is a Host workspace path (never resolved against Client cwd), with an
-explicit `'.'` for the workspace root. The detached result is
-`{ path, entries, truncated }` in Host order; the official `path` is empty for
-the root, and entries carry `{ name, type, size? }`. Listing is passive and
-never activates a Session. An entry's `type: 'file'` may describe a symlink
-target and does not promise `readFile` permission. A known expired native child
-is `stale`, with no fallback to the ordinary Session.
+`client.listFiles(sessionId, { path, hostId?, signal? })` lists the direct
+children of one absolute Host directory `path` (with optional `hostId`; omitted
+means local) through the official `workspaceFiles.list` service. The directory
+must be absolute, authorized by the Host, and confined to its workspace root;
+the Client never resolves it against its own cwd. The detached result is
+`{ path, entries, truncated }` in Host order; the official `path` is relative
+to the authorized root (empty for the root itself), and entries carry
+`{ name, type, size? }`. Listing is passive and never activates a Session. An
+entry's `type: 'file'` may describe a symlink target and does not promise
+`readFile` permission. A known expired native child is `stale`, with no
+fallback to the ordinary Session.
 
 Host Schedule management uses the one official `schedule` namespace: the
 `readScheduleDeliveryLimits`, `scheduleCatalog`, `listSchedules`, `readSchedule`
@@ -592,7 +608,9 @@ baseline described above in Host order; loss or Client close never publishes
 an older Workspace roster as a fresh success. Workspace membership is not a
 running, writable, or unarchived-Session list. Select a returned `workspaceId`,
 or pass an explicit absolute Host `cwd`, when a new Session is needed. `client.observeJobs(sessionId, listener)` observes the official whole-set roster
-of that Session's own jobs plus every unowned job. A carrier gap reports
+of that Session's detached or otherwise non-attached jobs, plus the same
+non-attached unowned jobs; an attached foreground job is omitted until it
+detaches. A carrier gap reports
 `stale` and recovers from the replacement generation's first whole-set frame; a
 non-carrier terminal failure retires that observer and remains a failure. Job
 recovery does not revive a stale Session aggregate. `client.followJob(sessionId,

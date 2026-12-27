@@ -55,6 +55,6 @@ This document consolidates the non-code-derivable Client surface invariants acro
 
 ## 6. Surface Catalog: Commands, Skills & Standing Scope
 
-- **Cold discovery**: The Client performs no sessionless standing catalog refresh or workspace-scoped skill read; commands and human skills are discovered through a live Session. Selecting a Host Workspace immediately binds a real blank Session, while the Host `piTuiSkills/standing` endpoint remains only for `local/3` cross-build compatibility.
+- **Cold discovery**: The Client performs no sessionless standing catalog refresh or workspace-scoped skill read; commands and human skills are discovered through a live Session. Selecting a Host Workspace immediately binds a real blank Session, and the retired sessionless standing endpoint is not registered.
 - **Refresh ownership**: Every catalog refresh (`src/app/command/catalog-refresh.ts`) names its target and epoch; only the latest epoch for the current owner commits (a same-preset switch never leaks the previous workspace's skills).
 - **Command-line precedence**: Genuine Host commands always win over skill wrappers. A failing source group fails loud and removes the whole group (never shadows or leaves stale rows). Line ownership is line-level (`matchEnter`).
