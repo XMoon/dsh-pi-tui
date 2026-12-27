@@ -24,7 +24,11 @@ import type {
   SessionInspectorReadResult,
   SessionInspectorSource,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
+  WorkspaceFactsFrame,
 } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { WorkspaceEnvironmentCheckResult } from '../../src/runtime/session-archive-mutation-port.ts'
 import { inertActivityObservation } from '../support/session-workspace-facts-fake.ts'
 import { SESSION_RENAME_TITLE_UNAVAILABLE_NOTICE } from '../../src/app/command/session-archive-action.ts'
 import { waitUntil } from '../support/tsp-runner-harness.ts'
@@ -114,6 +118,16 @@ function ownerFor(
     readonly schedule?: SchedulePort
     readonly sessionBrowserView?: SessionBrowserViewOwner
     readonly workspaceArchive?: WorkspaceArchiveObservation
+    readonly onUpdateWorkspaceEnvironment?: (
+      target: import('../../src/app/command/session-archive-action.ts').WorkspaceFolderTarget,
+      environmentId: string,
+      resources: readonly WorkspaceEnvironmentResource[],
+      liveAdmission?: () => boolean,
+    ) => Promise<import('../../src/app/command/session-archive-action.ts').WorkspaceActionOutcome>
+    readonly onCheckWorkspaceEnvironmentResources?: (
+      resources: readonly WorkspaceEnvironmentResource[],
+      signal?: AbortSignal,
+    ) => Promise<WorkspaceEnvironmentCheckResult>
   } = {},
 ) {
   const diag = DIAG()
@@ -131,6 +145,10 @@ function ownerFor(
     ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
     ...(options.sessionBrowserView === undefined ? {} : { sessionBrowserView: options.sessionBrowserView }),
     ...(options.workspaceArchive === undefined ? {} : { workspaceArchive: options.workspaceArchive }),
+    ...(options.onUpdateWorkspaceEnvironment === undefined ? {} : { onUpdateWorkspaceEnvironment: options.onUpdateWorkspaceEnvironment }),
+    ...(options.onCheckWorkspaceEnvironmentResources === undefined
+      ? {}
+      : { onCheckWorkspaceEnvironmentResources: options.onCheckWorkspaceEnvironmentResources }),
   })
   return { owner, diag }
 }
@@ -2216,4 +2234,208 @@ test('a delayed projection batch settling during a same-text archive switch keep
   ])
   assert.equal(presentation.latest()?.inspector?.state, 'ready')
   assert.equal(presentation.latest()?.inspector?.sessionId, INS_A)
+})
+
+function pushableWorkspaceFacts(): {
+  readonly port: SessionWorkspaceFactsPort
+  push(frame: WorkspaceFactsFrame): void
+} {
+  const queue: WorkspaceFactsFrame[] = []
+  let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
+  let done = false
+  const wake = (): void => {
+    if (resolveNext === undefined) return
+    const next = queue.shift()
+    if (next === undefined) return
+    const resolve = resolveNext
+    resolveNext = undefined
+    resolve({ done: false, value: next })
+  }
+  const handle = {
+    isCurrent: () => !done,
+    dispose: () => {
+      done = true
+      resolveNext?.({ done: true, value: undefined })
+      resolveNext = undefined
+    },
+    async *[Symbol.asyncIterator](): AsyncIterator<WorkspaceFactsFrame> {
+      while (!done) {
+        const queued = queue.shift()
+        if (queued !== undefined) {
+          yield queued
+          continue
+        }
+        const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>(resolve => { resolveNext = resolve })
+        if (next.done === true) return
+        yield next.value
+      }
+    },
+  }
+  return {
+    port: {
+      readActivity: async () => [],
+      observeActivity: () => inertActivityObservation(),
+      followWorkspaces: () => handle,
+    },
+    push: (frame) => {
+      if (done) return
+      queue.push(frame)
+      wake()
+    },
+  }
+}
+
+test('ReadOwner publishes accepted environment facts and keeps search stable across environment and main-path changes', async (t) => {
+  const facts = pushableWorkspaceFacts()
+  const archiveController = new AbortController()
+  const archiveDiag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({
+    facts: facts.port,
+    signal: archiveController.signal,
+    diag: archiveDiag,
+  })
+  observation.start()
+  let searchCalls = 0
+  const presentation = new PresentationProbe()
+  const { owner, diag } = ownerFor(presentation, reader({
+    list: async () => [row('session-alpha', { title: 'Alpha' })],
+    search: async () => {
+      searchCalls += 1
+      return { items: [{ sessionId: 'session-alpha', snippet: 'needle hit' }], hasMore: false, complete: true }
+    },
+  }), {
+    sessionWorkspaceFacts: facts.port,
+    workspaceArchive: observation,
+  })
+  t.onTestFinished(() => {
+    owner.dispose()
+    diag.dispose()
+    archiveController.abort()
+    observation.dispose()
+    archiveDiag.dispose()
+  })
+  owner.open()
+  const envA: WorkspaceEnvironmentFact = { environmentId: 'env-a', resources: [{ kind: 'dir', path: '/workspace/project' }] }
+  facts.push({
+    type: 'baseline',
+    items: [{
+      workspaceId: 'ws-a',
+      path: '/workspace/project',
+      title: 'Workspace',
+      sessionIds: ['session-alpha'],
+      defaultEnvironmentId: 'env-a',
+    }],
+    environments: [envA],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  await waitUntil('the accepted baseline with its environment', () =>
+    presentation.latest()?.workspace?.baselineProven === true
+    && presentation.latest()?.workspace?.environments?.length === 1)
+  assert.deepEqual(presentation.latest()?.workspace?.environments, [envA])
+  const request = presentation.requests[0]!
+  request.onQueryChange('needle')
+  await waitUntil('the initial Host search settles', () =>
+    searchCalls === 1 && presentation.latest()?.searchState === 'ready'
+    && presentation.latest()?.searchResults.length === 1)
+
+  const envAUpdated: WorkspaceEnvironmentFact = {
+    environmentId: 'env-a',
+    resources: [{ kind: 'dir', path: '/workspace/project' }, { kind: 'dir', path: '/workspace/project-extra' }],
+  }
+  facts.push({ type: 'environment', environment: envAUpdated })
+  await waitUntil('the environment increment reaches the snapshot', () =>
+    presentation.latest()?.workspace?.environments?.[0]?.resources.length === 2)
+  assert.deepEqual(presentation.latest()?.workspace?.environments, [envAUpdated])
+  assert.equal(searchCalls, 1, 'an environment-only increment never reruns Host search')
+
+  facts.push({
+    type: 'upsert',
+    workspace: {
+      workspaceId: 'ws-a',
+      path: '/workspace/moved',
+      title: 'Workspace',
+      sessionIds: ['session-alpha'],
+      defaultEnvironmentId: 'env-a',
+    },
+  })
+  await waitUntil('the moved main directory reaches the accepted snapshot', () =>
+    presentation.latest()?.workspace?.facts[0]?.path === '/workspace/moved')
+  assert.equal(searchCalls, 1, 'the environment plus main-path upsert never reruns Host search')
+  assert.equal(presentation.latest()?.searchState, 'ready')
+  assert.equal(presentation.latest()?.searchResults.length, 1)
+  assert.deepEqual(presentation.latest()?.workspace?.environments, [envAUpdated])
+
+  facts.push({ type: 'environmentRemoved', environmentId: 'env-a' })
+  await waitUntil('the environment removal reaches the snapshot', () =>
+    presentation.latest()?.workspace?.environments?.length === 0)
+  assert.equal(presentation.latest()?.workspace?.baselineProven, true)
+  assert.equal(searchCalls, 1)
+})
+
+test('ReadOwner fences environment writes on active-panel admission and merges the check signal with panel close', async (t) => {
+  const presentation = new PresentationProbe()
+  const resources: readonly WorkspaceEnvironmentResource[] = [{ kind: 'dir', path: '/workspace/next' }]
+  const updates: Array<{ readonly environmentId: string; readonly resources: readonly WorkspaceEnvironmentResource[]; readonly live: () => boolean }> = []
+  const signals: AbortSignal[] = []
+  const { owner, diag } = ownerFor(presentation, reader({
+    list: async () => [row('session-alpha')],
+  }), {
+    onUpdateWorkspaceEnvironment: async (_target, environmentId, nextResources, liveAdmission) => {
+      updates.push({ environmentId, resources: nextResources, live: () => liveAdmission?.() === true })
+      return { kind: 'environment-updated', workspaceId: 'ws-a', environment: { environmentId, resources: nextResources }, notice: 'Workspace folders updated' }
+    },
+    onCheckWorkspaceEnvironmentResources: async (_resources, signal) => {
+      if (signal === undefined) return { kind: 'unavailable', message: 'missing signal' }
+      signals.push(signal)
+      return await new Promise<WorkspaceEnvironmentCheckResult>(resolve => {
+        if (signal.aborted) {
+          resolve({ kind: 'unavailable', message: 'Workspace folder check cancelled' })
+          return
+        }
+        signal.addEventListener('abort', () => resolve({
+          kind: 'unavailable',
+          message: 'Workspace folder check cancelled',
+        }), { once: true })
+      })
+    },
+  })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  const handle = owner.open()
+  await waitUntil('the panel list is ready', () => presentation.latest()?.listState === 'ready')
+  const request = presentation.requests[0]!
+  const outcome = await request.onUpdateWorkspaceEnvironment!(
+    { workspaceId: 'ws-a', viewRevision: 1 },
+    'env-a',
+    resources,
+  )
+  assert.equal(outcome.kind, 'environment-updated')
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0]?.live(), true, 'the wrapped admission is live while the panel is active')
+
+  const external = new AbortController()
+  const mergedPending = request.onCheckWorkspaceEnvironmentResources!(resources, external.signal)
+  await waitUntil('the wrapped check receives a merged signal', () => signals.length === 1)
+  assert.notEqual(signals[0], external.signal, 'the panel controller signal is composed with the caller signal')
+  assert.equal(signals[0]?.aborted, false)
+  external.abort()
+  assert.deepEqual(await mergedPending, { kind: 'unavailable', message: 'Workspace folder check cancelled' })
+  assert.equal(signals[0]?.aborted, true, 'caller abort reaches the composed signal')
+
+  const panelPending = request.onCheckWorkspaceEnvironmentResources!(resources)
+  await waitUntil('the panel-signal check starts', () => signals.length === 2)
+  handle.close()
+  assert.deepEqual(await panelPending, { kind: 'unavailable', message: 'Workspace folder check cancelled' })
+  assert.equal(signals[1]?.aborted, true, 'closing the panel aborts its in-flight check signal')
+  assert.equal(updates[0]?.live(), false, 'the live admission turns false after the panel closes')
+  const afterClose = await request.onUpdateWorkspaceEnvironment!(
+    { workspaceId: 'ws-a', viewRevision: 1 },
+    'env-a',
+    resources,
+  )
+  assert.deepEqual(afterClose, { kind: 'stale' })
+  assert.equal(updates.length, 1, 'a closed panel never dispatches its update callback again')
+  const afterCloseCheck = await request.onCheckWorkspaceEnvironmentResources!(resources)
+  assert.equal(afterCloseCheck.kind, 'unavailable')
+  assert.equal(signals.length, 2, 'a closed panel never dispatches its check callback again')
 })

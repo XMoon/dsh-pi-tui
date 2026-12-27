@@ -374,6 +374,12 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         ...(request.onRenameSession === undefined ? {} : { onRenameSession: request.onRenameSession }),
         ...(request.onRenameAdmission === undefined ? {} : { onRenameAdmission: request.onRenameAdmission }),
         ...(request.onForkSession === undefined ? {} : { onForkSession: request.onForkSession }),
+        ...(request.onUpdateWorkspaceEnvironment === undefined
+          ? {}
+          : { onUpdateWorkspaceEnvironment: request.onUpdateWorkspaceEnvironment }),
+        ...(request.onCheckWorkspaceEnvironmentResources === undefined
+          ? {}
+          : { onCheckWorkspaceEnvironmentResources: request.onCheckWorkspaceEnvironmentResources }),
         // SB-3: the ONE archive action owner and the Client-root view filter
         // cross ONLY when this composition really installed them. The panel
         // paints no action whose owner could not settle it.
@@ -492,6 +498,28 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // grow a second directory reader or suggestion layer.
       ...(presentation === piTuiPresentation
         ? { onListDirectory: (path: string | undefined, signal: AbortSignal) => runner.hostDirectoryBrowse.list(path, signal) }
+        : {}),
+      ...(presentation === piTuiPresentation
+        && runner.sessionArchiveAction !== undefined
+        && runner.sessionArchiveAction.workspaceEnvironmentAvailable
+        ? {
+          onUpdateWorkspaceEnvironment: (
+            target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+            environmentId: string,
+            resources: readonly import('../../runtime/session-workspace-facts-port.ts').WorkspaceEnvironmentResource[],
+            liveAdmission?: () => boolean,
+          ) => runner.sessionArchiveAction!.updateWorkspaceEnvironment(target, environmentId, resources, liveAdmission),
+        }
+        : {}),
+      ...(presentation === piTuiPresentation
+        && runner.sessionArchiveAction !== undefined
+        && runner.sessionArchiveAction.workspaceEnvironmentCheckAvailable
+        ? {
+          onCheckWorkspaceEnvironmentResources: (
+            resources: readonly import('../../runtime/session-workspace-facts-port.ts').WorkspaceEnvironmentResource[],
+            signal?: AbortSignal,
+          ) => runner.sessionArchiveAction!.checkWorkspaceEnvironmentResources(resources, signal),
+        }
         : {}),
       captureSubject: () => {
         const scope = runner.captureSessionScope()

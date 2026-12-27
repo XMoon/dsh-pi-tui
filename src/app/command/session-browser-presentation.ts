@@ -1,6 +1,13 @@
 /** Internal read-only Session Browser contract shared by the app read owner and TSP presenter. */
 import type { SessionSummary } from '../../runtime/session-reader-port.ts'
-import type { SessionActivityFact, SessionInspectorData, SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
+import type {
+  SessionActivityFact,
+  SessionInspectorData,
+  SessionWorkspaceFact,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
+} from '../../runtime/session-workspace-facts-port.ts'
+import type { WorkspaceEnvironmentCheckResult } from '../../runtime/session-archive-mutation-port.ts'
 import type { SessionBrowserStatusRow, SessionBrowserStatusSnapshot } from '../../runtime/session-browser-status.ts'
 import type { HostDirectoryBrowsePort } from '../../runtime/host-directory-browse-port.ts'
 import type {
@@ -271,6 +278,7 @@ export interface SessionBrowserWorkspaceSnapshot {
   readonly revision: number
   readonly state: 'loading' | 'ready' | 'unavailable'
   readonly facts: readonly SessionWorkspaceFact[]
+  readonly environments?: readonly WorkspaceEnvironmentFact[]
   /** The complete registry-global archive set of the accepted view. It is
    *  meaningful only while `state === 'ready'`: an unknown view is never an
    *  empty "nothing archived" fact, and every archive admission reads the
@@ -480,6 +488,16 @@ export interface SessionBrowserPanelRequest {
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
   /** The raw Host position of a Folder (1-based) even when no move is legal. */
   readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
+  readonly onUpdateWorkspaceEnvironment?: (
+    target: WorkspaceFolderTarget,
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
+  readonly onCheckWorkspaceEnvironmentResources?: (
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ) => Promise<WorkspaceEnvironmentCheckResult>
   /** SB-3/SB-6: the ONE Client-local view-option write. Absent = this
    *  composition has no view owner, so F4/the View page is not painted. One
    *  call mutates exactly one field; the shared read owner decides whether the

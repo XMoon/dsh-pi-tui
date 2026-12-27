@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, test } from 'vitest'
@@ -535,3 +535,184 @@ test('persists distinct sibling pin and archive facts across Clients and one rea
     await disposeScene(scene, primary, 'Workspace durable pin and archive')
   }
 })
+
+interface HostWorkspaceEnvironmentRecord {
+  readonly workspaceId: string
+  readonly title: string
+  readonly defaultEnvironmentId: string
+  readonly resources: readonly string[]
+}
+
+function readHostWorkspaceEnvironments(scene: SplitProcessScene): HostWorkspaceEnvironmentRecord[] {
+  const document = JSON.parse(readFileSync(join(scene.installation.dshHome, 'storages', 'workspace.json'), 'utf8')) as {
+    readonly tables?: {
+      readonly environments?: Record<string, { readonly resources?: readonly { readonly kind?: string; readonly path?: string }[] }>
+      readonly workspaces?: Record<string, { readonly title?: string; readonly defaultEnvironmentId?: string }>
+    }
+  }
+  const environments = new Map<string, readonly string[]>()
+  for (const [environmentId, record] of Object.entries(document.tables?.environments ?? {})) {
+    const resources = (record.resources ?? [])
+      .filter(resource => resource.kind === 'dir' && typeof resource.path === 'string')
+      .map(resource => String(resource.path))
+    environments.set(environmentId, resources)
+  }
+  const records: HostWorkspaceEnvironmentRecord[] = []
+  for (const [workspaceId, record] of Object.entries(document.tables?.workspaces ?? {})) {
+    const environmentId = record.defaultEnvironmentId
+    if (typeof environmentId !== 'string') continue
+    records.push({
+      workspaceId,
+      title: String(record.title ?? ''),
+      defaultEnvironmentId: environmentId,
+      resources: environments.get(environmentId) ?? [],
+    })
+  }
+  return records
+}
+
+async function selectWorkspaceFolder(client: SplitProcessClient, title: string, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const frame = await client.text()
+    const selected = frame.split('\n').find(line => line.startsWith('> '))
+    if (selected?.includes(`▾ ${title}`) || selected?.includes(`▸ ${title}`)) return
+    await client.press('Tab')
+    await waitFramePredicate(client, next => {
+      const line = next.split('\n').find(row => row.startsWith('> '))
+      return line !== undefined && line !== selected
+    }, `${label}: Folder ring moved`, 30_000)
+  }
+  throw new Error(`${label}: could not select Folder ${JSON.stringify(title)}`)
+}
+
+async function addFolderThroughChooser(client: SplitProcessClient, path: string, label: string): Promise<void> {
+  await client.press('a')
+  await waitFrame(client, 'Host directory:', `${label}: chooser opened`, 30_000)
+  await client.press('Ctrl+U')
+  await waitFramePredicate(client, frame => {
+    const row = frame.split('\n').find(line => line.startsWith('Host directory:'))
+    return row !== undefined && row.slice('Host directory:'.length).trim() === ''
+  },
+    `${label}: chooser cleared`, 30_000)
+  await client.type(path)
+  await waitFramePredicate(client, frame => frame.includes('Host directory:') && frame.includes(path),
+    `${label}: path typed`, 30_000)
+  await client.press('Enter')
+  await waitFramePredicate(client, frame => !frame.includes('Host directory:') && frame.includes('Edit folders ·'),
+    `${label}: path added to the draft`, 30_000)
+}
+
+test('edits Workspace folders through the official Host environment and reflects them live on a second Client', async () => {
+  const scene = await createSplitProcessScene()
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    const cwd = join(scene.workDir, 'client-workspace')
+    const clientA = await scene.startClient({ label: 'workspace-env-a', ...clientDirectories(scene, 'workspace-env-a') })
+    const sessionA = await seedSession(scene, clientA, cwd, 'env A seed')
+    const activeSessionBefore = lastSurfaceStatus(clientA)?.openSessionId
+    expect(activeSessionBefore, 'A has a real active Session before the folder edit').toBe(sessionA)
+    const eventsBefore = durableEvents(scene, sessionA)
+    const canonicalCwd = realpathSync(cwd)
+    const initialWorkspace = readHostWorkspaceEnvironments(scene)
+      .find(record => record.resources.includes(canonicalCwd))
+    expect(initialWorkspace, 'the seeded Host Workspace has a persisted default environment').toBeDefined()
+    const workspaceTitle = initialWorkspace!.title
+
+    const clientB = await scene.startClient({ label: 'workspace-env-b', ...clientDirectories(scene, 'workspace-env-b') })
+    await openWorkspace(clientB, 'B opens its live Session Workspace')
+    await selectWorkspaceFolder(clientB, workspaceTitle, 'B selects the shared Folder')
+    await clientB.press('F3')
+    await waitFrame(clientB, 'Workspace Actions', 'B opens Folder Actions')
+    await waitFramePredicate(clientB, frame => frame.includes(workspaceTitle) && frame.includes(canonicalCwd),
+      'B paints the original Host main directory before the edit', 60_000)
+    expect(await clientB.text(), 'B initially has one main directory').not.toContain('(+')
+
+    const newMainDir = join(scene.workDir, 'workspace-env-new-main')
+    const extraDir = join(scene.workDir, 'workspace-env-extra')
+    const missingDir = join(scene.workDir, 'workspace-env-missing')
+    mkdirSync(newMainDir, { recursive: true, mode: 0o700 })
+    mkdirSync(extraDir, { recursive: true, mode: 0o700 })
+    const canonicalNewMain = realpathSync(newMainDir)
+    const canonicalExtra = realpathSync(extraDir)
+
+    await openWorkspace(clientA, 'A opens its Session Workspace for the folder edit')
+    await selectWorkspaceFolder(clientA, workspaceTitle, 'A selects the shared Folder')
+    await clientA.press('F3')
+    await waitFrame(clientA, 'Workspace Actions', 'A opens Folder Actions')
+    await clientA.press('e')
+    await waitFrame(clientA, `Edit folders · ${workspaceTitle}`, 'A opens the same-lease folders editor')
+
+    await addFolderThroughChooser(clientA, extraDir, 'A adds the extra directory')
+    await addFolderThroughChooser(clientA, newMainDir, 'A adds the new main directory')
+    await addFolderThroughChooser(clientA, missingDir, 'A adds a nonexistent directory')
+    await clientA.press('Up')
+    await waitFramePredicate(clientA, frame => frame.split('\n').some(line => line.startsWith('> ') && line.includes(newMainDir)),
+      'A selects the new main directory', 30_000)
+    await clientA.press('m')
+    await waitFramePredicate(clientA, frame => frame.split('\n').some(line => line.startsWith('> ') && line.includes(newMainDir) && line.includes('[main]')),
+      'A makes the new directory main', 30_000)
+
+    // The Host refuses the nonexistent new entry with the real environment
+    // refusal; the draft is kept and checkResources marks it unavailable.
+    await clientA.press('s')
+    await waitFramePredicate(clientA, frame => frame.includes('[unavailable]') && frame.includes('Edit folders ·'),
+      'the Host refusal keeps the draft and marks the missing directory unavailable', 60_000)
+    const refusedFrame = await clientA.text()
+    expect(refusedFrame).toContain(newMainDir)
+    expect(refusedFrame).toContain(extraDir)
+    expect(refusedFrame).toContain(missingDir)
+    expect(refusedFrame).toContain('[unavailable]')
+    expect(readHostWorkspaceEnvironments(scene).find(record => record.workspaceId === initialWorkspace!.workspaceId)?.resources)
+      .toEqual([canonicalCwd])
+
+    // Remove the rejected entry and save the valid list through the real Host.
+    await clientA.press('End')
+    await clientA.press('Up')
+    await waitFramePredicate(clientA, frame => frame.split('\n').some(line => line.startsWith('> ') && line.includes(missingDir)),
+      'A selects the rejected directory', 30_000)
+    await clientA.press('x')
+    await waitFramePredicate(clientA, frame => !frame.includes(missingDir),
+      'A removes the rejected directory from the draft', 30_000)
+    await clientA.press('s')
+    await waitFrame(clientA, 'Workspace folders updated', 'A saves the valid folder list through the Host', 120_000)
+    await waitFrameGone(clientA, 'Edit folders ·', 'A returns to Browse after the save', 60_000)
+
+    // ① Host durable readback of the official workspaceRegistry.environments.
+    const persisted = readHostWorkspaceEnvironments(scene)
+      .find(record => record.workspaceId === initialWorkspace!.workspaceId)
+    expect(persisted, 'the edited environment remains persisted on the Host').toBeDefined()
+    expect(persisted!.resources).toEqual([canonicalNewMain, canonicalCwd, canonicalExtra])
+
+    // ② Client B receives the live environment + upsert and repaints the new
+    // main directory and additional-directory count without reopening.
+    await waitFramePredicate(clientB, frame => frame.includes('Workspace Actions')
+      && frame.includes(canonicalNewMain) && frame.includes('(+2)'),
+    'B reflects the new main directory and additional folders live', 60_000)
+
+    // ③ The active Session intent and its durable log are untouched.
+    expect(lastSurfaceStatus(clientA)?.openSessionId, 'A keeps its active Session').toBe(sessionA)
+    expect(lastSurfaceStatus(clientB)?.openSessionId, 'B never switched Session').toBeUndefined()
+    expect(durableEvents(scene, sessionA), 'the environment edit never appended Session events')
+      .toEqual(eventsBefore)
+
+    for (const [client, label] of [[clientA, 'A'], [clientB, 'B']] as const) {
+      for (let step = 0; step < 6; step += 1) {
+        const frame = await client.text()
+        if (!frame.includes('Sessions ·') && !frame.includes('Edit folders ·') && !frame.includes('Workspace Actions')) break
+        await client.press('Escape')
+        await sleep(250)
+      }
+      await waitFramePredicate(client, frame => !frame.includes('Sessions ·')
+        && !frame.includes('Edit folders ·') && !frame.includes('Workspace Actions'),
+      `${label} closes the Workspace before exit`, 30_000)
+      await exitClientNormally(client, `workspace env ${label}`)
+    }
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    await disposeScene(scene, primary, 'Workspace environment edit')
+  }
+}, 600_000)

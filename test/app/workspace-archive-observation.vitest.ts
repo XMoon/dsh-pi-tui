@@ -20,12 +20,17 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
   WorkspaceFactsFrame,
   WorkspaceFactsHandle,
 } from '../../src/runtime/session-workspace-facts-port.ts'
 
 const WORKSPACE: SessionWorkspaceFact = { workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: ['s1'] }
 const OTHER: SessionWorkspaceFact = { workspaceId: 'ws-b', path: '/other', title: 'B', sessionIds: [] }
+const envFact = (environmentId: string, paths: readonly string[]): WorkspaceEnvironmentFact => ({
+  environmentId,
+  resources: paths.map(path => ({ kind: 'dir' as const, path })),
+})
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -698,6 +703,97 @@ test('disposing the consumer detaches it: later removals no longer reach the int
   facts.handles[0]!.push({ type: 'remove', workspaceId: 'ws-a' })
   await removed
   assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' }, 'a disposed consumer is inert')
+})
+
+test('the accepted view maintains environmentsById across baseline, increment, replacement, removal and lost proof', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const envA = envFact('env-a', ['/ws'])
+  const envB = envFact('env-b', ['/other'])
+  const envAUpdated = envFact('env-a', ['/ws', '/ws-extra'])
+  let changed = nextChange()
+  facts.handles[0]!.push({
+    type: 'baseline',
+    items: [{ ...WORKSPACE, defaultEnvironmentId: 'env-a' }],
+    environments: [envA],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  await changed
+  assert.deepEqual([...observation.snapshot().environmentsById.entries()], [['env-a', envA]])
+
+  changed = nextChange()
+  facts.handles[0]!.push({ type: 'environment', environment: envAUpdated })
+  await changed
+  assert.deepEqual(observation.snapshot().environmentsById.get('env-a'), envAUpdated)
+  assert.equal(observation.snapshot().revision, 2, 'an environment increment advances the accepted revision')
+
+  changed = nextChange()
+  facts.handles[0]!.push({ type: 'environmentRemoved', environmentId: 'env-a' })
+  await changed
+  assert.equal(observation.snapshot().environmentsById.has('env-a'), false)
+  assert.equal(observation.snapshot().state, 'ready', 'removing one environment does not withdraw Workspace membership')
+
+  changed = nextChange()
+  facts.handles[0]!.push({
+    type: 'replace',
+    items: [{ ...OTHER, defaultEnvironmentId: 'env-b' }],
+    environments: [envB],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  await changed
+  assert.deepEqual([...observation.snapshot().environmentsById.keys()], ['env-b'])
+
+  changed = nextChange()
+  facts.handles[0]!.push({ type: 'invalidated', reason: 'reconnecting' })
+  await changed
+  assert.equal(observation.snapshot().state, 'unknown')
+  assert.equal(observation.snapshot().environmentsById.size, 0, 'an invalidated generation clears every environment fact')
+
+  changed = nextChange()
+  facts.handles[0]!.push({
+    type: 'baseline',
+    items: [{ ...WORKSPACE, defaultEnvironmentId: 'env-a' }],
+    environments: [envA],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  await changed
+  assert.deepEqual([...observation.snapshot().environmentsById.keys()], ['env-a'],
+    'the fresh baseline replaces the environment set without carrying stale facts')
+})
+
+test('environment and upsert frames never revoke the confirmed next-create Workspace intent', async () => {
+  const facts = scriptedFacts()
+  const { observation, nextChange } = startObservation(facts)
+  const intent = createWorkspaceNextIntentOwner(undefined)
+  const dispose = bindWorkspaceRemovalToNextIntent(observation, intent)
+  cleanups.push(dispose)
+  let changed = nextChange()
+  facts.handles[0]!.push({
+    type: 'baseline',
+    items: [{ ...WORKSPACE, defaultEnvironmentId: 'env-a' }],
+    environments: [envFact('env-a', ['/ws'])],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  await changed
+  intent.setResolvedWorkspace('ws-a', '/ws')
+  const envAUpdated = envFact('env-a', ['/ws-moved', '/ws'])
+  changed = nextChange()
+  facts.handles[0]!.push({ type: 'environment', environment: envAUpdated })
+  await changed
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' })
+  changed = nextChange()
+  facts.handles[0]!.push({
+    type: 'upsert',
+    workspace: { ...WORKSPACE, path: '/ws-moved', defaultEnvironmentId: 'env-a' },
+  })
+  await changed
+  assert.deepEqual(intent.capture()?.intent, { kind: 'workspace-id', workspaceId: 'ws-a' },
+    'the main-directory change keeps the same Workspace identity and next-create intent')
+  assert.equal(intent.snapshot().status, 'confirmed')
 })
 
 const tick = (): Promise<void> => new Promise(resolve => { setTimeout(resolve, 0) })

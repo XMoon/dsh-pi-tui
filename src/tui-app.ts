@@ -2374,6 +2374,9 @@ export interface SessionWorkspaceOpenOptions {
   readonly onArchiveAllWorkspaceSessions?: SessionWorkspacePanelHost['onArchiveAllWorkspaceSessions']
   readonly workspaceMoveAnchor?: SessionWorkspacePanelHost['workspaceMoveAnchor']
   readonly workspaceOrderPosition?: SessionWorkspacePanelHost['workspaceOrderPosition']
+  /** SB-5 follow-up: the same-lease Workspace folders editor and read probe. */
+  readonly onUpdateWorkspaceEnvironment?: SessionWorkspacePanelHost['onUpdateWorkspaceEnvironment']
+  readonly onCheckWorkspaceEnvironmentResources?: SessionWorkspacePanelHost['onCheckWorkspaceEnvironmentResources']
   /** SB-3/SB-6: apply ONE Client-local view option (F4 View Options page). */
   readonly onSetViewOption?: SessionWorkspacePanelHost['onSetViewOption']
   /** The physical lease's ONE close notification (user Esc, blocking-owner
@@ -31646,6 +31649,24 @@ export class TuiApp {
       }),
       ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
       ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
+      ...(options.onUpdateWorkspaceEnvironment === undefined ? {} : {
+        onUpdateWorkspaceEnvironment: (target, environmentId, resources, liveSeat) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
+          }
+          const live = (): boolean => (liveSeat === undefined || liveSeat())
+            && !this.disposed && this.workspaceLease === record
+          return options.onUpdateWorkspaceEnvironment!(target, environmentId, resources, live)
+        },
+      }),
+      ...(options.onCheckWorkspaceEnvironmentResources === undefined ? {} : {
+        onCheckWorkspaceEnvironmentResources: (resources, signal) => {
+          if (this.disposed || this.workspaceLease !== record) {
+            return Promise.resolve({ kind: 'unavailable', message: 'Workspace folder check unavailable' } as const)
+          }
+          return options.onCheckWorkspaceEnvironmentResources!(resources, signal)
+        },
+      }),
       ...(options.onSetViewOption === undefined ? {} : {
         onSetViewOption: (option) => {
           if (this.disposed || this.workspaceLease !== record) return

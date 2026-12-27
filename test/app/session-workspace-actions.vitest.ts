@@ -37,6 +37,7 @@ import {
   WORKSPACE_ACTION_UNAVAILABLE_NOTICE,
   WORKSPACE_ACTION_UNKNOWN_NOTICE,
   WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE,
+  WORKSPACE_ENVIRONMENT_UPDATED_NOTICE,
   WORKSPACE_REMOVED_NOTICE,
   WORKSPACE_RENAMED_NOTICE,
   SessionArchiveActionOwner,
@@ -63,6 +64,8 @@ import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type {
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
   WorkspaceFactsFrame,
   WorkspaceFactsHandle,
 } from '../../src/runtime/session-workspace-facts-port.ts'
@@ -143,7 +146,11 @@ interface Harness {
   readonly calls: Array<{ readonly op: string; readonly sessionId: string; readonly stopActivity: boolean }>
   readonly pinCalls: Array<{ readonly op: 'pin' | 'unpin'; readonly sessionId: string }>
   readonly revision: () => number
-  readonly publish: (archive: readonly string[], pinned?: readonly string[]) => Promise<void>
+  readonly publish: (
+    archive: readonly string[],
+    pinned?: readonly string[],
+    environments?: readonly WorkspaceEnvironmentFact[],
+  ) => Promise<void>
   readonly pushFrame: (frame: WorkspaceFactsFrame) => Promise<void>
 }
 
@@ -152,7 +159,14 @@ function harness(t: TestContext, options: {
    *  test here and stay refused unless a case installs `beginClientWrite`. */
   readonly mutation?: Pick<SessionArchiveMutationPort, 'archiveCurrentSupported' | 'archive' | 'unarchive'>
   /** SB-5: the registered-Folder verbs a case scripts. */
-  readonly folderMutation?: Partial<Pick<SessionArchiveMutationPort, 'renameWorkspace' | 'removeWorkspace' | 'moveWorkspace' | 'archiveAllWorkspaceSessions'>>
+  readonly folderMutation?: Partial<Pick<SessionArchiveMutationPort,
+    | 'renameWorkspace'
+    | 'removeWorkspace'
+    | 'moveWorkspace'
+    | 'archiveAllWorkspaceSessions'
+    | 'updateWorkspaceEnvironment'
+    | 'checkWorkspaceEnvironmentResources'
+  >>
   readonly pin?: SessionArchiveMutationPort['pin']
   readonly unpin?: SessionArchiveMutationPort['unpin']
   readonly unresolved?: (sessionId: string) => boolean
@@ -210,6 +224,12 @@ function harness(t: TestContext, options: {
     removeWorkspace: options.folderMutation?.removeWorkspace ?? folderRefused,
     moveWorkspace: options.folderMutation?.moveWorkspace ?? folderRefused,
     archiveAllWorkspaceSessions: options.folderMutation?.archiveAllWorkspaceSessions ?? folderRefused,
+    ...(options.folderMutation?.updateWorkspaceEnvironment === undefined
+      ? {}
+      : { updateWorkspaceEnvironment: options.folderMutation.updateWorkspaceEnvironment }),
+    ...(options.folderMutation?.checkWorkspaceEnvironmentResources === undefined
+      ? {}
+      : { checkWorkspaceEnvironmentResources: options.folderMutation.checkWorkspaceEnvironmentResources }),
   }
   const owner = new SessionArchiveActionOwner({
     mutation,
@@ -226,11 +246,16 @@ function harness(t: TestContext, options: {
   const defaultItems: readonly SessionWorkspaceFact[] = [
     { workspaceId: 'ws-a', path: '/ws', title: 'A', sessionIds: [TARGET, CURRENT] },
   ]
-  const publish = async (archived: readonly string[], pinned: readonly string[] = []): Promise<void> => {
+  const publish = async (
+    archived: readonly string[],
+    pinned: readonly string[] = [],
+    environments?: readonly WorkspaceEnvironmentFact[],
+  ): Promise<void> => {
     const changed = new Promise<void>(resolve => { pending.push(resolve) })
     facts.handle().push({
       type: 'baseline',
       items: options.publishItems ?? defaultItems,
+      ...(environments === undefined ? {} : { environments }),
       archivedSessionIds: archived,
       pinnedSessionIds: pinned,
     })
@@ -976,7 +1001,7 @@ test('a Rename reports the official title and keeps a real name conflict as a re
   })
   await f.h.publish([])
   const refused = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), 'A')
-  assert.deepEqual(refused, { kind: 'refused', notice: 'Not renamed · name in use' })
+  assert.deepEqual(refused, { kind: 'refused', notice: 'Not renamed · name in use', code: 'workspace/name-conflict' })
   const renamed = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), '  B2  ')
   assert.deepEqual(renamed, { kind: 'renamed', workspaceId: 'ws-b', title: 'B2', notice: WORKSPACE_RENAMED_NOTICE })
 })
@@ -1200,4 +1225,163 @@ test('one Folder write in flight refuses competing Folder verbs without blocking
   assert.equal(f.unsettled(), 1, 'the independent pin does not settle the held Folder write')
   release({ kind: 'renamed', workspaceId: 'ws-b', title: 'one' })
   assert.equal((await first).kind, 'renamed')
+})
+
+const ENV_FOLDERS: readonly SessionWorkspaceFact[] = [
+  { workspaceId: 'ws-a', path: '/a', title: 'A', sessionIds: [], defaultEnvironmentId: 'env-a' },
+  { workspaceId: 'ws-b', path: '/b', title: 'B', sessionIds: [TARGET], defaultEnvironmentId: 'env-b' },
+]
+const ENV_A: WorkspaceEnvironmentFact = {
+  environmentId: 'env-a',
+  resources: [{ kind: 'dir', path: '/a' }],
+}
+const ENV_RESOURCES: readonly WorkspaceEnvironmentResource[] = [
+  { kind: 'dir', path: '/a-new' },
+  { kind: 'dir', path: '/a-extra' },
+]
+
+test('environment capabilities are getters over the real adapter methods and refuse without them', async (t) => {
+  const bare = harness(t)
+  await bare.publish([])
+  assert.equal(bare.owner.workspaceEnvironmentAvailable, false)
+  assert.equal(bare.owner.workspaceEnvironmentCheckAvailable, false)
+  assert.deepEqual(
+    await bare.owner.updateWorkspaceEnvironment({ workspaceId: 'ws-a', viewRevision: bare.revision() }, 'env-a', ENV_RESOURCES),
+    { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE },
+  )
+  assert.equal((await bare.owner.checkWorkspaceEnvironmentResources(ENV_RESOURCES)).kind, 'unavailable')
+
+  const withWrite = harness(t, {
+    folderMutation: { updateWorkspaceEnvironment: async () => ({ kind: 'environment-updated', environment: ENV_A }) },
+    beginClientWrite: () => () => {},
+  })
+  assert.equal(withWrite.owner.workspaceEnvironmentAvailable, true)
+  assert.equal(withWrite.owner.workspaceEnvironmentCheckAvailable, false)
+
+  const withCheck = harness(t, {
+    folderMutation: { checkWorkspaceEnvironmentResources: async () => ({ kind: 'ok', unavailablePaths: [] }) },
+  })
+  assert.equal(withCheck.owner.workspaceEnvironmentAvailable, false)
+  assert.equal(withCheck.owner.workspaceEnvironmentCheckAvailable, true)
+})
+
+test('updateWorkspaceEnvironment shares the Folder busy latch and client-write gate until settlement', async (t) => {
+  const calls: Array<{ readonly environmentId: string; readonly resources: readonly WorkspaceEnvironmentResource[] }> = []
+  let release!: (result: WorkspaceMutationResult) => void
+  let unsettled = 0
+  const h = harness(t, {
+    publishItems: ENV_FOLDERS,
+    beginClientWrite: () => { unsettled += 1; return () => { unsettled -= 1 } },
+    folderMutation: {
+      updateWorkspaceEnvironment: async (environmentId, resources) => {
+        calls.push({ environmentId, resources })
+        return await new Promise<WorkspaceMutationResult>(resolve => { release = resolve })
+      },
+    },
+  })
+  await h.publish([], [], [ENV_A])
+  const target = { workspaceId: 'ws-a', viewRevision: h.revision() }
+  const pending = h.owner.updateWorkspaceEnvironment(target, 'env-a', ENV_RESOURCES)
+  assert.equal(unsettled, 1, 'the dispatched environment write holds the reload gate')
+  assert.deepEqual(await h.owner.updateWorkspaceEnvironment(target, 'env-a', ENV_RESOURCES),
+    { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(await h.owner.renameWorkspace(target, 'Renamed'),
+    { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE })
+  assert.deepEqual(calls, [{ environmentId: 'env-a', resources: ENV_RESOURCES }])
+  const updated: WorkspaceEnvironmentFact = { environmentId: 'env-a', resources: ENV_RESOURCES }
+  release({ kind: 'environment-updated', environment: updated })
+  assert.deepEqual(await pending, {
+    kind: 'environment-updated',
+    workspaceId: 'ws-a',
+    environment: updated,
+    notice: WORKSPACE_ENVIRONMENT_UPDATED_NOTICE,
+  })
+  assert.equal(unsettled, 0, 'the settlement releases the gate')
+})
+
+test('updateWorkspaceEnvironment refuses stale, mismatched, empty and live-seat-lost gestures with zero RPC', async (t) => {
+  let calls = 0
+  const h = harness(t, {
+    publishItems: ENV_FOLDERS,
+    beginClientWrite: () => () => {},
+    folderMutation: {
+      updateWorkspaceEnvironment: async () => {
+        calls += 1
+        return { kind: 'environment-updated', environment: ENV_A }
+      },
+    },
+  })
+  assert.deepEqual(
+    await h.owner.updateWorkspaceEnvironment({ workspaceId: 'ws-a', viewRevision: 0 }, 'env-a', ENV_RESOURCES),
+    { kind: 'stale' },
+  )
+  await h.publish([], [], [ENV_A])
+  const target = { workspaceId: 'ws-a', viewRevision: h.revision() }
+  assert.deepEqual(await h.owner.updateWorkspaceEnvironment(target, 'env-b', ENV_RESOURCES), { kind: 'stale' },
+    'a mismatched defaultEnvironmentId dispatches nothing')
+  assert.deepEqual(await h.owner.updateWorkspaceEnvironment({ workspaceId: 'ws-missing', viewRevision: h.revision() }, 'env-a', ENV_RESOURCES),
+    { kind: 'stale' })
+  const empty = await h.owner.updateWorkspaceEnvironment(target, 'env-a', [])
+  assert.equal(empty.kind, 'refused')
+  assert.equal((empty as { code?: string }).code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(await h.owner.updateWorkspaceEnvironment(target, 'env-a', ENV_RESOURCES, () => false), { kind: 'stale' })
+  assert.equal(calls, 0)
+})
+
+test('updateWorkspaceEnvironment preserves a real Host refusal code for the renderer', async (t) => {
+  for (const code of ['workspace/environment-not-found', 'workspace/environment-resources-invalid']) {
+    const h = harness(t, {
+      publishItems: ENV_FOLDERS,
+      beginClientWrite: () => () => {},
+      folderMutation: {
+        updateWorkspaceEnvironment: async () => ({ kind: 'refused', code, message: 'Host refused folders' }),
+      },
+    })
+    await h.publish([], [], [ENV_A])
+    const outcome = await h.owner.updateWorkspaceEnvironment(
+      { workspaceId: 'ws-a', viewRevision: h.revision() },
+      'env-a',
+      ENV_RESOURCES,
+    )
+    assert.deepEqual(outcome, { kind: 'refused', notice: 'Not updated · Host refused folders', code })
+  }
+})
+
+test('checkWorkspaceEnvironmentResources forwards the pure read and does not take the write latch', async (t) => {
+  const checks: Array<{ readonly resources: readonly WorkspaceEnvironmentResource[]; readonly signal: AbortSignal | undefined }> = []
+  let releaseUpdate!: (result: WorkspaceMutationResult) => void
+  let unsettled = 0
+  const h = harness(t, {
+    publishItems: ENV_FOLDERS,
+    beginClientWrite: () => { unsettled += 1; return () => { unsettled -= 1 } },
+    folderMutation: {
+      updateWorkspaceEnvironment: async () => await new Promise<WorkspaceMutationResult>(resolve => { releaseUpdate = resolve }),
+      checkWorkspaceEnvironmentResources: async (resources, signal) => {
+        checks.push({ resources, signal })
+        return { kind: 'ok', unavailablePaths: ['/a-missing'] }
+      },
+    },
+  })
+  await h.publish([], [], [ENV_A])
+  const controller = new AbortController()
+  assert.deepEqual(await h.owner.checkWorkspaceEnvironmentResources(ENV_RESOURCES, controller.signal), {
+    kind: 'ok',
+    unavailablePaths: ['/a-missing'],
+  })
+  assert.equal(checks[0]?.resources, ENV_RESOURCES)
+  assert.equal(checks[0]?.signal, controller.signal)
+  assert.equal(unsettled, 0, 'the read occupies no write gate')
+
+  const updating = h.owner.updateWorkspaceEnvironment(
+    { workspaceId: 'ws-a', viewRevision: h.revision() },
+    'env-a',
+    ENV_RESOURCES,
+  )
+  assert.equal(unsettled, 1)
+  assert.equal((await h.owner.checkWorkspaceEnvironmentResources([])).kind, 'ok',
+    'the availability read stays available while an environment write is in flight')
+  assert.equal(unsettled, 1, 'the read never changes the write latch')
+  releaseUpdate({ kind: 'environment-updated', environment: ENV_A })
+  await updating
+  assert.equal(unsettled, 0)
 })

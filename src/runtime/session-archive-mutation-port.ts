@@ -21,6 +21,11 @@
  * @module @xmoon76/dsh-pi-tui/runtime/session-archive-mutation-port
  */
 
+import type {
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
+} from './session-workspace-facts-port.ts'
+
 /** One detached activity family that blocks an ordinary archive. */
 export interface SessionArchiveActivity {
   /** The official family key (`turn`, `subagent`, `job`, `schedule`, ...). */
@@ -85,6 +90,7 @@ export type WorkspaceMutationResult =
   | { readonly kind: 'renamed'; readonly workspaceId: string; readonly title: string }
   | { readonly kind: 'removed'; readonly workspaceId: string }
   | { readonly kind: 'moved'; readonly workspaceIds: readonly string[] }
+  | { readonly kind: 'environment-updated'; readonly environment: WorkspaceEnvironmentFact }
   | {
     readonly kind: 'archived-all'
     readonly workspaceId: string
@@ -98,6 +104,12 @@ export type WorkspaceMutationResult =
   }
   | { readonly kind: 'refused'; readonly code: string; readonly message: string }
   | { readonly kind: 'indeterminate'; readonly message: string }
+
+/** The terminal answer of one read-only Workspace folder availability probe. */
+export type WorkspaceEnvironmentCheckResult =
+  | { readonly kind: 'ok'; readonly unavailablePaths: readonly string[] }
+  | { readonly kind: 'refused'; readonly code: string; readonly message: string }
+  | { readonly kind: 'unavailable'; readonly message: string }
 
 /** One registered-Workspace target of a rename/move/remove gesture. */
 export interface WorkspaceMutationTarget {
@@ -150,4 +162,14 @@ export interface SessionArchiveMutationPort {
   /** Move one registered Workspace before `beforeWorkspaceId` in the official
    *  registry order; an omitted anchor appends. */
   moveWorkspace(workspaceId: string, beforeWorkspaceId?: string): Promise<WorkspaceMutationResult>
+  /** Replace the complete folder list of one Workspace default environment. */
+  updateWorkspaceEnvironment?(
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+  ): Promise<WorkspaceMutationResult>
+  /** Ask the Host which folders are unavailable now; a pure read. */
+  checkWorkspaceEnvironmentResources?(
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ): Promise<WorkspaceEnvironmentCheckResult>
 }

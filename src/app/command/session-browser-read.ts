@@ -43,7 +43,10 @@ import type {
   SessionInspectorSource,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
 } from '../../runtime/session-workspace-facts-port.ts'
+import type { WorkspaceEnvironmentCheckResult } from '../../runtime/session-archive-mutation-port.ts'
 import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { SessionBrowserStatusSnapshot, SessionBrowserStatusView } from '../../runtime/session-browser-status.ts'
 import type { SchedulePort } from '../../runtime/schedule-port.ts'
@@ -144,6 +147,7 @@ interface ActiveRead {
   hasMore: boolean
   workspaceById: Map<string, SessionWorkspaceFact>
   workspaceOrder: string[]
+  workspaceEnvironmentsById: Map<string, WorkspaceEnvironmentFact>
   /** The accepted registry-global archive/pin sets. Meaningful only while
    *  `workspaceBaselineProven`: an unknown view is never an empty set. */
   workspaceArchivedSessionIds: ReadonlySet<string>
@@ -319,6 +323,16 @@ export interface SessionBrowserReadOwnerOptions {
     direction: WorkspaceMoveDirection,
   ) => { readonly beforeWorkspaceId: string | undefined; readonly crossesWorkspaceId: string; readonly hostPosition: number; readonly hostCount: number } | undefined
   readonly workspaceOrderPosition?: (target: WorkspaceFolderTarget) => { readonly hostPosition: number; readonly hostCount: number } | undefined
+  readonly onUpdateWorkspaceEnvironment?: (
+    target: WorkspaceFolderTarget,
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+    liveAdmission?: () => boolean,
+  ) => Promise<WorkspaceActionOutcome>
+  readonly onCheckWorkspaceEnvironmentResources?: (
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ) => Promise<WorkspaceEnvironmentCheckResult>
   /** PiTUI only: re-read the ONE roster on a single re-armed timer so the
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */
@@ -395,6 +409,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         const fact = panel.workspaceById.get(id)
         return fact === undefined ? [] : [fact]
       }),
+      environments: [...panel.workspaceEnvironmentsById.values()],
       archivedSessionIds: panel.workspaceArchivedSessionIds,
       pinnedSessionIds: panel.workspacePinnedSessionIds,
       baselineProven: panel.workspaceBaselineProven,
@@ -1011,6 +1026,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (view.state === 'ready') {
       panel.workspaceById = new Map(view.items.map(item => [item.workspaceId, item] as const))
       panel.workspaceOrder = view.items.map(item => item.workspaceId)
+      panel.workspaceEnvironmentsById = new Map(view.environmentsById)
       panel.workspaceArchivedSessionIds = view.archivedSessionIds
       panel.workspacePinnedSessionIds = view.pinnedSessionIds
       panel.workspaceBaselineProven = true
@@ -1021,6 +1037,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       // membership proof is withdrawn and the flat roster fallback applies.
       panel.workspaceById = new Map()
       panel.workspaceOrder = []
+      panel.workspaceEnvironmentsById = new Map()
       panel.workspaceArchivedSessionIds = new Set<string>()
       panel.workspacePinnedSessionIds = []
       panel.workspaceBaselineProven = false
@@ -1732,6 +1749,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         rows: [],
         workspaceById: new Map(),
         workspaceOrder: [],
+        workspaceEnvironmentsById: new Map(),
         workspaceArchivedSessionIds: new Set<string>(),
         workspacePinnedSessionIds: [],
         workspaceBaselineProven: false,
@@ -1941,6 +1959,24 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           }),
           ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
           ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
+          ...(options.onUpdateWorkspaceEnvironment === undefined ? {} : {
+            onUpdateWorkspaceEnvironment: async (target, environmentId, resources, liveSeat) => {
+              const live = (): boolean => isActive(panel) && (liveSeat === undefined || liveSeat())
+              if (!live()) return { kind: 'stale' }
+              return await options.onUpdateWorkspaceEnvironment!(target, environmentId, resources, live)
+            },
+          }),
+          ...(options.onCheckWorkspaceEnvironmentResources === undefined ? {} : {
+            onCheckWorkspaceEnvironmentResources: (resources, signal) => {
+              if (!isActive(panel)) {
+                return Promise.resolve({ kind: 'unavailable', message: 'Workspace folder check unavailable' } as const)
+              }
+              const merged = signal === undefined
+                ? panel.controller.signal
+                : AbortSignal.any([panel.controller.signal, signal])
+              return options.onCheckWorkspaceEnvironmentResources!(resources, merged)
+            },
+          }),
           ...(options.sessionBrowserView === undefined
             ? {}
             : { onSetViewOption: (option: SessionBrowserViewOption) => options.sessionBrowserView!.setOption(option) }),

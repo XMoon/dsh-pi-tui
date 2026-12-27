@@ -74,10 +74,15 @@ import type {
   SessionBrowserRenameAdmission,
   SessionBrowserRenameTitle,
 } from '../../app/command/session-browser-presentation.ts'
-import type { SessionArchiveActivity } from '../../runtime/session-archive-mutation-port.ts'
+import type {
+  SessionArchiveActivity,
+  WorkspaceEnvironmentCheckResult,
+} from '../../runtime/session-archive-mutation-port.ts'
 import type {
   SessionActivityFact,
   SessionWorkspaceFact,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
   WorkspaceFactsFrame,
 } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from '../../runtime/session-markdown-port.ts'
@@ -146,6 +151,8 @@ export type SessionWorkspaceFocus =
   | 'confirm'
   /** SB-4B: the same-lease selected-Session Rename editor. */
   | 'rename'
+  /** SB-5 follow-up: the same-lease Workspace folders editor. */
+  | 'folder-env'
 
 /** What the ONE PiTUI Session Workspace Presentation needs from `TuiApp`.
  *  Everything is read live; the panel never receives the app object. */
@@ -248,6 +255,16 @@ export interface SessionWorkspacePanelHost {
   readonly workspaceOrderPosition?: (
     target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
   ) => { readonly hostPosition: number; readonly hostCount: number } | undefined
+  readonly onUpdateWorkspaceEnvironment?: (
+    target: import('../../app/command/session-archive-action.ts').WorkspaceFolderTarget,
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+    liveAdmission?: () => boolean,
+  ) => Promise<import('../../app/command/session-archive-action.ts').WorkspaceActionOutcome>
+  readonly onCheckWorkspaceEnvironmentResources?: (
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ) => Promise<WorkspaceEnvironmentCheckResult>
 }
 
 export interface SessionWorkspacePanelOptions {
@@ -454,7 +471,7 @@ interface FolderActionsPage {
 }
 
 /** One Folder actions-page item. `u`/`d` are the menu-local move shortcuts. */
-type FolderActionItem = 'rename' | 'move-up' | 'move-down' | 'archive-all' | 'remove'
+type FolderActionItem = 'edit-folders' | 'rename' | 'move-up' | 'move-down' | 'archive-all' | 'remove'
 
 /** SB-5: the explicit Folder danger confirmation (Remove registration or
  *  Archive all sessions). Cancel is the initial choice; the confirm row is
@@ -467,6 +484,22 @@ interface FolderConfirmPage {
   readonly viewRevision: number
   index: number
   busy: boolean
+}
+
+/** The same-lease Workspace folders page of ONE default environment. */
+interface FolderEnvironmentPage {
+  readonly workspaceId: string
+  readonly environmentId: string
+  readonly title: string
+  readonly viewRevision: number
+  baselineResources: readonly WorkspaceEnvironmentResource[]
+  draftResources: WorkspaceEnvironmentResource[]
+  edited: boolean
+  selectedIndex: number
+  unavailablePaths: ReadonlySet<string>
+  checkController: AbortController | undefined
+  busy: boolean
+  errorMessage: string | undefined
 }
 
 /** The shared View Options candidate table. The label/order/current authority
@@ -663,6 +696,7 @@ function rebaseOffset(offset: number, selected: number, count: number, viewport:
 interface WorkspaceProjection {
   readonly order: readonly string[]
   readonly byId: ReadonlyMap<string, SessionWorkspaceFact>
+  readonly environmentsById: ReadonlyMap<string, WorkspaceEnvironmentFact>
   /** The complete registry-global pin set of the accepted view, most recent
    *  first. It is a projection of the official frames/snapshot, never a
    *  second store; `proven:false` withdraws it with the membership proof. */
@@ -674,8 +708,17 @@ interface WorkspaceProjection {
 const EMPTY_PROJECTION: WorkspaceProjection = {
   order: [],
   byId: new Map(),
+  environmentsById: new Map(),
   pinned: [],
   proven: false,
+}
+
+function sameResources(
+  left: readonly WorkspaceEnvironmentResource[],
+  right: readonly WorkspaceEnvironmentResource[],
+): boolean {
+  return left.length === right.length
+    && left.every((resource, index) => resource.kind === right[index]?.kind && resource.path === right[index]?.path)
 }
 
 /** Fold ONE official follow frame. Unknown `order` ids are ignored; an
@@ -690,9 +733,14 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
         if (!byId.has(item.workspaceId)) order.push(item.workspaceId)
         byId.set(item.workspaceId, item)
       }
+      const environmentsById = new Map<string, WorkspaceEnvironmentFact>()
+      for (const environment of frame.environments ?? []) {
+        environmentsById.set(environment.environmentId, environment)
+      }
       return {
         order,
         byId,
+        environmentsById,
         pinned: frame.pinnedSessionIds,
         proven: true,
       }
@@ -706,9 +754,21 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order,
         byId,
+        environmentsById: projection.environmentsById,
         pinned: projection.pinned,
         proven: projection.proven,
       }
+    }
+    case 'environment': {
+      const environmentsById = new Map(projection.environmentsById)
+      environmentsById.set(frame.environment.environmentId, frame.environment)
+      return { ...projection, environmentsById }
+    }
+    case 'environmentRemoved': {
+      if (!projection.environmentsById.has(frame.environmentId)) return projection
+      const environmentsById = new Map(projection.environmentsById)
+      environmentsById.delete(frame.environmentId)
+      return { ...projection, environmentsById }
     }
     case 'remove': {
       if (!projection.byId.has(frame.workspaceId)) return projection
@@ -717,6 +777,7 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order: projection.order.filter((id) => id !== frame.workspaceId),
         byId,
+        environmentsById: projection.environmentsById,
         pinned: projection.pinned,
         proven: projection.proven,
       }
@@ -727,6 +788,7 @@ function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFac
       return {
         order: [...known, ...projection.order.filter((id) => !listed.has(id))],
         byId: projection.byId,
+        environmentsById: projection.environmentsById,
         pinned: projection.pinned,
         proven: projection.proven,
       }
@@ -768,6 +830,11 @@ type SessionBarAction =
   | 'rename-cancel'
   | 'folder-move-up'
   | 'folder-move-down'
+  | 'folder-env-make-main'
+  | 'folder-env-remove'
+  | 'folder-env-add'
+  | 'folder-env-save'
+  | 'folder-env-back'
 
 /** A wheel-only viewport row. It carries no id/action and is never a click
  *  target; the panel routes it to the EXISTING selection or scroll method of
@@ -789,6 +856,7 @@ interface HitRegion {
     | 'directory-input'
     | 'directory-suggestion'
     | 'rename-input'
+    | 'folder-env-row'
     | WheelZoneKind
   readonly id?: string
   readonly action?: SessionBarAction
@@ -950,6 +1018,9 @@ export class SessionWorkspacePanel implements Component {
    *  seat at a time; a Folder page never carries a Session id. */
   private folderActionsPage: FolderActionsPage | undefined
   private folderConfirmPage: FolderConfirmPage | undefined
+  private folderEnvPage: FolderEnvironmentPage | undefined
+  private directoryChooserTarget: 'add-workspace' | 'folder-env' = 'add-workspace'
+  private lastPaintedFolderEnvRows: string[] = []
   private lastPaintedFolderActionItems: readonly FolderActionItem[] = []
   /** The Move decision each painted row carried when the frame was drawn (the
    *  crossed Folder + the official anchor): a gesture commits THE PAINTED
@@ -1033,7 +1104,7 @@ export class SessionWorkspacePanel implements Component {
    *  Show more, New, Add, Reader, the inline directory editor, a page too short
    *  to paint its own body and any unpainted id are absent. */
   private inspectorTargetOfFrame(): SessionInspectorSelection | undefined {
-    if (this.directoryEntryActive || this.focus === 'reader') return undefined
+    if (this.directoryEntryActive || this.focus === 'reader' || this.focus === 'folder-env') return undefined
     if (this.focus === 'inspector') {
       const page = this.inspectorPage
       if (page === undefined || !this.inspectorPagePainted) return undefined
@@ -1131,6 +1202,8 @@ export class SessionWorkspacePanel implements Component {
       const projection: WorkspaceProjection = {
         order: snapshot.workspace.facts.map(fact => fact.workspaceId),
         byId: new Map(snapshot.workspace.facts.map(fact => [fact.workspaceId, fact] as const)),
+        environmentsById: new Map((snapshot.workspace.environments ?? [])
+          .map(fact => [fact.environmentId, fact] as const)),
         pinned: snapshot.workspace.pinnedSessionIds,
         proven: snapshot.workspace.baselineProven,
       }
@@ -1246,6 +1319,9 @@ export class SessionWorkspacePanel implements Component {
     this.reader = undefined
     reader?.controller.abort()
     this.pressed = undefined
+    const environmentPage = this.folderEnvPage
+    this.folderEnvPage = undefined
+    environmentPage?.checkController?.abort()
     this.closeDirectoryChooser(false)
     this.retireFolderActions()
   }
@@ -1499,11 +1575,48 @@ export class SessionWorkspacePanel implements Component {
   private ensureSelection(): void {
     const view = this.view()
     const resultIds = this.snapshot.searchResults.map(result => result.row.id)
+    // SB-5: the same-lease environment page is a snapshot of one accepted
+    // default environment. A lost proof, changed binding or deleted environment
+    // retires the page (and any chooser opened from it) back to Browse.
+    const environmentPage = this.folderEnvPage
+    if (environmentPage !== undefined && !environmentPage.busy
+      && !this.folderEnvironmentCurrent(environmentPage)) {
+      environmentPage.checkController?.abort()
+      environmentPage.checkController = undefined
+      if (this.directoryChooser !== undefined && this.directoryChooserTarget === 'folder-env') {
+        this.closeDirectoryChooser(false)
+      }
+      this.closeFolderEnvironment(false)
+      this.focus = 'list'
+      this.statusMessage = 'Workspace folders unavailable — view changed'
+    } else if (environmentPage !== undefined && !environmentPage.busy
+      && !environmentPage.edited && this.folderEnvironmentCurrent(environmentPage)) {
+      const latest = this.workspaces.environmentsById.get(environmentPage.environmentId)?.resources
+      if (latest !== undefined) {
+        const nextResources = latest.map(resource => ({ kind: 'dir' as const, path: resource.path }))
+        if (!sameResources(environmentPage.baselineResources, nextResources)) {
+          environmentPage.baselineResources = nextResources
+          environmentPage.draftResources = [...nextResources]
+          environmentPage.selectedIndex = Math.min(environmentPage.selectedIndex, nextResources.length)
+          environmentPage.checkController?.abort()
+          environmentPage.checkController = undefined
+          environmentPage.unavailablePaths = new Set()
+          this.startEnvironmentCheck(environmentPage)
+        }
+      }
+    }
     // SB-5: a Folder page is a snapshot of the accepted root revision. Once a
     // newer accepted view (or a lost proof) retires it, the page returns to
     // Browse; the typed selection survives and a pending request keeps its page
     // until its own settlement.
     const folderActions = this.folderActionsPage
+    if (folderActions !== undefined) {
+      const fact = this.workspaces.byId.get(folderActions.workspaceId)
+      if (fact !== undefined) {
+        folderActions.title = fact.title
+        folderActions.path = fact.path
+      }
+    }
     if (this.focus === 'actions' && folderActions !== undefined && folderActions.busy !== true
       && this.folderPageStale(folderActions)) {
       this.retireFolderActions()
@@ -1638,6 +1751,10 @@ export class SessionWorkspacePanel implements Component {
       this.handleEscape()
       return
     }
+    if (this.focus === 'folder-env') {
+      if (this.folderEnvPage !== undefined) this.handleFolderEnvironmentInput(data)
+      return
+    }
     if (this.focus === 'actions') {
       if (this.folderActionsPage !== undefined) this.handleFolderActionsInput(data)
       else this.handleActionsInput(data)
@@ -1686,6 +1803,10 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private handleEscape(): void {
+    if (this.focus === 'folder-env') {
+      if (this.folderEnvPage !== undefined && this.folderEnvPage.busy !== true) this.closeFolderEnvironment(true)
+      return
+    }
     if (this.focus === 'confirm') {
       // An already dispatched stop/archive/removal cannot be cancelled by
       // leaving the page; its ONE result still settles the notice.
@@ -2590,6 +2711,12 @@ export class SessionWorkspacePanel implements Component {
    *  anchor (an edge has no executable Move). */
   private folderActionItems(page: FolderActionsPage): readonly FolderActionItem[] {
     const items: FolderActionItem[] = []
+    const fact = this.workspaces.byId.get(page.workspaceId)
+    if (this.host.onUpdateWorkspaceEnvironment !== undefined
+      && fact?.defaultEnvironmentId !== undefined
+      && this.workspaces.environmentsById.has(fact.defaultEnvironmentId)) {
+      items.push('edit-folders')
+    }
     if (this.host.onRenameWorkspace !== undefined) items.push('rename')
     // While THIS page still waits for its own Move's follow, the real order has
     // not landed: no next Move is offered until it does (never a row that
@@ -2605,6 +2732,7 @@ export class SessionWorkspacePanel implements Component {
 
   private folderActionItemLabel(page: FolderActionsPage, item: FolderActionItem): string {
     switch (item) {
+      case 'edit-folders': return 'Edit folders [E]'
       case 'rename': return 'Rename workspace [R]'
       case 'move-up': return 'Move up [U]'
       case 'move-down': return 'Move down [D]'
@@ -2676,12 +2804,13 @@ export class SessionWorkspacePanel implements Component {
       if (item !== undefined && items.includes(item) && this.lastPaintedFolderActionItems.includes(item)) this.runFolderActionItem(item)
       return
     }
-    const shortcut: FolderActionItem | undefined = data === 'r' ? 'rename'
-      : data === 'u' ? 'move-up'
-        : data === 'd' ? 'move-down'
-          : data === 'a' ? 'archive-all'
-            : data === 'x' ? 'remove'
-              : undefined
+    const shortcut: FolderActionItem | undefined = data === 'e' ? 'edit-folders'
+      : data === 'r' ? 'rename'
+        : data === 'u' ? 'move-up'
+          : data === 'd' ? 'move-down'
+            : data === 'a' ? 'archive-all'
+              : data === 'x' ? 'remove'
+                : undefined
     if (shortcut === undefined) return
     if (!items.includes(shortcut) || !this.lastPaintedFolderActionItems.includes(shortcut)) return
     page.selected = shortcut
@@ -2699,6 +2828,9 @@ export class SessionWorkspacePanel implements Component {
       return
     }
     switch (item) {
+      case 'edit-folders':
+        this.openFolderEnvironment(page)
+        return
       case 'rename':
         if (this.host.onRenameWorkspace === undefined) return
         this.renamePage = { kind: 'folder', workspaceId: page.workspaceId, title: page.title, viewRevision: page.viewRevision }
@@ -2862,7 +2994,10 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
-  private folderOutcomeStatus(outcome: WorkspaceActionOutcome, verb: 'Rename' | 'Move' | 'Archive' | 'Remove'): string {
+  private folderOutcomeStatus(
+    outcome: WorkspaceActionOutcome,
+    verb: 'Rename' | 'Move' | 'Archive' | 'Remove' | 'Edit folders',
+  ): string {
     if (outcome.kind === 'stale') return `${verb} unavailable — view changed`
     return outcome.notice
   }
@@ -3062,6 +3197,271 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
+  /** Whether the environment page still addresses the accepted default
+   *  environment of its still-registered Workspace. */
+  private folderEnvironmentCurrent(page: FolderEnvironmentPage): boolean {
+    if (this.disposed) return false
+    const workspace = this.snapshot.workspace
+    if (workspace === undefined || !workspace.baselineProven) return false
+    if (!this.workspaces.proven) return false
+    const fact = this.workspaces.byId.get(page.workspaceId)
+    return fact !== undefined
+      && fact.defaultEnvironmentId === page.environmentId
+      && this.workspaces.environmentsById.has(page.environmentId)
+  }
+
+  /** Open the same-lease Workspace folders page of the Folder's default
+   *  environment and start its one availability probe. */
+  private openFolderEnvironment(page: FolderActionsPage): void {
+    if (this.host.onUpdateWorkspaceEnvironment === undefined) return
+    const fact = this.workspaces.byId.get(page.workspaceId)
+    const environmentId = fact?.defaultEnvironmentId
+    if (fact === undefined || environmentId === undefined || environmentId === '') return
+    const environment = this.workspaces.environmentsById.get(environmentId)
+    if (environment === undefined) return
+    const resources = environment.resources.map(resource => ({ kind: 'dir' as const, path: resource.path }))
+    const environmentPage: FolderEnvironmentPage = {
+      workspaceId: page.workspaceId,
+      environmentId,
+      title: fact.title,
+      viewRevision: page.viewRevision,
+      baselineResources: resources,
+      draftResources: [...resources],
+      edited: false,
+      selectedIndex: 0,
+      unavailablePaths: new Set<string>(),
+      checkController: undefined,
+      busy: false,
+      errorMessage: undefined,
+    }
+    this.folderEnvPage = environmentPage
+    this.focus = 'folder-env'
+    this.statusMessage = undefined
+    this.startEnvironmentCheck(environmentPage)
+    this.host.requestRender()
+  }
+
+  private startEnvironmentCheck(page: FolderEnvironmentPage): void {
+    page.checkController?.abort()
+    page.checkController = undefined
+    const check = this.host.onCheckWorkspaceEnvironmentResources
+    if (check === undefined) return
+    const controller = new AbortController()
+    page.checkController = controller
+    let pending: Promise<WorkspaceEnvironmentCheckResult>
+    try {
+      pending = check([...page.draftResources], controller.signal)
+    } catch (error) {
+      page.checkController = undefined
+      if (page.errorMessage === undefined) page.errorMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      return
+    }
+    pending.then(
+      result => this.settleEnvironmentCheck(page, controller, result),
+      error => this.failEnvironmentCheck(page, controller, error),
+    )
+  }
+
+  private settleEnvironmentCheck(
+    page: FolderEnvironmentPage,
+    controller: AbortController,
+    result: WorkspaceEnvironmentCheckResult,
+  ): void {
+    if (this.disposed || this.folderEnvPage !== page || page.checkController !== controller
+      || controller.signal.aborted || !this.folderEnvironmentCurrent(page)) return
+    page.checkController = undefined
+    if (result.kind === 'ok') {
+      page.unavailablePaths = new Set(result.unavailablePaths)
+    } else if (page.errorMessage === undefined) {
+      page.errorMessage = sanitizedPhysicalLine(result.message)
+    }
+    this.host.requestRender()
+  }
+
+  private failEnvironmentCheck(
+    page: FolderEnvironmentPage,
+    controller: AbortController,
+    error: unknown,
+  ): void {
+    if (this.disposed || this.folderEnvPage !== page || page.checkController !== controller
+      || controller.signal.aborted || !this.folderEnvironmentCurrent(page)) return
+    page.checkController = undefined
+    if (page.errorMessage === undefined) page.errorMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
+  }
+
+  /** Leave the folders editor. `keepActions` returns to the same Folder
+   *  Actions page when it is still current; every other path retires the
+   *  Folder page stack and returns to Browse. */
+  private closeFolderEnvironment(keepActions: boolean): void {
+    const page = this.folderEnvPage
+    if (page === undefined) return
+    page.checkController?.abort()
+    page.checkController = undefined
+    this.folderEnvPage = undefined
+    if (keepActions && this.folderActionsPage !== undefined && !this.folderPageStale(this.folderActionsPage)) {
+      this.focus = 'actions'
+    } else {
+      this.retireFolderActions()
+      this.focus = 'list'
+    }
+    this.host.requestRender()
+  }
+
+  private handleFolderEnvironmentInput(data: string): void {
+    const page = this.folderEnvPage
+    if (page === undefined || page.busy) return
+    const entries = page.draftResources.length + 1
+    page.selectedIndex = Math.min(Math.max(0, page.selectedIndex), entries - 1)
+    const moveTo = (next: number): void => {
+      page.selectedIndex = (next + entries) % entries
+      this.host.requestRender()
+    }
+    if (matchesKey(data, Key.up)) return moveTo(page.selectedIndex - 1)
+    if (matchesKey(data, Key.down)) return moveTo(page.selectedIndex + 1)
+    if (matchesKey(data, Key.home)) return moveTo(0)
+    if (matchesKey(data, Key.end)) return moveTo(entries - 1)
+    if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      if (page.selectedIndex === page.draftResources.length) this.openFolderEnvironmentChooser()
+      return
+    }
+    if (data === 'm') return this.makeEnvironmentMain()
+    if (data === 'x') return this.removeEnvironmentFolder()
+    if (data === 'a') return this.openFolderEnvironmentChooser()
+    if (data === 's') return this.saveFolderEnvironment()
+  }
+
+  private makeEnvironmentMain(): void {
+    const page = this.folderEnvPage
+    if (page === undefined || page.busy) return
+    const index = page.selectedIndex
+    if (index <= 0 || index >= page.draftResources.length) return
+    const resource = page.draftResources[index]!
+    if (page.unavailablePaths.has(resource.path)) return
+    const next = [...page.draftResources]
+    next.splice(index, 1)
+    next.unshift(resource)
+    page.draftResources = next
+    page.selectedIndex = 0
+    page.edited = true
+    page.errorMessage = undefined
+    this.statusMessage = undefined
+    this.host.requestRender()
+  }
+
+  private removeEnvironmentFolder(): void {
+    const page = this.folderEnvPage
+    if (page === undefined || page.busy) return
+    const index = page.selectedIndex
+    if (index < 0 || index >= page.draftResources.length || page.draftResources.length <= 1) return
+    const next = page.draftResources.filter((_, candidate) => candidate !== index)
+    page.draftResources = next
+    page.selectedIndex = Math.min(index, next.length)
+    page.edited = true
+    page.errorMessage = undefined
+    this.statusMessage = undefined
+    this.host.requestRender()
+  }
+
+  private openFolderEnvironmentChooser(): void {
+    const page = this.folderEnvPage
+    if (page === undefined || page.busy || this.directoryChooser !== undefined) return
+    this.statusMessage = undefined
+    this.directoryStatusError = false
+    this.openDirectoryChooser(undefined, 'folder-env')
+  }
+
+  private saveFolderEnvironment(): void {
+    const page = this.folderEnvPage
+    if (page === undefined || page.busy) return
+    if (!this.folderEnvironmentCurrent(page)) {
+      this.statusMessage = 'Edit folders unavailable — view changed'
+      this.closeFolderEnvironment(false)
+      return
+    }
+    const update = this.host.onUpdateWorkspaceEnvironment
+    if (update === undefined) return
+    if (sameResources(page.draftResources, page.baselineResources)) {
+      this.closeFolderEnvironment(true)
+      return
+    }
+    page.busy = true
+    page.errorMessage = undefined
+    this.statusMessage = undefined
+    this.host.requestRender()
+    const liveSeat = (): boolean => !this.disposed && this.folderEnvPage === page
+      && this.focus === 'folder-env' && this.folderEnvironmentCurrent(page)
+    if (!liveSeat()) {
+      page.busy = false
+      this.statusMessage = 'Edit folders unavailable — view changed'
+      this.closeFolderEnvironment(false)
+      return
+    }
+    let pending: Promise<WorkspaceActionOutcome>
+    try {
+      pending = update(
+        { workspaceId: page.workspaceId, viewRevision: page.viewRevision },
+        page.environmentId,
+        page.draftResources,
+        liveSeat,
+      )
+    } catch (error) {
+      page.busy = false
+      page.errorMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+      this.host.requestRender()
+      return
+    }
+    pending.then(
+      outcome => this.settleFolderEnvironment(page, outcome),
+      error => this.failFolderEnvironment(page, error),
+    )
+  }
+
+  private settleFolderEnvironment(page: FolderEnvironmentPage, outcome: WorkspaceActionOutcome): void {
+    if (this.disposed) return
+    if (this.folderEnvPage !== page) {
+      this.statusMessage = this.folderOutcomeStatus(outcome, 'Edit folders')
+      this.host.requestRender()
+      return
+    }
+    switch (outcome.kind) {
+      case 'environment-updated':
+        this.statusMessage = outcome.notice
+        this.closeFolderEnvironment(false)
+        return
+      case 'refused':
+        page.busy = false
+        page.errorMessage = outcome.notice
+        if (outcome.code === 'workspace/environment-resources-invalid') this.startEnvironmentCheck(page)
+        this.host.requestRender()
+        return
+      case 'busy':
+        page.busy = false
+        page.errorMessage = outcome.notice
+        this.host.requestRender()
+        return
+      case 'stale':
+        this.statusMessage = this.folderOutcomeStatus(outcome, 'Edit folders')
+        this.closeFolderEnvironment(false)
+        return
+      case 'indeterminate':
+      case 'unavailable':
+        this.statusMessage = outcome.notice
+        this.closeFolderEnvironment(false)
+        return
+      default:
+        this.statusMessage = this.folderOutcomeStatus(outcome, 'Edit folders')
+        this.closeFolderEnvironment(false)
+    }
+  }
+
+  private failFolderEnvironment(page: FolderEnvironmentPage, error: unknown): void {
+    if (this.disposed || this.folderEnvPage !== page) return
+    page.busy = false
+    page.errorMessage = sanitizedPhysicalLine(safeErrorMessage(error))
+    this.host.requestRender()
+  }
+
   /** The busy row of the in-flight Actions verb, so a pin never claims it is
    *  archiving. */
   private actionPendingLabel(page: SessionActionsPage): string {
@@ -3231,8 +3631,12 @@ export class SessionWorkspacePanel implements Component {
 
   /** Open the ONE per-open inline Host-directory editor. The initial recovery
    *  path and the user's Add row/mouse entry all share this same entry. */
-  private openDirectoryChooser(initialPath?: string): void {
+  private openDirectoryChooser(
+    initialPath?: string,
+    target: 'add-workspace' | 'folder-env' = 'add-workspace',
+  ): void {
     if (this.directoryChooser !== undefined) return
+    this.directoryChooserTarget = target
     this.directoryChooser = new HostDirectoryChooser({
       list: this.host.onListDirectory,
       onChange: () => {
@@ -3250,13 +3654,15 @@ export class SessionWorkspacePanel implements Component {
   private closeDirectoryChooser(requestRender = true): void {
     const chooser = this.directoryChooser
     if (chooser === undefined) return
+    const target = this.directoryChooserTarget
+    this.directoryChooserTarget = 'add-workspace'
     this.directoryChooser = undefined
     chooser.dispose()
     this.statusMessage = undefined
     this.directoryStatusError = false
     this.paintedDirectorySuggestionPaths = []
     this.directoryEditorPainted = false
-    this.focus = 'list'
+    this.focus = target === 'folder-env' && this.folderEnvPage !== undefined ? 'folder-env' : 'list'
     if (requestRender && !this.disposed) this.host.requestRender()
   }
 
@@ -3319,8 +3725,9 @@ export class SessionWorkspacePanel implements Component {
     if (!this.directoryEditorPainted) return
     const chooser = this.directoryChooser
     if (chooser === undefined) return
+    const folderEnvironment = this.directoryChooserTarget === 'folder-env'
     const onAddDirectory = this.host.onAddDirectory
-    if (onAddDirectory === undefined) return
+    if (!folderEnvironment && onAddDirectory === undefined) return
     // The value is submitted VERBATIM: a meaningful trailing space/segment is
     // never trimmed into another path. Only empty and a shape that is
     // definitely non-absolute for the KNOWN Host dialect are refused here;
@@ -3343,12 +3750,34 @@ export class SessionWorkspacePanel implements Component {
       }
       if (query.kind === 'empty') return
     }
+    if (folderEnvironment) {
+      const page = this.folderEnvPage
+      if (page === undefined || page.busy) {
+        this.closeDirectoryChooser(false)
+        this.host.requestRender()
+        return
+      }
+      this.closeDirectoryChooser(false)
+      const existing = page.draftResources.findIndex(resource => resource.path === raw)
+      if (existing >= 0) {
+        page.selectedIndex = existing
+        this.statusMessage = 'Folder already listed'
+      } else {
+        page.draftResources = [...page.draftResources, { kind: 'dir', path: raw }]
+        page.selectedIndex = page.draftResources.length - 1
+        page.edited = true
+        page.errorMessage = undefined
+        this.statusMessage = undefined
+      }
+      this.host.requestRender()
+      return
+    }
     chooser.hideSuggestions()
     this.directorySubmitting = true
     this.statusMessage = undefined
     this.directoryStatusError = false
     this.host.requestRender()
-    onAddDirectory(raw, (outcome) => {
+    onAddDirectory!(raw, (outcome) => {
       if (this.disposed) return
       this.directorySubmitting = false
       if (outcome.kind === 'registered') {
@@ -4019,7 +4448,7 @@ export class SessionWorkspacePanel implements Component {
           case 'inspect': return this.openInspector()
           case 'results': return this.handleSearchInput('\r') // the keyboard Enter byte, same entry
           case 'verify': return this.handleDirectorySubmit()
-          case 'cancel': return this.closeDirectoryChooser()
+          case 'cancel': return this.handleDirectoryInput('\x1b')
           case 'activate-row': return this.activateSelectedBrowseRow()
           case 'actions':
             if (region.id === this.currentBarTargetId()) {
@@ -4094,7 +4523,36 @@ export class SessionWorkspacePanel implements Component {
             if (this.folderConfirmPage !== undefined) this.runFolderConfirmSelection()
             else this.runConfirmSelection()
             return
+          case 'folder-env-make-main':
+            if (this.focus === 'folder-env') this.makeEnvironmentMain()
+            return
+          case 'folder-env-remove':
+            if (this.focus === 'folder-env') this.removeEnvironmentFolder()
+            return
+          case 'folder-env-add':
+            if (this.focus === 'folder-env') this.openFolderEnvironmentChooser()
+            return
+          case 'folder-env-save':
+            if (this.focus === 'folder-env') this.saveFolderEnvironment()
+            return
+          case 'folder-env-back':
+            if (this.focus === 'folder-env' && this.folderEnvPage?.busy !== true) this.closeFolderEnvironment(true)
+            return
         }
+        return
+      }
+      case 'folder-env-row': {
+        const page = this.folderEnvPage
+        if (page === undefined || page.busy || this.focus !== 'folder-env' || region.id === undefined) return
+        if (!this.lastPaintedFolderEnvRows.includes(region.id)) return
+        if (region.id === '__add__') {
+          this.openFolderEnvironmentChooser()
+          return
+        }
+        const index = page.draftResources.findIndex(resource => resource.path === region.id)
+        if (index < 0) return
+        page.selectedIndex = index
+        this.host.requestRender()
         return
       }
       case 'page-row': {
@@ -4233,6 +4691,7 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedResultIds = []
     this.lastPaintedActionItems = []
     this.lastPaintedFolderActionItems = []
+    this.lastPaintedFolderEnvRows = []
     this.lastPaintedFolderConfirm = false
     this.lastPaintedViewOptions = []
     this.lastPaintedConfirmCancel = false
@@ -4305,7 +4764,8 @@ export class SessionWorkspacePanel implements Component {
     // The global search keeps its context line; a plain Browse frame has ONE
     // header and never repeats the Current Session or an All-workspaces scope.
     if (this.focus === 'reader') lines.push(this.renderReaderContext(width))
-    else if (this.searchMode && this.focus !== 'actions' && this.focus !== 'view' && this.focus !== 'confirm') {
+    else if (this.searchMode && this.focus !== 'actions' && this.focus !== 'view' && this.focus !== 'confirm'
+      && this.focus !== 'folder-env') {
       lines.push(this.renderSearchContext(width))
     }
     lines.push(color.border('─'.repeat(Math.max(1, width))))
@@ -4333,6 +4793,12 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private renderHeader(width: number): { readonly line: string; readonly regions: readonly HitRegion[] } {
+    if ((this.focus === 'folder-env'
+      || (this.directoryEntryActive && this.directoryChooserTarget === 'folder-env'))
+      && this.folderEnvPage !== undefined) {
+      const identity = ` · ${sanitizedPhysicalLine(this.folderEnvPage.title)}`
+      return { line: fit(`${color.textStrong('Edit folders')}${color.textMuted(identity)}`, width), regions: [] }
+    }
     if (this.focus === 'actions' && this.folderActionsPage !== undefined) {
       const identity = ` · ${sanitizedPhysicalLine(this.folderActionsPage.title)}`
       return { line: fit(`${color.textStrong('Workspace Actions')}${color.textMuted(identity)}`, width), regions: [] }
@@ -4495,7 +4961,17 @@ export class SessionWorkspacePanel implements Component {
     if (this.focus === 'actions') return this.renderActionsPage(width, budget)
     if (this.focus === 'view') return this.renderViewPage(width, budget)
     if (this.focus === 'confirm') return this.renderConfirmPage(width, budget)
-    if (this.focus === 'rename') return this.renderRenamePage(width, budget)    // The inline Host directory editor owns the keyboard and its status/error
+    if (this.focus === 'rename') return this.renderRenamePage(width, budget)
+    if (this.focus === 'folder-env') {
+      return this.folderEnvPage === undefined
+        ? { lines: [], regions: [] }
+        : this.renderFolderEnvironmentPage(this.folderEnvPage, width, budget)
+    }
+    if (this.directoryEntryActive && this.directoryChooserTarget === 'folder-env'
+      && this.folderEnvPage !== undefined) {
+      return this.renderFolderEnvironmentChooser(width, budget)
+    }
+    // The inline Host directory editor owns the keyboard and its status/error
     // lines: it keeps the FULL body width instead of being squeezed into the
     // list column. It is a transient editor, not the two-column Browse reading.
     if (this.directoryEntryActive) return this.renderSingleColumn(width, budget)
@@ -5683,7 +6159,14 @@ export class SessionWorkspacePanel implements Component {
     if (budget <= 0) return { lines: [], regions: [] }
     const lines: string[] = []
     const regions: HitRegion[] = []
-    const identity = `${page.title} · ${page.path}`
+    const fact = this.workspaces.byId.get(page.workspaceId)
+    const environment = fact?.defaultEnvironmentId === undefined
+      ? undefined
+      : this.workspaces.environmentsById.get(fact.defaultEnvironmentId)
+    const extraFolders = environment !== undefined && environment.resources.length > 1
+      ? ` (+${environment.resources.length - 1})`
+      : ''
+    const identity = `${page.title} · ${page.path}${extraFolders}`
     if (budget >= 3) lines.push(fit(color.textDim(sanitizedPhysicalLine(identity)), width))
     if (page.busy) {
       lines.push(fit(color.textDim(page.pending === 'move-up' ? 'Moving up…'
@@ -5710,6 +6193,86 @@ export class SessionWorkspacePanel implements Component {
     if (this.statusMessage !== undefined && lines.length < budget) {
       lines.push(fit(color.textMuted(sanitizedPhysicalLine(this.statusMessage)), width))
     }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  /** One directory row of the folders editor: the shared `> ` + bold
+   *  selection device plus atomic state chips with their own ink. */
+  private folderEnvironmentRowLine(
+    path: string,
+    selected: boolean,
+    index: number,
+    unavailable: boolean,
+    width: number,
+  ): string {
+    const prefix = selected ? color.primary('> ') : '  '
+    const chipTexts: string[] = []
+    if (index === 0) chipTexts.push('[main]')
+    if (unavailable) chipTexts.push('[unavailable]')
+    const chips: string[] = []
+    let chipCells = 0
+    for (const chip of chipTexts) {
+      const addCells = (chips.length === 0 ? 2 : 1) + visibleWidth(chip)
+      if (width - 2 >= chipCells + addCells + 1) {
+        chips.push(chip)
+        chipCells += addCells
+      }
+    }
+    const labelCells = Math.max(1, width - 2 - chipCells)
+    const label = truncateToWidth(sanitizedPhysicalLine(path), labelCells, '…', false)
+    const paintedLabel = selected ? color.textStrong(label) : color.text(label)
+    const paintedChips = chips.length === 0
+      ? ''
+      : `  ${chips.map(chip => chip === '[main]' ? color.textMuted(chip) : color.warning(chip)).join(' ')}`
+    return fit(`${prefix}${paintedLabel}${paintedChips}`, width)
+  }
+
+  /** The Workspace folders page body: every directory row plus the Add row,
+   *  windowed to the real body budget while keeping selection visible. */
+  private renderFolderEnvironmentPage(page: FolderEnvironmentPage, width: number, budget: number): PaneRender {
+    if (budget <= 0) return { lines: [], regions: [] }
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    const entryCount = page.draftResources.length + 1
+    const message = page.errorMessage ?? this.statusMessage
+    const errorReserve = message === undefined ? 0 : 1
+    const capacity = Math.max(1, budget - errorReserve)
+    const selected = Math.min(Math.max(0, page.selectedIndex), entryCount - 1)
+    const maxStart = Math.max(0, entryCount - capacity)
+    const start = Math.min(maxStart, Math.max(0, selected - capacity + 1))
+    const end = Math.min(entryCount, start + capacity)
+    for (let index = start; index < end && lines.length < budget; index += 1) {
+      const rowLine = lines.length
+      const isSelected = index === selected
+      if (index < page.draftResources.length) {
+        const resource = page.draftResources[index]!
+        lines.push(this.folderEnvironmentRowLine(
+          resource.path,
+          isSelected,
+          index,
+          page.unavailablePaths.has(resource.path),
+          width,
+        ))
+        regions.push({ kind: 'folder-env-row', id: resource.path, xStart: 0, xEnd: Math.max(0, width - 1), line: rowLine })
+        this.lastPaintedFolderEnvRows.push(resource.path)
+      } else {
+        const prefix = isSelected ? color.primary('> ') : '  '
+        lines.push(fit(`${prefix}${isSelected ? color.textStrong('Add folder…') : color.text('Add folder…')}`, width))
+        regions.push({ kind: 'folder-env-row', id: '__add__', xStart: 0, xEnd: Math.max(0, width - 1), line: rowLine })
+        this.lastPaintedFolderEnvRows.push('__add__')
+      }
+    }
+    if (message !== undefined && lines.length < budget) {
+      const paint = page.errorMessage === undefined ? color.textMuted : color.error
+      lines.push(paint(fit(sanitizedPhysicalLine(message), width)))
+    }
+    return { lines: lines.slice(0, budget), regions }
+  }
+
+  private renderFolderEnvironmentChooser(width: number, budget: number): PaneRender {
+    const lines: string[] = []
+    const regions: HitRegion[] = []
+    this.paintDirectoryEditor(width, budget, lines, regions)
     return { lines: lines.slice(0, budget), regions }
   }
 
@@ -6268,6 +6831,40 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private actionBarSegments(): SessionBarSegment[] {
+    if (this.focus === 'folder-env') {
+      const page = this.folderEnvPage
+      if (page === undefined) return []
+      if (page.busy) return [{ text: 'Saving folders…', priority: 9, short: 'Saving' }]
+      const segments: SessionBarSegment[] = []
+      const selectedResource = page.selectedIndex < page.draftResources.length
+        ? page.draftResources[page.selectedIndex]
+        : undefined
+      if (selectedResource !== undefined && page.selectedIndex > 0
+        && !page.unavailablePaths.has(selectedResource.path)) {
+        segments.push({
+          text: 'Make main [M]',
+          priority: 6,
+          short: 'Main',
+          action: 'folder-env-make-main',
+          ink: 'secondary',
+        })
+      }
+      if (selectedResource !== undefined && page.draftResources.length > 1) {
+        segments.push({
+          text: 'Remove [X]',
+          priority: 6,
+          short: 'Remove',
+          action: 'folder-env-remove',
+          ink: 'secondary',
+        })
+      }
+      segments.push({ text: 'Add [A]', priority: 7, short: 'Add', action: 'folder-env-add', ink: 'secondary' })
+      if (!sameResources(page.draftResources, page.baselineResources)) {
+        segments.push({ text: 'Save [S]', priority: 8, short: 'Save', action: 'folder-env-save', ink: 'primary' })
+      }
+      segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'folder-env-back', ink: 'secondary' })
+      return segments
+    }
     if (this.focus === 'actions' || this.focus === 'view') {
       const folderPage = this.focus === 'actions' ? this.folderActionsPage : undefined
       if (folderPage !== undefined) {
@@ -6342,13 +6939,15 @@ export class SessionWorkspacePanel implements Component {
       if (this.directorySubmitting) return [{ text: 'Verifying directory…', priority: 9, short: 'Verifying' }]
       const candidatesPainted = this.paintedDirectorySuggestionPaths.length
       const segments: SessionBarSegment[] = []
+      const verifyText = this.directoryChooserTarget === 'folder-env' ? 'Add [Enter]' : 'Verify [Enter]'
+      const verifyShort = this.directoryChooserTarget === 'folder-env' ? 'Add' : 'Verify'
       if (candidatesPainted > 0) {
         // Keyboard-only hints: the candidate rows already own the click and
         // Tab/arrows are not pointer actions.
         segments.push({ text: 'Tab Complete', priority: 6, short: 'Tab' })
         if (candidatesPainted > 1) segments.push({ text: '↑↓ Choose', priority: 5, short: '↑↓' })
         if (this.directoryEditorPainted) {
-          segments.push({ text: 'Verify [Enter]', priority: 7, short: 'Verify', action: 'verify', ink: 'primary' })
+          segments.push({ text: verifyText, priority: 7, short: verifyShort, action: 'verify', ink: 'primary' })
         }
         // The first Esc step this frame really promises: fold the suggestions
         // (the same ladder the key follows).
@@ -6356,7 +6955,7 @@ export class SessionWorkspacePanel implements Component {
         return segments
       }
       if (this.directoryEditorPainted) {
-        segments.push({ text: 'Verify [Enter]', priority: 7, short: 'Verify', action: 'verify', ink: 'primary' })
+        segments.push({ text: verifyText, priority: 7, short: verifyShort, action: 'verify', ink: 'primary' })
       }
       segments.push({ text: 'Cancel [Esc]', priority: 9, short: 'Cancel', action: 'cancel', ink: 'secondary' })
       return segments
@@ -6481,7 +7080,8 @@ export class SessionWorkspacePanel implements Component {
         // this composition really installed a registration verb.
         if (this.workspaces.proven && this.workspaces.byId.has(selected.workspaceId)
           && (this.host.onRenameWorkspace !== undefined || this.host.onMoveWorkspace !== undefined
-            || this.host.onArchiveAllWorkspaceSessions !== undefined || this.host.onRemoveWorkspace !== undefined)) {
+            || this.host.onArchiveAllWorkspaceSessions !== undefined || this.host.onRemoveWorkspace !== undefined
+            || this.host.onUpdateWorkspaceEnvironment !== undefined)) {
           segments.push({ text: `Actions [${SESSION_WORKSPACE_CHORDS.actions.label}]`, priority: 8, short: 'Actions', action: 'actions', ink: 'secondary', targetId: selected.id })
         }
       } else {

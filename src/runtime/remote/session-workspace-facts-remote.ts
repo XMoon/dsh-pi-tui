@@ -59,6 +59,8 @@ import type {
   SessionPendingKind,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
   WorkspaceFactsFrame,
   WorkspaceFactsHandle,
   WorkspaceFollowMode,
@@ -476,7 +478,36 @@ function workspaceFactOf(view: RemoteWorkspaceViewLike): SessionWorkspaceFact {
     // projection applies its own ONE fallback label.
     title: view.title ?? '',
     sessionIds: view.sessionIds.map(String),
+    ...(typeof view.defaultEnvironmentId === 'string' && view.defaultEnvironmentId !== ''
+      ? { defaultEnvironmentId: view.defaultEnvironmentId }
+      : {}),
   }
+}
+
+/** Validate and detach one official `EnvironmentView` projection. A malformed
+ *  frame is a protocol violation: never fabricate an empty resource list. */
+export function workspaceEnvironmentFactOf(raw: unknown): WorkspaceEnvironmentFact {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('the Host Workspace environment is not an object')
+  }
+  const record = raw as { readonly environmentId?: unknown; readonly resources?: unknown }
+  if (typeof record.environmentId !== 'string' || record.environmentId.length === 0) {
+    throw new Error('the Host Workspace environment carries no environment id')
+  }
+  if (!Array.isArray(record.resources) || record.resources.length === 0) {
+    throw new Error('the Host Workspace environment carries no resource list')
+  }
+  const resources: WorkspaceEnvironmentResource[] = record.resources.map((item, index) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error(`the Host Workspace environment resource ${index} is not an object`)
+    }
+    const resource = item as { readonly kind?: unknown; readonly path?: unknown }
+    if (resource.kind !== 'dir' || typeof resource.path !== 'string' || resource.path.length === 0) {
+      throw new Error(`the Host Workspace environment resource ${index} is not a directory path`)
+    }
+    return { kind: 'dir', path: resource.path }
+  })
+  return { environmentId: record.environmentId, resources }
 }
 
 /** Map one forwarded official frame.
@@ -489,13 +520,21 @@ function workspaceFactOf(view: RemoteWorkspaceViewLike): SessionWorkspaceFact {
 function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFactsFrame | undefined {
   switch (frame.type) {
     case 'baseline':
-    case 'replace':
+    case 'replace': {
       if (!Array.isArray(frame.value?.items)) {
         throw new Error('the Host Workspace frame carries no complete item list')
+      }
+      let environments: readonly WorkspaceEnvironmentFact[] | undefined
+      if (frame.value.environments !== undefined) {
+        if (!Array.isArray(frame.value.environments)) {
+          throw new Error('the Host Workspace frame carries no complete environment list')
+        }
+        environments = frame.value.environments.map(workspaceEnvironmentFactOf)
       }
       return {
         type: frame.type,
         items: frame.value.items.map(workspaceFactOf),
+        ...(environments === undefined ? {} : { environments }),
         archivedSessionIds: completeIdList(
           frame.value.archivedSessionIds,
           'the Host Workspace baseline archive set',
@@ -505,6 +544,7 @@ function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFacts
           'the Host Workspace baseline pin set',
         ),
       }
+    }
     case 'upsert':
       if (frame.workspace === undefined) {
         throw new Error('the Host Workspace upsert carries no workspace')
@@ -531,12 +571,12 @@ function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFacts
         pinnedSessionIds: completeIdList(frame.pinnedSessionIds, 'the Host Workspace pin increment'),
       }
     case 'environment':
+      return { type: 'environment', environment: workspaceEnvironmentFactOf(frame.environment) }
     case 'environmentRemoved':
-      // The Host emits environment frames before the affected Workspace upsert
-      // (which carries the projected main directory in `path`). The semantic
-      // Workspace projection owns no environment registry, so only these two
-      // known frames are omitted after the baseline has been accepted.
-      return undefined
+      if (typeof frame.environmentId !== 'string' || frame.environmentId.length === 0) {
+        throw new Error('the Host Workspace environment removal carries no environment id')
+      }
+      return { type: 'environmentRemoved', environmentId: frame.environmentId }
     default:
       throw new Error(`the Host Workspace stream forwarded an unknown frame '${frame.type}'`)
   }
@@ -1420,7 +1460,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
           }
           baselined = true
         }
-        yield mapped
+        yield this.stampProvenance(mapped)
       }
     } finally {
       raw.dispose()

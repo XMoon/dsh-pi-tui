@@ -21,8 +21,10 @@ import type {
   SessionArchiveMutationPort,
   SessionArchiveMutationResult,
   SessionPinMutationResult,
+  WorkspaceEnvironmentCheckResult,
   WorkspaceMutationResult,
 } from '../../runtime/session-archive-mutation-port.ts'
+import type { WorkspaceEnvironmentFact, WorkspaceEnvironmentResource } from '../../runtime/session-workspace-facts-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type { SelectedForkResult } from '../session/runtime.ts'
 import type { WorkspaceArchiveObservation, WorkspaceArchiveView } from '../session/workspace-archive-observation.ts'
@@ -216,9 +218,15 @@ export type WorkspaceActionOutcome =
   }
   | { readonly kind: 'stale' }
   | { readonly kind: 'unavailable'; readonly notice: string }
-  | { readonly kind: 'refused'; readonly notice: string }
+  | { readonly kind: 'refused'; readonly notice: string; readonly code?: string }
   | { readonly kind: 'indeterminate'; readonly notice: string }
   | { readonly kind: 'busy'; readonly notice: string }
+  | {
+    readonly kind: 'environment-updated'
+    readonly workspaceId: string
+    readonly environment: WorkspaceEnvironmentFact
+    readonly notice: string
+  }
 
 /** The notices the ONE notice sink receives. These are operation results, not
  *  registry facts. */
@@ -262,6 +270,7 @@ export const WORKSPACE_ARCHIVED_ALL_EMPTY_NOTICE = 'All sessions in this workspa
 export const WORKSPACE_ACTION_UNAVAILABLE_NOTICE = 'Workspace action unavailable'
 export const WORKSPACE_ACTION_BUSY_NOTICE = 'Workspace action already in progress'
 export const WORKSPACE_ACTION_UNKNOWN_NOTICE = 'Workspace change outcome unknown — do not retry automatically'
+export const WORKSPACE_ENVIRONMENT_UPDATED_NOTICE = 'Workspace folders updated'
 
 /** The narrow dependencies of the action owner (no Browser/TUI coupling). */
 export interface SessionArchiveActionDeps {
@@ -478,6 +487,14 @@ export class SessionArchiveActionOwner {
    *  next-create target must not survive as a legal Host request. */
   get workspaceRemoveAvailable(): boolean {
     return this.workspaceActionsAvailable && this.deps.workspaceNextIntent !== undefined
+  }
+
+  get workspaceEnvironmentAvailable(): boolean {
+    return this.workspaceActionsAvailable && typeof this.deps.mutation?.updateWorkspaceEnvironment === 'function'
+  }
+
+  get workspaceEnvironmentCheckAvailable(): boolean {
+    return typeof this.deps.mutation?.checkWorkspaceEnvironmentResources === 'function'
   }
 
   /** The raw Host position of a registered Folder in the CURRENT accepted
@@ -734,6 +751,56 @@ export class SessionArchiveActionOwner {
     return outcome
   }
 
+  async updateWorkspaceEnvironment(
+    target: WorkspaceFolderTarget,
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+    liveAdmission?: () => boolean,
+  ): Promise<WorkspaceActionOutcome> {
+    const mutation = this.deps.mutation
+    if (mutation?.updateWorkspaceEnvironment === undefined || this.deps.beginClientWrite === undefined) {
+      return { kind: 'unavailable', notice: WORKSPACE_ACTION_UNAVAILABLE_NOTICE }
+    }
+    if (this.folderBusy(target)) return { kind: 'busy', notice: WORKSPACE_ACTION_BUSY_NOTICE }
+    if (this.folderStale(target)) return { kind: 'stale' }
+    const view = this.deps.observation.snapshot()
+    const fact = view.items.find(item => item.workspaceId === target.workspaceId)
+    if (fact?.defaultEnvironmentId !== environmentId || !view.environmentsById.has(environmentId)) {
+      return { kind: 'stale' }
+    }
+    if (resources.length === 0) {
+      return {
+        kind: 'refused',
+        code: 'workspace/environment-resources-invalid',
+        notice: 'Not updated · At least one folder is required',
+      }
+    }
+    return this.dispatchFolder(target, () => mutation.updateWorkspaceEnvironment!(environmentId, resources), result => {
+      switch (result.kind) {
+        case 'environment-updated':
+          return {
+            kind: 'environment-updated',
+            workspaceId: target.workspaceId,
+            environment: result.environment,
+            notice: WORKSPACE_ENVIRONMENT_UPDATED_NOTICE,
+          }
+        default:
+          return this.settleFolderFailure(result, 'Not updated')
+      }
+    }, liveAdmission)
+  }
+
+  async checkWorkspaceEnvironmentResources(
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ): Promise<WorkspaceEnvironmentCheckResult> {
+    const check = this.deps.mutation?.checkWorkspaceEnvironmentResources
+    if (check === undefined) {
+      return { kind: 'unavailable', message: 'Workspace folder check unavailable' }
+    }
+    return await check.call(this.deps.mutation, resources, signal)
+  }
+
   /** The ONE dispatch of a registered-Workspace write. The client-write
    *  count is held from the real business admission until the official
    *  settlement only (never while a renderer waits for the follow). The
@@ -760,7 +827,7 @@ export class SessionArchiveActionOwner {
     switch (result.kind) {
       case 'refused':
         this.deps.diag.warn('workspace mutation refused', { code: result.code, error: result.message })
-        return { kind: 'refused', notice: `${prefix} · ${result.message}` }
+        return { kind: 'refused', notice: `${prefix} · ${result.message}`, code: result.code }
       case 'indeterminate':
         this.deps.diag.warn('workspace mutation outcome unknown', { error: result.message })
         return { kind: 'indeterminate', notice: WORKSPACE_ACTION_UNKNOWN_NOTICE }

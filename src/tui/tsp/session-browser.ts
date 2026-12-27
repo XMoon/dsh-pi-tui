@@ -937,7 +937,8 @@ function folderOutcomeNotice(outcome: WorkspaceActionOutcome, verb: 'Rename' | '
 }
 
 function folderOutcomeIsError(outcome: WorkspaceActionOutcome): boolean {
-  return outcome.kind !== 'renamed' && outcome.kind !== 'removed' && outcome.kind !== 'moved' && outcome.kind !== 'archived-all'
+  return outcome.kind !== 'renamed' && outcome.kind !== 'removed' && outcome.kind !== 'moved'
+    && outcome.kind !== 'archived-all' && outcome.kind !== 'environment-updated'
 }
 
 /** Whether the captured page actually paints a pin/unpin verb. A page whose

@@ -68,12 +68,28 @@ export interface SessionActivityFact {
   readonly attentionSourceState: FactState
 }
 
+/** One directory resource of a Workspace environment. */
+export interface WorkspaceDirectoryResource {
+  readonly kind: 'dir'
+  readonly path: string
+}
+
+/** One resource of a Workspace environment (directories are the only kind). */
+export type WorkspaceEnvironmentResource = WorkspaceDirectoryResource
+
+/** One authoritative Workspace environment projection (main directory first). */
+export interface WorkspaceEnvironmentFact {
+  readonly environmentId: string
+  readonly resources: readonly WorkspaceEnvironmentResource[]
+}
+
 /** One authoritative Workspace projection (Host `workspaceId`/path/title/members). */
 export interface SessionWorkspaceFact {
   readonly workspaceId: string
   readonly path: string
   readonly title: string
   readonly sessionIds: readonly string[]
+  readonly defaultEnvironmentId?: string
 }
 
 /** How one per-open Workspace follow treats a lost physical carrier.
@@ -126,6 +142,7 @@ export type WorkspaceFactsFrame = WorkspaceFactsFrameProvenance & (
   | {
     readonly type: 'baseline' | 'replace'
     readonly items: readonly SessionWorkspaceFact[]
+    readonly environments?: readonly WorkspaceEnvironmentFact[]
     readonly archivedSessionIds: readonly string[]
     readonly pinnedSessionIds: readonly string[]
   }
@@ -134,6 +151,8 @@ export type WorkspaceFactsFrame = WorkspaceFactsFrameProvenance & (
   | { readonly type: 'order'; readonly workspaceIds: readonly string[] }
   | { readonly type: 'archived'; readonly archivedSessionIds: readonly string[] }
   | { readonly type: 'pinned'; readonly pinnedSessionIds: readonly string[] }
+  | { readonly type: 'environment'; readonly environment: WorkspaceEnvironmentFact }
+  | { readonly type: 'environmentRemoved'; readonly environmentId: string }
   | WorkspaceInvalidatedFrame
 )
 

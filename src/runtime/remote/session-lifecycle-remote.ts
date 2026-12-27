@@ -90,12 +90,12 @@ export interface RemoteWorkspaceFollowFrameLike {
   readonly type: string
   readonly value?: {
     readonly items: readonly RemoteWorkspaceViewLike[]
-    readonly environments?: readonly unknown[]
+    readonly environments?: readonly RemoteWorkspaceEnvironmentViewLike[]
     readonly archivedSessionIds?: readonly string[]
     readonly pinnedSessionIds?: readonly string[]
   }
   readonly workspace?: RemoteWorkspaceViewLike
-  readonly environment?: unknown
+  readonly environment?: RemoteWorkspaceEnvironmentViewLike
   readonly environmentId?: string
   readonly workspaceId?: string
   readonly workspaceIds?: readonly string[]
@@ -103,11 +103,18 @@ export interface RemoteWorkspaceFollowFrameLike {
   readonly pinnedSessionIds?: readonly string[]
 }
 
+/** One official Workspace default-environment view (`EnvironmentView`). */
+export interface RemoteWorkspaceEnvironmentViewLike {
+  readonly environmentId: string
+  readonly resources: readonly { readonly kind: string; readonly path: string }[]
+}
+
 /** One official Workspace row (`WorkspaceView`): the stable id, the Host
  *  canonical directory, the user-visible title and the header-validated
  *  Session membership. */
 export interface RemoteWorkspaceViewLike {
   readonly workspaceId: string
+  readonly defaultEnvironmentId?: string
   readonly path: string
   readonly title: string
   readonly sessionIds: readonly string[]
