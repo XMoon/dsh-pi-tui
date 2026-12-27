@@ -1,7 +1,8 @@
 /**
- * Session Hub thin overlay + Work/Side/Team presenters (PR4 visual and
- * interaction contracts: responsive ladder, header degradation, 2-line rows,
- * Finished folding, wide preview, pointer parity, modal locks and Side actions).
+ * Session Hub thin overlay + Work/Side/Team presenters (visual and
+ * interaction contracts: responsive ladder, header degradation, single-line
+ * Work rows with 2-line Side/Team rows, Finished folding, wide preview,
+ * pointer parity, modal locks and Side actions).
  */
 
 import assert from 'node:assert/strict'
@@ -396,7 +397,7 @@ test('extreme narrow header keeps an active Side or Team tab styled and addressa
   }
 })
 
-test('unified 2-line Work rows render shared status words and never use forbidden glyphs', () => {
+test('single-line Work rows render shared status words and never use forbidden glyphs', () => {
   const items: TaskPanelItem[] = [
     job({ value: 'job:run', label: 'live job', status: 'running' }),
     job({ value: 'job:done', label: 'done job', status: 'completed', active: false, canStop: false }),
@@ -409,12 +410,16 @@ test('unified 2-line Work rows render shared status words and never use forbidde
   overlay.setLayout(84, 24, 100)
   let view = overlay.render(84).map(strip).join('\n')
   assert.ok(view.includes('‣ Running') && view.includes('‣ Waiting'), `active rows use shared marker:\n${view}`)
-  assert.ok(view.includes('live job') && view.includes('job · bash · 2s'), `subrow carries kind/elapsed:\n${view}`)
+  const liveLine = view.split('\n').find(line => line.includes('live job'))!
+  assert.ok(liveLine.includes('bash · 2s') && liveLine.includes('‣ Running'),
+    `the job row carries kind/elapsed/status inline:\n${view}`)
   assert.ok(view.includes('Finished (4)'), `terminal rows fold into Finished:\n${view}`)
   // Expand Finished to inspect Done/Cancelled/Failed rows.
   overlay.handleInput('h')
   view = overlay.render(84).map(strip).join('\n')
-  assert.ok(view.includes('cold reviewer') && view.includes('subagent · continuable'), `subagent mode is on the subrow:\n${view}`)
+  const reviewerLine = view.split('\n').find(line => line.includes('cold reviewer'))!
+  assert.ok(reviewerLine.includes('continuable') && reviewerLine.includes('‣ Inactive') && !reviewerLine.includes('subagent · '),
+    `the subagent row carries mode/status inline without a redundant prefix:\n${view}`)
   for (const word of ['‣ Done', '‣ Cancelled', '‣ Failed', '‣ Inactive']) {
     assert.ok(view.includes(word), `expanded finished rows show ${word}:\n${view}`)
   }
@@ -1221,4 +1226,397 @@ test('four screen sizes × four tabs fit the grant, switch by mouse and keep the
     }
     assert.ok(screenRows > 0)
   }
+})
+
+test('Finished header sits above finished rows, between active and finished rows, and toggles by mouse', () => {
+  const pure = makeOverlay({
+    work: {
+      items: [job({ value: 'job:old', label: 'old job', status: 'completed', active: false, canStop: false })],
+      enableSearch: false,
+    },
+  })
+  pure.overlay.setLayout(84, 24, 100)
+  let lines = pure.overlay.render(84).map(strip)
+  assert.ok(lines.some(line => line.includes('Finished (1)') && line.includes('h to show')))
+  pure.overlay.handleInput('h')
+  lines = pure.overlay.render(84).map(strip)
+  const pureHistory = lines.findIndex(line => line.includes('Finished (1)') && line.includes('h to hide'))
+  const pureItem = lines.findIndex(line => line.includes('old job'))
+  assert.ok(pureHistory >= 0 && pureItem > pureHistory,
+    `a pure finished section paints its header above its rows:\n${lines.join('\n')}`)
+  const hideX = lines[pureHistory]!.indexOf('h to hide') + 1
+  assert.equal(pure.overlay.handleMouse(hubMouse('press', hideX, pureHistory, 84, 24))?.handled, true)
+  assert.equal(pure.overlay.handleMouse(hubMouse('click', hideX, pureHistory, 84, 24))?.handled, true)
+  const collapsed = pure.overlay.render(84).map(strip)
+  assert.ok(collapsed.some(line => line.includes('Finished (1)') && line.includes('h to show')))
+  assert.ok(!collapsed.join('\n').includes('old job'), 'clicking h to hide folds the finished row again')
+
+  const mixed = makeOverlay({
+    work: {
+      items: [
+        job({ value: 'job:live', label: 'live job', status: 'running' }),
+        job({ value: 'job:old', label: 'old job', status: 'completed', active: false, canStop: false }),
+      ],
+      enableSearch: false,
+    },
+  })
+  mixed.overlay.setLayout(84, 24, 100)
+  mixed.overlay.handleInput('h')
+  const mixedLines = mixed.overlay.render(84).map(strip)
+  const liveRow = mixedLines.findIndex(line => line.includes('live job'))
+  const mixedHistory = mixedLines.findIndex(line => line.includes('Finished (1)') && line.includes('h to hide'))
+  const oldRow = mixedLines.findIndex(line => line.includes('old job'))
+  assert.ok(liveRow >= 0 && mixedHistory > liveRow && oldRow > mixedHistory,
+    `the Finished header sits between active and finished rows:\n${mixedLines.join('\n')}`)
+})
+
+test('Finished header stays pinned when the Work viewport scrolls into finished rows', () => {
+  const items = [
+    job({ value: 'job:live', label: 'live job', status: 'running' }),
+    ...Array.from({ length: 5 }, (_, index) => job({
+      value: `job:done-${index}`,
+      label: `old job ${index}`,
+      status: 'completed',
+      active: false,
+      canStop: false,
+    })),
+  ]
+  const { overlay } = makeOverlay({ work: { items, enableSearch: false } })
+  overlay.setLayout(84, 8, 100)
+  overlay.handleInput('h')
+  overlay.render(84)
+  for (let step = 0; step < 4; step += 1) {
+    overlay.handleInput('\x1b[B')
+    overlay.render(84)
+  }
+  const lines = overlay.render(84).map(strip)
+  const content = lines.slice(2, lines.length - 2)
+  assert.ok(content[0]?.includes('Finished (5)') && content[0]?.includes('h to hide'),
+    `the scrolled Finished header pins to the viewport top:\n${lines.join('\n')}`)
+  assert.ok(content.some(line => line.includes('old job 3')),
+    `the selected finished row stays painted under the pinned header:\n${lines.join('\n')}`)
+  const hideX = lines[2]!.indexOf('h to hide') + 1
+  assert.equal(overlay.handleMouse(hubMouse('press', hideX, 2, 84, 8))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', hideX, 2, 84, 8))?.handled, true)
+  const collapsed = overlay.render(84).map(strip).join('\n')
+  assert.ok(collapsed.includes('h to show') && !collapsed.includes('old job 3'),
+    `clicking the pinned header collapses Finished:\n${collapsed}`)
+})
+
+test('Subagent wide preview keeps 44-column headers and facts unclipped with Role 5 key/value ink', () => {
+  const inspect = (item: TaskPanelItem): { readonly raw: string[]; readonly plain: string[]; readonly right: string[] } => {
+    const { overlay } = makeOverlay({ work: { items: [item], enableSearch: false } })
+    overlay.setLayout(100, 26, 120)
+    overlay.handleInput('h')
+    const raw = overlay.render(100)
+    const plain = raw.map(strip)
+    return { raw, plain, right: plain.slice(2, plain.length - 2).map(line => line.slice(56)) }
+  }
+
+  const direct = inspect(subagent({
+    value: 'agent:session-abcdef12-3456',
+    label: 'direct reviewer',
+    status: 'inactive',
+    active: false,
+    canStop: false,
+    depth: 1,
+    parentId: 'agent:session-parent9999',
+    suffix: 'continuable',
+    mode: 'continuable',
+    access: 'continuable · interactive',
+  }))
+  const directRight = direct.right.join('\n')
+  assert.ok(directRight.includes('Preview · direct reviewer'))
+  assert.ok(directRight.includes('‣ Inactive · continuable · direct child'), `direct header:\n${directRight}`)
+  assert.ok(directRight.includes('Access: interactive'), `authority keeps only the real access phrase:\n${directRight}`)
+  assert.ok(directRight.includes('Session: abcdef12'), `local child shows its short session id:\n${directRight}`)
+  assert.ok(!directRight.includes('Parent:'), 'a direct child with no parent label omits a bare Parent row')
+  assert.ok(!directRight.includes('agent:'), 'raw durable agent ids never leak into preview')
+  assert.ok(!directRight.includes('…'), `44-column preview content is not truncated:\n${directRight}`)
+  const directRaw = direct.raw.join('\n')
+  assert.ok(directRaw.includes(`${color.textDim('Access: ')}${color.text('interactive')}`),
+    'Access key uses Role 5 textDim while its value uses Role 3 text')
+  assert.ok(directRaw.includes(`${color.textDim('Session: ')}${color.text('abcdef12')}`),
+    'Session key uses Role 5 textDim while its value uses Role 3 text')
+  assert.ok(directRaw.includes(`${color.textDim('‣ Inactive')}${color.textMuted(' · ')}${color.textDim('continuable · direct child')}`),
+    'status summary uses the semantic status ink, muted separator and dim extras')
+
+  const nested = inspect(subagent({
+    value: 'agent:session-cd34ef56-7890',
+    label: 'nested reviewer',
+    status: 'inactive',
+    active: false,
+    canStop: false,
+    depth: 2,
+    parentId: 'agent:session-12345678-9abc',
+    suffix: 'one-shot',
+    mode: 'one-shot',
+    access: 'one-shot · nested · read-only from this parent',
+  }))
+  const nestedRight = nested.right.join('\n')
+  assert.ok(nestedRight.includes('‣ Inactive · one-shot · nested (depth 2)'), `nested header:\n${nestedRight}`)
+  assert.ok(nestedRight.includes('Access: read-only from this parent'), `nested authority:\n${nestedRight}`)
+  assert.ok(nestedRight.includes('Parent: 12345678'), `nested parent uses the short id:\n${nestedRight}`)
+  assert.ok(nestedRight.includes('Session: cd34ef56'), `nested child short session id:\n${nestedRight}`)
+  assert.ok(!nestedRight.includes('agent:') && !nestedRight.includes('…'), `nested preview is complete:\n${nestedRight}`)
+  assert.ok(nested.raw.join('\n').includes(`${color.textDim('Parent: ')}${color.text('12345678')}`),
+    'Parent key uses Role 5 textDim while its value uses Role 3 text')
+
+  const labeled = inspect(subagent({
+    value: 'agent:session-11223344-5566',
+    label: 'labeled nested',
+    status: 'inactive',
+    active: false,
+    canStop: false,
+    depth: 2,
+    parentId: 'agent:session-12345678-9abc',
+    parentLabel: 'Direct parent',
+    suffix: 'continuable',
+    mode: 'continuable',
+    access: 'continuable · nested · read-only from this parent',
+  }))
+  assert.ok(labeled.right.join('\n').includes('Parent: Direct parent'), 'a known parent label wins over its short id')
+
+  const externalProduction = inspect(subagent({
+    value: 'agent:session-ext12345-6789',
+    label: 'external worker',
+    status: 'External',
+    active: false,
+    canStop: false,
+    depth: 1,
+    suffix: 'external',
+    mode: 'external',
+  }))
+  const externalProductionRight = externalProduction.right.join('\n')
+  assert.ok(externalProductionRight.includes('‣ External · direct child'), `production external header:\n${externalProductionRight}`)
+  assert.ok(externalProductionRight.includes('Access: no local session'))
+  assert.ok(externalProductionRight.includes('ID: ext12345'))
+  assert.ok(!externalProductionRight.includes('Session:'), 'external leaves never fabricate a local Session row')
+  assert.ok(!externalProductionRight.includes('External · external'), 'external status never duplicates its mode')
+
+  const externalFixture = inspect(subagent({
+    value: 'agent:session-fix12345-6789',
+    label: 'fixture external',
+    status: 'inactive',
+    active: false,
+    canStop: false,
+    depth: 1,
+    suffix: 'external',
+    mode: 'external',
+    type: 'external',
+  }))
+  const externalFixtureRight = externalFixture.right.join('\n')
+  assert.ok(externalFixtureRight.includes('‣ Inactive · external · direct child'),
+    `inactive fixture external keeps external on the header:\n${externalFixtureRight}`)
+  assert.ok(externalFixtureRight.includes('Access: no local session'))
+  assert.ok(externalFixtureRight.includes('ID: fix12345'))
+  assert.ok(!externalFixtureRight.includes('Session:'), 'inactive external fixture also omits Session')
+  const externalFixtureLeft = externalFixture.plain.find(line => line.slice(0, 54).includes('fixture external'))!
+  assert.ok(externalFixtureLeft.includes('external') && externalFixtureLeft.includes('‣ Inactive')
+    && !externalFixtureLeft.includes('subagent · '),
+  `left row keeps external and status consistent with preview:\n${externalFixtureLeft}`)
+})
+
+test('Job preview suppresses an orphan Latest heading when only one line remains', () => {
+  const previewState = {
+    jobId: '1',
+    kind: 'bash',
+    label: 'build',
+    status: 'running',
+    observed: {
+      jobId: 'job:1',
+      kind: 'bash',
+      label: 'build',
+      status: 'running',
+      text: 'line one\nline two',
+      gapBefore: false,
+      settled: false,
+    },
+  }
+  const tight = makeOverlay({
+    work: { items: [job({ value: 'job:1', label: 'build', startedAt: undefined })], enableSearch: false },
+  })
+  tight.overlay.setJobPreview(previewState)
+  tight.overlay.setLayout(100, 8, 120)
+  const tightPlain = tight.overlay.render(100).map(strip)
+  const tightRight = tightPlain.slice(2, tightPlain.length - 2).map(line => line.slice(56)).join('\n')
+  assert.ok(tightRight.includes('Kind: bash'), `the job facts still paint:\n${tightRight}`)
+  assert.ok(!tightRight.includes('Latest'), `a one-line remainder never paints an orphan Latest heading:\n${tightRight}`)
+  assert.ok(!tightRight.includes('line two'), `no log tail fits in the one remaining row:\n${tightRight}`)
+
+  const roomy = makeOverlay({
+    work: { items: [job({ value: 'job:1', label: 'build', startedAt: undefined })], enableSearch: false },
+  })
+  roomy.overlay.setJobPreview(previewState)
+  roomy.overlay.setLayout(100, 9, 120)
+  const roomyRaw = roomy.overlay.render(100)
+  const roomyPlain = roomyRaw.map(strip)
+  const roomyRight = roomyPlain.slice(2, roomyPlain.length - 2).map(line => line.slice(56)).join('\n')
+  assert.ok(roomyRight.includes('Latest') && roomyRight.includes('line two'),
+    `two remaining rows paint the heading and the sanitized tail:\n${roomyRight}`)
+  assert.ok(!roomyRight.includes('line one'), `only the last tail line fits:\n${roomyRight}`)
+  assert.ok(roomyRaw.join('\n').includes(color.textDim('Latest')),
+    'Latest uses the Role 5 dim heading ink without a colon')
+  assert.ok(!roomyRaw.join('\n').includes(color.textDim('Latest:')),
+    'Latest carries no redundant colon')
+})
+
+test('Work rows degrade elapsed then inline metadata while preserving labels and status at narrow widths', () => {
+  const done = job({
+    value: 'job:done',
+    label: 'build',
+    status: 'completed',
+    active: false,
+    canStop: false,
+    startedAt: 1_000,
+    finishedAt: 6_000,
+  })
+  const full = makeOverlay({ work: { items: [done], enableSearch: false } })
+  full.overlay.setLayout(30, 24, 40)
+  full.overlay.handleInput('h')
+  const fullLine = full.overlay.render(30).map(strip).find(line => line.includes('build'))!
+  assert.ok(fullLine.includes('bash · 5s') && fullLine.includes('‣ Done'),
+    `the full-width row keeps kind, elapsed and status:\n${fullLine}`)
+
+  const medium = makeOverlay({ work: { items: [done], enableSearch: false } })
+  medium.overlay.setLayout(22, 24, 30)
+  medium.overlay.handleInput('h')
+  const mediumLine = medium.overlay.render(22).map(strip).find(line => line.includes('build'))!
+  assert.ok(mediumLine.includes('bash') && mediumLine.includes('‣ Done') && !mediumLine.includes('5s'),
+    `the medium row drops elapsed before inline metadata:\n${mediumLine}`)
+
+  const narrowItem = subagent({
+    value: 'agent:long',
+    label: 'Phase1 完整代码评审',
+    status: 'inactive',
+    active: false,
+    canStop: false,
+    depth: 1,
+    suffix: 'continuable',
+    mode: 'continuable',
+  })
+  const narrow = makeOverlay({ work: { items: [narrowItem], enableSearch: false } })
+  narrow.overlay.setLayout(40, 24, 44)
+  narrow.overlay.handleInput('h')
+  const narrowLines = narrow.overlay.render(40).map(strip)
+  const narrowLine = narrowLines.find(line => line.includes('Phase1'))!
+  assert.ok(narrowLine.includes('Phase1 完整代码评审') && narrowLine.includes('‣ Inactive')
+    && !narrowLine.includes('continuable'),
+  `the 44-column row drops inline metadata while keeping the label and status:\n${narrowLine}`)
+  assert.ok(narrowLines.every(line => visibleWidth(line) <= 40), `44-column frame never overflows:\n${narrowLines.join('\n')}`)
+
+  const edgeItem = subagent({
+    value: 'agent:edge',
+    label: 'edge',
+    status: 'running',
+    active: true,
+    canStop: true,
+    depth: 1,
+    treePrefix: '├─ ',
+    suffix: 'continuable',
+    mode: 'continuable',
+  })
+  const edge = makeOverlay({ work: { items: [edgeItem], enableSearch: false } })
+  edge.overlay.setLayout(14, 24, 20)
+  const edgeLines = edge.overlay.render(14).map(strip)
+  const edgeLine = edgeLines.find(line => line.includes('‣ Running'))!
+  assert.equal(edgeLine, '> └─ ‣ Running',
+    `at prefixWidth + statusWidth the complete status survives without a spacer or ellipsis:\n${JSON.stringify(edgeLine)}`)
+  assert.ok(edgeLines.every(line => visibleWidth(line) <= 14))
+})
+
+test('Work frames fit every responsive ladder width without a vertical column bar', () => {
+  const sizes = [
+    [120, 104, 28],
+    [100, 84, 24],
+    [80, 68, 24],
+    [64, 60, 24],
+    [50, 46, 24],
+    [44, 40, 24],
+  ] as const
+  for (const [cols, inner, rows] of sizes) {
+    const { overlay } = makeOverlay({
+      work: {
+        items: [job({ value: 'job:1', label: 'build' }), subagent({ value: 'agent:1', label: 'review' })],
+        enableSearch: false,
+      },
+    })
+    overlay.setLayout(inner, rows, cols)
+    const lines = overlay.render(inner).map(strip)
+    assert.ok(lines.every(line => visibleWidth(line) <= inner), `cols ${cols}: every row fits ${inner}:\n${lines.join('\n')}`)
+    assert.ok(!lines.join('\n').includes('│'), `cols ${cols}: D2 keeps a pure 2-cell gutter and no vertical bar:\n${lines.join('\n')}`)
+  }
+})
+
+test('maxRows below 5 keeps Work content pointer-inert while Header and Action Bar stay clickable and exposure fires', () => {
+  const exposed: string[] = []
+  const { overlay, cancels } = makeOverlay({
+    terminalsAvailable: true,
+    terminals: terminalsState([terminalInfo()]),
+    work: {
+      items: [job({ value: 'job:1', label: 'selected job', status: 'running', attention: true })],
+      enableSearch: false,
+      onViewportExpose: ids => exposed.push(...ids),
+    },
+  })
+  overlay.setLayout(60, 4, 64)
+  const lines = overlay.render(60).map(strip)
+  assert.ok(lines.length <= 4)
+  const contentRow = lines.findIndex(line => line.includes('selected job'))
+  assert.ok(contentRow >= 0, `the minimal row paints the selected item:\n${lines.join('\n')}`)
+  assert.equal(overlay.handleMouse(hubMouse('press', 2, contentRow, 60, lines.length)), undefined,
+    'the minimal content row is pointer-inert')
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 2, contentRow, 60, lines.length, -1)), undefined,
+    'wheel on the minimal content row is inert')
+  assert.deepEqual(exposed, ['job:1'], 'the minimal painted selected row still fires exposure')
+  overlay.render(60)
+  assert.deepEqual(exposed, ['job:1'], 'repainting the minimal row does not re-expose it')
+  const actionRow = lines.findIndex(line => line.includes('Esc close'))
+  assert.ok(actionRow >= 0)
+  const escX = lines[actionRow]!.indexOf('Esc close') + 1
+  assert.equal(overlay.handleMouse(hubMouse('press', escX, actionRow, 60, lines.length))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', escX, actionRow, 60, lines.length))?.handled, true)
+  assert.equal(cancels.length, 1, 'the minimal Action Bar stays clickable')
+  const header = overlay.render(60).map(strip)[0]!
+  assert.ok(header.includes('Terminals'), `the minimal header still paints switchable tabs:\n${header}`)
+  const termX = header.indexOf('Terminals') + 1
+  assert.equal(overlay.handleMouse(hubMouse('press', termX, 0, 60, 4))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', termX, 0, 60, 4))?.handled, true)
+  assert.equal(overlay.getActiveTab(), 'terminals', 'the minimal Header stays clickable')
+})
+
+test('hostile labels stay single-line and control-free in Work rows, wide preview and Stop confirmation', () => {
+  const hostile = 'evil\x1b]52;c;UFdORUQ=\x07echo ok\x1b[2J\r\nnext line'
+  const { overlay } = makeOverlay({
+    work: {
+      items: [job({ value: 'job:evil', label: hostile, detail: hostile })],
+      enableSearch: false,
+    },
+  })
+  overlay.setLayout(100, 26, 120)
+  const raw = overlay.render(100)
+  const plain = raw.map(strip)
+  assert.ok(raw.every(line => !line.includes('\r') && !line.includes('\n')),
+    'each rendered row remains exactly one physical line')
+  const rawJoined = raw.join('\n')
+  assert.ok(!rawJoined.includes(']52;c;') && !rawJoined.includes('UFdORUQ=') && !rawJoined.includes('\x1b[2J'),
+    'no hostile OSC/CSI bytes reach the frame')
+  const plainJoined = plain.join('\n')
+  assert.ok(plainJoined.includes('evil') && plainJoined.includes('echo ok') && plainJoined.includes('next line'),
+    `the sanitized label stays readable:\n${plainJoined}`)
+  assert.ok(plain.every(line => visibleWidth(line) <= 100), `hostile text never overflows the frame:\n${plainJoined}`)
+  const right = plain.map(line => line.slice(56)).join('\n')
+  assert.ok(right.includes('Preview · evil'), `wide preview paints the sanitized label:\n${right}`)
+  assert.ok(right.includes('Detail: evil'), `wide preview sanitizes the detail:\n${right}`)
+  overlay.handleInput('s')
+  const confirmingRaw = overlay.render(100)
+  const confirmingPlain = confirmingRaw.map(strip)
+  const confirmingRawJoined = confirmingRaw.join('\n')
+  assert.ok(!confirmingRawJoined.includes(']52;c;') && !confirmingRawJoined.includes('UFdORUQ=')
+    && !confirmingRawJoined.includes('\x1b[2J'),
+  'Stop confirmation adds no hostile control bytes')
+  assert.ok(confirmingRaw.every(line => !line.includes('\r') && !line.includes('\n')),
+    'Stop confirmation rows remain single physical lines')
+  assert.ok(confirmingPlain.join('\n').includes('Stop evil') && confirmingPlain.join('\n').includes('y confirm stop'),
+    `Stop confirmation names the sanitized label:\n${confirmingPlain.join('\n')}`)
 })
