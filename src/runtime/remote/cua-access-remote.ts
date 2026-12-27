@@ -36,7 +36,6 @@ export interface RemoteCuaAccessNamespace {
   ptcConfiguration(): Promise<RemoteResultLike<CuaPtcConfiguration>>
   requestPermission(permission: CuaPermission, locale: string): Promise<RemoteResultLike<CuaSystemStatus>>
   openSettings(permission: CuaPermission, locale: string): Promise<RemoteResultLike<void>>
-  enablePersistentPtc(): Promise<RemoteResultLike<void>>
   revoke(id: CuaApplicationId): Promise<RemoteResultLike<void>>
   retryApproval(id: CuaApplicationId): Promise<RemoteResultLike<void>>
 }
@@ -87,10 +86,6 @@ export class RemoteCuaAccessPort implements CuaAccessPort {
 
   async openSettings(permission: CuaPermission, locale: string): Promise<void> {
     await this.fenced('open settings', namespace => namespace.openSettings(permission, locale))
-  }
-
-  async enablePersistentPtc(): Promise<void> {
-    await this.fenced('enable persistent PTC', namespace => namespace.enablePersistentPtc())
   }
 
   async revoke(id: CuaApplicationId): Promise<void> {

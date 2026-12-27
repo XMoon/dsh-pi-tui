@@ -28,7 +28,7 @@ const APPLICATIONS: CuaApplicationState = {
   blockedApps: [{ id: 'app-2', name: 'Example' }],
   persistentAvailable: true,
 }
-const PTC: CuaPtcConfiguration = { persistent: false, writable: true }
+const PTC: CuaPtcConfiguration = { persistent: false }
 
 
 test('Remote CUA access unwraps the official generated result and fences a superseded generation', async () => {
@@ -42,7 +42,6 @@ test('Remote CUA access unwraps the official generated result and fences a super
     ptcConfiguration: async () => ({ ok: true, value: PTC }),
     requestPermission: async (permission, locale) => { calls.push(`requestPermission:${permission}:${locale}`); return { ok: true, value: STATUS } },
     openSettings: async (permission, locale) => { calls.push(`openSettings:${permission}:${locale}`); return { ok: true, value: undefined } },
-    enablePersistentPtc: async () => ({ ok: true, value: undefined }),
     revoke: async (id) => { calls.push(`revoke:${id}`); return { ok: true, value: undefined } },
     retryApproval: async (id) => { calls.push(`retryApproval:${id}`); return { ok: true, value: undefined } },
   }
@@ -53,7 +52,6 @@ test('Remote CUA access unwraps the official generated result and fences a super
   assert.deepEqual(await port.readPtcConfiguration(), PTC)
   assert.deepEqual(await port.requestPermission('accessibility', 'zh'), STATUS)
   await port.openSettings('screenRecording', 'zh')
-  await port.enablePersistentPtc()
   await port.revoke('app-1')
   await port.retryApproval('app-2')
   assert.deepEqual(calls, [

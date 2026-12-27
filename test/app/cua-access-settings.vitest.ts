@@ -39,7 +39,7 @@ const APPLICATIONS: CuaApplicationState = {
   blockedApps: [{ id: 'app-2', name: 'Example' }],
   persistentAvailable: true,
 }
-const PTC: CuaPtcConfiguration = { persistent: false, writable: true }
+const PTC: CuaPtcConfiguration = { persistent: false }
 
 function capture(
   snapshot: CuaAccessSettingsSnapshot,
@@ -59,7 +59,6 @@ function cuaPort(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
     readPtcConfiguration: async () => { calls.push('ptc'); return PTC },
     requestPermission: async (permission, locale) => { calls.push(`request:${permission}:${locale}`); return STATUS },
     openSettings: async (permission, locale) => { calls.push(`open:${permission}:${locale}`) },
-    enablePersistentPtc: async () => { calls.push('persist') },
     revoke: async (id) => { calls.push(`revoke:${id}`) },
     retryApproval: async (id) => { calls.push(`retry:${id}`) },
     ...overrides,
@@ -563,7 +562,7 @@ test('a same-basis unobservable failure keeps its receipt and only an adequate e
   await page.dispose()
 })
 
-test('Windows refuses macOS permission operations but retains official application and PTC controls', async () => {
+test('Windows refuses macOS permission operations but retains official application controls and guarded PTC default', async () => {
   const actions: string[] = []
   const winPort: CuaAccessPort = {
     ...cuaPort().port,
@@ -576,7 +575,6 @@ test('Windows refuses macOS permission operations but retains official applicati
     }),
     requestPermission: async () => { actions.push('request'); return STATUS },
     openSettings: async () => { actions.push('open') },
-    enablePersistentPtc: async () => { actions.push('persist') },
     revoke: async (id) => { actions.push(`revoke:${id}`) },
     retryApproval: async (id) => { actions.push(`retry:${id}`) },
   }
@@ -590,11 +588,10 @@ test('Windows refuses macOS permission operations but retains official applicati
   assert.equal(win.getSnapshot().action?.state, 'failed')
   await win.openSettings(capture(win.getSnapshot(), 'open', { permission: 'accessibility' }))
   assert.equal(win.getSnapshot().action?.state, 'failed')
-  await win.enablePersistentPtc(capture(win.getSnapshot(), 'persistent-ptc'))
   await win.revoke(capture(win.getSnapshot(), 'revoke', { applicationId: 'app-1', applicationGroup: 'allowed' }))
   await win.retryApproval(capture(win.getSnapshot(), 'retry', { applicationId: 'app-2', applicationGroup: 'refused' }))
   await win.setPtcDefault(capture(win.getSnapshot(), 'preset'))
-  assert.deepEqual(actions, ['persist', 'revoke:app-1', 'retry:app-2'])
+  assert.deepEqual(actions, ['revoke:app-1', 'retry:app-2'])
   assert.deepEqual(preset.calls, ['guarded:ptc:4'])
   await win.dispose()
   // The independent application policy stays usable when only the system read fails.

@@ -38,7 +38,7 @@ const APPLICATIONS: CuaApplicationState = {
   blockedApps: [{ id: 'app-2', name: 'Example' }],
   persistentAvailable: true,
 }
-const PTC: CuaPtcConfiguration = { persistent: false, writable: true }
+const PTC: CuaPtcConfiguration = { persistent: false }
 
 function fakeCua(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort; calls: string[] } {
   const calls: string[] = []
@@ -52,7 +52,6 @@ function fakeCua(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
       readPtcConfiguration: async () => { calls.push('read:ptc'); return PTC },
       requestPermission: async (permission, locale) => { calls.push(`request:${permission}:${locale}`); return STATUS },
       openSettings: async (permission, locale) => { calls.push(`open:${permission}:${locale}`) },
-      enablePersistentPtc: async () => { calls.push('persist') },
       revoke: async (id) => { calls.push(`revoke:${id}`) },
       retryApproval: async (id) => { calls.push(`retry:${id}`) },
       ...overrides,
@@ -218,6 +217,7 @@ test('the Overview paints Availability, both permissions and their exact actions
   assert.match(text, /Open settings/u)
   assert.match(text, /New Sessions: default/u)
   assert.match(text, /PTC execution: Non-persistent/u)
+  assert.doesNotMatch(text, /Persistent PTC mode…/u, 'the withdrawn persistent action is not painted')
   assert.match(text, /Applications: 1 always allowed · 1 refused/u)
   assert.match(text, /Manage applications/u)
   const frame = mounted.render(52)
@@ -307,7 +307,7 @@ test('the 44x8 scrollport keeps the real responsible application reachable in fu
   assert.match(whole, /New Sessions: default/u)
   assert.match(whole, /Set PTC default/u)
   assert.match(whole, /PTC execution: Non-persistent/u)
-  assert.match(whole, /Persistent PTC mode…/u)
+  assert.doesNotMatch(whole, /Persistent PTC mode…/u)
   assert.match(whole, /Manage applications/u)
   mounted.page.dispose()
 })
@@ -453,8 +453,20 @@ test('both allowed permissions keep both groups and their explicit actions in on
   assert.equal((text.match(/Request again/gu) ?? []).length, 2, 'each allowed group keeps its explicit request-again action')
   assert.equal((text.match(/Open settings/gu) ?? []).length, 2, 'each group keeps its explicit Open settings action')
   assert.match(text, /New Sessions: default/u)
-  assert.match(text, /Persistent PTC mode…/u)
+  assert.doesNotMatch(text, /Persistent PTC mode…/u)
   mounted.page.dispose()
+})
+
+test('PTC execution is a read-only fact for both persistent observations', async () => {
+  for (const persistent of [false, true]) {
+    const mounted = mount({ cua: { readPtcConfiguration: async () => ({ persistent }) } })
+    await settle(mounted, 'Computer Use: Enabled')
+    const text = mounted.view(120)
+    assert.match(text, new RegExp(`PTC execution: ${persistent ? 'Persistent' : 'Non-persistent'}`))
+    assert.doesNotMatch(text, /Persistent PTC mode…/u)
+    assert.doesNotMatch(text, /read-only/u)
+    mounted.page.dispose()
+  }
 })
 
 test('a workbench notice row never keeps the hidden action it overwrote', async () => {

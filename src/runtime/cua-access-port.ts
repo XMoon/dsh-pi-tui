@@ -84,10 +84,9 @@ export interface CuaApplicationState {
   readonly persistentAvailable: boolean
 }
 
-/** The official PTC execution state, editable only when `writable`. */
+/** The official PTC execution state. */
 export interface CuaPtcConfiguration {
   readonly persistent: boolean
-  readonly writable: boolean
 }
 
 /**
@@ -136,8 +135,6 @@ export interface CuaAccessPort {
   requestPermission(permission: CuaPermission, locale: string): Promise<CuaSystemStatus>
   /** Open the macOS privacy pane selected by the user. */
   openSettings(permission: CuaPermission, locale: string): Promise<void>
-  /** Persist in-memory PTC execution through the official profile editor. */
-  enablePersistentPtc(): Promise<void>
   /** Remove the exact saved/session application access and join affected work. */
   revoke(id: CuaApplicationId): Promise<void>
   /** Clear one application's refusals across Sessions; it grants nothing. */
