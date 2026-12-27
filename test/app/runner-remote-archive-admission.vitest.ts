@@ -187,18 +187,6 @@ test('archiving the live Session clears its skill/Host catalog locally and a new
     description: 'Old live Host command',
     handler: () => ({ kind: 'success', text: 'old command' }),
   }, oldAgent)
-  const piTuiSkills = host.ctx.reflect.get('piTuiSkills') as {
-    standing?: (...args: never[]) => Promise<unknown>
-  } | undefined
-  let standingCalls = 0
-  if (piTuiSkills?.standing !== undefined) {
-    const originalStanding = piTuiSkills.standing.bind(piTuiSkills)
-    piTuiSkills.standing = (...args: never[]) => {
-      standingCalls += 1
-      return originalStanding(...args)
-    }
-    life.defer(() => { piTuiSkills.standing = originalStanding })
-  }
   await mountRunner(life, host, sessionId, apps, retirements, {
     launchWorkspace: launchProof(host.anchorDir),
   })
@@ -206,8 +194,6 @@ test('archiving the live Session clears its skill/Host catalog locally and a new
   const names = (): readonly string[] => app.commandCompletionsForTest().map(command => command.name)
   await waitFor('the live catalog installed the old skill and Host command', () =>
     names().includes('archive-old-skill') && names().includes('archive-old-command'), 20_000)
-  const standingBefore = standingCalls
-
   const registry = host.ctx.get('workspaceRegistry') as {
     archiveSession(id: string, options?: { readonly stopActivity?: boolean }): Promise<void>
   }
@@ -217,7 +203,6 @@ test('archiving the live Session clears its skill/Host catalog locally and a new
     && !names().includes('archive-old-skill')
     && !names().includes('archive-old-command'), 20_000)
   assert.ok(names().includes('exit'), 'Client built-ins remain available in the empty state')
-  assert.equal(standingCalls, standingBefore, 'the live→none transition issues no standing Host read')
 
   disposeOldSkill()
   disposeOldCommand()
@@ -242,7 +227,6 @@ test('archiving the live Session clears its skill/Host catalog locally and a new
     names().includes('archive-fresh-skill') && names().includes('archive-fresh-command'), 20_000)
   assert.equal(names().includes('archive-old-skill'), false, 'the old skill never returns')
   assert.equal(names().includes('archive-old-command'), false, 'the old Host command never returns')
-  assert.equal(standingCalls, standingBefore, 'the new live Session refreshes its own live catalog, never standing')
 })
 
 /** A controlled root archive fact: the startup admission reads it directly. */

@@ -90,10 +90,13 @@ export interface RemoteWorkspaceFollowFrameLike {
   readonly type: string
   readonly value?: {
     readonly items: readonly RemoteWorkspaceViewLike[]
+    readonly environments?: readonly unknown[]
     readonly archivedSessionIds?: readonly string[]
     readonly pinnedSessionIds?: readonly string[]
   }
   readonly workspace?: RemoteWorkspaceViewLike
+  readonly environment?: unknown
+  readonly environmentId?: string
   readonly workspaceId?: string
   readonly workspaceIds?: readonly string[]
   readonly archivedSessionIds?: readonly string[]

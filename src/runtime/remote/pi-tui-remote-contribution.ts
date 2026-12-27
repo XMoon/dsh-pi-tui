@@ -33,11 +33,9 @@ import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol'
 import {
   PI_TUI_FILE_REFERENCES_LIST,
-  PI_TUI_FILE_REFERENCES_LIST_WORKSPACE,
 } from './pi-tui-file-reference-contract.ts'
 import {
   PI_TUI_HOST_USER_SHELL_COMPLETE,
-  PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE,
   PI_TUI_HOST_USER_SHELL_RUN,
 } from './pi-tui-host-user-shell-contract.ts'
 import { PI_TUI_TERMINAL_PROGRESS_WATCH } from './pi-tui-terminal-progress-contract.ts'
@@ -55,7 +53,6 @@ import {
   PI_TUI_ACP_ACCESS_SET_ENABLED,
 } from './pi-tui-acp-access-contract.ts'
 import {
-  PI_TUI_SKILLS_STANDING,
   PI_TUI_SKILLS_WATCH_INVALIDATIONS,
 } from './pi-tui-skills-contract.ts'
 import {
@@ -124,10 +121,8 @@ export const PI_TUI_HOST_CONTRIBUTION: TypertContribution = {
   model: { services: [], events: [], objects: [] },
   invocations: [
     PI_TUI_FILE_REFERENCES_LIST,
-    PI_TUI_FILE_REFERENCES_LIST_WORKSPACE,
     PI_TUI_HOST_USER_SHELL_RUN,
     PI_TUI_HOST_USER_SHELL_COMPLETE,
-    PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE,
     PI_TUI_TERMINAL_PROGRESS_WATCH,
     PI_TUI_WEB_ACCESS_GET_STATUS,
     PI_TUI_WEB_ACCESS_SET_ENABLED,
@@ -136,7 +131,6 @@ export const PI_TUI_HOST_CONTRIBUTION: TypertContribution = {
     PI_TUI_REMOTE_ACCESS_GET_LOGIN_URL,
     PI_TUI_ACP_ACCESS_GET_STATUS,
     PI_TUI_ACP_ACCESS_SET_ENABLED,
-    PI_TUI_SKILLS_STANDING,
     PI_TUI_SKILLS_WATCH_INVALIDATIONS,
     PI_TUI_AUTHORIZATION_LIST,
     PI_TUI_AUTHORIZATION_RUN,
@@ -181,10 +175,8 @@ export const PI_TUI_CLIENT_CONTRIBUTION: TypertRemoteContribution = {
   package: PI_TUI_REMOTE_PACKAGE,
   descriptors: [
     PI_TUI_FILE_REFERENCES_LIST,
-    PI_TUI_FILE_REFERENCES_LIST_WORKSPACE,
     PI_TUI_HOST_USER_SHELL_RUN,
     PI_TUI_HOST_USER_SHELL_COMPLETE,
-    PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE,
     PI_TUI_TERMINAL_PROGRESS_WATCH,
     PI_TUI_WEB_ACCESS_GET_STATUS,
     PI_TUI_WEB_ACCESS_SET_ENABLED,
@@ -193,7 +185,6 @@ export const PI_TUI_CLIENT_CONTRIBUTION: TypertRemoteContribution = {
     PI_TUI_REMOTE_ACCESS_GET_LOGIN_URL,
     PI_TUI_ACP_ACCESS_GET_STATUS,
     PI_TUI_ACP_ACCESS_SET_ENABLED,
-    PI_TUI_SKILLS_STANDING,
     PI_TUI_SKILLS_WATCH_INVALIDATIONS,
     PI_TUI_AUTHORIZATION_LIST,
     PI_TUI_AUTHORIZATION_RUN,

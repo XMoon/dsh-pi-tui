@@ -741,7 +741,7 @@ export class ScheduleWorkspaceController {
       timingEdited: false,
       target: draft.target,
       targetEdited: false,
-      advanced: draft.target.kind !== 'session' && (draft.target.cwd !== '' || draft.target.agentPreset !== ''),
+      advanced: draft.target.kind !== 'session' && (draft.target.workspaceId !== undefined || draft.target.cwd !== '' || draft.target.agentPreset !== ''),
       focused: 0,
     }
     this.notice = undefined
@@ -849,7 +849,7 @@ export class ScheduleWorkspaceController {
       target,
       targetMemory,
       targetEdited: true,
-      advanced: target.kind !== 'session' && (target.cwd !== '' || target.agentPreset !== ''),
+      advanced: target.kind !== 'session' && (target.workspaceId !== undefined || target.cwd !== '' || target.agentPreset !== ''),
     }
     this.publish()
   }
@@ -1150,7 +1150,7 @@ export class ScheduleWorkspaceController {
         targetMemory: undefined,
         timingEdited: false,
         targetEdited: false,
-        advanced: latest.target.kind !== 'session' && (latest.target.cwd !== '' || latest.target.agentPreset !== ''),
+        advanced: latest.target.kind !== 'session' && (latest.target.workspaceId !== undefined || latest.target.cwd !== '' || latest.target.agentPreset !== ''),
         expectedUpdatedAt: result.updatedAt ?? null,
       }
       const currentEditor = this.editor
@@ -1224,7 +1224,7 @@ export class ScheduleWorkspaceController {
         targetMemory: undefined,
         timingEdited: localChanged.timing,
         targetEdited: localChanged.target,
-        advanced: target.kind !== 'session' && (target.cwd !== '' || target.agentPreset !== ''),
+        advanced: target.kind !== 'session' && (target.workspaceId !== undefined || target.cwd !== '' || target.agentPreset !== ''),
         expectedUpdatedAt: result.updatedAt ?? null,
       }
       const currentEditor = this.editor

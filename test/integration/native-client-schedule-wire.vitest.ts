@@ -8,6 +8,8 @@
  * mappers/operations. ABSENT: OS processes, a physical terminal, cron timers.
  */
 import assert from 'node:assert/strict'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { test, vi } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import ScheduleService from '@deepseek-ai/dsh-schedule'
@@ -451,4 +453,84 @@ test('the real Host Schedule wire keeps missing ids and an archived target as Ho
   assert.equal(archivedRun.kind, 'rejected', JSON.stringify(archivedRun))
   if (archivedRun.kind !== 'rejected') throw new Error('unreachable')
   assert.equal(archivedRun.code, 'schedule/target-archived')
+})
+
+
+test('the real Host Schedule wire preserves explicit Workspace membership and refuses both addresses', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const presetId = 'native-client-schedule-wire-workspace-target'
+  const wire = await mountScheduleWire(life, presetId)
+  const { host, deps } = wire
+  const workspacePath = join(host.workRoot, 'schedule-workspace-target')
+  mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
+  const registry = host.ctx.get('workspaceRegistry') as unknown as {
+    create(path: string): Promise<{ readonly id: unknown; readonly defaultEnvironmentId: unknown }>
+  }
+  const workspace = await registry.create(workspacePath)
+  const workspaceId = String(workspace.id)
+
+  const created = await createRootSchedule(deps, {
+    title: 'Native schedule workspace target',
+    prompt: 'workspace target prompt',
+    timing: { kind: 'after', after_seconds: 3600 },
+    target: { kind: 'new_once', create: { workspaceId, agentPreset: presetId } },
+  })
+  assert.equal(created.kind, 'committed', JSON.stringify(created))
+  if (created.kind !== 'committed') throw new Error('unreachable')
+  assert.equal(created.value.target.kind, 'new_once')
+  if (created.value.target.kind !== 'new_once') throw new Error('unreachable')
+  assert.equal(created.value.target.create.workspaceId, workspaceId)
+  assert.equal(created.value.target.create.cwd, undefined)
+  const scheduleId = created.value.id
+  const stored = await readRootSchedule(deps, scheduleId)
+  assert.equal(stored.kind, 'ok')
+  if (stored.kind !== 'ok') throw new Error('unreachable')
+  assert.deepEqual(stored.value, created.value, 'the exact Workspace ID round-trips through the official scheduler')
+
+  const both = await createRootSchedule(deps, {
+    title: 'Native schedule both addresses',
+    prompt: 'must not be stored',
+    timing: { kind: 'after', after_seconds: 3600 },
+    target: { kind: 'new_once', create: { workspaceId, cwd: workspacePath } },
+  })
+  assert.equal(both.kind, 'rejected', JSON.stringify(both))
+  assert.match(both.kind === 'rejected' ? both.message : '', /workspaceId or cwd, not both/u)
+
+  const unknown = await createRootSchedule(deps, {
+    title: 'Native schedule unknown workspace',
+    prompt: 'must not be stored',
+    timing: { kind: 'after', after_seconds: 3600 },
+    target: { kind: 'new_once', create: { workspaceId: 'workspace-that-does-not-exist' } },
+  })
+  assert.equal(unknown.kind, 'rejected', JSON.stringify(unknown))
+  assert.match(unknown.kind === 'rejected' ? unknown.message : '', /does not exist/u)
+
+  const ux = await createRootSchedule(deps, {
+    title: 'Native schedule cwd target',
+    prompt: 'cwd target prompt',
+    timing: { kind: 'after', after_seconds: 3600 },
+    target: { kind: 'new_once', create: { cwd: workspacePath } },
+  })
+  assert.equal(ux.kind, 'committed', JSON.stringify(ux))
+  if (ux.kind !== 'committed') throw new Error('unreachable')
+  assert.equal(ux.value.target.kind, 'new_once')
+  if (ux.value.target.kind === 'new_once') {
+    assert.equal(ux.value.target.create.cwd, workspacePath)
+    assert.equal(ux.value.target.create.workspaceId, undefined)
+  }
+
+  const ran = await runRootSchedule(deps, scheduleId)
+  assert.equal(ran.kind, 'accepted', JSON.stringify(ran))
+  if (ran.kind !== 'accepted') throw new Error('unreachable')
+  const sessionId = ran.value.lastDelivery?.targetSessionId
+  assert.ok(sessionId !== undefined, 'manual delivery created the reserved Session')
+  const deadline = Date.now() + 5_000
+  let member = false
+  while (Date.now() < deadline) {
+    const current = registry as unknown as { get(id: unknown): { readonly sessionIds: readonly unknown[] } | undefined }
+    member = current.get(workspace.id)?.sessionIds.some(id => String(id) === sessionId) === true
+    if (member) break
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+  assert.equal(member, true, 'the created Session joins the explicit Workspace membership')
 })

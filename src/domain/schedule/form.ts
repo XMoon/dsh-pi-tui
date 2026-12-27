@@ -62,11 +62,24 @@ export type ScheduleTimingDraft =
   | { readonly kind: 'cron'; readonly expression: string; readonly timeZone: string }
   | { readonly kind: 'rrule'; readonly rrule: string }
 
+/** The official branded Workspace identity carried by a creation target. */
+export type ScheduleWorkspaceId = NonNullable<ScheduleSessionCreateSpec['workspaceId']>
+
 /** The typed draft of the three official target selectors. */
 export type ScheduleTargetDraft =
   | { readonly kind: 'session'; readonly sessionId: string | undefined }
-  | { readonly kind: 'new_once'; readonly cwd: string; readonly agentPreset: string }
-  | { readonly kind: 'new'; readonly cwd: string; readonly agentPreset: string }
+  | {
+    readonly kind: 'new_once'
+    readonly workspaceId?: ScheduleWorkspaceId
+    readonly cwd: string
+    readonly agentPreset: string
+  }
+  | {
+    readonly kind: 'new'
+    readonly workspaceId?: ScheduleWorkspaceId
+    readonly cwd: string
+    readonly agentPreset: string
+  }
 
 /** The editor's draft: either a create form or an edit of one task. */
 export interface ScheduleEditorDraft {
@@ -286,10 +299,10 @@ export function editorFields(draft: ScheduleEditorDraft): readonly ScheduleFormF
   if (draft.target.kind !== 'session') {
     fields.push({ id: 'target-advanced', label: 'Advanced creation options', kind: 'toggle', value: draft.advanced ? 'shown' : 'hidden' })
     if (draft.advanced) {
-      fields.push(
-        { id: 'target-cwd', label: 'Working directory', kind: 'text', value: draft.target.cwd },
-        { id: 'target-agent-preset', label: 'Agent preset', kind: 'text', value: draft.target.agentPreset },
-      )
+      if (draft.target.workspaceId === undefined) {
+        fields.push({ id: 'target-cwd', label: 'Working directory (ungrouped)', kind: 'text', value: draft.target.cwd })
+      }
+      fields.push({ id: 'target-agent-preset', label: 'Agent preset', kind: 'text', value: draft.target.agentPreset })
     }
   }
   return fields
@@ -406,6 +419,7 @@ export function draftFromRecord(entry: ScheduleCatalogEntry): {
     ? { kind: 'session', sessionId: entry.target.sessionId }
     : {
         kind: entry.target.kind,
+        ...(entry.target.create.workspaceId === undefined ? {} : { workspaceId: entry.target.create.workspaceId }),
         cwd: entry.target.create.cwd ?? '',
         agentPreset: entry.target.create.agentPreset ?? '',
       }
@@ -416,7 +430,10 @@ export function draftFromRecord(entry: ScheduleCatalogEntry): {
 export function sameTargetDraft(left: ScheduleTargetDraft, right: ScheduleTargetDraft): boolean {
   if (left.kind !== right.kind) return false
   if (left.kind === 'session') return right.kind === 'session' && left.sessionId === right.sessionId
-  return right.kind !== 'session' && left.cwd === right.cwd && left.agentPreset === right.agentPreset
+  return right.kind !== 'session'
+    && left.workspaceId === right.workspaceId
+    && left.cwd === right.cwd
+    && left.agentPreset === right.agentPreset
 }
 
 function timingFields(timing: ScheduleTimingDraft): readonly ScheduleFormField[] {
@@ -498,7 +515,7 @@ function applyTargetField(
 ): ScheduleTargetDraft | undefined {
   if (fieldId === 'target-session') return { kind: 'session', sessionId: value === '' ? undefined : value }
   if (target.kind === 'session') return undefined
-  if (fieldId === 'target-cwd') return { ...target, cwd: value }
+  if (fieldId === 'target-cwd') return target.workspaceId === undefined ? { ...target, cwd: value } : undefined
   if (fieldId === 'target-agent-preset') return { ...target, agentPreset: value }
   return undefined
 }
@@ -529,11 +546,20 @@ function timingDraftFromRecord(record: ScheduleRecord): ScheduleTimingDraft {
   }
 }
 
-function encodeCreateSpec(draft: { readonly cwd: string; readonly agentPreset: string }): ScheduleSessionCreateSpec | undefined {
+function encodeCreateSpec(draft: {
+  readonly workspaceId?: ScheduleWorkspaceId
+  readonly cwd: string
+  readonly agentPreset: string
+}): ScheduleSessionCreateSpec | undefined {
   const cwd = draft.cwd.trim()
   const agentPreset = draft.agentPreset.trim()
-  if (cwd === '' && agentPreset === '') return undefined
+  const workspaceId = draft.workspaceId
+  if (workspaceId !== undefined && cwd !== '') {
+    throw new ScheduleFormError('target-cwd', 'Choose either a Workspace or a working directory, not both.')
+  }
+  if (workspaceId === undefined && cwd === '' && agentPreset === '') return undefined
   return {
+    ...(workspaceId === undefined ? {} : { workspaceId }),
     ...(cwd === '' ? {} : { cwd }),
     ...(agentPreset === '' ? {} : { agentPreset }),
   }

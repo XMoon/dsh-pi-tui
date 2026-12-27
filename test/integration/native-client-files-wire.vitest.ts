@@ -48,7 +48,7 @@ test('the real Host workspaceFiles.list serves a cold Session from the Host work
   life.defer(() => client.dispose())
 
   const signal = new AbortController().signal
-  const rootRaw = okValue(await client.remote.workspaceFiles.list(sessionId, '.', signal), 'root list')
+  const rootRaw = okValue(await client.remote.workspaceFiles.list(sessionId, { path: workspace }, signal), 'root list')
   const root = directoryListingOf(rootRaw)
   assert.deepEqual(root, {
     path: '',
@@ -62,7 +62,7 @@ test('the real Host workspaceFiles.list serves a cold Session from the Host work
   ;(rootRaw.entries[0] as { name: string }).name = 'mutated-after-listing'
   assert.equal(root.entries[0]!.name, 'docs', 'the detached listing cannot be mutated through the wire value')
 
-  const docsRaw = okValue(await client.remote.workspaceFiles.list(sessionId, 'docs', signal), 'docs list')
+  const docsRaw = okValue(await client.remote.workspaceFiles.list(sessionId, { path: docs }, signal), 'docs list')
   const docsListing = directoryListingOf(docsRaw)
   assert.deepEqual(docsListing, {
     path: 'docs',
@@ -74,7 +74,12 @@ test('the real Host workspaceFiles.list serves a cold Session from the Host work
   const child = docsListing.entries[0]!
   const relativePath = docsListing.path === '' ? child.name : `${docsListing.path}/${child.name}`
   assert.equal(relativePath, 'docs/report.md')
-  const bytes = okValue(await client.remote.workspaceFiles.readBytes(sessionId, relativePath, {}, signal), 'readBytes')
+  const bytes = okValue(await client.remote.workspaceFiles.readBytes(
+    sessionId,
+    { path: relativePath },
+    { baseFile: join(workspace, 'root.txt') },
+    signal,
+  ), 'readBytes')
   assert.equal(new TextDecoder().decode(bytes.data), report)
   assert.equal(bytes.bytes, Buffer.byteLength(report))
   assert.equal(bytes.offset, 0)
@@ -103,7 +108,7 @@ test('the real Host workspaceFiles.list caps entries with the official truncated
   life.defer(() => client.dispose())
 
   const listing = directoryListingOf(okValue(
-    await client.remote.workspaceFiles.list(sessionId, 'bulk', new AbortController().signal),
+    await client.remote.workspaceFiles.list(sessionId, { path: bulk }, new AbortController().signal),
     'bulk list',
   ))
   assert.equal(listing.path, 'bulk')
@@ -132,11 +137,26 @@ test('the real Host workspaceFiles.list refusals are the official workspace-file
   life.defer(() => client.dispose())
   const signal = new AbortController().signal
 
-  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, '../x7-files-wire-outside', signal), 'outside'), 'workspace-file/outside-workspace')
-  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, 'docs/report.md', signal), 'file'), 'workspace-file/not-directory')
-  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, 'docs/missing', signal), 'missing'), 'workspace-file/not-found')
+  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, { path: outside }, signal), 'outside'), 'workspace-file/outside-workspace')
+  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, { path: join(docs, 'report.md') }, signal), 'file'), 'workspace-file/not-directory')
+  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, { path: join(docs, 'missing') }, signal), 'missing'), 'workspace-file/not-found')
+  assert.equal(refusedCode(await client.remote.workspaceFiles.list(sessionId, { path: '.' }, signal), 'relative root'), 'gateway/bad-request')
+  assert.equal(refusedCode(await client.remote.workspaceFiles.readBytes(sessionId, { path: 'docs/report.md' }, {}, signal), 'relative read'), 'gateway/bad-request')
+  assert.equal(refusedCode(
+    await client.remote.workspaceFiles.list(sessionId, { path: workspace, hostId: 'x7-files-wire-unknown-host' }, signal),
+    'unknown host',
+  ), 'workspace-file/host-not-authorized')
+  // A single-file read is authorized on the host filesystem, not confined to
+  // the workspace directory; a directory listing outside the roots stays refused.
+  const outsideRead = okValue(await client.remote.workspaceFiles.readBytes(
+    sessionId,
+    { path: join(outside, 'outside.txt') },
+    {},
+    signal,
+  ), 'outside single-file read')
+  assert.equal(new TextDecoder().decode(outsideRead.data), 'outside\n')
   const missingSession = refusedCode(
-    await client.remote.workspaceFiles.list(SessionId('x7-files-wire-missing-session'), '.', signal),
+    await client.remote.workspaceFiles.list(SessionId('x7-files-wire-missing-session'), { path: workspace }, signal),
     'missing session',
   )
   assert.match(missingSession, /^(?:gateway\/lookup-|workspace-file\/)/u)

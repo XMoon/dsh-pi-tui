@@ -38,7 +38,6 @@ import {
   PiTuiFileReferenceHostService,
   type FileReferencesServiceLike,
   type LiveAgentLike,
-  type WorkspaceRegistryPort,
 } from './features/file-reference.ts'
 import {
   PiTuiTerminalProgressHostService,
@@ -51,9 +50,6 @@ import { PiTuiHostUserShellService } from './features/host-user-shell.ts'
 import type { HostShellServiceLike } from '../../runtime/host-shell-capability.ts'
 import {
   PiTuiSkillsHostService,
-  type AgentPresetRegistryLike,
-  type SkillRegistryLike,
-  type WorkspaceRegistryLike,
 } from './features/skills.ts'
 import {
   PiTuiAuthorizationHostService,
@@ -224,8 +220,6 @@ export async function apply(ctx: Context): Promise<void> {
       new PiTuiFileReferenceHostService(pluginCtx, {
         agentFor: sessionId => agentFor(ctx, sessionId) as LiveAgentLike | undefined,
         official: () => ctx.reflect.get('fileReferences') as FileReferencesServiceLike | undefined,
-        workspaces: () => ctx.reflect.get('workspaceRegistry') as WorkspaceRegistryPort | undefined,
-        workspaceFiles: () => ctx.get('workspaceFiles'),
       })
     })
     fibers.push(fileReferenceFiber)
@@ -278,17 +272,12 @@ export async function apply(ctx: Context): Promise<void> {
           const profileContext = ctx.reflect.get('profileContext') as { readonly installAnchor?: unknown } | undefined
           return typeof profileContext?.installAnchor === 'string' ? profileContext.installAnchor : undefined
         },
-        workspaces: () => ctx.reflect.get('workspaceRegistry') as WorkspaceRegistryPort | undefined,
       })
     })
     fibers.push(hostUserShellFiber)
     await hostUserShellFiber
     const skillsFiber = ctx.inject(PiTuiSkillsHostService.inject, pluginCtx => {
-      new PiTuiSkillsHostService(pluginCtx, {
-        workspaces: () => ctx.reflect.get('workspaceRegistry') as WorkspaceRegistryLike | undefined,
-        skills: () => ctx.reflect.get('skills') as SkillRegistryLike | undefined,
-        agentPresets: () => ctx.reflect.get('agentPresets') as AgentPresetRegistryLike | undefined,
-      })
+      new PiTuiSkillsHostService(pluginCtx)
     })
     fibers.push(skillsFiber)
     await skillsFiber

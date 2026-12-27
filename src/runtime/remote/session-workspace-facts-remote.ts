@@ -486,7 +486,7 @@ function workspaceFactOf(view: RemoteWorkspaceViewLike): SessionWorkspaceFact {
  *  silently read as "nothing archived". `archived`/`pinned` are independent
  *  complete-set increments. The official `order` increment is Workspace
  *  display order only and never rewrites either Session set. */
-function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFactsFrame {
+function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFactsFrame | undefined {
   switch (frame.type) {
     case 'baseline':
     case 'replace':
@@ -530,6 +530,13 @@ function workspaceFrameOf(frame: RemoteWorkspaceFollowFrameLike): WorkspaceFacts
         type: 'pinned',
         pinnedSessionIds: completeIdList(frame.pinnedSessionIds, 'the Host Workspace pin increment'),
       }
+    case 'environment':
+    case 'environmentRemoved':
+      // The Host emits environment frames before the affected Workspace upsert
+      // (which carries the projected main directory in `path`). The semantic
+      // Workspace projection owns no environment registry, so only these two
+      // known frames are omitted after the baseline has been accepted.
+      return undefined
     default:
       throw new Error(`the Host Workspace stream forwarded an unknown frame '${frame.type}'`)
   }
@@ -1401,6 +1408,12 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
       for await (const frame of raw) {
         this.requireCurrent()
         const mapped = workspaceFrameOf(frame)
+        if (mapped === undefined) {
+          if (!baselined) {
+            throw new Error('the Host Workspace stream did not begin with a baseline')
+          }
+          continue
+        }
         if (!baselined) {
           if (mapped.type !== 'baseline') {
             throw new Error('the Host Workspace stream did not begin with a baseline')
@@ -1558,7 +1571,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
         if (item.generation !== acceptedGeneration) {
           // A new PHYSICAL generation must open with exactly one fresh
           // baseline, validated before it is accepted.
-          if (frame.type !== 'baseline') {
+          if (frame === undefined || frame.type !== 'baseline') {
             throw new Error('the Host Workspace stream did not begin with a baseline')
           }
           item.accept()
@@ -1567,6 +1580,7 @@ class RemoteWorkspaceFactsHandle implements WorkspaceFactsHandle {
           yield this.stampProvenance(frame)
           continue
         }
+        if (frame === undefined) continue
         if (frame.type === 'baseline') {
           // A second opening baseline inside the SAME physical generation has
           // no protocol meaning: the membership was never invalidated between

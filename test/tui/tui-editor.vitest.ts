@@ -6,7 +6,6 @@
  * @module @xmoon76/dsh-pi-tui/tui-editor.test
  */
 
-import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, onTestFinished, test, vi } from 'vitest'
@@ -23,22 +22,19 @@ import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-po
 
 /** A live Session completion port over one fixture root. */
 function workspacePort(cwd: string): HostFilePort {
-  const files = workspaceFileFixture()
   const ctx = new Context()
   onTestFinished(async () => { await ctx.fiber.dispose() })
   ctx.provide('agents', { list: () => [], get: () => undefined } as never)
-  ctx.provide('workingDirectory', { ensure: async () => cwd } as never)
+  ctx.provide('workingDirectory', { host: () => undefined, get: () => cwd, ensure: async () => cwd } as never)
   const search = new LocalFileReferenceService(ctx)
   const agent = { session: { header: { cwd } } }
   const official = {
     list: (_agent: unknown, query: string, signal: AbortSignal) => search.list(agent as never, query, signal) as Promise<readonly { path: string; kind: 'file' | 'directory' }[]>,
   }
   const runtime = createPiTuiHostFileReferenceRuntime({
-    workspaceFiles: () => files,
     agentFor: (sessionId) => sessionId === 'session-live' ? agent : undefined,
     official: () => official,
     fdPath: null,
-    workspaces: () => undefined,
   })
   const generation = { id: 1 }
   return new RemoteHostFilePort(

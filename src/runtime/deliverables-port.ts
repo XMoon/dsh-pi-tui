@@ -89,8 +89,8 @@ export const DELIVERED_FILE_PAGE_LINES = 120
 export interface DeliveredFileReadPort {
   /**
    * Read the Host metadata of one declared path. The path is the RAW declared
-   * string (absolute, or relative to the Session's workspace root — resolution
-   * belongs to the Host).
+   * string sent to the official Host file service, which validates it as an
+   * absolute Host location; the TUI never resolves it against the Client cwd.
    */
   stat(sessionId: string, path: string, signal: AbortSignal): Promise<DeliveredFileStat>
   /**

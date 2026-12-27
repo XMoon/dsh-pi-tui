@@ -63,7 +63,7 @@ test('the generated workspaceFiles Remote and Direct serve the same Host file an
 
   // The generated namespace is exercised through the production semantic port.
   const port = new RemoteDeliveredFileReadPort(client.remote.workspaceFiles, client.connection.generation)
-  const declared = 'docs/report.md'
+  const declared = filePath
   const stat = await port.stat(sessionId, declared, abort)
   assert.equal(typeof stat.version, 'string')
   assert.equal(stat.bytes, Buffer.byteLength(content))
@@ -74,6 +74,12 @@ test('the generated workspaceFiles Remote and Direct serve the same Host file an
   })
   const past = await port.read(sessionId, declared, 4, abort)
   assert.deepEqual(past, { stat, offset: 4, limit: 120, lines: 0, eof: true, text: '' })
+  // A historical relative declaration is refused by the official Host path
+  // grammar, never resolved against the Client cwd.
+  await assert.rejects(port.stat(sessionId, 'docs/report.md', abort), (error: unknown) => {
+    assert.equal((error as { readonly code?: unknown }).code, 'gateway/bad-request')
+    return true
+  })
 
   const missingPath = join(workspace, 'missing.md')
   await assertRejectsCode(port.stat(sessionId, missingPath, abort), 'not-found')
@@ -95,8 +101,8 @@ test('the generated workspaceFiles Remote and Direct serve the same Host file an
   // A UNIQUE token in the real file: no stub, constant or replayed body can
   // satisfy this assertion — only the bytes on the Host filesystem can.
   const token = randomUUID()
-  const panelPath = 'docs/panel-real.md'
-  writeFileSync(join(workspace, panelPath), `the real report\n${token}\ntail line\n`)
+  const panelPath = join(workspace, 'docs', 'panel-real.md')
+  writeFileSync(panelPath, `the real report\n${token}\ntail line\n`)
   const panel = new DeliveredFilesPanel({
     snapshot: {
       subjectKind: 'main',
@@ -121,7 +127,7 @@ test('the generated workspaceFiles Remote and Direct serve the same Host file an
   assert.ok(painted.includes(token), `the UNIQUE Host bytes reach the painted page:\n${painted}`)
   assert.ok(painted.includes('the real report'), `the first real line is painted:\n${painted}`)
   assert.ok(painted.includes('tail line'), `the tail line is painted:\n${painted}`)
-  assert.ok(painted.includes(panelPath), 'the declared path remains the displayed identity')
+  assert.ok(painted.includes(panelPath.split('/').at(-1)!), 'the declared path basename remains the displayed identity')
   assert.ok(!painted.includes('Loading'), `the page left the loading state:\n${painted}`)
 
   // The SAME chain on a REAL refusal: the Host's official not-found code maps
@@ -175,11 +181,11 @@ test('126 delivered files: only the SELECTED file reaches the Host, counted at t
   const originalRead = service.read
   const served: string[] = []
   service.stat = function patchedStat(this: unknown, ...args: unknown[]) {
-    served.push(`stat:${String(args[1])}`)
+    served.push(`stat:${String((args[1] as { readonly path?: unknown } | undefined)?.path)}`)
     return originalStat.apply(this, args)
   }
   service.read = function patchedRead(this: unknown, ...args: unknown[]) {
-    served.push(`read:${String(args[1])}`)
+    served.push(`read:${String((args[1] as { readonly path?: unknown } | undefined)?.path)}`)
     return originalRead.apply(this, args)
   }
   try {

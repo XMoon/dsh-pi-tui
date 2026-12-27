@@ -1,8 +1,8 @@
 /**
- * The private `piTuiFileReferences` Remote contract (TS8-HF1; M6-1/F5-B adds
- * the sessionless Workspace verb): handwritten invocation descriptors that BOTH
- * the Host service and the Client contribution derive from, so a
- * namespace/method/parameter drift is impossible by construction.
+ * The private `piTuiFileReferences` Remote contract (TS8-HF1): handwritten
+ * invocation descriptors that BOTH the Host service and the Client contribution
+ * derive from, so a namespace/method/parameter drift is impossible by
+ * construction.
  *
  * ```text
  * endpoint   @xmoon76/dsh-pi-tui#piTuiFileReferences/list
@@ -11,9 +11,6 @@
  * method     list(sessionId, query, signal)
  * result     HostFileListResult       (the Host router's own answer)
  *
- * endpoint   @xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace
- * method     listWorkspace(workspaceId, query, signal)
- * result     HostFileListResult       (the official Workspace search answer)
  * ```
  *
  * The descriptors are registered EXPLICITLY on the Host (`ctx.typert.register`)
@@ -21,10 +18,9 @@
  * from source-mode decorators, never generated, never a second literal.
  *
  * `list` is a Session-scoped AUGMENTATION of the official `fileReferences`
- * namespace (which stays mounted and authoritative for bare queries).
- * `listWorkspace` is the sessionless Host Workspace discovery: it carries only
- * the Host-issued `workspaceId` and the OFFICIAL query form. The Client-local
- * `selectionRevision` and every cwd/client-fs fact stay out of both DTOs.
+ * namespace (which stays mounted and authoritative for bare queries). The
+ * Client-local `selectionRevision` and every cwd/client-fs fact stay out of the
+ * DTO.
  *
  * @module @xmoon76/dsh-pi-tui/runtime/remote/pi-tui-file-reference-contract
  */
@@ -45,10 +41,6 @@ export const PI_TUI_FILE_REFERENCES_NAMESPACE = 'piTuiFileReferences'
 /** The Session-scoped private method's stable endpoint identity. */
 export const PI_TUI_FILE_REFERENCES_LIST_ENDPOINT = '@xmoon76/dsh-pi-tui#piTuiFileReferences/list'
 
-/** The sessionless Workspace method's stable endpoint identity. */
-export const PI_TUI_FILE_REFERENCES_LIST_WORKSPACE_ENDPOINT =
-  '@xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace'
-
 /** The exact wire arguments of the Session-scoped method. */
 export interface PiTuiFileReferencesListArguments {
   readonly sessionId: string
@@ -56,18 +48,8 @@ export interface PiTuiFileReferencesListArguments {
   readonly signal?: AbortSignal
 }
 
-/** The exact wire arguments of the sessionless Workspace method. */
-export interface PiTuiFileReferencesListWorkspaceArguments {
-  readonly workspaceId: string
-  readonly query: string
-  readonly signal?: AbortSignal
-}
-
-/** The business result the private Remote methods resolve to. */
+/** The business result the private Remote method resolves to. */
 export type PiTuiFileReferencesListResult = RemoteResult<HostFileListResult>
-
-/** The business result of the sessionless Workspace method. */
-export type PiTuiFileReferencesListWorkspaceResult = RemoteResult<HostFileListResult>
 
 /** One strict JSON codec that validates a wire string. */
 function stringCodec(typeSymbol: string): TypertCodec {
@@ -77,26 +59,6 @@ function stringCodec(typeSymbol: string): TypertCodec {
     create: () => ({
       parse: (value: unknown): string => {
         if (typeof value !== 'string') throw new TypeError(`${typeSymbol}: the wire value must be a string`)
-        return value
-      },
-    }),
-  }
-}
-
-/**
- * The strict codec for a Host-issued Workspace identity: a NON-EMPTY string.
- * An empty `workspaceId` names no Host resource at all, so the wire boundary
- * refuses it (plan §4.2) instead of letting a fabricated id reach the Host
- * business layer.
- */
-function workspaceIdCodec(typeSymbol: string): TypertCodec {
-  return {
-    mode: 'strict',
-    typeSymbol,
-    create: () => ({
-      parse: (value: unknown): string => {
-        if (typeof value !== 'string') throw new TypeError(`${typeSymbol}: the wire value must be a string`)
-        if (value === '') throw new TypeError(`${typeSymbol}: the wire value must be a non-empty Workspace id`)
         return value
       },
     }),
@@ -135,7 +97,7 @@ function decodeHostFileListResult(value: unknown, method: string): HostFileListR
   return { kind: 'ok', items }
 }
 
-/** The strict result codec shared by both private methods (one decoder). */
+/** The strict result codec of the private method. */
 function hostFileListResultCodec(method: string, typeSymbol: string): TypertCodec {
   const decode = (value: unknown): HostFileListResult => decodeHostFileListResult(value, method)
   return {
@@ -149,11 +111,6 @@ function hostFileListResultCodec(method: string, typeSymbol: string): TypertCode
 const HOST_FILE_LIST_RESULT_CODEC = hostFileListResultCodec(
   'piTuiFileReferences/list',
   '@xmoon76/dsh-pi-tui#piTuiFileReferences/list:result',
-)
-
-const HOST_FILE_LIST_WORKSPACE_RESULT_CODEC = hostFileListResultCodec(
-  'piTuiFileReferences/listWorkspace',
-  '@xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace:result',
 )
 
 /**
@@ -185,36 +142,6 @@ export const PI_TUI_FILE_REFERENCES_LIST: InvocationDescriptor = {
   result: HOST_FILE_LIST_RESULT_CODEC,
 }
 
-/**
- * The ONE shared sessionless Workspace invocation descriptor both contributions
- * derive from. The Host registers this exact object; the Client mounts this
- * exact object. Only the Host-issued `workspaceId` and the official query form
- * cross the wire.
- */
-export const PI_TUI_FILE_REFERENCES_LIST_WORKSPACE: InvocationDescriptor = {
-  id: PI_TUI_FILE_REFERENCES_LIST_WORKSPACE_ENDPOINT,
-  service: PI_TUI_FILE_REFERENCES_NAMESPACE,
-  namespace: PI_TUI_FILE_REFERENCES_NAMESPACE,
-  method: 'listWorkspace',
-  invocation: { kind: 'direct' },
-  parameters: [
-    {
-      name: 'workspaceId',
-      wire: 'workspaceId',
-      source: 'json',
-      codec: workspaceIdCodec('@xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace:workspaceId'),
-    },
-    {
-      name: 'query',
-      wire: 'query',
-      source: 'json',
-      codec: stringCodec('@xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace:query'),
-    },
-  ],
-  cancellation: { parameter: 'signal' },
-  result: HOST_FILE_LIST_WORKSPACE_RESULT_CODEC,
-}
-
 /*
  * The Host/Client contributions are NOT declared here: rc.2 admits exactly one
  * contribution per package identity, so the package's single contribution —
@@ -225,13 +152,11 @@ export const PI_TUI_FILE_REFERENCES_LIST_WORKSPACE: InvocationDescriptor = {
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface TypertRemoteMap {
     'piTuiFileReferences/list': (sessionId: string, query: string, signal?: AbortSignal) => Promise<PiTuiFileReferencesListResult>
-    'piTuiFileReferences/listWorkspace': (workspaceId: string, query: string, signal?: AbortSignal) => Promise<PiTuiFileReferencesListWorkspaceResult>
   }
 
   interface TypertRemoteNamespaceMap {
     'piTuiFileReferences': {
       list: (sessionId: string, query: string, signal?: AbortSignal) => Promise<PiTuiFileReferencesListResult>
-      listWorkspace: (workspaceId: string, query: string, signal?: AbortSignal) => Promise<PiTuiFileReferencesListWorkspaceResult>
     }
   }
 }

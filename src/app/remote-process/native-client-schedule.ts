@@ -73,6 +73,7 @@ export type NativeScheduleTiming =
   | { readonly kind: 'rrule'; readonly rrule: string }
 
 export interface NativeScheduleSessionCreateSpec {
+  readonly workspaceId?: string
   readonly cwd?: string
   readonly agentPreset?: string
 }
@@ -410,9 +411,11 @@ function weekdayArrayValue(value: unknown, label: string): number[] {
 
 function scheduleSessionCreateSpecOf(value: unknown): NativeScheduleSessionCreateSpec {
   const record = recordOf(value, 'schedule target create')
+  const workspaceId = optionalStringValue(record, 'workspaceId', 'schedule target create')
   const cwd = optionalStringValue(record, 'cwd', 'schedule target create')
   const agentPreset = optionalStringValue(record, 'agentPreset', 'schedule target create')
   return {
+    ...workspaceId === undefined ? {} : { workspaceId },
     ...cwd === undefined ? {} : { cwd },
     ...agentPreset === undefined ? {} : { agentPreset },
   }

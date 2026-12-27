@@ -304,7 +304,7 @@ function harness(options: {
       },
     },
     refresh: async () => { otherCalls.push('refresh') },
-    search: async () => ({ ok: true, value: { items: [], hasMore: false } }),
+    searchStream: async function* () { yield { type: 'done', available: true, complete: true, hasMore: false } },
     binding: (id: string) => {
       otherCalls.push('binding')
       return bindings.has(id) ? bindings.get(id) : binding
@@ -602,11 +602,17 @@ const workspaceView = (id: string, sessionIds: readonly string[] = []) =>
  *  deliberately omits one (to exercise the rejection) bypasses this helper. */
 const withCompleteSets = (frame: Record<string, unknown>): Record<string, unknown> => {
   if (frame.type !== 'baseline' && frame.type !== 'replace') return frame
-  const value = frame.value as { items: readonly unknown[]; archivedSessionIds?: readonly string[]; pinnedSessionIds?: readonly string[] }
+  const value = frame.value as {
+    items: readonly unknown[]
+    environments?: readonly unknown[]
+    archivedSessionIds?: readonly string[]
+    pinnedSessionIds?: readonly string[]
+  }
   return {
     ...frame,
     value: {
       items: value.items,
+      environments: value.environments ?? [],
       archivedSessionIds: value.archivedSessionIds ?? [],
       pinnedSessionIds: value.pinnedSessionIds ?? [],
     },
@@ -641,6 +647,48 @@ test('the Workspace stream forwards baseline + every official increment includin
   // The caller's own dispose is idempotent.
   handle.dispose()
   assert.equal(workspace.disposed(), 1)
+})
+
+test('environment increments after a baseline are omitted while the affected Workspace upsert and removal continue', async () => {
+  const workspace = workspaceNamespace([
+    { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
+    { type: 'environment', environment: { environmentId: 'env-a' } },
+    { type: 'upsert', workspace: { ...workspaceView('a', ['s1']), path: '/host/a-moved' } },
+    { type: 'environmentRemoved', environmentId: 'env-a' },
+    { type: 'remove', workspaceId: 'a' },
+  ])
+  const h = harness({ workspace: workspace.namespace })
+  const handle = h.facts.followWorkspaces()
+  const got: WorkspaceFactsFrame[] = []
+  for await (const frame of handle) got.push(frame)
+  assert.deepEqual(got.map(frame => frame.type), ['baseline', 'upsert', 'remove'])
+  assert.deepEqual(got[1], { type: 'upsert', workspace: { workspaceId: 'a', path: '/host/a-moved', title: 'Workspace a', sessionIds: ['s1'] } })
+  assert.equal(workspace.disposed(), 1, 'the raw environment frames never replace the semantic baseline')
+})
+
+test('a pre-baseline environment frame is still a protocol failure, never a baseline', async () => {
+  const workspace = workspaceNamespace([
+    { type: 'environment', environment: { environmentId: 'env-a' } },
+  ])
+  const h = harness({ workspace: workspace.namespace })
+  const handle = h.facts.followWorkspaces()
+  await assert.rejects(async () => { for await (const _ of handle) { assert.fail('no frame may be published') } },
+    /did not begin with a baseline/u)
+  assert.equal(workspace.disposed(), 1)
+})
+
+test('a replacement generation cannot accept an environment frame as its opening baseline', async () => {
+  const stream = scriptedWorkspaceStream(() => [
+    { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')], archivedSessionIds: [], pinnedSessionIds: [] } } },
+    { generation: 2, frame: { type: 'environment', environment: { environmentId: 'env-a' } } },
+    { generation: 2, frame: { type: 'upsert', workspace: workspaceView('new') } },
+  ], undefined, { emitCarrierFailure: false })
+  const h = harness({ workspaceStream: stream.source })
+  const handle = h.facts.followWorkspaces(undefined, 'recovering')
+  const iterator = handle[Symbol.asyncIterator]()
+  assert.equal((await iterator.next()).done, false)
+  await assert.rejects(() => iterator.next(), /did not begin with a baseline/u)
+  assert.deepEqual(stream.accepted, [1], 'the environment frame never publishes or accepts the replacement generation')
 })
 
 test('a raw baseline without complete archive/pin sets is rejected, never an empty ready state', async () => {
