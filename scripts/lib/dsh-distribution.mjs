@@ -1082,7 +1082,7 @@ export function assertNoSourceLeak(tarball, options = {}) {
     const match = byteMatch
       ?? binaryPathMatch
       ?? textForbidden.find(token => text.includes(token))
-      ?? (/(?:^|[\s"'=])(?:\/home\/|\/Users\/|\/home\/runner\/work\/|[A-Za-z]:[\\/])/u.exec(text)?.[0])
+      ?? (/(?:^|[\s"'=])(?:\/home\/(?!linuxbrew\/\.linuxbrew\/(?:bin|sbin)(?:$|["'`]))|\/Users\/|\/home\/runner\/work\/|[A-Za-z]:[\\/])/u.exec(text)?.[0])
     if (match !== undefined) fail(`source leak in ${tarball}:${entry}: ${match}`)
   }
   return metadata

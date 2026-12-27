@@ -33,8 +33,9 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 /** `session.events` / `agent.session.events` reads (property access on a
  * session-typed receiver). The word-boundary forms deliberately do not
- * match `snapshotEvents` or `session.eventAt`. */
-const SESSION_EVENTS_READ = /(?<![A-Za-z])session(?:s)?\.events\b/u
+ * match `snapshotEvents` or `session.eventAt`. The generated official Remote
+ * namespace method `remote.session.events` is not the removed Session getter. */
+const SESSION_EVENTS_READ = /(?<!remote\.)(?<![A-Za-z])session(?:s)?\.events\b/u
 
 /**
  * The deprecated synchronous Session history readers (DSH 0.1.6). `\s*`
