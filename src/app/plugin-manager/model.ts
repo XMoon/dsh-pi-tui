@@ -125,11 +125,6 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     surface: 'dsh-badge is a Host Skill provider, visible via /skill in skills-capable presets.',
     limit: 'The minimal preset has no skill tool; this does not add a model tool.',
   },
-  '@deepseek-ai/dsh-experimental-ralph-bundle': {
-    surface: 'ralph is a Host foreground tool; its workflow events and result use existing Tool/Activity views.',
-    limit: 'May run multiple rounds and incur model cost. No dedicated Ralph UI or guaranteed Job.',
-    risk: true,
-  },
   '@deepseek-ai/dsh-experimental-plugin-market-bundle': {
     surface: 'Host market service and cordis-scoped plugin_market tool; no PiTui Discover page.',
     limit: 'No default marketplace; only user-configured index sources are listed.',

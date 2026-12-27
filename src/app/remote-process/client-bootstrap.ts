@@ -30,6 +30,7 @@
 
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../extensions.ts'
 import { createInputMemoryRecall } from '../../client/history/memory-recall.ts'
@@ -1258,7 +1259,7 @@ async function startSurfaceLocalClient(
           readonly workspaceFiles?: {
             read(
               sessionId: string,
-              path: string,
+              location: { readonly path: string },
               range: { readonly offset?: number; readonly limit?: number },
             ): Promise<{ readonly ok: boolean; readonly value?: { readonly text?: unknown } }>
           }
@@ -1268,6 +1269,7 @@ async function startSurfaceLocalClient(
         let workspaceMatchesClientCwd = false
         let workspaceSessionDigests: string[] = []
         let workspaceRows: { readonly pathDigest: string; readonly sessionDigests: string[] }[] = []
+        let workspaceMemberPath: string | undefined
         if (wsRemote.workspace !== undefined) {
           const stream = wsRemote.workspace.follow()
           try {
@@ -1284,6 +1286,7 @@ async function startSurfaceLocalClient(
               const member = items.find(item =>
                 Array.isArray(item.sessionIds) && item.sessionIds.map(String).includes(sessionId))
               if (member !== undefined) {
+                workspaceMemberPath = typeof member.path === 'string' ? member.path : undefined
                 workspacePathDigest = digest(member.path)
                 // The Client's launch directory reaching the Host canonical
                 // Workspace path is the whole intent→authority chain.
@@ -1296,11 +1299,15 @@ async function startSurfaceLocalClient(
             stream.dispose()
           }
         }
-        // The Host's OWN read: a relative path resolved from the durable header
-        // cwd (the Workspace). A different Workspace must not answer it.
+        // The Host's OWN read at the exact selected Workspace path from the
+        // accepted baseline. Without a proven member no marker read is dispatched.
         let workspaceMarkerText: unknown
-        if (wsRemote.workspaceFiles !== undefined) {
-          const marker = await wsRemote.workspaceFiles.read(sessionId, 'ws2-host-marker.txt', {})
+        if (wsRemote.workspaceFiles !== undefined && workspaceMemberPath !== undefined) {
+          const marker = await wsRemote.workspaceFiles.read(
+            sessionId,
+            { path: join(workspaceMemberPath, 'ws2-host-marker.txt') },
+            {},
+          )
             .catch(() => ({ ok: false as const }))
           workspaceMarkerText = marker.ok ? marker.value?.text : undefined
         }

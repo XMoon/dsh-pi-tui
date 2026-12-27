@@ -6,7 +6,6 @@
  * @module @xmoon76/dsh-pi-tui/autocomplete-provider.vitest
  */
 
-import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -44,8 +43,7 @@ const abort = new AbortController().signal
  * ranked path-only candidates — the Host authority's own order). `queries`
  * records the official-form query each service call received. */
 function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
-  const files = workspaceFileFixture()
-  const runtime = createPiTuiHostFileReferenceRuntime({ ...deps, workspaceFiles: () => files })
+  const runtime = createPiTuiHostFileReferenceRuntime(deps)
   const generation = { id: 1 }
   return new RemoteHostFilePort(
     {
@@ -59,7 +57,7 @@ function officialSeam(root: string, queries?: string[]): HostFilePort {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   ctx.provide('agents', { list: () => [], get: () => undefined } as never)
-  ctx.provide('workingDirectory', { ensure: async () => root } as never)
+  ctx.provide('workingDirectory', { host: () => undefined, get: () => root, ensure: async () => root } as never)
   const search = new LocalFileReferenceService(ctx)
   const agent = { session: { header: { cwd: root } } }
   return hostFilePort({
@@ -71,7 +69,6 @@ function officialSeam(root: string, queries?: string[]): HostFilePort {
       },
     }),
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 
@@ -148,7 +145,6 @@ function scopedSeam(root: string): HostFilePort {
     agentFor: () => ({ session: { header: { cwd: root } } }),
     official: () => undefined,
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 
@@ -182,7 +178,6 @@ function fixedOfficialSeam(candidates: readonly { path: string; kind: 'file' | '
       },
     }),
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 

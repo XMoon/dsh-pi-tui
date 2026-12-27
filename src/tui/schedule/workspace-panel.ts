@@ -1829,7 +1829,9 @@ export class ScheduleWorkspacePanel implements Component, Focusable {
         ? 'unknown'
         : formatSeconds(limits.newSessionIntervalSeconds))
     }
-
+    if (draft.target.kind !== 'session' && draft.target.workspaceId !== undefined) {
+      fact('Workspace ID', draft.target.workspaceId)
+    }
 
     const fields = editorFields(draft)
     const focused = Math.max(0, Math.min(draft.focused, Math.max(0, fields.length - 1)))

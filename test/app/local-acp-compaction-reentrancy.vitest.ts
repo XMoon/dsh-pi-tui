@@ -47,7 +47,7 @@ class CompactionAdapter extends LlmAdapter {
       provider: 'smoke',
       id: model,
       name: model,
-      context: { contextWindow: 8_000 },
+      context: { contextWindow: 65_536 },
     } as never)
   }
 

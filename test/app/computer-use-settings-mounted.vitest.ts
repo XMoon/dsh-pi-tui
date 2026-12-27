@@ -57,7 +57,7 @@ const SYSTEM: CuaSystemStatus = {
   parent: { pid: 1, path: '/sbin/launchd' },
   launchApplication: { name: 'DSH Computer Use.app', path: '/helper/DSH Computer Use.app' },
 }
-const PTC: CuaPtcConfiguration = { persistent: false, writable: true }
+const PTC: CuaPtcConfiguration = { persistent: false }
 
 interface Harness {
   readonly vt: VirtualTerminal
@@ -67,6 +67,7 @@ interface Harness {
   readonly revokes: string[]
   readonly retries: string[]
   readonly presetWrites: string[]
+  readonly computerUseWrites: string[]
   readonly applications: () => CuaApplicationState
   readonly page: () => EmbeddedSpecialistPage | undefined
   readonly invalidateObservation: () => void
@@ -94,6 +95,7 @@ function setup(options: {
   const revokes: string[] = []
   const retries: string[] = []
   const presetWrites: string[] = []
+  const computerUseWrites: string[] = []
   const port: CuaAccessPort = {
     observation: {
       readSnapshot: () => 1,
@@ -112,7 +114,6 @@ function setup(options: {
       return SYSTEM
     },
     openSettings: async (permission, locale) => { calls.push(`open:${permission}:${locale}`) },
-    enablePersistentPtc: async () => { calls.push('persist') },
     revoke: async (id) => {
       revokes.push(id)
       applications = { ...applications, allowedApps: applications.allowedApps.filter(app => app.id !== id) }
@@ -178,7 +179,7 @@ function setup(options: {
     tuiSettings: settings,
     agents: {} as never,
     sessionReader: {
-      list: async () => [], search: async () => ({ items: [], hasMore: false }),
+      list: async () => [], search: async () => ({ items: [], hasMore: false, complete: true }),
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     },
@@ -200,7 +201,7 @@ function setup(options: {
     config: settingsDirectPageConfig({
       configReadiness: () => 'ready' as const,
       presetDefault,
-      computerUse: { readFresh: async () => ({ enabled: true, revision: 1, generation: presetGeneration }), setEnabled: async () => ({ kind: 'rejected', reason: 'not configured for mutation' }) },
+      computerUse: { readFresh: async () => ({ enabled: true, revision: 1, generation: presetGeneration }), setEnabled: async (enabled: boolean) => { computerUseWrites.push(String(enabled)); return { kind: 'rejected' as const, reason: 'not configured for mutation' } } },
       footerCustomItems: { rawForPersistence: () => ({ kind: 'detached' as const, value: [] }) },
       permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined },
       subagentLimits: {
@@ -267,6 +268,7 @@ function setup(options: {
     revokes,
     retries,
     presetWrites,
+    computerUseWrites,
     applications: () => applications,
     invalidateObservation: () => {
       for (const listener of [...observationListeners]) listener()
@@ -662,13 +664,13 @@ test('a pending accepted action paints Waiting with no cancel, then shows its re
 test('an invalidated Overview risk retires before the next paint and the stale decision writes nothing', async () => {
   const h = setup({ columns: 120, rows: 40 })
   await openComputerUse(h)
-  await waitForText(h, 'Persistent PTC mode…')
-  for (let step = 0; step < 40; step += 1) {
-    if (/> Persistent PTC mode…/u.test(h.view())) break
+  await waitForText(h, 'Disable Computer Use…')
+  for (let step = 0; step < 60; step += 1) {
+    if (/> Disable Computer Use…/u.test(h.view())) break
     await press(h.vt, '\x1b[B')
   }
   await press(h.vt, '\r')
-  await waitForText(h, 'Enable persistent PTC mode?')
+  await waitForText(h, 'Disable Computer Use?')
   assert.match(h.view(), /Confirm \[Enter\]/u)
   h.invalidateObservation()
   // The page retires the invalidated confirmation in its observation
@@ -678,17 +680,18 @@ test('an invalidated Overview risk retires before the next paint and the stale d
   assert.doesNotMatch(h.view(), /Confirm \[Enter\]/u)
   await press(h.vt, 'y')
   await h.vt.waitForRender()
-  assert.ok(!h.calls.includes('persist'), 'the stale risk performed no write')
-  // A fresh control remains usable on the same page. The cursor still sits on
-  // the invalidated PTC action, so return to the first action before moving.
+  assert.deepEqual(h.computerUseWrites, [], 'the stale risk performed no write')
+  // A fresh control remains usable on the same page: select Request permission
+  // again with the real keyboard input.
   await waitForText(h, 'Request permission')
-  for (let step = 0; step < 40; step += 1) await press(h.vt, '\x1b[A')
-  for (let step = 0; step < 40; step += 1) {
+  for (let step = 0; step < 60; step += 1) await press(h.vt, '\x1b[A')
+  for (let step = 0; step < 60; step += 1) {
     if (/> .*Request permission/u.test(h.view())) break
     await press(h.vt, '\x1b[B')
   }
   await press(h.vt, '\r')
   await waitForText(h, 'Action: Request sent')
+  assert.deepEqual(h.requests, ['screenRecording:en-US'])
 })
 
 test('an invalidated Applications risk retires before the next paint and a fresh verb writes once', async () => {

@@ -22,6 +22,7 @@
  * @module @xmoon76/dsh-pi-tui/test/integration/host-agent-prompt-parity
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
@@ -153,7 +154,7 @@ async function splitSide(life: TestLifecycle, presetId: string, preferences: Rec
   const adapter = new CapturingAdapter()
   const host = await createRemoteApplicationHostFixture(life, presetId, { llmAdapter: adapter, preferences })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
-  const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
   return {
     host,
     adapter,

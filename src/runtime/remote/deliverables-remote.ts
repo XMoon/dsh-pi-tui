@@ -44,12 +44,12 @@ interface WorkspaceFileTextLike extends WorkspaceFileStatLike {
 export interface RemoteWorkspaceFilesNamespace {
   stat(
     sessionId: string,
-    path: string,
+    location: { readonly path: string },
     signal?: AbortSignal,
   ): Promise<RemoteResultLike<WorkspaceFileStatLike>>
   read(
     sessionId: string,
-    path: string,
+    location: { readonly path: string },
     range: { readonly offset?: number; readonly limit?: number },
     signal?: AbortSignal,
   ): Promise<RemoteResultLike<WorkspaceFileTextLike>>
@@ -81,7 +81,7 @@ export class RemoteDeliveredFileReadPort implements DeliveredFileReadPort {
   }
 
   async stat(sessionId: string, path: string, signal: AbortSignal): Promise<DeliveredFileStat> {
-    return statOf(await this.fenced('stat', signal, namespace => namespace.stat(sessionId, path, signal)))
+    return statOf(await this.fenced('stat', signal, namespace => namespace.stat(sessionId, { path }, signal)))
   }
 
   async read(
@@ -92,7 +92,7 @@ export class RemoteDeliveredFileReadPort implements DeliveredFileReadPort {
   ): Promise<DeliveredFilePage> {
     const limit = DELIVERED_FILE_PAGE_LINES
     const page = await this.fenced('read', signal, namespace =>
-      namespace.read(sessionId, path, { offset, limit }, signal))
+      namespace.read(sessionId, { path }, { offset, limit }, signal))
     return { stat: statOf(page), offset, limit, text: page.text, lines: page.lines, eof: page.eof }
   }
 

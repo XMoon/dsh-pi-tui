@@ -12,7 +12,6 @@
  * @module @xmoon76/dsh-pi-tui/host-file-port.test
  */
 
-import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -107,13 +106,10 @@ function hostFilePort(
   fdPath: string | null = null,
   ctx?: { get(name: string): unknown },
 ): HostFilePort {
-  const files = workspaceFileFixture()
   const runtime = createPiTuiHostFileReferenceRuntime({
-    workspaceFiles: () => files,
     agentFor,
     official: () => ctx?.get('fileReferences') as ReturnType<PiTuiHostFileReferenceBridgeDeps['official']>,
     fdPath,
-    workspaces: () => ctx?.get('workspaceRegistry') as ReturnType<PiTuiHostFileReferenceBridgeDeps['workspaces']>,
   })
   const generation = { id: 1 }
   return new RemoteHostFilePort(

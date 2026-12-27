@@ -572,6 +572,8 @@ const _sessionInfoShape: AssertAssignable<NativeSessionInfo, {
 const _searchShape: AssertAssignable<NativeSessionSearchResult, {
   readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
   readonly hasMore: boolean
+  readonly available: boolean
+  readonly complete: boolean
 }> = true
 const _queuedItemShape: AssertAssignable<NativeSessionQueuedItem, {
   readonly id: string
@@ -766,11 +768,13 @@ const _sessionOwnedResourcesRetired: AssertEqual<
   never
 > = true
 const _fileReadInputShape: AssertAssignable<NativeFileReadInput, {
+  readonly hostId?: string
   readonly path: string
   readonly baseFile?: string
   readonly range?: { readonly offset?: number; readonly length?: number }
   readonly signal?: AbortSignal
 }> = true
+const _fileReadInputKeys: AssertEqual<keyof NativeFileReadInput, 'hostId' | 'path' | 'baseFile' | 'range' | 'signal'> = true
 const _fileBytesShape: AssertAssignable<NativeFileBytes, {
   readonly absolutePath: string
   readonly version: string
@@ -780,10 +784,11 @@ const _fileBytesShape: AssertAssignable<NativeFileBytes, {
   readonly eof: boolean
 }> = true
 const _fileListInputShape: AssertAssignable<NativeFileListInput, {
+  readonly hostId?: string
   readonly path: string
   readonly signal?: AbortSignal
 }> = true
-const _fileListInputKeys: AssertEqual<keyof NativeFileListInput, 'path' | 'signal'> = true
+const _fileListInputKeys: AssertEqual<keyof NativeFileListInput, 'hostId' | 'path' | 'signal'> = true
 const _fileDirectoryEntryShape: AssertAssignable<NativeFileDirectoryEntry, {
   readonly name: string
   readonly type: 'file' | 'directory' | 'other'
@@ -1187,7 +1192,7 @@ test('the Native Client guide Session example typechecks against the public cont
 })
 
 test('the headless entry exports the frozen API version and attach factory', () => {
-  assert.equal(NATIVE_CLIENT_API_VERSION, 1)
+  assert.equal(NATIVE_CLIENT_API_VERSION, 2)
   assert.equal(typeof attachNativeClient, 'function')
   // The DTO assignments above are verified by the existing TypeScript check,
   // not by asserting their constant runtime value.

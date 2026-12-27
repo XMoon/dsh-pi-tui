@@ -152,7 +152,10 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(onRows.size, 'the ON projection dropped declared Web rows').toBe(declared.length)
     expect([...onRows.values()].every(state => state === 'active'),
       'the enabled Host did not activate every declared Web row').toBe(true)
-    for (const id of ['workspace-changes', 'ui-deliverables', 'device-hub', 'ui-device-info', 'remote-connection']) {
+    for (const id of [
+      'workspace-changes', 'ui-deliverables', 'device-hub', 'ui-device-info', 'remote-connection',
+      'input-trigger', 'client-commands', 'ui-code-viewer',
+    ]) {
       expect(onRows.get(id), `the enabled composition did not activate "${id}"`).toBe('active')
     }
     const serving = await scene.webServingFacts(host)
@@ -162,6 +165,15 @@ test('a disabled web frontend serves no browser application until explicitly ena
     expect(serving.cookieIssued, 'the token exchange minted no cookie').toBe(true)
     expect(serving.hasModuleLoader, 'the index carries no official module loader').toBe(true)
     expect(serving.graphEntries, 'the index carries no browser graph').toBeGreaterThan(0)
+    for (const packageId of [
+      '@deepseek-ai/dsh-client-input-trigger',
+      '@deepseek-ai/dsh-client-commands',
+      '@deepseek-ai/dsh-client-ui-code-viewer',
+    ]) {
+      expect(serving.graphEntryIds, `the served Browser graph is missing "${packageId}"`).toContain(packageId)
+    }
+    expect(serving.graphEntryIds, 'the retired workflow browser package remained in the served graph')
+      .not.toContain('@deepseek-ai/dsh-client-ui-workflow-run')
     expect(serving.graphBatches.length, 'the index carries no startup bundle').toBeGreaterThan(0)
     expect(serving.graphBatches.every((batch: Record<string, any>) => batch.status === 200),
       'a declared startup bundle did not load').toBe(true)

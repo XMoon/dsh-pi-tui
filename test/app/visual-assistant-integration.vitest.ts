@@ -229,14 +229,15 @@ async function bootRealContext(
       const boundary = SessionSeq(events.length - 1)
       const seed = buildForkSeed(events as never, boundary)
       const sessionId = `fork-${randomSuffix()}`
-      const handle = await ctx.agents.create({
-        sessionId: SessionId(sessionId) as never,
+      const data = await ctx.sessionData.create(
+        SessionId(sessionId) as never,
+        { isSeeded: true },
+        { seed, inheritedEventCount: SessionLogOffset(events.length) },
+      )
+      const handle = await ctx.agents.createFromData(data, {
         agentOptions: { provider, model: 'm' },
-        seed,
-        inheritedEventCount: SessionLogOffset(events.length),
-        meta: { isSeeded: true },
         setup: () => {},
-      } as never)
+      })
       handles.set(sessionId, handle as unknown as { dispose(): Promise<void> })
       return wrap(sessionId, handle)
     },

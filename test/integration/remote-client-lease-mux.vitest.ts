@@ -150,7 +150,7 @@ export async function mountLeaseHost(life: TestLifecycle): Promise<LeaseHostStac
     hostPlatform: 'linux',
     advertisedBaseUrl: `${origin}/`,
   }
-  const unregister = (ctx.get('connection') as {
+  const unregister = (ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,

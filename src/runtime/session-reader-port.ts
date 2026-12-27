@@ -12,6 +12,7 @@
 
 import type { TurnOutlineEntryDto } from './presentation-read-port.ts'
 import type { PiTuiPerformanceProjection } from '../domain/status/performance-view.ts'
+import type { SessionSearchArchived } from '@deepseek-ai/dsh-api-session-controller/client'
 
 /** One persisted session summary (the picker's row shape, minus the
  * enriched title). */
@@ -66,10 +67,13 @@ export interface SessionContentSearchItem {
 
 /** One bounded page of authorized Session content-search hits. `hasMore`
  * means the Host search found more matches than this page carries — the
- * consumer shows a refine hint, it never auto-paginates. */
+ * consumer shows a refine hint, it never auto-paginates. `complete` is the
+ * Host's index-coverage fact: `false` while some stored history is not yet
+ * indexed, never a claim of an authoritative empty corpus. */
 export interface SessionContentSearchPage {
   readonly items: readonly SessionContentSearchItem[]
   readonly hasMore: boolean
+  readonly complete: boolean
 }
 
 /** The combined projection enrichment for one session row: the DSH `title`
@@ -150,7 +154,11 @@ export interface SessionReader {
    * Implementations must honor caller cancellation: an aborted signal
    * rejects with an abort-shaped error, never a normal empty result.
    */
-  search(query: string, signal?: AbortSignal): Promise<SessionContentSearchPage | undefined>
+  search(
+    query: string,
+    signal: AbortSignal | undefined,
+    archived: SessionSearchArchived,
+  ): Promise<SessionContentSearchPage | undefined>
   /** Host-authoritative blankness for one Session (v2 §0.6): whether the
    *  Session has no started turn — the /preset affordance authority. `undefined`
    *  means the Host authority is unavailable; it is NEVER inferred from the

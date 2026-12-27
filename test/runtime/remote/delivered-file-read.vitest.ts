@@ -140,10 +140,16 @@ test('the caller\'s cancellation is never rewritten as a Host outcome', async ()
 
 test('the read page carries the PORT page size and the Host version', async () => {
   let askedRange: { offset?: number; limit?: number } | undefined
+  let askedStatLocation: { readonly path: string; readonly hostId?: string } | undefined
+  let askedReadLocation: { readonly path: string; readonly hostId?: string } | undefined
   const port = new RemoteDeliveredFileReadPort(
     {
-      stat: async () => STAT,
-      read: async (_session, _path, range) => {
+      stat: async (_session, location) => {
+        askedStatLocation = location
+        return STAT
+      },
+      read: async (_session, location, range) => {
+        askedReadLocation = location
         askedRange = range
         return {
           ok: true,
@@ -153,7 +159,11 @@ test('the read page carries the PORT page size and the Host version', async () =
     },
     generationSource({ id: 'g1' }).source,
   )
+  await port.stat('s', '/ws/a.md', abort)
+  assert.deepEqual(askedStatLocation, { path: '/ws/a.md' })
   const page = await port.read('s', '/ws/a.md', 2, abort)
+  assert.deepEqual(askedReadLocation, { path: '/ws/a.md' })
+  assert.equal('hostId' in askedStatLocation!, false, 'a historical declaration carries no guessed hostId')
   // The caller chooses the OFFSET only: the page bound is the port's contract.
   assert.deepEqual(askedRange, { offset: 2, limit: DELIVERED_FILE_PAGE_LINES })
   assert.deepEqual(page, {

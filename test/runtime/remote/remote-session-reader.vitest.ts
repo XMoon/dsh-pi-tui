@@ -3,7 +3,6 @@ import { test } from 'vitest'
 import {
   RemoteSessionReader,
   type RemoteProjectionValues,
-  type RemoteReadResult,
   type RemoteSessionBinding,
   type RemoteSessionListRow,
   type RemoteSessionListState,
@@ -11,8 +10,8 @@ import {
 } from '../../../src/runtime/remote/session-reader-remote.ts'
 import { createObservableGenerationHarness } from '../../support/remote-generation.ts'
 import type { SessionContentSearchPage, SessionSummary } from '../../../src/runtime/session-reader-port.ts'
-import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
-import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type { SessionSearchFrame, SessionSearchStreamRequest } from '@deepseek-ai/dsh-api-session-controller/client'
+import { SessionId } from '@deepseek-ai/dsh-session'
 function listRow(
   id: string,
   updatedAt: number,
@@ -44,13 +43,27 @@ function binding(values: RemoteProjectionValues & Readonly<Record<string, unknow
   }
 }
 
+function hit(sessionId: string, snippet: string): Extract<SessionSearchFrame, { type: 'matches' }>['items'][number] {
+  return { sessionId: SessionId(sessionId), field: 'prompt', snippet, highlights: [] }
+}
+
+function streamOf(...frames: SessionSearchFrame[]): AsyncIterable<SessionSearchFrame> {
+  return (async function* () {
+    for (const frame of frames) yield frame
+  })()
+}
+
+function doneStream(overrides: Partial<Extract<SessionSearchFrame, { type: 'done' }>> = {}): AsyncIterable<SessionSearchFrame> {
+  return streamOf({ type: 'done', available: true, complete: true, hasMore: false, ...overrides })
+}
+
 function remoteSource(options: {
   state: RemoteSessionListState
   refresh?: () => Promise<void>
-  search?: (query: string, signal: AbortSignal) => Promise<RemoteReadResult<{
-    readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
-    readonly hasMore: boolean
-  }>>
+  searchStream?: (
+    request: SessionSearchStreamRequest,
+    signal: AbortSignal,
+  ) => AsyncIterable<SessionSearchFrame>
   bindings?: Readonly<Record<string, RemoteSessionBinding>>
 }): RemoteSessionsReadSource & { refreshCalls: number; searchCalls: string[] } {
   let refreshCalls = 0
@@ -64,10 +77,11 @@ function remoteSource(options: {
       refreshCalls += 1
       await options.refresh?.()
     },
-    search: async (query, signal) => {
-      searchCalls.push(query)
-      if (options.search !== undefined) return options.search(query, signal)
-      return { ok: true, value: { items: [], hasMore: false } }
+    searchStream: (request, signal) => {
+      searchCalls.push(request.query)
+      return options.searchStream === undefined
+        ? doneStream()
+        : options.searchStream(request, signal)
     },
     binding: id => options.bindings?.[id],
     get refreshCalls() { return refreshCalls },
@@ -79,7 +93,7 @@ function directRow(id: string, updatedAt: number, extra: Partial<SessionSummary>
   return { id, updatedAt, createdAt: updatedAt, live: false, ...extra }
 }
 
-const emptyPage = (): SessionContentSearchPage => ({ items: [], hasMore: false })
+const emptyPage = (): SessionContentSearchPage => ({ items: [], hasMore: false, complete: true })
 
 test('list maps official ids/order/activity and never treats running as Direct live', async () => {
   const generations = createObservableGenerationHarness()
@@ -120,7 +134,7 @@ test('read operations never touch a write-capable source surface', async () => {
   const reader = new RemoteSessionReader(guarded, generations.source)
   const rows = await reader.list(undefined)
   await reader.projectionBatch(rows ?? [])
-  await reader.search('fixture')
+  await reader.search('fixture', undefined, 'include')
   assert.deepEqual(writes, [])
 })
 
@@ -251,147 +265,139 @@ test('projectionBatch rejects pre-aborted calls and returns no values while disc
   assert.deepEqual(await reader.projectionBatch([directRow('missing', 1)]), new Map())
 })
 
-test('search maps successful pages, including an established empty page', async () => {
+test('search maps multi-batch streamed matches in order with authoritative done flags', async () => {
   const generations = createObservableGenerationHarness()
   let receivedSignal: AbortSignal | undefined
+  let receivedRequest: SessionSearchStreamRequest | undefined
   const source = remoteSource({
     state: state([], {}),
-    search: async (_query, signal) => {
+    searchStream: (request, signal) => {
+      receivedRequest = request
       receivedSignal = signal
-      return {
-        ok: true,
-        value: {
-          items: [{ sessionId: 'session-a', snippet: 'answer' }],
-          hasMore: false,
-        },
-      }
+      return streamOf(
+        { type: 'matches', items: [hit('session-a', 'answer')] },
+        { type: 'matches', items: [hit('session-b', 'second')] },
+        { type: 'done', hasMore: true, available: true, complete: false },
+      )
     },
   })
   const reader = new RemoteSessionReader(source, generations.source)
-  assert.deepEqual(await reader.search('needle'), {
-    items: [{ sessionId: 'session-a', snippet: 'answer' }],
-    hasMore: false,
+  assert.deepEqual(await reader.search('needle', undefined, 'include'), {
+    items: [
+      { sessionId: 'session-a', snippet: 'answer' },
+      { sessionId: 'session-b', snippet: 'second' },
+    ],
+    hasMore: true,
+    complete: false,
   })
+  assert.deepEqual(receivedRequest, { query: 'needle', archived: 'include' })
   assert.ok(receivedSignal !== undefined)
-  assert.deepEqual(await new RemoteSessionReader(remoteSource({ state: state([], {}) }), generations.source).search('empty'), emptyPage())
+  assert.equal(source.searchCalls[0], 'needle')
+  assert.deepEqual(
+    await new RemoteSessionReader(remoteSource({ state: state([], {}) }), generations.source).search('empty', undefined, 'exclude'),
+    emptyPage(),
+  )
 })
 
-test('search maps disabled capability to unavailable but preserves business failures', async () => {
+test('search maps unavailable provider frames to undefined while preserving business failures', async () => {
   const generations = createObservableGenerationHarness()
-  const disabled = remoteSource({
+  const unavailable = remoteSource({
     state: state([], {}),
-    search: async () => ({ ok: false, error: { code: 'SESSION_QUERY_SEARCH_DISABLED' } }),
+    searchStream: () => doneStream({ available: false, complete: false }),
   })
-  assert.equal(await new RemoteSessionReader(disabled, generations.source).search('needle'), undefined)
+  assert.equal(await new RemoteSessionReader(unavailable, generations.source).search('needle', undefined, 'exclude'), undefined)
 
   const failure = { code: 'session/backend-failed', message: 'not empty' }
   const failed = remoteSource({
     state: state([], {}),
-    search: async () => ({ ok: false, error: failure }),
+    searchStream: () => ({
+      async *[Symbol.asyncIterator]() { throw failure },
+    }),
   })
   await assert.rejects(
-    new RemoteSessionReader(failed, generations.source).search('needle'),
+    new RemoteSessionReader(failed, generations.source).search('needle', undefined, 'exclude'),
     error => error === failure,
   )
 
   const internalFailure = { code: 'gateway/internal', message: 'session search failed unexpectedly' }
   const internalFailed = remoteSource({
     state: state([], {}),
-    search: async () => ({ ok: false, error: internalFailure }),
+    searchStream: () => ({
+      async *[Symbol.asyncIterator]() { throw internalFailure },
+    }),
   })
   await assert.rejects(
-    new RemoteSessionReader(internalFailed, generations.source).search('needle'),
+    new RemoteSessionReader(internalFailed, generations.source).search('needle', undefined, 'exclude'),
     error => error === internalFailure,
   )
 })
 
-test('maps the official rc1 unmounted session-query error shape to unavailable', async () => {
+test('search rejects a missing done frame and preserves abort semantics', async () => {
   const generations = createObservableGenerationHarness()
-  // ApiSessionList in rc1 uses this exact generic RemoteError because the
-  // deployment capability is absent; generic gateway/internal failures must
-  // still propagate (covered above).
-  const officialError = new RemoteError(
-    'gateway/internal',
-    'session search is unavailable: this deployment does not mount @deepseek-ai/dsh-session-query',
-    {},
-  )
-  const source = remoteSource({
+  const missingDone = remoteSource({
     state: state([], {}),
-    search: async () => ({ ok: false, error: officialError }),
+    searchStream: () => streamOf({ type: 'matches', items: [hit('session-a', 'partial')] }),
   })
-
-  assert.equal(await new RemoteSessionReader(source, generations.source).search('needle'), undefined)
-})
-
-test('maps the official rc1 disabled-search wrapper to unavailable', async () => {
-  const generations = createObservableGenerationHarness()
-  const queryError = new SessionQueryError(
-    'session search is disabled: this deployment configures the session-query index with openAt "never"',
-    'SESSION_QUERY_SEARCH_DISABLED',
+  await assert.rejects(
+    new RemoteSessionReader(missingDone, generations.source).search('needle', undefined, 'exclude'),
+    /ended without done/u,
   )
-  const officialError = new RemoteError(
-    'gateway/internal',
-    `session search failed: ${String(queryError)}`,
-    {},
-  )
-  assert.equal(
-    officialError.message,
-    'session search failed: SessionQueryError: session search is disabled: '
-      + 'this deployment configures the session-query index with openAt "never"',
-  )
-  const source = remoteSource({
-    state: state([], {}),
-    search: async () => ({ ok: false, error: officialError }),
-  })
 
-  assert.equal(await new RemoteSessionReader(source, generations.source).search('needle'), undefined)
-})
-
-test('search preserves abort semantics and does not turn cancellation into empty results', async () => {
-  const generations = createObservableGenerationHarness()
   const controller = new AbortController()
   controller.abort()
   let calls = 0
   const source = remoteSource({
     state: state([], {}),
-    search: async () => {
+    searchStream: () => {
       calls += 1
-      return { ok: true, value: { items: [], hasMore: false } }
+      return doneStream()
     },
   })
   const reader = new RemoteSessionReader(source, generations.source)
-  await assert.rejects(reader.search('needle', controller.signal), /abort/i)
+  await assert.rejects(reader.search('needle', controller.signal, 'exclude'), /abort/i)
   assert.equal(calls, 0)
 
   const cancelled = remoteSource({
     state: state([], {}),
-    search: async () => ({ ok: false, error: { code: 'gateway/cancelled' } }),
+    searchStream: () => ({
+      async *[Symbol.asyncIterator]() { throw { code: 'gateway/cancelled' } },
+    }),
   })
-  await assert.rejects(new RemoteSessionReader(cancelled, generations.source).search('needle'), /abort/i)
+  await assert.rejects(new RemoteSessionReader(cancelled, generations.source).search('needle', undefined, 'exclude'), /abort/i)
 
   const duringController = new AbortController()
   const during = remoteSource({
     state: state([], {}),
-    search: async (_query, signal) => new Promise((_resolve, reject) => {
-      signal.addEventListener('abort', () => { reject({ code: 'gateway/cancelled' }) }, { once: true })
+    searchStream: (_request, signal) => ({
+      async *[Symbol.asyncIterator]() {
+        yield await new Promise<SessionSearchFrame>((_resolve, reject) => {
+          signal.addEventListener('abort', () => { reject({ code: 'gateway/cancelled' }) }, { once: true })
+        })
+      },
     }),
   })
-  const pending = new RemoteSessionReader(during, generations.source).search('needle', duringController.signal)
+  const pending = new RemoteSessionReader(during, generations.source).search('needle', duringController.signal, 'exclude')
   duringController.abort()
   await assert.rejects(pending, /abort/i)
 })
 
 test('search discards a result whose Connection generation changed while it was in flight', async () => {
   const generations = createObservableGenerationHarness()
-  const deferred = Promise.withResolvers<RemoteReadResult<SessionContentSearchPage>>()
+  const deferred = Promise.withResolvers<void>()
   const source = remoteSource({
     state: state([], {}),
-    search: async () => deferred.promise,
+    searchStream: () => ({
+      async *[Symbol.asyncIterator]() {
+        await deferred.promise
+        yield { type: 'matches', items: [hit('stale', 'old match')] } as const
+        yield { type: 'done', available: true, complete: true, hasMore: false } as const
+      },
+    }),
   })
   const reader = new RemoteSessionReader(source, generations.source)
-  const pending = reader.search('needle')
+  const pending = reader.search('needle', undefined, 'exclude')
   generations.set({ id: 2 })
-  deferred.resolve({ ok: true, value: { items: [{ sessionId: 'stale', snippet: 'old match' }], hasMore: false } })
+  deferred.resolve()
   assert.equal(await pending, undefined)
 })
 

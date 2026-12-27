@@ -15,6 +15,7 @@
  * @module @xmoon76/dsh-pi-tui/remote-preferences-and-settings-write.vitest
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -177,7 +178,7 @@ test('Settings confirmations persist each canonical prompt preference and reach 
       .catch(error => { throw new Error(`${error}: readiness=${config.configReadiness()}, document=${JSON.stringify(config.tuiSettings?.get())}, frame=\n${frame()}`) })
     // The Settings journey tests prompt preferences, not the separate Client
     // presence owner. Establish eligibility through the real Host ACK.
-    const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
     life.defer(() => peer.dispose())
     const ack = parsePresenceSyncResult(await host.ctx.typertGateway.invoke({
       namespace: PI_TUI_PROMPT_PRESENCE_NAMESPACE,

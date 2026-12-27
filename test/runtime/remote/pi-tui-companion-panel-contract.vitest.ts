@@ -5,6 +5,7 @@
  * @module @xmoon76/dsh-pi-tui/runtime/remote/pi-tui-companion-panel-contract
  */
 
+import { hostConnection } from '../../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { remoteErrorOf, type PeerScope } from '@deepseek-ai/dsh-typert-protocol'
@@ -40,7 +41,7 @@ async function wireHost(life: ReturnType<typeof testLifecycle>): Promise<Wire> {
     host,
     gateway,
     ownerPeer: () => {
-      const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+      const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
       peers.push(peer)
       return peer
     },

@@ -477,7 +477,7 @@ function main() {
     writeFileSync(join(nativeConsumer, 'package.json'), '{"type":"module"}\n')
     writeFileSync(join(nativeConsumer, 'index.ts'), [
       "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeScheduleAtInput, type NativeScheduleCatalogEntry, type NativeScheduleCronInput, type NativeScheduleCreateInput, type NativeScheduleCreateResult, type NativeScheduleDailyInput, type NativeScheduleDeliveryLimits, type NativeScheduleDeliveryReceipt, type NativeScheduleDeliveryRecord, type NativeScheduleDeliveryRetentionBounds, type NativeScheduleEditInput, type NativeScheduleEditResult, type NativeScheduleHistoryInput, type NativeScheduleHistoryPage, type NativeScheduleListInput, type NativeScheduleListResult, type NativeScheduleLocalAtInput, type NativeSchedulePatch, type NativeScheduleRecord, type NativeScheduleRunResult, type NativeScheduleSessionCreateSpec, type NativeScheduleTarget, type NativeScheduleTargetRequest, type NativeScheduleTiming, type NativeScheduleWeeklyInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeMcpAuthorizationReason, type NativeMcpCloseResult, type NativeMcpProbeFailure, type NativeMcpProbeResult, type NativeMcpProbeSuccess, type NativeMcpRestartResult, type NativeMcpServerStatus, type NativeMcpServerView, type NativeInteractionMode, type NativeInteractionRef, type NativeInteractionRespondResult, type NativeLiveApprovalDecision, type NativeObservedApproval, type NativeObservedInteraction, type NativeObservedInteractionsSnapshot, type NativeObservedQuestion, type NativeQuestionItem, type NativeReadPendingInteractionsOptions, type NativeRespondInteractionOptions, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
-                  'const version: 1 = NATIVE_CLIENT_API_VERSION',
+                  'const version: 2 = NATIVE_CLIENT_API_VERSION',
           'async function scopedOpen(client: NativeClient, sessionId: string) {',
           '  const options: NativeOpenSessionOptions = { systemPromptAppend: "canary", mcpServers: [{ name: "s", command: "/bin/true", args: [], env: [] }] }',
           '  const result: NativeOpenResult = await client.openSession(sessionId, options)',
@@ -535,7 +535,7 @@ function main() {
 '  return [result.kind, result.code] as const',
 '}',
 'async function listWorkspaceFiles(client: NativeClient, sessionId: string, signal: AbortSignal) {',
-'  const input: NativeFileListInput = { path: ".", signal }',
+'  const input: NativeFileListInput = { path: "/host/workspace", signal }',
 '  const result: NativeCancellableReadResult<NativeFileDirectoryListing> = await client.listFiles(sessionId, input)',
 '  if (result.kind !== "ok") return [result.kind, result.code] as const',
 '  const listing: NativeFileDirectoryListing = result.value',
@@ -606,7 +606,7 @@ function main() {
       'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
       'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
       'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
-      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
+      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "/host/workspace/README.md", range: { offset: 0, length: 4 }, signal })',
       '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
       '  const stop = await client.stopJob(sessionId, jobId)',
       '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
@@ -625,6 +625,7 @@ function main() {
       'async function passiveReads(sessionId: string, signal: AbortSignal) {',
       '  const list = await client.listSessions({ signal })',
       '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
+      '  if (search.kind === "ok") { const flags: readonly [boolean, boolean, boolean] = [search.value.available, search.value.complete, search.value.hasMore]; void flags }',
       '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
       '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
       '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',
@@ -705,7 +706,7 @@ function main() {
     ].join('\n'))
     const nativeImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
       "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
-      "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
+      "if (m.NATIVE_CLIENT_API_VERSION !== 2 || typeof m.attachNativeClient !== 'function') process.exit(1)",
     ].join('\n')], {
       cwd: nativeConsumer,
       env: { ...process.env, NODE_PATH: '' },
@@ -1051,13 +1052,13 @@ function main() {
         check('installed package contains dist', existsSync(join(installed, 'dist', 'index.mjs')))
         const installedImport = spawnSync(process.execPath, ['--input-type=module', '-e', [
           "const m = await import('@xmoon76/dsh-pi-tui/native-client')",
-          "if (m.NATIVE_CLIENT_API_VERSION !== 1 || typeof m.attachNativeClient !== 'function') process.exit(1)",
+          "if (m.NATIVE_CLIENT_API_VERSION !== 2 || typeof m.attachNativeClient !== 'function') process.exit(1)",
         ].join('\n')], { cwd: probeDir, encoding: 'utf8' })
         check('installed Native Client imports through its public subpath',
           installedImport.status === 0, installedImport.stderr.trim())
         writeFileSync(join(probeDir, 'native-client-types.mts'), [
           "import { attachNativeClient, NATIVE_CLIENT_API_VERSION, type NativeCancellableReadResult, type NativeClient, type NativeClientStatus, type NativeHostKernelIdentity, type NativeCreateResult, type NativeFileBytes, type NativeFileDirectoryEntry, type NativeFileDirectoryListing, type NativeFileListInput, type NativeScheduleAtInput, type NativeScheduleCatalogEntry, type NativeScheduleCronInput, type NativeScheduleCreateInput, type NativeScheduleCreateResult, type NativeScheduleDailyInput, type NativeScheduleDeliveryLimits, type NativeScheduleDeliveryReceipt, type NativeScheduleDeliveryRecord, type NativeScheduleDeliveryRetentionBounds, type NativeScheduleEditInput, type NativeScheduleEditResult, type NativeScheduleHistoryInput, type NativeScheduleHistoryPage, type NativeScheduleListInput, type NativeScheduleListResult, type NativeScheduleLocalAtInput, type NativeSchedulePatch, type NativeScheduleRecord, type NativeScheduleRunResult, type NativeScheduleSessionCreateSpec, type NativeScheduleTarget, type NativeScheduleTargetRequest, type NativeScheduleTiming, type NativeScheduleWeeklyInput, type NativeForkResult, type NativeForkSessionOptions, type NativeForkSessionValue, type NativeJob, type NativeJobFollowFrame, type NativeSessionArchiveResult, type NativeStoredImage, type NativePromptResolutionResult, type NativeSession, type NativeSessionChange, type NativeSessionConfiguration, type NativeSessionInfo, type NativeSessionPolicyRead, type NativeSessionProjections, type NativeSessionSearchResult, type NativeSessionSnapshot, type NativeSessionState, type NativeSessionView, type NativeSessionWaitResult, type NativeOpenResult, type NativeOpenSessionOptions, type NativeScopedMcpEntry, type NativeScopedMcpServer, type NativeSubagentAllowedModelRoute, type NativeSubagentModelSelection, type NativeSubagentModelSettings, type NativeSubagentModelSettingsExpected, type NativeMcpAuthorizationReason, type NativeMcpCloseResult, type NativeMcpProbeFailure, type NativeMcpProbeResult, type NativeMcpProbeSuccess, type NativeMcpRestartResult, type NativeMcpServerStatus, type NativeMcpServerView, type NativeInteractionMode, type NativeInteractionRef, type NativeInteractionRespondResult, type NativeLiveApprovalDecision, type NativeObservedApproval, type NativeObservedInteraction, type NativeObservedInteractionsSnapshot, type NativeObservedQuestion, type NativeQuestionItem, type NativeReadPendingInteractionsOptions, type NativeRespondInteractionOptions, type NativeWorkspaceRoster, type NativeWorkspaceSummary } from '@xmoon76/dsh-pi-tui/native-client'",
-          'const version: 1 = NATIVE_CLIENT_API_VERSION',
+          'const version: 2 = NATIVE_CLIENT_API_VERSION',
           'function windowsKernelBirth(kernel: NativeHostKernelIdentity): { pid: number; ownerSid: string; creationFiletime: string } | undefined {',
           '  if (kernel.platform !== "win32") return undefined',
           '  const windows: Extract<NativeHostKernelIdentity, { readonly platform: "win32" }> = kernel',
@@ -1121,7 +1122,7 @@ function main() {
 '  return [result.kind, result.code] as const',
 '}',
 'async function listWorkspaceFiles(client: NativeClient, sessionId: string, signal: AbortSignal) {',
-'  const input: NativeFileListInput = { path: ".", signal }',
+'  const input: NativeFileListInput = { path: "/host/workspace", signal }',
 '  const result: NativeCancellableReadResult<NativeFileDirectoryListing> = await client.listFiles(sessionId, input)',
 '  if (result.kind !== "ok") return [result.kind, result.code] as const',
 '  const listing: NativeFileDirectoryListing = result.value',
@@ -1192,7 +1193,7 @@ function main() {
           'function publishedId(result: NativeCreateResult): string | undefined { return result.kind === "published-with-error" ? result.sessionId : undefined }',
           'async function catalogKinds() { const models = await client.modelCatalog(); const presets = await client.listPresets(); const permissions = await client.permissionCatalog(); return [models.kind, presets.kind, permissions.kind] as const }',
       'async function rootResources(client: NativeClient, sessionId: string, jobId: string, signal: AbortSignal) {',
-      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "README.md", range: { offset: 0, length: 4 }, signal })',
+      '  const file: NativeCancellableReadResult<NativeFileBytes> = await client.readFile(sessionId, { path: "/host/workspace/README.md", range: { offset: 0, length: 4 }, signal })',
       '  const image: NativeCancellableReadResult<NativeStoredImage> = await client.readAttachment(sessionId, { attachmentId: "attachment-1", mediaType: "image/png", bytes: 1, width: 1, height: 1 }, { signal })',
       '  const stop = await client.stopJob(sessionId, jobId)',
       '  if (stop.kind === "accepted") { const outcome: "requested" | "already-finished" = stop.value.outcome; return { outcome } }',
@@ -1211,6 +1212,7 @@ function main() {
       'async function passiveReads(sessionId: string, signal: AbortSignal) {',
       '  const list = await client.listSessions({ signal })',
       '  const search: NativeCancellableReadResult<NativeSessionSearchResult> = await client.searchSessions("literal query", { signal })',
+      '  if (search.kind === "ok") { const flags: readonly [boolean, boolean, boolean] = [search.value.available, search.value.complete, search.value.hasMore]; void flags }',
       '  const info: NativeCancellableReadResult<NativeSessionInfo> = await client.readSessionInfo(sessionId, { signal })',
       '  const state: NativeCancellableReadResult<NativeSessionState> = await client.readSessionState(sessionId, { signal })',
       '  const wait: NativeCancellableReadResult<NativeSessionWaitResult> = await client.waitSession(sessionId, { signal, timeoutMs: 1000, afterSeq: 0, maxMessages: 1 })',

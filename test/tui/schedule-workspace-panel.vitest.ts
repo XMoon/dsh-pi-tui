@@ -1819,3 +1819,23 @@ test('loading and error banners paint once and leave the wide detail pane empty'
   assert.match(detailText, /Details/u)
   assert.match(detailText, /Loading task…/u, 'a real detail page keeps its loading placeholder')
 })
+
+test('a workspace-bound target paints a read-only Workspace ID fact and hides the Working directory field', () => {
+  const view = harness(workspace({
+    mode: 'editor',
+    editor: draft({
+      advanced: true,
+      target: { kind: 'new_once', workspaceId: 'workspace-9' as never, cwd: '', agentPreset: 'minimal' },
+    }),
+  }), { columns: 120, rows: 40 })
+  const lines = view.plain()
+  const text = lines.join('\n')
+  const factRow = lines.findIndex(line => line.includes('Workspace ID') && line.includes('workspace-9'))
+  assert.ok(factRow >= 0, `the Workspace ID fact is painted:\n${text}`)
+  assert.equal(text.includes('Working directory'), false, 'no writable Working directory field is painted')
+  assert.ok(text.includes('Agent preset'), 'the editable agent preset remains available')
+  assert.ok(factRow < lines.findIndex(line => line.includes('Agent preset')),
+    'the read-only Workspace ID fact appears before the focusable fields')
+  view.click(lines[factRow]!.indexOf('workspace-9') + 1, factRow)
+  assert.deepEqual(view.dispatches, [], 'clicking the read-only Workspace ID fact dispatches nothing')
+})

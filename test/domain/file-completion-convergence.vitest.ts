@@ -10,7 +10,6 @@
  * @module @xmoon76/dsh-pi-tui/file-completion-convergence.test
  */
 
-import { workspaceFileFixture } from '../support/app-harness.ts'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, onTestFinished, test } from 'vitest'
@@ -31,8 +30,7 @@ import { Context } from '@deepseek-ai/cordis'
 import LocalFileReferenceService from '@deepseek-ai/dsh-file-reference-local'
 
 function hostFilePort(deps: PiTuiHostFileReferenceBridgeDeps): HostFilePort {
-  const files = workspaceFileFixture()
-  const runtime = createPiTuiHostFileReferenceRuntime({ ...deps, workspaceFiles: () => files })
+  const runtime = createPiTuiHostFileReferenceRuntime(deps)
   const generation = { id: 1 }
   return new RemoteHostFilePort(
     {
@@ -47,7 +45,6 @@ function unavailableHostFilePort(): HostFilePort {
     agentFor: () => undefined,
     official: () => undefined,
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 
@@ -56,7 +53,7 @@ function officialSession(root: string): { readonly agent: { readonly session: { 
   const ctx = new Context()
   onTestFinished(async () => { await ctx.fiber.dispose() })
   ctx.provide('agents', { list: () => [], get: () => undefined } as never)
-  ctx.provide('workingDirectory', { ensure: async () => root } as never)
+  ctx.provide('workingDirectory', { host: () => undefined, get: () => root, ensure: async () => root } as never)
   const search = new LocalFileReferenceService(ctx)
   const agent = { session: { header: { cwd: root } } }
   return {
@@ -74,7 +71,6 @@ function workspacePort(root: string): HostFilePort {
     agentFor: (sessionId) => sessionId === root ? agent : undefined,
     official: () => official,
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 
@@ -96,7 +92,6 @@ function workspacePortFor(roots: readonly string[]): HostFilePort {
       },
     }),
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 
@@ -108,7 +103,6 @@ function sessionPort(cwd: string): HostFilePort {
     agentFor: (sessionId) => sessionId === 'session-live' ? agent : undefined,
     official: () => official,
     fdPath: null,
-    workspaces: () => undefined,
   })
 }
 

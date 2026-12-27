@@ -237,7 +237,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
       { sessionId: 'session-subagent', snippet: 'subagent is not a main row' },
       { sessionId: 'session-foreign', snippet: 'unlisted hit' },
     ],
-    hasMore: true,
+    hasMore: true, complete: true,
   }),
 }), waitForProjection = true, expectedState: 'ready' | 'loading' | 'error' = 'ready', openOptions: SessionBrowserOpenOptions = {},
   // The pane's OWN advertised capability set. A case defaults to the native Browser
@@ -403,7 +403,7 @@ test('raw query text and cursor survive a late projection while input continues'
     },
     search: async (query) => {
       searches.push(query)
-      return { items: [], hasMore: false }
+      return { items: [], hasMore: false, complete: true }
     },
   }), false, 'ready', { initialQuery: 'hello' })
   const { pane } = m
@@ -1585,7 +1585,7 @@ test('projection failure remains secondary to loading and hasMore search status'
       && message.includes('Searching session content…')
       && message.includes('Some session details are unavailable')
   })
-  page.resolve({ items: [], hasMore: true })
+  page.resolve({ items: [], hasMore: true, complete: true })
   await waitUntil('hasMore remains explicit after Host search completes', () => {
     const message = String(props(pane).message)
     return props(pane).state === 'ready'
@@ -1600,7 +1600,7 @@ test('native compact preview clamps a long Host excerpt to three lines while Det
   const m = await mounted(t, reader({
     list: async () => [row('session-current'), row('session-content', { cwd: '/workspace/other' })],
     projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: entry.id === 'session-content' ? 'Content title' : 'Current title' }])),
-    search: async () => ({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false }),
+    search: async () => ({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false, complete: true }),
   }), false, 'ready')
   const { pane } = m
   pane.key('needle')
@@ -1661,7 +1661,7 @@ test('Search keyboard navigation follows the painted cards, not the Browse proje
         { sessionId: 'session-content', snippet: 'content hit' },
         { sessionId: 'session-other', snippet: 'other hit' },
       ],
-      hasMore: false,
+      hasMore: false, complete: true,
     }),
   }), false, 'ready', {}, { sessionBrowser: true }, undefined, {
     sessionBrowserView: view,
@@ -1875,7 +1875,7 @@ test('host migration-required state is read-only in row detail, content hits, an
     projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, { title: `${entry.id} title` }])),
     search: async () => ({
       items: [{ sessionId: 'session-other', snippet: 'Host content excerpt' }],
-      hasMore: false,
+      hasMore: false, complete: true,
     }),
   }), false)
   const { pane } = m
@@ -2370,7 +2370,7 @@ test('TSP PR2: a Search-result snapshot reports Search provenance', () => {
     rows: [row('session-current'), row('session-other')],
     query: 'needle',
     resumePending: false,
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row('session-other'), source: 'Content', snippet: 'hit' }],
     hasMore: false,
     listRevision: 1,
@@ -2440,7 +2440,7 @@ test('TSP PR3: an accepted Search result removal exits Details and a late exact 
     rows,
     query: 'needle',
     resumePending: false,
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [],
     hasMore: false,
     listRevision: 2,
@@ -2454,7 +2454,7 @@ test('TSP PR3: an accepted Search result removal exits Details and a late exact 
     rows,
     query: 'needle',
     resumePending: false,
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [],
     hasMore: false,
     listRevision: 2,
@@ -2489,7 +2489,7 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
         { sessionId: 'session-other', snippet: 'other host hit' },
         { sessionId: 'session-content', snippet: 'content host hit' },
       ],
-      hasMore: false,
+      hasMore: false, complete: true,
     }),
   }), false)
   const { pane } = m
@@ -2655,7 +2655,7 @@ function archiveReader(): SessionReader {
         { sessionId: 'session-other', snippet: 'other hit' },
         { sessionId: 'session-archived', snippet: 'archived hit' },
       ],
-      hasMore: false,
+      hasMore: false, complete: true,
     }),
   })
 }
@@ -3167,7 +3167,7 @@ test('the only-known empty archived view states No archived sessions and never f
     rows: [archiveRows()[0]!, archiveRows()[1]!],
     query: 'needle',
     resumePending: false,
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [],
     hasMore: false,
     listRevision: 2,
@@ -3303,7 +3303,7 @@ test('the only-known empty archived view states No archived sessions and never f
     rows: [archiveRows()[0]!, archiveRows()[1]!],
     query: 'needle',
     resumePending: false,
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [],
     hasMore: false,
     listRevision: 3,
@@ -3823,7 +3823,7 @@ test('the danger confirmation defaults to Cancel, dispatches ONE stop and withho
       title: `${entry.id} title`,
       preset: 'reviewer',
     }])),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   }), false, 'ready', {}, { sessionBrowser: true },
     archiveWorkspaceFacts(), {
       onAddDirectory: () => {},
@@ -5039,4 +5039,44 @@ test('an action token from a retired Folder page visit is inert', async (t) => {
   assert.equal(pane.frameCount(), frames, 'an action token from the retired visit repaints nothing')
   assert.deepEqual(renames, [], 'and dispatches nothing')
   assert.equal(m.fatals.length, 0)
+})
+
+test('incomplete search coverage paints Index incomplete and never claims a complete empty', async (t) => {
+  const withHit = await mounted(t, reader({
+    list: async () => archiveRows(),
+    projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: `${entry.id} title`, preset: 'reviewer' }])),
+    search: async () => ({
+      items: [{ sessionId: 'session-other', snippet: 'other hit' }],
+      hasMore: true,
+      complete: false,
+    }),
+  }), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), { onAddDirectory: () => {} })
+  withHit.pane.key('needle')
+  await waitUntil('the incomplete search card is ready', () =>
+    props(withHit.pane).layout === 'cards' && props(withHit.pane).state === 'ready')
+  assert.match(String(props(withHit.pane).message), /Index incomplete/u)
+  assert.match(String(props(withHit.pane).message), /refine the query/u)
+
+  const empty = await mounted(t, reader({
+    list: async () => archiveRows(),
+    projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: `${entry.id} title`, preset: 'reviewer' }])),
+    search: async () => ({ items: [], hasMore: false, complete: false }),
+  }), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), { onAddDirectory: () => {} })
+  empty.pane.key('needle')
+  await waitUntil('the incomplete empty card is ready', () =>
+    props(empty.pane).layout === 'cards' && props(empty.pane).state === 'ready')
+  assert.equal(props(empty.pane).empty, 'No matches in indexed content yet')
+  assert.match(String(props(empty.pane).message), /Index incomplete/u)
+})
+
+test('an unknown local archive membership states unknown in a completed empty Only search', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    unknownArchiveFacts(), { onAddDirectory: () => {}, sessionBrowserView: view })
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('the completed Only search has no locally eligible rows', () =>
+    props(pane).layout === 'cards' && props(pane).state === 'ready'
+    && props(pane).empty === 'Archive unavailable — Session archive state is unknown')
 })

@@ -19,7 +19,7 @@ interface HarnessState {
   target: NativeReadFailure | undefined
   hasList: boolean
   onAwait: (() => void) | undefined
-  list: (sessionId: string, path: string, signal: AbortSignal) => Promise<RemoteResult<unknown>>
+  list: (sessionId: string, location: { readonly path: string; readonly hostId?: string }, signal: AbortSignal) => Promise<RemoteResult<unknown>>
 }
 
 const RAW_LISTING = {
@@ -59,7 +59,7 @@ function makeHarness(options: {
   const calls = {
     admitted: 0,
     released: 0,
-    list: [] as Array<{ readonly sessionId: string; readonly path: string; readonly signal: AbortSignal }>,
+    list: [] as Array<{ readonly sessionId: string; readonly location: { readonly path: string; readonly hostId?: string }; readonly signal: AbortSignal }>,
   }
   const deps: NativeFileListReadDeps = {
     admitRootRead: signal => {
@@ -129,9 +129,9 @@ function makeHarness(options: {
       return candidate
     },
     hasList: () => state.hasList,
-    list: async (sessionId, path, signal) => {
-      calls.list.push({ sessionId, path, signal })
-      return await state.list(sessionId, path, signal)
+    list: async (sessionId, location, signal) => {
+      calls.list.push({ sessionId, location, signal })
+      return await state.list(sessionId, location, signal)
     },
   }
   return { state, calls, deps }
@@ -144,8 +144,8 @@ function isInvalidInput(error: unknown): boolean {
 test('listFiles validates a non-empty Session id and explicit Host path before admission', async () => {
   const harness = makeHarness()
   for (const [sessionId, input] of [
-    ['', { path: '.' }],
-    ['   ', { path: '.' }],
+    ['', { path: '/host/workspace' }],
+    ['   ', { path: '/host/workspace' }],
     ['session-1', { path: '' }],
     ['session-1', { path: '   ' }],
     ['session-1', null],
@@ -161,7 +161,7 @@ test('a pre-aborted caller signal is not-dispatched without a remote list call',
   const harness = makeHarness()
   const abort = new AbortController()
   abort.abort(new Error('caller pre-abort'))
-  const result = await listRootFiles('session-1', { path: '.', signal: abort.signal }, harness.deps)
+  const result = await listRootFiles('session-1', { path: '/host/workspace', signal: abort.signal }, harness.deps)
   assert.equal(result.kind, 'not-dispatched')
   assert.equal(result.kind === 'not-dispatched' ? result.code : undefined, 'NATIVE_READ_NOT_DISPATCHED')
   assert.equal(harness.calls.list.length, 0)
@@ -170,12 +170,12 @@ test('a pre-aborted caller signal is not-dispatched without a remote list call',
 
 test('a closed root stays closed and a disconnected root stays unavailable without dispatch', async () => {
   const closed = makeHarness({ closed: true, generation: undefined })
-  const closedResult = await listRootFiles('session-1', { path: '.' }, closed.deps)
+  const closedResult = await listRootFiles('session-1', { path: '/host/workspace' }, closed.deps)
   assert.equal(closedResult.kind, 'closed')
   assert.equal(closedResult.kind === 'closed' ? closedResult.code : undefined, 'NATIVE_CLIENT_CLOSED')
 
   const disconnected = makeHarness({ generation: undefined })
-  const disconnectedResult = await listRootFiles('session-1', { path: '.' }, disconnected.deps)
+  const disconnectedResult = await listRootFiles('session-1', { path: '/host/workspace' }, disconnected.deps)
   assert.equal(disconnectedResult.kind, 'unavailable')
   assert.equal(disconnectedResult.kind === 'unavailable' ? disconnectedResult.code : undefined, 'NATIVE_DISCONNECTED')
   assert.equal(closed.calls.list.length + disconnected.calls.list.length, 0)
@@ -185,7 +185,7 @@ test('a known stale child is stale and never falls back to an ordinary Session r
   const harness = makeHarness({
     target: { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'The child is expired.' },
   })
-  const result = await listRootFiles('child-1', { path: '.' }, harness.deps)
+  const result = await listRootFiles('child-1', { path: '/host/workspace' }, harness.deps)
   assert.equal(result.kind, 'stale')
   assert.equal(harness.calls.list.length, 0)
   assert.equal(harness.calls.released, 1)
@@ -194,7 +194,7 @@ test('a known stale child is stale and never falls back to an ordinary Session r
 test('generation replacement during the read settles stale after the response maps', async () => {
   const harness = makeHarness()
   harness.state.onAwait = () => { harness.state.generation = {} }
-  const result = await listRootFiles('session-1', { path: '.' }, harness.deps)
+  const result = await listRootFiles('session-1', { path: '/host/workspace' }, harness.deps)
   assert.equal(result.kind, 'stale')
   assert.equal(result.kind === 'stale' ? result.code : undefined, 'NATIVE_GENERATION_STALE')
   assert.equal(harness.calls.list.length, 1)
@@ -207,7 +207,7 @@ test('a caller abort after dispatch settles unavailable NATIVE_READ_CANCELLED', 
     harness.state.callerAborted = true
     return { ok: true, value: listing() }
   }
-  const result = await listRootFiles('session-1', { path: '.' }, harness.deps)
+  const result = await listRootFiles('session-1', { path: '/host/workspace' }, harness.deps)
   assert.equal(result.kind, 'unavailable')
   assert.equal(result.kind === 'unavailable' ? result.code : undefined, 'NATIVE_READ_CANCELLED')
   assert.equal(harness.calls.list.length, 1)
@@ -216,7 +216,7 @@ test('a caller abort after dispatch settles unavailable NATIVE_READ_CANCELLED', 
 
 test('a missing workspaceFiles.list method is unsupported and releases admission', async () => {
   const harness = makeHarness({ hasList: false })
-  const result = await listRootFiles('session-1', { path: '.' }, harness.deps)
+  const result = await listRootFiles('session-1', { path: '/host/workspace' }, harness.deps)
   assert.equal(result.kind, 'unsupported')
   assert.equal(result.kind === 'unsupported' ? result.code : undefined, 'NATIVE_WORKSPACE_FILES_LIST_UNSUPPORTED')
   assert.equal(harness.calls.list.length, 0)
@@ -228,7 +228,7 @@ test('gateway method/invocation availability failures stay unsupported with the 
     const harness = makeHarness({
       list: async () => ({ ok: false, error: { code, message: `official ${code}` } } as never),
     })
-    const result = await listRootFiles('session-1', { path: '.' }, harness.deps)
+    const result = await listRootFiles('session-1', { path: '/host/workspace' }, harness.deps)
     assert.equal(result.kind, 'unsupported')
     assert.equal(result.kind === 'unsupported' ? result.code : undefined, code)
     assert.equal(result.kind === 'unsupported' ? result.message : undefined, `official ${code}`)
@@ -241,7 +241,7 @@ test('official workspace refusals stay rejected business failures', async () => 
     const harness = makeHarness({
       list: async () => ({ ok: false, error: { code, message: `refused ${code}` } } as never),
     })
-    const result = await listRootFiles('session-1', { path: '../outside' }, harness.deps)
+    const result = await listRootFiles('session-1', { path: '/host/outside' }, harness.deps)
     assert.equal(result.kind, 'rejected')
     assert.equal(result.code, code)
     assert.equal(result.kind === 'rejected' ? result.message : undefined, `refused ${code}`)
@@ -261,7 +261,7 @@ test('a malformed official listing maps to unavailable NATIVE_INVALID_RESPONSE',
   ]
   for (const value of malformed) {
     const harness = makeHarness({ list: async () => ({ ok: true, value }) })
-    const result = await listRootFiles('session-1', { path: '.' }, harness.deps)
+    const result = await listRootFiles('session-1', { path: '/host/workspace' }, harness.deps)
     assert.equal(result.kind, 'unavailable')
     assert.equal(result.kind === 'unavailable' ? result.code : undefined, 'NATIVE_INVALID_RESPONSE')
     assert.equal(harness.calls.released, 1)
@@ -272,7 +272,7 @@ test('a successful listing is detached from the official value and preserves Hos
   const raw = listing({ path: 'docs' })
   const original = listing({ path: 'docs' })
   const harness = makeHarness({ list: async () => ({ ok: true, value: raw }) })
-  const result = await listRootFiles('session-1', { path: 'docs' }, harness.deps)
+  const result = await listRootFiles('session-1', { path: '/host/workspace/docs' }, harness.deps)
   assert.equal(result.kind, 'ok')
   if (result.kind !== 'ok') return
   assert.deepEqual(result.value, original)
@@ -285,20 +285,22 @@ test('a successful listing is detached from the official value and preserves Hos
   ;(raw as Record<string, unknown>).path = 'mutated-path'
   ;(raw as Record<string, unknown>).truncated = true
   assert.deepEqual(result.value, original)
-  assert.equal(harness.calls.list[0]?.path, 'docs')
+  assert.equal(harness.calls.list[0]?.location.path, '/host/workspace/docs')
+  assert.equal('hostId' in harness.calls.list[0]!.location, false)
 })
 
-test('mutating the input path after dispatch does not alter the dispatched Host path', async () => {
+test('mutating the input location after dispatch does not alter the dispatched Host location', async () => {
   const gate = Promise.withResolvers<RemoteResult<unknown>>()
   const harness = makeHarness({ list: () => gate.promise })
-  const input = { path: 'docs' }
+  const input: { path: string; hostId?: string } = { path: '/host/workspace/docs', hostId: 'host-a' }
   const pending = listRootFiles('session-1', input, harness.deps)
   input.path = 'mutated'
+  input.hostId = 'mutated-host'
   gate.resolve({ ok: true, value: listing({ path: 'docs' }) })
   const result = await pending
   assert.equal(result.kind, 'ok')
   assert.equal(harness.calls.list.length, 1)
-  assert.equal(harness.calls.list[0]?.path, 'docs')
+  assert.deepEqual(harness.calls.list[0]?.location, { path: '/host/workspace/docs', hostId: 'host-a' })
 })
 
 test('directoryListingOf validates the official shape and copies optional entry sizes', () => {

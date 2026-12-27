@@ -2537,3 +2537,119 @@ test('L6: every accepted draft mutation supersedes an in-flight reload', async (
     life.controller.dispose()
   }
 })
+
+test('L6: a workspace-bound creation target stays read-only, keeps its id across kind switches and edits only the chosen fields', async () => {
+  const life = await opened()
+  try {
+    const workspaceId = 'workspace-9' as never
+    life.port.entries = [entry({
+      id: 'schedule-ws' as never,
+      title: 'Workspace task',
+      target: {
+        kind: 'new_once',
+        sessionId: 'reserved' as never,
+        create: { workspaceId, agentPreset: 'minimal' },
+      },
+    })]
+    life.controller.dispatch({ kind: 'refresh' })
+    await flush()
+    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-ws' })
+    await flush()
+    life.controller.dispatch({ kind: 'open-edit' })
+    await flush()
+    const initial = life.controller.snapshot().editor
+    assert.equal(initial?.advanced, true, 'the workspace target opens its structured creation facts')
+    assert.equal(initial?.target.kind === 'new_once' ? initial.target.workspaceId : undefined, workspaceId)
+    assert.equal(editorFields(initial!).some(field => field.id === 'target-cwd'), false,
+      'the workspace target paints no writable Working directory field')
+    assert.equal(editorFields(initial!).some(field => field.id === 'target-agent-preset'), true)
+
+    life.controller.dispatch({ kind: 'set-field', fieldId: 'target-cwd', value: '/wrong' })
+    const targetAfterCwd = life.controller.snapshot().editor?.target
+    assert.equal(targetAfterCwd?.kind === 'new_once' ? targetAfterCwd.cwd : undefined, '',
+      'a stale cwd edit changes nothing')
+    life.controller.dispatch({ kind: 'select-target-kind', target: 'new' })
+    life.controller.dispatch({ kind: 'select-target-kind', target: 'new_once' })
+    const targetAfterCycle = life.controller.snapshot().editor?.target
+    assert.equal(targetAfterCycle?.kind === 'new_once' ? targetAfterCycle.workspaceId : undefined, workspaceId,
+      'kind cycling restores the exact workspaceId')
+
+    life.controller.dispatch({ kind: 'set-field', fieldId: 'title', value: 'Renamed workspace' })
+    life.port.editResult = async () => entry({
+      id: 'schedule-ws' as never,
+      title: 'Renamed workspace',
+      target: {
+        kind: 'new_once',
+        sessionId: 'reserved' as never,
+        create: { workspaceId, agentPreset: 'minimal' },
+      },
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    })
+    life.controller.dispatch({ kind: 'save' })
+    await flush()
+    await life.controller.whenIdle()
+    const titleEdit = life.port.calls.filter(call => call.method === 'edit').at(-1)
+    assert.deepEqual(titleEdit?.args[0], {
+      id: 'schedule-ws',
+      action: 'update',
+      patch: { title: 'Renamed workspace' },
+      expectedUpdatedAt: '2026-01-01T08:00:00.000Z',
+    }, 'an untouched workspace target is never re-sent')
+
+    life.port.entries = [entry({
+      id: 'schedule-ws' as never,
+      title: 'Renamed workspace',
+      target: {
+        kind: 'new_once',
+        sessionId: 'reserved' as never,
+        create: { workspaceId, agentPreset: 'minimal' },
+      },
+      updatedAt: '2026-01-02T00:00:00.000Z',
+    })]
+    life.controller.dispatch({ kind: 'open-edit' })
+    await flush()
+    life.controller.dispatch({ kind: 'set-field', fieldId: 'target-agent-preset', value: 'ptc' })
+    life.port.editResult = async () => entry({
+      id: 'schedule-ws' as never,
+      title: 'Renamed workspace',
+      target: {
+        kind: 'new_once',
+        sessionId: 'reserved' as never,
+        create: { workspaceId, agentPreset: 'ptc' },
+      },
+      updatedAt: '2026-01-03T00:00:00.000Z',
+    })
+    life.controller.dispatch({ kind: 'save' })
+    await flush()
+    await life.controller.whenIdle()
+    const presetEdit = life.port.calls.filter(call => call.method === 'edit').at(-1)
+    assert.deepEqual((presetEdit?.args[0] as { readonly patch?: { readonly target?: unknown } }).patch?.target, {
+      kind: 'new_once',
+      create: { workspaceId, agentPreset: 'ptc' },
+    }, 'the edited agent preset re-encodes the exact workspaceId without a cwd')
+
+    life.port.viewResults.set('schedule-ws', entry({
+      id: 'schedule-ws' as never,
+      title: 'Renamed workspace',
+      target: {
+        kind: 'new_once',
+        sessionId: 'reserved' as never,
+        create: { workspaceId: 'workspace-10' as never, agentPreset: 'ptc' },
+      },
+      updatedAt: '2026-01-04T00:00:00.000Z',
+    }))
+    life.controller.dispatch({ kind: 'open-detail', id: 'schedule-ws' })
+    await flush()
+    life.controller.dispatch({ kind: 'open-edit' })
+    await flush()
+    reloadNow(life)
+    await flush()
+    const reloaded = life.controller.snapshot().editor
+    assert.equal(reloaded?.advanced, true)
+    assert.equal(reloaded?.target.kind === 'new_once' ? reloaded.target.workspaceId : undefined, 'workspace-10',
+      'a reload adopts the Host workspaceId while keeping the read-only target shape')
+    assert.equal(editorFields(reloaded!).some(field => field.id === 'target-cwd'), false)
+  } finally {
+    life.controller.dispose()
+  }
+})

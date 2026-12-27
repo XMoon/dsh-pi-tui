@@ -593,6 +593,19 @@ test('source leak gate accepts prose but rejects source dependency specs and pat
     version: '0.4.0-alpha.1',
   }, { 'dist/index.mjs': 'const source = "C:\\runner\\deepseek-harness"\n' })
   expectDistributionFailure(() => assertNoSourceLeak(badWindows), /source leak/u)
+
+  const fixedLinuxbrew = tarPackage(directory, 'fixed-linuxbrew.tgz', {
+    name: '@xmoon76/dsh-pi-tui',
+    version: '0.4.0-alpha.1',
+  }, {
+    'dist/local-host.mjs': 'const dirs = ["/home/linuxbrew/.linuxbrew/bin", "/home/linuxbrew/.linuxbrew/sbin"]\n',
+  })
+  assert.doesNotThrow(() => assertNoSourceLeak(fixedLinuxbrew))
+  const nestedLinuxbrew = tarPackage(directory, 'nested-linuxbrew.tgz', {
+    name: '@xmoon76/dsh-pi-tui',
+    version: '0.4.0-alpha.1',
+  }, { 'dist/index.mjs': 'const source = "/home/linuxbrew/.linuxbrew/bin/private/source.ts"\n' })
+  expectDistributionFailure(() => assertNoSourceLeak(nestedLinuxbrew), /source leak/u)
 })
 
 test('the structured archive listing rejects link escapes with the same strictness for symlinks and hardlinks', (t) => {

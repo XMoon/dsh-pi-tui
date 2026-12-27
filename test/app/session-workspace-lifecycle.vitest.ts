@@ -572,7 +572,7 @@ function harness(options: {
       [OTHER, { title: 'Other session' }],
       [THIRD, { title: 'Third session' }],
     ])),
-    search: options.search ?? (async () => ({ items: [], hasMore: false })),
+    search: options.search ?? (async () => ({ items: [], hasMore: false, complete: true })),
     blank: () => undefined,
     measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -834,7 +834,7 @@ test('/sessions opens the ONE fullscreen lease and lists sibling official Worksp
 test('global search remains a flat union and Host-only hits still paint', async () => {
   const h = harness({
     currentSessionId: CURRENT,
-    search: async () => ({ items: [{ sessionId: OTHER, snippet: 'host excerpt without the literal term' }], hasMore: false }),
+    search: async () => ({ items: [{ sessionId: OTHER, snippet: 'host excerpt without the literal term' }], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -1773,16 +1773,20 @@ test('a roster refresh drops search results for removed Sessions before the next
     search: async () => {
       searchCalls += 1
       if (searchCalls === 1) {
-        return { items: [{ sessionId: OTHER, snippet: 'needle in other' }], hasMore: false }
+        return { items: [{ sessionId: OTHER, snippet: 'needle in other' }], hasMore: false, complete: true }
       }
       // The refreshed Host search is HELD: only the accepted roster can close
       // the stale result in this window.
       await new Promise<void>(resolve => heldSearches.push(resolve))
-      return { items: [], hasMore: false }
+      return { items: [], hasMore: false, complete: true }
     },
   })
   await h.runSessions('')
   await h.vt.waitForRender()
+  h.facts.handles[0]!.push(baseline(
+    { workspaceId: 'ws-a', path: '/ws', title: 'project-a', sessionIds: [CURRENT, OTHER] },
+  ))
+  await waitUntil(() => h.view().includes('project-a · 2'), 'the official baseline is proved')
   h.vt.sendInput('/')
   await h.vt.waitForRender()
   h.vt.sendInput('needle')

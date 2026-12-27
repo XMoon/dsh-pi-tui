@@ -232,20 +232,26 @@ function fixtureMock() {
   // The generated Remote proxy wraps a one-object request as `{ request }`.
   // Content search matches a whitespace-delimited token of a fixture message,
   // the way the Host's full-text index does (so a hyphenated non-token misses).
-  mock.unary('session/search', (args) => {
-    const request = args?.request ?? args
+  mock.stream('session/searchStream', (args, stream) => {
+    const first = Array.isArray(args) ? args[0] : args
+    const request = first?.request ?? first
     const query = String((typeof request === 'string' ? request : request?.query) ?? '').trim().toLowerCase()
     const hit = query !== '' && LOG.some(entry => {
       const text = entry.event.data?.content?.[0]?.text
       return typeof text === 'string' && text.toLowerCase().split(/\s+/).includes(query)
     })
-    return ok(hit
-      ? { items: [{ sessionId: SESSION_ID, snippet: 'fixture needle' }], hasMore: false }
-      : { items: [], hasMore: false })
+    stream.push({
+      type: 'matches',
+      items: hit
+        ? [{ sessionId: SESSION_ID, field: 'prompt', snippet: 'fixture needle', highlights: [{ start: 8, end: 14 }] }]
+        : [],
+    })
+    stream.push({ type: 'done', hasMore: false, available: true, complete: true })
+    stream.end()
   })
   // One contiguous backwards page: the newest `maxMessages` records strictly
   // before the requested cursor, with `hasMore` reporting any older remainder.
-  mock.unary('session/page', (args) => {
+  mock.unary('session/events', (args) => {
     const request = args?.request ?? args
     const beforeSeq = request?.beforeSeq ?? request?.throughSeq ?? TAIL_CURSOR + 1
     const maxMessages = typeof request?.maxMessages === 'number' ? request.maxMessages : 50
@@ -349,10 +355,10 @@ async function main() {
     // TUI Remote adapter only reads the detached projection values.
     assert.equal(projections.get(SEQUENCED_ID)?.title, 'Sequenced projection hint')
     assert.equal(projections.get(SEQUENCED_ID)?.preset, 'sequenced-preset')
-    const search = await reader.search('fixture')
+    const search = await reader.search('fixture', undefined, 'include')
     assert.ok(search !== undefined && search.items.length > 0, 'official Session search must return fixture hits')
-    const emptySearch = await reader.search('definitely-not-in-fixture')
-    assert.deepEqual(emptySearch, { items: [], hasMore: false })
+    const emptySearch = await reader.search('definitely-not-in-fixture', undefined, 'include')
+    assert.deepEqual(emptySearch, { items: [], hasMore: false, complete: true })
 
     // Opening and paging the binding exercises the official Session object,
     // event window, and loadOlder contract without changing production state.

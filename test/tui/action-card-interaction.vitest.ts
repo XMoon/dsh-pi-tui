@@ -80,7 +80,7 @@ function available(overrides: Partial<Extract<RecommendationDetails, { status: '
 }
 
 function installable(title = 'Native Helper', description = 'Runs locally with your approval.'): RecommendationDetails {
-  return { status: 'installable', title: { en: title }, description: { en: description } }
+  return { status: 'installable', title: { en: title }, description: { en: description }, icon: 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%221%22%20height%3D%221%22%2F%3E' }
 }
 
 function actionCardText(fields: { action?: string; title?: string; brief?: string; name?: string } = {}): string {

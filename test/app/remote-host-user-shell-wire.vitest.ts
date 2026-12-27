@@ -1,3 +1,4 @@
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -40,7 +41,6 @@ async function mountWire(life: ReturnType<typeof testLifecycle>, preset: string)
   const remote = client.remote.piTuiHostUserShell
   const namespace: PiTuiHostUserShellNamespace = {
     complete: (...args) => remote.complete(...args),
-    completeWorkspace: (...args) => remote.completeWorkspace(...args),
     run: (...args) => remote.run(...args),
   }
   const shell = new RemoteHostUserShellPort(namespace, client.connection.generation)
@@ -195,7 +195,7 @@ test('the official Gateway denies a real non-owner Peer before Host dispatch', a
   const life = testLifecycle({ after: t.onTestFinished })
   const wire = await mountWire(life, 'm6-f1-gateway-viewer-shell-refusal')
   const signal = new AbortController().signal
-  const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'test-guest', guest: 'm6-f1-viewer' }, interactions: 'none' })
+  const peer = hostConnection(wire.host.ctx).createPeer({ principal: { kind: 'test-guest', guest: 'm6-f1-viewer' }, interactions: 'none' })
   assert.notEqual(peer.principal.kind, 'owner')
   try {
     const endpoint = 'piTuiHostUserShell/run'
@@ -284,7 +284,7 @@ test('the Client refuses a Workspace completion target with ZERO Host dispatch',
       signal: new AbortController().signal,
     }), { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
   }
-  assert.deepEqual(calls, [], 'sessionless completion never reaches the Host completeWorkspace endpoint')
+  assert.deepEqual(calls, [], 'sessionless completion never reaches the Host complete endpoint')
 })
 
 // ── Remote adapter mapping (unary outcomes, not a transport stream) ─────────
@@ -293,23 +293,18 @@ function fakeNamespace(run: PiTuiHostUserShellNamespace['run']): PiTuiHostUserSh
   return {
     run,
     complete: async () => ({ ok: true, value: { kind: 'ok', candidates: [] } }),
-    completeWorkspace: async () => ({ ok: true, value: { kind: 'ok', candidates: [] } }),
   }
 }
 
 /** A completion namespace that records every dispatch, so a target that must
  *  dispatch NOTHING is proven by an empty log instead of a mock answer. */
 function completionNamespace() {
-  const calls: { method: 'complete' | 'completeWorkspace'; id: string }[] = []
+  const calls: { method: 'complete'; id: string }[] = []
   const namespace: PiTuiHostUserShellNamespace = {
     run: async () => ({ ok: true, value: { kind: 'refused', reason: 'invalid-request', message: 'unused' } }),
     complete: async (sessionId) => {
       calls.push({ method: 'complete', id: sessionId })
       return { ok: true, value: { kind: 'ok', candidates: ['session-candidate'] } }
-    },
-    completeWorkspace: async (workspaceId) => {
-      calls.push({ method: 'completeWorkspace', id: workspaceId })
-      return { ok: true, value: { kind: 'ok', candidates: ['workspace-candidate'] } }
     },
   }
   return { namespace, calls }
@@ -343,7 +338,7 @@ const settledOutcome: HostUserShellRunOutcome = {
   },
 }
 
-test('the Remote completion adapter dispatches each target to its own official method', async () => {
+test('the Remote completion adapter dispatches only a live Session target', async () => {
   const { namespace, calls } = completionNamespace()
   const port = new RemoteHostShellCompletionPort(namespace, generationOf())
   const session = await port.complete({

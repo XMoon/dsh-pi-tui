@@ -102,13 +102,12 @@ const SURFACE_HINTS: Readonly<Record<string, RegExp>> = {
   '@deepseek-ai/dsh-experimental-session-search': /return results as Tool output/u,
   '@deepseek-ai/dsh-experimental-session-titles-bundle': /updates existing Session\/title surfaces/u,
   '@deepseek-ai/dsh-experimental-badge-skill-bundle': /dsh-badge is a Host Skill provider/u,
-  '@deepseek-ai/dsh-experimental-ralph-bundle': /foreground tool/u,
   '@deepseek-ai/dsh-experimental-plugin-market-bundle': /no PiTui Discover page/u,
   '@deepseek-ai/dsh-subagent-codex': /one-shot Codex subagent tool/u,
   '@deepseek-ai/dsh-subagent-claude-code': /one-shot Claude Code subagent tool/u,
 }
 
-test('the real Host catalog paints the 13 verified B02–B14 boundaries through the mounted Plugin Manager', { timeout: 120_000 }, async t => {
+test('the real Host catalog paints the 12 verified B02–B14 boundaries through the mounted Plugin Manager', { timeout: 120_000 }, async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const workRoot = life.tempDir('s4-d3-boundaries-')
   const profileContext = seedProfile(workRoot)

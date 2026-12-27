@@ -23,7 +23,7 @@ function fakeRuntime(settingsDescribe: () => Promise<unknown>): {
     sessions: {
       list: { getSnapshot: () => ({ ids: [], byId: {}, phase: 'ready' }), subscribe: () => () => {} },
       refresh: async () => {},
-      search: async () => ({ ok: true, value: { items: [], hasMore: false } }),
+      searchStream: async function* () { yield { type: 'done', available: true, complete: true, hasMore: false } },
       binding: () => ({ session: { projections } }),
       scopeOf: () => undefined,
       retain: () => { throw new Error('not needed') },

@@ -89,7 +89,7 @@ export interface CuaPresetState {
 }
 
 /** The one transient action receipt of this open. */
-export type CuaActionKind = 'enable' | 'disable' | 'request' | 'open' | 'persistent-ptc' | 'preset' | 'revoke' | 'retry'
+export type CuaActionKind = 'enable' | 'disable' | 'request' | 'open' | 'preset' | 'revoke' | 'retry'
 
 export interface CuaActionReceipt {
   readonly kind: CuaActionKind
@@ -225,12 +225,6 @@ export function cuaActionAdmitted(
         return { ok: false, reason: 'The effective saved default cannot be proven; no change can be saved.' }
       }
       if (snapshot.preset.value === 'ptc') return { ok: false, reason: 'PTC is already the saved default preset.' }
-      return { ok: true }
-    }
-    case 'persistent-ptc': {
-      const ptc = snapshot.ptc.phase === 'ready' ? snapshot.ptc.value : undefined
-      if (ptc === undefined) return { ok: false, reason: snapshot.ptc.reason ?? 'The Host PTC execution state is not readable right now.' }
-      if (ptc.persistent || !ptc.writable) return { ok: false, reason: 'Persistent PTC is already active or read-only.' }
       return { ok: true }
     }
     case 'revoke':
@@ -440,12 +434,6 @@ export class CuaAccessSettingsController {
         ? 'Computer Use enabled in the profile. Check the provider and permissions below.'
         : 'Computer Use disabled in the profile.' }
     })
-  }
-
-  async enablePersistentPtc(capture: CuaActionCapture): Promise<void> {
-    await this.runAction(capture,
-      { kind: 'persistent-ptc', target: 'PTC execution (persistent)', text: 'Persistent PTC requested. The official runtime may reload; refresh to observe the new state.' },
-      async () => { await this.deps.cuaAccess.enablePersistentPtc() })
   }
 
   /**
@@ -839,8 +827,6 @@ export class CuaAccessSettingsController {
           && this.state.preset.available
           && this.state.preset.decision !== undefined
           && this.state.preset.value !== undefined
-      case 'persistent-ptc':
-        return this.state.ptc.phase === 'ready' && this.state.ptc.value !== undefined
       case 'revoke':
       case 'retry':
         return this.state.applications.phase === 'ready' && this.state.applications.value !== undefined

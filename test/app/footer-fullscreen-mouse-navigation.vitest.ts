@@ -432,7 +432,7 @@ async function startHarness(options: {
     agents: {} as never,
     sessionReader: {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false }),
+      search: async () => ({ items: [], hasMore: false, complete: true }),
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     } as never,

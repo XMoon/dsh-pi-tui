@@ -20,7 +20,6 @@ import type {
   SessionSummary as SessionListRow,
   SessionPageRequest,
   SessionProjectionsValue,
-  SessionSearchValue,
   SessionWaitValue,
   SessionWireHeader,
   SkillEntry,
@@ -38,6 +37,10 @@ import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { PiTuiSessionPolicyNamespace } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import type { SessionPolicyRead } from '../../runtime/session-policy-port.ts'
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
+import {
+  collectSessionSearchStream,
+  type CollectedSessionSearchPage,
+} from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
 import type { RemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
 import { createRemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
@@ -238,7 +241,7 @@ export type {
 type SessionId = SessionReference['sessionId']
 type WorkspaceId = NonNullable<NonNullable<Parameters<ISessions['create']>[0]>['workspaceId']>
 
-export const NATIVE_CLIENT_API_VERSION = 1 as const
+export const NATIVE_CLIENT_API_VERSION = 2 as const
 
 const NATIVE_PACKAGE_NAME = '@xmoon76/dsh-pi-tui'
 
@@ -603,6 +606,8 @@ export interface NativeSessionInfo {
 export interface NativeSessionSearchResult {
   readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
   readonly hasMore: boolean
+  readonly available: boolean
+  readonly complete: boolean
 }
 
 export interface NativeSessionQueuedItem {
@@ -965,7 +970,11 @@ export type NativeSubagentModelSettingsMutationResult =
   | NativeMutationFailure
 
 export interface NativeFileReadInput {
+  /** Non-local execution host identifier; omit for the local filesystem. */
+  readonly hostId?: string
+  /** Absolute Host file path, or relative to `baseFile` when supplied. */
   readonly path: string
+  /** Absolute Host base file; a relative `path` resolves from its directory. */
   readonly baseFile?: string
   readonly range?: { readonly offset?: number; readonly length?: number }
   readonly signal?: AbortSignal
@@ -1951,7 +1960,7 @@ async function readRootHistory(
   try {
     const outcome = await awaitRootRead(
       admission,
-      () => state.remote.session.page(historyRequest(target.address, options), admission.signal),
+      () => state.remote.session.events(historyRequest(target.address, options), admission.signal),
     )
     return finalizeRootRead(state, admission, rootReadCandidate(outcome, historyPageOf))
   } finally {
@@ -2023,6 +2032,7 @@ async function readRootFile(
     }
   }
   const path = input.path
+  const hostId = input.hostId
   const baseFile = input.baseFile
   const range = input.range === undefined ? undefined : {
     ...input.range.offset === undefined ? {} : { offset: input.range.offset },
@@ -2038,7 +2048,10 @@ async function readRootFile(
   try {
     const outcome = await awaitRootRead(
       admission,
-      () => state.remote.workspaceFiles.readBytes(sessionId as SessionId, path, {
+      () => state.remote.workspaceFiles.readBytes(sessionId as SessionId, {
+        path,
+        ...(hostId === undefined ? {} : { hostId }),
+      }, {
         ...baseFile === undefined ? {} : { baseFile },
         ...range === undefined ? {} : { range },
       }, admission.signal),
@@ -2160,7 +2173,7 @@ async function resolveRootPrompt(
       const page = rootReadCandidate(
         await awaitRootRead(
           admission,
-          () => state.remote.session.page(historyRequest(ordinaryAddress(sessionId), {
+          () => state.remote.session.events(historyRequest(ordinaryAddress(sessionId), {
             maxMessages,
             ...throughSeq === undefined ? {} : { throughSeq },
             ...beforeSeq === undefined ? {} : { beforeSeq },
@@ -2304,10 +2317,12 @@ function sessionWaitValueOf(value: SessionWaitValue): NativeSessionWaitResult {
   }
 }
 
-function sessionSearchResultOf(value: SessionSearchValue): NativeSessionSearchResult {
+function sessionSearchResultOf(value: CollectedSessionSearchPage): NativeSessionSearchResult {
   return {
-    items: value.items.map(item => ({ sessionId: item.sessionId, snippet: item.snippet })),
+    items: value.items,
     hasMore: value.hasMore,
+    available: value.available,
+    complete: value.complete,
   }
 }
 
@@ -2368,11 +2383,27 @@ async function readRootSessionSearch(
   const admission = admitRootRead(state, signal)
   if ('kind' in admission) return admission
   try {
-    const outcome = await awaitRootRead(
-      admission,
-      () => state.remote.session.search({ query }, admission.signal),
-    )
-    return finalizeRootRead(state, admission, rootReadCandidate(outcome, sessionSearchResultOf))
+    let stream: ReturnType<NativeRemote['session']['searchStream']>
+    try {
+      stream = state.remote.session.searchStream({ query, archived: 'include' }, admission.signal)
+    } catch (error) {
+      return rootReadInterruption(state, admission) ?? readFailure(error, false)
+    }
+    let collected: CollectedSessionSearchPage
+    try {
+      collected = await collectSessionSearchStream(stream)
+    } catch (error) {
+      return rootReadInterruption(state, admission) ?? readFailure(error, true)
+    } finally {
+      stream.dispose()
+    }
+    let candidate: RootReadValue<NativeSessionSearchResult>
+    try {
+      candidate = { kind: 'ok', value: sessionSearchResultOf(collected) }
+    } catch {
+      candidate = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official service returned an unusable response.')
+    }
+    return rootReadInterruption(state, admission) ?? candidate
   } finally {
     admission.release()
   }
@@ -3403,7 +3434,7 @@ async function readHistory(
   const captured = currentGeneration(state)
   if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
   return await settleRead(
-    () => state.remote.session.page(request, signal),
+    () => state.remote.session.events(request, signal),
     captured,
     state.generation,
     historyPageOf,
@@ -5501,7 +5532,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       rootReadCandidate,
       finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
       hasList: () => typeof activeState.remote.workspaceFiles?.list === 'function',
-      list: (sessionId, path, signal) => activeState.remote.workspaceFiles.list(sessionId as SessionId, path, signal),
+      list: (sessionId, location, signal) =>
+        activeState.remote.workspaceFiles.list(sessionId as SessionId, location, signal),
     }
     const nativeSchedule: NativeScheduleDeps = {
       admitRootRead: signal => admitRootRead(activeState, signal),

@@ -18,6 +18,7 @@
  * @module @xmoon76/dsh-pi-tui/remote-semantics-smoke.vitest
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { once } from 'node:events'
@@ -2651,7 +2652,7 @@ test('the production Gateway negotiates permessage-deflate and delivers a 1KiB+ 
   const life = testLifecycle({ after: t.onTestFinished })
   const deflate = await mountS3WebSocketGateway(life, 'deflate')
   const cookie = await browserCookieOf(deflate.ctx)
-  const admitted = deflate.ctx.connection.admit({ headers: { cookie, host: `127.0.0.1:${String(deflate.ctx.webServer.port)}` } })
+  const admitted = hostConnection(deflate.ctx).admit({ headers: { cookie, host: `127.0.0.1:${String(deflate.ctx.webServer.port)}` } })
   assert.ok('peer' in admitted && admitted.peer !== undefined)
   const socket = new WebSocket(`ws://127.0.0.1:${String(deflate.ctx.webServer.port)}/api/remote.mux`, {
     headers: { cookie },

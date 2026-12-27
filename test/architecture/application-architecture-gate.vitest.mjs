@@ -1349,7 +1349,7 @@ test('the transcript semantic domain is a closed-world purity contract (TS7)', (
     ['./types.ts', 'domain/transcript/types.ts'],
     ['./search.ts', 'domain/transcript/search.ts'],
     ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-llm'],
-    ['@deepseek-ai/dsh-tool-workflow/types', '@deepseek-ai/dsh-tool-workflow/types'],
+    ['@deepseek-ai/dsh-session', '@deepseek-ai/dsh-session'],
   ]
   for (const [specifier, target] of allowed) {
     assert.deepEqual(

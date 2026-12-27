@@ -1048,3 +1048,51 @@ test('detached mappers reject non-object and preserve optional-field absence', (
   const withoutNext = scheduleHistoryPageOf(historyPage())
   assert.equal('nextBefore' in withoutNext, false)
 })
+
+test('schedule create forwards the exact workspaceId in the detached target DTO', async () => {
+  const gate = Promise.withResolvers<RemoteResult<unknown>>()
+  let captured: unknown
+  const harness = makeHarness({
+    schedule: {
+      create: async (request) => {
+        captured = request
+        return await gate.promise
+      },
+    },
+  })
+  const input = {
+    title: 'Workspace task',
+    prompt: 'Ping',
+    timing: { kind: 'daily' as const, daily: { time: '09:00:00', time_zone: 'UTC' } },
+    target: { kind: 'new' as const, create: { workspaceId: 'workspace-7', agentPreset: 'minimal' } },
+  }
+  const pending = createRootSchedule(harness.deps, input)
+  input.target.create.workspaceId = 'mutated'
+  gate.resolve(ok(entry({ target: { kind: 'new', create: { workspaceId: 'workspace-7', agentPreset: 'minimal' } } })))
+  assert.equal((await pending).kind, 'committed')
+  assert.deepEqual(captured, {
+    title: 'Workspace task',
+    prompt: 'Ping',
+    timing: { kind: 'daily', daily: { time: '09:00:00', time_zone: 'UTC' } },
+    target: { kind: 'new', create: { workspaceId: 'workspace-7', agentPreset: 'minimal' } },
+  })
+})
+
+test('schedule reads preserve the official workspaceId in a detached target DTO', async () => {
+  const raw = entry({
+    target: { kind: 'new_once', sessionId: 'session-2', create: { workspaceId: 'workspace-7' } },
+  })
+  const harness = makeHarness({
+    schedule: { view: async () => ok(raw) },
+  })
+  const result = await readRootSchedule(harness.deps, 'schedule-1')
+  assert.equal(result.kind, 'ok')
+  if (result.kind !== 'ok') throw new Error('unreachable')
+  assert.deepEqual(result.value.target, {
+    kind: 'new_once',
+    sessionId: 'session-2',
+    create: { workspaceId: 'workspace-7' },
+  })
+  ;(raw.target as { create: { workspaceId?: string } }).create.workspaceId = 'mutated'
+  assert.equal((result.value.target as { create?: { workspaceId?: string } }).create?.workspaceId, 'workspace-7')
+})

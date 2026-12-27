@@ -7,6 +7,7 @@ import {
   formatListOccurrence,
   formatListRepeat,
   formatOccurrence,
+  formatTargetSummary,
 } from '../../src/tui/schedule/format.ts'
 
 function catalogEntry(
@@ -153,4 +154,24 @@ test('list repeat summaries stay compact across all seven official timing kinds'
 
 test('the existing detail occurrence formatter remains canonical UTC text', () => {
   assert.equal(formatOccurrence(catalogEntry(daily())), 'next 2026-06-01T09:00:00.000Z · Asia/Shanghai')
+})
+
+
+test('the detail target summary appends the exact workspace id only when stored', () => {
+  assert.equal(formatTargetSummary({
+    kind: 'new_once',
+    sessionId: 'session-1' as never,
+    create: { workspaceId: 'workspace-9' as never },
+  }), 'target new_once · workspace workspace-9')
+  assert.equal(formatTargetSummary({
+    kind: 'new',
+    create: { workspaceId: 'workspace-10' as never },
+  }), 'target new · workspace workspace-10')
+  assert.equal(formatTargetSummary({
+    kind: 'new_once',
+    sessionId: 'session-1' as never,
+    create: {},
+  }), 'target new_once')
+  assert.equal(formatTargetSummary({ kind: 'session', sessionId: 'session-1' as never }),
+    'target session session-1')
 })

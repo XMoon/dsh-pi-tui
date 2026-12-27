@@ -609,7 +609,7 @@ export async function mountRemoteClientDomainPrerequisites(
     // `piTuiFileReferences` augmentation (the official `fileReferences`
     // namespace stays mounted and authoritative for bare queries), the
     // `piTuiTerminalProgress` status stream, the `piTuiWebAccess` official
-    // Web frontend toggle and the `piTuiSkills` standing/invalidation seam.
+    // Web frontend toggle and the `piTuiSkills` invalidation stream.
     state.contributionDisposers.push(await remote.$mount(PI_TUI_CLIENT_CONTRIBUTION))
     // Domain Clients: fileUpload before Sessions is contractual (the Session
     // Client injects `fileUpload`). Each fiber is assigned BEFORE it is

@@ -109,6 +109,9 @@
       disabled: true
       config:
         pythonEnvironment: user
+    - id: ui-code-viewer
+      name: '@deepseek-ai/dsh-client-ui-code-viewer'
+      disabled: true
     - id: ui-sidebar-documentpreview
       name: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview'
       disabled: true
@@ -184,11 +187,14 @@
     - id: ui-workspace
       name: '@deepseek-ai/dsh-client-ui-workspace'
       disabled: true
-    - id: ui-workflow-run
-      name: '@deepseek-ai/dsh-client-ui-workflow-run'
+    - id: input-trigger
+      name: '@deepseek-ai/dsh-client-input-trigger'
       disabled: true
     - id: ui-input-trigger
       name: '@deepseek-ai/dsh-client-ui-input-trigger'
+      disabled: true
+    - id: client-commands
+      name: '@deepseek-ai/dsh-client-commands'
       disabled: true
     - id: ui-commands
       name: '@deepseek-ai/dsh-client-ui-commands'

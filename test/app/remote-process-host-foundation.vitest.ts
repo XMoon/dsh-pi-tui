@@ -947,12 +947,24 @@ const OFFICIAL_CLIENT_UI_PACKAGES = [
   // roster below.
   '@deepseek-ai/dsh-client-ui-file-actions',
   '@deepseek-ai/dsh-message-quotes',
+  // Every shipped consumer of the two new mandatory Client dependencies.
+  '@deepseek-ai/dsh-client-ui-commands',
+  '@deepseek-ai/dsh-client-ui-input-trigger',
+  '@deepseek-ai/dsh-client-ui-plugin-manager',
+  '@deepseek-ai/dsh-client-ui-reference',
+  '@deepseek-ai/dsh-client-ui-skill',
+  '@deepseek-ai/dsh-client-ui-message-feedback',
+  '@deepseek-ai/dsh-client-ui-model-selection',
+  '@deepseek-ai/dsh-client-ui-permission-presets',
+  '@deepseek-ai/dsh-session-log-export',
 ] as const
 
 /** The mandatory Client packages whose only owner is one Web-only roster row. */
 const MANDATORY_CLIENT_DEPENDENCY_PACKAGES = [
   '@deepseek-ai/dsh-client-ui-context-menu',
   '@deepseek-ai/dsh-client-ui-file-drag',
+  '@deepseek-ai/dsh-client-input-trigger',
+  '@deepseek-ai/dsh-client-commands',
 ] as const
 
 /** The installed official Web-bundle manifest, the anchor of the Client family. */

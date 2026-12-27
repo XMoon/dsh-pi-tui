@@ -18,6 +18,7 @@
  * @module @xmoon76/dsh-pi-tui/app/pi-tui-authorization-host.test
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -69,7 +70,7 @@ async function hostFixture(
   const host = await createRemoteApplicationHostFixture(life, presetId)
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
   if (options.authorization !== false) await host.ctx.plugin(AuthorizationService)
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   const peerA = connection.browserPeer
   const peerB = connection.createPeer({ principal: { kind: 'owner' } })
   const gateway = host.ctx.typertGateway

@@ -9,8 +9,11 @@ import type {
 import { recordOf } from './native-client-window.ts'
 import { remoteFailureCode, remoteFailureMessage } from '../../runtime/remote/write-failure.ts'
 
-/** One Host workspace directory path, never resolved against Client cwd. */
+/** One Host workspace location, never resolved against Client cwd. */
 export interface NativeFileListInput {
+  /** Non-local execution host identifier; omit for the local filesystem. */
+  readonly hostId?: string
+  /** Absolute Host directory path. */
   readonly path: string
   readonly signal?: AbortSignal
 }
@@ -57,7 +60,11 @@ export interface NativeFileListReadDeps {
     candidate: NativeReadResult<T>,
   ): NativeReadResult<T>
   hasList(): boolean
-  list(sessionId: string, path: string, signal: AbortSignal): Promise<RemoteResult<unknown>>
+  list(
+    sessionId: string,
+    location: { readonly path: string; readonly hostId?: string },
+    signal: AbortSignal,
+  ): Promise<RemoteResult<unknown>>
 }
 
 function invalidInput(message: string): Error {
@@ -133,6 +140,7 @@ export async function listRootFiles(
   requireNonEmptyString(sessionId, 'sessionId')
   if (input === null || typeof input !== 'object') throw invalidInput('listFiles input is required')
   const path = requireNonEmptyString(input.path, 'path')
+  const hostId = input.hostId
   const signal = input.signal
   const admission = deps.admitRootRead(signal)
   if ('kind' in admission) return admission
@@ -151,7 +159,7 @@ export async function listRootFiles(
     }
     const outcome = await deps.awaitRootRead(
       admission,
-      () => deps.list(sessionId, path, admission.signal),
+      () => deps.list(sessionId, { path, ...(hostId === undefined ? {} : { hostId }) }, admission.signal),
     )
     const unsupported = gatewayListUnavailableFailure(outcome)
     if (unsupported !== undefined) return deps.finalizeRootRead(admission, unsupported)

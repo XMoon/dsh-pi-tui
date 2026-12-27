@@ -119,6 +119,12 @@ export type CommandId = Extract<SessionEvent, { type: 'command/run' }>['data']['
 /** The official durable event sequence identity (a branded integer). */
 export type SessionEventSeq = SessionEvent['seq']
 
+/** Official historical workflow run-start payload retained by the current reader. */
+export type WorkflowRunStartData = Extract<SessionEvent, { type: 'tool-workflow/run-start' }>['data']
+
+/** Official historical workflow agent-start payload retained by the current reader. */
+export type WorkflowAgentStartData = Extract<SessionEvent, { type: 'tool-workflow/agent-start' }>['data']
+
 /** One settled command outcome: the handler's verbatim result plus, for a
  * success, the optional earlier authoritative domain event that owns a
  * richer presentation (the official `sourceEventSeq` relationship). */

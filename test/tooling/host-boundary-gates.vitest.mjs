@@ -88,6 +88,16 @@ test('a removed Session.events read is still rejected', (t) => {
   assert.equal(offenders[0].line, 1)
 })
 
+test('the generated Remote session namespace events method is not a removed Session.events read', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const remote = syntheticSource(life, 'gate-remote-events-', 'src/remote-events.ts',
+    'export const read = state.remote.session.events(request, signal)\n')
+  assert.deepEqual(scanSessionEvents([remote.path]), [])
+  const direct = syntheticSource(life, 'gate-direct-events-', 'src/direct-events.ts',
+    'export const read = state.session.events\n')
+  assert.equal(scanSessionEvents([direct.path]).length, 1)
+})
+
 test('an allowlisted call cannot be swapped for a different call site in the same file', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   // Same file as an allowance, DIFFERENT expression: a per-file count would

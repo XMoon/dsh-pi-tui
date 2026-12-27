@@ -1,3 +1,4 @@
+import { hostConnection } from '../../support/host-connection.ts'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * Official Client/Gateway wire contracts over the retained in-process carrier.
@@ -651,7 +652,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
       client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount === 0)
 
     const jobControllerBefore = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     await composed.dispose()
     await composed.dispose()
     for (const service of ['connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
@@ -1042,10 +1043,33 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       // The Host registry — never the Client — owns the identity and the path.
       const registered = registry.list().find(candidate => String(candidate.id) === createdId)
       assert.ok(registered !== undefined, 'the Host registry must own the Workspace id the Client received')
-      assert.equal(registered.path, canonical)
+      assert.equal(registry.environments.mainDirectory(registered.defaultEnvironmentId), canonical)
       const upserted = await waitForWorkspaceUpsert(iterator, createdId)
       assert.equal(upserted.path, created.path, 'the upsert frame must carry the same canonical path')
       assert.deepEqual(upserted.sessionIds, created.sessionIds)
+      // The official environment increment precedes the affected Workspace
+      // upsert; the Host keeps the same Workspace identity while its projected
+      // default main directory changes.
+      const movedDirectory = join(host.workRoot, 'workspace-target-moved')
+      mkdirSync(movedDirectory)
+      const canonicalMoved = realpathSync(movedDirectory)
+      await registry.environments.setResources(registered.defaultEnvironmentId, [
+        { kind: 'dir', path: canonicalMoved },
+      ])
+      const movedUpsert = await waitForWorkspaceUpsert(iterator, createdId)
+      assert.equal(movedUpsert.workspaceId, createdId, 'the environment change keeps the Workspace identity')
+      assert.equal(movedUpsert.path, canonicalMoved, 'the affected Workspace upsert projects the new main directory')
+      const movedRegistered = registry.list().find(candidate => String(candidate.id) === createdId)
+      assert.ok(movedRegistered !== undefined)
+      assert.equal(registry.environments.mainDirectory(movedRegistered.defaultEnvironmentId), canonicalMoved)
+      assert.equal(movedRegistered.defaultEnvironmentId, registered.defaultEnvironmentId,
+        'the environment change keeps the default environment identity')
+      await registry.environments.setResources(registered.defaultEnvironmentId, [
+        { kind: 'dir', path: canonical },
+      ])
+      const restoredUpsert = await waitForWorkspaceUpsert(iterator, createdId)
+      assert.equal(restoredUpsert.path, canonical,
+        'restoring the default directory keeps the same Workspace and returns its canonical path')
     } finally {
       stream.dispose()
       assert.equal((await iterator.next()).done, true, 'the disposed stream has terminated')
@@ -1080,7 +1104,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
   }
 
   { // a no-policy guest Peer cannot mutate the registry while the owner can
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     const shared = connection.createSharedFetchHandler('/api')
     const guest = connection.createPeer({ principal: { kind: 'test-guest', guest: 'workspace' } })
     try {
@@ -1110,7 +1134,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     // exists, so a visibility regression would deliver it to the guest and the
     // official `remote-access` policy must instead refuse the generation.
     assert.notEqual(createdId, '', 'the owner Workspace must exist for the visibility control')
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     const wireStream = host.ctx.typertGateway.wireStream as unknown as {
       open(
         endpoint: string,
@@ -1293,7 +1317,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       workspace => String(workspace.id) === historicalSelection.workspaceId,
     )
     assert.ok(historicalWorkspace !== undefined, 'the Host registry must own the historical Workspace')
-    assert.equal(historicalWorkspace.path, canonicalHistorical)
+    assert.equal(registry.environments.mainDirectory(historicalWorkspace.defaultEnvironmentId), canonicalHistorical)
     assert.deepEqual([...historicalWorkspace.sessionIds].map(String), [],
       'resolving the historical cwd must not silently attach the historical Session')
 
@@ -1385,7 +1409,7 @@ test('the carrier speaks for the Host Connection owner Peer on Fetch and Stream,
     waitForHostPrerequisites: async () => {},
   })
   const client = composed.client
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   life.defer(() => composed.dispose())
 
   { // the real unary Fetch carrier passes the exact Host Connection owner Peer

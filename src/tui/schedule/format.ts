@@ -183,9 +183,13 @@ export function formatTargetSummary(target: ScheduleTarget): string {
     case 'session':
       return `target session ${target.sessionId}`
     case 'new_once':
-      return 'target new_once'
+      return target.create.workspaceId === undefined
+        ? 'target new_once'
+        : `target new_once · workspace ${target.create.workspaceId}`
     case 'new':
-      return 'target new'
+      return target.create.workspaceId === undefined
+        ? 'target new'
+        : `target new · workspace ${target.create.workspaceId}`
   }
 }
 

@@ -218,7 +218,7 @@ test('the REAL PTC executor emits an image-bearing same-turn Context that the pr
     await mountPlugin(ctx, SubprocessLocal, {})
     await mountPlugin(ctx, SandboxLocal, {})
     await mountPlugin(ctx, SandboxPolicy, {})
-    await mountPlugin(ctx, NodePtcRuntime, { executionMode: 'per-call', timeoutMs: 20_000 })
+    await mountPlugin(ctx, NodePtcRuntime, { timeoutMs: 20_000 })
     ctx.tools.register(defineContentToolFixture({
       name: 'image_probe',
       description: 'returns one image block for the PTC nested dispatch',
@@ -241,7 +241,7 @@ test('the REAL PTC executor emits an image-bearing same-turn Context that the pr
       callId: 'ptc-run-code',
       name: 'run_code',
       args: {
-        code: 'return await tools.image_probe({})',
+        code: 'await tools.image_probe({})',
         description: 'Run the image probe',
       },
     }],

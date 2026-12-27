@@ -20,6 +20,7 @@
  * @module @xmoon76/dsh-pi-tui/pi-tui-credential-records-wire.vitest
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -139,7 +140,7 @@ test('the generated Client lists complete official credential metadata and delet
     ], 'the Client receives the official store metadata through the real Gateway')
     assertNoWireSecret(listed, 'the real-wire list result')
     // A distinct Owner peer reads the same complete Host truth.
-    const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const peer = hostConnection(wire.host.ctx).createPeer({ principal: { kind: 'owner' } })
     try {
       const other = parsePiTuiCredentialRecordList(await wire.host.ctx.typertGateway.invoke({
         namespace: PI_TUI_CREDENTIAL_RECORDS_NAMESPACE,

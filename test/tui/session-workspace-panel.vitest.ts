@@ -412,7 +412,7 @@ test('the browse list Enter on a listed non-current row emits one guarded Resume
 
 test('the one-shot seed writes the editor once; a real edit wins and never overwrites it', async () => {
   const h = harness({ initialMode: 'search' })
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [
     { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle found' },
   ] }), 'needle')
   await h.paint()
@@ -420,7 +420,7 @@ test('the one-shot seed writes the editor once; a real edit wins and never overw
   assert.ok(h.view().includes('needle found'), 'the Host snippet paints on the result row')
 
   // A later ordinary snapshot must never overwrite the editor.
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [] }), 'different')
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [] }), 'different')
   await h.paint()
   assert.ok(h.view().includes('Search: needle'), 'an ordinary snapshot never rewrites the editor')
   assert.ok(!h.view().includes('different'), 'the superseded seed is ignored')
@@ -446,7 +446,7 @@ test('the first Enter moves focus to the first REAL result; only the second Ente
   const h = harness({ initialMode: 'search' })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Both', snippet: 'needle a' },
       { row: row(THIRD, 1_000, { title: 'Third session' }), source: 'Content', snippet: 'needle b' },
@@ -706,7 +706,7 @@ test('the two-Enter search contract cannot open an unpainted result', async () =
   const h = harness({ columns: 80, rows: 3, initialMode: 'search' })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle found' }],
   }), 'needle')
   await h.paint()
@@ -739,7 +739,7 @@ test('a search fact that is also the app notice paints exactly once in the same 
     `the same fact has exactly ONE visible exit in the frame:\n${view}`,
   )
 
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', hasMore: true, searchResults: [] }))
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, hasMore: true, searchResults: [] }))
   await h.paint()
   const hasMoreView = h.view()
   assert.ok(hasMoreView.includes('Refine for more'), `the hasMore fact lives in the fixed context row:\n${hasMoreView}`)
@@ -853,7 +853,7 @@ test('routine search health repaints the fixed context row without moving the bo
     footer: lineIndexOf(frame, 'Back [Esc]'),
   }, stableRows, 'a routine health update never moves the input, first result or footer')
 
-  h.handle.setSnapshot(snapshot({ query: 'incident', searchState: 'ready', searchResults: results }))
+  h.handle.setSnapshot(snapshot({ query: 'incident', searchState: 'ready', searchComplete: true, searchResults: results }))
   await h.paint()
   frame = panelFrame(h)
   assert.ok(frame[1]!.includes('Esc back'), `ready health returns the plain context row:\n${frame.join('\n')}`)
@@ -862,6 +862,20 @@ test('routine search health repaints the fixed context row without moving the bo
     firstResult: lineIndexOf(frame, 'Incident notes'),
     footer: lineIndexOf(frame, 'Back [Esc]'),
   }, stableRows, 'ready never reflows the result body')
+
+  h.handle.setSnapshot(snapshot({
+    query: 'incident', searchState: 'ready', searchComplete: false, hasMore: true, searchResults: results,
+  }))
+  await h.paint()
+  frame = panelFrame(h)
+  assert.ok(frame[1]!.includes('Index incomplete · Refine for more'),
+    `incomplete coverage takes precedence and keeps the bounded refine hint:\n${frame.join('\n')}`)
+  assert.ok(!frame[1]!.includes('Esc back'))
+  assert.deepEqual({
+    input: lineIndexOf(frame, 'Search: incident'),
+    firstResult: lineIndexOf(frame, 'Incident notes'),
+    footer: lineIndexOf(frame, 'Back [Esc]'),
+  }, stableRows, 'partial coverage stays in the fixed context row')
 
   // A REAL provider failure is the one legal extra physical row.
   h.handle.setSnapshot(snapshot({ query: 'incident', searchState: 'error', searchError: 'boom', searchResults: results }))
@@ -875,7 +889,7 @@ test('routine search health repaints the fixed context row without moving the bo
 test('an empty search paints one truthful inert placeholder for every stage', async () => {
   const h = harness({ columns: 80, rows: 24, initialMode: 'search' })
   const setEmpty = async (overrides: Partial<SessionBrowserReadSnapshot>): Promise<string> => {
-    h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [], ...overrides }), 'needle')
+    h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [], ...overrides }), 'needle')
     await h.paint()
     return h.view()
   }
@@ -891,12 +905,38 @@ test('an empty search paints one truthful inert placeholder for every stage', as
   assert.ok(view.includes('Searching message content…'), `a pending content search never claims zero:\n${view}`)
   assert.ok(!view.includes('No matching sessions'), 'a pending search never asserts a final no-match')
 
-  view = await setEmpty({ searchState: 'ready' })
+  view = await setEmpty({ searchState: 'ready', searchComplete: true })
   assert.ok(view.includes('No matching sessions'), `a completed search states its bounded no-match:\n${view}`)
   const emptyRow = lineIndexOf(panelFrame(h), 'No matching sessions')
   await clickCell(h, 10, emptyRow)
   assert.deepEqual(h.resumes, [], 'the empty state is inert, never a result target')
   assert.equal(h.closes, 0)
+
+  view = await setEmpty({ searchState: 'ready', searchComplete: false })
+  assert.ok(view.includes('No matches in indexed content yet'),
+    `an incomplete index never claims a complete no-match:\n${view}`)
+  assert.ok(!view.includes('No matching sessions'))
+  assert.equal(lineIndexOf(panelFrame(h), 'No matches in indexed content yet'),
+    lineIndexOf(panelFrame(h), 'Search: needle') + 1)
+
+  h.vt.resize(120, 24)
+  view = await setEmpty({
+    searchState: 'ready',
+    searchComplete: true,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2, state: 'unavailable', facts: [],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: false,
+      answerEligibility: undefined,
+    },
+  })
+  assert.ok(view.includes('Archive unavailable — Session archive state is unknown'),
+    `an unknown local archive membership never fakes a completed empty Only search:\n${view}`)
+  assert.ok(!view.includes('No matching sessions'))
+  assert.ok(!view.includes('No matches in indexed content yet'))
+  assert.equal(lineIndexOf(panelFrame(h), 'Archive unavailable — Session archive state is unknown'),
+    lineIndexOf(panelFrame(h), 'Search: needle') + 1)
+  h.vt.resize(80, 24)
 
   view = await setEmpty({ searchState: 'unavailable' })
   assert.ok(view.includes('No metadata matches'), `unavailable only claims the metadata boundary:\n${view}`)
@@ -939,7 +979,7 @@ test('content hits keep the full source and a readable snippet ahead of age and 
   h.handle.setSnapshot(snapshot({
     rows: [alpha, beta],
     query: 'incident',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: alpha, source: 'Both', snippet: `${hostile}中文摘要🚀 first visible excerpt that is long enough to truncate safely` },
       { row: beta, source: 'Content', snippet: 'another visible excerpt with its own words' },
@@ -968,7 +1008,7 @@ test('archived Content and Both search hits keep the Archived marker', async () 
     rows: [content, both],
     archiveFilter: 'show',
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: content, source: 'Content', snippet: 'needle content excerpt words' },
       { row: both, source: 'Both', snippet: 'needle both excerpt words' },
@@ -997,7 +1037,7 @@ test('R1: same-title content hits keep their collision ids and full source at no
   h.handle.setSnapshot(snapshot({
     rows: [alpha, beta],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: alpha, source: 'Both', snippet: 'alpha accepted excerpt words' },
       { row: beta, source: 'Content', snippet: 'beta accepted excerpt words' },
@@ -1026,7 +1066,7 @@ test('R1: a metadata-only hit keeps its full source beside a long title at 44 ce
   h.handle.setSnapshot(snapshot({
     rows: [hit],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: hit, source: 'Metadata' }],
   }), 'needle')
   await h.paint()
@@ -1078,7 +1118,7 @@ test('wide search preview follows the selected hit with its source and Host exce
   h.handle.setSnapshot(snapshot({
     rows: [alpha, beta],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: alpha, source: 'Content', snippet: 'alpha first sentence with enough words to wrap over more than one preview line and keep going' },
       { row: beta, source: 'Both', snippet: 'beta different excerpt' },
@@ -1099,7 +1139,7 @@ test('wide search preview follows the selected hit with its source and Host exce
   assert.ok(view.includes('beta different excerpt'), 'the second hit shows its own Host excerpt')
   assert.ok(!/Match[^A-Za-z]*Content/u.test(view), 'the previous selection provenance is gone')
 
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [] }))
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [] }))
   await h.paint()
   assert.ok(h.view().includes('No result selected'), `an emptied result list clears the preview:\n${h.view()}`)
   assert.deepEqual(h.resumes, [], 'preview selection never resumes a Session')
@@ -1230,7 +1270,7 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
   h.vt.resize(44, 24)
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{
       row: { ...alpha, title: 'Alpha session' },
       source: 'Content',
@@ -1833,7 +1873,7 @@ test('Search input space stays text; Search Results Space opens the Reader', asy
   })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle' }],
   }), 'needle')
   await h.paint()
@@ -2134,7 +2174,7 @@ test('a Reader opened from search results also exits when its target leaves the 
   const h = harness({ columns: 100, rows: 24, initialMode: 'search' })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle' }],
   }), 'needle')
   await h.paint()
@@ -2143,7 +2183,7 @@ test('a Reader opened from search results also exits when its target leaves the 
   h.vt.sendInput(' ')
   await h.paint()
   assert.ok(h.view().includes('Transcript · other-se'), `the Search Reader opens:\n${h.view()}`)
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [] }))
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [] }))
   await h.paint()
   assert.ok(!h.view().includes('Transcript ·'), `the Reader exits when the result is gone:\n${h.view()}`)
   assert.ok(h.view().includes('Search all workspaces'), 'the search editor owns the keyboard again')
@@ -3040,7 +3080,7 @@ test('a current Session search hit advertises Return and its second Enter return
   const h = harness({ columns: 100, rows: 24, initialMode: 'search' })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(CURRENT, 3_000, { title: 'Current session' }), source: 'Both', snippet: 'needle current' },
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle other' },
@@ -3074,7 +3114,7 @@ test('an archived actual-current search hit advertises Unarchive instead of Retu
   })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(CURRENT, 3_000, { title: 'Current session', archive: 'archived' }), source: 'Both', snippet: 'needle current' },
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle other' },
@@ -3181,7 +3221,7 @@ test('painted Return leaves the two lists and the Reader Back stays local', asyn
   const results = harness({ columns: 100, rows: 24, initialMode: 'search' })
   results.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(CURRENT, 3_000, { title: 'Current session' }), source: 'Both', snippet: 'needle current' },
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle other' },
@@ -3451,7 +3491,7 @@ test('the Footer suppresses session actions while a resume is pending', async ()
   const results = harness({ columns: 100, rows: 24, initialMode: 'search' })
   const searchSnapshot = snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle' }],
   })
   results.handle.setSnapshot(searchSnapshot, 'needle')
@@ -4358,7 +4398,7 @@ test('the Search bar Results verb only enters the result list and never resumes'
   const h = harness({ initialMode: 'search' })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle other' }],
   }), 'needle')
   await h.paint()
@@ -4445,7 +4485,7 @@ test('a bar gesture is dropped by any frame change between press and release', a
   await h.paint()
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle' }],
   }), 'needle')
   await h.paint()
@@ -4455,7 +4495,7 @@ test('a bar gesture is dropped by any frame change between press and release', a
   y = frame.length - 1
   h.vt.sendInput(`\x1b[<0;${x + 1};${y + 1}M`)
   await h.paint()
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: [] }), 'needle')
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: [] }), 'needle')
   await h.paint()
   h.vt.sendInput(`\x1b[<0;${x + 1};${y + 1}m`)
   await h.paint()
@@ -4615,7 +4655,7 @@ test('G02: the flat search result keeps its own columns while Browse indents its
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current title' }), row(OTHER, 2_000, { title: 'Other title' })],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(CURRENT, 3_000, { title: 'Current title' }), source: 'Content', snippet: 'needle a' },
       { row: row(OTHER, 2_000, { title: 'Other title' }), source: 'Metadata' },
@@ -5655,7 +5695,7 @@ test('F2/W04+W05: Search Results wheel takes focus, moves only the selection, cl
   await h.paint()
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Both', snippet: 'needle a' },
       { row: row(THIRD, 1_000, { title: 'Third session' }), source: 'Content', snippet: 'needle b' },
@@ -5695,7 +5735,7 @@ test('F2/W04+W05: Search Results wheel takes focus, moves only the selection, cl
   // can never be resurrected by the wheel.
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [
       { row: row(CURRENT, 3_000, { title: 'Current session' }), source: 'Content', snippet: 'needle c' },
       { row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle a' },
@@ -5725,7 +5765,7 @@ test('F2/W05: a result page longer than the viewport scrolls with the wheel sele
     snippet: `needle ${index}`,
   }))
   const h = harness({ columns: 100, rows: 24, initialMode: 'search' })
-  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchResults: results }), 'needle')
+  h.handle.setSnapshot(snapshot({ query: 'needle', searchState: 'ready', searchComplete: true, searchResults: results }), 'needle')
   settleActivity(h)
   await h.paint()
   assert.ok(h.view().includes('Search: needle'), `the Search editor keeps its seeded query:\n${h.view()}`)
@@ -6199,7 +6239,7 @@ test('the real panel reports a Search result target and reports no target in the
   const search = harness({ initialMode: 'search', onInspectorSelection: selection => searchReports.push(selection) })
   search.handle.setSnapshot(snapshot({
     query: 'other',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'hit' }],
     hasMore: false,
   }))
@@ -6207,7 +6247,7 @@ test('the real panel reports a Search result target and reports no target in the
   assert.deepEqual(searchReports.at(-1), { sessionId: OTHER, origin: 'search' }, 'the selected Search result row is a real Session target')
   search.handle.setSnapshot(snapshot({
     query: 'third',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(THIRD, 1_000, { title: 'Third session' }), source: 'Metadata' }],
     hasMore: false,
   }))
@@ -6443,7 +6483,7 @@ test('F1: a same-looking selected-row bar action never retargets a replacement r
   const base = snapshot({
     rows: [sameRow(xId), sameRow(yId)],
     query: 'same',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [result(xId)],
     hasMore: false,
     listRevision: 1,
@@ -6841,7 +6881,7 @@ test('F4: the accepted Search excerpt is P0 and survives a short compact grant',
   h.handle.setSnapshot(snapshot({
     rows: [hit],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: hit, source: 'Both', snippet: 'needle accepted excerpt with readable words' }],
     inspector: {
       sessionId: OTHER,
@@ -8017,7 +8057,7 @@ test('a pinned Search result keeps the same marker and exact Unpin verb without 
   })
   h.handle.setSnapshot(snapshot({
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: row(OTHER, 2_000, { title: 'Other session' }), source: 'Content', snippet: 'needle found' }],
     workspace: {
       revision: 6, state: 'ready', facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
@@ -8345,7 +8385,7 @@ test('F3 Rename from a typed Search result keeps the result row title/format and
   h.handle.setSnapshot(snapshot({
     rows: [hit],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: hit, source: 'Content', snippet: 'needle found' }],
   }), 'needle')
   await h.paint()
@@ -8542,7 +8582,7 @@ test('Fork from a typed Search result preserves the query and result selection',
   h.handle.setSnapshot(snapshot({
     rows: [hit],
     query: 'needle',
-    searchState: 'ready',
+    searchState: 'ready', searchComplete: true,
     searchResults: [{ row: hit, source: 'Content', snippet: 'needle found' }],
   }), 'needle')
   await h.paint()

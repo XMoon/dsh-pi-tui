@@ -1040,10 +1040,9 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
     readSystemStatus: async () => system,
     readApplications: async () => ({ allowedApps: [], blockedApps: [], persistentAvailable: true }),
     readApplicationIcons: async () => ({}),
-    readPtcConfiguration: async () => ({ persistent: false, writable: true }),
+    readPtcConfiguration: async () => ({ persistent: false }),
     requestPermission: async () => system,
     openSettings: async () => {},
-    enablePersistentPtc: async () => {},
     revoke: async () => {},
     retryApproval: async () => {},
   }

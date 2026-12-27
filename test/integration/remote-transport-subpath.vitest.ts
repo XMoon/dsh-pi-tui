@@ -130,7 +130,7 @@ async function mountSubpathHost(life: TestLifecycle): Promise<SubpathHost> {
     hostPlatform: 'linux',
     advertisedBaseUrl: `${origin}/`,
   }
-  const unregister = (ctx.get('connection') as {
+  const unregister = (ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,
@@ -301,7 +301,7 @@ test('a reverse-proxy /ui/ subpath carries RPC, WS mux, file upload, export ZIP 
   assert.equal(statusResult.value?.bindHost, '127.0.0.1')
 
   // Register the three Host exact-fetch routes the archive adapters address.
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   for (const [path, method] of [
@@ -347,7 +347,7 @@ test('a CURRENT HTTP 401 is a synchronous fatal: all handles close and no reques
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
   const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   const unregister = connection.fetch.register({
@@ -388,7 +388,7 @@ test('a CURRENT HTTP 403 is distinguished as access-denied (not an expired login
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
   const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   const unregister = connection.fetch.register({
@@ -416,7 +416,7 @@ test('a STALE-revision 401 does not kill a newer cookie revision', { timeout: 60
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
   const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   let entered!: () => void
@@ -464,7 +464,7 @@ test('a STALE-generation 401 does not kill the newer generation', { timeout: 60_
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
   const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   let entered!: () => void
@@ -592,7 +592,7 @@ test('a CURRENT 401 arriving after the same-generation WS drops to undefined sti
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
   const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
-  const connection = host.ctx.get('connection') as {
+  const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
   let entered!: () => void

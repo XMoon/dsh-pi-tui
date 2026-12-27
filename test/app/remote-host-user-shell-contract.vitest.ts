@@ -4,8 +4,6 @@ import {
   MAX_HOST_USER_SHELL_MESSAGE_BYTES,
   MAX_HOST_USER_SHELL_SPILL_PATH_BYTES,
   PI_TUI_HOST_USER_SHELL_COMPLETE,
-  PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE,
-  PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT,
   PI_TUI_HOST_USER_SHELL_RUN,
   parseHostShellCompletionOutcome,
   parseHostUserShellRunOutcome,
@@ -33,7 +31,6 @@ test('the registered shell methods are strict cancellable unary invocations', ()
   for (const [descriptor, method, names] of [
     [PI_TUI_HOST_USER_SHELL_RUN, 'run', ['sessionId', 'expectedCwd', 'command', 'policy']],
     [PI_TUI_HOST_USER_SHELL_COMPLETE, 'complete', ['sessionId', 'request']],
-    [PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE, 'completeWorkspace', ['workspaceId', 'request']],
   ] as const) {
     assert.equal(descriptor.id, `@xmoon76/dsh-pi-tui#${namespace}/${method}`)
     assert.equal(descriptor.namespace, namespace)
@@ -45,7 +42,6 @@ test('the registered shell methods are strict cancellable unary invocations', ()
     assert.ok(descriptor.parameters.every(parameter => parameter.codec.mode === 'strict'))
     assert.equal(descriptor.result.mode, 'strict')
   }
-  assert.equal(PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.id, PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT)
 })
 
 test('the registered run result codec preserves NUL, Unicode and control delimiters in both output streams', () => {
@@ -159,26 +155,6 @@ test('completion result parsing enforces item and byte bounds', () => {
   assert.throws(() => parseHostShellCompletionOutcome({ kind: 'ok', candidates: Array.from({ length: 17 }, () => 'x'.repeat(4096)) }), /64 KiB/)
 })
 
-test('the workspace id codec refuses an empty id before it reaches the Host business layer', () => {
-  const codec = PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.parameters[0]!.codec
-  assert.equal(codec.mode, 'strict')
-  if (codec.mode !== 'strict') throw new Error('expected a strict workspace id codec')
-  const parser = codec.create()
-  assert.equal(parser.parse('workspace-1'), 'workspace-1')
-  assert.throws(() => parser.parse(''), /non-empty Workspace id/)
-  assert.throws(() => parser.parse(7), /must be a string/)
-})
-
-test('the completeWorkspace result codec is the same strict completion decoder', () => {
-  const codec = PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE.result
-  assert.equal(codec.mode, 'strict')
-  if (codec.mode !== 'strict') throw new Error('expected a strict completion result codec')
-  assert.deepEqual(codec.decode?.({ kind: 'unavailable', reason: 'no registry' }), {
-    kind: 'unavailable', reason: 'no registry',
-  })
-  assert.throws(() => codec.decode?.({ kind: 'ok' }), /array|missing|result/u)
-})
-
 test('both contributions register every private endpoint exactly once and in parity', () => {
   const hostIds = PI_TUI_HOST_CONTRIBUTION.invocations.map(descriptor => descriptor.id)
   const clientIds = PI_TUI_CLIENT_CONTRIBUTION.descriptors.map(descriptor => descriptor.id)
@@ -188,5 +164,12 @@ test('both contributions register every private endpoint exactly once and in par
   for (const id of hostIds) {
     assert.ok(id.startsWith('@xmoon76/dsh-pi-tui#'), `${id} is owned by this package`)
   }
-  assert.equal(hostIds.filter(id => id === PI_TUI_HOST_USER_SHELL_COMPLETE_WORKSPACE_ENDPOINT).length, 1)
+  for (const retired of [
+    '@xmoon76/dsh-pi-tui#piTuiHostUserShell/completeWorkspace',
+    '@xmoon76/dsh-pi-tui#piTuiFileReferences/listWorkspace',
+    '@xmoon76/dsh-pi-tui#piTuiSkills/standing',
+  ]) {
+    assert.equal(hostIds.includes(retired), false, `the retired Host endpoint "${retired}" must stay unregistered`)
+    assert.equal(clientIds.includes(retired), false, `the retired Client endpoint "${retired}" must stay unmounted`)
+  }
 })

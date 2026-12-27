@@ -31,7 +31,6 @@ import {
 } from '../../../runtime/remote/pi-tui-host-user-shell-contract.ts'
 import type { HostUserShellPolicy } from '../../../runtime/host-user-shell-port.ts'
 import type { HostShellPathCompletionBridge } from '../../../runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
-import type { WorkspaceRegistryPort } from '../../../runtime/remote/pi-tui-file-reference-host-bridge.ts'
 
 export type {
   HostSessionLike,
@@ -73,9 +72,6 @@ export interface PiTuiHostUserShellHostDeps {
   readonly shell?: () => HostShellServiceLike | undefined
   /** The official profile install anchor when the Host composition holds one. */
   readonly installAnchor?: () => string | undefined
-  /** The official Host `workspaceRegistry` (resolved PER CALL): the sessionless
-   *  Workspace completion's ONLY id/path authority. */
-  readonly workspaces: () => WorkspaceRegistryPort | undefined
 }
 
 interface HelperLines {
@@ -400,44 +396,8 @@ export class PiTuiHostUserShellService extends TypertRemoteService {
   }
 
   /**
-   * Sessionless completion for ONE selected Host Workspace. The Host-issued
-   * `workspaceId` is a TARGET identity, never a permission token: the call
-   * still requires the authenticated Owner peer, and the official
-   * `workspaceRegistry` is the only id/path authority, resolved BEFORE the
-   * completion and re-read AFTER it, so a replaced/removed Workspace (or an
-   * unreadable path) retires the answer. No Session, no Agent, no Session
-   * writer and no user command execution participates — only the read-only
-   * completion helpers in the Workspace's Host directory.
-   */
-  async completeWorkspace(
-    workspaceId: string,
-    request: HostShellCompletionRequest,
-    signal: AbortSignal,
-  ): Promise<HostShellCompletionOutcome> {
-    signal.throwIfAborted()
-    const invocation = this.ctx.invocation
-    if (!this.isOwnerInvocation(invocation)) return unavailable('Host shell completion is restricted to the authenticated Owner peer')
-    if (this.disposed || this.lifecycle.signal.aborted) return unavailable('Host shell service is stopping')
-    const registry = this.deps.workspaces()
-    if (registry === undefined) return unavailable('the Host Workspace registry is unavailable')
-    if (workspaceId === '') return unavailable('the requested Host Workspace id is empty')
-    const workspace = registry.get(workspaceId)
-    if (workspace === undefined) return unavailable(`Workspace "${workspaceId}" is not registered on the Host`)
-    if (!isAbsolute(workspace.path) || !isHostDirectory(workspace.path)) return unavailable('the Host Workspace directory is unreadable')
-    const operationSignal = AbortSignal.any([signal, invocation.signal, invocation.peer.signal, this.lifecycle.signal])
-    const result = await this.completeInHostCwd(workspace.path, request, operationSignal)
-    operationSignal.throwIfAborted()
-    const current = registry.get(workspaceId)
-    if (current === undefined || current.path !== workspace.path
-      || !isAbsolute(current.path) || !isHostDirectory(current.path)) {
-      return unavailable('the Host Workspace changed during completion')
-    }
-    return result
-  }
-
-  /**
    * The ONE shared completion body for one confirmed Host directory (the live
-   * Session's effective cwd or the selected Workspace path): the official
+   * Session's effective cwd): the official
    * subprocess provider answers commands/variables/git and the Host path
    * bridge answers paths. It owns no identity policy — every caller applies
    * its own admission fence around it.

@@ -142,8 +142,6 @@ test('the TUI overlay keeps the complete agent-plane disable closure', () => {
     'tool-subagent-control',
     'tool-subagent',
     'tool-subagent-fork',
-    'workflow-ptc',
-    'tool-workflow',
     'agent-instructions',
     'tool-todo',
     'tool-web',

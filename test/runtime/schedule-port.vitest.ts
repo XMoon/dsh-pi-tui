@@ -330,3 +330,52 @@ test('L1: HH:mm gains seconds only at encoding while seconds and milliseconds ro
     at: { date: '2026-06-01', time: '09:30:45.123', time_zone: 'UTC' },
   })
 })
+
+test('L1: an official workspace target keeps its exact workspaceId and excludes cwd', () => {
+  const workspaceId = 'workspace-9' as never
+  assert.deepEqual(encodeTarget({ kind: 'new', workspaceId, cwd: '', agentPreset: '' }), {
+    kind: 'new',
+    create: { workspaceId },
+  })
+  assert.deepEqual(encodeTarget({ kind: 'new_once', workspaceId, cwd: '', agentPreset: 'minimal' }), {
+    kind: 'new_once',
+    create: { workspaceId, agentPreset: 'minimal' },
+  })
+  assert.throws(
+    () => encodeTarget({ kind: 'new_once', workspaceId, cwd: '/work', agentPreset: '' }),
+    ScheduleFormError,
+    'a request naming both a Workspace and a cwd is refused instead of clearing either',
+  )
+
+  const workspaceDraft = createDraft({
+    advanced: true,
+    target: { kind: 'new_once', workspaceId, cwd: '', agentPreset: 'minimal' },
+  })
+  const fieldIds = editorFields(workspaceDraft).map(field => field.id)
+  assert.equal(fieldIds.includes('target-cwd'), false, 'a workspace target paints no writable cwd field')
+  assert.equal(fieldIds.includes('target-agent-preset'), true)
+  const afterCwdEdit = applyFieldValue(workspaceDraft, 'target-cwd', '/wrong')
+  assert.equal(afterCwdEdit.target.kind === 'new_once' ? afterCwdEdit.target.cwd : undefined, '',
+    'a stale direct cwd edit is ignored')
+  const afterPresetEdit = applyFieldValue(workspaceDraft, 'target-agent-preset', 'ptc')
+  assert.equal(afterPresetEdit.target.kind === 'new_once' ? afterPresetEdit.target.agentPreset : undefined, 'ptc')
+
+  const record = {
+    id: 'schedule-ws' as ScheduleCatalogEntry['id'],
+    kind: 'after',
+    afterSeconds: 60,
+    title: 'Workspace task',
+    prompt: 'Prompt',
+    scheduledAt: '2026-01-01T09:01:00.000Z',
+    target: { kind: 'new_once', sessionId: 'reserved' as never, create: { workspaceId } },
+    involvedSessionIds: [],
+    status: 'active',
+  } satisfies ScheduleCatalogEntry
+  const stored = draftFromRecord(record)
+  assert.equal(stored.target.kind === 'new_once' ? stored.target.workspaceId : undefined, workspaceId,
+    'editing a stored workspace target captures the exact official id')
+  const baseline = { title: stored.title, prompt: stored.prompt, timing: stored.timing, target: stored.target }
+  assert.deepEqual(encodePatch(baseline, { ...createDraft(), ...stored, title: 'Renamed workspace' }), {
+    title: 'Renamed workspace',
+  }, 'an untouched workspace target is never re-sent on edit')
+})

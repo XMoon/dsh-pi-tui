@@ -220,7 +220,7 @@ const pendingList = (): Promise<never> => new Promise(() => {})
 test('the workspace opens and Esc cancels while list() pends forever', async (t) => {
   const h = harness(t, {
     list: pendingList,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
@@ -258,7 +258,7 @@ test('arrows, search, and Esc stay responsive while a projection batch pends', a
   let settleBatch!: (rows: ProjectionMap) => void
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: (_batch, signal) => {
       observedSignal = signal
       return new Promise<ProjectionMap>(resolve => { settleBatch = resolve })
@@ -306,7 +306,7 @@ test('arrows, search, and Esc stay responsive while a projection batch pends', a
 test('a listing failure swaps the loading row for the refusal row', async (t) => {
   const h = harness(t, {
     list: async () => undefined,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
@@ -329,7 +329,7 @@ test('an EMPTY readable roster states No readable sessions', async (t) => {
   for (const [columns, rows] of [[80, 24], [44, 20]] as const) {
     const h = harness(t, {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false }),
+      search: async () => ({ items: [], hasMore: false, complete: true }),
       projectionBatch: async () => new Map(),
       blank: () => undefined, measureContext: () => undefined,
         turnOutline: () => undefined,
@@ -361,7 +361,7 @@ test('progressive title enrichment preserves the live search query', async (t) =
   let resolveBatch!: (value: ProjectionMap) => void
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => {
       calls += 1
       if (calls === 1) {
@@ -394,7 +394,7 @@ test('progressive title enrichment preserves the live search query', async (t) =
 test('/resume <arg> is input-first: the overlay opens while list() pends forever', async (t) => {
   const h = harness(t, {
     list: pendingList,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
@@ -431,7 +431,7 @@ test('/resume <arg> with NO match lists exactly once and keeps the argument as t
       listCalls += 1
       return rows
     },
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
@@ -467,7 +467,7 @@ test('/resume <arg> with a unique match switches after exactly one listing', asy
       listCalls += 1
       return rows
     },
-    search: async () => { searchCalls += 1; return { items: [], hasMore: false } },
+    search: async () => { searchCalls += 1; return { items: [], hasMore: false, complete: true } },
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
@@ -494,7 +494,7 @@ test('/resume <arg> does not report success until the tracked switch commits', a
   const gate = new Promise<SessionSwitchOutcome>(resolve => { resolveSwitch = resolve })
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -529,7 +529,7 @@ test('native /resume awaits the tracked switch outcome, not the matched settleme
   }
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -575,7 +575,7 @@ test('a late native failure from a closed Browser never notifies the reopened co
   }
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -615,7 +615,7 @@ test('a native interactive resume failure on the still-current Browser is visibl
   }
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -638,7 +638,7 @@ test('a cancelled PiTui direct switch settles the resume command instead of hang
   ]
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -666,7 +666,7 @@ test('an interactive selection stays pending and reports its failed switch exact
   const gate = new Promise<SessionSwitchOutcome>(resolve => { resolveSwitch = resolve })
   const h = harness(t, {
     list: async () => interactiveRows(),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -701,7 +701,7 @@ test('an interactive selection stays pending and reports its failed switch exact
 test('an interactive selection that commits ends without an error notice', async (t) => {
   const h = harness(t, {
     list: async () => interactiveRows(),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -727,7 +727,7 @@ test('Enter on the current Session row returns without starting a switch', async
   ]
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -751,7 +751,7 @@ test('a manual query edit during the listing supersedes the typed /resume direct
   let resolveList!: (value: Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>) => void
   const h = harness(t, {
     list: () => new Promise<Array<{ id: string; updatedAt: number; cwd: string; live: boolean }>>(resolve => { resolveList = resolve }),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -784,7 +784,7 @@ test('/resume never switches to a subagent-only target', async (t) => {
     list: async () => [
       { id: 'session-childonly', updatedAt: 20, cwd: '/ws', origin: 'subagent' as const, live: false },
     ],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -811,7 +811,7 @@ test('a late listing from a superseded open never repaints the new workspace', a
       }
       return Promise.resolve([{ id: 'session-freshrow', updatedAt: 20, cwd: '/ws', live: false }])
     },
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -839,7 +839,7 @@ test('typed /resume against an empty roster reports the same readable-empty stat
   // as the in-workspace status row, never a claim about stored data.
   const h = harness(t, {
     list: async () => [],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -867,7 +867,7 @@ test('the CLI startup entry opens the SAME Browser with its query and skips the 
       listCalls += 1
       return rows
     },
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -921,7 +921,7 @@ test('a bare CLI startup opens Browse All without the Workspace preflight', asyn
   ]
   const h = harness(t, {
     list: async () => rows,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     projectionBatch: async () => new Map(),
     blank: () => undefined, measureContext: () => undefined,
     turnOutline: () => undefined,

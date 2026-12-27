@@ -1,17 +1,15 @@
 /**
  * Remote implementation of the semantic `HostFilePort` (M3-3A; TS8-HF1 routes
- * the SESSION scope through the private `piTuiFileReferences` endpoint; M6-1/
- * F5-B adds the sessionless WORKSPACE verb).
+ * the SESSION scope through the private `piTuiFileReferences` endpoint).
  *
  * The SESSION scope maps to the PRIVATE Host augmentation Remote
  * (`piTuiFileReferences/list(sessionId, query, signal)`): the Host owns the
  * Session/Agent lookup AND the bare-vs-explicit `@` route — a bare query
  * delegates the official `ctx.fileReferences` provider, an explicit path scope
- * runs the Host's own scoped discovery. The WORKSPACE scope maps to
- * The Client now sends only a live Session identity; workspace-scoped
- * discovery is closed on the Client (it answers `unavailable` without a
- * dispatch) while the Host keeps the legacy `local/3` endpoint for old
- * Clients. The Client never discovers a file itself (no cwd/home guess, no
+ * runs the Host's own scoped discovery. Workspace-scoped discovery is retired:
+ * the Client sends only a live Session identity and an unselected Workspace
+ * scope answers `unavailable` without a dispatch. The Client never discovers a
+ * file itself (no cwd/home guess, no
  * local file source, no stat probes) and never re-ranks or re-slices what the
  * Host returned. The Client's `selectionRevision` is currentness bookkeeping
  * and never reaches the wire.
@@ -19,7 +17,7 @@
  * An UNSELECTED workspace scope (no `workspaceId`) answers `unavailable`
  * WITHOUT dispatching anything. Explicitly unsupported (requalified through
  * 0.2.0-rc.2): existence probing (no public existence verb —
- * `piTuiFileReferences/list` and `listWorkspace` are discovery only). It is
+ * `piTuiFileReferences/list` is discovery only). It is
  * returned as `unavailable` with a reason, never as an authoritative empty
  * list or a proven `missing`. Submitted mentions stay literal — which is not a
  * fallback at all but the official client contract itself.
@@ -43,7 +41,7 @@ import type {
 
 /** The private Host augmentation Remote namespace (`piTuiFileReferences`).
  *  Its values are the Host router's own `HostFileListResult`: an `unavailable`
- *  business value (an unresolvable Session/Workspace) is NOT a transport
+ *  business value (an unresolvable Session) is NOT a transport
  *  failure. */
 export interface RemotePiTuiFileReferenceRemotes {
   list(

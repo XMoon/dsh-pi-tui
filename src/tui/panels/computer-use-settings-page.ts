@@ -72,7 +72,6 @@ type PageActionKind =
   | 'preset'
   | 'enable'
   | 'disable'
-  | 'persistent-ptc'
   | 'manage'
   | 'open-application'
   | 'revoke'
@@ -801,17 +800,7 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       }
       const ptc = snapshot.ptc.phase === 'ready' ? snapshot.ptc.value : undefined
       if (ptc !== undefined) {
-        pushFact('PTC execution', `${ptc.persistent ? 'Persistent' : 'Non-persistent'}${ptc.writable ? '' : ' (read-only)'}`)
-        if (!busy) {
-          const persistent = capture('persistent-ptc')
-          if (admitted(persistent)) {
-            pushAction('Persistent PTC mode…', {
-              id: 'persistent-ptc',
-              kind: 'persistent-ptc',
-              capture: persistent,
-            })
-          }
-        }
+        pushFact('PTC execution', ptc.persistent ? 'Persistent' : 'Non-persistent')
       } else {
         pushFact('PTC execution', snapshot.ptc.reason ?? readPhaseText(snapshot.ptc), 'warning')
       }
@@ -1576,9 +1565,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       case 'disable':
         this.openConfirmation(action, action.kind, snapshot)
         return
-      case 'persistent-ptc':
-        this.openConfirmation(action, 'persistent-ptc', snapshot)
-        return
       case 'revoke':
         this.openConfirmation(action, 'revoke', snapshot)
         return
@@ -1590,7 +1576,7 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
 
   private openConfirmation(
     action: PageAction,
-    kind: 'enable' | 'disable' | 'persistent-ptc' | 'revoke' | 'retry',
+    kind: 'enable' | 'disable' | 'revoke' | 'retry',
     snapshot: CuaAccessSettingsSnapshot,
   ): void {
     const returnMode = this.mode
@@ -1604,11 +1590,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
       risk = kind === 'enable' ? 'Load the official native provider. System input stays governed by the Host configuration and application consent.' : 'Unload the native provider. Active Computer Use operations may stop.'
       confirm = kind === 'enable' ? 'Enable Computer Use' : 'Disable Computer Use'
       target.push('Change: Computer Use profile setting')
-    } else if (kind === 'persistent-ptc') {
-      title = 'Enable persistent PTC mode?'
-      risk = 'The official runtime may reload and interrupt in-flight Computer Use calls. The Host setting is re-read after the action; it is not assumed saved.'
-      confirm = 'Use persistent mode'
-      target.push('Change: PTC execution → Persistent')
     } else {
       const group = action.capture?.applicationGroup
       const selected = group === undefined
@@ -1697,7 +1678,6 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
     this.confirmationVisible = false
     this.bump()
     if (action.kind === 'enable' || action.kind === 'disable') this.start('computer use setting', () => this.controller.setComputerUseEnabled(action.capture!))
-    else if (action.kind === 'persistent-ptc') this.start('computer use persistent PTC', () => this.controller.enablePersistentPtc(action.capture!))
     else if (action.kind === 'revoke') this.start('computer use revoke', () => this.controller.revoke(action.capture!))
     else if (action.kind === 'retry') this.start('computer use retry approval', () => this.controller.retryApproval(action.capture!))
   }

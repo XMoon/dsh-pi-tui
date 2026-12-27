@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
@@ -130,7 +130,7 @@ test('installed Native Client listFiles lists the Host workspace and chains read
 
     const preAborted = new AbortController()
     preAborted.abort(new Error('x7 pre-aborted listing'))
-    const notDispatched = await client.listFiles(sessionId, { path: '.', signal: preAborted.signal })
+    const notDispatched = await client.listFiles(sessionId, { path: workspacePath, signal: preAborted.signal })
     expect(notDispatched.kind, summarize(notDispatched)).toBe('not-dispatched')
 
     const coldBefore = okValue(await client.readSessionState(sessionId), 'cold state before listing')
@@ -138,7 +138,7 @@ test('installed Native Client listFiles lists the Host workspace and chains read
     expect(rosterRow(okValue(await client.listSessions(), 'roster before listing'), sessionId,
       'roster before listing').agentAvailable).toBe(false)
 
-    const root = okValue(await client.listFiles(sessionId, { path: '.' }), 'list root')
+    const root = okValue(await client.listFiles(sessionId, { path: workspacePath }), 'list root')
     expect(root.path).toBe('')
     expect(root.truncated).toBe(false)
     expect([...root.entries].sort((left, right) => left.name.localeCompare(right.name))).toEqual([
@@ -146,7 +146,7 @@ test('installed Native Client listFiles lists the Host workspace and chains read
       { name: 'root.txt', type: 'file', size: 11 },
     ])
 
-    const docs = okValue(await client.listFiles(sessionId, { path: 'docs' }), 'list docs')
+    const docs = okValue(await client.listFiles(sessionId, { path: join(workspacePath, 'docs') }), 'list docs')
     expect(docs.path).toBe('docs')
     expect(docs.truncated).toBe(false)
     expect(docs.entries).toEqual([
@@ -155,7 +155,9 @@ test('installed Native Client listFiles lists the Host workspace and chains read
     const child = docs.entries[0]
     assert(child !== undefined)
     const filePath = docs.path === '' ? child.name : `${docs.path}/${child.name}`
-    const bytes = okValue(await client.readFile(sessionId, { path: filePath }), 'readFile chained from listFiles')
+    const bytes = okValue(await client.readFile(sessionId, {
+      path: join(workspacePath, filePath),
+    }), 'readFile chained from listFiles')
     expect(new TextDecoder().decode(bytes.data)).toBe(report)
     expect(bytes.bytes).toBe(Buffer.byteLength(report))
     expect(bytes.offset).toBe(0)
@@ -164,13 +166,23 @@ test('installed Native Client listFiles lists the Host workspace and chains read
     expect(bytes.version.length).toBeGreaterThan(0)
 
     expect(rejected(await client.listFiles(sessionId, {
-      path: `../${basename(outsidePath)}`,
+      path: outsidePath,
     }), 'outside workspace')).toBe('workspace-file/outside-workspace')
-    expect(rejected(await client.listFiles(sessionId, { path: 'docs/report.md' }), 'non-directory'))
+    expect(rejected(await client.listFiles(sessionId, { path: join(workspacePath, 'docs', 'report.md') }), 'non-directory'))
       .toBe('workspace-file/not-directory')
-    expect(rejected(await client.listFiles(sessionId, { path: 'docs/missing.md' }), 'missing path'))
+    expect(rejected(await client.listFiles(sessionId, { path: join(workspacePath, 'docs', 'missing.md') }), 'missing path'))
       .toBe('workspace-file/not-found')
-    const missingSession = await client.listFiles(`x7-files-missing-${randomUUID()}`, { path: '.' })
+    expect(rejected(await client.listFiles(sessionId, { path: '.' }), 'relative list'))
+      .toBe('gateway/bad-request')
+    expect(rejected(await client.listFiles(sessionId, { path: workspacePath, hostId: 'x7-files-unknown-host' }), 'unknown host'))
+      .toBe('workspace-file/host-not-authorized')
+    expect(rejected(await client.readFile(sessionId, {
+      path: join(workspacePath, 'root.txt'),
+      hostId: 'x7-files-unknown-host',
+    }), 'unknown host read')).toBe('workspace-file/host-not-authorized')
+    const outsideBytes = okValue(await client.readFile(sessionId, { path: join(outsidePath, 'outside.txt') }), 'outside single-file read')
+    expect(new TextDecoder().decode(outsideBytes.data)).toBe('outside\n')
+    const missingSession = await client.listFiles(`x7-files-missing-${randomUUID()}`, { path: workspacePath })
     expect(rejected(missingSession, 'missing Session')).toMatch(/^(?:gateway\/lookup-|workspace-file\/)/u)
 
     const coldAfter = okValue(await client.readSessionState(sessionId), 'cold state after listing')
@@ -179,7 +191,7 @@ test('installed Native Client listFiles lists the Host workspace and chains read
       'roster after listing').agentAvailable).toBe(false)
 
     await client.close()
-    const closed = await client.listFiles(sessionId, { path: '.' })
+    const closed = await client.listFiles(sessionId, { path: workspacePath })
     expect(closed.kind, summarize(closed)).toBe('closed')
     client = undefined
   } finally {

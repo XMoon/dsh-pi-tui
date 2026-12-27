@@ -6,6 +6,7 @@
  * @module @xmoon76/dsh-pi-tui/app/host/companion-panel
  */
 
+import { hostConnection } from '../../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -59,7 +60,7 @@ async function createHarness(options: PiTuiCompanionPanelHostOptions = {}): Prom
     ctx,
     gateway,
     ownerPeer: () => {
-      const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
+      const peer = hostConnection(ctx).createPeer({ principal: { kind: 'owner' } })
       peers.push(peer)
       return peer
     },
