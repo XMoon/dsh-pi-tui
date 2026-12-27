@@ -3877,7 +3877,13 @@ test('installed Native Client searchSessions reads the real indexed Provider wit
     const created = await createPr4WorkspaceSession(scene, client, 'search')
     handle = ok(await client.openSession(created.sessionId), 'search: openSession')
     const needle = `nativesearch${randomUUID().slice(0, 12)}`
-    await promptAndSettle(scene, created.sessionId, handle, `Searchable content ${needle}`, 'search prompt')
+    const prompt = accepted(await handle.prompt({
+      content: [{ type: 'text', text: `Searchable content ${needle}` }],
+    }), 'search prompt accepted')
+    const releasePath = host.holdReleasePath
+    assert.ok(releasePath !== undefined && releasePath !== null, 'the long-turn release barrier exists')
+    writeFileSync(releasePath, 'release\n', { mode: 0o600, flag: 'wx' })
+    await waitForPromptTerminal(scene, created.sessionId, prompt.requestId, 'search prompt terminal')
 
     const deadline = Date.now() + 60_000
     let result = await client.searchSessions(needle)
