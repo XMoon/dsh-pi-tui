@@ -43,7 +43,7 @@ export const SETTINGS_CATEGORY_ROWS: Readonly<Record<string, readonly string[]>>
   ],
   Agent: [
     'Approval policy (this session)', 'Default permission', 'Subagent allowed models',
-    'Subagent model selection', 'User shell sandbox policy',
+    'Subagent model selection', 'Default Team mode', 'User shell sandbox policy',
   ],
   Tools: ['Visual tools', 'Web Search / Fetch'],
 }

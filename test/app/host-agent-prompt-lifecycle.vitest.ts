@@ -126,9 +126,10 @@ test('the Host prompt owner releases every observer and section at dispose, and 
   }
   const registered: string[] = []
   const unregistered: string[] = []
-  const makeAgent = (id: string): unknown => ({
+  const assembleListeners = new Map<string, Set<unknown>>()
+  const makeAgent = (id: string, origin = 'user'): unknown => ({
     id,
-    session: { id, header: { origin: 'user' } },
+    session: { id, header: { origin } },
     ctx: {
       get: (name: string) => (name === 'systemPrompt' ? {
         section: (spec: { name: string }) => {
@@ -137,6 +138,13 @@ test('the Host prompt owner releases every observer and section at dispose, and 
         },
         assemble: async () => ({ sections: [] }),
       } : undefined),
+      on: (event: string, listener: unknown) => {
+        assert.equal(event, 'system-prompt/assemble', 'the Agent scope registers only the prompt waterfall')
+        const listeners = assembleListeners.get(id) ?? new Set<unknown>()
+        listeners.add(listener)
+        assembleListeners.set(id, listeners)
+        return () => { listeners.delete(listener) }
+      },
     },
   })
   const options = {
@@ -152,19 +160,32 @@ test('the Host prompt owner releases every observer and section at dispose, and 
   owner.installLiveAgents()
   assert.equal(registered.length, 5,
     'the four policy sections plus the shared append baseline install once on the live Agent')
+  assert.equal(assembleListeners.get('a1')?.size, 1,
+    'the live Agent installs exactly one scoped system-prompt/assemble waterfall listener')
   emit('agent/created', makeAgent('a2'))
   assert.equal(registered.length, 10, 'a later Agent installs through the roster event')
+  assert.equal(assembleListeners.get('a2')?.size, 1,
+    'a later Agent installs its own scoped system-prompt/assemble waterfall listener')
   owner.dispose()
   assert.equal(listeners.get('agent/created')?.length, 0, 'dispose releases the created observer')
   assert.equal(listeners.get('agent/disposed')?.length, 0, 'dispose releases the disposed observer')
   assert.equal(unregistered.length, 10, 'dispose unregisters every installed section')
   assert.equal(listeners.get('session/event')?.length, 0, 'dispose releases every Turn listener')
+  assert.equal(assembleListeners.get('a1')?.size, 0, 'dispose unregisters the a1 prompt waterfall listener')
+  assert.equal(assembleListeners.get('a2')?.size, 0, 'dispose unregisters the a2 prompt waterfall listener')
   emit('agent/created', makeAgent('a3'))
   assert.equal(registered.length, 10, 'a disposed owner never installs again')
+  assert.equal(assembleListeners.has('a3'), false, 'a disposed owner registers no prompt waterfall listener')
+  emit('agent/created', makeAgent('sub-1', 'subagent'))
+  emit('agent/created', makeAgent('side-1', 'side'))
+  assert.equal(assembleListeners.has('sub-1'), false, 'a subagent Session gets no prompt waterfall listener')
+  assert.equal(assembleListeners.has('side-1'), false, 'a side Session gets no prompt waterfall listener')
   // A remount is a fresh owner over the same Host state.
   const remounted = new HostAgentPromptOwner(ctx as never, options as never)
   remounted.installLiveAgents()
   assert.equal(registered.length, 15, 'the remounted owner installs on the live Agent exactly once')
+  assert.equal(assembleListeners.get('a1')?.size, 1, 'the remounted owner installs the prompt waterfall listener again')
   remounted.dispose()
   assert.equal(unregistered.length, 15, 'the remounted owner releases everything it installed')
+  assert.equal(assembleListeners.get('a1')?.size, 0, 'the remounted owner releases the prompt waterfall listener')
 })

@@ -15,7 +15,8 @@ import { TransitionInProgressError } from '../../src/app/session/operation-barri
 import { SessionScopeSupersededError } from '../../src/app/session/scope.ts'
 import type { ModelPickerRequest, ModelPresentation } from '../../src/app/command/model-presentation.ts'
 import type { TeamModeSnapshot, TeamModeWriteOutcome } from '../../src/runtime/team-mode-port.ts'
-import { createModelCommands, type ModelCommandDeps } from '../../src/tui/commands/models.ts'
+import type { SectionMutationOutcome } from '../../src/runtime/config-port.ts'
+import { createModelCommands, TEAM_DEFAULT_SAVE_FAILED_NOTICE, type ModelCommandDeps } from '../../src/tui/commands/models.ts'
 import type { ModelDirectoryDto } from '../../src/runtime/catalog-port.ts'
 
 const DIRECTORY: ModelDirectoryDto = {
@@ -35,14 +36,32 @@ function makeTeam(snapshot: TeamModeSnapshot, outcome: TeamModeWriteOutcome = { 
   return { snapshot, outcome, setCalls: [] }
 }
 
+interface FakeTeamDefault {
+  defaultEnabled: boolean
+  revision: number
+  generation: object
+  readKind: 'ready' | 'unavailable' | 'unreadable'
+  outcome?: SectionMutationOutcome | Error
+  readonly setCalls: Array<{ enabled: boolean; revision: number; generation: object }>
+}
+
+function makeTeamDefault(defaultEnabled: boolean): FakeTeamDefault {
+  return { defaultEnabled, revision: 3, generation: {}, readKind: 'ready', setCalls: [] }
+}
+
 function openCommand(options: {
   readonly team: FakeTeam
   readonly live?: boolean
   readonly sessionId?: string | undefined
   readonly writerThrows?: unknown
   readonly readAfterRun?: TeamModeSnapshot
+  readonly teamDefault?: FakeTeamDefault
+  readonly configReadiness?: 'ready' | 'stale' | 'unavailable'
+  readonly notifies?: Array<{ text: string; kind?: 'info' | 'error' }>
+  readonly diagLines?: string[]
+  readonly signal?: AbortSignal
 }): Promise<ModelPickerRequest> {
-  const signal = new AbortController().signal
+  const signal = options.signal ?? new AbortController().signal
   const sessionId = 'sessionId' in options ? options.sessionId : 's1'
   const scope = { sessionId } as never
   const liveScope = options.live === false ? undefined : ({ sessionId } as never)
@@ -64,7 +83,11 @@ function openCommand(options: {
   const runner = {
     signal,
     currentSessionId: sessionId as string | undefined,
-    diag: createDiag({ filePath: undefined, stderrLevel: 'off' }),
+    diag: createDiag({
+      filePath: undefined,
+      stderrLevel: 'off',
+      ...(options.diagLines === undefined ? {} : { sinks: [{ write: (line: string) => { options.diagLines!.push(line) } }] }),
+    }),
     catalog: {
       models: {
         available: () => true,
@@ -89,11 +112,34 @@ function openCommand(options: {
     setModelSelectionPending: () => {},
     sessionTransitionPending: () => false,
     backendKind: 'direct' as const,
-    config: {},
+    config: options.teamDefault === undefined ? {} : {
+      configReadiness: () => options.configReadiness ?? 'ready',
+      teamDefault: {
+        read: () => options.teamDefault!.readKind === 'ready'
+          ? {
+              kind: 'ready' as const,
+              generation: options.teamDefault!.generation,
+              revision: options.teamDefault!.revision,
+              effective: { defaultEnabled: options.teamDefault!.defaultEnabled },
+              inherited: { defaultEnabled: false },
+              overridden: { defaultEnabled: options.teamDefault!.defaultEnabled },
+            }
+          : { kind: options.teamDefault!.readKind, reason: 'not current' },
+        setDefaultEnabled: async (enabled: boolean, revision: number, generation: object) => {
+          options.teamDefault!.setCalls.push({ enabled, revision, generation })
+          const outcome = options.teamDefault!.outcome
+          if (outcome instanceof Error) throw outcome
+          if (outcome !== undefined) return outcome
+          options.teamDefault!.defaultEnabled = enabled
+          options.teamDefault!.revision += 1
+          return { kind: 'accepted' as const }
+        },
+      },
+    },
   }
   let captured: ModelPickerRequest | undefined
   const presentation: ModelPresentation = {
-    notify: () => {},
+    notify: (text: string, kind?: 'info' | 'error') => { options.notifies?.push({ text, kind }) },
     open: (request) => {
       captured = request
       return {
@@ -236,4 +282,139 @@ test('abandon during an in-flight run defers the release until it settles', asyn
   await running
   // The deferred abandon releases only when the run settles.
   assert.equal(request.team!.begin().kind, 'admitted')
+})
+
+test('a committed Team mode change syncs agent-team.defaultEnabled through the captured revision and generation', async () => {
+  const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+  const teamDefault = makeTeamDefault(false)
+  const notifies: Array<{ text: string; kind?: 'info' | 'error' }> = []
+  const request = await openCommand({ team, teamDefault, notifies })
+  const admission = request.team!.begin()
+  assert.equal(admission.kind, 'admitted')
+  if (admission.kind !== 'admitted') return
+  assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
+  assert.deepEqual(team.setCalls, [{ sessionId: 's1', enabled: true }])
+  assert.deepEqual(teamDefault.setCalls, [{ enabled: true, revision: 3, generation: teamDefault.generation }])
+  assert.equal(teamDefault.defaultEnabled, true)
+  assert.equal(notifies.length, 0)
+})
+
+test('the confirmed OFF path also syncs agent-team.defaultEnabled after the committed write', async () => {
+  const team = makeTeam({ kind: 'ready', enabled: true, modelRequestHistory: 'recorded' })
+  const teamDefault = makeTeamDefault(true)
+  const request = await openCommand({ team, teamDefault })
+  const admission = request.team!.begin()
+  assert.equal(admission.kind, 'admitted')
+  if (admission.kind !== 'admitted') return
+  assert.equal(admission.attempt.confirmRequired, true)
+  assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
+  assert.deepEqual(teamDefault.setCalls, [{ enabled: false, revision: 3, generation: teamDefault.generation }])
+  assert.equal(teamDefault.defaultEnabled, false)
+})
+
+test('an already-equal agent-team default is not written again and no notice is sent', async () => {
+  const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+  const teamDefault = makeTeamDefault(true)
+  const notifies: Array<{ text: string; kind?: 'info' | 'error' }> = []
+  const request = await openCommand({ team, teamDefault, notifies })
+  const admission = request.team!.begin()
+  assert.equal(admission.kind, 'admitted')
+  if (admission.kind !== 'admitted') return
+  assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
+  assert.equal(teamDefault.setCalls.length, 0)
+  assert.equal(notifies.length, 0)
+})
+
+test('a rejected Team write and an already-saved fresh read never touch the agent-team default', async () => {
+  const rejected = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' }, { kind: 'rejected', reason: 'refused before dispatch' })
+  const rejectedDefault = makeTeamDefault(false)
+  const first = await openCommand({ team: rejected, teamDefault: rejectedDefault })
+  const refused = first.team!.begin()
+  assert.equal(refused.kind, 'admitted')
+  if (refused.kind === 'admitted') assert.equal((await refused.attempt.run()).kind, 'rejected')
+  assert.equal(rejectedDefault.setCalls.length, 0)
+
+  const already = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+  const alreadyDefault = makeTeamDefault(false)
+  const second = await openCommand({
+    team: already,
+    teamDefault: alreadyDefault,
+    readAfterRun: { kind: 'ready', enabled: true, modelRequestHistory: 'none' },
+  })
+  const done = second.team!.begin()
+  assert.equal(done.kind, 'admitted')
+  if (done.kind === 'admitted') assert.deepEqual(await done.attempt.run(), { kind: 'committed' })
+  assert.equal(already.setCalls.length, 0)
+  assert.equal(alreadyDefault.setCalls.length, 0)
+})
+
+test('a non-current or unreadable agent-team default is skipped, keeps the committed change and notifies once', async () => {
+  for (const setup of [
+    { label: 'stale readiness', readiness: 'stale' as const, readKind: 'ready' as const, message: 'team default save skipped' },
+    { label: 'unavailable read', readiness: 'ready' as const, readKind: 'unavailable' as const, message: 'team default save skipped' },
+    { label: 'unreadable read', readiness: 'ready' as const, readKind: 'unreadable' as const, message: 'team default save skipped' },
+  ]) {
+    const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+    const teamDefault = makeTeamDefault(false)
+    teamDefault.readKind = setup.readKind
+    const notifies: Array<{ text: string; kind?: 'info' | 'error' }> = []
+    const diagLines: string[] = []
+    const request = await openCommand({
+      team,
+      teamDefault,
+      configReadiness: setup.readiness,
+      notifies,
+      diagLines,
+    })
+    const admission = request.team!.begin()
+    assert.equal(admission.kind, 'admitted')
+    if (admission.kind !== 'admitted') continue
+    assert.deepEqual(await admission.attempt.run(), { kind: 'committed' }, setup.label)
+    assert.equal(teamDefault.setCalls.length, 0, setup.label)
+    assert.equal(notifies.length, 1, setup.label)
+    assert.deepEqual(notifies[0], { text: TEAM_DEFAULT_SAVE_FAILED_NOTICE, kind: 'info' }, setup.label)
+    assert.ok(diagLines.some(line => line.includes(setup.message)), setup.label)
+  }
+})
+
+test('a refused or unconfirmed or throwing agent-team default write keeps the committed change and notifies once', async () => {
+  for (const outcome of [
+    { kind: 'conflict' as const, reason: 'the agent-team section changed' },
+    { kind: 'rejected' as const, reason: 'Host refused the write' },
+    { kind: 'outcome-unconfirmed' as const, reason: 'reply lost' },
+    new Error('transport died'),
+  ]) {
+    const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+    const teamDefault = makeTeamDefault(false)
+    teamDefault.outcome = outcome
+    const notifies: Array<{ text: string; kind?: 'info' | 'error' }> = []
+    const diagLines: string[] = []
+    const request = await openCommand({ team, teamDefault, notifies, diagLines })
+    const admission = request.team!.begin()
+    assert.equal(admission.kind, 'admitted')
+    if (admission.kind !== 'admitted') continue
+    assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
+    assert.equal(teamDefault.setCalls.length, 1)
+    assert.equal(notifies.length, 1)
+    assert.deepEqual(notifies[0], { text: TEAM_DEFAULT_SAVE_FAILED_NOTICE, kind: 'info' })
+    assert.ok(diagLines.some(line => line.includes('team default save failed')))
+  }
+})
+
+test('an aborted runner keeps the committed change without notifying the exiting surface', async () => {
+  const team = makeTeam({ kind: 'ready', enabled: false, modelRequestHistory: 'none' })
+  const teamDefault = makeTeamDefault(false)
+  teamDefault.outcome = { kind: 'rejected', reason: 'Host refused the write' }
+  const notifies: Array<{ text: string; kind?: 'info' | 'error' }> = []
+  const diagLines: string[] = []
+  const controller = new AbortController()
+  controller.abort()
+  const request = await openCommand({ team, teamDefault, notifies, diagLines, signal: controller.signal })
+  const admission = request.team!.begin()
+  assert.equal(admission.kind, 'admitted')
+  if (admission.kind !== 'admitted') return
+  assert.deepEqual(await admission.attempt.run(), { kind: 'committed' })
+  assert.equal(teamDefault.setCalls.length, 1)
+  assert.equal(notifies.length, 0)
+  assert.ok(diagLines.some(line => line.includes('team default save failed')))
 })

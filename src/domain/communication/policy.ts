@@ -28,6 +28,10 @@ export const DEFAULT_RESPONSE_STYLE: ResponseStyle = 'default'
 export const PROGRESS_UPDATES_SECTION_NAME = 'tui:progress-updates'
 export const RESPONSE_STYLE_SECTION_NAME = 'tui:response-style'
 
+/** The official `@deepseek-ai/dsh-progress-updates` section name, withdrawn
+ * on TUI-eligible turns so TUI's own three-mode/Focus policy is sole authority. */
+export const OFFICIAL_PROGRESS_UPDATES_SECTION_NAME = 'behavior:progress-updates'
+
 /** The section orders: after the deployment persona/plan policy (0–50),
  * before the Focus section (90) and the tool guidance band (100–199). */
 export const PROGRESS_UPDATES_SECTION_ORDER = 80

@@ -42,6 +42,7 @@ import {
   SCOPED_SYSTEM_PROMPT_APPEND_SECTION_NAME,
   SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
 } from '../../../runtime/remote/pi-tui-native-contributions-contract.ts'
+import { OFFICIAL_PROGRESS_UPDATES_SECTION_NAME } from '../../../domain/communication/policy.ts'
 import type { Diag } from '../../../runtime/process/diagnostics.ts'
 
 /** The structural Agent facts this installer consumes (no Host package import). */
@@ -149,7 +150,38 @@ export function installHostAgentPrompt(
     order: SCOPED_SYSTEM_PROMPT_APPEND_SECTION_ORDER,
     text: '',
   })
-  return [() => { latch.dispose() }, ...sectionDisposers, baselineAppendDisposer]
+  // The official `behavior:progress-updates` section (shipped by the
+  // standard/ptc/cordis presets) is withdrawn on TUI-eligible Turns so TUI's
+  // own three-mode/Focus policy is sole authority. Its text is set to '' and
+  // the section is kept (never omitted): omitting an admitted section leaves
+  // its instructions unchanged, while empty text withdraws them.
+  const suppressOfficialProgressUpdates = (
+    agent.ctx as unknown as {
+      on(
+        event: 'system-prompt/assemble',
+        listener: (
+          assembly: { sections: Array<{ name: string; text: string; retire?: boolean }> },
+          context: unknown,
+          next: () => Promise<{ sections: Array<{ name: string; text: string; retire?: boolean }> }>,
+        ) => Promise<{ sections: Array<{ name: string; text: string; retire?: boolean }> }>,
+      ): () => void
+    }
+  ).on('system-prompt/assemble', async (_assembly, _context, next) => {
+    const result = await next()
+    if (latch.currentTurn()?.eligible !== true) return result
+    let changed = false
+    const sections = result.sections.map(section => {
+      if (section.name !== OFFICIAL_PROGRESS_UPDATES_SECTION_NAME
+        || section.retire === true
+        || section.text === '') {
+        return section
+      }
+      changed = true
+      return { ...section, text: '' }
+    })
+    return changed ? { ...result, sections } : result
+  })
+  return [() => { latch.dispose() }, suppressOfficialProgressUpdates, ...sectionDisposers, baselineAppendDisposer]
 }
 
 /**

@@ -51,7 +51,7 @@ import { formatShellSettingValue } from '../presentation/settings-values.ts'
 import { resolveThemeSelection, themePickerRows } from '../../app/surface/theme-selection.ts'
 import { commitPersistedSetting, readPersistedSetting, resolvePersistedSettingOwner, type PersistedSettingCommitOutcome, type PersistedSettingRecord } from '../../app/client-extensions/persisted-setting.ts'
 import { normalizePersistedTheme } from '../../domain/display/theme-selection.ts'
-import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ActionCardsConfig, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings, type RemoteNetworkPreferenceUpdate } from '../../runtime/config-port.ts'
+import { SETTINGS_WRITE_NOT_DISPATCHED_CODE, serializeTuiSettingsMutation, type ActionCardsConfig, type AgentTeamDefault, type ConfigPort, type TuiSettingsDoc, type VisualToolsState, type WebProviderMutationOutcome, type WebProviderSettings, type WebStartupPreferenceState, type SectionRead, type SectionMutationOutcome, type SessionLogUpload, type AgentLoopSettings, type ShellExecutionSettings, type RemoteNetworkPreferenceUpdate } from '../../runtime/config-port.ts'
 import { GATEWAY_PRE_INVOCATION_CODES } from '../../runtime/write-outcome.ts'
 import { webBillingEligibilityReason, webProviderSelectRefusal } from '../../domain/web-provider-settings.ts'
 import {
@@ -2450,6 +2450,102 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     return { outcome: 'verified', verifiedValue: value }
   }
 
+  /** The official `agent-team.defaultEnabled` row in Agent. An absent
+   * namespace hides the row; only a ready Host section is editable. */
+  const agentTeamDefaultRowOf = (
+    read: SectionRead<AgentTeamDefault>,
+    readiness: 'ready' | 'stale' | 'unavailable',
+  ): SettingsWorkspaceRow[] => {
+    if (read.kind === 'unavailable') return []
+    const ready = read.kind === 'ready'
+    const editable = ready && readiness === 'ready'
+    const value = ready ? (read.effective.defaultEnabled ? 'On' : 'Off') : 'Current unknown'
+    return [{
+      id: 'agent-team-default',
+      category: 'agent',
+      label: 'Default Team mode',
+      summary: value,
+      ...(ready ? { value } : {}),
+      scope: 'DSH Host profile · agent-team',
+      freshness: ready && readiness === 'ready' ? 'ready' : 'last-known',
+      description: 'Enable Agent Team mode by default for newly created root Sessions. '
+        + 'Existing and resumed Sessions keep their own mode. '
+        + 'Changing Team mode in /model also updates this default.',
+      edit: {
+        field: 'agent-team-default',
+        primary: 'persisted',
+        retryOnlyWhenDefinite: true,
+        ...(ready ? { revision: read.revision, generation: read.generation } : {}),
+        options: editable
+          ? [
+              { value: 'On', label: 'On', available: true, current: read.effective.defaultEnabled },
+              { value: 'Off', label: 'Off', available: true, current: !read.effective.defaultEnabled },
+            ]
+          : [],
+        runtime: 'Applies to newly created root Sessions; existing and resumed Sessions are unchanged',
+        persisted: ready
+          ? `${read.effective.defaultEnabled ? 'On' : 'Off'} · ${read.overridden.defaultEnabled ? 'Differs from base' : 'Matches base'}`
+          : 'Current unknown',
+      },
+    }]
+  }
+
+  /** Commit `agent-team.defaultEnabled` at the exact revision/generation and
+   * verify a same-generation authoritative readback before reporting Saved. */
+  const commitAgentTeamDefault = async (
+    value: string,
+    revision: number | undefined,
+    generation: object | undefined,
+  ): Promise<SettingsWorkspaceCommitOutcome> => {
+    const teamDefault = runner.config.teamDefault
+    if (teamDefault === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host Default Team mode setting is unavailable; nothing was changed' }
+    }
+    if (value !== 'On' && value !== 'Off') {
+      return { outcome: 'not-saved', reason: `"${value}" is not a Default Team mode candidate` }
+    }
+    if (revision === undefined || generation === undefined) {
+      return { outcome: 'not-saved', reason: 'the Host setting exposed no revision this choice could be based on' }
+    }
+    if (runner.config.configReadiness() !== 'ready') {
+      return { outcome: 'not-saved', reason: 'the Host settings are not current; the Default Team mode setting was not changed' }
+    }
+    const base = teamDefault.read()
+    if (base.kind !== 'ready') {
+      return { outcome: 'not-saved', reason: 'the Host Default Team mode setting is unavailable; nothing was changed' }
+    }
+    if (base.revision !== revision || !Object.is(base.generation, generation)) {
+      return { outcome: 'not-saved', reason: 'the Host settings changed since this choice was read; refresh to review' }
+    }
+    let outcome: SectionMutationOutcome
+    try {
+      outcome = await teamDefault.setDefaultEnabled(value === 'On', revision, generation)
+    } catch (error) {
+      return { outcome: 'indeterminate', reason: safeErrorMessage(error) }
+    }
+    if (outcome.kind === 'conflict') {
+      return { outcome: 'not-saved', reason: `${outcome.reason}; refresh to review` }
+    }
+    if (outcome.kind === 'rejected') {
+      return { outcome: 'not-saved', reason: outcome.reason }
+    }
+    if (outcome.kind === 'outcome-unconfirmed') {
+      return { outcome: 'indeterminate', reason: outcome.reason }
+    }
+    const readback = runner.config.configReadiness() === 'ready' ? teamDefault.read() : undefined
+    if (readback === undefined || readback.kind !== 'ready' || !Object.is(readback.generation, generation)) {
+      return { outcome: 'unverified', reason: 'Could not check the original Host after saving.' }
+    }
+    const expected = value === 'On'
+    if (readback.effective.defaultEnabled !== expected) {
+      return {
+        outcome: 'unverified',
+        reason: `The Host now reads ${readback.effective.defaultEnabled ? 'On' : 'Off'}; another writer may have changed it.`,
+      }
+    }
+    return { outcome: 'verified', verifiedValue: value }
+  }
+
   /** The TUI-settings-document writers. Deliberately NARROWER than
    *  {@link SettingsWorkspaceWritableField}: the Host visual-tools switch and
    *  the two runtime-only disclosure fields have no document field at all, so
@@ -2654,6 +2750,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         case 'web-autostart': return commitWebAutostart(request.value, request.revision, request.generation)
         case 'session-log-upload': return commitSessionLogUpload(request.value, request.revision, request.generation)
         case 'action-cards': return commitActionCards(request.value, request.revision, request.generation)
+        case 'agent-team-default': return commitAgentTeamDefault(request.value, request.revision, request.generation)
         case 'acp-autostart': return commitAcpAutostart(request.value, request.revision, request.generation)
         case 'display-preset': return commitDisplayPreset(request.value)
         case 'theme': return commitTheme(request.value)
@@ -3867,6 +3964,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     const shellExecutionSettings = runner.config.shellExecutionSettings.read()
     const sessionLogUpload = runner.config.sessionLogUpload.read()
     const actionCards = runner.config.actionCards.read()
+    const agentTeamDefault = runner.config.teamDefault?.read() ?? { kind: 'unavailable' as const, reason: 'not mounted' }
     // ── C2-R3 + M6-1 F8: the five Agent rows' read facts ────────────────────
     // PERMISSIONS. The approval row exists for a LIVE, still-current captured
     // scope; the row's VALUE comes from the ONE session-policy observation
@@ -4423,6 +4521,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         ...approvalRow,
         ...defaultPermissionRow,
         ...subagentRows,
+        ...agentTeamDefaultRowOf(agentTeamDefault, configReadiness),
         {
           // The TUI-document field is the authority; the consumer
           // (`user-shell.ts` → `localShellSandboxPreferenceOf`) reads the SAME
