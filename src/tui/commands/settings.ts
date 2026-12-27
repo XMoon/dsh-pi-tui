@@ -45,6 +45,9 @@ import { color } from '../theme/runtime.ts'
 import { themeDisplayName as themeDisplayNameOf } from '../pickers/theme-menu.ts'
 import { SubagentSettingsController } from '../../app/command/subagent-settings.ts'
 import { SubagentSettingsPage } from '../panels/subagent-settings-page.ts'
+import { AuxiliaryModelsSettingsController } from '../../app/command/auxiliary-models-settings.ts'
+import { AuxiliaryModelsSettingsPage } from '../panels/auxiliary-models-settings-page.ts'
+import type { AuxiliaryDefaultPreference } from '../../runtime/config-port.ts'
 import { HostNumericSettingsController, type HostNumericSettingsField, type HostNumericSettingsPort } from '../../app/command/host-numeric-settings.ts'
 import { HostNumericSettingsPage } from '../panels/host-numeric-settings-page.ts'
 import { formatShellSettingValue } from '../presentation/settings-values.ts'
@@ -1323,6 +1326,22 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
             },
           })
         },
+        createAuxiliaryModelsPage: (done, onAuthoritativeChange) => {
+          const port = runner.config.auxiliaryModels
+          if (port === undefined) return undefined
+          const requestRender = (): void => { if (!app.isDisposed()) app.requestRender() }
+          const controller = new AuxiliaryModelsSettingsController({
+            config: port,
+            configReadiness: () => runner.config.configReadiness(),
+            catalog: runner.catalog.models,
+            requestRender,
+            onAuthoritativeChange,
+            runOwned: (label, task) => {
+              runOwned(label, task, { diag: runner.diag, sessionId: () => runner.currentSessionId })
+            },
+          })
+          return new AuxiliaryModelsSettingsPage({ controller, requestRender, done })
+        },
         // C2-R4: the ONE embedded Web Search / Fetch page, mounted in this same
         // workspace body on the Tools row's explicit activation. The page reads
         // the LATEST command-owned Host read, commits through the SAME single
@@ -2487,6 +2506,34 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
           ? `${read.effective.defaultEnabled ? 'On' : 'Off'} · ${read.overridden.defaultEnabled ? 'Differs from base' : 'Matches base'}`
           : 'Current unknown',
       },
+    }]
+  }
+
+  /** The official auxiliary-model shared default row in Agent. An absent
+   *  `auxiliary-model` namespace hides the row; the whole Detail tenant follows
+   *  the same optional factory proof. */
+  const auxiliaryModelsRowOf = (
+    read: SectionRead<AuxiliaryDefaultPreference>,
+    readiness: 'ready' | 'stale' | 'unavailable',
+  ): SettingsWorkspaceRow[] => {
+    if (read.kind === 'unavailable') return []
+    const ready = read.kind === 'ready'
+    const model = ready
+      ? read.effective.model === 'automatic' ? 'Automatic' : `${read.effective.model.provider}/${read.effective.model.model}`
+      : 'Current unknown'
+    const summary = ready && read.effective.reasoningEffort !== undefined
+      ? `${model} · ${read.effective.reasoningEffort}`
+      : model
+    return [{
+      id: 'auxiliary-models',
+      category: 'agent',
+      label: 'Auxiliary models',
+      summary,
+      scope: 'DSH Host profile · auxiliary-model',
+      freshness: ready && readiness === 'ready' ? 'ready' : ready ? 'last-known' : 'read-error',
+      description: 'Configure the shared auxiliary model and the model each active auxiliary task uses. '
+        + 'A model change clears that row\'s reasoning effort.',
+      specialist: 'auxiliary-models',
     }]
   }
 
@@ -3965,6 +4012,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
     const sessionLogUpload = runner.config.sessionLogUpload.read()
     const actionCards = runner.config.actionCards.read()
     const agentTeamDefault = runner.config.teamDefault?.read() ?? { kind: 'unavailable' as const, reason: 'not mounted' }
+    const auxiliaryDefault = runner.config.auxiliaryModels?.readDefault() ?? { kind: 'unavailable' as const, reason: 'not mounted' }
     // ── C2-R3 + M6-1 F8: the five Agent rows' read facts ────────────────────
     // PERMISSIONS. The approval row exists for a LIVE, still-current captured
     // scope; the row's VALUE comes from the ONE session-policy observation
@@ -4522,6 +4570,7 @@ export function createSettingsCommands(deps: SettingsCommandDeps): SettingsComma
         ...defaultPermissionRow,
         ...subagentRows,
         ...agentTeamDefaultRowOf(agentTeamDefault, configReadiness),
+        ...auxiliaryModelsRowOf(auxiliaryDefault, configReadiness),
         {
           // The TUI-document field is the authority; the consumer
           // (`user-shell.ts` → `localShellSandboxPreferenceOf`) reads the SAME

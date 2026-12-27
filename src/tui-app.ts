@@ -2199,6 +2199,11 @@ export interface SettingsWorkspaceOpenOptions {
     done: () => void,
     onAuthoritativeChange: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
+  /** The auxiliary-model shared default and task override Detail tenant. */
+  readonly createAuxiliaryModelsPage?: (
+    done: () => void,
+    onAuthoritativeChange: () => void,
+  ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
   /** FR5-B: the one numeric page shared by the Agent-loop and Shell-execution
    *  Settings rows, in the SAME Settings lease. SUX-01: the Agent-loop route is
    *  the inline Detail tenant and consumes the Root's explicit entry intent. */
@@ -31339,6 +31344,9 @@ export class TuiApp {
       ...(options.createSubagentSettingsPage === undefined
         ? {}
         : { createSubagentSettingsPage: options.createSubagentSettingsPage }),
+      ...(options.createAuxiliaryModelsPage === undefined
+        ? {}
+        : { createAuxiliaryModelsPage: options.createAuxiliaryModelsPage }),
       ...(options.createHostNumericSettingsPage === undefined
         ? {}
         : { createHostNumericSettingsPage: options.createHostNumericSettingsPage }),

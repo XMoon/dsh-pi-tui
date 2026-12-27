@@ -117,6 +117,7 @@ export type SettingsWorkspaceRowId =
   | 'approval'
   | 'default-permission'
   | 'subagent-settings'
+  | 'auxiliary-models'
   | 'agent-loop'
   | 'shell-execution'
   | 'session-log-upload'
@@ -260,7 +261,7 @@ export interface SettingsWorkspaceRow {
    *  document field, no writer, no second lease. A row without it never has a
    *  specialist page. */
   readonly specialist?:
-    | 'subagent-settings' | 'web-settings' | 'footer-configurator' | 'keybindings' | 'mcp-servers'
+    | 'subagent-settings' | 'auxiliary-models' | 'web-settings' | 'footer-configurator' | 'keybindings' | 'mcp-servers'
     | 'computer-use' | 'agent-loop-settings' | 'shell-execution-settings' | 'web-ui' | 'acp-access' | 'remote-access'
     | 'companion-pane'
   /** Whether the row's specialist page may be opened RIGHT NOW. Absent = yes.
@@ -448,6 +449,11 @@ export interface SettingsWorkspacePanelIntents {
   /** FR5-A: one staged page for both official subagent Settings sections,
    * mounted in this workspace body under the SAME screen lease. */
   readonly createSubagentSettingsPage?: (
+    done: () => void,
+    onAuthoritativeChange: () => void,
+  ) => EmbeddedSpecialistPage | undefined
+  /** The auxiliary-model shared default and task override Detail tenant. */
+  readonly createAuxiliaryModelsPage?: (
     done: () => void,
     onAuthoritativeChange: () => void,
   ) => EmbeddedSpecialistPage | undefined
@@ -1042,6 +1048,7 @@ function isWorkspaceRowId(id: string): id is SettingsWorkspaceRowId {
     || id === 'approval'
     || id === 'default-permission'
     || id === 'subagent-settings'
+    || id === 'auxiliary-models'
     || id === 'agent-loop'
     || id === 'shell-execution'
     || id === 'session-log-upload'
@@ -3757,6 +3764,8 @@ export class SettingsWorkspacePanel implements Component {
     switch (specialist) {
       case 'subagent-settings':
         return this.intents.createSubagentSettingsPage === undefined ? undefined : { label: 'Open…' }
+      case 'auxiliary-models':
+        return this.intents.createAuxiliaryModelsPage === undefined ? undefined : { label: 'Open…' }
       case 'web-settings':
         return this.intents.createWebSettingsPage === undefined ? undefined : { label: 'Configure Web…' }
       case 'footer-configurator':
@@ -4593,7 +4602,7 @@ export class SettingsWorkspacePanel implements Component {
     // ACP page's typed `/acp` deeplink goes through this SAME floor, so it can
     // never mount on the old full-width body grant.
     if (row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings'
-      || row.specialist === 'subagent-settings' || row.specialist === 'web-ui'
+      || row.specialist === 'subagent-settings' || row.specialist === 'auxiliary-models' || row.specialist === 'web-ui'
       || row.specialist === 'acp-access' || row.specialist === 'remote-access' || row.specialist === 'computer-use'
       || row.specialist === 'companion-pane') {
       const plan = planSettingsChrome(
@@ -4611,6 +4620,7 @@ export class SettingsWorkspacePanel implements Component {
     // Esc reachable. The Detail tenants (Agent/Shell/Subagent/Web UI) already
     // required a REAL content row above.
     const floor = row.specialist === 'subagent-settings'
+      || row.specialist === 'auxiliary-models'
       || row.specialist === 'agent-loop-settings'
       || row.specialist === 'shell-execution-settings'
       || row.specialist === 'companion-pane'
@@ -4656,6 +4666,7 @@ export class SettingsWorkspacePanel implements Component {
       // on a Detail summary the user never asked for. The other embedded pages
       // keep their documented `Detail → row` ladder.
       if ((row.specialist === 'footer-configurator' || row.specialist === 'keybindings' || row.specialist === 'subagent-settings'
+        || row.specialist === 'auxiliary-models'
         || row.specialist === 'agent-loop-settings' || row.specialist === 'shell-execution-settings' || row.specialist === 'web-ui'
         || row.specialist === 'acp-access' || row.specialist === 'remote-access' || row.specialist === 'companion-pane')
         && this.focus === 'detail') {
@@ -4666,6 +4677,9 @@ export class SettingsWorkspacePanel implements Component {
     switch (row.specialist) {
       case 'subagent-settings':
         page = this.intents.createSubagentSettingsPage?.(done, changed)
+        break
+      case 'auxiliary-models':
+        page = this.intents.createAuxiliaryModelsPage?.(done, changed)
         break
       case 'web-settings':
         page = this.intents.createWebSettingsPage?.(done, (initial) => {
@@ -4833,7 +4847,7 @@ export class SettingsWorkspacePanel implements Component {
     if (this.specialistPage === undefined) return false
     if (this.specialistRow === 'computer-use') return this.specialistPage.embeddedWorkbenchActive?.() !== true
     return this.specialistRow === 'agent-loop' || this.specialistRow === 'shell-execution'
-      || this.specialistRow === 'subagent-settings' || this.specialistRow === 'web-ui'
+      || this.specialistRow === 'subagent-settings' || this.specialistRow === 'auxiliary-models' || this.specialistRow === 'web-ui'
       || this.specialistRow === 'acp-access' || this.specialistRow === 'remote-access' || this.specialistRow === 'companion-pane'
   }
 
@@ -4846,6 +4860,7 @@ export class SettingsWorkspacePanel implements Component {
   private detailTenantRow(row: SettingsWorkspaceRow | undefined): boolean {
     if (row?.specialist === 'computer-use') return this.intents.createComputerUsePage !== undefined
     if (row?.specialist === 'subagent-settings') return this.intents.createSubagentSettingsPage !== undefined
+    if (row?.specialist === 'auxiliary-models') return this.intents.createAuxiliaryModelsPage !== undefined
     if (row?.specialist === 'web-ui') return this.intents.createWebUiPage !== undefined
     if (row?.specialist === 'acp-access') return this.intents.createAcpAccessPage !== undefined
     if (row?.specialist === 'remote-access') return this.intents.createRemoteAccessPage !== undefined
@@ -5802,6 +5817,7 @@ export class SettingsWorkspacePanel implements Component {
         // by the Root — the child receives it (and refuses it at zero body rows).
         if (this.detailTenantActive()
           && (this.specialistRow === 'agent-loop' || this.specialistRow === 'web-ui'
+            || this.specialistRow === 'auxiliary-models'
             || this.specialistRow === 'acp-access' || this.specialistRow === 'remote-access' || this.specialistRow === 'computer-use'
             || this.specialistRow === 'companion-pane')
           && (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab'))) {

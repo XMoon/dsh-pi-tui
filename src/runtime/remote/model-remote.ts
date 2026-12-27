@@ -20,6 +20,8 @@
  */
 
 import type {
+  AuxiliaryAutomaticPreview,
+  AuxiliarySlotDto,
   ModelCatalog,
   ModelDirectoryBadgeDto,
   ModelDirectoryDto,
@@ -59,11 +61,14 @@ export interface RemoteModelRemotes {
 }
 
 /** The wire catalog before badge normalization: the official badge text is a
- *  LocalizedText (a literal or a locale map), normalized to a string DTO here. */
-export type RemoteModelDirectoryValue = Omit<ModelDirectoryDto, 'groups'> & {
+ *  LocalizedText (a literal or a locale map), normalized to a string DTO here.
+ *  The auxiliary slot/automatic fields are untrusted wire input. */
+export type RemoteModelDirectoryValue = Omit<ModelDirectoryDto, 'groups' | 'auxiliarySlots' | 'auxiliaryAutomatic'> & {
   readonly groups: readonly (Omit<ModelDirectoryGroupDto, 'models'> & {
     readonly models: readonly (Omit<ModelDirectoryModelDto, 'badge'> & { readonly badge?: unknown })[]
   })[]
+  readonly auxiliarySlots?: readonly unknown[]
+  readonly auxiliaryAutomatic?: unknown
 }
 
 /** The generated global model directory namespace. */
@@ -71,7 +76,7 @@ export interface RemoteModelsRemotes {
   catalog(): Promise<RemoteResultLike<RemoteModelDirectoryValue>>
 }
 
-/** The five global Host events that can change the effective model directory
+/** The six global Host events that can change the effective model directory
  *  or its reasoning metadata. They carry no reusable payload. */
 export type RemoteModelDirectoryEvent =
   | 'llm/adapters-updated'
@@ -79,6 +84,7 @@ export type RemoteModelDirectoryEvent =
   | 'settings/document-updated'
   | 'credentials/record-updated'
   | 'credentials/reference-updated'
+  | 'auxiliary-model/changed'
 
 /** The ONE method-bound Client `$on` seat used for those events. */
 export interface RemoteModelDirectoryEvents {
@@ -144,22 +150,17 @@ function copySelection(value: unknown): ModelSelectionDto | undefined {
   }
 }
 
-/** Normalize one official LlmModelBadge into the detached string-text DTO. */
-function copyBadge(value: unknown): ModelDirectoryBadgeDto | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const { tone, text } = value as { readonly tone?: unknown; readonly text?: unknown }
-  if (tone !== 'neutral' && tone !== 'info' && tone !== 'success' && tone !== 'warning') return undefined
+/** Resolve one official LocalizedText (a literal or a locale map) to a
+ *  non-empty string: `en` first, then the first non-empty value. */
+function resolveLocalizedText(value: unknown): string | undefined {
   const trim = (candidate: unknown): string | undefined => {
     if (typeof candidate !== 'string') return undefined
     const trimmed = candidate.trim()
     return trimmed === '' ? undefined : trimmed
   }
-  if (typeof text === 'string') {
-    const resolved = trim(text)
-    return resolved === undefined ? undefined : { text: resolved, tone }
-  }
-  if (typeof text !== 'object' || text === null || Array.isArray(text)) return undefined
-  const localized = text as Record<string, unknown>
+  if (typeof value === 'string') return trim(value)
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const localized = value as Record<string, unknown>
   let resolved = trim(localized.en)
   if (resolved === undefined) {
     for (const candidate of Object.values(localized)) {
@@ -167,11 +168,64 @@ function copyBadge(value: unknown): ModelDirectoryBadgeDto | undefined {
       if (resolved !== undefined) break
     }
   }
+  return resolved
+}
+
+/** Normalize one official LlmModelBadge into the detached string-text DTO. */
+function copyBadge(value: unknown): ModelDirectoryBadgeDto | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const { tone, text } = value as { readonly tone?: unknown; readonly text?: unknown }
+  if (tone !== 'neutral' && tone !== 'info' && tone !== 'success' && tone !== 'warning') return undefined
+  const resolved = resolveLocalizedText(text)
   return resolved === undefined ? undefined : { text: resolved, tone }
+}
+
+/** Project the untrusted auxiliary slot list into new detached objects.
+ *  A malformed entry is ignored without blocking its valid siblings. */
+function copyAuxiliarySlots(value: unknown): AuxiliarySlotDto[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const slots: AuxiliarySlotDto[] = []
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    const record = entry as Record<string, unknown>
+    const { id, settingsNs, defaultModel, defaultEffort } = record
+    if (typeof id !== 'string' || id === '') continue
+    if (typeof settingsNs !== 'string' || !settingsNs.startsWith('auxiliary-model-')
+      || settingsNs.length <= 'auxiliary-model-'.length) continue
+    if (defaultModel !== 'primary' && defaultModel !== 'auxiliary') continue
+    if (defaultEffort !== 'lowest' && defaultEffort !== 'inherit') continue
+    const label = resolveLocalizedText(record.label) ?? id
+    const rowId = typeof record.rowId === 'string' && record.rowId !== '' ? record.rowId : undefined
+    const notice = record.notice === 'history' || record.notice === 'fullAccess' || record.notice === 'sessionLog'
+      ? record.notice
+      : undefined
+    slots.push({
+      id,
+      settingsNs,
+      label,
+      defaultModel,
+      defaultEffort,
+      ...rowId === undefined ? {} : { rowId },
+      ...notice === undefined ? {} : { notice },
+    })
+  }
+  return slots
+}
+
+/** Project the untrusted Automatic preview target into a new detached value. */
+function copyAuxiliaryAutomatic(value: unknown): AuxiliaryAutomaticPreview | undefined {
+  if (value === 'primary' || value === null) return value
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as { readonly provider?: unknown; readonly model?: unknown }
+  if (typeof record.provider !== 'string' || record.provider === '') return undefined
+  if (typeof record.model !== 'string' || record.model === '') return undefined
+  return { provider: record.provider, model: record.model }
 }
 
 /** Detach an official catalog value into the semantic directory DTO. */
 function copyDirectory(value: RemoteModelDirectoryValue): ModelDirectoryDto {
+  const auxiliarySlots = copyAuxiliarySlots(value.auxiliarySlots)
+  const auxiliaryAutomatic = copyAuxiliaryAutomatic(value.auxiliaryAutomatic)
   return {
     default: copySelection(value.default) ?? { provider: '', model: '' },
     routableProviders: [...value.routableProviders],
@@ -203,6 +257,8 @@ function copyDirectory(value: RemoteModelDirectoryValue): ModelDirectoryDto {
       name: failure.name,
       message: failure.message,
     })),
+    ...auxiliarySlots === undefined ? {} : { auxiliarySlots },
+    ...auxiliaryAutomatic === undefined ? {} : { auxiliaryAutomatic },
   }
 }
 
@@ -278,13 +334,14 @@ function projectedSelection(value: unknown): ProjectedSelection {
   return next === undefined ? { kind: 'unknown' } : { kind: 'selected', selection: next }
 }
 
-/** The five directory-invalidation events are deliberately one owner. */
+/** The six directory-invalidation events are deliberately one owner. */
 const MODEL_DIRECTORY_EVENTS: readonly RemoteModelDirectoryEvent[] = [
   'llm/adapters-updated',
   'llm/models-updated',
   'settings/document-updated',
   'credentials/record-updated',
   'credentials/reference-updated',
+  'auxiliary-model/changed',
 ]
 
 /** The experimental Remote model catalog. */
@@ -615,7 +672,7 @@ export class RemoteModelCatalog implements ModelCatalog {
   }
 
   /** Drop the cached Host-generation directory and every in-flight read's
-   *  publication right. Local writes and all five Host events share this entry. */
+   *  publication right. Local writes and all six Host events share this entry. */
   private invalidateDirectory(): void {
     if (this.disposed) return
     this.directoryEpoch += 1

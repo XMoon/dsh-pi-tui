@@ -112,6 +112,13 @@ export const SETTINGS_DIRECT_PAGE_STUBS = {
     read: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
     setDefaultEnabled: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
   },
+  auxiliaryModels: {
+    readDefault: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+    readTask: () => ({ kind: 'unavailable' as const, reason: 'not mounted' }),
+    refresh: async () => {},
+    mutateDefault: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+    mutateTask: async () => ({ kind: 'rejected' as const, reason: 'not mounted' }),
+  },
 } as const
 
 /**
@@ -137,5 +144,6 @@ export function settingsDirectPageConfig(config: Record<string, unknown>): Recor
     sessionLogUpload: { ...SETTINGS_DIRECT_PAGE_STUBS.sessionLogUpload, ...(own.sessionLogUpload ?? {}) },
     actionCards: { ...SETTINGS_DIRECT_PAGE_STUBS.actionCards, ...(own.actionCards ?? {}) },
     teamDefault: { ...SETTINGS_DIRECT_PAGE_STUBS.teamDefault, ...(own.teamDefault ?? {}) },
+    auxiliaryModels: { ...SETTINGS_DIRECT_PAGE_STUBS.auxiliaryModels, ...(own.auxiliaryModels ?? {}) },
   }
 }

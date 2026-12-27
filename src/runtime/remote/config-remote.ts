@@ -109,6 +109,12 @@ import type {
   ActionCardsConfigPort,
   AgentTeamDefault,
   AgentTeamDefaultConfig,
+  AuxiliaryDefaultModelChoice,
+  AuxiliaryDefaultPreference,
+  AuxiliaryModelMutation,
+  AuxiliaryModelsConfigPort,
+  AuxiliaryTaskModelChoice,
+  AuxiliaryTaskPreferenceValue,
   SectionPatch,
   SectionRead,
   SectionMutationOutcome,
@@ -153,6 +159,8 @@ import {
   projectAgentLoopSettings,
   projectActionCards,
   projectAgentTeamDefault,
+  projectAuxiliaryDefault,
+  projectAuxiliaryTask,
   projectSessionLogUpload,
   projectShellExecutionSettings,
   type SectionFacts,
@@ -332,6 +340,8 @@ const AGENT_LOOP_NS = 'agent-loop'
 const SESSION_LOG_UPLOAD_NS = 'session-log-deepseek'
 const ACTION_CARDS_NS = 'action-cards'
 const AGENT_TEAM_NS = 'agent-team'
+const AUXILIARY_MODEL_NS = 'auxiliary-model'
+const AUXILIARY_MODEL_SLOT_PREFIX = 'auxiliary-model-'
 const VISUAL_TOOLS_NS = 'pi-tui-visual-tools'
 
 /** The provider route grammar the adapter-owned profile-slot rule enforces
@@ -2274,6 +2284,97 @@ class RemoteAgentTeamDefaultConfig implements AgentTeamDefaultConfig {
   }
 }
 
+/** Whether a settings namespace names one auxiliary task override row. */
+function isAuxiliaryTaskNamespace(ns: string): boolean {
+  return ns.startsWith(AUXILIARY_MODEL_SLOT_PREFIX) && ns.length > AUXILIARY_MODEL_SLOT_PREFIX.length
+}
+
+/** The exact path ops one auxiliary model intent sends. A model change clears
+ * the row's reasoning effort in the same atomic batch. */
+function auxiliaryMutationOps<TModel extends AuxiliaryDefaultModelChoice | AuxiliaryTaskModelChoice>(
+  mutation: AuxiliaryModelMutation<TModel>,
+): RemoteSettingsPathOp[] | undefined {
+  switch (mutation.kind) {
+    case 'set-model': {
+      const model = mutation.model
+      if (typeof model === 'string') {
+        if (model === '') return undefined
+        return [
+          { op: 'set', path: ['model'], value: model },
+          { op: 'unset', path: ['reasoningEffort'] },
+        ]
+      }
+      if (model.provider === '' || model.model === '') return undefined
+      return [
+        { op: 'set', path: ['model'], value: { provider: model.provider, model: model.model } },
+        { op: 'unset', path: ['reasoningEffort'] },
+      ]
+    }
+    case 'set-effort':
+      if (mutation.reasoningEffort === '') return undefined
+      return [{ op: 'set', path: ['reasoningEffort'], value: mutation.reasoningEffort }]
+    case 'clear-effort':
+      return [{ op: 'unset', path: ['reasoningEffort'] }]
+  }
+}
+
+class RemoteAuxiliaryModelsConfig implements AuxiliaryModelsConfigPort {
+  private readonly mirror: RemoteConfigMirror
+  private readonly refreshRead: () => Promise<void>
+
+  constructor(mirror: RemoteConfigMirror, refreshRead: () => Promise<void>) {
+    this.mirror = mirror
+    this.refreshRead = refreshRead
+  }
+
+  readDefault(): SectionRead<AuxiliaryDefaultPreference> {
+    // An absent namespace hides the Settings row even on a stale mirror; a
+    // last-known namespace stays visible as an explicit non-current fact.
+    if (this.mirror.namespace(AUXILIARY_MODEL_NS) === undefined) {
+      return { kind: 'unavailable', reason: 'the official Host settings section is not mounted' }
+    }
+    return readRemoteSection(this.mirror, AUXILIARY_MODEL_NS, projectAuxiliaryDefault)
+  }
+
+  readTask(settingsNs: string): SectionRead<AuxiliaryTaskPreferenceValue> {
+    if (!isAuxiliaryTaskNamespace(settingsNs)) {
+      return { kind: 'unavailable', reason: 'invalid auxiliary task namespace' }
+    }
+    if (this.mirror.namespace(settingsNs) === undefined) {
+      return { kind: 'unavailable', reason: 'the official Host settings section is not mounted' }
+    }
+    return readRemoteSection(this.mirror, settingsNs, projectAuxiliaryTask)
+  }
+
+  async refresh(): Promise<void> {
+    await this.refreshRead()
+  }
+
+  async mutateDefault(
+    mutation: AuxiliaryModelMutation<AuxiliaryDefaultModelChoice>,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome> {
+    const ops = auxiliaryMutationOps(mutation)
+    if (ops === undefined) return { kind: 'rejected', reason: 'the auxiliary model choice is not valid' }
+    return mutateRemoteSection(this.mirror, AUXILIARY_MODEL_NS, ops, expectedRevision, generation)
+  }
+
+  async mutateTask(
+    settingsNs: string,
+    mutation: AuxiliaryModelMutation<AuxiliaryTaskModelChoice>,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome> {
+    if (!isAuxiliaryTaskNamespace(settingsNs)) {
+      return { kind: 'rejected', reason: 'invalid auxiliary task namespace' }
+    }
+    const ops = auxiliaryMutationOps(mutation)
+    if (ops === undefined) return { kind: 'rejected', reason: 'the auxiliary model choice is not valid' }
+    return mutateRemoteSection(this.mirror, settingsNs, ops, expectedRevision, generation)
+  }
+}
+
 /**
  * The Remote visual-tools switch: the mirrored `pi-tui-visual-tools` form
  * section over the official generated settings remote. The write is a
@@ -2582,6 +2683,7 @@ export class RemoteConfigPort implements ConfigPort {
   readonly sessionLogUpload: SessionLogUploadConfig
   readonly actionCards: ActionCardsConfigPort
   readonly teamDefault: AgentTeamDefaultConfig
+  readonly auxiliaryModels: AuxiliaryModelsConfigPort
   readonly web: WebProviderConfig
   readonly visualTools: VisualToolsConfig
   readonly computerUse: ComputerUseConfig
@@ -2645,6 +2747,7 @@ export class RemoteConfigPort implements ConfigPort {
     this.sessionLogUpload = new RemoteSessionLogUploadConfig(this.mirror, () => this.describe())
     this.actionCards = new RemoteActionCardsConfig(this.mirror)
     this.teamDefault = new RemoteAgentTeamDefaultConfig(this.mirror)
+    this.auxiliaryModels = new RemoteAuxiliaryModelsConfig(this.mirror, () => this.describe())
     this.visualTools = new RemoteVisualToolsConfig(this.mirror)
     this.computerUse = new RemoteComputerUseConfig(this.mirror)
     this.webStartupPreference = new RemoteWebStartupPreferenceConfig(this.mirror)

@@ -785,6 +785,53 @@ export interface AgentTeamDefaultConfig {
   ): Promise<SectionMutationOutcome>
 }
 
+/** One exact auxiliary model provider/model route. */
+export interface AuxiliaryModelRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+/** The shared auxiliary default's model choice. */
+export type AuxiliaryDefaultModelChoice = 'automatic' | AuxiliaryModelRoute
+/** One task override's model choice; an omitted model falls back to the task policy. */
+export type AuxiliaryTaskModelChoice = 'auxiliary' | 'primary' | AuxiliaryModelRoute
+
+/** The shared auxiliary default (`auxiliary-model`): no model = `automatic`. */
+export interface AuxiliaryDefaultPreference {
+  readonly model: AuxiliaryDefaultModelChoice
+  readonly reasoningEffort?: string
+}
+
+/** One task override (`auxiliary-model-<taskId>`): omitted fields inherit. */
+export interface AuxiliaryTaskPreferenceValue {
+  readonly model?: AuxiliaryTaskModelChoice
+  readonly reasoningEffort?: string
+}
+
+/** One user intent against the auxiliary model preference. */
+export type AuxiliaryModelMutation<TModel> =
+  | { readonly kind: 'set-model'; readonly model: TModel }
+  | { readonly kind: 'set-effort'; readonly reasoningEffort: string }
+  | { readonly kind: 'clear-effort' }
+
+/** The official auxiliary-model Settings sub-domain (shared default + task overrides). */
+export interface AuxiliaryModelsConfigPort {
+  readDefault(): SectionRead<AuxiliaryDefaultPreference>
+  readTask(settingsNs: string): SectionRead<AuxiliaryTaskPreferenceValue>
+  refresh(): Promise<void>
+  mutateDefault(
+    mutation: AuxiliaryModelMutation<AuxiliaryDefaultModelChoice>,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome>
+  mutateTask(
+    settingsNs: string,
+    mutation: AuxiliaryModelMutation<AuxiliaryTaskModelChoice>,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome>
+}
+
 /**
  * ONE current Host authority that produced the effective preset default
  * (SUX-08 §6.4). Process-local and never serialized: the opaque settings
@@ -1518,6 +1565,8 @@ export interface ConfigPort {
   readonly actionCards: ActionCardsConfigPort
   /** The official `agent-team.defaultEnabled` preference for new root Sessions. */
   readonly teamDefault?: AgentTeamDefaultConfig
+  /** The official auxiliary-model shared default and task override sections. */
+  readonly auxiliaryModels?: AuxiliaryModelsConfigPort
   /** The official Web provider selection + Search/Fetch API options. */
   readonly web: WebProviderConfig
   /** The profile-wide built-in visual tools (Chart + SVG) availability switch. */
