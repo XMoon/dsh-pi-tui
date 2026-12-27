@@ -256,6 +256,7 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     this.pickerIndex = 0
     this.pickerScroll = 0
     this.revealSelection = true
+    this.waitNotice = false
     this.searchInput.setValue('')
     this.searchInput.focused = this._focused
     this.changed()
@@ -269,6 +270,7 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     this.pickerIndex = 0
     this.pickerScroll = 0
     this.revealSelection = true
+    this.waitNotice = false
     this.changed()
   }
 
@@ -278,6 +280,7 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     this.pickerIndex = 0
     this.pickerScroll = 0
     this.revealSelection = true
+    this.waitNotice = false
     this.searchInput.setValue('')
     this.searchInput.focused = false
     this.changed()
@@ -759,7 +762,8 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
       const selected = candidateIndex === this.pickerIndex
       const marker = selected && this._focused ? color.primary('> ') : '  '
       const chip = candidate.current ? ` ${color.textMuted('[current]')}` : ''
-      const base = candidate.disabled ? color.textDim(candidate.label) : selected ? color.textStrong(candidate.label) : color.text(candidate.label)
+      const candidateLabel = sanitizedPhysicalLine(candidate.label)
+      const base = candidate.disabled ? color.textDim(candidateLabel) : selected ? color.textStrong(candidateLabel) : color.text(candidateLabel)
       const text = `${marker}${base}${chip}${candidate.hint === undefined ? '' : `  ${color.textDim(candidate.hint)}`}`
       lines.push({
         text,
@@ -785,7 +789,8 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
       const selected = index === this.pickerIndex
       const marker = selected && this._focused ? color.primary('> ') : '  '
       const chip = candidate.current ? ` ${color.textMuted('[current]')}` : ''
-      const base = candidate.disabled ? color.textDim(candidate.label) : selected ? color.textStrong(candidate.label) : color.text(candidate.label)
+      const candidateLabel = sanitizedPhysicalLine(candidate.label)
+      const base = candidate.disabled ? color.textDim(candidateLabel) : selected ? color.textStrong(candidateLabel) : color.text(candidateLabel)
       const text = `${marker}${base}${chip}`
       lines.push({
         text,

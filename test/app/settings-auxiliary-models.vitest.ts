@@ -27,7 +27,7 @@ import type {
   SectionMutationOutcome,
   SectionRead,
 } from '../../src/runtime/config-port.ts'
-import type { AuxiliaryAutomaticPreview, AuxiliarySlotDto, ModelDirectoryDto } from '../../src/runtime/catalog-port.ts'
+import type { AuxiliaryAutomaticPreview, AuxiliarySlotDto, ModelDirectoryDto, ModelDirectoryGroupDto } from '../../src/runtime/catalog-port.ts'
 import { AuxiliaryModelsSettingsController } from '../../src/app/command/auxiliary-models-settings.ts'
 import { AuxiliaryModelsSettingsPage } from '../../src/tui/panels/auxiliary-models-settings-page.ts'
 
@@ -45,6 +45,7 @@ interface AuxiliaryFixtureOptions {
   readonly hiddenSlots?: readonly string[]
   readonly defaultRoute?: { readonly provider: string; readonly model: string }
   readonly auxiliaryAutomatic?: AuxiliaryAutomaticPreview
+  readonly groups?: readonly ModelDirectoryGroupDto[]
   readonly write?: WriteMode
   readonly refreshFails?: boolean
 }
@@ -58,7 +59,7 @@ const SESSION_TITLE_SLOT: AuxiliarySlotDto = {
   notice: 'sessionLog',
 }
 
-const DEFAULT_GROUPS = [{
+const DEFAULT_GROUPS: readonly ModelDirectoryGroupDto[] = [{
   id: 'p',
   name: 'Provider P',
   models: [
@@ -171,7 +172,7 @@ function setupAuxiliaryModels(options: AuxiliaryFixtureOptions = {}) {
   const directory: ModelDirectoryDto = {
     default: options.defaultRoute ?? { provider: 'p', model: 'm1' },
     routableProviders: ['p'],
-    groups: DEFAULT_GROUPS,
+    groups: options.groups ?? DEFAULT_GROUPS,
     failures: [],
     auxiliarySlots: slots,
     ...(options.auxiliaryAutomatic === undefined ? { auxiliaryAutomatic: 'primary' } : { auxiliaryAutomatic: options.auxiliaryAutomatic }),
@@ -614,6 +615,33 @@ test('the empty-sentinel default route never renders a malformed preview', async
     await openAuxiliaryPage(fixture)
     const view = await fixture.view()
     assert.doesNotMatch(view, /Preview: \//u)
+  } finally {
+    fixture.close()
+  }
+})
+
+test('picker candidate labels are sanitized before styling', async () => {
+  const fixture = setupAuxiliaryModels({
+    groups: [{
+      id: 'p',
+      name: 'Provider P',
+      models: [{
+        id: 'm1',
+        name: '\x1b[31mEVIL\x1b[0m\r\ninjected',
+        reasoning: { efforts: [{ id: 'low', name: '\x1b[31mEFFORT\x1b[0m\r\ninjected' }], defaultEffort: 'low' },
+      }],
+    }],
+  })
+  try {
+    await openAuxiliaryPage(fixture)
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    assert.match(await fixture.view(), /EVIL injected/u)
+    fixture.vt.sendInput('\x1b')
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('e')
+    await fixture.vt.waitForRender()
+    assert.match(await fixture.view(), /EFFORT injected/u)
   } finally {
     fixture.close()
   }
