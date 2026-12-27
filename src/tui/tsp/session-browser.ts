@@ -1245,6 +1245,10 @@ function emptyText(panel: SessionBrowserPanel): string {
   if (snapshot.searchState === 'loading') return 'Searching…'
   if (snapshot.searchState === 'unavailable') return 'No metadata matches; content search is unavailable.'
   if (snapshot.searchState === 'error') return 'No metadata matches; content search failed.'
+  if (snapshot.searchState === 'ready'
+    && snapshot.archiveFilter === 'only'
+    && snapshot.workspace?.baselineProven !== true
+    && snapshot.searchResults.length === 0) return SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE
   if (snapshot.searchState === 'ready' && snapshot.searchComplete === false) return 'No matches in indexed content yet'
   return 'No sessions match this search.'
 }

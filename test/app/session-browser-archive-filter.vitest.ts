@@ -389,7 +389,7 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   assert.equal(snapshots.length, frozen, 'a disposed owner publishes nothing')
 })
 
-test('same-text archive replacement keeps only eligible interim hits, and proof loss blocks dispatch until recovery', async () => {
+test('same-text archive replacement keeps only eligible interim hits while proof loss reprojects the page and recovery replaces it', async () => {
   const facts = scriptedFacts()
   const controller = new AbortController()
   const diag = createDiag({ stderrLevel: 'off' })
@@ -501,25 +501,116 @@ test('same-text archive replacement keeps only eligible interim hits, and proof 
   await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === false,
     'the only-filter incomplete page settles')
 
-  const callsBeforeLoss = searchCalls.length
+  searchHolds = true
+  request!.onQueryChange('needle while in flight')
+  await waitUntil(() => searchCalls.length === 4 && held.length === 4,
+    'the query-change replacement search starts')
+  assert.deepEqual(searchCalls[3], { query: 'needle while in flight', archived: 'only' })
+  assert.equal(snapshots.at(-1)?.searchState, 'loading')
+  const inFlight = held[3]!
+  assert.equal(inFlight.signal.aborted, false)
   facts.finishCurrent()
-  await waitUntil(() => snapshots.at(-1)?.workspace?.baselineProven === false
-    && snapshots.at(-1)?.searchState === 'unavailable', 'the proof loss marks content search unavailable')
-  assert.equal(snapshots.at(-1)?.hasMore, false)
-  assert.deepEqual(snapshots.at(-1)?.searchResults, [], 'the withdrawn archive page is cleared')
-  // Negative observation window: the full debounce interval must pass with no dispatch.
-  await new Promise(resolve => setTimeout(resolve, 300))
-  assert.equal(searchCalls.length, callsBeforeLoss, 'no content request dispatches while proof is unknown')
+  await waitUntil(() => snapshots.at(-1)?.workspace?.baselineProven === false,
+    'the local archive proof is withdrawn while the search is in flight')
+  assert.equal(inFlight.signal.aborted, false, 'local proof loss does not cancel the official search')
+  assert.equal(snapshots.at(-1)?.searchState, 'loading',
+    'local proof loss does not clear or mark the official search unavailable')
+  inFlight.resolve({ items: [{ sessionId: ARCHIVED, snippet: 'in-flight archived hit' }], hasMore: false, complete: true })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === true,
+    'the in-flight official page still publishes after local proof loss')
+  assert.deepEqual(snapshots.at(-1)?.searchResults, [],
+    'unknown local archive membership excludes the Only row even when official search is complete')
+  assert.equal(searchCalls.length, 4, 'local proof loss alone dispatches no new search')
 
   searchHolds = false
   livePage = { items: [{ sessionId: ARCHIVED, snippet: 'recovered archived hit' }], hasMore: false, complete: true }
   facts.rollGeneration()
   facts.push({ type: 'baseline', items: [WORKSPACE], archivedSessionIds: [ARCHIVED], pinnedSessionIds: [] })
-  await waitUntil(() => searchCalls.length === callsBeforeLoss + 1, 'the recovered proven baseline reissues one search')
-  assert.deepEqual(searchCalls.at(-1), { query: 'needle', archived: 'only' })
-  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === true,
-    'the recovered page settles complete')
+  await waitUntil(() => searchCalls.length === 5,
+    'the recovered proven baseline reissues one search for the known membership change')
+  assert.deepEqual(searchCalls[4], { query: 'needle while in flight', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready'
+    && snapshots.at(-1)?.searchComplete === true && snapshots.at(-1)?.searchResults.length === 1,
+  'the recovered page settles complete')
   assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
     [ARCHIVED, 'recovered archived hit'],
   ])
+})
+
+test('official search dispatches before local archive proof and known recovery replaces it once', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  let request: SessionBrowserPanelRequest | undefined
+  const handle: SessionBrowserPanelHandle = {
+    isDisposed: () => false,
+    setSnapshot: (snapshot) => { snapshots.push(snapshot) },
+    close: () => {},
+  }
+  const searchCalls: Array<{ readonly query: string; readonly archived: string }> = []
+  const owner = createSessionBrowserReadOwner({
+    reader: {
+      list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 })],
+      projectionBatch: async () => new Map(),
+      search: async (query, _signal, archived) => {
+        searchCalls.push({ query, archived })
+        return { items: [{ sessionId: ARCHIVED, snippet: 'archived hit' }], hasMore: false, complete: true }
+      },
+      blank: () => undefined,
+      measureContext: () => undefined,
+      turnOutline: () => undefined,
+      sessionStatus: () => undefined,
+    },
+    presentation: {
+      open: (openRequest) => { request = openRequest; return handle },
+      notify: () => {},
+    },
+    captureSubject: () => ({
+      subject: { currentSessionId: CURRENT, currentCwd: '/ws', isCurrent: () => true },
+      scope: { sessionId: CURRENT } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => CURRENT,
+    sessionWorkspaceFacts: facts.port,
+    workspaceArchive: observation,
+    sessionBrowserView: view,
+  })
+  cleanups.push(() => { controller.abort(); owner.dispose(); observation.dispose(); diag.dispose() })
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  owner.open()
+  request!.onQueryChange('needle')
+  await waitUntil(() => searchCalls.length === 1, 'search dispatches before the local archive baseline')
+  assert.deepEqual(searchCalls[0], { query: 'needle', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === true,
+    'the complete official page is accepted without local archive proof')
+  assert.equal(snapshots.at(-1)?.workspace?.baselineProven, false)
+  assert.deepEqual(snapshots.at(-1)?.searchResults, [],
+    'the unknown local membership excludes Only rows from the admitted projection')
+
+  facts.push({ type: 'baseline', items: [WORKSPACE], archivedSessionIds: [ARCHIVED], pinnedSessionIds: [] })
+  await waitUntil(() => searchCalls.length === 2, 'the first known archive baseline reissues one search')
+  assert.deepEqual(searchCalls[1], { query: 'needle', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchResults.length === 1,
+    'the known archive membership admits the archived row')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [ARCHIVED, 'archived hit'],
+  ])
+
+  facts.push({ type: 'archived', archivedSessionIds: [] })
+  await waitUntil(() => searchCalls.length === 3,
+    'a known archive membership change reissues one search under the same text and filter')
+  assert.deepEqual(searchCalls[2], { query: 'needle', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchResults.length === 0,
+    'the unarchived row leaves the Only projection after the replacement settles')
 })

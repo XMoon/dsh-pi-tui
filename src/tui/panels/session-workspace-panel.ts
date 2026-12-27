@@ -5023,6 +5023,10 @@ export class SessionWorkspacePanel implements Component {
         emptyText = 'Searching message content…'
       } else if (this.snapshot.searchState === 'unavailable' || this.snapshot.searchState === 'error') {
         emptyText = 'No metadata matches'
+      } else if (this.snapshot.searchState === 'ready'
+        && this.snapshot.archiveFilter === 'only'
+        && this.snapshot.workspace?.baselineProven !== true) {
+        emptyText = SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE
       } else if (this.snapshot.searchState === 'ready' && this.snapshot.searchComplete === false) {
         emptyText = 'No matches in indexed content yet'
       } else if (this.snapshot.searchState === 'ready') {

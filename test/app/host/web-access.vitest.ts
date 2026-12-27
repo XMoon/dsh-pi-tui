@@ -637,10 +637,10 @@ test('the enable and disable orders are the frozen production orders', () => {
 })
 
 /**
- * The two official Client dependencies every shipped UI manifest injects
- * (`ui-context-menu`, `ui-file-drag`) are MANDATORY rows: they mount with the
- * graph and release with it. No row may stay PENDING: the Web composition
- * reports `enabled` only when every declared row is ACTIVE.
+ * The official Client dependencies injected by shipped UI manifests are
+ * MANDATORY rows: they mount with the graph and release with it. No row may
+ * stay PENDING: the Web composition reports `enabled` only when every declared
+ * row is ACTIVE.
  */
 const MANDATORY_CLIENT_ROWS: ReadonlyArray<{ readonly id: string; readonly name: string }> = [
   { id: 'ui-context-menu', name: '@deepseek-ai/dsh-client-ui-context-menu' },

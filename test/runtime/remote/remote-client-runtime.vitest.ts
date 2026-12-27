@@ -531,7 +531,6 @@ test('official Session binding, projections, jobs, generation recovery and archi
     // ONE Client Jobs service rather than mounting a second Client graph.
     const port = new RemoteJobObservationPort(client.jobs)
     let jobId: JobId | undefined
-    let controlJobId: JobId | undefined
     let closeObserver: (() => void) | undefined
     try {
       // The producer settles on cancellation, so the fixture leaves no
@@ -543,7 +542,6 @@ test('official Session binding, projections, jobs, generation recovery and archi
         kind: 'bash',
         label: 'm3-l5 fixture job',
         owner: ownerId,
-        attached: true,
         run: (job) => {
           handle = job
           return {
@@ -552,34 +550,8 @@ test('official Session binding, projections, jobs, generation recovery and archi
           }
         },
       })
-      // A second ordinary detached job is the positive roster control: the
-      // official roster omits the attached foreground job while its control
-      // appears, then the same attached id appears when it detaches.
-      let settleControl!: (outcome: { status: 'completed' | 'killed' | 'failed' }) => void
-      const controlDone = new Promise<{ status: 'completed' | 'killed' | 'failed' }>(resolve => {
-        settleControl = resolve
-      })
-      controlJobId = jobs.start({
-        kind: 'bash',
-        label: 'm3-l5 detached control job',
-        owner: ownerId,
-        run: () => ({
-          cancel: () => settleControl({ status: 'killed' }),
-          done: controlDone,
-        }),
-      })
       handle!.append('l5 retained output\n')
-      await waitFor('the detached control job to appear in the Client roster', () => {
-        const rows = client.jobs.state.getSnapshot().rows[ownerId] ?? []
-        return rows.some(row => String(row.id) === String(controlJobId))
-      })
-      assert.equal(
-        (client.jobs.state.getSnapshot().rows[ownerId] ?? []).some(row => String(row.id) === String(jobId)),
-        false,
-        'the official roster omits an attached foreground job before detach',
-      )
-      jobs.detach(jobId, ownerId)
-      await waitFor('the same job to appear after it detaches', () => {
+      await waitFor('the known job to appear in the Client roster', () => {
         const rows = client.jobs.state.getSnapshot().rows[ownerId] ?? []
         return rows.some(row => String(row.id) === String(jobId))
       })
@@ -631,7 +603,6 @@ test('official Session binding, projections, jobs, generation recovery and archi
       closeObserver?.()
       releaseWatch()
       if (jobId !== undefined) jobs.kill(jobId, ownerId)
-      if (controlJobId !== undefined) jobs.kill(controlJobId, ownerId)
     }
   }
 

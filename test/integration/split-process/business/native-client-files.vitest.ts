@@ -176,6 +176,10 @@ test('installed Native Client listFiles lists the Host workspace and chains read
       .toBe('gateway/bad-request')
     expect(rejected(await client.listFiles(sessionId, { path: workspacePath, hostId: 'x7-files-unknown-host' }), 'unknown host'))
       .toBe('workspace-file/host-not-authorized')
+    expect(rejected(await client.readFile(sessionId, {
+      path: join(workspacePath, 'root.txt'),
+      hostId: 'x7-files-unknown-host',
+    }), 'unknown host read')).toBe('workspace-file/host-not-authorized')
     const outsideBytes = okValue(await client.readFile(sessionId, { path: join(outsidePath, 'outside.txt') }), 'outside single-file read')
     expect(new TextDecoder().decode(outsideBytes.data)).toBe('outside\n')
     const missingSession = await client.listFiles(`x7-files-missing-${randomUUID()}`, { path: workspacePath })

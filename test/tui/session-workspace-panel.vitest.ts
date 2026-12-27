@@ -919,6 +919,25 @@ test('an empty search paints one truthful inert placeholder for every stage', as
   assert.equal(lineIndexOf(panelFrame(h), 'No matches in indexed content yet'),
     lineIndexOf(panelFrame(h), 'Search: needle') + 1)
 
+  h.vt.resize(120, 24)
+  view = await setEmpty({
+    searchState: 'ready',
+    searchComplete: true,
+    archiveFilter: 'only',
+    workspace: {
+      revision: 2, state: 'unavailable', facts: [],
+      archivedSessionIds: new Set<string>(), pinnedSessionIds: [], baselineProven: false,
+      answerEligibility: undefined,
+    },
+  })
+  assert.ok(view.includes('Archive unavailable — Session archive state is unknown'),
+    `an unknown local archive membership never fakes a completed empty Only search:\n${view}`)
+  assert.ok(!view.includes('No matching sessions'))
+  assert.ok(!view.includes('No matches in indexed content yet'))
+  assert.equal(lineIndexOf(panelFrame(h), 'Archive unavailable — Session archive state is unknown'),
+    lineIndexOf(panelFrame(h), 'Search: needle') + 1)
+  h.vt.resize(80, 24)
+
   view = await setEmpty({ searchState: 'unavailable' })
   assert.ok(view.includes('No metadata matches'), `unavailable only claims the metadata boundary:\n${view}`)
   assert.ok(!view.includes('No matching sessions'), 'unavailable never claims no Session message matched')

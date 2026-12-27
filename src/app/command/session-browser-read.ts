@@ -990,11 +990,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   const archivedChoiceOf = (filter: SessionBrowserArchiveFilter): SessionSearchArchived =>
     filter === 'hide' ? 'exclude' : filter === 'show' ? 'include' : 'only'
 
-  const contentSearchBlocked = (panel: ActiveRead): boolean =>
-    options.workspaceArchive !== undefined
-    && !panel.workspaceBaselineProven
-    && panel.archiveFilter !== 'show'
-
   const resetQueryRequest = (panel: ActiveRead): void => {
     if (panel.queryTimer !== undefined) {
       clearTimeout(panel.queryTimer)
@@ -1041,23 +1036,15 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           members: [...new Set([...panel.workspaceById.values()].flatMap(workspace => workspace.sessionIds))].sort(),
         })
       : undefined
-    const corpusChanged = previousCorpus !== nextCorpus
-    const proofWithdrawn = wasProven && !isProven
+    const corpusChanged = wasProven && isProven && previousCorpus !== nextCorpus
     const proofEstablished = !wasProven && isProven
     const hideOrOnly = panel.archiveFilter !== 'show'
-    if (panel.query !== '' && hideOrOnly && (proofWithdrawn || proofEstablished || (wasProven && isProven && corpusChanged))) {
-      resetQueryRequest(panel)
-      if (proofWithdrawn) {
-        panel.searchState = 'unavailable'
-        panel.searchPage = undefined
-        panel.hasMore = false
-        panel.searchError = undefined
-        acceptSearchResults(panel, localResults(panel))
-        publish(panel)
-      } else if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
+    if (panel.query !== '' && hideOrOnly && (proofEstablished || corpusChanged)) {
+      if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
         acceptSearchResults(panel, currentSearchResults(panel))
         publish(panel)
       } else {
+        resetQueryRequest(panel)
         scheduleSearch(panel)
       }
       return
@@ -1169,15 +1156,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       panel.queryTimer = undefined
     }
     if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') return
-    if (contentSearchBlocked(panel)) {
-      panel.searchState = 'unavailable'
-      panel.searchPage = undefined
-      panel.hasMore = false
-      panel.searchError = undefined
-      acceptSearchResults(panel, localResults(panel))
-      publish(panel)
-      return
-    }
     const expectedGeneration = panel.queryGeneration
     if (panel.queryController === undefined) return
     // Commit the timer BEFORE the synchronous publication: a re-entrant
@@ -1495,15 +1473,6 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       return
     }
     resetQueryRequest(panel)
-    if (contentSearchBlocked(panel)) {
-      panel.searchState = 'unavailable'
-      panel.searchPage = undefined
-      panel.hasMore = false
-      panel.searchError = undefined
-      acceptSearchResults(panel, localResults(panel))
-      publish(panel)
-      return
-    }
     if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
       acceptSearchResults(panel, currentSearchResults(panel))
       publish(panel)

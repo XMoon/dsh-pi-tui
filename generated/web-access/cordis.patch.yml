@@ -142,12 +142,6 @@
     - id: plugin-inventory
       name: '@deepseek-ai/dsh-host-plugin-inventory'
       disabled: true
-    - id: input-trigger
-      name: '@deepseek-ai/dsh-client-input-trigger'
-      disabled: true
-    - id: client-commands
-      name: '@deepseek-ai/dsh-client-commands'
-      disabled: true
     - id: ui-plugin-manager
       name: '@deepseek-ai/dsh-client-ui-plugin-manager'
       disabled: true
@@ -193,8 +187,14 @@
     - id: ui-workspace
       name: '@deepseek-ai/dsh-client-ui-workspace'
       disabled: true
+    - id: input-trigger
+      name: '@deepseek-ai/dsh-client-input-trigger'
+      disabled: true
     - id: ui-input-trigger
       name: '@deepseek-ai/dsh-client-ui-input-trigger'
+      disabled: true
+    - id: client-commands
+      name: '@deepseek-ai/dsh-client-commands'
       disabled: true
     - id: ui-commands
       name: '@deepseek-ai/dsh-client-ui-commands'

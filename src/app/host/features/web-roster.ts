@@ -125,9 +125,6 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models' },
   // Live Loader snapshot Remote for the existing Web plugin-management surface.
   { id: 'plugin-inventory', name: '@deepseek-ai/dsh-host-plugin-inventory' },
-  // Input triggers: the '/' | '@' pipeline and the Browser command/reference sources.
-  { id: 'input-trigger', name: '@deepseek-ai/dsh-client-input-trigger' },
-  { id: 'client-commands', name: '@deepseek-ai/dsh-client-commands' },
   { id: 'ui-plugin-manager', name: '@deepseek-ai/dsh-client-ui-plugin-manager' },
   { id: 'ui-conversation', name: '@deepseek-ai/dsh-client-ui-conversation' },
   { id: 'ui-approval', name: '@deepseek-ai/dsh-client-ui-approval' },
@@ -147,7 +144,10 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'client-ui-action-cards', name: '@deepseek-ai/dsh-client-ui-action-cards' },
   { id: 'client-ui-plugin-recommendations', name: '@deepseek-ai/dsh-client-ui-plugin-recommendations' },
   { id: 'ui-workspace', name: '@deepseek-ai/dsh-client-ui-workspace' },
+  // Input triggers: the '/' | '@' pipeline and the Browser command/reference sources.
+  { id: 'input-trigger', name: '@deepseek-ai/dsh-client-input-trigger' },
   { id: 'ui-input-trigger', name: '@deepseek-ai/dsh-client-ui-input-trigger' },
+  { id: 'client-commands', name: '@deepseek-ai/dsh-client-commands' },
   { id: 'ui-commands', name: '@deepseek-ai/dsh-client-ui-commands' },
   { id: 'ui-skill', name: '@deepseek-ai/dsh-client-ui-skill' },
   { id: 'ui-session-panel', name: '@deepseek-ai/dsh-client-ui-session-panel' },

@@ -5068,3 +5068,15 @@ test('incomplete search coverage paints Index incomplete and never claims a comp
   assert.equal(props(empty.pane).empty, 'No matches in indexed content yet')
   assert.match(String(props(empty.pane).message), /Index incomplete/u)
 })
+
+test('an unknown local archive membership states unknown in a completed empty Only search', async (t) => {
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true },
+    unknownArchiveFacts(), { onAddDirectory: () => {}, sessionBrowserView: view })
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('the completed Only search has no locally eligible rows', () =>
+    props(pane).layout === 'cards' && props(pane).state === 'ready'
+    && props(pane).empty === 'Archive unavailable — Session archive state is unknown')
+})
