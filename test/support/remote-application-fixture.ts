@@ -422,6 +422,9 @@ export async function createRemoteApplicationHostFixture(
      *  (and its history-search bootstrap) mounts. The callback receives the
      *  real composed Context; the caller owns cleanup. */
     readonly beforeHostRuntime?: (ctx: Context) => Promise<void>
+    /** Configure the real SqliteSessionSearch bounded result window for both
+     *  the default and expanded limits (they must satisfy defaultLimit <= maxLimit). */
+    readonly searchMaxLimit?: number
   } = {},
 ): Promise<{
   ctx: Context
@@ -494,7 +497,13 @@ export async function createRemoteApplicationHostFixture(
       await ctx.get('agentPresets')!.register({ id: presetId, name: `preset ${presetId}`, plugins: options.presetPlugins ?? [] })
     }
     await ctx.plugin(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'first-search' })
-    await ctx.plugin(SqliteSessionSearch, { indexPath: ':memory:', warmup: false })
+    await ctx.plugin(SqliteSessionSearch, {
+      indexPath: ':memory:',
+      warmup: false,
+      ...(options.searchMaxLimit === undefined
+        ? {}
+        : { defaultLimit: options.searchMaxLimit, maxLimit: options.searchMaxLimit }),
+    })
     await ctx.plugin(LocalFileSystem)
     // The OFFICIAL Host file service (the bundle's `workspace-files` row) — a
     // Remote-composition prerequisite, mounted exactly once. The F8 H07

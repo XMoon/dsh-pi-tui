@@ -1,5 +1,10 @@
 /** Internal read-only Session Browser contract shared by the app read owner and TSP presenter. */
-import type { SessionSummary } from '../../runtime/session-reader-port.ts'
+import type {
+  SessionContentSearchField,
+  SessionContentSearchHighlightSpan,
+  SessionContentSearchProgressState,
+  SessionSummary,
+} from '../../runtime/session-reader-port.ts'
 import type {
   SessionActivityFact,
   SessionInspectorData,
@@ -256,6 +261,8 @@ export interface SessionBrowserSearchResult {
   readonly row: SessionBrowserRow
   readonly source: 'Content' | 'Metadata' | 'Both'
   readonly snippet?: string
+  readonly field?: SessionContentSearchField
+  readonly highlights?: readonly SessionContentSearchHighlightSpan[]
 }
 
 /**
@@ -329,6 +336,11 @@ export interface SessionBrowserReadSnapshot {
    *  current (`searchState === 'ready'`); absent while loading/unavailable or
    *  in browse mode. */
   readonly searchComplete?: boolean
+  /** True while an explicit follow-up page is in flight; the accepted page
+   *  stays visible and actionable beneath the loading footer. */
+  readonly searchLoadingMore?: boolean
+  /** Index coverage state while `searchComplete === false`. */
+  readonly searchProgressState?: SessionContentSearchProgressState
   /** Monotonic roster acceptance revision, starting at 0 before the first
    *  accepted `list()`. Only an accepted roster increments it; a projection
    *  batch, a search update or a repaint never does. The PiTUI Session
@@ -404,6 +416,8 @@ export interface SessionBrowserPanelRequest {
   readonly initialDirectoryEntry?: boolean
   readonly initialDirectoryPath?: string
   readonly onQueryChange: (query: string) => void
+  /** Explicit request for the next bounded Host content-match page. */
+  readonly onLoadMoreSearch?: () => void
   readonly onResumeIntent: (intent: SessionBrowserResumeIntent) => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
   readonly onNewSession?: (workspaceId: string, settle?: (outcome: SessionBrowserNewSessionSettlement) => void) => void

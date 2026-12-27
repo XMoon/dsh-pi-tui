@@ -1213,12 +1213,17 @@ function statusText(panel: SessionBrowserPanel): string | undefined {
     return [workspaceMessage, activityMessage, projectionMessage]
       .filter((part): part is string => part !== undefined).join(' ') || undefined
   }
-  const searchMessage = snapshot.searchState === 'loading' ? 'Searching session content…'
+  const searchMessage = snapshot.searchLoadingMore === true ? 'Loading more matches…'
+    : snapshot.searchState === 'loading' ? 'Searching session content…'
     : snapshot.searchState === 'unavailable' ? 'Content search is unavailable; metadata matches remain visible.'
       : snapshot.searchState === 'error'
         ? `Content search failed: ${sanitizeTerminalText(snapshot.searchError ?? 'unknown error')}; metadata matches remain visible.`
+        : snapshot.searchState === 'ready' && snapshot.searchError !== undefined
+          ? `Failed to load more matches: ${sanitizeTerminalText(snapshot.searchError)}`
         : snapshot.searchState === 'ready' && snapshot.searchComplete === false
-          ? snapshot.hasMore ? 'Index incomplete. More matches are available; refine the query.' : 'Index incomplete.'
+          ? snapshot.searchProgressState === 'indexing'
+            ? snapshot.hasMore ? 'Index building… More matches are available; refine the query.' : 'Index building…'
+            : snapshot.hasMore ? 'Index incomplete. More matches are available; refine the query.' : 'Index incomplete.'
         : snapshot.hasMore ? 'More matches are available; refine the query.' : undefined
   const browseMessage = [workspaceMessage, activityMessage, projectionMessage]
     .filter((part): part is string => part !== undefined).join(' ')

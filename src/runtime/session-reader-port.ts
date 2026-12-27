@@ -58,11 +58,39 @@ export interface SessionSummary {
  * Host-selected bounded plain-text excerpt. Session metadata (createdAt,
  * cwd, …) is NOT duplicated here — `list()` is the authoritative metadata
  * source and the picker merges hits onto already-listed rows. */
+export type SessionContentSearchField =
+  | 'title'
+  | 'prompt'
+  | 'response'
+  | 'thinking'
+  | 'tool-call'
+  | 'tool-result'
+
+/** Half-open UTF-16 code-unit highlight interval `[start, end)` within a snippet. */
+export interface SessionContentSearchHighlightSpan {
+  readonly start: number
+  readonly end: number
+}
+
+/** Index coverage state reported while a search is incomplete. */
+export type SessionContentSearchProgressState = 'indexing' | 'settled' | 'failed'
+
+/** Follow-up options for a bounded content search page. */
+export interface SessionContentSearchRequestOptions {
+  readonly expanded?: boolean
+  readonly seen?: readonly string[]
+  readonly continuation?: boolean
+}
+
 export interface SessionContentSearchItem {
   /** Authorized visible Session identity. */
   readonly sessionId: string
   /** Host-selected bounded plain-text excerpt. */
   readonly snippet: string
+  /** Semantic field that produced the excerpt, when supplied by the Host. */
+  readonly field?: SessionContentSearchField
+  /** Ascending UTF-16 `[start, end)` intervals of `snippet` that matched. */
+  readonly highlights?: readonly SessionContentSearchHighlightSpan[]
 }
 
 /** One bounded page of authorized Session content-search hits. `hasMore`
@@ -74,7 +102,23 @@ export interface SessionContentSearchPage {
   readonly items: readonly SessionContentSearchItem[]
   readonly hasMore: boolean
   readonly complete: boolean
+  /** Index coverage state while `complete` is `false`. */
+  readonly progressState?: SessionContentSearchProgressState
 }
+
+/** One streamed content-search frame: ranked match batches followed by one done. */
+export type SessionContentSearchFrame =
+  | {
+    readonly type: 'matches'
+    readonly items: readonly SessionContentSearchItem[]
+  }
+  | {
+    readonly type: 'done'
+    readonly available: boolean
+    readonly hasMore: boolean
+    readonly complete: boolean
+    readonly progressState?: SessionContentSearchProgressState
+  }
 
 /** The combined projection enrichment for one session row: the DSH `title`
  * and `agentPreset` projection values. An absent field means "not available
@@ -158,7 +202,15 @@ export interface SessionReader {
     query: string,
     signal: AbortSignal | undefined,
     archived: SessionSearchArchived,
+    options?: SessionContentSearchRequestOptions,
   ): Promise<SessionContentSearchPage | undefined>
+  /** Stream authorized content-search matches before the final `done` fact. */
+  searchStream?(
+    query: string,
+    signal: AbortSignal | undefined,
+    archived: SessionSearchArchived,
+    options?: SessionContentSearchRequestOptions,
+  ): AsyncIterable<SessionContentSearchFrame>
   /** Host-authoritative blankness for one Session (v2 §0.6): whether the
    *  Session has no started turn — the /preset affordance authority. `undefined`
    *  means the Host authority is unavailable; it is NEVER inferred from the

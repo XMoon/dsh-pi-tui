@@ -97,6 +97,7 @@ import {
 } from '../presentation/action-bar.ts'
 import { paintActionSpan, type ActionInkRole } from '../presentation/action-ink.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
+import { formatHighlightedSearchExcerpt } from '../presentation/search-excerpt.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import {
   buildSessionWorkspaceView,
@@ -164,6 +165,8 @@ export interface SessionWorkspacePanelHost {
   readonly notice: () => { readonly text: string; readonly kind: 'info' | 'error' } | undefined
   /** The ONE raw-editor change entry; only a real text change reaches it. */
   readonly onQueryChange: (raw: string) => void
+  /** Explicit request for the next bounded Host content-match page. */
+  readonly onLoadMoreSearch?: () => void
   /** ONE logical resume intent for the selected listed non-current row. The
    *  read owner re-proves eligibility; the panel never switches a Session. */
   readonly onResume: (sessionId: string) => void
@@ -816,6 +819,7 @@ type SessionBarAction =
   | 'peek'
   | 'inspect'
   | 'results'
+  | 'search-load-more'
   | 'verify'
   | 'cancel'
   | 'activate-row'
@@ -849,6 +853,7 @@ interface HitRegion {
     | 'folder-toggle'
     | 'result'
     | 'search'
+    | 'search-more'
     | 'search-hint'
     | 'view-hint'
     | 'bar-action'
@@ -925,6 +930,12 @@ export class SessionWorkspacePanel implements Component {
   private browseSelectionUserOwned = false
   /** The search-results selection; never the browse selection. */
   private selectedSearchSessionId: string | undefined
+  /** Whether the painted Load more matches footer row owns the cursor. */
+  private searchMoreSelected = false
+  /** Whether the last painted frame actually painted the Load more footer. */
+  private lastPaintedSearchMore = false
+  /** The result count frozen when the user requested the next page. */
+  private searchLoadMoreAnchorCount: number | undefined
   /** The browse selection and scroll anchor saved across one global search. */
   private searchReturn: { readonly rowId: PiTuiWorkspaceTreeRow['id'] | undefined; readonly treeScrollAnchorId: string | undefined } | undefined
   /** The physical viewport offset and the painted row id it points at. The id
@@ -1315,6 +1326,9 @@ export class SessionWorkspacePanel implements Component {
 
   dispose(): void {
     this.disposed = true
+    this.searchMoreSelected = false
+    this.lastPaintedSearchMore = false
+    this.searchLoadMoreAnchorCount = undefined
     const reader = this.reader
     this.reader = undefined
     reader?.controller.abort()
@@ -1698,8 +1712,27 @@ export class SessionWorkspacePanel implements Component {
     if (this.searchMode) {
       // The visible rows ARE the Host+metadata results; the browse selection
       // and anchor stay untouched until the user leaves the search.
+      if (this.searchLoadMoreAnchorCount !== undefined
+        && resultIds.length > this.searchLoadMoreAnchorCount) {
+        this.selectedSearchSessionId = this.snapshot.searchResults[this.searchLoadMoreAnchorCount]!.row.id
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
+      }
+      if (this.snapshot.searchLoadingMore !== true && this.snapshot.searchState !== 'loading') {
+        this.searchLoadMoreAnchorCount = undefined
+      }
       if (resultIds.length === 0) {
         this.selectedSearchSessionId = undefined
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
+        return
+      }
+      if (this.searchMoreSelected) {
+        if (!this.searchLoadMoreOffered() || this.snapshot.searchLoadingMore === true) {
+          this.searchMoreSelected = false
+          if (!this.searchLoadMoreOffered()) this.searchLoadMoreAnchorCount = undefined
+          this.selectedSearchSessionId = resultIds[resultIds.length - 1]!
+        }
         return
       }
       if (!resultIds.includes(this.selectedSearchSessionId ?? '')) this.selectedSearchSessionId = resultIds[0]!
@@ -3856,6 +3889,8 @@ export class SessionWorkspacePanel implements Component {
       // The safe two-Enter contract: the first Enter only moves focus to the
       // first REAL result; a second Enter from the result list is the resume.
       if (this.snapshot.searchResults.length > 0) {
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
         this.selectedSearchSessionId = this.snapshot.searchResults[0]!.row.id
         this.focus = 'search-results'
         this.host.requestRender()
@@ -3864,6 +3899,8 @@ export class SessionWorkspacePanel implements Component {
     }
     if (matchesKey(data, Key.down)) {
       if (this.snapshot.searchResults.length > 0) {
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
         this.selectedSearchSessionId = this.snapshot.searchResults[0]!.row.id
         this.focus = 'search-results'
         this.host.requestRender()
@@ -3875,6 +3912,8 @@ export class SessionWorkspacePanel implements Component {
       // a browse tab can never hide the Host's global hits. An empty query is
       // the plain browse focus ring, so Tab returns to the Session List.
       if (this.searchInput.getValue() !== '' && this.snapshot.searchResults.length > 0) {
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
         this.selectedSearchSessionId = this.snapshot.searchResults[0]!.row.id
         this.focus = 'search-results'
         this.host.requestRender()
@@ -3892,18 +3931,27 @@ export class SessionWorkspacePanel implements Component {
     const after = this.searchInput.getValue()
     if (after === before || this.applyingSeed) return
     this.userEdited = true
+    this.searchMoreSelected = false
+    this.searchLoadMoreAnchorCount = undefined
     this.host.onQueryChange(after)
   }
 
   private handleResultsInput(data: string): void {
-    const rows = this.snapshot.searchResults
     if (matchesKey(data, Key.up)) return this.moveSelection(-1)
     if (matchesKey(data, Key.down)) return this.moveSelection(1)
     if (matchesKey(data, Key.pageUp)) return this.moveSelection(-Math.max(1, this.lastPaintedListRows - 1))
     if (matchesKey(data, Key.pageDown)) return this.moveSelection(Math.max(1, this.lastPaintedListRows - 1))
     if (matchesKey(data, Key.home)) return this.selectIndex(0)
-    if (matchesKey(data, Key.end)) return this.selectIndex(rows.length - 1)
+    if (matchesKey(data, Key.end)) {
+      const max = this.maxSearchResultIndex()
+      if (max >= 0) this.selectIndex(max)
+      return
+    }
     if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) {
+      if (this.searchMoreSelected) {
+        if (this.lastPaintedSearchMore) this.loadMoreSearch()
+        return
+      }
       // Search results are flat Session rows: a Folder/Show-more selection
       // that belongs to the browse tree (kept as the browse selection while the
       // user searches) can never absorb the result-list Enter.
@@ -4149,19 +4197,50 @@ export class SessionWorkspacePanel implements Component {
     this.host.requestRender()
   }
 
+  private searchLoadMoreOffered(): boolean {
+    return this.searchMode
+      && this.snapshot.searchState === 'ready'
+      && this.snapshot.hasMore
+      && this.host.onLoadMoreSearch !== undefined
+  }
+
+  private loadMoreSearch(): void {
+    if (this.disposed || !this.searchLoadMoreOffered() || this.snapshot.searchLoadingMore === true) return
+    if (this.searchMoreSelected) this.searchLoadMoreAnchorCount = this.snapshot.searchResults.length
+    this.host.onLoadMoreSearch!()
+  }
+
+  private maxSearchResultIndex(): number {
+    const rows = this.snapshot.searchResults
+    return rows.length === 0
+      ? -1
+      : (this.searchLoadMoreOffered() && this.snapshot.searchLoadingMore !== true ? rows.length : rows.length - 1)
+  }
+
   private moveSelection(delta: number): void {
     const rows = this.snapshot.searchResults.map(result => result.row.id)
-    if (rows.length === 0) return
-    const current = rows.findIndex(rowId => rowId === this.selectedSearchSessionId)
-    const next = Math.min(Math.max(0, (current < 0 ? 0 : current) + delta), rows.length - 1)
+    const max = this.maxSearchResultIndex()
+    if (max < 0) return
+    const current = this.searchMoreSelected
+      ? rows.length
+      : rows.findIndex(rowId => rowId === this.selectedSearchSessionId)
+    const next = Math.min(Math.max(0, (current < 0 ? 0 : current) + delta), max)
     this.selectIndex(next)
   }
 
   private selectIndex(index: number): void {
     const rows = this.snapshot.searchResults.map(result => result.row.id)
-    if (rows.length === 0) return
-    const clamped = Math.min(Math.max(0, index), rows.length - 1)
-    this.selectedSearchSessionId = rows[clamped]!
+    const max = this.maxSearchResultIndex()
+    if (max < 0) return
+    const clamped = Math.min(Math.max(0, index), max)
+    this.searchLoadMoreAnchorCount = undefined
+    if (clamped === rows.length) {
+      this.searchMoreSelected = true
+      this.selectedSearchSessionId = undefined
+    } else {
+      this.searchMoreSelected = false
+      this.selectedSearchSessionId = rows[clamped]!
+    }
     this.host.requestRender()
   }
 
@@ -4230,6 +4309,8 @@ export class SessionWorkspacePanel implements Component {
   private leaveSearch(): void {
     this.searchMode = false
     this.focus = 'list'
+    this.searchMoreSelected = false
+    this.searchLoadMoreAnchorCount = undefined
     this.selectedBrowseRowId = this.searchReturn?.rowId
     this.treeScrollAnchorId = this.searchReturn?.treeScrollAnchorId
     this.searchReturn = undefined
@@ -4447,6 +4528,9 @@ export class SessionWorkspacePanel implements Component {
           case 'peek': return this.openReader()
           case 'inspect': return this.openInspector()
           case 'results': return this.handleSearchInput('\r') // the keyboard Enter byte, same entry
+          case 'search-load-more':
+            if (this.focus === 'search-results' && this.lastPaintedSearchMore) this.loadMoreSearch()
+            return
           case 'verify': return this.handleDirectorySubmit()
           case 'cancel': return this.handleDirectoryInput('\x1b')
           case 'activate-row': return this.activateSelectedBrowseRow()
@@ -4658,9 +4742,19 @@ export class SessionWorkspacePanel implements Component {
       }
       case 'result': {
         if (region.id === undefined) return
+        this.searchMoreSelected = false
+        this.searchLoadMoreAnchorCount = undefined
         this.selectedSearchSessionId = region.id
         this.focus = 'search-results'
         break
+      }
+      case 'search-more': {
+        if (!this.searchMode || !this.lastPaintedSearchMore || this.snapshot.searchLoadingMore === true) return
+        this.focus = 'search-results'
+        this.searchMoreSelected = true
+        this.selectedSearchSessionId = undefined
+        this.loadMoreSearch()
+        return
       }
       case 'search': {
         this.focus = 'search'
@@ -4689,6 +4783,7 @@ export class SessionWorkspacePanel implements Component {
     this.lastPaintedBrowseIds = []
     this.lastPaintedTreeIds = []
     this.lastPaintedResultIds = []
+    this.lastPaintedSearchMore = false
     this.lastPaintedActionItems = []
     this.lastPaintedFolderActionItems = []
     this.lastPaintedFolderEnvRows = []
@@ -4912,12 +5007,20 @@ export class SessionWorkspacePanel implements Component {
       trailing = color.textMuted('Metadata only')
     } else if (snapshot.searchState === 'loading') {
       trailing = color.textMuted('Searching content…')
+    } else if (snapshot.searchLoadingMore === true) {
+      trailing = color.textMuted('Loading more…')
+    } else if (snapshot.searchState === 'ready' && snapshot.searchError !== undefined) {
+      trailing = color.error('Load more failed')
     } else if (snapshot.searchState === 'ready' && snapshot.hasMore) {
       trailing = snapshot.searchComplete === false
-        ? color.textMuted('Index incomplete · Refine for more')
+        ? color.textMuted(
+            snapshot.searchProgressState === 'indexing'
+              ? 'Indexing… · Refine for more'
+              : 'Index incomplete · Refine for more',
+          )
         : color.textMuted('Refine for more')
     } else if (snapshot.searchState === 'ready' && snapshot.searchComplete === false) {
-      trailing = color.textMuted('Index incomplete')
+      trailing = color.textMuted(snapshot.searchProgressState === 'indexing' ? 'Indexing…' : 'Index incomplete')
     } else {
       trailing = color.textMuted('Esc back')
     }
@@ -5500,6 +5603,10 @@ export class SessionWorkspacePanel implements Component {
       } else if (this.snapshot.searchState === 'unavailable' || this.snapshot.searchState === 'error') {
         emptyText = 'No metadata matches'
       } else if (this.snapshot.searchState === 'ready'
+        && this.snapshot.searchComplete === false
+        && this.snapshot.searchProgressState === 'indexing') {
+        emptyText = 'Indexing sessions… no matches yet'
+      } else if (this.snapshot.searchState === 'ready'
         && this.snapshot.archiveFilter === 'only'
         && this.snapshot.workspace?.baselineProven !== true) {
         emptyText = SESSION_ARCHIVE_STATE_UNKNOWN_NOTICE
@@ -5516,9 +5623,15 @@ export class SessionWorkspacePanel implements Component {
     // The wheel viewport is the real RESULT list: the Search Input and status
     // rows are above it and are never a wheel sink.
     const resultsTop = lines.length
-    const selectedIndex = Math.max(0, rows.findIndex(result => result.row.id === this.selectedSearchSessionId))
-    this.resultScroll = rebaseOffset(this.resultScroll, selectedIndex, rows.length, rowBudget)
-    const visible = rows.slice(this.resultScroll, this.resultScroll + rowBudget)
+    const showMoreTail = this.searchLoadMoreOffered() && this.snapshot.searchLoadingMore !== true
+    const loadingMoreTail = this.snapshot.searchLoadingMore === true
+    const hasFooter = showMoreTail || loadingMoreTail
+    const totalItems = rows.length + (hasFooter ? 1 : 0)
+    const selectedIndex = this.searchMoreSelected && showMoreTail
+      ? rows.length
+      : Math.max(0, rows.findIndex(result => result.row.id === this.selectedSearchSessionId))
+    this.resultScroll = rebaseOffset(this.resultScroll, selectedIndex, totalItems, rowBudget)
+    const visible = rows.slice(this.resultScroll, Math.min(rows.length, this.resultScroll + rowBudget))
     this.searchIdentityIds = this.collidingIdentityIds(visible.map((result) => ({
       id: result.row.id,
       prefix: this.searchRowLayout(result, false, width, false).titlePrefix,
@@ -5530,6 +5643,25 @@ export class SessionWorkspacePanel implements Component {
       this.lastPaintedResultIds.push(result.row.id)
       lines.push(this.searchRowLine(result, result.row.id === this.selectedSearchSessionId, width))
     }
+    if (hasFooter
+      && rows.length >= this.resultScroll
+      && rows.length < this.resultScroll + rowBudget
+      && lines.length < budget) {
+      if (loadingMoreTail) {
+        lines.push(fit(color.textDim('  Loading more matches…'), width))
+      } else {
+        const lineIndex = lines.length
+        lines.push(this.pageRowLine('Load more matches', this.searchMoreSelected, width))
+        regions.push({
+          kind: 'search-more',
+          id: '__load_more__',
+          xStart: 0,
+          xEnd: Math.max(0, width - 1),
+          line: lineIndex,
+        })
+        this.lastPaintedSearchMore = true
+      }
+    }
     regions.push(...this.wheelZoneRegions('wheel-results', resultsTop, budget, width))
     return { lines: lines.slice(0, budget), regions }
   }
@@ -5538,6 +5670,12 @@ export class SessionWorkspacePanel implements Component {
   private renderPreviewPane(width: number, budget: number, terminalWidth: number): PaneRender {
     const lines: string[] = []
     if (this.searchMode) {
+      if (this.searchMoreSelected) {
+        lines.push(color.textStrong(truncateToWidth('Load more matches', width, '…', false)))
+        lines.push(color.textDim(truncateToWidth('Fetch the next bounded page of Host content matches', width, '…', false)))
+        lines.push(color.textMuted(truncateToWidth('Enter Load more', width, '…', false)))
+        return { lines: lines.slice(0, budget), regions: [] }
+      }
       const result = this.selectedSearchSessionId === undefined
         ? undefined
         : this.snapshot.searchResults.find(candidate => candidate.row.id === this.selectedSearchSessionId)
@@ -6656,19 +6794,24 @@ export class SessionWorkspacePanel implements Component {
     }
     // Content Search reserves a readable excerpt when the row has room, but
     // never at the cost of the source or the necessary collision id.
+    const rawSnippet = result.snippet
     const excerptReserve = 8
-    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 2 + excerptReserve
-    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 2 + excerptReserve : 0)
+    const canReserveExcerpt = contentWidth >= sourceCells + fixedIdentity + 1 + 3 + excerptReserve
+    const identityBudget = contentWidth - sourceCells - (canReserveExcerpt ? 3 + excerptReserve : 0)
     const identity = composeIdentity(title, shortId, identityBudget, { selected, showId, current, pinned, scheduled })
     const titlePrefix = identityTitlePrefix(title, shortId, identityBudget, current, pinned, scheduled)
-    const snippet = sanitizedPhysicalLine(result.snippet)
-    const excerptCells = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 2)
-    let line = excerptCells > 0
-      ? `${marker}${archiveMark}${identity}${sourcePrefix}${color.textMuted(' · ')}`
-      : `${marker}${archiveMark}${identity}${sourcePrefix}`
-    if (excerptCells > 0) {
-      line += color.textMuted(`…${truncateToWidth(snippet, excerptCells, '', false)}…`)
-    }
+    const excerptBudget = Math.max(0, contentWidth - sourceCells - visibleWidth(identity) - 3)
+    const excerpt = excerptBudget >= 3
+      ? formatHighlightedSearchExcerpt(
+          rawSnippet,
+          result.highlights,
+          excerptBudget,
+          color.textMuted,
+          color.searchMatch,
+        )
+      : ''
+    let line = `${marker}${archiveMark}${identity}${sourcePrefix}`
+    if (excerpt !== '') line += `${color.textMuted(' · ')}${excerpt}`
     return { line: fit(line, width), titlePrefix }
   }
 
@@ -6735,7 +6878,7 @@ export class SessionWorkspacePanel implements Component {
       push(`Activity unavailable: ${sanitizedPhysicalLine(this.activityError)}`)
     }
     if (this.workspaceError !== undefined) push(this.workspaceError)
-    if (this.searchMode && snapshot.searchState === 'error') {
+    if (this.searchMode && (snapshot.searchState === 'error' || snapshot.searchError !== undefined)) {
       // Routine loading/unavailable/hasMore health belongs to the fixed Search
       // context row above the body; only a real failure keeps a diagnostic row.
       push(sessionBrowserErrorNotice('search', snapshot.searchError ?? 'unknown error'), 'error')
@@ -6983,6 +7126,14 @@ export class SessionWorkspacePanel implements Component {
       return segments
     }
     if (this.focus === 'search-results') {
+      if (this.searchMoreSelected) {
+        const segments: SessionBarSegment[] = []
+        if (this.lastPaintedSearchMore) {
+          segments.push({ text: 'Load more [Enter]', priority: 8, short: 'Load more', action: 'search-load-more', ink: 'primary' })
+        }
+        segments.push({ text: 'Back [Esc]', priority: 9, short: 'Back', action: 'close', ink: 'secondary' })
+        return segments
+      }
       const painted = new Set(this.lastPaintedResultIds)
       const selectedPainted = this.selectedSearchSessionId !== undefined && painted.has(this.selectedSearchSessionId)
       const segments: SessionBarSegment[] = []
