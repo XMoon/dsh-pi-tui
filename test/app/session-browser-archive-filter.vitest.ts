@@ -26,7 +26,7 @@ import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-arc
 import { buildSessionWorkspaceView } from '../../src/tui/presentation/session-workspace-view.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
-import type { SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type { SessionContentSearchPage, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import type {
   SessionWorkspaceFactsPort,
   SessionWorkspaceFact,
@@ -613,4 +613,105 @@ test('official search dispatches before local archive proof and known recovery r
   assert.deepEqual(searchCalls[2], { query: 'needle', archived: 'only' })
   await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchResults.length === 0,
     'the unarchived row leaves the Only projection after the replacement settles')
+})
+
+test('switching unknown archive membership from Only to Hide drops the old Only page before the exclude replacement settles', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('only')
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  let request: SessionBrowserPanelRequest | undefined
+  const handle: SessionBrowserPanelHandle = {
+    isDisposed: () => false,
+    setSnapshot: (snapshot) => { snapshots.push(snapshot) },
+    close: () => {},
+  }
+  const calls: Array<{ readonly query: string; readonly archived: string }> = []
+  let resolveSecondSearch!: (page: SessionContentSearchPage) => void
+  const secondSearch = new Promise<SessionContentSearchPage>(resolve => { resolveSecondSearch = resolve })
+  const owner = createSessionBrowserReadOwner({
+    reader: {
+      list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 })],
+      projectionBatch: async () => new Map(),
+      search: async (query, _signal, archived) => {
+        calls.push({ query, archived })
+        if (calls.length === 1) {
+          return {
+            items: [{ sessionId: ARCHIVED, snippet: 'archived Only hit' }],
+            hasMore: true,
+            complete: true,
+          }
+        }
+        return await secondSearch
+      },
+      blank: () => undefined,
+      measureContext: () => undefined,
+      turnOutline: () => undefined,
+      sessionStatus: () => undefined,
+    },
+    presentation: {
+      open: (openRequest) => { request = openRequest; return handle },
+      notify: () => {},
+    },
+    captureSubject: () => ({
+      subject: { currentSessionId: CURRENT, currentCwd: '/ws', isCurrent: () => true },
+      scope: { sessionId: CURRENT } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => CURRENT,
+    sessionWorkspaceFacts: facts.port,
+    workspaceArchive: observation,
+    sessionBrowserView: view,
+  })
+  cleanups.push(() => { controller.abort(); owner.dispose(); observation.dispose(); diag.dispose() })
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  owner.open()
+  request!.onQueryChange('needle')
+  await waitUntil(() => calls.length === 1, 'the Only search starts under unknown local archive membership')
+  assert.deepEqual(calls[0], { query: 'needle', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready'
+    && snapshots.at(-1)?.searchComplete === true && snapshots.at(-1)?.hasMore === true,
+  'the Only page with an archived Content hit is accepted while membership is unknown')
+  assert.equal(snapshots.at(-1)?.workspace?.baselineProven, false)
+  assert.deepEqual(snapshots.at(-1)?.searchResults, [])
+
+  const afterSwitch = snapshots.length
+  view.setFilter('hide')
+  const loading = snapshots.at(-1)!
+  assert.equal(loading.archiveFilter, 'hide')
+  assert.equal(loading.searchState, 'loading')
+  assert.equal(loading.hasMore, false, 'the old Only hasMore bound is withdrawn immediately')
+  assert.equal(loading.searchComplete, undefined, 'the old Only completion claim is withdrawn immediately')
+  assert.deepEqual(loading.searchResults, [], 'the old Only archived Content hit cannot leak into Hide while loading')
+  await waitUntil(() => calls.length === 2, 'the exclude search starts')
+  assert.deepEqual(calls[1], { query: 'needle', archived: 'exclude' })
+  assert.equal(snapshots.at(-1)?.searchState, 'loading')
+  assert.deepEqual(snapshots.at(-1)?.searchResults, [],
+    'the old Only page remains absent while the exclude request is in flight')
+
+  resolveSecondSearch({
+    items: [{ sessionId: CURRENT, snippet: 'fresh Hide hit' }],
+    hasMore: false,
+    complete: true,
+  })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready'
+    && snapshots.at(-1)?.searchResults.some(result => result.snippet === 'fresh Hide hit') === true,
+  'the exclude replacement settles')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [CURRENT, 'fresh Hide hit'],
+  ])
+  for (const snapshot of snapshots.slice(afterSwitch)) {
+    assert.equal(snapshot.searchResults.some(result => result.snippet === 'archived Only hit'), false,
+      'no post-switch snapshot admits the archived Only Content hit under Hide')
+  }
 })

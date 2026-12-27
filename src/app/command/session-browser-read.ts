@@ -1472,6 +1472,14 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       publish(panel)
       return
     }
+    if (options.workspaceArchive !== undefined
+      && !panel.workspaceBaselineProven
+      && nextArchive === 'hide') {
+      // Under unknown local archive membership every row is locally eligible
+      // for Hide, so a page fetched for Only/Show must not leak archived Host
+      // hits before the fresh exclude request settles.
+      panel.searchPage = undefined
+    }
     resetQueryRequest(panel)
     if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
       acceptSearchResults(panel, currentSearchResults(panel))

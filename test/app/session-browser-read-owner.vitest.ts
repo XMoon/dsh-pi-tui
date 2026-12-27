@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { test, vi, type TestContext } from 'vitest'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { createSessionBrowserReadOwner } from '../../src/app/command/session-browser-read.ts'
+import { SessionBrowserViewOwner } from '../../src/app/command/session-browser-view-owner.ts'
+import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import { findSessionMatch } from '../../src/tui/pickers/sessions.ts'
 import type {
   SessionBrowserPanelHandle,
@@ -110,6 +112,8 @@ function ownerFor(
     readonly onRenameAdmission?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onRenameAdmission']
     readonly onForkSession?: import('../../src/app/command/session-browser-read.ts').SessionBrowserReadOwnerOptions['onForkSession']
     readonly schedule?: SchedulePort
+    readonly sessionBrowserView?: SessionBrowserViewOwner
+    readonly workspaceArchive?: WorkspaceArchiveObservation
   } = {},
 ) {
   const diag = DIAG()
@@ -125,6 +129,8 @@ function ownerFor(
     ...(options.onRenameAdmission === undefined ? {} : { onRenameAdmission: options.onRenameAdmission }),
     ...(options.onForkSession === undefined ? {} : { onForkSession: options.onForkSession }),
     ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
+    ...(options.sessionBrowserView === undefined ? {} : { sessionBrowserView: options.sessionBrowserView }),
+    ...(options.workspaceArchive === undefined ? {} : { workspaceArchive: options.workspaceArchive }),
   })
   return { owner, diag }
 }
@@ -2079,4 +2085,135 @@ test('a metadata refresh keeps the accepted page visible and a late stale replac
   assert.equal(probe.latest()?.hasMore, false)
   assert.deepEqual(acceptedSnippets(), ['fresh replacement'])
   assert.equal(searchCalls, 3, 'no extra search beyond the one replacement per metadata change')
+})
+
+test('a delayed projection batch settling during a same-text archive switch keeps eligible content hits and the selected Inspector', async (t) => {
+  const probe = new InspectorProbe()
+  const presentation = new PresentationProbe()
+  const projection = deferred<Map<string, SessionProjectionSummary>>()
+  const replacement = deferred<SessionContentSearchPage | undefined>()
+  let searchCalls = 0
+  const read = reader({
+    list: async () => [row(INS_A, { title: 'Alpha' }), row(INS_B, { title: 'Beta' })],
+    projectionBatch: async () => await projection.promise,
+    search: async () => {
+      searchCalls += 1
+      if (searchCalls === 1) {
+        return {
+          items: [
+            { sessionId: INS_A, snippet: 'eligible content hit' },
+            { sessionId: INS_B, snippet: 'archived content hit' },
+          ],
+          hasMore: true,
+          complete: false,
+        }
+      }
+      return await replacement.promise
+    },
+  })
+  const baseFacts = inspectorFactsOf(probe)
+  const facts: SessionWorkspaceFactsPort = {
+    ...baseFacts,
+    followWorkspaces: () => ({
+      isCurrent: () => true,
+      dispose: () => {},
+      [Symbol.asyncIterator]: async function* () {
+        yield {
+          type: 'baseline' as const,
+          items: [{
+            workspaceId: 'ws-a',
+            path: '/workspace/project',
+            title: 'Workspace',
+            sessionIds: [INS_A, INS_B],
+          }],
+          archivedSessionIds: [INS_B],
+          pinnedSessionIds: [],
+        }
+        await new Promise<void>(() => {})
+      },
+    }),
+  }
+  const archiveController = new AbortController()
+  const archiveDiag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({
+    facts,
+    signal: archiveController.signal,
+    diag: archiveDiag,
+  })
+  observation.start()
+  const view = new SessionBrowserViewOwner()
+  view.setFilter('show')
+  const { owner, diag } = ownerFor(presentation, read, {
+    sessionWorkspaceFacts: facts,
+    workspaceArchive: observation,
+    sessionBrowserView: view,
+  })
+  t.onTestFinished(() => {
+    archiveController.abort()
+    observation.dispose()
+    archiveDiag.dispose()
+    owner.dispose()
+    diag.dispose()
+  })
+  owner.open()
+  await waitUntil('the known archive baseline and held projection roster are accepted', () =>
+    presentation.latest()?.workspace?.baselineProven === true
+    && presentation.latest()?.rows.length === 2)
+  const request = presentation.requests[0]!
+  request.onQueryChange('needle')
+  await waitUntil('the Show search returns both content hits', () =>
+    searchCalls === 1 && presentation.latest()?.searchState === 'ready'
+    && presentation.latest()?.searchResults.length === 2)
+  request.onInspectorSelection!(search(INS_A))
+  await waitUntil('the selected content-only hit starts its Inspector read', () =>
+    probe.sourcesOf(INS_A)[0]?.reads === 1)
+  probe.states.find(state => state.probe.sessionId === INS_A)!.resolveNext({
+    kind: 'ready',
+    data: inspectorData(INS_A, 1),
+  })
+  await waitUntil('the selected content-only Inspector is ready', () =>
+    presentation.latest()?.inspector?.state === 'ready'
+    && presentation.latest()?.inspector?.sessionId === INS_A)
+
+  view.setFilter('hide')
+  assert.equal(presentation.latest()?.searchState, 'loading')
+  assert.deepEqual(presentation.latest()?.searchResults.map(result => [result.row.id, result.source, result.snippet]), [
+    [INS_A, 'Content', 'eligible content hit'],
+  ], 'the immediate interim projection keeps only the eligible content-only row')
+  assert.equal(presentation.latest()?.hasMore, false, 'the old hasMore is withdrawn while the replacement loads')
+  assert.equal('searchComplete' in (presentation.latest() ?? {}), false,
+    'the old completeness is withdrawn while the replacement loads')
+  assert.equal(presentation.latest()?.inspector?.state, 'ready')
+  await waitUntil('the hide replacement search starts', () => searchCalls === 2)
+
+  projection.resolve(new Map([
+    [INS_A, { title: 'Alpha enriched' }],
+    [INS_B, { title: 'Beta enriched' }],
+  ]))
+  await waitUntil('the delayed projection settles during loading', () =>
+    presentation.latest()?.rows.find(row => row.id === INS_A)?.title === 'Alpha enriched'
+    && presentation.latest()?.searchResults.length === 1)
+  const projected = presentation.latest()!
+  assert.equal(projected.searchState, 'loading', 'the delayed projection does not end the loading search state')
+  assert.deepEqual(projected.searchResults.map(result => [result.row.id, result.source, result.snippet]), [
+    [INS_A, 'Content', 'eligible content hit'],
+  ], 'the delayed projection keeps the eligible content-only hit')
+  assert.equal(projected.searchResults.some(result => result.row.id === INS_B), false,
+    'the delayed projection drops the archived row that Hide excludes')
+  assert.equal(projected.inspector?.state, 'ready', 'the selected content-only Inspector survives the projection')
+  assert.equal(projected.inspector?.sessionId, INS_A)
+  assert.equal(projected.hasMore, false)
+  assert.equal('searchComplete' in projected, false)
+  assert.equal(searchCalls, 2, 'the delayed projection starts no extra search')
+
+  replacement.resolve({ items: [{ sessionId: INS_A, snippet: 'fresh hide hit' }], hasMore: false, complete: true })
+  await waitUntil('the hide replacement settles', () =>
+    presentation.latest()?.searchState === 'ready'
+    && presentation.latest()?.searchComplete === true
+    && presentation.latest()?.searchResults.some(result => result.snippet === 'fresh hide hit') === true)
+  assert.deepEqual(presentation.latest()?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [INS_A, 'fresh hide hit'],
+  ])
+  assert.equal(presentation.latest()?.inspector?.state, 'ready')
+  assert.equal(presentation.latest()?.inspector?.sessionId, INS_A)
 })
