@@ -14,7 +14,10 @@ import type {
   SessionBrowserResumeIntent,
 } from '../../src/app/command/session-browser-presentation.ts'
 import type {
+  SessionContentSearchFrame,
+  SessionContentSearchItem,
   SessionContentSearchPage,
+  SessionContentSearchRequestOptions,
   SessionProjectionSummary,
   SessionReader,
   SessionSummary,
@@ -128,6 +131,8 @@ function ownerFor(
       resources: readonly WorkspaceEnvironmentResource[],
       signal?: AbortSignal,
     ) => Promise<WorkspaceEnvironmentCheckResult>
+    readonly searchRetryMs?: number
+    readonly searchRetryMaxMs?: number
   } = {},
 ) {
   const diag = DIAG()
@@ -149,6 +154,8 @@ function ownerFor(
     ...(options.onCheckWorkspaceEnvironmentResources === undefined
       ? {}
       : { onCheckWorkspaceEnvironmentResources: options.onCheckWorkspaceEnvironmentResources }),
+    ...(options.searchRetryMs === undefined ? {} : { searchRetryMs: options.searchRetryMs }),
+    ...(options.searchRetryMaxMs === undefined ? {} : { searchRetryMaxMs: options.searchRetryMaxMs }),
   })
   return { owner, diag }
 }
@@ -2438,4 +2445,625 @@ test('ReadOwner fences environment writes on active-panel admission and merges t
   const afterCloseCheck = await request.onCheckWorkspaceEnvironmentResources!(resources)
   assert.equal(afterCloseCheck.kind, 'unavailable')
   assert.equal(signals.length, 2, 'a closed panel never dispatches its check callback again')
+})
+
+interface ManualSearchFrames {
+  readonly frames: AsyncIterable<SessionContentSearchFrame>
+  push(frame: SessionContentSearchFrame): void
+}
+
+function manualSearchFrames(): ManualSearchFrames {
+  const queue: SessionContentSearchFrame[] = []
+  let wake: (() => void) | undefined
+  const frames = (async function* () {
+    for (;;) {
+      const next = queue.shift()
+      if (next !== undefined) {
+        yield next
+        continue
+      }
+      await new Promise<void>((resolve) => { wake = resolve })
+    }
+  })()
+  return {
+    frames,
+    push(frame) {
+      queue.push(frame)
+      const resume = wake
+      wake = undefined
+      resume?.()
+    },
+  }
+}
+
+const flushMicrotasks = async (): Promise<void> => {
+  await new Promise<void>(resolve => setImmediate(resolve))
+}
+
+test('streamed search batches publish progressively while loading and merge field and highlights', async (t) => {
+  const probe = new PresentationProbe()
+  const stream = manualSearchFrames()
+  const read = reader({
+    list: async () => [row('session-b', { title: 'Needle beta' }), row('session-a', { title: 'Alpha' })],
+    projectionBatch: async () => new Map(),
+    searchStream: () => stream.frames,
+  })
+  const { owner, diag } = ownerFor(probe, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  stream.push({
+    type: 'matches',
+    items: [{
+      sessionId: 'session-b',
+      snippet: 'needle excerpt b',
+      field: 'response',
+      highlights: [{ start: 0, end: 6 }],
+    }],
+  })
+  await waitUntil('first streamed match publishes while loading', () => {
+    const latest = probe.latest()
+    return latest?.searchState === 'loading'
+      && latest.searchResults.some(result => result.row.id === 'session-b'
+        && result.source === 'Both'
+        && result.snippet === 'needle excerpt b')
+  })
+  assert.equal(probe.latest()?.searchResults.find(result => result.row.id === 'session-b')?.field, 'response')
+  assert.deepEqual(
+    probe.latest()?.searchResults.find(result => result.row.id === 'session-b')?.highlights,
+    [{ start: 0, end: 6 }],
+  )
+  stream.push({
+    type: 'matches',
+    items: [{
+      sessionId: 'session-a',
+      snippet: 'needle excerpt a',
+      field: 'prompt',
+      highlights: [{ start: 0, end: 6 }],
+    }],
+  })
+  await waitUntil('second streamed match publishes before done', () => {
+    const latest = probe.latest()
+    return latest?.searchState === 'loading'
+      && latest.searchResults.some(result => result.row.id === 'session-a'
+        && result.source === 'Content'
+        && result.snippet === 'needle excerpt a')
+  })
+  assert.equal(probe.latest()?.searchResults.find(result => result.row.id === 'session-a')?.field, 'prompt')
+  assert.deepEqual(
+    probe.latest()?.searchResults.find(result => result.row.id === 'session-a')?.highlights,
+    [{ start: 0, end: 6 }],
+  )
+  stream.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('done settles the streamed page', () => probe.latest()?.searchState === 'ready' && probe.latest()?.hasMore === true)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => [result.row.id, result.source, result.field]), [
+    ['session-b', 'Both', 'response'],
+    ['session-a', 'Content', 'prompt'],
+  ])
+})
+
+test('explicit load-more is single-flight, forwards expanded seen continuation and keeps early rows fixed', async (t) => {
+  const probe = new PresentationProbe()
+  const calls: Array<{ readonly query: string; readonly options?: SessionContentSearchRequestOptions }> = []
+  const streams: ManualSearchFrames[] = []
+  const read = reader({
+    list: async () => [
+      row('session-a', { title: 'Alpha' }),
+      row('session-b', { title: 'Beta' }),
+      row('session-c', { title: 'Gamma' }),
+    ],
+    projectionBatch: async () => new Map(),
+    searchStream: (query, _signal, _archived, options) => {
+      calls.push({ query, ...(options === undefined ? {} : { options }) })
+      const stream = manualSearchFrames()
+      streams.push(stream)
+      return stream.frames
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  await waitUntil('initial search stream starts', () => streams.length === 1)
+  streams[0]!.push({
+    type: 'matches',
+    items: [
+      { sessionId: 'session-b', snippet: 'b first' },
+      { sessionId: 'session-a', snippet: 'a second' },
+    ],
+  })
+  streams[0]!.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('initial page ready', () =>
+    probe.latest()?.searchState === 'ready'
+    && probe.latest()?.hasMore === true
+    && probe.latest()?.searchResults.length === 2)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), ['session-b', 'session-a'])
+
+  const request = probe.requests[0]!
+  request.onLoadMoreSearch!()
+  assert.equal(streams.length, 2)
+  request.onLoadMoreSearch!()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(calls.length, 2, 'a second request while loading-more is ignored')
+  assert.deepEqual(calls[1]?.options, {
+    expanded: true,
+    seen: ['session-b', 'session-a'],
+    continuation: true,
+  })
+  assert.equal(probe.latest()?.searchLoadingMore, true)
+  streams[1]!.push({
+    type: 'matches',
+    items: [
+      { sessionId: 'session-b', snippet: 'b duplicate' },
+      { sessionId: 'session-c', snippet: 'c new', field: 'prompt', highlights: [{ start: 0, end: 1 }] },
+    ],
+  })
+  await waitUntil('new page batch publishes progressively', () =>
+    probe.latest()?.searchLoadingMore === true
+    && probe.latest()?.searchResults.some(result => result.row.id === 'session-c') === true)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), [
+    'session-b', 'session-a', 'session-c',
+  ])
+  assert.equal(probe.latest()?.searchResults.find(result => result.row.id === 'session-b')?.snippet, 'b first')
+  assert.equal(probe.latest()?.searchResults.find(result => result.row.id === 'session-c')?.field, 'prompt')
+  streams[1]!.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('load-more settles', () =>
+    probe.latest()?.searchLoadingMore === undefined && probe.latest()?.hasMore === true)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), [
+    'session-b', 'session-a', 'session-c',
+  ])
+  assert.equal(calls.length, 2)
+})
+
+test('a load-more page with zero new matches converges hasMore to false', async (t) => {
+  const probe = new PresentationProbe()
+  const streams: ManualSearchFrames[] = []
+  const read = reader({
+    list: async () => [row('session-a'), row('session-b')],
+    projectionBatch: async () => new Map(),
+    searchStream: () => {
+      const stream = manualSearchFrames()
+      streams.push(stream)
+      return stream.frames
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  await waitUntil('initial search starts', () => streams.length === 1)
+  streams[0]!.push({ type: 'matches', items: [{ sessionId: 'session-b', snippet: 'b first' }] })
+  streams[0]!.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('initial ready', () => probe.latest()?.searchState === 'ready' && probe.latest()?.hasMore === true)
+  probe.requests[0]!.onLoadMoreSearch!()
+  assert.equal(streams.length, 2)
+  streams[1]!.push({ type: 'matches', items: [{ sessionId: 'session-b', snippet: 'duplicate only' }] })
+  streams[1]!.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('zero-new page settles', () =>
+    probe.latest()?.searchLoadingMore === undefined && probe.latest()?.hasMore === false)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), ['session-b'])
+})
+
+test('a failed load-more keeps early results, exposes searchError and allows retry', async (t) => {
+  const probe = new PresentationProbe()
+  const streams: ManualSearchFrames[] = []
+  let calls = 0
+  const read = reader({
+    list: async () => [row('session-a'), row('session-b'), row('session-c')],
+    projectionBatch: async () => new Map(),
+    searchStream: () => {
+      calls += 1
+      if (calls === 2) {
+        return (async function* () {
+          throw new Error('load more failed')
+        })()
+      }
+      const stream = manualSearchFrames()
+      streams.push(stream)
+      return stream.frames
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  await waitUntil('initial stream starts', () => streams.length === 1)
+  streams[0]!.push({
+    type: 'matches',
+    items: [
+      { sessionId: 'session-b', snippet: 'rank-1' },
+      { sessionId: 'session-a', snippet: 'rank-2' },
+    ],
+  })
+  streams[0]!.push({ type: 'done', available: true, hasMore: true, complete: true })
+  await waitUntil('initial ready', () => probe.latest()?.searchState === 'ready' && probe.latest()?.hasMore === true)
+  const request = probe.requests[0]!
+  request.onLoadMoreSearch!()
+  await waitUntil('load-more failure publishes', () =>
+    probe.latest()?.searchError !== undefined && probe.latest()?.searchLoadingMore === undefined)
+  assert.equal(probe.latest()?.searchState, 'ready')
+  assert.match(probe.latest()?.searchError ?? '', /load more failed/u)
+  assert.equal(probe.latest()?.hasMore, true, 'retry remains available')
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), ['session-b', 'session-a'])
+  assert.equal(probe.latest()?.searchResults[0]?.snippet, 'rank-1')
+
+  request.onLoadMoreSearch!()
+  await waitUntil('retry stream starts', () => streams.length === 2)
+  streams[1]!.push({ type: 'matches', items: [{ sessionId: 'session-c', snippet: 'rank-3' }] })
+  streams[1]!.push({ type: 'done', available: true, hasMore: false, complete: true })
+  await waitUntil('retry settles', () =>
+    probe.latest()?.searchError === undefined
+    && probe.latest()?.searchLoadingMore === undefined
+    && probe.latest()?.hasMore === false)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), [
+    'session-b', 'session-a', 'session-c',
+  ])
+})
+
+test('indexing incomplete coverage refreshes with continuation and stops once complete', async (t) => {
+  const probe = new PresentationProbe()
+  const calls: Array<{ readonly query: string; readonly options?: SessionContentSearchRequestOptions }> = []
+  const read = reader({
+    list: async () => [row('session-a'), row('session-b')],
+    projectionBatch: async () => new Map(),
+    searchStream: (query, _signal, _archived, options) => {
+      calls.push({ query, ...(options === undefined ? {} : { options }) })
+      const current = calls.length
+      return (async function* () {
+        if (current === 1) {
+          yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+          yield {
+            type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+          } as SessionContentSearchFrame
+          return
+        }
+        yield {
+          type: 'matches',
+          items: [
+            { sessionId: 'session-a', snippet: 'a' },
+            { sessionId: 'session-b', snippet: 'b' },
+          ],
+        } as SessionContentSearchFrame
+        yield { type: 'done', available: true, hasMore: false, complete: true } as SessionContentSearchFrame
+      })()
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose(); vi.useRealTimers() })
+  owner.open()
+  await waitUntil('roster ready before fake timers', () => probe.latest()?.listState === 'ready')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  probe.requests[0]!.onQueryChange('needle')
+  await vi.advanceTimersByTimeAsync(250)
+  await flushMicrotasks()
+  assert.equal(calls.length, 1)
+  assert.equal(probe.latest()?.searchState, 'ready')
+  assert.equal(probe.latest()?.searchProgressState, 'indexing')
+  await vi.advanceTimersByTimeAsync(99)
+  await flushMicrotasks()
+  assert.equal(calls.length, 1, 'the first retry waits the injected base delay')
+  await vi.advanceTimersByTimeAsync(1)
+  await flushMicrotasks()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1]?.options, { continuation: true })
+  assert.equal(probe.latest()?.searchComplete, true)
+  assert.equal(probe.latest()?.searchProgressState, undefined)
+  assert.equal(probe.latest()?.hasMore, false)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), ['session-a', 'session-b'])
+  await vi.advanceTimersByTimeAsync(500)
+  await flushMicrotasks()
+  assert.equal(calls.length, 2, 'a complete page schedules no further refresh')
+})
+
+test('indexing continuation retries use bounded exponential backoff for at most six attempts', async (t) => {
+  const probe = new PresentationProbe()
+  const optionsSeen: Array<SessionContentSearchRequestOptions | undefined> = []
+  let calls = 0
+  const read = reader({
+    list: async () => [row('session-a')],
+    projectionBatch: async () => new Map(),
+    searchStream: (_query, _signal, _archived, options) => {
+      calls += 1
+      optionsSeen.push(options)
+      return (async function* () {
+        yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: `hit ${calls}` }] } as SessionContentSearchFrame
+        yield {
+          type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+        } as SessionContentSearchFrame
+      })()
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose(); vi.useRealTimers() })
+  owner.open()
+  await waitUntil('roster ready before fake timers', () => probe.latest()?.listState === 'ready')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  probe.requests[0]!.onQueryChange('needle')
+  await vi.advanceTimersByTimeAsync(250)
+  await flushMicrotasks()
+  assert.equal(calls, 1)
+  const step = async (ms: number, expected: number): Promise<void> => {
+    await vi.advanceTimersByTimeAsync(ms)
+    await flushMicrotasks()
+    assert.equal(calls, expected)
+  }
+  await step(99, 1)
+  await step(1, 2)
+  await step(199, 2)
+  await step(1, 3)
+  await step(399, 3)
+  await step(1, 4)
+  await step(400, 5)
+  await step(400, 6)
+  await step(400, 7)
+  await step(1_600, 7)
+  assert.deepEqual(optionsSeen.slice(1), Array.from({ length: 6 }, () => ({ continuation: true })))
+})
+
+test('settled failed or omitted progress never schedules an automatic retry', async (t) => {
+  for (const progressState of ['settled', 'failed', undefined] as const) {
+    const probe = new PresentationProbe()
+    let calls = 0
+    const read = reader({
+      list: async () => [row('session-a')],
+      projectionBatch: async () => new Map(),
+      searchStream: () => {
+        calls += 1
+        return (async function* () {
+          yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+          yield {
+            type: 'done',
+            available: true,
+            hasMore: true,
+            complete: false,
+            ...(progressState === undefined ? {} : { progressState }),
+          } as SessionContentSearchFrame
+        })()
+      },
+    })
+    const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+    try {
+      owner.open()
+      await waitUntil('roster ready', () => probe.latest()?.listState === 'ready')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      probe.requests[0]!.onQueryChange('needle')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(calls, 1)
+      assert.equal(probe.latest()?.searchState, 'ready')
+      assert.equal(probe.latest()?.searchProgressState, progressState)
+      await vi.advanceTimersByTimeAsync(2_000)
+      await flushMicrotasks()
+      assert.equal(calls, 1, `${String(progressState)} never auto-retries`)
+    } finally {
+      vi.useRealTimers()
+      owner.dispose()
+      diag.dispose()
+    }
+  }
+})
+
+test('indexing retry timers are cleared on query change, load-more and retirement', async (t) => {
+  {
+    const probe = new PresentationProbe()
+    const calls: Array<{ readonly query: string; readonly options?: SessionContentSearchRequestOptions }> = []
+    const read = reader({
+      list: async () => [row('session-a')],
+      projectionBatch: async () => new Map(),
+      searchStream: (query, _signal, _archived, options) => {
+        calls.push({ query, ...(options === undefined ? {} : { options }) })
+        if (query === 'needle') {
+          return (async function* () {
+            yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+            yield {
+              type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+            } as SessionContentSearchFrame
+          })()
+        }
+        return (async function* () {
+          yield { type: 'done', available: true, hasMore: false, complete: true } as SessionContentSearchFrame
+        })()
+      },
+    })
+    const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+    try {
+      owner.open()
+      await waitUntil('query-change roster ready', () => probe.latest()?.listState === 'ready')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      probe.requests[0]!.onQueryChange('needle')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(probe.latest()?.searchProgressState, 'indexing')
+      probe.requests[0]!.onQueryChange('other')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(calls.length, 2)
+      assert.equal(calls[1]?.query, 'other')
+      assert.equal(calls[1]?.options, undefined)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushMicrotasks()
+      assert.equal(calls.length, 2, 'the old indexing retry timer is cleared by the query change')
+    } finally {
+      vi.useRealTimers()
+      owner.dispose()
+      diag.dispose()
+    }
+  }
+
+  {
+    const probe = new PresentationProbe()
+    const optionsSeen: Array<SessionContentSearchRequestOptions | undefined> = []
+    let calls = 0
+    const read = reader({
+      list: async () => [row('session-a')],
+      projectionBatch: async () => new Map(),
+      searchStream: (_query, _signal, _archived, options) => {
+        calls += 1
+        optionsSeen.push(options)
+        if (calls === 1) {
+          return (async function* () {
+            yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+            yield {
+              type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+            } as SessionContentSearchFrame
+          })()
+        }
+        return (async function* () {
+          yield { type: 'done', available: true, hasMore: false, complete: true } as SessionContentSearchFrame
+        })()
+      },
+    })
+    const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+    try {
+      owner.open()
+      await waitUntil('load-more roster ready', () => probe.latest()?.listState === 'ready')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      probe.requests[0]!.onQueryChange('needle')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(calls, 1)
+      probe.requests[0]!.onLoadMoreSearch!()
+      await flushMicrotasks()
+      assert.equal(calls, 2)
+      assert.deepEqual(optionsSeen[1], { expanded: true, seen: ['session-a'], continuation: true })
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushMicrotasks()
+      assert.equal(calls, 2, 'load-more clears the pending indexing retry timer')
+    } finally {
+      vi.useRealTimers()
+      owner.dispose()
+      diag.dispose()
+    }
+  }
+
+  {
+    const probe = new PresentationProbe()
+    let calls = 0
+    const read = reader({
+      list: async () => [row('session-a')],
+      projectionBatch: async () => new Map(),
+      searchStream: () => {
+        calls += 1
+        return (async function* () {
+          yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+          yield {
+            type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+          } as SessionContentSearchFrame
+        })()
+      },
+    })
+    const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+    try {
+      const handle = owner.open()
+      await waitUntil('retire roster ready', () => probe.latest()?.listState === 'ready')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      probe.requests[0]!.onQueryChange('needle')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(calls, 1)
+      handle.close()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushMicrotasks()
+      assert.equal(calls, 1, 'retirement clears the pending indexing retry timer')
+    } finally {
+      vi.useRealTimers()
+      owner.dispose()
+      diag.dispose()
+    }
+  }
+})
+
+test('an indexing refresh after an accepted early page forwards expanded seen continuation', async (t) => {
+  const probe = new PresentationProbe()
+  const optionsSeen: Array<SessionContentSearchRequestOptions | undefined> = []
+  let calls = 0
+  const read = reader({
+    list: async () => [row('session-a'), row('session-b'), row('session-c')],
+    projectionBatch: async () => new Map(),
+    searchStream: (_query, _signal, _archived, options) => {
+      calls += 1
+      optionsSeen.push(options)
+      const current = calls
+      return (async function* () {
+        if (current === 1) {
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'session-b', snippet: 'b first' },
+              { sessionId: 'session-a', snippet: 'a second' },
+            ],
+          } as SessionContentSearchFrame
+          yield { type: 'done', available: true, hasMore: true, complete: true } as SessionContentSearchFrame
+          return
+        }
+        if (current === 2) {
+          yield { type: 'matches', items: [{ sessionId: 'session-c', snippet: 'c third' }] } as SessionContentSearchFrame
+          yield {
+            type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+          } as SessionContentSearchFrame
+          return
+        }
+        yield { type: 'matches', items: [{ sessionId: 'session-c', snippet: 'c third' }] } as SessionContentSearchFrame
+        yield { type: 'done', available: true, hasMore: false, complete: true } as SessionContentSearchFrame
+      })()
+    },
+  })
+  const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 10, searchRetryMaxMs: 20 })
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  await waitUntil('initial page ready', () => probe.latest()?.searchState === 'ready' && probe.latest()?.hasMore === true)
+  probe.requests[0]!.onLoadMoreSearch!()
+  await waitUntil('indexing refresh starts after load-more', () => calls === 3, 2_000)
+  assert.deepEqual(optionsSeen[1], { expanded: true, seen: ['session-b', 'session-a'], continuation: true })
+  assert.deepEqual(optionsSeen[2], { expanded: true, seen: ['session-b', 'session-a'], continuation: true })
+  await waitUntil('refreshed page completes', () =>
+    probe.latest()?.searchState === 'ready' && probe.latest()?.searchComplete === true && probe.latest()?.hasMore === false)
+  assert.deepEqual(probe.latest()?.searchResults.map(result => result.row.id), [
+    'session-b', 'session-a', 'session-c',
+  ])
+})
+
+test('a refreshed coverage settling or failing stops indexing retries', async (t) => {
+  for (const progressState of ['settled', 'failed'] as const) {
+    const probe = new PresentationProbe()
+    let calls = 0
+    const read = reader({
+      list: async () => [row('session-a')],
+      projectionBatch: async () => new Map(),
+      searchStream: () => {
+        calls += 1
+        const current = calls
+        return (async function* () {
+          if (current === 1) {
+            yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+            yield {
+              type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing',
+            } as SessionContentSearchFrame
+            return
+          }
+          yield { type: 'matches', items: [{ sessionId: 'session-a', snippet: 'a' }] } as SessionContentSearchFrame
+          yield {
+            type: 'done', available: true, hasMore: true, complete: false, progressState,
+          } as SessionContentSearchFrame
+        })()
+      },
+    })
+    const { owner, diag } = ownerFor(probe, read, { searchRetryMs: 100, searchRetryMaxMs: 400 })
+    try {
+      owner.open()
+      await waitUntil('roster ready', () => probe.latest()?.listState === 'ready')
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      probe.requests[0]!.onQueryChange('needle')
+      await vi.advanceTimersByTimeAsync(250)
+      await flushMicrotasks()
+      assert.equal(calls, 1)
+      await vi.advanceTimersByTimeAsync(100)
+      await flushMicrotasks()
+      assert.equal(calls, 2)
+      assert.equal(probe.latest()?.searchProgressState, progressState)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushMicrotasks()
+      assert.equal(calls, 2, `${progressState} coverage stops further retries`)
+    } finally {
+      vi.useRealTimers()
+      owner.dispose()
+      diag.dispose()
+    }
+  }
 })

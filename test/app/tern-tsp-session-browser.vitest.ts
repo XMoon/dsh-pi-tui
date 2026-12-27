@@ -1586,7 +1586,7 @@ test('projection failure remains secondary to loading and hasMore search status'
       && message.includes('Searching session content…')
       && message.includes('Some session details are unavailable')
   })
-  page.resolve({ items: [], hasMore: true, complete: true })
+  page.resolve({ items: [{ sessionId: 'needle-session', snippet: 'needle hit' }], hasMore: true, complete: true })
   await waitUntil('hasMore remains explicit after Host search completes', () => {
     const message = String(props(pane).message)
     return props(pane).state === 'ready'
@@ -5132,5 +5132,66 @@ test('a Folder outcome of environment-updated is reported as an informational no
     sheetText(pane, 'dock').includes('Workspace folders updated'))
   assert.ok(!sheetText(pane, 'dock').includes('! Workspace folders updated'),
     'environment-updated is a success outcome, never an error notice')
+  assert.equal(m.fatals.length, 0)
+})
+
+test('native Session Browser consumes streamed results and exposes loading-more, indexing and load-more failure facts', async (t) => {
+  const gate = deferred<void>()
+  const m = await mounted(t, reader({
+    list: async () => [row('session-a'), row('session-b')],
+    projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, {
+      title: entry.id === 'session-a' ? 'Alpha native' : 'Beta native',
+    }])),
+    searchStream: () => (async function* () {
+      yield {
+        type: 'matches',
+        items: [{
+          sessionId: 'session-a',
+          snippet: 'needle a',
+          field: 'prompt',
+          highlights: [{ start: 0, end: 6 }],
+        }],
+      } as const
+      await gate.promise
+      yield {
+        type: 'matches',
+        items: [{
+          sessionId: 'session-b',
+          snippet: 'needle b',
+          field: 'response',
+          highlights: [{ start: 0, end: 6 }],
+        }],
+      } as const
+      yield { type: 'done', available: true, hasMore: true, complete: false, progressState: 'indexing' } as const
+    })(),
+  }), false)
+  const { pane } = m
+  pane.key('needle')
+  await waitUntil('the first streamed hit paints while the search is loading', () =>
+    props(pane).layout === 'cards'
+    && props(pane).state === 'loading'
+    && items(pane).some(item => item.id === 'session:session-a'))
+  gate.resolve()
+  await waitUntil('the indexing page paints both streamed hits', () =>
+    props(pane).layout === 'cards'
+    && props(pane).state === 'ready'
+    && items(pane).some(item => item.id === 'session:session-a')
+    && items(pane).some(item => item.id === 'session:session-b'))
+  assert.match(String(props(pane).message), /Index building…/u)
+  assert.match(String(props(pane).message), /More matches are available/u)
+
+  const base = m.latestSnapshot()!
+  m.publishSnapshot({ ...base, searchLoadingMore: true })
+  await waitUntil('loading more matches status appears', () =>
+    String(props(pane).message).includes('Loading more matches…'))
+  assert.ok(items(pane).some(item => item.id === 'session:session-a'))
+  assert.ok(items(pane).some(item => item.id === 'session:session-b'))
+
+  m.publishSnapshot({ ...base, searchError: 'page failed' })
+  await waitUntil('the load-more failure status appears', () =>
+    String(props(pane).message).includes('Failed to load more matches: page failed'))
+  assert.ok(items(pane).some(item => item.id === 'session:session-a'),
+    'a follow-up failure keeps the existing results')
+  assert.ok(items(pane).some(item => item.id === 'session:session-b'))
   assert.equal(m.fatals.length, 0)
 })

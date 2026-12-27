@@ -2329,6 +2329,7 @@ export interface SettingsWorkspaceHandle {
 export interface SessionWorkspaceOpenOptions {
   readonly subject: SessionBrowserSubject
   readonly onQueryChange: (raw: string) => void
+  readonly onLoadMoreSearch?: SessionWorkspacePanelHost['onLoadMoreSearch']
   readonly onResume: (sessionId: string) => void
   /** Session Workspace PR2: the renderer's committed-frame typed selection
    *  report, with Browse/Search provenance. The shared read owner owns the
@@ -31486,6 +31487,11 @@ export class TuiApp {
       onQueryChange: (raw) => {
         if (this.workspaceLease === record) options.onQueryChange(raw)
       },
+      ...(options.onLoadMoreSearch === undefined ? {} : {
+        onLoadMoreSearch: () => {
+          if (!this.disposed && this.workspaceLease === record) options.onLoadMoreSearch!()
+        },
+      }),
       onResume: (sessionId) => {
         if (this.workspaceLease === record) options.onResume(sessionId)
       },

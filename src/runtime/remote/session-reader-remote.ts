@@ -18,7 +18,13 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import {
   contextPressureOccupancy,
+  type SessionContentSearchField,
+  type SessionContentSearchFrame,
+  type SessionContentSearchHighlightSpan,
+  type SessionContentSearchItem,
   type SessionContentSearchPage,
+  type SessionContentSearchProgressState,
+  type SessionContentSearchRequestOptions,
   type SessionProjectionSummary,
   type SessionReader,
   type SessionReaderListSnapshot,
@@ -173,6 +179,29 @@ export async function collectSessionSearchStream(
     throw new Error('session search stream forwarded an unknown frame')
   }
   throw new Error('session search stream ended without done')
+}
+
+function buildSearchStreamRequest(
+  query: string,
+  archived: SessionSearchArchived,
+  options: SessionContentSearchRequestOptions | undefined,
+): SessionSearchStreamRequest {
+  const seen = options?.seen
+  return {
+    query,
+    archived,
+    ...(options?.expanded === true ? { expanded: true } : {}),
+    ...(seen !== undefined && seen.length > 0
+      ? { seen: seen as unknown as NonNullable<SessionSearchStreamRequest['seen']> }
+      : {}),
+    ...(options?.continuation === true ? { continuation: true } : {}),
+  }
+}
+
+function normalizeProgressState(progress: unknown): SessionContentSearchProgressState | undefined {
+  if (typeof progress !== 'object' || progress === null) return undefined
+  const state = (progress as { readonly state?: unknown }).state
+  return state === 'indexing' || state === 'settled' || state === 'failed' ? state : undefined
 }
 
 function projectionValue(
@@ -399,34 +428,105 @@ export class RemoteSessionReader implements SessionReader {
     return result
   }
 
+  async *searchStream(
+    query: string,
+    signal: AbortSignal | undefined,
+    archived: SessionSearchArchived,
+    options?: SessionContentSearchRequestOptions,
+  ): AsyncIterable<SessionContentSearchFrame> {
+    signal?.throwIfAborted()
+    const capturedGeneration = this.generation.getSnapshot()
+    if (capturedGeneration === undefined) {
+      yield { type: 'done', available: false, hasMore: false, complete: true }
+      return
+    }
+    const generationAbort = new AbortController()
+    const unsubscribeGeneration = this.generation.subscribe(() => {
+      if (!Object.is(capturedGeneration, this.generation.getSnapshot())) generationAbort.abort()
+    })
+    const requestSignal = signal === undefined
+      ? generationAbort.signal
+      : AbortSignal.any([signal, generationAbort.signal])
+    const request = buildSearchStreamRequest(query, archived, options)
+    try {
+      for await (const frame of this.sessions.searchStream(request, requestSignal)) {
+        signal?.throwIfAborted()
+        if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
+          yield { type: 'done', available: false, hasMore: false, complete: true }
+          return
+        }
+        if (frame.type === 'matches') {
+          const items: SessionContentSearchItem[] = []
+          for (const item of frame.items) {
+            const highlights: SessionContentSearchHighlightSpan[] = []
+            for (const span of item.highlights ?? []) {
+              if (span.start >= 0 && span.start < span.end && span.end <= item.snippet.length) {
+                highlights.push({ start: span.start, end: span.end })
+              }
+            }
+            items.push({
+              sessionId: item.sessionId,
+              snippet: item.snippet,
+              ...(item.field === undefined ? {} : { field: item.field as SessionContentSearchField }),
+              ...(item.highlights === undefined ? {} : { highlights }),
+            })
+          }
+          yield { type: 'matches', items }
+          continue
+        }
+        if (frame.type === 'done') {
+          const progressState = normalizeProgressState(frame.progress)
+          yield {
+            type: 'done',
+            available: frame.available,
+            hasMore: frame.hasMore,
+            complete: frame.complete,
+            ...(progressState === undefined ? {} : { progressState }),
+          }
+          return
+        }
+        throw new Error('session search stream forwarded an unknown frame')
+      }
+      signal?.throwIfAborted()
+      if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
+        yield { type: 'done', available: false, hasMore: false, complete: true }
+        return
+      }
+      throw new Error('session search stream ended without done')
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!Object.is(capturedGeneration, this.generation.getSnapshot())) {
+        yield { type: 'done', available: false, hasMore: false, complete: true }
+        return
+      }
+      if (isRemoteAbort(error)) throw cancellationError('remote session search was aborted')
+      throw error
+    } finally {
+      unsubscribeGeneration()
+    }
+  }
+
   async search(
     query: string,
     signal: AbortSignal | undefined,
     archived: SessionSearchArchived,
+    options?: SessionContentSearchRequestOptions,
   ): Promise<SessionContentSearchPage | undefined> {
-    signal?.throwIfAborted()
-    const capturedGeneration = this.generation.getSnapshot()
-    if (capturedGeneration === undefined) return undefined
-    const requestSignal = signal ?? new AbortController().signal
-
-    let collected: CollectedSessionSearchPage
-    try {
-      collected = await collectSessionSearchStream(
-        this.sessions.searchStream({ query, archived }, requestSignal),
-      )
-      requestSignal.throwIfAborted()
-    } catch (error) {
-      requestSignal.throwIfAborted()
-      if (isRemoteAbort(error)) throw cancellationError('remote session search was aborted')
-      throw error
+    const items: { readonly sessionId: string; readonly snippet: string }[] = []
+    for await (const frame of this.searchStream(query, signal, archived, options)) {
+      if (frame.type === 'matches') {
+        for (const item of frame.items) items.push({ sessionId: item.sessionId, snippet: item.snippet })
+        continue
+      }
+      if (!frame.available) return undefined
+      return {
+        items,
+        complete: frame.complete,
+        hasMore: frame.hasMore,
+        ...(frame.progressState === undefined ? {} : { progressState: frame.progressState }),
+      }
     }
-    if (!Object.is(capturedGeneration, this.generation.getSnapshot())) return undefined
-    if (!collected.available) return undefined
-    return {
-      items: collected.items,
-      complete: collected.complete,
-      hasMore: collected.hasMore,
-    }
+    throw new Error('session search stream ended without done')
   }
 
   measureContext(sessionId: string): number | undefined {

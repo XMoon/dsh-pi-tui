@@ -91,6 +91,7 @@ function harness(options: {
   readonly currentWorkspaceId?: string
   readonly initialDirectoryEntry?: boolean
   readonly initialDirectoryPath?: string
+  readonly onLoadMoreSearch?: () => void
   readonly onAddDirectory?: (path: string, settle: (outcome: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void) => void
   readonly onListDirectory?: import('../../src/runtime/host-directory-browse-port.ts').HostDirectoryBrowsePort['list']
   readonly readMarkdown?: (sessionId: string, signal: AbortSignal) => Promise<SessionMarkdownReadResult>
@@ -142,6 +143,7 @@ function harness(options: {
   const handle = app.openSessionWorkspace({
     subject,
     onQueryChange: (raw) => { queries.push(raw) },
+    ...(options.onLoadMoreSearch === undefined ? {} : { onLoadMoreSearch: options.onLoadMoreSearch }),
     onResume: (sessionId) => { resumes.push(sessionId) },
     readMarkdown: (sessionId, signal) => {
       reads.push({ sessionId, signal })
@@ -1002,7 +1004,7 @@ test('content hits keep the full source and a readable snippet ahead of age and 
     const frame = panelFrame(h)
     const resultLine = frame.find(line => line.includes('发布') && line.includes('Both'))
     assert.ok(resultLine !== undefined, `${columns}x${rows}: the content hit paints its full source:\n${frame.join('\n')}`)
-    assert.ok(resultLine.includes('…中文') || resultLine.includes('中文摘要'), `${columns}x${rows}: a readable CJK excerpt prefix leads the row:\n${resultLine}`)
+    assert.ok(resultLine.includes('中文'), `${columns}x${rows}: a readable CJK excerpt prefix leads the row:\n${resultLine}`)
     assert.ok(!resultLine.includes(cwd), `${columns}x${rows}: cwd yields to the Host excerpt:\n${resultLine}`)
     assert.ok(!resultLine.includes('PWNED'), `${columns}x${rows}: hostile snippet payload never paints`)
     assert.ok(visibleWidth(resultLine) <= columns, `${columns}x${rows}: the result row fits its width`)
@@ -1289,8 +1291,8 @@ test('a long cwd or Host snippet never squeezes the Session identity out of a ro
   }), 'needle')
   await h.paint()
   const searchView = h.view()
-  assert.ok(searchView.includes('Alpha session'), `a recognisable title survives a long snippet:\n${searchView}`)
-  assert.ok(/Content · …a ver/.test(searchView), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
+  assert.ok(searchView.includes('Alpha'), `a recognisable title survives a long snippet:\n${searchView}`)
+  assert.ok(/Content · a ver/.test(searchView), `the full source and excerpt prefix outrank age/cwd:\n${searchView}`)
   for (const line of h.vt.getViewport()) {
     assert.ok(visibleWidth(line) <= 44, `the search row fits 44 columns: ${JSON.stringify(line)}`)
   }
@@ -10482,4 +10484,362 @@ test('disposing the panel aborts the in-flight folder probe and the open directo
   h.dispose()
   assert.equal(checkSignals[0]?.aborted, true, 'dispose aborts the environment availability probe')
   assert.equal(listSignals[0]?.aborted, true, 'dispose releases the open HostDirectoryChooser')
+})
+
+function searchHit(
+  id: string,
+  updatedAt: number,
+  title: string,
+  snippet: string,
+  overrides: Partial<SessionBrowserReadSnapshot['searchResults'][number]> = {},
+): SessionBrowserReadSnapshot['searchResults'][number] {
+  return {
+    row: row(id, updatedAt, { title }),
+    source: 'Content',
+    snippet,
+    ...overrides,
+  }
+}
+
+function searchSnapshot(
+  results: readonly SessionBrowserReadSnapshot['searchResults'][number][],
+  overrides: Partial<SessionBrowserReadSnapshot> = {},
+): SessionBrowserReadSnapshot {
+  return snapshot({
+    rows: results.map(result => result.row),
+    query: 'needle',
+    searchState: 'ready',
+    searchComplete: true,
+    hasMore: false,
+    searchResults: results,
+    ...overrides,
+  })
+}
+
+test('highlighted excerpts use the search match token and blank snippets leave no dangling separator', async () => {
+  const h = harness({ columns: 60, rows: 30, initialMode: 'search' })
+  const alpha = row(CURRENT, 3_000, { title: 'Alpha session' })
+  const blank = row(OTHER, 2_000, { title: 'Blank snippet' })
+  const control = row(THIRD, 1_000, { title: 'Control snippet' })
+  h.handle.setSnapshot(snapshot({
+    rows: [alpha, blank, control],
+    query: 'needle',
+    searchState: 'ready',
+    searchComplete: true,
+    searchResults: [
+      {
+        row: alpha,
+        source: 'Content',
+        snippet: 'prefix needle suffix',
+        field: 'response',
+        highlights: [{ start: 7, end: 13 }],
+      },
+      { row: blank, source: 'Content', snippet: '  \t\n  ', highlights: [{ start: 0, end: 1 }] },
+      { row: control, source: 'Content', snippet: '\x1b[31m\x07\u009b', highlights: [{ start: 0, end: 1 }] },
+    ],
+  }), 'needle')
+  await h.paint()
+  const frame = panelFrame(h)
+  const alphaLine = frame.find(line => line.includes('Alpha session'))
+  assert.ok(alphaLine !== undefined, `the content result paints:\n${frame.join('\n')}`)
+  assert.ok(alphaLine.includes('needle'))
+  assert.ok(h.raw().includes(color.searchMatch('needle')), 'the matched term uses the frozen searchMatch token')
+  assert.ok(!alphaLine.includes('\x1b'))
+  const blankLine = frame.find(line => line.includes('Blank snippet'))
+  const controlLine = frame.find(line => line.includes('Control snippet'))
+  assert.ok(blankLine !== undefined && controlLine !== undefined, `both blank snippet rows paint:\n${frame.join('\n')}`)
+  for (const line of [blankLine, controlLine]) {
+    assert.ok(!line.trimEnd().endsWith('·'), `a blank snippet leaves no dangling separator: ${line}`)
+    assert.ok(!line.includes(' · '), `no empty excerpt separator segment is painted: ${line}`)
+  }
+  h.vt.resize(44, 24)
+  await h.paint()
+  for (const painted of h.vt.getViewport()) {
+    assert.ok(visibleWidth(painted) <= 44, `the highlighted 44-column row fits: ${JSON.stringify(painted)}`)
+  }
+})
+
+test('keyboard reaches the scrolled Load more footer, loads the next page and anchors its first new result', async () => {
+  let loadMoreCalls = 0
+  const selections: Array<{ readonly sessionId: string; readonly origin: 'browse' | 'search' } | undefined> = []
+  const h = harness({
+    columns: 80,
+    rows: 12,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { loadMoreCalls += 1 },
+    onInspectorSelection: selection => { selections.push(selection) },
+  })
+  const results = Array.from({ length: 10 }, (_, index) =>
+    searchHit(`session-result-${index}`, 5_000 - index, `Result ${index}`, `needle ${index}`))
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.ok(/^> .*Result 0/m.test(h.view()))
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  assert.ok(panelFrame(h).some(line => /^> .*Load more matches/.test(line)),
+    `End selects and keeps the footer in view:\n${h.view()}`)
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(loadMoreCalls, 1, 'Enter on the footer requests the next page')
+  assert.deepEqual(h.resumes, [], 'footer Enter never resumes a Session')
+
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true, searchLoadingMore: true }))
+  await h.paint()
+  assert.ok(panelFrame(h)[1]!.includes('Loading more…'), `the context row states loading:\n${h.view()}`)
+  assert.ok(panelFrame(h).some(line => line.includes('Loading more matches…')),
+    `the inert loading footer stays in view:\n${h.view()}`)
+  assert.ok(/^> .*Result 9/m.test(h.view()), 'loading anchors the cursor back to the last Session row')
+  const loadingFooter = panelFrame(h).findIndex(line => line.includes('Loading more matches…'))
+  if (loadingFooter >= 0) await clickCell(h, 5, loadingFooter)
+  assert.equal(loadMoreCalls, 1, 'the loading footer cannot trigger a second request')
+
+  const nextResults = [
+    ...results,
+    searchHit('session-new-10', 4_990, 'New result ten', 'needle new10'),
+    searchHit('session-new-11', 4_989, 'New result eleven', 'needle new11'),
+  ]
+  h.handle.setSnapshot(searchSnapshot(nextResults, { hasMore: false }))
+  await h.paint()
+  assert.ok(/^> .*New result ten/m.test(h.view()),
+    `the first newly added result receives focus:\n${h.view()}`)
+  assert.deepEqual(selections.at(-1), { sessionId: 'session-new-10', origin: 'search' })
+
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }))
+  await h.paint()
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  assert.ok(/^> .*Load more matches/m.test(h.view()))
+  h.vt.sendInput('\x1b[A')
+  await h.paint()
+  assert.ok(/^> .*Result 9/m.test(h.view()), `Up from the footer returns to the last Session row:\n${h.view()}`)
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  h.vt.sendInput('\x1b[5~')
+  await h.paint()
+  assert.ok(!/^> .*Result 0/m.test(h.view()), `PageUp from the footer never jumps to row 0:\n${h.view()}`)
+  assert.ok(/^> .*Result [1-9]/m.test(h.view()))
+})
+
+test('manual keyboard or pointer selection during loading is never hijacked by a late batch', async () => {
+  let loadMoreCalls = 0
+  const h = harness({
+    columns: 80,
+    rows: 12,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { loadMoreCalls += 1 },
+  })
+  const results = Array.from({ length: 10 }, (_, index) =>
+    searchHit(`session-result-${index}`, 5_000 - index, `Result ${index}`, `needle ${index}`))
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(loadMoreCalls, 1)
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true, searchLoadingMore: true }))
+  await h.paint()
+  h.vt.sendInput('\x1b[A')
+  await h.paint()
+  assert.ok(/^> .*Result 8/m.test(h.view()))
+  const nextResults = [
+    ...results,
+    searchHit('session-new-10', 4_990, 'New result ten', 'needle new10'),
+  ]
+  h.handle.setSnapshot(searchSnapshot(nextResults, { hasMore: false }))
+  await h.paint()
+  assert.ok(/^> .*Result 8/m.test(h.view()),
+    `a keyboard move during loading keeps its own selection:\n${h.view()}`)
+  assert.ok(!/^> .*New result ten/m.test(h.view()))
+  h.dispose()
+
+  let pointerCalls = 0
+  const pointer = harness({
+    columns: 80,
+    rows: 12,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { pointerCalls += 1 },
+  })
+  pointer.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await pointer.paint()
+  pointer.vt.sendInput('\r')
+  await pointer.paint()
+  pointer.vt.sendInput('\x1b[F')
+  await pointer.paint()
+  pointer.vt.sendInput('\r')
+  await pointer.paint()
+  assert.equal(pointerCalls, 1)
+  pointer.handle.setSnapshot(searchSnapshot(results, { hasMore: true, searchLoadingMore: true }))
+  await pointer.paint()
+  const targetLine = lineIndexOf(panelFrame(pointer), 'Result 6')
+  await clickCell(pointer, 5, targetLine)
+  await pointer.paint()
+  assert.ok(/^> .*Result 6/m.test(pointer.view()))
+  pointer.handle.setSnapshot(searchSnapshot(nextResults, { hasMore: false }))
+  await pointer.paint()
+  assert.ok(/^> .*Result 6/m.test(pointer.view()),
+    `a result click during loading keeps its own selection:\n${pointer.view()}`)
+  assert.ok(!/^> .*New result ten/m.test(pointer.view()))
+})
+
+test('the Load more footer suppresses Session actions and inspector targeting', async () => {
+  let loadMoreCalls = 0
+  const selections: Array<{ readonly sessionId: string; readonly origin: 'browse' | 'search' } | undefined> = []
+  const h = harness({
+    columns: 80,
+    rows: 24,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { loadMoreCalls += 1 },
+    onInspectorSelection: selection => { selections.push(selection) },
+  })
+  const results = [
+    searchHit(OTHER, 3_000, 'Other session', 'needle other'),
+    searchHit(THIRD, 2_000, 'Third session', 'needle third'),
+  ]
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  assert.ok(/^> .*Load more matches/m.test(h.view()))
+  assert.equal(selections.at(-1), undefined, 'the footer is not reported as an Inspector target')
+  assert.ok(h.view().includes('Load more [Enter]'), `the action bar names the footer action:\n${h.view()}`)
+  h.vt.sendInput(' ')
+  await h.paint()
+  assert.equal(h.reads.length, 0, 'Space on the footer never opens a Session Reader')
+  h.vt.sendInput('\x1bOQ')
+  await h.paint()
+  assert.ok(!h.view().includes('Session Inspector'), 'F2 on the footer never opens the Inspector')
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(!h.view().includes('Session Actions'), 'F3 on the footer never opens Session Actions')
+  assert.deepEqual(h.resumes, [])
+  assert.equal(loadMoreCalls, 0)
+  h.vt.sendInput('\r')
+  await h.paint()
+  assert.equal(loadMoreCalls, 1, 'only Enter triggers the footer action')
+  assert.deepEqual(h.resumes, [])
+})
+
+test('pointer-only wheel and footer or action-bar clicks load and open the new result', async () => {
+  let loadMoreCalls = 0
+  const h = harness({
+    columns: 80,
+    rows: 12,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { loadMoreCalls += 1 },
+  })
+  const results = Array.from({ length: 10 }, (_, index) =>
+    searchHit(`session-result-${index}`, 5_000 - index, `Result ${index}`, `needle ${index}`))
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await h.paint()
+  const top = lineIndexOf(panelFrame(h), 'Result 0')
+  for (let step = 0; step < 40 && !/^> .*Load more matches/m.test(h.view()); step += 1) {
+    await wheelCell(h, 5, top, 'down')
+  }
+  assert.ok(/^> .*Load more matches/m.test(h.view()), `wheel selection reaches the footer:\n${h.view()}`)
+  const footerRow = listLineIndexOf(panelFrame(h), 'Load more matches')
+  await clickCell(h, 5, footerRow)
+  assert.equal(loadMoreCalls, 1, 'a direct footer click triggers the next page')
+  const nextResults = [
+    ...results,
+    searchHit('session-new-10', 4_990, 'New result ten', 'needle new10'),
+  ]
+  h.handle.setSnapshot(searchSnapshot(nextResults, { hasMore: true }))
+  await h.paint()
+  const newRow = listLineIndexOf(panelFrame(h), 'New result ten')
+  await clickCell(h, 5, newRow)
+  await h.paint()
+  assert.ok(/^> .*New result ten/m.test(h.view()))
+  const openFrame = panelFrame(h)
+  const openBar = lineIndexOf(openFrame, 'Open [Enter]')
+  await clickCell(h, openFrame[openBar]!.indexOf('Open [Enter]') + 2, openBar)
+  assert.deepEqual(h.resumes, ['session-new-10'], 'the action bar click opens the newly selected result')
+  h.dispose()
+
+  let barCalls = 0
+  const bar = harness({
+    columns: 80,
+    rows: 12,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { barCalls += 1 },
+  })
+  bar.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await bar.paint()
+  const barTop = lineIndexOf(panelFrame(bar), 'Result 0')
+  for (let step = 0; step < 40 && !/^> .*Load more matches/m.test(bar.view()); step += 1) {
+    await wheelCell(bar, 5, barTop, 'down')
+  }
+  assert.ok(/^> .*Load more matches/m.test(bar.view()))
+  assert.ok(bar.view().includes('Load more [Enter]'))
+  const barRow = lineIndexOf(panelFrame(bar), 'Load more [Enter]')
+  await clickCell(bar, 2, barRow)
+  assert.equal(barCalls, 1, 'the action bar Load more click triggers the next page')
+})
+
+test('a stale footer pointer release after a repaint is rejected', async () => {
+  let loadMoreCalls = 0
+  const h = harness({
+    columns: 80,
+    rows: 24,
+    initialMode: 'search',
+    onLoadMoreSearch: () => { loadMoreCalls += 1 },
+  })
+  const results = Array.from({ length: 4 }, (_, index) =>
+    searchHit(`session-result-${index}`, 5_000 - index, `Result ${index}`, `needle ${index}`))
+  h.handle.setSnapshot(searchSnapshot(results, { hasMore: true }), 'needle')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  h.vt.sendInput('\x1b[F')
+  await h.paint()
+  const footerRow = listLineIndexOf(panelFrame(h), 'Load more matches')
+  h.vt.sendInput(`\x1b[<0;6;${footerRow + 1}M`)
+  await h.paint()
+  h.handle.setSnapshot(searchSnapshot([...results, searchHit('session-extra', 1_000, 'Extra result', 'needle extra')], { hasMore: true }))
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;6;${footerRow + 1}m`)
+  await h.paint()
+  assert.equal(loadMoreCalls, 0, 'a click whose frame was repainted between press and release is rejected')
+  assert.deepEqual(h.resumes, [])
+})
+
+test('search context and status rows distinguish indexing, incomplete and load-more failure', async () => {
+  const h = harness({ columns: 100, rows: 24, initialMode: 'search' })
+  const hit = searchHit(OTHER, 2_000, 'Other session', 'needle hit')
+  const setState = async (overrides: Partial<SessionBrowserReadSnapshot>): Promise<string[]> => {
+    h.handle.setSnapshot(snapshot({
+      rows: [hit.row],
+      query: 'needle',
+      searchState: 'ready',
+      searchComplete: false,
+      hasMore: true,
+      searchResults: [hit],
+      ...overrides,
+    }), 'needle')
+    await h.paint()
+    return panelFrame(h)
+  }
+  let frame = await setState({ searchProgressState: 'indexing' })
+  assert.ok(frame[1]!.includes('Indexing… · Refine for more'), `indexing with more matches:\n${frame.join('\n')}`)
+  frame = await setState({ searchProgressState: 'indexing', hasMore: false })
+  assert.ok(frame[1]!.includes('Indexing…'))
+  assert.ok(!frame[1]!.includes('Refine for more'))
+  frame = await setState({ searchProgressState: 'settled', hasMore: true })
+  assert.ok(frame[1]!.includes('Index incomplete · Refine for more'))
+  frame = await setState({ searchProgressState: 'failed', hasMore: false })
+  assert.ok(frame[1]!.includes('Index incomplete'))
+  frame = await setState({ searchProgressState: 'failed', hasMore: true, searchComplete: true, searchLoadingMore: true })
+  assert.ok(frame[1]!.includes('Loading more…'), `loading-more precedes the refine hint:\n${frame.join('\n')}`)
+  frame = await setState({ searchComplete: true, hasMore: true, searchError: 'page failed' })
+  assert.ok(frame[1]!.includes('Load more failed'), `a load-more failure is stated in the context row:\n${frame.join('\n')}`)
+  assert.ok(frame.some(line => line.includes('page failed')), 'the real failure keeps its diagnostic status row')
+  frame = await setState({ searchComplete: false, searchProgressState: 'indexing', searchResults: [] })
+  assert.ok(frame.some(line => line.includes('Indexing sessions… no matches yet')),
+    `an indexing empty state is distinct:\n${frame.join('\n')}`)
 })

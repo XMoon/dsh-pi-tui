@@ -416,7 +416,12 @@ function harness(options: {
   readonly list?: () => Promise<readonly SessionSummary[]>
   /** Give the reader the push-driven roster face; publish with `pushRoster`. */
   readonly observableList?: boolean
-  readonly search?: (query: string, signal?: AbortSignal) => Promise<SessionContentSearchPage | undefined>
+  readonly search?: (
+    query: string,
+    signal?: AbortSignal,
+    archived?: import('@deepseek-ai/dsh-api-session-controller/client').SessionSearchArchived,
+    options?: import('../../src/runtime/session-reader-port.ts').SessionContentSearchRequestOptions,
+  ) => Promise<SessionContentSearchPage | undefined>
   readonly nativePresentation?: SessionBrowserPresentation
   /** The Client-root forwarded-answer eligibility read view (G567). Absent on
    *  the Direct/TSP composition. */
@@ -572,7 +577,9 @@ function harness(options: {
       [OTHER, { title: 'Other session' }],
       [THIRD, { title: 'Third session' }],
     ])),
-    search: options.search ?? (async () => ({ items: [], hasMore: false, complete: true })),
+    search: options.search === undefined
+      ? async () => ({ items: [], hasMore: false, complete: true })
+      : (query, signal, archived, searchOptions) => options.search!(query, signal, archived, searchOptions),
     blank: () => undefined,
     measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -3887,6 +3894,81 @@ test('live-session Add/Use only updates next-intent without triggering first-ses
     }, 'live Add updates next-intent')
     assert.deepEqual(activations, [], 'live-session Add never triggers first-session activation')
   } finally {
+    h.close()
+  }
+})
+
+test('the real /sessions assembly forwards onLoadMoreSearch through the lease and stops after close', async () => {
+  const searchCalls: Array<{
+    readonly query: string
+    readonly archived?: import('@deepseek-ai/dsh-api-session-controller/client').SessionSearchArchived
+    readonly options?: import('../../src/runtime/session-reader-port.ts').SessionContentSearchRequestOptions
+  }> = []
+  let page = 0
+  const h = harness({
+    currentSessionId: CURRENT,
+    rows: [row(CURRENT, 3_000), row(OTHER, 2_000), row(THIRD, 1_000), row('session-fourth', 500)],
+    search: async (query, _signal, archived, options) => {
+      searchCalls.push({
+        query,
+        ...(archived === undefined ? {} : { archived }),
+        ...(options === undefined ? {} : { options }),
+      })
+      page += 1
+      if (page === 1) {
+        return {
+          items: [
+            { sessionId: OTHER, snippet: 'first page needle' },
+            { sessionId: THIRD, snippet: 'second page needle' },
+          ],
+          hasMore: true,
+          complete: true,
+        }
+      }
+      return {
+        items: [{ sessionId: 'session-fourth', snippet: 'third page needle' }],
+        hasMore: false,
+        complete: true,
+      }
+    },
+  })
+  let captured: Parameters<TuiApp['openSessionWorkspace']>[0] | undefined
+  const originalOpen = TuiApp.prototype.openSessionWorkspace
+  TuiApp.prototype.openSessionWorkspace = function (this: TuiApp, options) {
+    captured = options
+    return originalOpen.call(this, options)
+  }
+  try {
+    const result = await h.runSessions('needle')
+    assert.equal(result.kind, 'success')
+    await waitUntil(() => h.view().includes('first page needle') && h.view().includes('Refine for more'),
+      'the accepted first search page paints from the real /sessions assembly')
+    assert.ok(captured?.onLoadMoreSearch !== undefined,
+      'the real PiTUI presentation forwards the ReadOwner onLoadMoreSearch option')
+    assert.equal(searchCalls.length, 1)
+    captured.onLoadMoreSearch()
+    await waitUntil(() => searchCalls.length === 2 && h.view().includes('third page needle'),
+      'the forwarded option reaches ReadOwner load-more and the second page paints')
+    assert.deepEqual(searchCalls[1]?.options, {
+      expanded: true,
+      seen: [OTHER, THIRD],
+      continuation: true,
+    })
+    assert.equal(h.view().includes('Refine for more'), false)
+
+    for (let step = 0; step < 4; step += 1) {
+      if (!h.view().includes('Sessions') && !h.view().includes('Search all workspaces')) break
+      h.vt.sendInput('\x1b')
+      await h.vt.waitForRender()
+    }
+    await waitUntil(() => !h.view().includes('Sessions') && !h.view().includes('Search all workspaces'),
+      'the Session Workspace lease closes')
+    const callsAfterClose = searchCalls.length
+    captured.onLoadMoreSearch()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(searchCalls.length, callsAfterClose, 'the closed workspace handle issues no Load more RPC')
+  } finally {
+    TuiApp.prototype.openSessionWorkspace = originalOpen
     h.close()
   }
 })

@@ -5,7 +5,10 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { cancellationError, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import type {
+  SessionContentSearchFrame,
+  SessionContentSearchItem,
   SessionContentSearchPage,
+  SessionContentSearchRequestOptions,
   SessionProjectionSummary,
   SessionReader,
   SessionReaderListSnapshot,
@@ -69,10 +72,20 @@ import {
 const FIRST_PROJECTION_BATCH = 20
 const PROJECTION_BATCH_SIZE = 50
 const CONTENT_SEARCH_DEBOUNCE_MS = 250
+const DEFAULT_SEARCH_RETRY_MS = 1000
+const DEFAULT_SEARCH_RETRY_MAX_MS = 8000
+const MAX_INDEXING_RETRIES = 6
 /** The fixed selected-Session Inspector debounce: a settled typed selection
  *  must reach exactly ONE exact read after this window. */
 const INSPECTOR_DEBOUNCE_MS = 150
 const EMPTY_SCHEDULED_SESSION_IDS: ReadonlySet<string> = new Set()
+
+type SessionContentSearchDoneFrame = Extract<SessionContentSearchFrame, { type: 'done' }>
+
+type SearchExecutionMode =
+  | { readonly kind: 'initial' }
+  | { readonly kind: 'load-more'; readonly before: readonly SessionContentSearchItem[] }
+  | { readonly kind: 'indexing-refresh'; readonly before: readonly SessionContentSearchItem[] }
 
 interface CapturedSessionBrowserSubject {
   readonly subject: SessionBrowserSubject
@@ -143,6 +156,11 @@ interface ActiveRead {
   searchState: SessionBrowserSearchState
   searchResults: SessionBrowserSearchResult[]
   searchPage: SessionContentSearchPage | undefined
+  searchLoadingMore: boolean
+  searchRetryTimer: ReturnType<typeof setTimeout> | undefined
+  searchRetryAttempt: number
+  searchRetryDelayMs: number
+  searchBaseItems: readonly SessionContentSearchItem[]
   searchError: string | undefined
   hasMore: boolean
   workspaceById: Map<string, SessionWorkspaceFact>
@@ -337,6 +355,9 @@ export interface SessionBrowserReadOwnerOptions {
    *  fullscreen Workspace does not paint a stale Session list. TSP leaves it
    *  undefined and keeps its historical single read. */
   readonly autoRefreshMs?: number
+  /** Test-friendly indexing-retry backoff controls (milliseconds). */
+  readonly searchRetryMs?: number
+  readonly searchRetryMaxMs?: number
   /** App-owned handoff to the one existing SessionRuntime switch entry. The
    * callback MUST call `settle` with the REAL final outcome; an accepted
    * request is not a committed switch. `isCurrent` identifies the exact panel
@@ -469,8 +490,14 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     searchState: panel.searchState,
     searchResults: panel.searchResults,
     hasMore: panel.hasMore,
+    ...(panel.searchLoadingMore ? { searchLoadingMore: true } : {}),
     ...(panel.searchState === 'ready' && panel.searchPage !== undefined
-      ? { searchComplete: panel.searchPage.complete }
+      ? {
+          searchComplete: panel.searchPage.complete,
+          ...(panel.searchPage.complete === false && panel.searchPage.progressState !== undefined
+            ? { searchProgressState: panel.searchPage.progressState }
+            : {}),
+        }
       : {}),
     listRevision: panel.listRevision,
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
@@ -869,6 +896,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }
     if (panel.queryTimer !== undefined) clearTimeout(panel.queryTimer)
     panel.queryTimer = undefined
+    clearSearchPaginationAndRetry(panel)
     if (panel.refreshTimer !== undefined) clearTimeout(panel.refreshTimer)
     panel.refreshTimer = undefined
     panel.refreshing = false
@@ -975,22 +1003,29 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     const metadataRows = filterSessionRows(eligible, query)
     const metadataIds = new Set(metadataRows.map((row) => row.id))
     const rowById = new Map(eligible.map((row) => [row.id, row]))
-    const contentById = new Map<string, string>()
+    const contentById = new Map<string, SessionContentSearchItem>()
     for (const item of page.items) {
       if (rowById.has(item.sessionId) && !contentById.has(item.sessionId)) {
-        contentById.set(item.sessionId, item.snippet)
+        contentById.set(item.sessionId, item)
       }
     }
-    const results: SessionBrowserSearchResult[] = metadataRows.map((row) => {
-      const snippet = contentById.get(row.id)
-      return snippet === undefined
-        ? { row, source: 'Metadata' }
-        : { row, source: 'Both', snippet }
+    const contentFieldsOf = (
+      item: SessionContentSearchItem,
+    ): Pick<SessionBrowserSearchResult, 'snippet' | 'field' | 'highlights'> => ({
+      snippet: item.snippet,
+      ...(item.field === undefined ? {} : { field: item.field }),
+      ...(item.highlights === undefined ? {} : { highlights: item.highlights }),
     })
-    for (const [id, snippet] of contentById) {
+    const results: SessionBrowserSearchResult[] = metadataRows.map((row) => {
+      const item = contentById.get(row.id)
+      return item === undefined
+        ? { row, source: 'Metadata' }
+        : { row, source: 'Both', ...contentFieldsOf(item) }
+    })
+    for (const [id, item] of contentById) {
       if (metadataIds.has(id)) continue
       const row = rowById.get(id)
-      if (row !== undefined) results.push({ row, source: 'Content', snippet })
+      if (row !== undefined) results.push({ row, source: 'Content', ...contentFieldsOf(item) })
     }
     return results
   }
@@ -1005,6 +1040,21 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   const archivedChoiceOf = (filter: SessionBrowserArchiveFilter): SessionSearchArchived =>
     filter === 'hide' ? 'exclude' : filter === 'show' ? 'include' : 'only'
 
+  const clearSearchRetry = (panel: ActiveRead): void => {
+    if (panel.searchRetryTimer !== undefined) {
+      clearTimeout(panel.searchRetryTimer)
+      panel.searchRetryTimer = undefined
+    }
+    panel.searchRetryAttempt = 0
+    panel.searchRetryDelayMs = 0
+  }
+
+  const clearSearchPaginationAndRetry = (panel: ActiveRead): void => {
+    clearSearchRetry(panel)
+    panel.searchLoadingMore = false
+    panel.searchBaseItems = []
+  }
+
   const resetQueryRequest = (panel: ActiveRead): void => {
     if (panel.queryTimer !== undefined) {
       clearTimeout(panel.queryTimer)
@@ -1012,6 +1062,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }
     panel.queryController?.abort()
     panel.queryGeneration += 1
+    clearSearchPaginationAndRetry(panel)
     panel.queryController = panel.query === '' ? undefined : new AbortController()
   }
 
@@ -1122,48 +1173,327 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     })
   }
 
-  const startSearch = (panel: ActiveRead, expectedGeneration: number): void => {
+  const executeSearch = (
+    panel: ActiveRead,
+    expectedGeneration: number,
+    mode: SearchExecutionMode,
+  ): void => {
     if (!isActive(panel) || panel.query === '' || panel.queryGeneration !== expectedGeneration) return
+    if (panel.queryController === undefined) return
+    const run = ++panel.searchRun
+    let loadMoreBasePage: SessionContentSearchPage | undefined
+    if (mode.kind === 'initial') {
+      clearSearchRetry(panel)
+      panel.searchLoadingMore = false
+      panel.searchBaseItems = []
+    } else if (mode.kind === 'load-more') {
+      clearSearchRetry(panel)
+      loadMoreBasePage = panel.searchPage
+      panel.searchBaseItems = mode.before
+      panel.searchLoadingMore = true
+      panel.searchError = undefined
+      publish(panel)
+    }
+    if (!isActive(panel) || panel.queryGeneration !== expectedGeneration || panel.searchRun !== run) return
     const queryController = panel.queryController
     if (queryController === undefined) return
-    panel.queryTimer = undefined
     const query = panel.query
     const archived = archivedChoiceOf(panel.archiveFilter)
-    const run = ++panel.searchRun
     const signal = AbortSignal.any([panel.controller.signal, queryController.signal])
-    runOwned('session browser content search', () => options.reader.search(query, signal, archived), {
+    const isCurrent = (): boolean => isActive(panel)
+      && panel.queryGeneration === expectedGeneration
+      && panel.searchRun === run
+
+    const iterate = async (
+      requestOptions: SessionContentSearchRequestOptions | undefined,
+      onMatches: (items: readonly SessionContentSearchItem[], progressive: boolean) => void,
+      onDone: (frame: SessionContentSearchDoneFrame) => void,
+    ): Promise<void> => {
+      const searchStream = options.reader.searchStream
+      if (searchStream !== undefined) {
+        const frames = requestOptions === undefined
+          ? searchStream.call(options.reader, query, signal, archived)
+          : searchStream.call(options.reader, query, signal, archived, requestOptions)
+        for await (const frame of frames) {
+          if (!isCurrent()) return
+          if (frame.type === 'matches') {
+            onMatches(frame.items, true)
+            if (!isCurrent()) return
+            continue
+          }
+          if (frame.type === 'done') {
+            onDone(frame)
+            return
+          }
+          throw new Error('session browser content search forwarded an unknown frame')
+        }
+        if (!isCurrent()) return
+        throw new Error('session browser content search ended without done')
+      }
+      const page = requestOptions === undefined
+        ? await options.reader.search(query, signal, archived)
+        : await options.reader.search(query, signal, archived, requestOptions)
+      if (!isCurrent()) return
+      if (page === undefined) {
+        onDone({ type: 'done', available: false, hasMore: false, complete: true })
+        return
+      }
+      onMatches(page.items, false)
+      if (!isCurrent()) return
+      onDone({
+        type: 'done',
+        available: true,
+        hasMore: page.hasMore,
+        complete: page.complete,
+        ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
+      })
+    }
+
+    runOwned('session browser content search', async () => {
+      if (!isCurrent()) return
+      if (mode.kind === 'initial') {
+        const streamed: SessionContentSearchItem[] = []
+        const seenIds = new Set<string>()
+        const applyMatches = (items: readonly SessionContentSearchItem[], progressive: boolean): void => {
+          let added = false
+          for (const item of items) {
+            if (seenIds.has(item.sessionId)) continue
+            seenIds.add(item.sessionId)
+            streamed.push(item)
+            added = true
+          }
+          if (!progressive || !added || !isCurrent()) return
+          panel.searchPage = { items: [...streamed], hasMore: false, complete: true }
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
+          publish(panel)
+        }
+        const applyDone = (frame: SessionContentSearchDoneFrame): void => {
+          if (!isCurrent()) return
+          if (!frame.available) {
+            clearSearchPaginationAndRetry(panel)
+            panel.searchPage = undefined
+            panel.searchState = 'unavailable'
+            panel.hasMore = false
+            panel.searchError = undefined
+            acceptSearchResults(panel, localResults(panel))
+            publish(panel)
+            return
+          }
+          const nextHasMore = frame.hasMore && streamed.length > 0
+          panel.searchState = 'ready'
+          panel.searchPage = {
+            items: [...streamed],
+            hasMore: nextHasMore,
+            complete: frame.complete,
+            ...(frame.progressState === undefined ? {} : { progressState: frame.progressState }),
+          }
+          panel.hasMore = nextHasMore
+          panel.searchError = undefined
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
+          publish(panel)
+          if (!isCurrent()) return
+          if (!frame.complete && frame.progressState === 'indexing') {
+            scheduleIndexingRetry(panel, expectedGeneration)
+          }
+        }
+        await iterate(undefined, applyMatches, applyDone)
+        return
+      }
+      if (mode.kind === 'load-more') {
+        const before = mode.before
+        const seenIds = new Set(before.map(item => item.sessionId))
+        const added: SessionContentSearchItem[] = []
+        const applyMatches = (items: readonly SessionContentSearchItem[], progressive: boolean): void => {
+          let appended = false
+          for (const item of items) {
+            if (seenIds.has(item.sessionId)) continue
+            seenIds.add(item.sessionId)
+            added.push(item)
+            appended = true
+          }
+          if (!progressive || !appended || !isCurrent()) return
+          const previous = loadMoreBasePage
+          panel.searchPage = {
+            items: [...before, ...added],
+            hasMore: previous?.hasMore ?? panel.hasMore,
+            complete: previous?.complete ?? true,
+            ...(previous?.progressState === undefined ? {} : { progressState: previous.progressState }),
+          }
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
+          publish(panel)
+        }
+        const applyDone = (frame: SessionContentSearchDoneFrame): void => {
+          if (!isCurrent()) return
+          if (!frame.available) {
+            clearSearchPaginationAndRetry(panel)
+            panel.searchPage = undefined
+            panel.searchState = 'unavailable'
+            panel.hasMore = false
+            panel.searchError = undefined
+            acceptSearchResults(panel, localResults(panel))
+            publish(panel)
+            return
+          }
+          const nextHasMore = frame.hasMore && added.length > 0
+          panel.searchState = 'ready'
+          panel.searchPage = {
+            items: [...before, ...added],
+            hasMore: nextHasMore,
+            complete: frame.complete,
+            ...(frame.progressState === undefined ? {} : { progressState: frame.progressState }),
+          }
+          panel.hasMore = nextHasMore
+          panel.searchLoadingMore = false
+          panel.searchError = undefined
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
+          publish(panel)
+          if (!isCurrent()) return
+          if (!frame.complete && frame.progressState === 'indexing') {
+            scheduleIndexingRetry(panel, expectedGeneration)
+          } else {
+            clearSearchRetry(panel)
+          }
+        }
+        await iterate({ expanded: true, seen: [...seenIds], continuation: true }, applyMatches, applyDone)
+        return
+      }
+      try {
+        const before = mode.before
+        const beforeIds = new Set(before.map(item => item.sessionId))
+        const existingWindow = (panel.searchPage?.items ?? before)
+          .filter(item => !beforeIds.has(item.sessionId))
+        const fresh = new Map<string, SessionContentSearchItem>()
+        const applyMatches = (items: readonly SessionContentSearchItem[]): void => {
+          if (!isCurrent()) return
+          for (const item of items) {
+            if (beforeIds.has(item.sessionId)) continue
+            fresh.set(item.sessionId, item)
+          }
+        }
+        const applyDone = (frame: SessionContentSearchDoneFrame): void => {
+          if (!isCurrent()) return
+          if (!frame.available) {
+            clearSearchRetry(panel)
+            return
+          }
+          const retained: SessionContentSearchItem[] = []
+          for (const item of existingWindow) {
+            const updated = fresh.get(item.sessionId)
+            if (updated === undefined) {
+              retained.push(item)
+              continue
+            }
+            retained.push(updated)
+            fresh.delete(item.sessionId)
+          }
+          const windowItems = [...retained, ...fresh.values()]
+          const nextHasMore = frame.hasMore && windowItems.length > 0
+          panel.searchState = 'ready'
+          panel.searchPage = {
+            items: [...before, ...windowItems],
+            hasMore: nextHasMore,
+            complete: frame.complete,
+            ...(frame.progressState === undefined ? {} : { progressState: frame.progressState }),
+          }
+          panel.hasMore = nextHasMore
+          panel.searchLoadingMore = false
+          panel.searchError = undefined
+          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
+          publish(panel)
+          if (!isCurrent()) return
+          if (!frame.complete && frame.progressState === 'indexing') {
+            scheduleIndexingRetry(panel, expectedGeneration)
+          } else {
+            clearSearchRetry(panel)
+          }
+        }
+        const requestOptions: SessionContentSearchRequestOptions = before.length > 0
+          ? { expanded: true, seen: before.map(item => item.sessionId), continuation: true }
+          : { continuation: true }
+        await iterate(requestOptions, applyMatches, applyDone)
+      } catch (error) {
+        if (!isCurrent()) return
+        clearSearchRetry(panel)
+        if (!cancellation(panel)) {
+          options.diag.warn('session browser content search refresh', { error: safeErrorMessage(error) })
+        }
+      }
+    }, {
       diag: options.diag,
       sessionId: options.sessionId,
       isCancellation: () => cancellation(panel)
         || queryController.signal.aborted
         || panel.queryGeneration !== expectedGeneration
         || panel.searchRun !== run,
-      onResult: (page) => {
-        if (!isActive(panel) || panel.queryGeneration !== expectedGeneration || panel.searchRun !== run) return
-        panel.searchPage = page
-        if (page === undefined) {
-          panel.searchState = 'unavailable'
-          acceptSearchResults(panel, localResults(panel))
-          panel.hasMore = false
-          panel.searchError = undefined
-        } else {
-          panel.searchState = 'ready'
-          acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page, panel.archiveFilter))
-          panel.hasMore = page.hasMore
-          panel.searchError = undefined
-        }
-        publish(panel)
-      },
       onError: (error) => {
-        if (!isActive(panel) || panel.queryGeneration !== expectedGeneration || panel.searchRun !== run) return
-        panel.searchState = 'error'
-        acceptSearchResults(panel, localResults(panel))
-        panel.searchPage = undefined
-        panel.hasMore = false
-        panel.searchError = safeErrorMessage(error)
-        publish(panel)
+        if (!isCurrent()) return
+        if (mode.kind === 'initial') {
+          clearSearchRetry(panel)
+          panel.searchPage = undefined
+          panel.searchLoadingMore = false
+          panel.searchState = 'error'
+          panel.hasMore = false
+          panel.searchError = safeErrorMessage(error)
+          acceptSearchResults(panel, localResults(panel))
+          publish(panel)
+          return
+        }
+        if (mode.kind === 'load-more') {
+          panel.searchPage = loadMoreBasePage
+          panel.searchLoadingMore = false
+          panel.searchState = 'ready'
+          panel.hasMore = true
+          panel.searchError = safeErrorMessage(error)
+          acceptSearchResults(
+            panel,
+            loadMoreBasePage === undefined
+              ? localResults(panel)
+              : mergeSearchPage(panel.rows, query, loadMoreBasePage, panel.archiveFilter),
+          )
+          publish(panel)
+        }
       },
     })
+  }
+
+  const startSearch = (panel: ActiveRead, expectedGeneration: number): void => {
+    if (!isActive(panel) || panel.query === '' || panel.queryGeneration !== expectedGeneration) return
+    const queryController = panel.queryController
+    if (queryController === undefined) return
+    panel.queryTimer = undefined
+    executeSearch(panel, expectedGeneration, { kind: 'initial' })
+  }
+
+  const loadMoreSearch = (panel: ActiveRead): void => {
+    if (!isActive(panel)
+      || panel.query === ''
+      || panel.searchState !== 'ready'
+      || !panel.hasMore
+      || panel.searchLoadingMore
+      || panel.searchPage === undefined
+      || panel.listState !== 'ready'
+      || panel.queryController === undefined) return
+    executeSearch(panel, panel.queryGeneration, { kind: 'load-more', before: panel.searchPage.items })
+  }
+
+  const scheduleIndexingRetry = (panel: ActiveRead, expectedGeneration: number): void => {
+    if (!isActive(panel) || panel.query === '' || panel.queryGeneration !== expectedGeneration) return
+    if (panel.searchRetryTimer !== undefined) return
+    if (panel.searchRetryAttempt >= MAX_INDEXING_RETRIES) return
+    if (panel.searchState !== 'ready' || panel.searchPage === undefined) return
+    const baseMs = options.searchRetryMs ?? DEFAULT_SEARCH_RETRY_MS
+    const maxMs = options.searchRetryMaxMs ?? DEFAULT_SEARCH_RETRY_MAX_MS
+    const delay = panel.searchRetryAttempt === 0
+      ? Math.min(baseMs, maxMs)
+      : Math.min(panel.searchRetryDelayMs * 2, maxMs)
+    panel.searchRetryAttempt += 1
+    panel.searchRetryDelayMs = delay
+    panel.searchRetryTimer = setTimeout(() => {
+      panel.searchRetryTimer = undefined
+      if (!isActive(panel) || panel.query === '' || panel.queryGeneration !== expectedGeneration) return
+      if (panel.searchState !== 'ready' || panel.searchPage === undefined) return
+      executeSearch(panel, expectedGeneration, { kind: 'indexing-refresh', before: panel.searchBaseItems })
+    }, delay)
   }
 
   const scheduleSearch = (panel: ActiveRead): void => {
@@ -1194,6 +1524,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.queryTimer = undefined
     panel.queryController?.abort()
     panel.queryGeneration++
+    clearSearchPaginationAndRetry(panel)
     panel.queryController = query === '' ? undefined : new AbortController()
     panel.query = query
     panel.searchState = query === '' || panel.listState === 'unavailable' || panel.listState === 'error'
@@ -1641,11 +1972,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (snapshot.availability === 'loading') return
     if (snapshot.availability === 'unavailable') {
       if (panel.listRevision === 0) {
+        resetQueryRequest(panel)
         panel.listState = 'unavailable'
         panel.rows = []
         panel.searchState = 'idle'
         acceptSearchResults(panel, [])
         panel.searchPage = undefined
+        panel.hasMore = false
         panel.searchError = undefined
         clearInspector(panel, false)
         publish(panel)
@@ -1667,8 +2000,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     panel.listState = 'error'
     panel.listError = message
     panel.rows = []
+    resetQueryRequest(panel)
     panel.searchState = 'idle'
     acceptSearchResults(panel, [])
+    panel.searchPage = undefined
+    panel.hasMore = false
+    panel.searchError = undefined
     clearInspector(panel, false)
     publish(panel)
     panel.settle({ kind: 'refused', text: message })
@@ -1693,11 +2030,13 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       onResult: (listed) => {
         if (!isActive(panel)) return
         if (listed === undefined) {
+          resetQueryRequest(panel)
           panel.listState = 'unavailable'
           panel.rows = []
           panel.searchState = 'idle'
           acceptSearchResults(panel, [])
           panel.searchPage = undefined
+          panel.hasMore = false
           panel.searchError = undefined
           clearInspector(panel, false)
           publish(panel)
@@ -1794,6 +2133,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         searchState: 'idle',
         searchResults: [],
         searchPage: undefined,
+        searchLoadingMore: false,
+        searchRetryTimer: undefined,
+        searchRetryAttempt: 0,
+        searchRetryDelayMs: 0,
+        searchBaseItems: [],
         searchError: undefined,
         hasMore: false,
         resumePending: false,
@@ -1824,6 +2168,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           ...(openOptions.initialDirectoryEntry ? { initialDirectoryEntry: true } : {}),
           ...(openOptions.initialDirectoryPath === undefined ? {} : { initialDirectoryPath: openOptions.initialDirectoryPath }),
           onQueryChange: (query) => changeQuery(panel, query),
+          onLoadMoreSearch: () => loadMoreSearch(panel),
           onUseDirectory: options.onUseDirectory,
           onNewSession: options.onWorkspaceNewSession === undefined
             ? undefined

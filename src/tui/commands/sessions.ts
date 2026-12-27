@@ -259,7 +259,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       // Routine search health (`Metadata only`, loading, hasMore) belongs to
       // the panel's fixed context row; only a REAL failure reaches the app's
       // transient notice, so a normal capability boundary is never an alert.
-      if (snapshot.searchState === 'error') {
+      if (snapshot.searchState === 'error' || snapshot.searchError !== undefined) {
         key = `search-error:${snapshot.searchError ?? ''}`
         text = sessionBrowserErrorNotice('search', snapshot.searchError ?? 'unknown error')
         kind = 'error'
@@ -304,6 +304,11 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
         onQueryChange: (raw) => {
           if (!state.disposed) request.onQueryChange(raw)
         },
+        ...(request.onLoadMoreSearch === undefined ? {} : {
+          onLoadMoreSearch: () => {
+            if (!state.disposed) request.onLoadMoreSearch?.()
+          },
+        }),
         onResume: (sessionId) => {
           if (state.disposed) return
           request.onResumeIntent({

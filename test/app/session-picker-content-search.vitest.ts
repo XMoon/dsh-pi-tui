@@ -536,8 +536,8 @@ test('a malicious snippet with terminal control sequences renders inert', async 
   await waitUntil(() => h.searchCalls.length === 1)
   // The complete OSC sequence is removed by the sanitizer, so the row
   // still surfaces through the surviving 'needle' text — with no control
-  // bytes and no injected payload.
-  await waitUntil(() => h.view().includes('…needle…'))
+  // bytes and no injected payload; unclipped text carries no ellipsis.
+  await waitUntil(() => h.view().split('\n').some(line => line.includes('Content · needle')))
   const view = h.view()
   assert.ok(!h.rawWrites.join('').includes('\x1b]0;PWNED'), 'the raw terminal sink cannot receive the injected OSC')
   assert.ok(!h.rawWrites.join('').includes('\u009b2J'), 'the raw sink cannot receive the injected C1 CSI')
