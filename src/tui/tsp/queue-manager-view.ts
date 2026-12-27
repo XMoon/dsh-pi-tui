@@ -27,6 +27,7 @@ export type QueueManagerIntent =
   | { readonly kind: 'activate'; readonly id: string }
   | { readonly kind: 'edit' }
   | { readonly kind: 'steer' }
+  | { readonly kind: 'resume' }
   | { readonly kind: 'delete' }
   | { readonly kind: 'save' }
   | { readonly kind: 'confirm' }
@@ -42,7 +43,7 @@ export interface QueueLayerDeps {
   /** Bind one direct intent to THIS frame. */
   readonly bind: (intent: QueueManagerIntent) => () => void
   /** Build one revision-bound picker action id. */
-  readonly actionId: (base: 'edit' | 'steer' | 'delete' | 'close') => string
+  readonly actionId: (base: 'edit' | 'steer' | 'resume' | 'delete' | 'close') => string
   /** The controlled editor state for the Edit page (absent outside it). */
   readonly editor: { readonly text: string; readonly cursor: number } | undefined
 }
@@ -93,6 +94,12 @@ function browseLayer(view: QueueManagerView, deps: QueueLayerDeps): Node {
       keys: [QUEUE_CHORDS.steer.label],
       ...(steerDisabled === undefined ? {} : { disabled: steerDisabled }),
     },
+    ...(view.canResume ? [{
+      id: deps.actionId('resume'),
+      label: 'Resume',
+      keys: [QUEUE_CHORDS.resume.label],
+      ...(pendingReason === undefined ? {} : { disabled: pendingReason }),
+    }] : []),
     {
       id: deps.actionId('delete'),
       label: 'Delete',

@@ -135,7 +135,9 @@ export class DockQueue implements Component {
       const scope = hasLocalRows ? 'accepted' : 'all'
       const steerHint = this.model.running
         ? `${this.model.steerKey === '' ? 'the steer key' : this.model.steerKey.toLowerCase()} to steer ${scope}`
-        : 'waiting for the next prompt — send a message to continue'
+        : this.model.viewer
+          ? 'waiting for the next prompt — send a message to continue'
+          : 'waiting for the next prompt — open Queue to resume or send a message'
       const hint = this.model.viewer
         ? steerHint
         : `${steerHint} · ${this.model.recallKey === '' ? 'the recall key' : this.model.recallKey.toLowerCase()} to recall ${scope}`

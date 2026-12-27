@@ -112,6 +112,7 @@ export interface RemoteWriteSessionFace {
     requestId?: string,
   ): Promise<RemoteResultLike<{ readonly accepted: true }>>
   updateQueue(itemId: string, action: QueueAction): Promise<RemoteResultLike<{ readonly accepted: true }>>
+  resumeQueue(): Promise<RemoteResultLike<{ readonly accepted: true }>>
   cancel(): Promise<RemoteResultLike<{ readonly accepted: true }>>
   rename(title: string): Promise<RemoteResultLike<{ readonly title: string; readonly seq: number }>>
 }
@@ -393,6 +394,19 @@ export class RemoteSessionWriter implements SessionWriter {
     if ('kind' in resolved) return resolved
     try {
       const result = await resolved.binding.session.updateQueue(itemId, action)
+      if (result.ok) return { kind: 'committed', value: undefined }
+      return classifyRemoteWriteFailure(result.error)
+    } finally {
+      resolved.release()
+    }
+  }
+
+  async resumeQueue(sessionId: string): Promise<WriteOutcome> {
+    const resolved = this.resolve<undefined>(sessionId)
+    if (resolved === undefined) return remoteNotDispatched()
+    if ('kind' in resolved) return resolved
+    try {
+      const result = await resolved.binding.session.resumeQueue()
       if (result.ok) return { kind: 'committed', value: undefined }
       return classifyRemoteWriteFailure(result.error)
     } finally {

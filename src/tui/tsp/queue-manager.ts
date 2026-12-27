@@ -193,6 +193,10 @@ export class TspQueueManager {
       this.deps.controller.steer(this.paintedSelectedId ?? null)
       return true
     }
+    if (key.name === 'r' && !key.ctrl && !key.alt && !key.meta && !key.shift) {
+      this.deps.controller.resume()
+      return true
+    }
     // Every other key is consumed: the sheet owns the seat, and a stray
     // letter must never edit the background composer.
     return true
@@ -306,7 +310,15 @@ export class TspQueueManager {
       const base = actionBase(event.act, this.revision)
       if (base === undefined) return false
       this.act({
-        kind: base === 'edit' ? 'edit' : base === 'steer' ? 'steer' : base === 'delete' ? 'delete' : 'close',
+        kind: base === 'edit'
+          ? 'edit'
+          : base === 'steer'
+            ? 'steer'
+            : base === 'resume'
+              ? 'resume'
+              : base === 'delete'
+                ? 'delete'
+                : 'close',
       }, revision)
       return true
     }
@@ -332,6 +344,9 @@ export class TspQueueManager {
         return
       case 'steer':
         controller.steer(this.paintedSelectedId ?? null)
+        return
+      case 'resume':
+        controller.resume()
         return
       case 'delete':
         controller.startDelete(this.paintedSelectedId ?? null)
@@ -401,18 +416,19 @@ function paintedTarget(view: QueueManagerView): string {
     kind,
     view.list,
     running,
+    view.canResume ? 'resumable' : 'not-resumable',
     view.pending ? 'pending' : 'ready',
   ].join('\u0000')
 }
 
 /** The base of a revision-bound action id, or undefined for a stale token. */
-function actionBase(act: string, revision: number): 'edit' | 'steer' | 'delete' | 'close' | undefined {
+function actionBase(act: string, revision: number): 'edit' | 'steer' | 'resume' | 'delete' | 'close' | undefined {
   if (act === 'close') return 'close'
   const at = act.lastIndexOf(ACTION_TOKEN)
   if (at === -1) return undefined
   if (act.slice(at + 1) !== String(revision)) return undefined
   const base = act.slice(0, at)
-  return base === 'edit' || base === 'steer' || base === 'delete' || base === 'close' ? base : undefined
+  return base === 'edit' || base === 'steer' || base === 'resume' || base === 'delete' || base === 'close' ? base : undefined
 }
 
 /** The renderer's raw-key chord comparison (the model/visual precedent). */

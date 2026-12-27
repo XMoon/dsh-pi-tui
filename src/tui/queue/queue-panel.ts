@@ -82,7 +82,7 @@ interface BarSegment {
   readonly short?: string
 }
 
-type ActionId = 'edit' | 'steer' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
+type ActionId = 'edit' | 'steer' | 'resume' | 'delete' | 'save' | 'confirm' | 'cancel' | 'navigate'
 
 /** One action-bar layout result: the painted row plus whole-segment ranges. */
 interface BarLayout {
@@ -131,7 +131,9 @@ function layoutBar(input: readonly BarSegment[], width: number): BarLayout {
 function actionAvailable(view: QueueManagerView, id: ActionId): boolean {
   switch (view.mode) {
     case 'browse':
-      return id === 'edit' || id === 'steer' || id === 'delete' || id === 'cancel'
+      if (id === 'resume') return view.canResume
+      if (id === 'steer') return !view.canResume
+      return id === 'edit' || id === 'delete' || id === 'cancel'
     case 'edit':
       return id === 'save' || id === 'cancel'
     case 'confirm-delete':
@@ -162,6 +164,7 @@ type PanelPress =
       readonly kind: 'action'
       readonly mode: QueueManagerMode
       readonly selectedId: string | undefined
+      readonly canResume: boolean
       readonly actionId: ActionId
       readonly row: number
       readonly start: number
@@ -196,6 +199,7 @@ export class QueuePanel implements Component, Focusable {
    * latches a bar that was painted for the SAME mode/selection. */
   private paintedMode: QueueManagerMode = 'closed'
   private paintedSelectedId: string | undefined
+  private paintedCanResume = false
   /** The row count the fork Editor last painted (its own hit contract). */
   private editorRenderedHeight = 0
   /** Monotonic painted-geometry identity: a terminal/screen, content-width or
@@ -284,6 +288,10 @@ export class QueuePanel implements Component, Focusable {
         }
         if (this.chords.matches('steer', data)) {
           this.controller.steer()
+          return
+        }
+        if (this.chords.matches('resume', data)) {
+          this.controller.resume()
           return
         }
         if (this.chords.matches('cancel', data)) {
@@ -419,11 +427,13 @@ export class QueuePanel implements Component, Focusable {
       if (segment === undefined) return undefined
       const view = this.controller.view()
       if (view.mode === 'closed' || view.mode !== this.paintedMode || view.selectedId !== this.paintedSelectedId) return undefined
+      if (view.canResume !== this.paintedCanResume) return undefined
       if (!actionAvailable(view, segment.id)) return undefined
       this.pressed = {
         kind: 'action',
         mode: view.mode,
         selectedId: view.selectedId,
+        canResume: view.canResume,
         actionId: segment.id,
         row: event.y,
         start: segment.start,
@@ -444,6 +454,7 @@ export class QueuePanel implements Component, Focusable {
     if (event.x < segment.start || event.x >= segment.end) return undefined
     const view = this.controller.view()
     if (view.mode !== pressed.mode || view.selectedId !== pressed.selectedId) return undefined
+    if (view.canResume !== pressed.canResume) return undefined
     if (!actionAvailable(view, segment.id)) return undefined
     this.activate(segment.id)
     return { handled: true }
@@ -469,6 +480,7 @@ export class QueuePanel implements Component, Focusable {
     const view = this.controller.view()
     this.paintedMode = view.mode
     this.paintedSelectedId = view.selectedId
+    this.paintedCanResume = view.canResume
     const lines: string[] = []
     const record = (line: string, hit: PanelHit): void => {
       lines.push(line)
@@ -617,12 +629,14 @@ export class QueuePanel implements Component, Focusable {
     const editText = view.selected !== undefined && view.selected.textOnly
       ? `Edit [${QUEUE_CHORDS.edit.label}]`
       : undefined
-    const steerText = `Steer [${QUEUE_CHORDS.steer.label}]`
+    const flowAction = view.canResume
+      ? { id: 'resume' as const, text: `Resume [${QUEUE_CHORDS.resume.label}]` }
+      : { id: 'steer' as const, text: `Steer [${QUEUE_CHORDS.steer.label}]` }
     const deleteText = `Delete [${QUEUE_CHORDS.remove.label}]`
     if (editText !== undefined) {
       actions.push({ id: 'edit', text: editText, priority: 20 })
     }
-    actions.push({ id: 'steer', text: steerText, priority: 15 })
+    actions.push({ id: flowAction.id, text: flowAction.text, priority: 15 })
     // The actual 44-column terminal floor leaves 40 content cells after the
     // Frame border/padding. The four clickable actions plus the Esc floor
     // exceed that by three cells; only then compact Delete to its whole verb
@@ -630,7 +644,7 @@ export class QueuePanel implements Component, Focusable {
     // Wider grants keep the full labels; narrower grants continue through
     // layoutBar's existing whole-segment degradation.
     const fullActionWidth = visibleWidth(
-      [editText, steerText, deleteText, QUEUE_CHORDS.cancel.label].filter((text): text is string => text !== undefined)
+      [editText, flowAction.text, deleteText, QUEUE_CHORDS.cancel.label].filter((text): text is string => text !== undefined)
         .join(BAR_SEPARATOR),
     )
     actions.push({
@@ -665,6 +679,9 @@ export class QueuePanel implements Component, Focusable {
         return
       case 'steer':
         this.controller.steer()
+        return
+      case 'resume':
+        this.controller.resume()
         return
       case 'delete':
         this.controller.startDelete()

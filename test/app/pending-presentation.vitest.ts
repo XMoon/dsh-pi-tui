@@ -280,13 +280,34 @@ test('queue pane suppresses steer-all affordance while the active subject is idl
   await vt.waitForRender()
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('❯ wait for the next turn'), `idle queue row missing:\n${view}`)
-  assert.ok(view.includes('waiting for the next prompt — send a message to continue'), `idle parked queue explanation missing:\n${view}`)
+  assert.ok(view.includes('waiting for the next prompt — open Queue to resume or send a message'),
+    `idle parked queue explanation missing:\n${view}`)
+  assert.ok(!view.includes('send a message to continue'), `the resumable idle hint replaces the old wording:\n${view}`)
   assert.ok(!view.includes('ctrl+s to steer all'), `idle queue must not advertise a no-op steer:\n${view}`)
 
   app.setQueueItems([{ id: 'idle-q', text: 'wait for the next turn', mode: 'followup' }], true)
   await vt.waitForRender()
   view = vt.getViewport().join('\n')
   assert.ok(view.includes('ctrl+s to steer all'), `running queue must restore the steer affordance:\n${view}`)
+})
+
+test('an idle viewer queue keeps the historical next-prompt hint without advertising Queue resume', async () => {
+  const { vt, app } = startApp()
+  app.setViewerMode({
+    parentSessionId: 'parent',
+    childSessionId: 'child',
+    label: 'child',
+    mode: 'continuable',
+    activity: 'running',
+    access: 'interactive-direct-child',
+  })
+  app.setQueueItems([{ id: 'child-q', text: 'child parked item', mode: 'followup' }], false)
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('child parked item'))
+  assert.ok(view.includes('waiting for the next prompt — send a message to continue'),
+    `a viewer cannot open Queue and keeps the plain parked hint:\n${view}`)
+  assert.ok(!view.includes('open Queue to resume'), `no Queue resume affordance in a viewer:\n${view}`)
 })
 
 test('queue pane reflows from raw items across a narrow-to-wide resize', async () => {

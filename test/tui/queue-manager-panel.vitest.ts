@@ -30,6 +30,8 @@ interface Harness {
   readonly controller: QueueManagerController
   readonly panel: QueuePanel
   readonly writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }>
+  readonly resumes: string[]
+  readonly setRunning: (next: boolean) => void
   readonly drain: () => Promise<void>
   readonly holdNextWrite: () => { readonly started: Promise<void>; readonly release: () => void }
 }
@@ -42,9 +44,11 @@ function harness(
   items: readonly PendingInputItem[],
   outcome: WriteOutcome = { kind: 'committed', value: undefined },
   openInitial?: string,
-  running = true,
+  initialRunning = true,
 ): Harness {
   const writes: Array<{ readonly id: string; readonly kind: 'edit' | 'remove' | 'steer'; readonly content?: readonly unknown[] }> = []
+  const resumes: string[] = []
+  let running = initialRunning
   const tasks: Promise<void>[] = []
   let writeGate: {
     readonly promise: Promise<void>
@@ -59,6 +63,15 @@ function harness(
       writes.push(action.kind === 'edit'
         ? { id, kind: 'edit', content: action.content }
         : { id, kind: action.kind })
+      if (writeGate !== undefined) {
+        const gate = writeGate
+        gate.markStarted()
+        await gate.promise
+      }
+      return outcome
+    },
+    resumeQueue: async (sessionId) => {
+      resumes.push(sessionId)
       if (writeGate !== undefined) {
         const gate = writeGate
         gate.markStarted()
@@ -99,6 +112,8 @@ function harness(
     controller,
     panel,
     writes,
+    resumes,
+    setRunning: (next) => { running = next },
     drain: async () => { while (tasks.length > 0) await tasks.shift() },
     holdNextWrite: () => {
       let release!: () => void
@@ -881,4 +896,138 @@ test('Host control sequences are removed from list/detail/confirm display, and t
   editorHarnessed.panel.handleInput('\x13')
   await editorHarnessed.drain()
   assert.equal((editorHarnessed.writes[0] as { content?: Array<{ text: string }> }).content?.[0]?.text, evilText)
+})
+
+// ── Stopped queue recovery (`Resume [R]`) ───────────────────────────────────
+
+test('an idle stopped queue paints Resume [R] in the 40-cell bar, keeps every action clickable, and degrades it at 38 cells', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  const width = 40
+  const lines = h.panel.render(width)
+  assert.ok(lines.every(line => visibleWidth(line) <= width))
+  const bar = plain(lines[lines.length - 1]!)
+  for (const label of ['Edit [Enter]', 'Resume [R]', 'Delete', 'Esc']) {
+    assert.ok(bar.includes(label), `the 40-content-cell bar keeps ${label}:\n${lines.join('\n')}`)
+  }
+  assert.equal(bar.includes('Steer'), false, 'Resume replaces Steer while the idle queue is resumable')
+  assert.equal(bar.includes('Delete [D]'), false, 'Delete uses its budgeted short form')
+  assert.equal(bar.includes('navigate'), false, 'navigation yields before the action verbs')
+  assert.equal(bar.includes('…'), false, 'the bar is composed from whole labels, never truncated text')
+  assert.ok(bar.indexOf('Edit [Enter]') < bar.indexOf('Resume [R]'))
+  assert.ok(bar.indexOf('Resume [R]') < bar.indexOf('Delete'))
+  assert.ok(bar.indexOf('Delete') < bar.indexOf('Esc'))
+
+  const edit = barCells(h.panel, width, 'Edit [Enter]')
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'press'))
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'release'))
+  h.panel.handleMouse(mouse(edit.barIndex, edit.x, width, 'click'))
+  assert.equal(h.controller.view().mode, 'edit')
+  h.panel.handleInput('\x1b')
+  assert.equal(h.controller.view().mode, 'browse')
+
+  const del = barCells(h.panel, width, 'Delete')
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'press'))
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'release'))
+  h.panel.handleMouse(mouse(del.barIndex, del.x, width, 'click'))
+  assert.equal(h.controller.view().mode, 'confirm-delete')
+  h.panel.handleInput('\x1b')
+  assert.equal(h.controller.view().mode, 'browse')
+
+  const resume = barCells(h.panel, width, 'Resume [R]')
+  h.panel.handleMouse(mouse(resume.barIndex, resume.x, width, 'press'))
+  h.panel.handleMouse(mouse(resume.barIndex, resume.x, width, 'release'))
+  h.panel.handleMouse(mouse(resume.barIndex, resume.x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.resumes, ['session-a'])
+  assert.equal(h.controller.view().notice?.text, 'Queue resume requested')
+
+  const narrower = plain(h.panel.render(38).at(-1)!)
+  assert.ok(narrower.includes('Edit [Enter]'), 'a smaller grant keeps whole Edit')
+  assert.ok(narrower.includes('Delete'), 'a smaller grant keeps whole Delete')
+  assert.ok(!narrower.includes('Resume'), 'a smaller grant drops the whole low-priority Resume segment')
+  assert.ok(!narrower.includes('Steer'), 'the idle bar never falls back to Steer')
+  assert.ok(narrower.includes('Esc'), 'the safe exit survives every narrower grant')
+})
+
+test('an idle attachment row keeps Resume [R], Delete [D] and Esc in the 40-cell bar', () => {
+  const h = harness([item('occ-file', [
+    { type: 'text', text: 'analyze' },
+    { type: 'file', attachment: { attachmentId: 'a1', name: 'report.pdf', bytes: 128 } },
+  ])], undefined, undefined, false)
+  const lines = h.panel.render(40)
+  const bar = plain(lines[lines.length - 1]!)
+  assert.ok(bar.includes('Resume [R]'), `a narrow file row keeps Resume whole:\n${lines.join('\n')}`)
+  assert.ok(bar.includes('Delete [D]'), `a narrow file row keeps Delete [D]:\n${lines.join('\n')}`)
+  assert.ok(bar.includes('Esc'))
+  assert.equal(bar.includes('Edit'), false)
+  assert.equal(bar.includes('Steer'), false)
+  assert.equal(bar.includes('navigate'), false)
+})
+
+test('keyboard R and the Resume bar click share one resume intent while Edit and Confirm keep R inert', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  h.panel.render(84)
+  h.panel.handleInput('r')
+  await h.drain()
+  assert.deepEqual(h.resumes, ['session-a'])
+  assert.equal(h.controller.view().notice?.text, 'Queue resume requested')
+
+  const bar = barCells(h.panel, 84, 'Resume [R]')
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, 84, 'press'))
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, 84, 'release'))
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, 84, 'click'))
+  await h.drain()
+  assert.deepEqual(h.resumes, ['session-a', 'session-a'], 'the pointer uses the same controller resume intent')
+
+  const edit = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  edit.panel.handleInput('\r')
+  edit.panel.handleInput('r')
+  await edit.drain()
+  assert.equal(edit.controller.view().draft, 'hellor', 'Edit keeps typing r into the draft')
+  assert.deepEqual(edit.resumes, [])
+
+  const confirm = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  confirm.panel.handleInput('d')
+  assert.equal(confirm.controller.view().mode, 'confirm-delete')
+  confirm.panel.handleInput('r')
+  await confirm.drain()
+  assert.equal(confirm.controller.view().mode, 'confirm-delete')
+  assert.deepEqual(confirm.resumes, [])
+})
+
+test('a painted Resume press is retired when the Session starts running before the click', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  const width = 84
+  const bar = barCells(h.panel, width, 'Resume [R]')
+
+  // State changed before the press: the painted Resume bar is no longer admissible.
+  h.setRunning(true)
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, width, 'press'))
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, width, 'release'))
+  h.panel.handleMouse(mouse(bar.barIndex, bar.x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.resumes, [], 'a stale painted Resume press cannot wake a running Session')
+
+  h.setRunning(false)
+  const fresh = barCells(h.panel, width, 'Resume [R]')
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'press'))
+  h.setRunning(true)
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'release'))
+  h.panel.handleMouse(mouse(fresh.barIndex, fresh.x, width, 'click'))
+  await h.drain()
+  assert.deepEqual(h.resumes, [], 'a running flip between press and click retires the Resume press')
+  const repainted = plain(h.panel.render(width).at(-1)!)
+  assert.ok(repainted.includes('Steer [S]'), 'the repainted running bar returns to Steer [S]')
+  assert.equal(repainted.includes('Resume'), false)
+})
+
+test('an idle Session keeps the S refusal and paints the Resume affordance', async () => {
+  const h = harness([item('occ-1', [{ type: 'text', text: 'hello' }])], undefined, undefined, false)
+  const bar = plain(h.panel.render(84).at(-1)!)
+  assert.ok(bar.includes('Resume [R]'))
+  h.panel.handleInput('s')
+  await h.drain()
+  assert.deepEqual(h.writes, [])
+  assert.deepEqual(h.resumes, [])
+  assert.equal(h.controller.view().notice?.text, 'Steering requires a running session')
 })

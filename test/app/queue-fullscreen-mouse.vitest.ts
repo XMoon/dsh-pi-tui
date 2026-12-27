@@ -40,6 +40,7 @@ type ObservedWrite =
   | { readonly kind: 'edit'; readonly id: string; readonly content: readonly unknown[] }
   | { readonly kind: 'remove'; readonly id: string }
   | { readonly kind: 'steer'; readonly id: string }
+  | { readonly kind: 'resume'; readonly sessionId: string }
 
 interface QueueHarness {
   readonly vt: VirtualTerminal
@@ -101,6 +102,10 @@ async function startQueueHarness(options: {
     updateQueue: async (_sessionId, id, action) => {
       if (action.kind === 'edit') writes.push({ kind: 'edit', id, content: action.content })
       else writes.push({ kind: action.kind, id })
+      return { kind: 'committed', value: undefined }
+    },
+    resumeQueue: async (sessionId) => {
+      writes.push({ kind: 'resume', sessionId })
       return { kind: 'committed', value: undefined }
     },
     cancel: async () => ({ kind: 'committed', value: undefined }),
@@ -559,4 +564,41 @@ test('the painted fullscreen Dock row opens the manager at its exact occurrence'
   await h.vt.waitForRender()
   assert.equal(h.controller.view().mode, 'browse')
   assert.equal(h.controller.view().selectedId, 'occ-b')
+})
+
+test('an idle stopped queue resumes through the real SGR Resume click and raw R at 100x30 and 44x20', async () => {
+  for (const [columns, rows] of [[100, 30], [44, 20]] as const) {
+    const h = await startQueueHarness({
+      columns,
+      rows,
+      items: [
+        item('occ-a', 'first queued message'),
+        item('occ-b', 'second queued message'),
+      ],
+    })
+    h.running.value = false
+    await h.open()
+    const painted = h.rows().join('\n')
+    assert.ok(painted.includes('Resume [R]'), `the idle bar paints Resume [R] at ${columns}x${rows}:\n${painted}`)
+    assert.equal(painted.includes('Steer [S]'), false, `the idle bar replaces Steer at ${columns}x${rows}`)
+
+    const target = h.cell('Resume [R]')
+    press(h.vt, { row: target.row, x: target.x + 2 })
+    release(h.vt, { row: target.row, x: target.x + 2 })
+    await h.drain()
+    await h.vt.waitForRender()
+    assert.deepEqual(h.writes, [{ kind: 'resume', sessionId: 'session-a' }],
+      `a real SGR click on Resume [R] resumes once at ${columns}x${rows}`)
+    assert.equal(h.controller.view().notice?.text, 'Queue resume requested')
+
+    h.vt.sendInput('r')
+    await h.drain()
+    await h.vt.waitForRender()
+    assert.deepEqual(h.writes, [
+      { kind: 'resume', sessionId: 'session-a' },
+      { kind: 'resume', sessionId: 'session-a' },
+    ], `the raw R key resumes through the same intent at ${columns}x${rows}`)
+    assert.equal(h.submissions(), 0, 'queue resume never submits or clears the hidden Composer')
+    h.app.dispose()
+  }
 })

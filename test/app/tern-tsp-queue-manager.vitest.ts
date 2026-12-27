@@ -120,6 +120,7 @@ interface Mounted {
   readonly renderer: TspRenderer
   readonly controller: QueueManagerController
   readonly writes: WriteRecord[]
+  readonly resumes: string[]
   /** Admit the next queued `runOwned` task (the owner's write). */
   readonly tasks: () => number
   readonly drain: () => Promise<void>
@@ -181,6 +182,7 @@ async function mounted(
   })
 
   const writes: WriteRecord[] = []
+  const resumes: string[] = []
   const tasks: Promise<void>[] = []
   let writeGate: {
     readonly promise: Promise<void>
@@ -195,6 +197,15 @@ async function mounted(
       writes.push(action.kind === 'edit'
         ? { sessionId, id: itemId, kind: 'edit', content: action.content }
         : { sessionId, id: itemId, kind: action.kind })
+      if (writeGate !== undefined) {
+        const gate = writeGate
+        gate.markStarted()
+        await gate.promise
+      }
+      return { kind: 'committed', value: undefined }
+    },
+    resumeQueue: async (sessionId) => {
+      resumes.push(sessionId)
       if (writeGate !== undefined) {
         const gate = writeGate
         gate.markStarted()
@@ -235,7 +246,7 @@ async function mounted(
       mode: 'followup' as const,
     })),
     tail: [],
-    running: true,
+    running: running(),
   })
   await waitUntil(items.length > 0 ? 'the Dock Queue header' : 'the mounted TSP Dock', () => items.length > 0
     ? wireNodes(pane).some(node => node.id === 'dock.queue-header')
@@ -245,6 +256,7 @@ async function mounted(
     renderer,
     controller,
     writes,
+    resumes,
     tasks: () => tasks.length,
     drain: async () => {
       for (let task = tasks.shift(); task !== undefined; task = tasks.shift()) await task
@@ -1086,4 +1098,137 @@ test('native Queue: a ctrl++ effective open chord matches the + base key', () =>
   })
   assert.equal(presenter.matchesOpenKey({ name: '+', ctrl: true, alt: false, shift: false, meta: false }), true)
   assert.equal(presenter.matchesOpenKey({ name: 'i', ctrl: false, alt: true, shift: false, meta: false }), false)
+})
+
+// ── Stopped queue recovery (`Resume [R]`) ───────────────────────────────────
+
+test('native Queue: an idle stopped queue offers Resume [R] without enabling Steer and resumes by action or raw R', async (t) => {
+  const m = await mounted(t, [TEXT_ONE, TEXT_TWO], ['alt+i'], () => false)
+  m.controller.open()
+  await waitUntil('the idle Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  assert.deepEqual(actionBases(m.pane), ['edit', 'steer', 'resume', 'delete', 'close'],
+    'Resume is inserted between Steer and Delete only while the stopped queue is resumable')
+  const resume = sheetAction(m.pane, 'resume')
+  assert.match(String(resume?.id), /^resume#\d+$/, 'the Resume action carries the frame revision')
+  assert.equal(resume?.label, 'Resume')
+  assert.deepEqual(resume?.keys, ['R'])
+  assert.equal(resume?.disabled, undefined)
+  assert.equal(sheetAction(m.pane, 'steer')?.disabled, 'Steering requires a running session',
+    'the idle Steer entry keeps its disabled reason')
+
+  sendAction(m.pane, String(resume!.id), undefined, sheetPicker(m.pane)!.id)
+  await waitUntil('the Resume action admitted', () => m.tasks() === 1)
+  await m.drain()
+  await waitUntil('the Resume admission rendered', () => sheetProps(m.pane).message === 'Queue resume requested')
+  assert.deepEqual(m.resumes, ['session-a'])
+  assert.equal(m.controller.view().notice?.kind, 'info')
+
+  const framesBeforeKey = m.pane.frames().length
+  m.pane.key('r')
+  await waitUntil('the raw R Resume admitted', () => m.tasks() === 1)
+  await m.drain()
+  await waitUntil('the raw R Resume rendered', () =>
+    m.resumes.length === 2 && m.pane.frames().length > framesBeforeKey
+    && sheetProps(m.pane).message === 'Queue resume requested')
+  assert.deepEqual(m.resumes, ['session-a', 'session-a'])
+  assert.deepEqual(m.writes, [])
+})
+
+test('native Queue: a pending resume disables the resume action and refuses a duplicate while in flight', async (t) => {
+  const m = await mounted(t, [TEXT_ONE], ['alt+i'], () => false)
+  m.controller.open()
+  await waitUntil('the idle Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  const write = m.holdNextWrite()
+  m.pane.key('r')
+  await write.started
+  await waitUntil('pending Resume frame', () =>
+    m.controller.view().pending && m.tasks() === 1
+    && sheetAction(m.pane, 'resume')?.disabled === 'A queue write is in progress')
+  const pendingResume = sheetAction(m.pane, 'resume')
+  assert.ok(pendingResume !== undefined)
+  assert.match(String(pendingResume.id), /^resume#\d+$/)
+  assert.equal(pendingResume.disabled, 'A queue write is in progress')
+  assert.equal(pendingResume.label, 'Resume')
+
+  sendAction(m.pane, String(pendingResume.id), undefined, sheetPicker(m.pane)!.id)
+  await waitUntil('the pending native refusal rendered', () =>
+    sheetProps(m.pane).message === 'A queue write is in progress')
+  assert.equal(m.tasks(), 1)
+  assert.deepEqual(m.resumes, ['session-a'])
+
+  const framesBeforeKey = m.pane.frames().length
+  m.pane.key('r')
+  await waitUntil('the pending raw R refusal rendered', () =>
+    m.pane.frames().length > framesBeforeKey && sheetProps(m.pane).message === 'A queue write is in progress')
+  assert.equal(m.tasks(), 1, 'a pending raw R creates no second writer task')
+  assert.deepEqual(m.resumes, ['session-a'], 'a pending raw R dispatches no second wake')
+
+  write.release()
+  await m.drain()
+  await waitUntil('the pending resume settled', () => !m.controller.view().pending)
+})
+
+test('native Queue: raw R types into the Edit draft instead of resuming', async (t) => {
+  const m = await mounted(t, [TEXT_ONE], ['alt+i'], () => false)
+  m.controller.open()
+  await waitUntil('the idle Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  clickAction(m.pane, 'edit')
+  await waitUntil('the Edit page', () => sheetNode(m.pane, 'editor') !== undefined)
+  m.pane.key('r')
+  await waitUntil('R typed into the draft', () => m.controller.view().draft === 'first queuedr')
+  assert.deepEqual(m.resumes, [], 'typing R in Edit never wakes the queue')
+  assert.equal(m.tasks(), 0)
+  assert.deepEqual(m.writes, [])
+})
+
+test('native Queue: a selection-suppressed count drop re-tokenizes the frame and refuses the old Resume action', async (t) => {
+  const items: PendingInputItem[] = [TEXT_ONE]
+  const m = await mounted(t, items, ['alt+i'], () => false)
+  m.controller.open({ initialItemId: 'gone' })
+  await waitUntil('the selection-suppressed Browse sheet', () =>
+    sheetPicker(m.pane) !== undefined && sheetProps(m.pane).selected === '')
+  assert.equal(m.controller.view().selectedId, undefined)
+  assert.equal(m.controller.view().canResume, true)
+  const oldResume = sheetAction(m.pane, 'resume')
+  const oldEdit = sheetAction(m.pane, 'edit')
+  assert.ok(oldResume !== undefined && oldEdit !== undefined)
+  const oldToken = String(oldResume.id)
+
+  items.splice(0, items.length)
+  const framesBefore = m.pane.frames().length
+  m.renderer.display.setPendingInputPresentation({ queued: [], tail: [], running: false })
+  await waitUntil('the empty idle frame repainted with a fresh token', () =>
+    m.pane.frames().length > framesBefore
+    && sheetAction(m.pane, 'resume') === undefined
+    && sheetAction(m.pane, 'edit')?.id !== oldEdit.id)
+  assert.equal(m.controller.view().canResume, false)
+  assert.match(String(sheetAction(m.pane, 'edit')?.id), /^edit#\d+$/)
+
+  sendAction(m.pane, oldToken, undefined, sheetPicker(m.pane)!.id)
+  await waitUntil('the stale Resume action refused without a wake', () => m.controller.view().mode === 'browse')
+  assert.deepEqual(m.resumes, [], 'the old resume#N token cannot act after canResume flipped false')
+  assert.equal(m.tasks(), 0)
+  assert.deepEqual(m.writes, [])
+})
+
+test('native Queue: a running queue has no Resume action and raw R states it is already running', async (t) => {
+  const m = await mounted(t, [TEXT_ONE], ['alt+i'], () => true)
+  m.controller.open()
+  await waitUntil('the running Browse sheet', () => sheetPicker(m.pane) !== undefined)
+  assert.deepEqual(actionBases(m.pane), ['edit', 'steer', 'delete', 'close'])
+  assert.equal(sheetAction(m.pane, 'resume'), undefined)
+  const framesBefore = m.pane.frames().length
+  m.pane.key('r')
+  await waitUntil('the already-running refusal rendered', () =>
+    m.pane.frames().length > framesBefore && sheetProps(m.pane).message === 'Session is already running')
+  assert.deepEqual(m.resumes, [])
+  assert.equal(m.tasks(), 0)
+})
+
+test('native Queue: the TSP Dock idle hint names Queue when the manager presentation is mounted', async (t) => {
+  const m = await mounted(t, [TEXT_ONE], ['alt+i'], () => false)
+  await waitUntil('the parked queue hint', () =>
+    wireNodes(m.pane).some(node => node.id === 'dock.queue-parked-hint'))
+  const hint = wireNodes(m.pane).find(node => node.id === 'dock.queue-parked-hint')
+  assert.equal(hint?.p.text, 'waiting for the next prompt — open Queue to resume or send a message')
 })
