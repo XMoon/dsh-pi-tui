@@ -1,6 +1,6 @@
 /**
  * Headless tests for the startup compatibility notice: on a DeepSeek Harness
- * older than the published npm floor (dsh-v0.3.0-rc.2) the TUI prints
+ * older than the published npm floor (dsh-v0.4.0-rc.1) the TUI prints
  * npm-aware upgrade guidance when it can prove the version, but does not make
  * concurrent Loader ordering a hard startup contract. The recommended published
  * upgrade target (and its native install scripts) follows the shared compat
@@ -102,11 +102,16 @@ test('harnessCompatEntryFor selects the range whose inclusive min the version re
   assert.equal(harnessCompatEntryFor('0.1.1-rc.1')?.min, '0.1.1-rc.1')
   assert.equal(harnessCompatEntryFor('0.1.2-alpha.1')?.min, '0.1.2-alpha.1')
   assert.equal(harnessCompatEntryFor('0.1.3-alpha.1')?.min, '0.1.3-alpha.1')
-  assert.equal(harnessCompatEntryFor('0.3.0-rc.2'), undefined, 'the current supported line has no incompatible entry')
+  assert.equal(harnessCompatEntryFor('0.3.0-rc.2')?.fallbackTui, '0.7.1',
+    'the previous rc.2 row keeps its published 0.7.1 pairing below the current floor')
   assert.equal(harnessCompatEntryFor('0.2.2-rc.2')?.fallbackTui, undefined,
     'the rc.2 row is below the current floor and no longer claims a published TUI pairing')
   assert.equal(harnessCompatEntryFor('0.2.2-rc.1')?.fallbackTui, '0.5.6', 'the previous rc.1 pairing is below the current floor')
-  assert.equal(harnessCompatEntryFor('0.3.0'), undefined)
+  assert.equal(harnessCompatEntryFor('0.3.0')?.fallbackTui, '0.7.1')
+  assert.equal(harnessCompatEntryFor('0.4.0-alpha.3')?.fallbackTui, undefined,
+    'the unsupported alpha gap claims no released TUI pairing')
+  assert.equal(harnessCompatEntryFor('0.4.0-rc.1'), undefined, 'the current supported line has no incompatible entry')
+  assert.equal(harnessCompatEntryFor('0.4.0'), undefined)
   // The previous 0.2.1-rc.* family is now BELOW the floor and notices its
   // published 0.5.5 pairing; 0.2.1-rc.1 (a matrix row without a TUI) and the
   // 0.2.0-rc.2 family keep their historical entries.
@@ -161,9 +166,9 @@ test('an older harness gets actionable npm upgrade guidance without a hard Loade
   }
 })
 
-test('the published 0.3.0-rc.2 harness version starts normally and provides the service', (t) => {
+test('the published 0.4.0-rc.1 harness version starts normally and provides the service', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const launcher = fakeLauncher(life, '0.3.0-rc.2')
+  const launcher = fakeLauncher(life, '0.4.0-rc.1')
   const stderr = captureStderr()
   try {
     const ctx = mountStartup(t, ['--session', 's1'])
@@ -219,7 +224,7 @@ test('the intermediate 0.2.1-rc.1 release is REFUSED at runtime with no TUI pair
 })
 
 test('the published floor and the rest of its supported release family start normally', (t) => {
-  for (const version of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0']) {
+  for (const version of ['0.4.0-rc.1', '0.4.0']) {
     const life = testLifecycle({ after: t.onTestFinished })
     const launcher = fakeLauncher(life, version)
     try {
@@ -342,7 +347,7 @@ test('--help never arms the missing-surface handshake', (t) => {
   assert.deepEqual(exitCodes, [0], 'only commander\'s own help exit is requested')
 })
 
-test('harnessCompatEntryFor follows the official DSH tag matrix below the published 0.3.0-rc.2 floor', () => {
+test('harnessCompatEntryFor follows the official DSH tag matrix below the published 0.4.0-rc.1 floor', () => {
   // These entries correspond to the published dsh-v* tags, not invented versions.
   const matrix: readonly [string, string | undefined][] = [
     ['0.1.0-rc.7', undefined],
@@ -402,12 +407,18 @@ test('harnessCompatEntryFor follows the official DSH tag matrix below the publis
   const previousRc1 = harnessCompatEntryFor('0.1.7-rc.1')
   assert.equal(previousRc1?.upgradeDsh, FLOOR_ENTRY?.upgradeDsh, 'the previous rc.1 line upgrades to the current target')
   assert.equal(previousRc1?.fallbackTui, '0.4.8', 'rc.1 remains paired with the released 0.4.8 line')
-  assert.equal(harnessCompatEntryFor('0.3.0-rc.2'), undefined, 'the published npm floor is supported')
+  assert.equal(harnessCompatEntryFor('0.3.0-rc.2')?.fallbackTui, '0.7.1', 'the previous row keeps its published pairing')
   assert.equal(harnessCompatEntryFor('0.2.2-rc.2')?.fallbackTui, undefined,
     'the rc.2 row is below the published floor and claims no TUI')
   assert.equal(harnessCompatEntryFor('0.2.2-rc.1')?.fallbackTui, '0.5.6', 'the previous rc.1 line keeps its published pairing')
-  assert.equal(harnessCompatEntryFor('0.3.0'), undefined, 'the stable line above the floor is supported')
-  for (const version of ['0.2.3-0', '0.2.3-alpha.1', '0.2.3-alpha.4', '0.2.3', '0.3.0-rc.1', '0.3.1-0', '1.0.0']) {
+  assert.equal(harnessCompatEntryFor('0.3.0')?.fallbackTui, '0.7.1')
+  assert.equal(harnessCompatEntryFor('0.4.0-rc.1'), undefined, 'the published npm floor is supported')
+  assert.equal(harnessCompatEntryFor('0.4.0'), undefined, 'the stable line above the floor is supported')
+  const unsupportedAlpha = harnessCompatEntryFor('0.4.0-alpha.3')
+  assert.equal(unsupportedAlpha?.min, '0.3.1-0', 'the interim alpha gap starts at the previous exclusive upper bound')
+  assert.equal(unsupportedAlpha?.max, '0.4.0-rc.1', 'the interim alpha gap ends at the current floor')
+  assert.equal(unsupportedAlpha?.fallbackTui, undefined, 'the interim alpha gap claims no TUI pairing')
+  for (const version of ['0.2.3-0', '0.2.3-alpha.1', '0.2.3-alpha.4', '0.2.3', '0.3.0-rc.1', '0.3.1-0', '0.4.0-alpha.1', '1.0.0']) {
     const entry = harnessCompatEntryFor(version)
     assert.ok(entry !== undefined, version)
     assert.equal(entry.fallbackTui, undefined)

@@ -645,6 +645,8 @@ test('the enable and disable orders are the frozen production orders', () => {
 const MANDATORY_CLIENT_ROWS: ReadonlyArray<{ readonly id: string; readonly name: string }> = [
   { id: 'ui-context-menu', name: '@deepseek-ai/dsh-client-ui-context-menu' },
   { id: 'ui-file-drag', name: '@deepseek-ai/dsh-client-ui-file-drag' },
+  { id: 'input-trigger', name: '@deepseek-ai/dsh-client-input-trigger' },
+  { id: 'client-commands', name: '@deepseek-ai/dsh-client-commands' },
 ]
 
 test('the mandatory Client dependency rows mount, release and never stay PENDING', async t => {

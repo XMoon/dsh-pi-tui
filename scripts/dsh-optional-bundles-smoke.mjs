@@ -77,14 +77,13 @@ const SHIPPED_OPTIONAL = [
   '@deepseek-ai/dsh-experimental-session-search',
   '@deepseek-ai/dsh-experimental-session-titles-bundle',
   '@deepseek-ai/dsh-experimental-badge-skill-bundle',
-  '@deepseek-ai/dsh-experimental-ralph-bundle',
   '@deepseek-ai/dsh-experimental-plugin-market-bundle',
 ]
 const ON_DEMAND = [
   '@deepseek-ai/dsh-subagent-codex',
   '@deepseek-ai/dsh-subagent-claude-code',
 ]
-/** The legacy capability scope accepted by `--bundle` (twelve shipped Optional
+/** The legacy capability scope accepted by `--bundle` (ten shipped Optional
  *  bundles plus the two external on-demand subagents). */
 const LEGACY_BUNDLES = [...SHIPPED_OPTIONAL, ...ON_DEMAND]
 
@@ -113,7 +112,6 @@ const BUNDLE_ROW_MARKERS = {
   '@deepseek-ai/dsh-experimental-session-search': '@deepseek-ai/dsh-tool-session-query',
   '@deepseek-ai/dsh-experimental-session-titles-bundle': '@deepseek-ai/dsh-session-title-all-prompts-llm',
   '@deepseek-ai/dsh-experimental-badge-skill-bundle': '@deepseek-ai/dsh-skill-badge',
-  '@deepseek-ai/dsh-experimental-ralph-bundle': '@deepseek-ai/dsh-tool-ralph',
   '@deepseek-ai/dsh-experimental-plugin-market-bundle': '@deepseek-ai/dsh-plugin-market',
   '@deepseek-ai/dsh-subagent-codex': '@deepseek-ai/dsh-subagent-codex',
   '@deepseek-ai/dsh-subagent-claude-code': '@deepseek-ai/dsh-subagent-claude-code',
@@ -153,7 +151,7 @@ function parseArgs(argv) {
       // The gate scope is the LEGACY fourteen capability identities, never the
       // complete official catalog: a newly shipped Optional bundle joins the
       // provisioning roster without silently entering this external workflow.
-      if (value === undefined || !LEGACY_BUNDLES.includes(value)) fail('USAGE', `--bundle must be one of the legacy fourteen capability identities: ${value}`)
+      if (value === undefined || !LEGACY_BUNDLES.includes(value)) fail('USAGE', `--bundle must be one of the legacy twelve capability identities: ${value}`)
       options.bundle = value
     } else if (arg === '--evidence') {
       const value = argv[++index]

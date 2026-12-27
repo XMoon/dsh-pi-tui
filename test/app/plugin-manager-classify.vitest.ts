@@ -536,7 +536,6 @@ const B02 = '@deepseek-ai/dsh-experimental-voice-input-bundle'
 const B04 = '@deepseek-ai/dsh-experimental-inspector-profile'
 const B06 = '@deepseek-ai/dsh-experimental-cot-translation-bundle'
 const B07 = '@deepseek-ai/dsh-experimental-terminal-bundle'
-const B11 = '@deepseek-ai/dsh-experimental-ralph-bundle'
 const B12 = '@deepseek-ai/dsh-experimental-plugin-market-bundle'
 const B13 = '@deepseek-ai/dsh-subagent-claude-code'
 const B14 = '@deepseek-ai/dsh-subagent-codex'
@@ -606,9 +605,9 @@ function fact(card: PluginCardView, label: string) {
   return undefined
 }
 
-test('all 13 rc.2 Experimental identities carry exact TUI surface facts and risk tones, never the stale generic copy', () => {
+test('all 12 legacy Experimental identities carry exact TUI surface facts and risk tones, never the stale generic copy', () => {
   const model = experimentalModel()
-  assert.equal(cardsOf(model, 'experimental').length, 13)
+  assert.equal(cardsOf(model, 'experimental').length, 12)
   for (const name of EXPERIMENTAL_BUNDLE_IDS) {
     const card = cardByName(model, name)!
     const detail = buildPluginDetailView(card)
@@ -631,7 +630,7 @@ test('all 13 rc.2 Experimental identities carry exact TUI surface facts and risk
     // Availability stays the separate Host fact (these fixtures are missing).
     assert.equal(card.availability, 'missing')
   }
-  for (const name of [B02, B04, B06, B11, B13, B14]) {
+  for (const name of [B02, B04, B06, B13, B14]) {
     assert.equal(fact(cardByName(model, name)!, 'Risk')?.tone, 'warning', `${name} carries a real risk`)
   }
   assert.equal(fact(cardByName(model, B07)!, 'Limit')?.tone, 'dim', `${B07} is a neutral limitation`)
@@ -702,7 +701,7 @@ test('state their WEB_ONLY boundaries and expose no phantom terminal page action
   }
 })
 
-test('keeps its WEB_ONLY/not-qualified host limit, B13/B14 state their verified provider boundaries, and B11 states foreground/no-guaranteed-Job', () => {
+test('keeps its WEB_ONLY/not-qualified host limit and B13/B14 state their verified provider boundaries', () => {
   const model = experimentalModel()
   const b04 = fact(cardByName(model, B04)!, 'Risk')
   assert.ok(b04 !== undefined, 'B04 states its WEB_ONLY host limitation')
@@ -717,8 +716,6 @@ test('keeps its WEB_ONLY/not-qualified host limit, B13/B14 state their verified 
   assert.match(b14!.value, /no Continue\/Resume/u)
   assert.doesNotMatch(b13!.value, /EXTERNAL_UNVERIFIED/u)
   assert.doesNotMatch(b14!.value, /EXTERNAL_UNVERIFIED/u)
-  assert.match(fact(cardByName(model, B11)!, 'TUI surface')!.value, /foreground tool/u)
-  assert.match(fact(cardByName(model, B11)!, 'Risk')!.value, /No dedicated Ralph UI or guaranteed Job/u)
 })
 
 // ── S5-PR1: platform refusal, update capability and default-listing facts ──

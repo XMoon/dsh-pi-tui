@@ -27,12 +27,12 @@
     "not by itself qualify every such prerelease."
   ],
   "current": {
-    "since": "0.7.1",
-    "dshBefore": "0.3.1-0",
-    "requires": "DeepSeek Harness >=0.3.0-rc.2 <0.3.1-0",
-    "upgradeDsh": "0.3.0-rc.5",
-    "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5",
-    "guidance": "The 0.7.1 release requires DeepSeek Harness >=0.3.0-rc.2 <0.3.1-0 and targets 0.3.0-rc.5. Finish in-flight turns and background jobs before upgrading. See README.en.md for the published DSH/TUI pairing table, and docs/user/dsh-compatibility.md for compatibility/recovery rules."
+    "since": "0.8.0",
+    "dshBefore": "0.4.1-0",
+    "requires": "DeepSeek Harness >=0.4.0-rc.1 <0.4.1-0",
+    "upgradeDsh": "0.4.0-rc.1",
+    "upgradeCommand": "npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.1",
+    "guidance": "The 0.8.0 release requires DeepSeek Harness >=0.4.0-rc.1 <0.4.1-0 and targets 0.4.0-rc.1. Finish in-flight turns and background jobs before upgrading. See README.en.md for the published DSH/TUI pairing table, and docs/user/dsh-compatibility.md for compatibility/recovery rules."
   },
   "floor": {
     "below": "0.1.0-rc.8",
@@ -201,6 +201,21 @@
         "0.3.0-rc.3",
         "0.3.0-rc.4",
         "0.3.0-rc.5"
+      ]
+    },
+    {
+      "dshFrom": "0.3.1-0",
+      "versions": [
+        "0.4.0-alpha.1",
+        "0.4.0-alpha.2",
+        "0.4.0-alpha.3"
+      ]
+    },
+    {
+      "dshFrom": "0.4.0-rc.1",
+      "tui": "0.8.0",
+      "versions": [
+        "0.4.0-rc.1"
       ]
     }
   ]

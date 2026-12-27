@@ -536,10 +536,9 @@ test('risk confirmation keeps the frozen warning readable with Cancel default at
 
 // ── D3-0: bounded capability copy stays readable on the real page ──────────
 
-const RALPH = '@deepseek-ai/dsh-experimental-ralph-bundle'
 const INSPECTOR = '@deepseek-ai/dsh-experimental-inspector-profile'
 
-test('the B11 surface/risk copy is fully readable (scrolled) at 80×24, 72×24 and 44×20', async () => {
+test('the Inspector surface/risk copy is fully readable (scrolled) at 80×24, 72×24 and 44×20', async () => {
   for (const [columns, rows] of [[80, 24], [72, 24], [44, 20]] as const) {
     const harness = await open({
       columns,
@@ -548,7 +547,7 @@ test('the B11 surface/risk copy is fully readable (scrolled) at 80×24, 72×24 a
         bundle({ name: SELF_BUNDLE, source: 'file:/tmp/tui' }),
         bundle({ name: '@deepseek-ai/dsh-base', availability: 'installation', source: undefined }),
         bundle({
-          name: RALPH,
+          name: INSPECTOR,
           official: true,
           availability: 'installation',
           installed: false,
@@ -560,7 +559,7 @@ test('the B11 surface/risk copy is fully readable (scrolled) at 80×24, 72×24 a
       ],
       plugins: [],
     })
-    harness.vt.sendInput('\x1b[F') // End: the Ralph card is the last row
+    harness.vt.sendInput('\x1b[F') // End: the Inspector card is the last row
     await harness.waitForFrame()
     harness.vt.sendInput('\r')
     await harness.waitForFrame()
@@ -576,9 +575,9 @@ test('the B11 surface/risk copy is fully readable (scrolled) at 80×24, 72×24 a
       }
       pages.push(detailColumn(harness))
       if (riskInk === undefined) {
-        const row = lines.findIndex(line => plain([line]).includes('May run multiple rounds'))
+        const row = lines.findIndex(line => plain([line]).includes('Requires Web transport'))
         if (row >= 0) {
-          const col = plain([lines[row]!]).indexOf('May run multiple rounds')
+          const col = plain([lines[row]!]).indexOf('Requires Web transport')
           riskInk = harness.vt.getCellFgRgb(row, col)
         }
       }
@@ -586,11 +585,10 @@ test('the B11 surface/risk copy is fully readable (scrolled) at 80×24, 72×24 a
       await harness.waitForFrame()
     }
     const read = pages.join(' ').replace(/\s+/gu, ' ')
-    assert.match(read, /TUI surface ralph is a Host foreground tool; its workflow events and result use existing/u,
+    assert.match(read, /TUI surface Browser\/Node Inspector has no PiTui inspection page\./u,
       `${columns}x${rows} exposes the surface fact via the existing Detail scroll`)
-    assert.match(read, /result use existing Tool\/Activity views\./u)
-    assert.match(read, /Risk May run multiple rounds and incur model cost\./u)
-    assert.match(read, /No dedicated Ralph UI or guaranteed Job\./u)
+    assert.match(read, /Risk Requires Web transport; captureFetch may expose unredacted debugging data\./u)
+    assert.match(read, /Host activation is not qualified here\./u)
     // The Risk fact keeps the semantic warning ink (not a text/dim token).
     assert.equal(riskInk, hexToRgb(darkColors.warning),
       `${columns}x${rows} paints the hazard in warning ink`)

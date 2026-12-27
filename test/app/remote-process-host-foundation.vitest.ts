@@ -947,13 +947,30 @@ const OFFICIAL_CLIENT_UI_PACKAGES = [
   // roster below.
   '@deepseek-ai/dsh-client-ui-file-actions',
   '@deepseek-ai/dsh-message-quotes',
+  // Every shipped consumer of the two new mandatory Client dependencies.
+  '@deepseek-ai/dsh-client-ui-commands',
+  '@deepseek-ai/dsh-client-ui-input-trigger',
+  '@deepseek-ai/dsh-client-ui-plugin-manager',
+  '@deepseek-ai/dsh-client-ui-reference',
+  '@deepseek-ai/dsh-client-ui-skill',
+  '@deepseek-ai/dsh-client-ui-message-feedback',
+  '@deepseek-ai/dsh-client-ui-model-selection',
+  '@deepseek-ai/dsh-client-ui-permission-presets',
 ] as const
 
 /** The mandatory Client packages whose only owner is one Web-only roster row. */
 const MANDATORY_CLIENT_DEPENDENCY_PACKAGES = [
   '@deepseek-ai/dsh-client-ui-context-menu',
   '@deepseek-ai/dsh-client-ui-file-drag',
+  '@deepseek-ai/dsh-client-input-trigger',
+  '@deepseek-ai/dsh-client-commands',
 ] as const
+
+/** Only the two newly prescribed owner rows carry an intentional roster-order contract. */
+const ORDERED_CLIENT_DEPENDENCY_PACKAGES: readonly string[] = [
+  '@deepseek-ai/dsh-client-input-trigger',
+  '@deepseek-ai/dsh-client-commands',
+]
 
 /** The installed official Web-bundle manifest, the anchor of the Client family. */
 function officialWebAppManifest(): { readonly version: string } {
@@ -1013,6 +1030,13 @@ function assertMandatoryClientInjectClosure(
       const owner = owners[0] as OverlayRow
       assert.equal(owner.disabled, true,
         `the "${owner.id}" row serving "${dependency}" must start disabled so only the toggle mounts it`)
+      if (ORDERED_CLIENT_DEPENDENCY_PACKAGES.includes(dependency)) {
+        const ownerIndex = web.indexOf(owner)
+        const consumerIndex = web.findIndex(row => row.name === consumer)
+        assert.ok(consumerIndex >= 0, `the Web roster must own the "${consumer}" consumer row`)
+        assert.ok(ownerIndex < consumerIndex,
+          `the "${dependency}" owner must precede its "${consumer}" consumer in the roster`)
+      }
     }
   }
 }
@@ -1052,6 +1076,17 @@ test('the Web roster satisfies the official Client inject closure of the pinned 
       () => assertMandatoryClientInjectClosure(web.filter(row => row.name !== dependency), manifests),
       /exactly ONE Web row must load it/u,
       `dropping "${dependency}" from the Web roster must fail the inject-closure assertion`,
+    )
+  }
+  for (const dependency of ORDERED_CLIENT_DEPENDENCY_PACKAGES) {
+    const owner = web.find(row => row.name === dependency)!
+    const moved = web.filter(row => row !== owner)
+    const consumerIndex = moved.findIndex(row => row.name === '@deepseek-ai/dsh-client-ui-conversation')
+    moved.splice(consumerIndex + 1, 0, owner)
+    assert.throws(
+      () => assertMandatoryClientInjectClosure(moved, manifests),
+      /owner must precede its/u,
+      `misordering "${dependency}" after a consumer must fail the inject-closure assertion`,
     )
   }
 })

@@ -108,6 +108,9 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   // Every profile uses the packaged Office skills; a Host-only non-desktop
   // profile selects the user's Python (no workspace-dependencies runtime).
   { id: 'skill-office', name: '@deepseek-ai/dsh-skill-office', config: { pythonEnvironment: 'user' } },
+  // Reusable read-only CodeMirror code viewer Factory (`code.viewer`), consumed
+  // by document previews and other surfaces.
+  { id: 'ui-code-viewer', name: '@deepseek-ai/dsh-client-ui-code-viewer' },
   { id: 'ui-sidebar-documentpreview', name: '@deepseek-ai/dsh-client-ui-sidebar-documentpreview' },
   { id: 'ui-sidebar-terminal', name: '@deepseek-ai/dsh-client-ui-sidebar-terminal' },
   { id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files' },
@@ -122,6 +125,9 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'ui-settings-models', name: '@deepseek-ai/dsh-client-ui-settings-models' },
   // Live Loader snapshot Remote for the existing Web plugin-management surface.
   { id: 'plugin-inventory', name: '@deepseek-ai/dsh-host-plugin-inventory' },
+  // Input triggers: the '/' | '@' pipeline and the Browser command/reference sources.
+  { id: 'input-trigger', name: '@deepseek-ai/dsh-client-input-trigger' },
+  { id: 'client-commands', name: '@deepseek-ai/dsh-client-commands' },
   { id: 'ui-plugin-manager', name: '@deepseek-ai/dsh-client-ui-plugin-manager' },
   { id: 'ui-conversation', name: '@deepseek-ai/dsh-client-ui-conversation' },
   { id: 'ui-approval', name: '@deepseek-ai/dsh-client-ui-approval' },
@@ -141,7 +147,6 @@ export const PI_TUI_WEB_ACCESS_ROWS: ReadonlyArray<{
   { id: 'client-ui-action-cards', name: '@deepseek-ai/dsh-client-ui-action-cards' },
   { id: 'client-ui-plugin-recommendations', name: '@deepseek-ai/dsh-client-ui-plugin-recommendations' },
   { id: 'ui-workspace', name: '@deepseek-ai/dsh-client-ui-workspace' },
-  { id: 'ui-workflow-run', name: '@deepseek-ai/dsh-client-ui-workflow-run' },
   { id: 'ui-input-trigger', name: '@deepseek-ai/dsh-client-ui-input-trigger' },
   { id: 'ui-commands', name: '@deepseek-ai/dsh-client-ui-commands' },
   { id: 'ui-skill', name: '@deepseek-ai/dsh-client-ui-skill' },

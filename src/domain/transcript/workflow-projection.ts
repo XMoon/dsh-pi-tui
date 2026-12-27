@@ -16,15 +16,15 @@
  * @module @xmoon76/dsh-pi-tui/domain/transcript/workflow-projection
  */
 
-import type { ToolWorkflowAgentStartData, ToolWorkflowRunStartData } from '@deepseek-ai/dsh-tool-workflow/types'
+import type { WorkflowAgentStartData, WorkflowRunStartData } from './types.ts'
 
 /** The official branded workflow run identity (agent-start/run-end
- * `runId`), derived from the direct dependency's event payload. */
-export type WorkflowRunId = ToolWorkflowRunStartData['runId']
+ * `runId`), derived from the official Session event payload. */
+export type WorkflowRunId = WorkflowRunStartData['runId']
 
 /** The official branded child-session identity (agent-start `childId`),
- * derived from the direct dependency's event payload. */
-export type WorkflowChildSessionId = ToolWorkflowAgentStartData['childId']
+ * derived from the official Session event payload. */
+export type WorkflowChildSessionId = WorkflowAgentStartData['childId']
 
 /** The run status vocabulary of one Workflow run or member (plan §2.2).
  * `running` means "no terminal fact observed" — an open durable record,
