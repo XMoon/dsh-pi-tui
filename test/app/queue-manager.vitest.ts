@@ -15,6 +15,8 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { QueueManagerController, type QueueManagerPresentation } from '../../src/app/queue/manager.ts'
 import { queueTextOf } from '../../src/app/surface/pending-presentation.ts'
+import { SessionArchivedAdmissionError, SESSION_ARCHIVED_NOTICE } from '../../src/app/session/archive-admission.ts'
+import { TransitionInProgressError } from '../../src/app/session/operation-barrier.ts'
 import type { PendingInputItem, PendingInputReader, PendingInputSnapshot } from '../../src/runtime/pending-input-reader-port.ts'
 import type { SessionWriter, WriteOutcome } from '../../src/runtime/session-writer-port.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -27,6 +29,7 @@ interface HarnessOptions {
   readonly sessionId?: string | undefined
   readonly viewing?: boolean
   readonly running?: boolean
+  readonly supportsResume?: boolean
 }
 
 interface WriteRecord {
@@ -47,11 +50,13 @@ function harness(options: HarnessOptions = {}) {
   let viewing = options.viewing === true
   let running = options.running ?? true
   const writes: WriteRecord[] = []
+  const resumes: string[] = []
   const notices: string[] = []
   let refreshes = 0
   const presents: number[] = []
   const tasks: Promise<void>[] = []
   let outcome: WriteOutcome = { kind: 'committed', value: undefined }
+  let writerError: unknown
   let writeGate: {
     readonly promise: Promise<void>
     readonly started: Promise<void>
@@ -84,6 +89,17 @@ function harness(options: HarnessOptions = {}) {
       }
       return outcome
     },
+    ...(options.supportsResume === false ? {} : {
+      resumeQueue: async (id: string) => {
+        resumes.push(id)
+        if (writeGate !== undefined) {
+          const gate = writeGate
+          gate.markStarted()
+          await gate.promise
+        }
+        return outcome
+      },
+    }),
     cancel: async () => ({ kind: 'committed', value: undefined }),
     rename: async () => ({ kind: 'committed', value: { title: 't' } }),
     refreshTitle: async () => ({ kind: 'unsupported', reason: 'none' }),
@@ -98,6 +114,7 @@ function harness(options: HarnessOptions = {}) {
     isScopeCurrent: () => true,
     isViewing: () => viewing,
     withWriter: async (_scope, task) => {
+      if (writerError !== undefined) throw writerError
       // The writer admission can be held BEFORE the task runs, which is the
       // only way to prove the post-barrier viewer re-check.
       const gate = writerAdmissionGate
@@ -124,6 +141,7 @@ function harness(options: HarnessOptions = {}) {
   return {
     controller,
     writes,
+    resumes,
     notices,
     presents,
     drain,
@@ -132,6 +150,7 @@ function harness(options: HarnessOptions = {}) {
     setRunning(next: boolean) { running = next },
     switchSession(next: string | undefined) { sessionId = next },
     setOutcome(next: WriteOutcome) { outcome = next },
+    setWriterError(next: unknown) { writerError = next },
     setViewing(next: boolean) { viewing = next },
     diag: DIAG,
     refreshes: () => refreshes,
@@ -744,4 +763,282 @@ test('an edit target that disappears keeps the local draft and refuses save with
   assert.equal(h.controller.view().draft, 'my unsaved edit')
   assert.match(h.controller.view().notice?.text ?? '', /no longer queued/u)
   assert.equal(h.controller.view().selectedId, 'occ-a')
+})
+
+// ── Stopped queue recovery (`resumeQueue`) ──────────────────────────────────
+
+test('canResume is true only for an authoritative idle queue with at least one queued row', () => {
+  const idle = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  idle.controller.open()
+  assert.equal(idle.controller.view().canResume, true)
+
+  const running = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: true })
+  running.controller.open()
+  assert.equal(running.controller.view().canResume, false)
+
+  const steeringOnly = harness({
+    items: [item('occ-a', [{ type: 'text', text: 'hello' }], 'steering')],
+    running: false,
+  })
+  steeringOnly.controller.open()
+  assert.equal(steeringOnly.controller.view().canResume, false)
+
+  const empty = harness({ items: [], running: false })
+  empty.controller.open()
+  assert.equal(empty.controller.view().canResume, false)
+
+  const unavailable = harness({ unavailable: true, running: false })
+  unavailable.controller.open()
+  assert.equal(unavailable.controller.view().canResume, false)
+
+  const sessionless = harness({ sessionId: undefined, items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  sessionless.controller.open()
+  assert.equal(sessionless.controller.view().canResume, false)
+})
+
+test('resume wakes an idle stopped queue once without requiring a selected row and reports admission only', async () => {
+  const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  h.controller.open({ initialItemId: 'gone' })
+  assert.equal(h.controller.view().selectedId, undefined, 'the lost preselection stays unselected')
+  assert.equal(h.controller.view().canResume, true)
+  h.controller.resume()
+  assert.equal(h.controller.view().pending, true)
+  await h.drain()
+  assert.deepEqual(h.resumes, ['session-a'], 'the whole stopped queue resumes with one writer call')
+  assert.equal(h.controller.view().pending, false)
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.equal(h.controller.view().selectedId, undefined, 'resume never invents a row selection')
+  assert.deepEqual(h.controller.view().notice, { text: 'Queue resume requested', kind: 'info' },
+    'the notice states Host admission, never terminal completion')
+  assert.equal(h.refreshes(), 1)
+  assert.deepEqual(h.writes, [])
+})
+
+test('resume refuses running, empty, unavailable and sessionless projections synchronously', async () => {
+  const cases = [
+    {
+      label: 'running',
+      harness: harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: true }),
+      notice: 'Session is already running',
+      kind: 'info',
+    },
+    {
+      label: 'empty',
+      harness: harness({ items: [], running: false }),
+      notice: 'No queued messages to resume',
+      kind: 'info',
+    },
+    {
+      label: 'unavailable',
+      harness: harness({ unavailable: true, running: false }),
+      notice: 'Queue unavailable',
+      kind: 'error',
+    },
+    {
+      label: 'sessionless',
+      harness: harness({ sessionId: undefined, items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false }),
+      notice: 'No active session',
+      kind: 'info',
+    },
+  ] as const
+  for (const entry of cases) {
+    entry.harness.controller.open()
+    assert.equal(entry.harness.controller.view().canResume, false, entry.label)
+    entry.harness.controller.resume()
+    await entry.harness.drain()
+    assert.deepEqual(entry.harness.resumes, [], `${entry.label}: no writer call`)
+    assert.equal(entry.harness.controller.view().pending, false)
+    assert.equal(entry.harness.controller.view().mode, 'browse')
+    assert.deepEqual(entry.harness.controller.view().notice, { text: entry.notice, kind: entry.kind })
+  }
+})
+
+test('a pending queue resume refuses concurrent resume, steer and delete with one writer call', async () => {
+  const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  h.controller.open()
+  const write = h.holdWrites()
+  h.controller.resume()
+  const running = h.drain()
+  await write.started
+  assert.equal(h.controller.view().pending, true)
+  h.controller.resume()
+  h.controller.steer()
+  h.controller.startDelete()
+  assert.equal(h.controller.view().notice?.text, 'A queue write is in progress')
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.deepEqual(h.resumes, ['session-a'])
+  write.release()
+  await running
+  assert.equal(h.controller.view().pending, false)
+  assert.equal(h.controller.view().notice?.text, 'Queue resume requested')
+  assert.deepEqual(h.resumes, ['session-a'])
+  assert.deepEqual(h.writes, [])
+})
+
+test('post-barrier running, empty, unavailable, viewer and session-switch states refuse resume before dispatch', async () => {
+  {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    h.controller.open()
+    const gate = h.holdWriterAdmission()
+    h.controller.resume()
+    const running = h.drain()
+    await gate.entered
+    h.setRunning(true)
+    gate.release()
+    await running
+    assert.deepEqual(h.resumes, [])
+    assert.equal(h.refreshes(), 0)
+    assert.equal(h.controller.view().pending, false)
+    assert.equal(h.controller.view().mode, 'browse')
+    assert.deepEqual(h.controller.view().notice, { text: 'Session is already running', kind: 'info' })
+  }
+  {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    h.controller.open()
+    const gate = h.holdWriterAdmission()
+    h.controller.resume()
+    const running = h.drain()
+    await gate.entered
+    h.setItems([item('occ-a', [{ type: 'text', text: 'hello' }], 'steering')])
+    gate.release()
+    await running
+    assert.deepEqual(h.resumes, [])
+    assert.equal(h.refreshes(), 1, 'a vanished queued row refreshes the shared projection')
+    assert.equal(h.controller.view().pending, false)
+    assert.equal(h.controller.view().mode, 'browse')
+    assert.deepEqual(h.controller.view().notice, { text: 'No queued messages to resume', kind: 'info' })
+  }
+  {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    h.controller.open()
+    const gate = h.holdWriterAdmission()
+    h.controller.resume()
+    const running = h.drain()
+    await gate.entered
+    h.setUnavailable(true)
+    gate.release()
+    await running
+    assert.deepEqual(h.resumes, [])
+    assert.equal(h.refreshes(), 0)
+    assert.equal(h.controller.view().pending, false)
+    assert.equal(h.controller.view().mode, 'browse')
+    assert.deepEqual(h.controller.view().notice, { text: 'Queue unavailable', kind: 'error' })
+  }
+  {
+    const viewing = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    viewing.controller.open()
+    const gate = viewing.holdWriterAdmission()
+    viewing.controller.resume()
+    const running = viewing.drain()
+    await gate.entered
+    viewing.setViewing(true)
+    gate.release()
+    await running
+    assert.deepEqual(viewing.resumes, [])
+    assert.equal(viewing.controller.view().mode, 'closed')
+    assert.equal(viewing.controller.view().pending, false)
+  }
+  {
+    const switched = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    switched.controller.open()
+    const gate = switched.holdWriterAdmission()
+    switched.controller.resume()
+    const running = switched.drain()
+    await gate.entered
+    switched.switchSession('session-b')
+    gate.release()
+    await running
+    assert.deepEqual(switched.resumes, [])
+    assert.equal(switched.controller.view().mode, 'closed')
+    assert.equal(switched.controller.view().pending, false)
+  }
+})
+
+test('resume reports archive, transition and unexpected admission errors without writing', async () => {
+  const archived = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  archived.setWriterError(new SessionArchivedAdmissionError('session-a', 'archived'))
+  archived.controller.open()
+  archived.controller.resume()
+  await archived.drain()
+  assert.deepEqual(archived.resumes, [])
+  assert.equal(archived.controller.view().pending, false)
+  assert.equal(archived.controller.view().mode, 'browse')
+  assert.deepEqual(archived.controller.view().notice, { text: SESSION_ARCHIVED_NOTICE, kind: 'error' })
+
+  const transition = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  transition.setWriterError(new TransitionInProgressError())
+  transition.controller.open()
+  transition.controller.resume()
+  await transition.drain()
+  assert.deepEqual(transition.resumes, [])
+  assert.equal(transition.controller.view().pending, false)
+  assert.deepEqual(transition.controller.view().notice, {
+    text: 'A session transition is in progress — try again in a moment',
+    kind: 'info',
+  })
+
+  const faulted = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  faulted.setWriterError(new Error('barrier fault'))
+  faulted.controller.open()
+  faulted.controller.resume()
+  await faulted.drain()
+  assert.deepEqual(faulted.resumes, [])
+  assert.equal(faulted.controller.view().pending, false)
+  assert.deepEqual(faulted.controller.view().notice, {
+    text: 'Could not resume the queue: barrier fault',
+    kind: 'error',
+  })
+})
+
+test('a writer without resumeQueue reports unsupported honestly and never retries', async () => {
+  const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false, supportsResume: false })
+  h.controller.open()
+  h.controller.resume()
+  await h.drain()
+  assert.deepEqual(h.resumes, [])
+  assert.equal(h.controller.view().pending, false)
+  assert.equal(h.controller.view().mode, 'browse')
+  assert.deepEqual(h.controller.view().notice, {
+    text: 'Queue resume is not supported: queue resumption is not supported by this session writer',
+    kind: 'error',
+  })
+})
+
+test('non-committed resume settlements surface honestly without refresh or automatic retry', async () => {
+  const cases = [
+    [{ kind: 'rejected', error: { code: 'session/not-found', message: 'gone' } }, 'Could not resume the queue: gone'],
+    [{ kind: 'cancelled' }, 'Queue resume was cancelled'],
+    [{ kind: 'indeterminate', error: { code: 'gateway/internal', message: 'unknown' } },
+      'The queue resume result is unknown — check the queue before retrying'],
+  ] as const
+  for (const [outcome, notice] of cases) {
+    const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+    h.setOutcome(outcome)
+    h.controller.open()
+    h.controller.resume()
+    await h.drain()
+    assert.deepEqual(h.resumes, ['session-a'], 'the stopped queue write is dispatched exactly once')
+    assert.equal(h.controller.view().notice?.text, notice)
+    assert.equal(h.controller.view().notice?.kind, 'error')
+    assert.equal(h.controller.view().pending, false)
+    assert.equal(h.controller.view().mode, 'browse')
+    assert.equal(h.refreshes(), 0, 'a non-committed resume never pretends a refresh proves an outcome')
+  }
+})
+
+test('a resume settling after the panel closed still refreshes without reopening', async () => {
+  const h = harness({ items: [item('occ-a', [{ type: 'text', text: 'hello' }])], running: false })
+  h.controller.open()
+  const write = h.holdWrites()
+  h.controller.resume()
+  const running = h.drain()
+  await write.started
+  h.controller.close()
+  const presentsAfterClose = [...h.presents]
+  write.release()
+  await running
+  assert.equal(h.controller.view().mode, 'closed', 'the closed panel stays closed')
+  assert.deepEqual(h.presents, presentsAfterClose, 'no presentation is re-emitted for the retired panel')
+  assert.equal(h.refreshes(), 1, 'the shared Host projection is still refreshed after a committed retired resume')
+  assert.deepEqual(h.resumes, ['session-a'])
 })

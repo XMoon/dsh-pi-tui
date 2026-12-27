@@ -66,6 +66,11 @@ export interface SessionWriter {
     action: QueueAction,
   ): Promise<WriteOutcome>
 
+  /** Wake an idle Session to consume already-pending inbox work in original
+   * order without inserting a new user message. `committed` means Host wake
+   * admission only, never terminal completion of the resumed work. */
+  resumeQueue?(sessionId: string): Promise<WriteOutcome>
+
   /** Cancel the current user turn while preserving pending inbox work. The
    * Direct Agent reason and keepInbox knobs are intentionally hidden here. */
   cancel(sessionId: string): Promise<WriteOutcome>

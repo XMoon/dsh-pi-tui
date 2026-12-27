@@ -75,6 +75,9 @@ export interface QueueManagerView {
   /** The Host pending snapshot's activity for the current Session, or
    *  undefined while there is no session or the projection is unavailable. */
   readonly running: boolean | undefined
+  /** Whether the stopped queue can be woken through `resumeQueue`: the list
+   *  is authoritative, the Session is idle, and at least one queued row exists. */
+  readonly canResume: boolean
   /** A write is in flight; every mutation intent is refused while true. */
   readonly pending: boolean
   readonly notice: QueueManagerNotice | undefined
@@ -138,12 +141,17 @@ const CLOSED_VIEW: QueueManagerView = {
   selected: undefined,
   draft: undefined,
   running: undefined,
+  canResume: false,
   pending: false,
   notice: undefined,
 }
 
 /** The clear refusal used whenever the Host activity is not proven running. */
 const STEER_NOT_RUNNING_NOTICE = 'Steering requires a running session'
+
+const RESUME_ALREADY_RUNNING_NOTICE = 'Session is already running'
+const RESUME_EMPTY_QUEUE_NOTICE = 'No queued messages to resume'
+const RESUME_ADMITTED_NOTICE = 'Queue resume requested'
 
 /** The single pending-write refusal shown by every surface while a mutation is in flight. */
 export const QUEUE_PENDING_NOTICE = 'A queue write is in progress'
@@ -367,6 +375,7 @@ export class QueueManagerController {
       selected,
       draft: this.mode === 'edit' ? this.draft : undefined,
       running: this.running,
+      canResume: this.listState === 'ready' && this.running === false && rows.length > 0,
       pending: this.pending,
       notice: this.notice,
     }
@@ -669,6 +678,144 @@ export class QueueManagerController {
     })
   }
 
+  /**
+   * Wake one stopped Session to consume its already-pending queued work in
+   * original order without inserting a new user message. `committed` is Host
+   * wake admission only — never terminal completion of the resumed queue.
+   * Resumption applies to the whole stopped queue, so a lost preselection
+   * (`selectedId === undefined`) does not block it. A non-committed outcome is
+   * surfaced honestly and never retried automatically.
+   */
+  resume(): void {
+    if (this.mode !== 'browse') return
+    if (this.refusePending()) return
+    if (this.deps.isViewing()) {
+      this.reset()
+      this.changed()
+      return
+    }
+    const rows = this.readRows()
+    if (this.listState === 'no-session') {
+      this.notice = { text: 'No active session', kind: 'info' }
+      this.changed()
+      return
+    }
+    if (this.listState === 'unavailable') {
+      this.notice = { text: 'Queue unavailable', kind: 'error' }
+      this.changed()
+      return
+    }
+    if (this.running === true) {
+      this.notice = { text: RESUME_ALREADY_RUNNING_NOTICE, kind: 'info' }
+      this.changed()
+      return
+    }
+    if (rows.length === 0) {
+      this.notice = { text: RESUME_EMPTY_QUEUE_NOTICE, kind: 'info' }
+      this.changed()
+      return
+    }
+    const scope = this.deps.captureScope()
+    if (scope === undefined) {
+      this.notice = { text: 'Queue management requires a live session', kind: 'error' }
+      this.changed()
+      return
+    }
+    const capturedSession = this.sessionId
+    if (capturedSession === undefined) {
+      this.notice = { text: 'No active session', kind: 'info' }
+      this.changed()
+      return
+    }
+    const capturedSubject = this.subject
+    const token = ++this.writeToken
+    this.pending = true
+    this.notice = undefined
+    this.changed()
+    const endWrite = this.deps.beginClientWrite()
+    this.deps.runOwned('queue resume', async () => {
+      let outcome: WriteOutcome | undefined
+      let refusal: { readonly notice: string; readonly kind: 'info' | 'error'; readonly refresh: boolean } | undefined
+      try {
+        outcome = await this.deps.withWriter(scope, async () => {
+          if (this.deps.isViewing()
+            || !this.deps.isSubjectCurrent(capturedSubject)
+            || !this.deps.isScopeCurrent(scope)) {
+            throw new SessionScopeSupersededError()
+          }
+          const current = this.deps.reader.snapshot(capturedSession)
+          if (current === undefined) {
+            refusal = { notice: 'Queue unavailable', kind: 'error', refresh: false }
+            return { kind: 'rejected', error: { code: 'session/queue-unavailable', message: 'Queue unavailable' } }
+          }
+          if (current.running === true) {
+            refusal = { notice: RESUME_ALREADY_RUNNING_NOTICE, kind: 'info', refresh: false }
+            return { kind: 'rejected', error: { code: 'session/queue-running', message: RESUME_ALREADY_RUNNING_NOTICE } }
+          }
+          if (!current.items.some(item => item.placement === 'queued')) {
+            refusal = { notice: RESUME_EMPTY_QUEUE_NOTICE, kind: 'info', refresh: true }
+            return { kind: 'rejected', error: { code: 'session/queue-empty', message: RESUME_EMPTY_QUEUE_NOTICE } }
+          }
+          if (this.deps.writer.resumeQueue === undefined) {
+            return { kind: 'unsupported', reason: 'queue resumption is not supported by this session writer' }
+          }
+          return this.deps.writer.resumeQueue(capturedSession)
+        })
+      } catch (error) {
+        if (this.writeToken !== token) return
+        this.pending = false
+        if (error instanceof SessionArchivedAdmissionError) {
+          this.notice = { text: sessionArchivedAdmissionNotice(error), kind: 'error' }
+          this.changed()
+          return
+        }
+        if (error instanceof SessionScopeSupersededError) {
+          this.reset()
+          this.changed()
+          return
+        }
+        if (error instanceof TransitionInProgressError) {
+          this.notice = { text: 'A session transition is in progress — try again in a moment', kind: 'info' }
+          this.changed()
+          return
+        }
+        this.notice = { text: `Could not resume the queue: ${errorMessage(error)}`, kind: 'error' }
+        this.changed()
+        return
+      } finally {
+        endWrite()
+      }
+      if (this.writeToken !== token) {
+        // The panel closed or switched while the request was in flight: the
+        // Host may still have admitted the wake, so the shared projection is
+        // refreshed, but the retired panel is never repainted or reopened.
+        if (outcome?.kind === 'committed') this.deps.refreshPendingInput()
+        return
+      }
+      this.pending = false
+      if (refusal !== undefined) {
+        this.notice = { text: refusal.notice, kind: refusal.kind }
+        if (refusal.refresh) this.deps.refreshPendingInput()
+        this.changed()
+        return
+      }
+      if (outcome === undefined) return
+      if (outcome.kind === 'committed') {
+        if (this.deps.captureSessionId() === capturedSession && this.deps.isSubjectCurrent(capturedSubject)) {
+          this.mode = 'browse'
+          this.notice = { text: RESUME_ADMITTED_NOTICE, kind: 'info' }
+          this.deps.refreshPendingInput()
+        } else {
+          this.reset()
+        }
+        this.changed()
+        return
+      }
+      this.notice = { text: resumeSettlementNotice(outcome), kind: 'error' }
+      this.changed()
+    })
+  }
+
   /** Confirm the delete: ONE official `remove` mutation for the exact id. */
   confirmDelete(): void {
     if (this.mode !== 'confirm-delete') return
@@ -950,6 +1097,22 @@ function settlementNotice(verb: 'update' | 'delete' | 'steer', outcome: WriteOut
       return `The queue ${verb} result is unknown — check the queue before retrying`
     case 'unsupported':
       return `The queue ${verb} is not supported: ${outcome.reason}`
+    case 'committed':
+      return ''
+  }
+}
+
+/** One human notice for a non-committed queue-resume settlement. */
+function resumeSettlementNotice(outcome: WriteOutcome): string {
+  switch (outcome.kind) {
+    case 'rejected':
+      return `Could not resume the queue: ${outcome.error.message}`
+    case 'cancelled':
+      return 'Queue resume was cancelled'
+    case 'indeterminate':
+      return 'The queue resume result is unknown — check the queue before retrying'
+    case 'unsupported':
+      return `Queue resume is not supported: ${outcome.reason}`
     case 'committed':
       return ''
   }

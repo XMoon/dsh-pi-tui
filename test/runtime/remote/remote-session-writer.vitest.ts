@@ -35,6 +35,7 @@ interface SessionCalls {
   /** The real number of arguments each `session.prompt` call receives (the official four: content, mode, signal, requestId). */
   promptArgCounts: number[]
   updateQueueCalls: { itemId: string; action: unknown }[]
+  resumeQueueCalls: number
   cancelCalls: number
   renameCalls: string[]
   abandonCalls: number
@@ -50,10 +51,12 @@ interface WriterHarness {
   setPromptResult(result: { ok: true; value: { accepted: true } } | { ok: false; error: unknown }): void
   setPromptThrows(error: unknown): void
   setQueueResult(result: { ok: true; value: { accepted: true } } | { ok: false; error: unknown }): void
+  setResumeResult(result: { ok: true; value: { accepted: true } } | { ok: false; error: unknown }): void
   setCancelResult(result: { ok: true; value: { accepted: true } } | { ok: false; error: unknown }): void
   setRenameResult(result: { ok: true; value: { title: string; seq: number } } | { ok: false; error: unknown }): void
   setPromptHook(hook: () => void): void
   setQueueHook(hook: () => void): void
+  setResumeHook(hook: () => void): void
   setBeginHook(hook: () => void): void
   setBeginThrows(error: unknown): void
 }
@@ -64,6 +67,7 @@ function writerHarness(): WriterHarness {
     promptCalls: [],
     promptArgCounts: [],
     updateQueueCalls: [],
+    resumeQueueCalls: 0,
     cancelCalls: 0,
     renameCalls: [],
     abandonCalls: 0,
@@ -80,6 +84,11 @@ function writerHarness(): WriterHarness {
     value: { accepted: true },
   }
   let queueHook: (() => void) | undefined
+  let resumeResult: { ok: true; value: { accepted: true } } | { ok: false; error: unknown } = {
+    ok: true,
+    value: { accepted: true },
+  }
+  let resumeHook: (() => void) | undefined
   let cancelResult: { ok: true; value: { accepted: true } } | { ok: false; error: unknown } = {
     ok: true,
     value: { accepted: true },
@@ -116,6 +125,11 @@ function writerHarness(): WriterHarness {
       queueHook?.()
       return queueResult
     },
+    resumeQueue: async () => {
+      calls.resumeQueueCalls += 1
+      resumeHook?.()
+      return resumeResult
+    },
     cancel: async () => {
       calls.cancelCalls += 1
       return cancelResult
@@ -135,10 +149,12 @@ function writerHarness(): WriterHarness {
     setPromptResult: result => { promptResult = result },
     setPromptThrows: error => { promptThrows = error },
     setQueueResult: result => { queueResult = result },
+    setResumeResult: result => { resumeResult = result },
     setCancelResult: result => { cancelResult = result },
     setRenameResult: result => { renameResult = result },
     setPromptHook: hook => { promptHook = hook },
     setQueueHook: hook => { queueHook = hook },
+    setResumeHook: hook => { resumeHook = hook },
     setBeginHook: hook => { beginHook = hook },
     setBeginThrows: error => { beginThrows = error },
   }
@@ -700,6 +716,94 @@ test('a generation replaced while resolving the binding cancels an updateQueue b
   const writer = new RemoteSessionWriter(sessions, captured, okSerializer())
   assert.deepEqual(await writer.updateQueue('session-a', 'item-7', { kind: 'remove' }), { kind: 'cancelled' })
   assert.equal(harness.calls.updateQueueCalls.length, 0)
+})
+
+test('resumeQueue resolves the binding, pins the exact generation, releases it once, and returns committed', async () => {
+  const harness = writerHarness()
+  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer())
+  assert.deepEqual(await writer.resumeQueue('session-a'), { kind: 'committed', value: undefined })
+  assert.equal(harness.calls.resumeQueueCalls, 1)
+  assert.deepEqual(harness.references.retains.map(entry => entry.source), ['tuiOperation'])
+  assert.deepEqual(harness.references.releases, ['session-a'], 'the temporary pin releases exactly once')
+})
+
+test('an unbound Session refuses resumeQueue as session/not-found and never retains a cold Session', async () => {
+  const harness = writerHarness()
+  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer())
+  const outcome = await writer.resumeQueue('missing')
+  assert.equal(outcome.kind, 'rejected')
+  assert.equal(outcome.kind === 'rejected' ? outcome.error.code : undefined, 'session/not-found')
+  assert.equal(harness.calls.resumeQueueCalls, 0)
+  assert.deepEqual(harness.references.retains, [], 'a cold identity must never be retained or materialized')
+})
+
+test('a disconnected or generation-replaced resumeQueue is cancelled before dispatch', async () => {
+  const disconnected = writerHarness()
+  disconnected.generation.set(undefined)
+  const disconnectedWriter = new RemoteSessionWriter(disconnected.source, disconnected.generation.source, okSerializer())
+  assert.deepEqual(await disconnectedWriter.resumeQueue('session-a'), { kind: 'cancelled' })
+  assert.equal(disconnected.calls.resumeQueueCalls, 0)
+
+  const replaced = writerHarness()
+  const captured = replaced.generation.source
+  const sessions: RemoteWriteSessionsSource = {
+    retain: replaced.source.retain,
+    binding: id => {
+      replaced.generation.set({ id: 2 })
+      return replaced.source.binding(id)
+    },
+  }
+  const replacedWriter = new RemoteSessionWriter(sessions, captured, okSerializer())
+  assert.deepEqual(await replacedWriter.resumeQueue('session-a'), { kind: 'cancelled' })
+  assert.equal(replaced.calls.resumeQueueCalls, 0, 'a replaced generation receives no wake dispatch')
+})
+
+test('resumeQueue business refusals keep their code, details and actionable guidance', async () => {
+  const busy = writerHarness()
+  busy.setResumeResult({
+    ok: false,
+    error: new RemoteError('session/agent-busy', 'session "session-a" is owned by subagent routing', { reason: 'use subagent delivery for this child session' }),
+  })
+  const busyWriter = new RemoteSessionWriter(busy.source, busy.generation.source, okSerializer())
+  const busyOutcome = await busyWriter.resumeQueue('session-a')
+  assert.equal(busyOutcome.kind, 'rejected')
+  if (busyOutcome.kind !== 'rejected') throw new Error('unreachable')
+  assert.equal(busyOutcome.error.code, 'session/agent-busy')
+  assert.match(busyOutcome.error.message, /owned by subagent routing/u)
+  assert.equal(busy.calls.resumeQueueCalls, 1, 'the refusal is dispatched once and never replayed')
+
+  const held = writerHarness()
+  held.setResumeResult({
+    ok: false,
+    error: { code: 'session/writer-held', message: 'internal writer diagnostic', details: { sessionId: 'session-a' } },
+  })
+  const heldWriter = new RemoteSessionWriter(held.source, held.generation.source, okSerializer())
+  const heldOutcome = await heldWriter.resumeQueue('session-a')
+  assert.equal(heldOutcome.kind, 'rejected')
+  if (heldOutcome.kind !== 'rejected') throw new Error('unreachable')
+  assert.equal(heldOutcome.error.code, 'session/writer-held')
+  assert.deepEqual(heldOutcome.error.details, { sessionId: 'session-a' })
+  assert.equal(heldOutcome.error.message, SESSION_WRITER_HELD_GUIDANCE)
+  assert.equal(held.calls.resumeQueueCalls, 1, 'writer contention is never retried')
+})
+
+test('gateway/cancelled resumeQueue is cancelled, not rejected', async () => {
+  const harness = writerHarness()
+  harness.setResumeResult({ ok: false, error: new RemoteError('gateway/cancelled', 'cancelled', {}) })
+  const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer())
+  assert.deepEqual(await writer.resumeQueue('session-a'), { kind: 'cancelled' })
+  assert.equal(harness.calls.resumeQueueCalls, 1)
+})
+
+test('gateway/internal and gateway/result-invalid resumeQueue are indeterminate, never rejected', async () => {
+  for (const code of ['gateway/internal', 'gateway/result-invalid']) {
+    const harness = writerHarness()
+    harness.setResumeResult({ ok: false, error: { code, message: 'carrier failure' } })
+    const writer = new RemoteSessionWriter(harness.source, harness.generation.source, okSerializer())
+    const outcome = await writer.resumeQueue('session-a')
+    assert.equal(outcome.kind, 'indeterminate', code)
+    assert.equal(harness.calls.resumeQueueCalls, 1, `${code}: the write is never replayed`)
+  }
 })
 
 test('cancel maps the official verb without Direct knobs crossing the boundary', async () => {

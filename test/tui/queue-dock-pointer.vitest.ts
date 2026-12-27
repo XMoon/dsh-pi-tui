@@ -188,6 +188,21 @@ test('a subagent viewer paints no Manage affordance and every painted row is ine
   assert.deepEqual(opens, [], 'no header or row click opens the manager in a viewer')
 })
 
+test('an idle stopped queue points non-viewers to Queue while a viewer keeps the plain parked hint', () => {
+  const nonViewer = harness(model({ running: false }))
+  const hint = plain(nonViewer.dock.render(120).at(-1)!)
+  assert.ok(hint.includes('waiting for the next prompt — open Queue to resume or send a message'),
+    `the idle non-viewer hint names the Queue entry:\n${hint}`)
+  assert.ok(hint.includes('alt+up to recall all'), 'the non-viewer recall hint stays')
+
+  const viewer = harness(model({ running: false, viewer: true }))
+  const viewerHint = plain(viewer.dock.render(120).at(-1)!)
+  assert.ok(viewerHint.includes('waiting for the next prompt — send a message to continue'),
+    `the viewer keeps the plain next-prompt hint:\n${viewerHint}`)
+  assert.ok(!viewerHint.includes('open Queue to resume'), 'a viewer never advertises the unavailable Queue resume')
+  assert.ok(!viewerHint.includes('recall'), 'the viewer still hides the editable recall hint')
+})
+
 test('Host control sequences in a queued row never reach the terminal', () => {
   const evil = 'safe\u001b[2J \u001b]52;c;ZXZpbA==\u0007 \u009b31m file\u001b[31m.bin'
   const { dock, opens } = harness(model({ rows: [{ id: 'evil', text: evil, local: false }] }))

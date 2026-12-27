@@ -3905,7 +3905,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     if (!pending.running && pending.queued.some(item => item.local !== true)) {
       lines.push(ui.text({
         key: 'queue-parked-hint',
-        text: 'waiting for the next prompt — send a message to continue',
+        text: queueManagerPresenter !== undefined
+          ? 'waiting for the next prompt — open Queue to resume or send a message'
+          : 'waiting for the next prompt — send a message to continue',
       }))
     }
     for (const [index, row] of pending.tail.entries()) {
