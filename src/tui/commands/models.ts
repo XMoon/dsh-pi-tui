@@ -39,6 +39,11 @@ import { SupersededReadError } from '../../runtime/read-error.ts'
 import type { OperationResult } from '../../runtime/write-outcome.ts'
 import type { RegisterOne, TuiCommandRunner } from '../../commands.ts'
 
+/** The non-blocking notice when the session Team mode changed but its new
+ * default could not be confirmed as saved (the upstream dsh-web copy). */
+export const TEAM_DEFAULT_SAVE_FAILED_NOTICE =
+  'Team mode changed for this session. Could not confirm the default was saved for new sessions.'
+
 /** The runner operations the model/preset commands consume. */
 type ModelCommandRunner = Pick<
   TuiCommandRunner,
@@ -170,6 +175,29 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
     presentationMode: 'full' | 'quick' = 'full',
   ): Promise<CommandResult> => (async (): Promise<CommandResult> => {
         const presentation = deps.modelPresentation ?? pituiModelPresentation(app)
+        /** Align `agent-team.defaultEnabled` with a committed Session Team mode
+         *  change (the dsh-web behaviour). Never throws and never alters the
+         *  committed attempt outcome. */
+        const syncTeamDefault = async (enabled: boolean): Promise<void> => {
+          try {
+            const teamDefault = runner.config.teamDefault
+            if (teamDefault === undefined) return
+            const readiness = runner.config.configReadiness()
+            const base = teamDefault.read()
+            if (readiness !== 'ready' || base.kind !== 'ready') {
+              runner.diag.warn('team default save skipped', { enabled, readiness, readKind: base.kind })
+              if (!runner.signal.aborted) presentation.notify(TEAM_DEFAULT_SAVE_FAILED_NOTICE, 'info')
+              return
+            }
+            if (base.effective.defaultEnabled === enabled) return
+            const saved = await teamDefault.setDefaultEnabled(enabled, base.revision, base.generation)
+            if (saved.kind === 'accepted') return
+            runner.diag.warn('team default save failed', { enabled, kind: saved.kind, reason: saved.reason })
+          } catch (error) {
+            runner.diag.warn('team default save failed', { enabled, error: safeErrorMessage(error) })
+          }
+          if (!runner.signal.aborted) presentation.notify(TEAM_DEFAULT_SAVE_FAILED_NOTICE, 'info')
+        }
         // Only a live Session may select a model; the sessionless empty state
         // routes the user to a Workspace instead of opening a picker.
         const sessionId = runner.currentSessionId
@@ -476,10 +504,13 @@ export function createModelCommands(deps: ModelCommandDeps): ModelCommandRegistr
                     if (fresh.enabled === enabled) return { kind: 'committed' }
                     try {
                       // The SAME Session writer barrier the model write uses.
-                      return await runner.withWriter(
+                      const outcome = await runner.withWriter(
                         liveScope,
                         () => teamModePort.setEnabled(sessionId, enabled, runner.signal),
                       )
+                      // Released from the writer lock: sync the new-session default.
+                      if (outcome.kind === 'committed') await syncTeamDefault(enabled)
+                      return outcome
                     } catch (error) {
                       // All three refusals are proven pre-dispatch: nothing was sent.
                       if (error instanceof SessionArchivedAdmissionError) {

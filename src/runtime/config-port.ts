@@ -770,6 +770,21 @@ export interface ActionCardsConfigPort {
   setEnabled(enabled: boolean, expectedRevision: number, expectedGeneration: object): Promise<SectionMutationOutcome>
 }
 
+/** The official `agent-team.defaultEnabled` preference for new root Sessions. */
+export interface AgentTeamDefault {
+  readonly defaultEnabled: boolean
+}
+
+/** The official `agent-team` Host default-mode configuration sub-domain. */
+export interface AgentTeamDefaultConfig {
+  read(): SectionRead<AgentTeamDefault>
+  setDefaultEnabled(
+    enabled: boolean,
+    expectedRevision: number,
+    generation: object,
+  ): Promise<SectionMutationOutcome>
+}
+
 /**
  * ONE current Host authority that produced the effective preset default
  * (SUX-08 §6.4). Process-local and never serialized: the opaque settings
@@ -1501,6 +1516,8 @@ export interface ConfigPort {
   readonly sessionLogUpload: SessionLogUploadConfig
   /** The official Action Cards skill/switch configuration. */
   readonly actionCards: ActionCardsConfigPort
+  /** The official `agent-team.defaultEnabled` preference for new root Sessions. */
+  readonly teamDefault?: AgentTeamDefaultConfig
   /** The official Web provider selection + Search/Fetch API options. */
   readonly web: WebProviderConfig
   /** The profile-wide built-in visual tools (Chart + SVG) availability switch. */

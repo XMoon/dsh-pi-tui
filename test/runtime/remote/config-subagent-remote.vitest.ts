@@ -458,6 +458,13 @@ function defaultHostNamespaces(): Namespace[] {
       value: { enabled: false },
       revision: 9,
     },
+    {
+      ns: 'agent-team',
+      base: { defaultEnabled: false },
+      user: { defaultEnabled: true },
+      value: { defaultEnabled: true },
+      revision: 7,
+    },
   ]
 }
 
@@ -681,6 +688,91 @@ test('Action Cards reports an absent Host section as unavailable and follows an 
   const refreshed = fixture.port.actionCards.read()
   assert.equal(refreshed.kind, 'ready')
   if (refreshed.kind === 'ready') assert.deepEqual(refreshed.effective, { enabled: false })
+})
+
+test('Agent Team default projects the Host switch and confirms its revision-checked write from a same-generation readback', async () => {
+  const fixture = makeHostPort()
+  await fixture.port.describe()
+  const opened = fixture.port.teamDefault.read()
+  assert.equal(opened.kind, 'ready')
+  if (opened.kind !== 'ready') return
+  assert.equal(opened.generation, fixture.generationIdentity)
+  assert.equal(opened.revision, 7)
+  assert.deepEqual(opened.effective, { defaultEnabled: true })
+  assert.deepEqual(opened.inherited, { defaultEnabled: false })
+  assert.deepEqual(opened.overridden, { defaultEnabled: true })
+
+  assert.deepEqual(
+    await fixture.port.teamDefault.setDefaultEnabled(false, opened.revision, opened.generation),
+    { kind: 'accepted' },
+  )
+  assert.equal(fixture.calls.length, 1)
+  assert.deepEqual(fixture.calls[0], {
+    ns: 'agent-team',
+    ops: [{ op: 'set', path: ['defaultEnabled'], value: false }],
+    revision: 7,
+  })
+  const afterOff = fixture.port.teamDefault.read()
+  assert.equal(afterOff.kind, 'ready')
+  if (afterOff.kind !== 'ready') return
+  assert.equal(afterOff.generation, opened.generation)
+  assert.equal(afterOff.revision, 8)
+  assert.deepEqual(afterOff.effective, { defaultEnabled: false })
+  assert.deepEqual(afterOff.inherited, { defaultEnabled: false })
+  assert.deepEqual(afterOff.overridden, { defaultEnabled: false })
+
+  assert.deepEqual(
+    await fixture.port.teamDefault.setDefaultEnabled(true, afterOff.revision, afterOff.generation),
+    { kind: 'accepted' },
+  )
+  const afterOn = fixture.port.teamDefault.read()
+  assert.equal(afterOn.kind, 'ready')
+  if (afterOn.kind === 'ready') assert.deepEqual(afterOn.effective, { defaultEnabled: true })
+})
+
+test('Agent Team default refuses a moved revision or replaced Host generation before dispatch and stays unchanged', async () => {
+  const fixture = makeHostPort()
+  await fixture.port.describe()
+  const opened = fixture.port.teamDefault.read()
+  assert.equal(opened.kind, 'ready')
+  if (opened.kind !== 'ready') return
+
+  const movedRevision = await fixture.port.teamDefault.setDefaultEnabled(false, opened.revision + 1, opened.generation)
+  assert.equal(movedRevision.kind, 'conflict')
+  assert.equal(fixture.calls.length, 0)
+
+  fixture.advanceGeneration()
+  const replaced = await fixture.port.teamDefault.setDefaultEnabled(false, opened.revision, opened.generation)
+  assert.equal(replaced.kind, 'rejected')
+  assert.equal(fixture.calls.length, 0)
+
+  await fixture.port.describe()
+  const current = fixture.port.teamDefault.read()
+  assert.equal(current.kind, 'ready')
+  if (current.kind !== 'ready') return
+  assert.notEqual(current.generation, opened.generation)
+  assert.equal(current.revision, 7)
+  assert.deepEqual(current.effective, { defaultEnabled: true })
+})
+
+test('Agent Team default reports a non-boolean value unreadable and an absent section unavailable', async () => {
+  for (const malformed of [{ defaultEnabled: 'yes' }, {}, { defaultEnabled: 1 }]) {
+    const fixture = makeHostPort({ namespaces: [{
+      ns: 'agent-team',
+      base: { defaultEnabled: false },
+      value: malformed,
+      revision: 1,
+    }] })
+    await fixture.port.describe()
+    assert.equal(fixture.port.teamDefault.read().kind, 'unreadable',
+      `malformed defaultEnabled ${JSON.stringify(malformed)} must fail closed`)
+  }
+  const absent = makeHostPort({ namespaces: [] })
+  await absent.port.describe()
+  assert.deepEqual(absent.port.teamDefault.read(), {
+    kind: 'unavailable',
+    reason: 'the official Host settings section is not mounted',
+  })
 })
 
 test('defaultModel projects independently of enabled, sets exact routes, and reset sends unset', async () => {

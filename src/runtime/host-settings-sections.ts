@@ -5,6 +5,7 @@
 import type {
   ActionCardsConfig,
   AgentLoopSettings,
+  AgentTeamDefault,
   HostShellExecutor,
   SessionLogUpload,
   ShellExecutionSettings,
@@ -104,4 +105,19 @@ export function projectActionCards(
   inheritedValue: unknown,
 ): SectionFacts<ActionCardsConfig> | undefined {
   return projectEnabledSwitch(effectiveValue, inheritedValue)
+}
+
+export function projectAgentTeamDefault(
+  effectiveValue: unknown,
+  inheritedValue: unknown,
+): SectionFacts<AgentTeamDefault> | undefined {
+  const effectiveRecord = plainRecord(effectiveValue)
+  const inheritedRecord = plainRecord(inheritedValue)
+  if (effectiveRecord === undefined || inheritedRecord === undefined) return undefined
+  if (typeof effectiveRecord.defaultEnabled !== 'boolean' || typeof inheritedRecord.defaultEnabled !== 'boolean') return undefined
+  return Object.freeze({
+    effective: Object.freeze({ defaultEnabled: effectiveRecord.defaultEnabled }),
+    inherited: Object.freeze({ defaultEnabled: inheritedRecord.defaultEnabled }),
+    overridden: Object.freeze({ defaultEnabled: effectiveRecord.defaultEnabled !== inheritedRecord.defaultEnabled }),
+  })
 }

@@ -107,6 +107,8 @@ import type {
   SessionLogUploadConfig,
   ActionCardsConfig,
   ActionCardsConfigPort,
+  AgentTeamDefault,
+  AgentTeamDefaultConfig,
   SectionPatch,
   SectionRead,
   SectionMutationOutcome,
@@ -150,6 +152,7 @@ import { projectSubagentLimits, projectSubagentModelSelection } from '../subagen
 import {
   projectAgentLoopSettings,
   projectActionCards,
+  projectAgentTeamDefault,
   projectSessionLogUpload,
   projectShellExecutionSettings,
   type SectionFacts,
@@ -328,6 +331,7 @@ const SUBAGENT_SETTINGS_NS = 'subagent-model-selection-settings'
 const AGENT_LOOP_NS = 'agent-loop'
 const SESSION_LOG_UPLOAD_NS = 'session-log-deepseek'
 const ACTION_CARDS_NS = 'action-cards'
+const AGENT_TEAM_NS = 'agent-team'
 const VISUAL_TOOLS_NS = 'pi-tui-visual-tools'
 
 /** The provider route grammar the adapter-owned profile-slot rule enforces
@@ -2243,6 +2247,33 @@ class RemoteActionCardsConfig implements ActionCardsConfigPort {
   }
 }
 
+class RemoteAgentTeamDefaultConfig implements AgentTeamDefaultConfig {
+  private readonly mirror: RemoteConfigMirror
+
+  constructor(mirror: RemoteConfigMirror) {
+    this.mirror = mirror
+  }
+
+  read(): SectionRead<AgentTeamDefault> {
+    // An absent namespace hides the Settings row even on a stale mirror; a
+    // last-known namespace stays visible as an explicit non-current fact.
+    if (this.mirror.namespace(AGENT_TEAM_NS) === undefined) {
+      return { kind: 'unavailable', reason: 'the official Host settings section is not mounted' }
+    }
+    return readRemoteSection(this.mirror, AGENT_TEAM_NS, projectAgentTeamDefault)
+  }
+
+  async setDefaultEnabled(enabled: boolean, expectedRevision: number, generation: object): Promise<SectionMutationOutcome> {
+    return mutateRemoteSection(
+      this.mirror,
+      AGENT_TEAM_NS,
+      [{ op: 'set', path: ['defaultEnabled'], value: enabled }],
+      expectedRevision,
+      generation,
+    )
+  }
+}
+
 /**
  * The Remote visual-tools switch: the mirrored `pi-tui-visual-tools` form
  * section over the official generated settings remote. The write is a
@@ -2550,6 +2581,7 @@ export class RemoteConfigPort implements ConfigPort {
   readonly shellExecutionSettings: ShellExecutionSettingsConfig
   readonly sessionLogUpload: SessionLogUploadConfig
   readonly actionCards: ActionCardsConfigPort
+  readonly teamDefault: AgentTeamDefaultConfig
   readonly web: WebProviderConfig
   readonly visualTools: VisualToolsConfig
   readonly computerUse: ComputerUseConfig
@@ -2612,6 +2644,7 @@ export class RemoteConfigPort implements ConfigPort {
     this.shellExecutionSettings = new RemoteShellExecutionSettingsConfig(this.mirror, () => this.describe())
     this.sessionLogUpload = new RemoteSessionLogUploadConfig(this.mirror, () => this.describe())
     this.actionCards = new RemoteActionCardsConfig(this.mirror)
+    this.teamDefault = new RemoteAgentTeamDefaultConfig(this.mirror)
     this.visualTools = new RemoteVisualToolsConfig(this.mirror)
     this.computerUse = new RemoteComputerUseConfig(this.mirror)
     this.webStartupPreference = new RemoteWebStartupPreferenceConfig(this.mirror)
