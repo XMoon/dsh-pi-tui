@@ -11,6 +11,7 @@
  * @module @xmoon76/dsh-pi-tui/test/job-command-reader
  */
 
+import { registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
@@ -935,7 +936,7 @@ for (const producer of [
         runMaintenance: (task: (signal: AbortSignal) => unknown) => task(new AbortController().signal),
         whenIdle: () => Promise.resolve(),
       } as unknown as Agent
-      await ctx.agents.register(owner)
+      await registerTestAgent(ctx, owner)
 
       const command = '  echo "Gate3B 雪"  \t\n'
       await executeModelToolFixture(ctx, {

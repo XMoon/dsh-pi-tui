@@ -13,6 +13,7 @@
  * @module @xmoon76/dsh-pi-tui/pi-tui-session-policy-host.vitest
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -48,7 +49,7 @@ async function hostFixture(life: TestLifecycle, presetId: string, options: { rea
   const approval = await import('@deepseek-ai/dsh-user-approval')
   await host.ctx.plugin((approval as unknown as { default: unknown }).default as never, {} as never)
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   const peerOwner = connection.browserPeer
   const peerSecondOwner = connection.createPeer({ principal: { kind: 'owner' } })
   const nonOwner = connection.createPeer({ principal: { kind: 'viewer' } } as never)

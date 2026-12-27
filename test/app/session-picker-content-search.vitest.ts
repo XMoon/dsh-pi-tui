@@ -103,7 +103,7 @@ function harness(t: TestContext, options: {
   const switched: string[] = []
   const searchCalls: SearchCall[] = []
   const rows = options.rows ?? []
-  const search = options.search ?? (async () => ({ items: [], hasMore: false }))
+  const search = options.search ?? (async () => ({ items: [], hasMore: false, complete: true }))
   const rawList = options.list ?? (async () => rows)
   const list: SessionReader['list'] = async (id, signal) => {
     const listed = await rawList(id, signal)
@@ -261,7 +261,7 @@ test('/search renders the authoritative global union in Host page order without 
         { sessionId: 'session-child', snippet: 'hidden child' },
         { sessionId: 'session-ghost', snippet: 'hidden foreign hit' },
       ],
-      hasMore: true,
+      hasMore: true, complete: true,
     }),
   })
   await h.runSearch('needle')
@@ -311,7 +311,7 @@ test('rapid query changes abort the superseded search and only the latest result
         fooSignal.push(signal!)
         return new Promise<SessionContentSearchPage>(resolve => { resolveFoo = resolve })
       }
-      return { items: [{ sessionId: 'session-beta', snippet: 'bar result' }], hasMore: false }
+      return { items: [{ sessionId: 'session-beta', snippet: 'bar result' }], hasMore: false, complete: true }
     },
   })
   await h.runSessions('foo')
@@ -323,7 +323,7 @@ test('rapid query changes abort the superseded search and only the latest result
   await waitUntil(() => h.searchCalls.length === 2)
   assert.equal(fooSignal[0]!.aborted, true, 'the superseded query must abort its in-flight search')
   // The late foo result must not refresh the UI.
-  resolveFoo({ items: [{ sessionId: 'session-alpha', snippet: 'stale foo result' }], hasMore: false })
+  resolveFoo({ items: [{ sessionId: 'session-alpha', snippet: 'stale foo result' }], hasMore: false, complete: true })
   await new Promise<void>(resolve => setImmediate(resolve))
   await waitUntil(() => h.view().includes('bar result'))
   const view = h.view()
@@ -479,7 +479,7 @@ test('/resume with an ambiguous prefix seeds the same global search and never sw
       { id: 'session-alpha', updatedAt: 300, cwd: '/ws' },
       { id: 'session-alpine', updatedAt: 200, cwd: '/ws' },
     ],
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false }),
+    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false, complete: true }),
   })
   await h.runResume('session-al')
   await waitUntil(() => h.searchCalls.length === 1)
@@ -506,12 +506,12 @@ test('a query change drops the previous query enrichment immediately', async (t)
       if (query === 'needle') {
         return new Promise<SessionContentSearchPage>(resolve => { resolveFirst = resolve })
       }
-      return { items: [], hasMore: false }
+      return { items: [], hasMore: false, complete: true }
     },
   })
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
-  resolveFirst({ items: [{ sessionId: 'session-one', snippet: 'needle alpha' }], hasMore: false })
+  resolveFirst({ items: [{ sessionId: 'session-one', snippet: 'needle alpha' }], hasMore: false, complete: true })
   await waitUntil(() => h.view().includes('needle alpha'))
   // Replace the query with 'alpha': the OLD snippet contains 'alpha', so
   // without the clear-on-change fix the stale hit would keep the row
@@ -530,7 +530,7 @@ test('a query change drops the previous query enrichment immediately', async (t)
 test('a malicious snippet with terminal control sequences renders inert', async (t) => {
   const h = harness(t, {
     rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: '\x1b]0;PWNED\x07\u009b2Jneedle' }], hasMore: false }),
+    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: '\x1b]0;PWNED\x07\u009b2Jneedle' }], hasMore: false, complete: true }),
   })
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
@@ -568,7 +568,7 @@ test('a pre-list whitespace-padded filter is canonicalized before the client cap
   let resolveList!: (rows: Row[]) => void
   const h = harness(t, {
     list: () => new Promise<Row[]>(resolve => { resolveList = resolve }),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'bounded excerpt' }], hasMore: false }),
+    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'bounded excerpt' }], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -592,7 +592,7 @@ test('enriched title and preset feed the local metadata search', async (t) => {
   const h = harness(t, {
     rows: rows(),
     projectionBatch: async () => new Map([['session-alpha', { title: 'the fixed title', preset: 'minimal' }]]),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('the fixed title'))
@@ -619,7 +619,7 @@ test('a cwd query finds rows through the searchable description', async (t) => {
       { id: 'session-aaa', updatedAt: 300, cwd: '/ws' },
       { id: 'session-bbb', updatedAt: 200, cwd: '/other' },
     ],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('aaa'))
@@ -637,7 +637,7 @@ test('a cwd query finds rows through the searchable description', async (t) => {
 test('a malicious cwd never reaches the terminal through the search description', async (t) => {
   const h = harness(t, {
     rows: [{ id: 'session-evil', updatedAt: 300, cwd: '/ws\x1b]0;PWNED\x07' }],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -659,7 +659,7 @@ test('a malicious session title never reaches the terminal through the workspace
   const hostileTitle = 'evil\x1b]0;PWNED\x07\x1b[2J title'
   const h = harness(t, {
     rows: [{ id: 'session-evil-title', updatedAt: 300, cwd: '/ws' }],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
     // The Host title arrives through the projection replay, exactly like the
     // production background title read.
     projectionBatch: async () => new Map([['session-evil-title', { title: hostileTitle, preset: hostileTitle }]]),
@@ -677,7 +677,7 @@ test('a malicious session id never reaches the terminal through ID-derived meta'
   const hostileId = 'session-ab\u001b]0;PWNED\u0007cd'
   const h = harness(t, {
     rows: [{ id: hostileId, updatedAt: 300, cwd: '/ws' }],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('ab'))
@@ -692,7 +692,7 @@ test('the fullscreen search frame keeps the action bar on the last physical row'
   // share the same frame, so the Esc row must stay reachable and the frame
   // must never paint past the granted height.
   const many = Array.from({ length: 30 }, (_, i) => ({ id: `session-${i}`, updatedAt: 1_000_000_000_000 + i, cwd: `/ws-${i}` }))
-  const h = harness(t, { rows: many, search: async () => ({ items: [], hasMore: false }) })
+  const h = harness(t, { rows: many, search: async () => ({ items: [], hasMore: false, complete: true }) })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('Sessions · 30'))
   h.vt.sendInput('/')
@@ -756,7 +756,7 @@ test('the one-shot seed fills the search editor when no row matches', async (t) 
   // seed itself (a Host search still runs from the owner's canonical query).
   const h = harness(t, {
     rows: rows(),
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   })
   await h.runSessions('needle')
   await waitUntil(() => h.searchCalls.length === 1)

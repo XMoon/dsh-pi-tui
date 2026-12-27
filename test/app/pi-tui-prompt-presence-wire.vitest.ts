@@ -28,6 +28,7 @@
  * @module @xmoon76/dsh-pi-tui/app/pi-tui-prompt-presence-wire.test
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -91,7 +92,7 @@ async function wireHost(life: ReturnType<typeof testLifecycle>, presetId: string
 }
 
 function ownerPeer(wire: WireHost): PeerScope {
-  const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+  const peer = hostConnection(wire.host.ctx).createPeer({ principal: { kind: 'owner' } })
   wire.peers.push(peer)
   return peer
 }
@@ -156,7 +157,7 @@ test('a non-Owner Peer is denied at the Gateway dispatch and votes nothing', { t
   const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-owner')
   try {
     await wire.host.harness.create(SessionId('presence-owner-s1'), { provider: 'smoke', model: 'smoke' } as never, { cwd: wire.host.anchorDir })
-    const viewer = wire.host.ctx.connection.createPeer({ principal: { kind: 'viewer' } } as never)
+    const viewer = hostConnection(wire.host.ctx).createPeer({ principal: { kind: 'viewer' } } as never)
     wire.peers.push(viewer)
     const before = wire.service().recordCount()
     await assert.rejects(

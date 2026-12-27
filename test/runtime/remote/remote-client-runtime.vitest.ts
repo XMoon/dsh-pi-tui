@@ -1,3 +1,4 @@
+import { hostConnection } from '../../support/host-connection.ts'
 import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 /**
  * Official Client/Gateway wire contracts over the retained in-process carrier.
@@ -530,6 +531,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
     // ONE Client Jobs service rather than mounting a second Client graph.
     const port = new RemoteJobObservationPort(client.jobs)
     let jobId: JobId | undefined
+    let controlJobId: JobId | undefined
     let closeObserver: (() => void) | undefined
     try {
       // The producer settles on cancellation, so the fixture leaves no
@@ -541,6 +543,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
         kind: 'bash',
         label: 'm3-l5 fixture job',
         owner: ownerId,
+        attached: true,
         run: (job) => {
           handle = job
           return {
@@ -549,8 +552,34 @@ test('official Session binding, projections, jobs, generation recovery and archi
           }
         },
       })
+      // A second ordinary detached job is the positive roster control: the
+      // official roster omits the attached foreground job while its control
+      // appears, then the same attached id appears when it detaches.
+      let settleControl!: (outcome: { status: 'completed' | 'killed' | 'failed' }) => void
+      const controlDone = new Promise<{ status: 'completed' | 'killed' | 'failed' }>(resolve => {
+        settleControl = resolve
+      })
+      controlJobId = jobs.start({
+        kind: 'bash',
+        label: 'm3-l5 detached control job',
+        owner: ownerId,
+        run: () => ({
+          cancel: () => settleControl({ status: 'killed' }),
+          done: controlDone,
+        }),
+      })
       handle!.append('l5 retained output\n')
-      await waitFor('the known job to appear in the Client roster', () => {
+      await waitFor('the detached control job to appear in the Client roster', () => {
+        const rows = client.jobs.state.getSnapshot().rows[ownerId] ?? []
+        return rows.some(row => String(row.id) === String(controlJobId))
+      })
+      assert.equal(
+        (client.jobs.state.getSnapshot().rows[ownerId] ?? []).some(row => String(row.id) === String(jobId)),
+        false,
+        'the official roster omits an attached foreground job before detach',
+      )
+      jobs.detach(jobId, ownerId)
+      await waitFor('the same job to appear after it detaches', () => {
         const rows = client.jobs.state.getSnapshot().rows[ownerId] ?? []
         return rows.some(row => String(row.id) === String(jobId))
       })
@@ -602,6 +631,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
       closeObserver?.()
       releaseWatch()
       if (jobId !== undefined) jobs.kill(jobId, ownerId)
+      if (controlJobId !== undefined) jobs.kill(controlJobId, ownerId)
     }
   }
 
@@ -651,7 +681,7 @@ test('official Session binding, projections, jobs, generation recovery and archi
       client.sessions.retainInfo(SessionId(SEED_SESSION_ID)).getSnapshot().referenceCount === 0)
 
     const jobControllerBefore = host.ctx.reflect.get('jobController') as { typertRemote?: unknown }
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     await composed.dispose()
     await composed.dispose()
     for (const service of ['connection', 'remote', 'fileUpload', 'sessions', 'jobs']) {
@@ -1042,10 +1072,33 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       // The Host registry — never the Client — owns the identity and the path.
       const registered = registry.list().find(candidate => String(candidate.id) === createdId)
       assert.ok(registered !== undefined, 'the Host registry must own the Workspace id the Client received')
-      assert.equal(registered.path, canonical)
+      assert.equal(registry.environments.mainDirectory(registered.defaultEnvironmentId), canonical)
       const upserted = await waitForWorkspaceUpsert(iterator, createdId)
       assert.equal(upserted.path, created.path, 'the upsert frame must carry the same canonical path')
       assert.deepEqual(upserted.sessionIds, created.sessionIds)
+      // The official environment increment precedes the affected Workspace
+      // upsert; the Host keeps the same Workspace identity while its projected
+      // default main directory changes.
+      const movedDirectory = join(host.workRoot, 'workspace-target-moved')
+      mkdirSync(movedDirectory)
+      const canonicalMoved = realpathSync(movedDirectory)
+      await registry.environments.setResources(registered.defaultEnvironmentId, [
+        { kind: 'dir', path: canonicalMoved },
+      ])
+      const movedUpsert = await waitForWorkspaceUpsert(iterator, createdId)
+      assert.equal(movedUpsert.workspaceId, createdId, 'the environment change keeps the Workspace identity')
+      assert.equal(movedUpsert.path, canonicalMoved, 'the affected Workspace upsert projects the new main directory')
+      const movedRegistered = registry.list().find(candidate => String(candidate.id) === createdId)
+      assert.ok(movedRegistered !== undefined)
+      assert.equal(registry.environments.mainDirectory(movedRegistered.defaultEnvironmentId), canonicalMoved)
+      assert.equal(movedRegistered.defaultEnvironmentId, registered.defaultEnvironmentId,
+        'the environment change keeps the default environment identity')
+      await registry.environments.setResources(registered.defaultEnvironmentId, [
+        { kind: 'dir', path: canonical },
+      ])
+      const restoredUpsert = await waitForWorkspaceUpsert(iterator, createdId)
+      assert.equal(restoredUpsert.path, canonical,
+        'restoring the default directory keeps the same Workspace and returns its canonical path')
     } finally {
       stream.dispose()
       assert.equal((await iterator.next()).done, true, 'the disposed stream has terminated')
@@ -1080,7 +1133,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
   }
 
   { // a no-policy guest Peer cannot mutate the registry while the owner can
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     const shared = connection.createSharedFetchHandler('/api')
     const guest = connection.createPeer({ principal: { kind: 'test-guest', guest: 'workspace' } })
     try {
@@ -1110,7 +1163,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
     // exists, so a visibility regression would deliver it to the guest and the
     // official `remote-access` policy must instead refuse the generation.
     assert.notEqual(createdId, '', 'the owner Workspace must exist for the visibility control')
-    const connection = host.ctx.connection
+    const connection = hostConnection(host.ctx)
     const wireStream = host.ctx.typertGateway.wireStream as unknown as {
       open(
         endpoint: string,
@@ -1293,7 +1346,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       workspace => String(workspace.id) === historicalSelection.workspaceId,
     )
     assert.ok(historicalWorkspace !== undefined, 'the Host registry must own the historical Workspace')
-    assert.equal(historicalWorkspace.path, canonicalHistorical)
+    assert.equal(registry.environments.mainDirectory(historicalWorkspace.defaultEnvironmentId), canonicalHistorical)
     assert.deepEqual([...historicalWorkspace.sessionIds].map(String), [],
       'resolving the historical cwd must not silently attach the historical Session')
 
@@ -1385,7 +1438,7 @@ test('the carrier speaks for the Host Connection owner Peer on Fetch and Stream,
     waitForHostPrerequisites: async () => {},
   })
   const client = composed.client
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   life.defer(() => composed.dispose())
 
   { // the real unary Fetch carrier passes the exact Host Connection owner Peer

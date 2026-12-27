@@ -166,7 +166,7 @@ test('the real Client store drives the Browser owner roster and its Workspace re
   const initialProjection = (await reader.projectionBatch(initialRows)).get(CURRENT)
   assert.deepEqual(initialProjection, { title: INITIAL_TITLE, preset: INITIAL_PRESET },
     'the reader projectionBatch returns the exact initial title and preset')
-  const initialSearch = await reader.search(INITIAL_NEEDLE)
+  const initialSearch = await reader.search(INITIAL_NEEDLE, undefined, 'include')
   assert.ok(initialSearch !== undefined, 'the official session search is available')
   assert.ok(initialSearch.items.some(item =>
     item.sessionId === CURRENT && item.snippet.includes(INITIAL_NEEDLE)),
@@ -194,7 +194,7 @@ test('the real Client store drives the Browser owner roster and its Workspace re
   const updatedProjection = (await reader.projectionBatch(updatedRows)).get(CURRENT)
   assert.deepEqual(updatedProjection, { title: UPDATED_TITLE, preset: UPDATED_PRESET },
     'the reader projectionBatch returns the exact updated title and preset')
-  const updatedSearch = await reader.search(UPDATED_NEEDLE)
+  const updatedSearch = await reader.search(UPDATED_NEEDLE, undefined, 'include')
   assert.ok(updatedSearch !== undefined, 'the official session search remains available')
   assert.ok(updatedSearch.items.some(item =>
     item.sessionId === CURRENT && item.snippet.includes(UPDATED_NEEDLE)),
@@ -1247,7 +1247,7 @@ test('selected Remote Fork at the real Workspace attach failure boundary reports
   assert.equal(forkCalls, 1, 'exactly one official Host fork is dispatched')
   const childSession = host.ctx.sessions.get(SessionId(childId))
   assert.ok(childSession !== undefined, 'the published child exists on the Host')
-  assert.equal(childSession.header.cwd, workspaceEntity.path, 'the published child carries the source Workspace directory')
+  assert.equal(childSession.header.cwd, host.ctx.workspaceRegistry.environments.mainDirectory(workspaceEntity.defaultEnvironmentId), 'the published child carries the source Workspace directory')
   const hostSessions = host.ctx.sessions.list().map(session => String(session.id)).sort()
   assert.deepEqual(hostSessions, [String(currentSessionId), sourceId, childId].sort(),
     'the partial fork creates exactly one new Session')

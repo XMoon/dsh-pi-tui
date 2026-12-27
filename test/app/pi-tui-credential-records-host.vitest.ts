@@ -5,6 +5,7 @@
  * pi-tui-credential-records-wire.vitest.ts through the generated Client Remote.
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -41,7 +42,7 @@ interface HostFixture {
 async function hostFixture(life: TestLifecycle, presetId: string): Promise<HostFixture> {
   const host = await createRemoteApplicationHostFixture(life, presetId)
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   const peerA = connection.browserPeer
   // The pinned protocol declares only the Owner principal; a synthetic peer is
   // the only way to prove the ACL refuses a NON-owner before the store is read.

@@ -11,6 +11,11 @@
  */
 
 import { cancellationError } from '../process/tasks.ts'
+import type {
+  SessionSearchArchived,
+  SessionSearchFrame,
+  SessionSearchStreamRequest,
+} from '@deepseek-ai/dsh-api-session-controller/client'
 import {
   contextPressureOccupancy,
   type SessionContentSearchPage,
@@ -112,15 +117,6 @@ export interface RemoteSessionBinding {
   }
 }
 
-/** The official Client search result subset. */
-export interface RemoteSessionSearchPage {
-  readonly items: readonly {
-    readonly sessionId: string
-    readonly snippet: string
-  }[]
-  readonly hasMore: boolean
-}
-
 /** Structural form of the official RemoteResult. */
 export type RemoteReadResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -130,7 +126,10 @@ export type RemoteReadResult<T> =
 export interface RemoteSessionsReadSource {
   readonly list: RemoteSessionListSnapshot
   refresh(): Promise<void>
-  search(query: string, signal: AbortSignal): Promise<RemoteReadResult<RemoteSessionSearchPage>>
+  searchStream(
+    request: SessionSearchStreamRequest,
+    signal: AbortSignal,
+  ): AsyncIterable<SessionSearchFrame>
   binding(id: string): RemoteSessionBinding | undefined
 }
 
@@ -140,25 +139,40 @@ function errorCodeOf(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined
 }
 
-const RC1_DISABLED_SEARCH_MESSAGE =
-  'session search failed: SessionQueryError: session search is disabled: '
-  + 'this deployment configures the session-query index with openAt "never"'
-
-function isSearchDisabled(error: unknown): boolean {
-  if (errorCodeOf(error) === 'SESSION_QUERY_SEARCH_DISABLED') return true
-  // rc1 reports an unmounted dsh-session-query through the generic gateway
-  // error code; only the official capability-unavailable messages are mapped,
-  // never every gateway/internal failure.
-  if (errorCodeOf(error) !== 'gateway/internal') return false
-  const message = (error as { readonly message?: unknown }).message
-  return message === RC1_DISABLED_SEARCH_MESSAGE
-    || (typeof message === 'string' && message.startsWith('session search is unavailable:'))
-}
-
 function isRemoteAbort(error: unknown): boolean {
   if (error instanceof Error && error.name === 'AbortError') return true
   const code = errorCodeOf(error)
   return code === 'ABORT_ERR' || code === 'gateway/cancelled' || code === 'SESSION_QUERY_ABORTED'
+}
+
+/** The authoritative facts one complete official search stream collected. */
+export interface CollectedSessionSearchPage {
+  readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+  readonly available: boolean
+  readonly complete: boolean
+  readonly hasMore: boolean
+}
+
+/**
+ * Collect ONE complete official `searchStream` response: ranked `matches`
+ * batches in arrival order, terminated by exactly one `done`. A stream that
+ * ends without `done` is a protocol failure, never a synthetic empty success.
+ */
+export async function collectSessionSearchStream(
+  frames: AsyncIterable<SessionSearchFrame>,
+): Promise<CollectedSessionSearchPage> {
+  const items: { readonly sessionId: string; readonly snippet: string }[] = []
+  for await (const frame of frames) {
+    if (frame.type === 'matches') {
+      for (const item of frame.items) items.push({ sessionId: item.sessionId, snippet: item.snippet })
+      continue
+    }
+    if (frame.type === 'done') {
+      return { items, available: frame.available, complete: frame.complete, hasMore: frame.hasMore }
+    }
+    throw new Error('session search stream forwarded an unknown frame')
+  }
+  throw new Error('session search stream ended without done')
 }
 
 function projectionValue(
@@ -385,31 +399,33 @@ export class RemoteSessionReader implements SessionReader {
     return result
   }
 
-  async search(query: string, signal?: AbortSignal): Promise<SessionContentSearchPage | undefined> {
+  async search(
+    query: string,
+    signal: AbortSignal | undefined,
+    archived: SessionSearchArchived,
+  ): Promise<SessionContentSearchPage | undefined> {
     signal?.throwIfAborted()
     const capturedGeneration = this.generation.getSnapshot()
     if (capturedGeneration === undefined) return undefined
     const requestSignal = signal ?? new AbortController().signal
 
-    let result: RemoteReadResult<RemoteSessionSearchPage>
+    let collected: CollectedSessionSearchPage
     try {
-      result = await this.sessions.search(query, requestSignal)
+      collected = await collectSessionSearchStream(
+        this.sessions.searchStream({ query, archived }, requestSignal),
+      )
       requestSignal.throwIfAborted()
     } catch (error) {
       requestSignal.throwIfAborted()
-      if (isSearchDisabled(error)) return undefined
       if (isRemoteAbort(error)) throw cancellationError('remote session search was aborted')
       throw error
     }
     if (!Object.is(capturedGeneration, this.generation.getSnapshot())) return undefined
-    if (!result.ok) {
-      if (isSearchDisabled(result.error)) return undefined
-      if (isRemoteAbort(result.error)) throw cancellationError('remote session search was aborted')
-      throw result.error
-    }
+    if (!collected.available) return undefined
     return {
-      items: result.value.items.map(item => ({ sessionId: item.sessionId, snippet: item.snippet })),
-      hasMore: result.value.hasMore,
+      items: collected.items,
+      complete: collected.complete,
+      hasMore: collected.hasMore,
     }
   }
 

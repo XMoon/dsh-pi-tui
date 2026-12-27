@@ -54,6 +54,7 @@
  * @module @xmoon76/dsh-pi-tui/runner-remote-presentation.test
  */
 
+import type { Workspace } from '@deepseek-ai/dsh-workspace'
 import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
 import { spawn } from 'node:child_process'
@@ -2924,7 +2925,7 @@ test('ordinary Remote fork cuts completed prefix with standalone title before qu
     snapshotEvents(): readonly { readonly type: string; readonly seq: number; readonly data?: unknown }[]
   }
   const registry = host.ctx.get('workspaceRegistry') as unknown as {
-    create(path: string): Promise<{ readonly path: string; attachSession(id: unknown): Promise<void> }>
+    create(path: string): Promise<Workspace>
   }
   const workspace = await registry.create(host.anchorDir)
   await workspace.attachSession(SessionId(sourceId))
@@ -2981,7 +2982,7 @@ test('ordinary Remote fork cuts completed prefix with standalone title before qu
   }
   assert.equal(child.header.isSeeded, true, 'the ordinary fork child is seeded')
   assert.equal(child.header.parentSession, undefined, 'the ordinary fork child has no parent lineage')
-  assert.equal(child.header.cwd, workspace.path, 'the fork child keeps the source Workspace directory')
+  assert.equal(child.header.cwd, host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId), 'the fork child keeps the source Workspace directory')
   const childEvents = child.snapshotEvents()
   const seedIndex = childEvents.findIndex(event =>
     event.type === 'session/end-seed'
@@ -3117,7 +3118,7 @@ test('an attachment-bearing first-submit Workspace refusal keeps the exact place
   assert.equal(blankSession.header.cwd, canonicalValidDir, 'the verified Workspace is the authoritative blank directory')
   assert.equal(blankSession.snapshotEvents().some(event => event.type === 'user/message' || event.type === 'turn/start'), false,
     'Verify creates a blank Session with no prompt or Turn replay')
-  const verifiedWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  const verifiedWorkspace = host.ctx.workspaceRegistry.list().find(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === canonicalValidDir)
   assert.ok(verifiedWorkspace !== undefined, 'the verified Host Workspace is registered')
   assert.deepEqual([...verifiedWorkspace.sessionIds].map(String), [blankId],
     'the authoritative blank belongs to the verified Workspace')
@@ -3244,7 +3245,7 @@ test('a stale first-submit Workspace refusal after an ordinary Browser Add keeps
   fixture.vt.sendInput('\r')
   await waitFor('the ordinary Browser Add verifies the newer Host Workspace without creating a Session', () =>
     viewport().includes('Directory added:')
-    && host.ctx.workspaceRegistry.list().some(workspace => workspace.path === canonicalValidDir), 20_000)
+    && host.ctx.workspaceRegistry.list().some(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === canonicalValidDir), 20_000)
   assert.equal(workspaceOpens, 1, 'the ordinary Browser owns the one Workspace lease')
   assert.equal(host.ctx.sessions.list().length, 0, 'Browser Add creates no Session')
   assert.equal(app.getDraft(), promptText, 'Browser Add leaves the first-submit draft untouched')
@@ -3254,9 +3255,9 @@ test('a stale first-submit Workspace refusal after an ordinary Browser Add keeps
   assert.equal(workspaceOpens, 1, 'the stale refusal opens no second recovery Browser')
   assert.equal(app.getDraft(), promptText, 'the exact original draft survives the stale refusal')
   assert.equal(host.ctx.sessions.list().length, 0, 'the stale refusal dispatches zero Session create')
-  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => workspace.path === refusedPath), false,
+  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === refusedPath), false,
     'the refused launch path was never registered')
-  const newerWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  const newerWorkspace = host.ctx.workspaceRegistry.list().find(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === canonicalValidDir)
   assert.ok(newerWorkspace !== undefined, 'the newer Workspace survives the stale refusal')
   assert.deepEqual([...newerWorkspace.sessionIds].map(String), [], 'the stale refusal attaches no Session to the newer Workspace')
   assert.ok(viewport().includes('Sessions ·'), 'the existing Browser stays open; no stale chooser replaced it')
@@ -3278,11 +3279,11 @@ test('a stale first-submit Workspace refusal after an ordinary Browser Add keeps
   const newSession = host.ctx.sessions.get(SessionId(newSessionId))!
   assert.equal(newSession.header.cwd, canonicalValidDir,
     'the deliberate retry uses the newer verified Workspace, never the refused target')
-  const finalWorkspace = host.ctx.workspaceRegistry.list().find(workspace => workspace.path === canonicalValidDir)
+  const finalWorkspace = host.ctx.workspaceRegistry.list().find(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === canonicalValidDir)
   assert.ok(finalWorkspace !== undefined)
   assert.deepEqual([...finalWorkspace.sessionIds].map(String), [newSessionId],
     'the new Session belongs to the newer Workspace')
-  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => workspace.path === refusedPath), false,
+  assert.equal(host.ctx.workspaceRegistry.list().some(workspace => host.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) === refusedPath), false,
     'no wrong-target Workspace was ever created')
   assert.equal(hostEventTexts(host, newSessionId, 'user/message')
     .filter(text => text.includes(promptText)).length, 1,

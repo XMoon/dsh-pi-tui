@@ -317,6 +317,10 @@ export interface SessionBrowserReadSnapshot {
   readonly searchState: SessionBrowserSearchState
   readonly searchResults: readonly SessionBrowserSearchResult[]
   readonly hasMore: boolean
+  /** Host index-coverage fact, present only when an accepted search page is
+   *  current (`searchState === 'ready'`); absent while loading/unavailable or
+   *  in browse mode. */
+  readonly searchComplete?: boolean
   /** Monotonic roster acceptance revision, starting at 0 before the first
    *  accepted `list()`. Only an accepted roster increments it; a projection
    *  batch, a search update or a repaint never does. The PiTUI Session

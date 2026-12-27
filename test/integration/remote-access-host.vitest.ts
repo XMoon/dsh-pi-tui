@@ -11,6 +11,7 @@
  * @module @xmoon76/dsh-pi-tui/test/integration/remote-access-host
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { statSync } from 'node:fs'
@@ -194,7 +195,7 @@ test('with Web OFF the real AuthenticationToken stack yields the advertised logi
   assert.ok(setCookie !== undefined && setCookie !== '', 'the exchange sets a browser cookie')
   await exchange.body?.cancel()
   const cookie = setCookie.split(';', 1)[0]!
-  const unregister = host.ctx.connection.fetch.register({
+  const unregister = hostConnection(host.ctx).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,
     methods: ['GET'],
     requestBody: 'buffered',
@@ -297,7 +298,7 @@ test('the owner-only local remote-control route answers status and link with Web
   await exchange.body?.cancel()
   const cookie = setCookie.split(';', 1)[0]!
 
-  const unregister = (host.ctx.get('connection') as {
+  const unregister = (host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_CONTROL_ROUTE,
@@ -359,7 +360,7 @@ test('real interactive exchange and cached precheck authenticate against the off
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost(life)
   const identity = remoteHostIdentity(host.origin)
-  const unregister = (host.ctx.get('connection') as {
+  const unregister = (host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,
@@ -421,7 +422,7 @@ test('background renewal exchanges a real Host login URL and conditionally updat
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountHost(life)
   const identity = remoteHostIdentity(host.origin)
-  const unregister = (host.ctx.get('connection') as {
+  const unregister = (host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,

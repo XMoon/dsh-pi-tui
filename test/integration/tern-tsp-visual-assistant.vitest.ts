@@ -326,8 +326,13 @@ async function forkTspSession(source: RealSession): Promise<RealSession> {
   const boundary = SessionSeq(events.length - 1)
   const seed = buildForkSeed(events as never, boundary)
   const childId = SessionId(`tsp-fork-child-${Math.random().toString(36).slice(2, 10)}`)
+  const data = await source.ctx.sessionData.create(
+    childId,
+    { isSeeded: true },
+    { seed, inheritedEventCount: SessionLogOffset(events.length) },
+  )
   const agents = source.ctx.get('agents') as unknown as {
-    create(options: Record<string, unknown>): Promise<{
+    createFromData(data: unknown, options: Record<string, unknown>): Promise<{
       agent: {
         followup(message: unknown): void
         whenIdle(): Promise<void>
@@ -335,12 +340,8 @@ async function forkTspSession(source: RealSession): Promise<RealSession> {
       }
     }>
   }
-  const handle = await agents.create({
-    sessionId: childId,
+  const handle = await agents.createFromData(data, {
     agentOptions: { provider: source.provider, model: 'm' },
-    seed,
-    inheritedEventCount: SessionLogOffset(events.length),
-    meta: { isSeeded: true },
     setup: () => {},
   })
   const agent = handle.agent

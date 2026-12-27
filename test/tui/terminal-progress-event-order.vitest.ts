@@ -179,10 +179,13 @@ async function createProbe(
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, { agents: [] })
   ctx.llm.registerAdapter(['probe'], adapter)
-  const agent = await ctx.agentLoop.create(SessionId(MAIN), {
-    provider: 'probe',
-    model: 'probe-model',
-    ...agentOptions,
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId(MAIN),
+    agentOptions: {
+      provider: 'probe',
+      model: 'probe-model',
+      ...agentOptions,
+    },
   })
   const vt = new VirtualTerminal(100, 30)
   const programWrites: string[] = []

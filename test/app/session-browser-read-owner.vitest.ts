@@ -11,7 +11,12 @@ import type {
   SessionBrowserReadSnapshot,
   SessionBrowserResumeIntent,
 } from '../../src/app/command/session-browser-presentation.ts'
-import type { SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type {
+  SessionContentSearchPage,
+  SessionProjectionSummary,
+  SessionReader,
+  SessionSummary,
+} from '../../src/runtime/session-reader-port.ts'
 import type {
   SessionInspectorData,
   SessionInspectorReadResult,
@@ -175,7 +180,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
   const empty = new PresentationProbe()
   const emptyOwner = ownerFor(empty, reader({
     list: async () => [],
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   }))
   t.onTestFinished(() => { emptyOwner.owner.dispose(); emptyOwner.diag.dispose() })
   emptyOwner.owner.open()
@@ -228,7 +233,7 @@ test('projection enriches listed main rows and Host search merges in authoritati
           { sessionId: 'session-agent-child', snippet: 'subagent must be excluded' },
           { sessionId: 'session-not-listed', snippet: 'foreign hit must be excluded' },
         ],
-        hasMore: true,
+        hasMore: true, complete: true,
       }
     },
   })
@@ -280,7 +285,7 @@ test('local metadata search ranks by relevance before Host content-only hits and
         { sessionId: 'session-content-only', snippet: 'host content excerpt' },
         { sessionId: 'session-substring', snippet: 'host both excerpt' },
       ],
-      hasMore: false,
+      hasMore: false, complete: true,
     }),
   })
   const { owner, diag } = ownerFor(presentation, read)
@@ -314,7 +319,7 @@ test('a blank-only roster revision prunes accepted search without projection/sea
     projectionBatch: async () => { projectionCalls += 1; return new Map() },
     search: async () => {
       searchCalls += 1
-      return { items: [{ sessionId: 'session-target', snippet: 'needle excerpt' }], hasMore: false }
+      return { items: [{ sessionId: 'session-target', snippet: 'needle excerpt' }], hasMore: false, complete: true }
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -363,7 +368,7 @@ test('Host content search is canonical, debounced, and canceled with its panel',
     list: async () => [row('session-needle')],
     search: async (query) => {
       searchQueries.push(query)
-      return { items: [], hasMore: false }
+      return { items: [], hasMore: false, complete: true }
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -498,7 +503,7 @@ test('an ambiguous main-session prefix keeps the Browser open on the same global
     },
     search: async (query) => {
       searchQueries.push(query)
-      return { items: [], hasMore: false }
+      return { items: [], hasMore: false, complete: true }
     },
   }), { onResumeIntent: (intent) => intents.push(intent) })
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -590,7 +595,7 @@ test('metadata search re-evaluates when projection titles arrive after the Host 
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-title-arrives-late')],
     projectionBatch: async () => projection.promise,
-    search: async () => ({ items: [], hasMore: false }),
+    search: async () => ({ items: [], hasMore: false, complete: true }),
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
@@ -628,12 +633,12 @@ test('unavailable and failed content search preserve metadata results separately
 
 test('aborted and stale query generations cannot publish late results', async (t) => {
   const presentation = new PresentationProbe()
-  const calls: Array<{ query: string; signal: AbortSignal; result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>> }> = []
+  const calls: Array<{ query: string; signal: AbortSignal; result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>> }> = []
   const read = reader({
     list: async () => [row('session-alpha'), row('session-beta')],
     search: (query, signal) => {
       assert.ok(signal)
-      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>()
+      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ query, signal, result })
       return result.promise
     },
@@ -647,11 +652,11 @@ test('aborted and stale query generations cannot publish late results', async (t
   presentation.requests[0]!.onQueryChange('beta')
   assert.equal(calls[0]!.signal.aborted, true)
   await waitUntil('second search starts', () => calls.length === 2)
-  calls[0]!.result.resolve({ items: [{ sessionId: 'session-alpha', snippet: 'stale' }], hasMore: false })
+  calls[0]!.result.resolve({ items: [{ sessionId: 'session-alpha', snippet: 'stale' }], hasMore: false, complete: true })
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(presentation.latest()?.query, 'beta')
   assert.equal(presentation.latest()?.searchState, 'loading')
-  calls[1]!.result.resolve({ items: [{ sessionId: 'session-beta', snippet: 'current' }], hasMore: false })
+  calls[1]!.result.resolve({ items: [{ sessionId: 'session-beta', snippet: 'current' }], hasMore: false, complete: true })
   await waitUntil('current search result', () => presentation.latest()?.searchState === 'ready')
   assert.deepEqual(presentation.latest()?.searchResults.map((result) => result.row.id), ['session-beta'])
   const beforeClose = presentation.latest()
@@ -664,13 +669,13 @@ test('closing and disposing during active Host searches abort and reject late pa
   const presentation = new PresentationProbe()
   const calls: Array<{
     readonly signal: AbortSignal
-    readonly result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>>
+    readonly result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>>
   }> = []
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-search-result')],
     search: (_query, signal) => {
       assert.ok(signal)
-      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>()
+      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ signal, result })
       return result.promise
     },
@@ -684,7 +689,7 @@ test('closing and disposing during active Host searches abort and reject late pa
   const firstBeforeClose = presentation.latest(0)
   first.close()
   assert.equal(calls[0]!.signal.aborted, true)
-  calls[0]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'late close page' }], hasMore: false })
+  calls[0]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'late close page' }], hasMore: false, complete: true })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(presentation.latest(0), firstBeforeClose, 'a closed Reader cannot publish a late Host page')
 
@@ -696,7 +701,7 @@ test('closing and disposing during active Host searches abort and reject late pa
   owner.dispose()
   assert.equal(calls[1]!.signal.aborted, true)
   assert.equal(presentation.closed[1], true)
-  calls[1]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'late dispose page' }], hasMore: false })
+  calls[1]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'late dispose page' }], hasMore: false, complete: true })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(presentation.latest(1), secondBeforeDispose, 'disposed owners cannot publish a late Host page')
 })
@@ -734,13 +739,13 @@ test('opening a new panel aborts a pending Host search before its late page can 
   const presentation = new PresentationProbe()
   const calls: Array<{
     readonly signal: AbortSignal
-    readonly result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>>
+    readonly result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>>
   }> = []
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-search-result')],
     search: (_query, signal) => {
       assert.ok(signal)
-      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean }>()
+      const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ signal, result })
       return result.promise
     },
@@ -760,13 +765,13 @@ test('opening a new panel aborts a pending Host search before its late page can 
   await waitUntil('new panel Host search starts', () => calls.length === 2)
   const newPanelSnapshot = presentation.latest(1)
 
-  calls[0]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'stale panel page' }], hasMore: false })
+  calls[0]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'stale panel page' }], hasMore: false, complete: true })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(presentation.latest(0), oldPanelSnapshot)
   assert.equal(presentation.latest(1), newPanelSnapshot, 'the old panel cannot publish into its replacement')
   assert.deepEqual(presentation.latest(1)?.searchResults, [])
 
-  calls[1]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'current panel page' }], hasMore: false })
+  calls[1]!.result.resolve({ items: [{ sessionId: 'session-search-result', snippet: 'current panel page' }], hasMore: false, complete: true })
   await waitUntil('new panel search result', () => presentation.latest(1)?.searchState === 'ready')
   assert.equal(presentation.latest(1)?.searchResults[0]?.snippet, 'current panel page')
 })
@@ -1334,9 +1339,9 @@ test('a rearmed debounce supersedes the old due intent while the physical read i
 test('an accepted Search result removal retires the Inspector in the SAME publication', async (t) => {
   const probe = new InspectorProbe()
   const presentation = new PresentationProbe()
-  let page: { readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]; readonly hasMore: boolean } = {
+  let page: { readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]; readonly hasMore: boolean; readonly complete: boolean } = {
     items: [{ sessionId: INS_A, snippet: 'host hit' }],
-    hasMore: false,
+    hasMore: false, complete: true,
   }
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row(INS_A), row(INS_B)],
@@ -1372,7 +1377,7 @@ test('an accepted Search result removal retires the Inspector in the SAME public
   // accepted search state must already carry no stale Inspector cut.
   probe.states[0]!.invalidate('changed')
   await waitUntil('the held trailing read', () => probe.states[0]!.probe.reads === 2)
-  page = { items: [], hasMore: false }
+  page = { items: [], hasMore: false, complete: true }
   request.onQueryChange('other')
   await waitUntil('the replacement accepted search state', () =>
     presentation.latest()?.searchState === 'ready'
@@ -1536,7 +1541,7 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
       searchCalls += 1
       return {
         items: [{ sessionId: 'session-other', snippet: 'sibling excerpt' }],
-        hasMore: true,
+        hasMore: true, complete: true,
       }
     },
   })
@@ -1990,4 +1995,88 @@ test('disposing the read owner aborts the schedule read and unsubscribes its lis
   gate.resolve([scheduleEntry('late', 'active', { kind: 'session', sessionId: 'session-late' as never })])
   await new Promise<void>(resolve => setImmediate(resolve))
   assert.equal(probe.snapshots[0]!.length, snapshotCount, 'a late catalog answer never publishes after dispose')
+})
+
+test('a metadata refresh keeps the accepted page visible and a late stale replacement stream never publishes', async (t) => {
+  let listCalls = 0
+  let searchCalls = 0
+  let abortedSecond = false
+  const second = deferred<SessionContentSearchPage>()
+  const third = deferred<SessionContentSearchPage>()
+  const read = reader({
+    list: async () => {
+      listCalls += 1
+      return [
+        row('session-a', { title: `Title ${listCalls}` }),
+        row('session-b', { title: `Other ${listCalls}` }),
+      ]
+    },
+    search: async (_query, signal) => {
+      searchCalls += 1
+      if (searchCalls === 1) {
+        return {
+          items: [
+            { sessionId: 'session-a', snippet: 'rank-1' },
+            { sessionId: 'session-b', snippet: 'rank-2' },
+          ],
+          hasMore: true,
+          complete: false,
+        }
+      }
+      if (searchCalls === 2) {
+        return await new Promise<SessionContentSearchPage>((resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            abortedSecond = true
+            reject(new Error('aborted replacement'))
+          }, { once: true })
+          second.promise.then(resolve, reject)
+        })
+      }
+      if (searchCalls === 3) {
+        return await new Promise<SessionContentSearchPage>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted replacement')), { once: true })
+          third.promise.then(resolve, reject)
+        })
+      }
+      return undefined
+    },
+  })
+  const probe = new PresentationProbe()
+  const { owner, diag } = ownerFor(probe, read)
+  t.onTestFinished(() => { owner.dispose(); diag.dispose() })
+  owner.open({ initialQuery: 'needle' })
+  await waitUntil('the accepted roster and search page', () =>
+    probe.latest()?.searchState === 'ready' && probe.latest()?.searchResults.length === 2)
+  assert.equal(probe.latest()?.hasMore, true)
+  assert.equal(probe.latest()?.searchComplete, false)
+  const acceptedSnippets = (): readonly string[] =>
+    (probe.latest()?.searchResults ?? []).flatMap(result => result.snippet === undefined ? [] : [result.snippet])
+  assert.deepEqual(acceptedSnippets(), ['rank-1', 'rank-2'])
+
+  owner.refresh()
+  await waitUntil('the metadata refresh starts one replacement search', () =>
+    listCalls === 2 && searchCalls === 2)
+  assert.equal(probe.latest()?.searchState, 'ready', 'the pure metadata refresh has no visible loading reset')
+  assert.equal(probe.latest()?.hasMore, true, 'the accepted hasMore stays during the replacement')
+  assert.equal(probe.latest()?.searchComplete, false, 'the accepted completeness stays during the replacement')
+  assert.deepEqual(acceptedSnippets(), ['rank-1', 'rank-2'],
+    'the accepted rank and snippets stay visible while the replacement is in flight')
+
+  owner.refresh()
+  await waitUntil('a newer metadata refresh supersedes the first replacement', () =>
+    listCalls === 3 && searchCalls === 3)
+  assert.equal(abortedSecond, true, 'the superseded replacement stream is aborted')
+  second.resolve({ items: [{ sessionId: 'session-a', snippet: 'stale replacement' }], hasMore: false, complete: true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(acceptedSnippets(), ['rank-1', 'rank-2'],
+    'the late superseded replacement page never publishes')
+  assert.equal(probe.latest()?.searchState, 'ready')
+
+  third.resolve({ items: [{ sessionId: 'session-b', snippet: 'fresh replacement' }], hasMore: false, complete: true })
+  await waitUntil('the current replacement page publishes', () =>
+    probe.latest()?.searchComplete === true && acceptedSnippets().includes('fresh replacement'))
+  assert.equal(probe.latest()?.searchState, 'ready')
+  assert.equal(probe.latest()?.hasMore, false)
+  assert.deepEqual(acceptedSnippets(), ['fresh replacement'])
+  assert.equal(searchCalls, 3, 'no extra search beyond the one replacement per metadata change')
 })

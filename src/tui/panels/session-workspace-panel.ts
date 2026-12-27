@@ -4447,7 +4447,11 @@ export class SessionWorkspacePanel implements Component {
     } else if (snapshot.searchState === 'loading') {
       trailing = color.textMuted('Searching content…')
     } else if (snapshot.searchState === 'ready' && snapshot.hasMore) {
-      trailing = color.textMuted('Refine for more')
+      trailing = snapshot.searchComplete === false
+        ? color.textMuted('Index incomplete · Refine for more')
+        : color.textMuted('Refine for more')
+    } else if (snapshot.searchState === 'ready' && snapshot.searchComplete === false) {
+      trailing = color.textMuted('Index incomplete')
     } else {
       trailing = color.textMuted('Esc back')
     }
@@ -5019,6 +5023,8 @@ export class SessionWorkspacePanel implements Component {
         emptyText = 'Searching message content…'
       } else if (this.snapshot.searchState === 'unavailable' || this.snapshot.searchState === 'error') {
         emptyText = 'No metadata matches'
+      } else if (this.snapshot.searchState === 'ready' && this.snapshot.searchComplete === false) {
+        emptyText = 'No matches in indexed content yet'
       } else if (this.snapshot.searchState === 'ready') {
         emptyText = 'No matching sessions'
       } else {

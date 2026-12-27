@@ -16,6 +16,7 @@
  * @module @xmoon76/dsh-pi-tui/pi-tui-history-search-host.vitest
  */
 
+import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -117,7 +118,7 @@ async function historyHost(
     ...(beforeHostRuntime === undefined ? {} : { beforeHostRuntime }),
   })
   const hostRuntime = await createRemoteHostRuntime(host.ctx)
-  const connection = host.ctx.connection
+  const connection = hostConnection(host.ctx)
   const owner = connection.browserPeer
   const nonOwner = connection.createPeer({ principal: { kind: 'viewer' } } as never)
   const gateway = host.ctx.typertGateway
@@ -5594,7 +5595,7 @@ test('a real accepted event during retained-index startup reaches the point repl
   try {
     runtime1 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
-    const peer = host.ctx.connection.browserPeer
+    const peer = hostConnection(host.ctx).browserPeer
     const sessionId = 'history-r12-retained'
     const waitGateway = async (label: string, request: HistorySearchRequest): Promise<HistorySearchResponse> => {
       const started = Date.now()
@@ -5830,7 +5831,7 @@ test('a real retained-index startup replay owns a pre-reset ordinary backlog wit
   try {
     runtime1 = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
-    const peer = host.ctx.connection.browserPeer
+    const peer = hostConnection(host.ctx).browserPeer
     const sessionId = 'history-r13-backlog'
     const waitGateway = async (label: string, request: HistorySearchRequest): Promise<HistorySearchResponse> => {
       const started = Date.now()
@@ -6539,7 +6540,7 @@ test('a materialized empty cold Session and a real empty live Session settle a c
 
     runtime = await host.ctx.plugin(piTuiHostRuntimeOwner)
     m3 = await createRemoteHostRuntime(host.ctx)
-    const peer = host.ctx.connection.browserPeer
+    const peer = hostConnection(host.ctx).browserPeer
     const waitGateway = async (request: HistorySearchRequest): Promise<HistorySearchResponse> => {
       const started = Date.now()
       for (;;) {
@@ -8536,7 +8537,7 @@ test('a real cold legacy Session is excluded without per-ID IO and re-enters aft
   const wire = await historyHost(life, 'history-real-legacy-exclusion', async (ctx) => {
     fixture = await seedRealLegacyFixture(ctx)
   })
-  let handle: Awaited<ReturnType<Host['ctx']['agentLoop']['resume']>> | undefined
+  let handle: Awaited<ReturnType<Host['ctx']['agents']['resume']>> | undefined
   let disposeListener: (() => void) | undefined
   try {
     assert.ok(fixture !== undefined)
@@ -8628,7 +8629,7 @@ test('resuming an excluded Session during an open round schedules only one autho
       return seededList!.call(this, options)
     }
   })
-  let handle: Awaited<ReturnType<Host['ctx']['agentLoop']['resume']>> | undefined
+  let handle: Awaited<ReturnType<Host['ctx']['agents']['resume']>> | undefined
   const internals = wire.service() as unknown as {
     commitWitness(witness: { readonly sessionId?: unknown }, action: () => void): Promise<unknown>
   }
@@ -8736,7 +8737,7 @@ test('a legacy roster record superseded by resume and disposal preserves the cur
     }
     return originalReconcile.call(this, sessionId, ...args)
   }
-  let handle: Awaited<ReturnType<Host['ctx']['agentLoop']['resume']>> | undefined
+  let handle: Awaited<ReturnType<Host['ctx']['agents']['resume']>> | undefined
   let verify: Promise<void> | undefined
   try {
     verify = internals.verifySources()
@@ -9475,12 +9476,13 @@ test('blank-directory recall refuses pre-turn acceptance, started, child, inheri
     const sourceEvents = started.session.snapshotEvents()
     assert.ok(sourceEvents.length > 0)
     const seed = buildForkSeed(sourceEvents, SessionSeq(sourceEvents.length - 1))
-    const inherited = await wire.host.ctx.agents.create({
-      sessionId: SessionId('directory-inherited'),
+    const inheritedData = await wire.host.ctx.sessionData.create(
+      SessionId('directory-inherited'),
+      { cwd: wire.host.anchorDir, isSeeded: true, parentSession: SessionId('directory-started') },
+      { seed, inheritedEventCount: SessionLogOffset(sourceEvents.length) },
+    )
+    const inherited = await wire.host.ctx.agents.createFromData(inheritedData, {
       agentOptions: { provider: 'smoke', model: 'smoke' },
-      meta: { cwd: wire.host.anchorDir, isSeeded: true, parentSession: SessionId('directory-started') },
-      inheritedEventCount: SessionLogOffset(sourceEvents.length),
-      seed,
     })
     assert.ok(inherited.agent.session.inheritedEventCount > 0)
     await wire.host.ctx.sessions.flush(inherited.agent.session)

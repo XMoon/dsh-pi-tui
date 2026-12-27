@@ -1,5 +1,6 @@
 /** Read-owner orchestration for the internal, read-only Session Browser. */
 import { scheduler } from 'node:timers/promises'
+import type { SessionSearchArchived } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { cancellationError, runOwned } from '../../runtime/process/tasks.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
@@ -453,6 +454,9 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     searchState: panel.searchState,
     searchResults: panel.searchResults,
     hasMore: panel.hasMore,
+    ...(panel.searchState === 'ready' && panel.searchPage !== undefined
+      ? { searchComplete: panel.searchPage.complete }
+      : {}),
     listRevision: panel.listRevision,
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
@@ -979,11 +983,36 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   const currentSearchResults = (panel: ActiveRead): SessionBrowserSearchResult[] =>
     panel.query === ''
       ? []
-      : panel.searchState === 'ready' && panel.searchPage !== undefined
+      : (panel.searchState === 'ready' || panel.searchState === 'loading') && panel.searchPage !== undefined
         ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
         : localResults(panel)
 
+  const archivedChoiceOf = (filter: SessionBrowserArchiveFilter): SessionSearchArchived =>
+    filter === 'hide' ? 'exclude' : filter === 'show' ? 'include' : 'only'
+
+  const contentSearchBlocked = (panel: ActiveRead): boolean =>
+    options.workspaceArchive !== undefined
+    && !panel.workspaceBaselineProven
+    && panel.archiveFilter !== 'show'
+
+  const resetQueryRequest = (panel: ActiveRead): void => {
+    if (panel.queryTimer !== undefined) {
+      clearTimeout(panel.queryTimer)
+      panel.queryTimer = undefined
+    }
+    panel.queryController?.abort()
+    panel.queryGeneration += 1
+    panel.queryController = panel.query === '' ? undefined : new AbortController()
+  }
+
   const applyWorkspaceView = (panel: ActiveRead, view: WorkspaceArchiveView): void => {
+    const wasProven = panel.workspaceBaselineProven
+    const previousCorpus = wasProven
+      ? JSON.stringify({
+          archived: [...panel.workspaceArchivedSessionIds].sort(),
+          members: [...new Set([...panel.workspaceById.values()].flatMap(workspace => workspace.sessionIds))].sort(),
+        })
+      : undefined
     if (view.state === 'ready') {
       panel.workspaceById = new Map(view.items.map(item => [item.workspaceId, item] as const))
       panel.workspaceOrder = view.items.map(item => item.workspaceId)
@@ -1005,7 +1034,36 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     }
     panel.workspaceRevision = Math.max(panel.workspaceRevision, view.revision)
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
+    const isProven = panel.workspaceBaselineProven
+    const nextCorpus = isProven
+      ? JSON.stringify({
+          archived: [...panel.workspaceArchivedSessionIds].sort(),
+          members: [...new Set([...panel.workspaceById.values()].flatMap(workspace => workspace.sessionIds))].sort(),
+        })
+      : undefined
+    const corpusChanged = previousCorpus !== nextCorpus
+    const proofWithdrawn = wasProven && !isProven
+    const proofEstablished = !wasProven && isProven
+    const hideOrOnly = panel.archiveFilter !== 'show'
+    if (panel.query !== '' && hideOrOnly && (proofWithdrawn || proofEstablished || (wasProven && isProven && corpusChanged))) {
+      resetQueryRequest(panel)
+      if (proofWithdrawn) {
+        panel.searchState = 'unavailable'
+        panel.searchPage = undefined
+        panel.hasMore = false
+        panel.searchError = undefined
+        acceptSearchResults(panel, localResults(panel))
+        publish(panel)
+      } else if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
+        acceptSearchResults(panel, currentSearchResults(panel))
+        publish(panel)
+      } else {
+        scheduleSearch(panel)
+      }
+      return
+    }
     if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
+    else reconcileInspectorSelection(panel)
     publish(panel)
   }
 
@@ -1044,9 +1102,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         panel.rosterSemantics = rosterSemanticsOf(enriched)
         panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
         if (panel.query !== '') {
-          acceptSearchResults(panel, panel.searchState === 'ready' && panel.searchPage !== undefined
-            ? mergeSearchPage(panel.rows, panel.query, panel.searchPage, panel.archiveFilter)
-            : localResults(panel))
+          acceptSearchResults(panel, currentSearchResults(panel))
         }
         publish(panel)
         if (!isActive(panel)) return
@@ -1068,9 +1124,10 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (queryController === undefined) return
     panel.queryTimer = undefined
     const query = panel.query
+    const archived = archivedChoiceOf(panel.archiveFilter)
     const run = ++panel.searchRun
     const signal = AbortSignal.any([panel.controller.signal, queryController.signal])
-    runOwned('session browser content search', () => options.reader.search(query, signal), {
+    runOwned('session browser content search', () => options.reader.search(query, signal, archived), {
       diag: options.diag,
       sessionId: options.sessionId,
       isCancellation: () => cancellation(panel)
@@ -1084,10 +1141,12 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
           panel.searchState = 'unavailable'
           acceptSearchResults(panel, localResults(panel))
           panel.hasMore = false
+          panel.searchError = undefined
         } else {
           panel.searchState = 'ready'
           acceptSearchResults(panel, mergeSearchPage(panel.rows, query, page, panel.archiveFilter))
           panel.hasMore = page.hasMore
+          panel.searchError = undefined
         }
         publish(panel)
       },
@@ -1104,15 +1163,31 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
   }
 
   const scheduleSearch = (panel: ActiveRead): void => {
-    if (panel.query === '' || panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') return
+    if (panel.query === '') return
+    if (panel.queryTimer !== undefined) {
+      clearTimeout(panel.queryTimer)
+      panel.queryTimer = undefined
+    }
+    if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') return
+    if (contentSearchBlocked(panel)) {
+      panel.searchState = 'unavailable'
+      panel.searchPage = undefined
+      panel.hasMore = false
+      panel.searchError = undefined
+      acceptSearchResults(panel, localResults(panel))
+      publish(panel)
+      return
+    }
     const expectedGeneration = panel.queryGeneration
+    if (panel.queryController === undefined) return
+    // Commit the timer BEFORE the synchronous publication: a re-entrant
+    // view/filter/query mutation during publish must be able to abort/clear it.
+    panel.queryTimer = setTimeout(() => startSearch(panel, expectedGeneration), CONTENT_SEARCH_DEBOUNCE_MS)
     panel.searchState = 'loading'
-    acceptSearchResults(panel, localResults(panel))
+    acceptSearchResults(panel, currentSearchResults(panel))
     panel.hasMore = false
     panel.searchError = undefined
     publish(panel)
-    if (!isActive(panel)) return
-    panel.queryTimer = setTimeout(() => startSearch(panel, expectedGeneration), CONTENT_SEARCH_DEBOUNCE_MS)
   }
 
   const changeQuery = (panel: ActiveRead, rawQuery: string, userInitiated = true): void => {
@@ -1356,6 +1431,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     if (!metadataChanged || !isActive(panel)) return
     startProjectionBatch(panel, 0, FIRST_PROJECTION_BATCH)
     if (panel.query !== '' && panel.queryController !== undefined && panel.searchState === 'ready') {
+      resetQueryRequest(panel)
       startSearch(panel, panel.queryGeneration)
     }
   }
@@ -1413,15 +1489,27 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       return
     }
     panel.rows = rowsWithWorkspaceMetadata(panel, panel.rosterRows)
-    if (panel.query !== '') acceptSearchResults(panel, currentSearchResults(panel))
-    const inspectorId = panel.inspectorId
-    if (inspectorId !== undefined) {
-      const admitted = panel.inspectorOrigin === 'search'
-        ? panel.searchResults.some(result => result.row.id === inspectorId)
-        : browseEligibleRows(panel).some(row => row.id === inspectorId)
-      if (!admitted) clearInspector(panel, false)
+    if (panel.query === '') {
+      reconcileInspectorSelection(panel)
+      publish(panel)
+      return
     }
-    publish(panel)
+    resetQueryRequest(panel)
+    if (contentSearchBlocked(panel)) {
+      panel.searchState = 'unavailable'
+      panel.searchPage = undefined
+      panel.hasMore = false
+      panel.searchError = undefined
+      acceptSearchResults(panel, localResults(panel))
+      publish(panel)
+      return
+    }
+    if (panel.listState === 'loading' || panel.listState === 'unavailable' || panel.listState === 'error') {
+      acceptSearchResults(panel, currentSearchResults(panel))
+      publish(panel)
+      return
+    }
+    scheduleSearch(panel)
   }
 
   const startWorkspaceObservation = (panel: ActiveRead): void => {

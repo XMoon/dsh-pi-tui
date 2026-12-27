@@ -6,6 +6,7 @@
  * @module @xmoon76/dsh-pi-tui/app/host/companion-draft.test
  */
 
+import { hostConnection } from '../../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -42,7 +43,7 @@ async function wireHost(life: ReturnType<typeof testLifecycle>, presetId: string
   const peers: PeerScope[] = []
   const gateway = host.ctx.typertGateway
   const ownerPeer = (): PeerScope => {
-    const peer = host.ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
     peers.push(peer)
     return peer
   }
@@ -289,7 +290,7 @@ test('replaces a same-peer watch safely, fails over on watcher disconnect, and r
 test('denies non-Owner Peers before the relay commits any state', { timeout: 60_000 }, async (t) => {
   const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'companion-draft-owner')
   try {
-    const peer = wire.host.ctx.connection.createPeer({ principal: { kind: 'viewer' } } as never)
+    const peer = hostConnection(wire.host.ctx).createPeer({ principal: { kind: 'viewer' } } as never)
     wire.peers.push(peer)
     await assert.rejects(
       () => wire.invoke('insertQuote', {

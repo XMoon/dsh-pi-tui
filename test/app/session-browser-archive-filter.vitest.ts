@@ -121,65 +121,96 @@ test('the view owner keeps ONE preference and notifies only on a real change', (
 interface Scripted {
   readonly port: SessionWorkspaceFactsPort
   readonly push: (frame: WorkspaceFactsFrame) => void
+  finishCurrent(): void
+  rollGeneration(): void
 }
 
 function scriptedFacts(): Scripted {
-  const queue: WorkspaceFactsFrame[] = []
-  let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
-  let ended = false
-  let disposed = false
-  const end = (): void => {
-    if (ended) return
-    ended = true
-    queue.length = 0
-    const resolve = resolveNext
-    resolveNext = undefined
-    resolve?.({ done: true, value: undefined })
-  }
-  const handle: WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } = {
-    push: (frame) => {
+  let currentGeneration: object = {}
+  const generationListeners = new Set<() => void>()
+  let finishCurrentHandle: () => void = () => {}
+  const makeHandle = (signal?: AbortSignal): WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } => {
+    const queue: WorkspaceFactsFrame[] = []
+    let resolveNext: ((result: IteratorResult<WorkspaceFactsFrame>) => void) | undefined
+    let ended = false
+    let disposed = false
+    const end = (): void => {
       if (ended) return
+      ended = true
+      queue.length = 0
       const resolve = resolveNext
-      if (resolve !== undefined) {
-        // A waiting consumer receives this frame exactly once; it must not
-        // also remain queued for the next iterator turn.
-        resolveNext = undefined
-        resolve({ done: false, value: frame })
-        return
-      }
-      queue.push(frame)
-    },
-    isCurrent: () => !ended && !disposed,
-    dispose: () => {
-      if (disposed) return
-      disposed = true
-      end()
-    },
-    async *[Symbol.asyncIterator](): AsyncIterator<WorkspaceFactsFrame> {
-      while (!ended) {
-        const queued = queue.shift()
-        if (queued !== undefined) {
-          yield queued
-          continue
+      resolveNext = undefined
+      resolve?.({ done: true, value: undefined })
+    }
+    finishCurrentHandle = end
+    const handle: WorkspaceFactsHandle & { push(frame: WorkspaceFactsFrame): void } = {
+      push: (frame) => {
+        if (ended) return
+        const resolve = resolveNext
+        if (resolve !== undefined) {
+          // A waiting consumer receives this frame exactly once; it must not
+          // also remain queued for the next iterator turn.
+          resolveNext = undefined
+          resolve({ done: false, value: frame })
+          return
         }
-        const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>((resolve) => { resolveNext = resolve })
-        if (ended || next.done === true) return
-        yield next.value
-      }
+        queue.push(frame)
+      },
+      isCurrent: () => !ended && !disposed,
+      dispose: () => {
+        if (disposed) return
+        disposed = true
+        end()
+      },
+      async *[Symbol.asyncIterator](): AsyncIterator<WorkspaceFactsFrame> {
+        while (!ended) {
+          if (signal?.aborted === true) return
+          const queued = queue.shift()
+          if (queued !== undefined) {
+            yield queued
+            continue
+          }
+          const next = await new Promise<IteratorResult<WorkspaceFactsFrame>>((resolve) => { resolveNext = resolve })
+          if (ended || next.done === true) return
+          yield next.value
+        }
+      },
+    }
+    return handle
+  }
+  let currentHandle: ReturnType<typeof makeHandle> | undefined
+  const port: SessionWorkspaceFactsPort = {
+    readActivity: async () => [],
+    observeActivity: () => ({
+      setRoster: () => {},
+      getSnapshot: () => ({ rosterRevision: 0, revision: 0, facts: [] }),
+      subscribe: () => () => {},
+      dispose: () => {},
+    }),
+    followWorkspaces: (signal) => {
+      currentHandle = makeHandle(signal)
+      return currentHandle
     },
+    observeConnectionGeneration: (listener) => {
+      generationListeners.add(listener)
+      return () => { generationListeners.delete(listener) }
+    },
+    connectionGeneration: () => currentGeneration,
   }
   return {
-    port: {
-      readActivity: async () => [],
-      observeActivity: () => ({
-        setRoster: () => {},
-        getSnapshot: () => ({ rosterRevision: 0, revision: 0, facts: [] }),
-        subscribe: () => () => {},
-        dispose: () => {},
-      }),
-      followWorkspaces: () => handle,
+    port,
+    push: (frame) => {
+      if (currentHandle === undefined) throw new Error('no active Workspace follow')
+      const stamped = frame.transportGeneration === undefined && frame.type !== 'invalidated'
+        ? { ...frame, transportGeneration: currentGeneration }
+        : frame
+      currentHandle.push(stamped)
     },
-    push: frame => handle.push(frame),
+    finishCurrent: () => { finishCurrentHandle() },
+    rollGeneration: () => {
+      currentGeneration = {}
+      for (const listener of [...generationListeners]) listener()
+    },
   }
 }
 
@@ -222,6 +253,7 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   let releaseSearch: ((page: {
     readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
     readonly hasMore: boolean
+    readonly complete: boolean
   }) => void) | undefined
   const owner = createSessionBrowserReadOwner({
     reader: {
@@ -235,7 +267,7 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
         if (holdSearch) {
           return await new Promise(resolve => { releaseSearch = resolve })
         }
-        return { items: [], hasMore: false }
+        return { items: [], hasMore: false, complete: true }
       },
       blank: () => undefined,
       measureContext: () => undefined,
@@ -327,7 +359,7 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   assert.equal(calls.search, searchesBeforeDisplay + 1, 'a Group/Sort change never restarts the pending Search')
   assert.equal(snapshots.at(-1)?.archiveFilter, 'show', 'the archive filter is untouched by Group/Sort mutation')
   assert.equal(snapshots.at(-1)?.query, 'needle', 'the active query survives a Group/Sort change')
-  releaseSearch!({ items: [{ sessionId: OTHER, snippet: 'needle excerpt' }], hasMore: true })
+  releaseSearch!({ items: [{ sessionId: OTHER, snippet: 'needle excerpt' }], hasMore: true, complete: true })
   await waitUntil(
     () => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.query === 'needle',
     'the original Search page settles',
@@ -355,4 +387,139 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
   view.setGroupMode('flat')
   view.setSortMode('activity')
   assert.equal(snapshots.length, frozen, 'a disposed owner publishes nothing')
+})
+
+test('same-text archive replacement keeps only eligible interim hits, and proof loss blocks dispatch until recovery', async () => {
+  const facts = scriptedFacts()
+  const controller = new AbortController()
+  const diag = createDiag({ stderrLevel: 'off' })
+  const observation = new WorkspaceArchiveObservation({ facts: facts.port, signal: controller.signal, diag })
+  observation.start()
+  const view = new SessionBrowserViewOwner()
+  const snapshots: SessionBrowserReadSnapshot[] = []
+  let request: SessionBrowserPanelRequest | undefined
+  const handle: SessionBrowserPanelHandle = {
+    isDisposed: () => false,
+    setSnapshot: (snapshot) => { snapshots.push(snapshot) },
+    close: () => {},
+  }
+  const presentation: SessionBrowserPresentation = {
+    open: (openRequest) => { request = openRequest; return handle },
+    notify: () => {},
+  }
+  const searchCalls: Array<{ readonly query: string; readonly archived: string }> = []
+  const held: Array<{ readonly signal: AbortSignal; readonly resolve: (page: {
+    readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+    readonly hasMore: boolean
+    readonly complete: boolean
+  }) => void }> = []
+  let searchHolds = true
+  let livePage = { items: [] as readonly { readonly sessionId: string; readonly snippet: string }[], hasMore: false, complete: true }
+  const owner = createSessionBrowserReadOwner({
+    reader: {
+      list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 }), row(OTHER, { updatedAt: 1 })],
+      projectionBatch: async () => new Map(),
+      search: async (query, signal, archived) => {
+        searchCalls.push({ query, archived })
+        if (!searchHolds) return livePage
+        return await new Promise((resolve, reject) => {
+          const requestSignal = signal ?? new AbortController().signal
+          requestSignal.addEventListener('abort', () => reject(new Error('search aborted')), { once: true })
+          held.push({ signal: requestSignal, resolve })
+        })
+      },
+      blank: () => undefined,
+      measureContext: () => undefined,
+      turnOutline: () => undefined,
+      sessionStatus: () => undefined,
+    },
+    presentation,
+    captureSubject: () => ({
+      subject: { currentSessionId: CURRENT, currentCwd: '/ws', isCurrent: () => true },
+      scope: { sessionId: CURRENT } as unknown as SessionScope,
+    }),
+    diag,
+    sessionId: () => CURRENT,
+    sessionWorkspaceFacts: facts.port,
+    workspaceArchive: observation,
+    sessionBrowserView: view,
+  })
+  cleanups.push(() => { controller.abort(); owner.dispose(); observation.dispose(); diag.dispose() })
+  const waitUntil = async (predicate: () => boolean, label: string, timeoutMs = 3_000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  owner.open()
+  facts.push({ type: 'baseline', items: [WORKSPACE], archivedSessionIds: [ARCHIVED], pinnedSessionIds: [] })
+  await waitUntil(() => snapshots.at(-1)?.workspace?.baselineProven === true, 'the archive baseline is proven')
+  assert.equal(observation.snapshot().archivedSessionIds.has(ARCHIVED), true)
+
+  request!.onQueryChange('needle')
+  await waitUntil(() => searchCalls.length === 1, 'the hide-filter search starts')
+  assert.deepEqual(searchCalls[0], { query: 'needle', archived: 'exclude' })
+  held[0]!.resolve({
+    items: [
+      { sessionId: ARCHIVED, snippet: 'archived hit' },
+      { sessionId: OTHER, snippet: 'current hit' },
+    ],
+    hasMore: true,
+    complete: false,
+  })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready', 'the hide-filter page settles')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [OTHER, 'current hit'],
+  ], 'the archived hit is ineligible under Hide')
+  assert.equal(snapshots.at(-1)?.searchComplete, false)
+  assert.equal(snapshots.at(-1)?.hasMore, true)
+
+  view.setFilter('show')
+  assert.equal(snapshots.at(-1)?.archiveFilter, 'show')
+  assert.equal(snapshots.at(-1)?.searchState, 'loading', 'the same-text filter change is loading')
+  assert.equal(snapshots.at(-1)?.hasMore, false, 'the previous hasMore bound is withdrawn immediately')
+  assert.equal('searchComplete' in (snapshots.at(-1) ?? {}), false, 'coverage is withdrawn until the new done')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [ARCHIVED, 'archived hit'],
+    [OTHER, 'current hit'],
+  ], 'eligible hits remain visible as the interim projection under Show')
+  await waitUntil(() => searchCalls.length === 2, 'the show-filter replacement search starts')
+  assert.deepEqual(searchCalls[1], { query: 'needle', archived: 'include' })
+  held[1]!.resolve({ items: [{ sessionId: ARCHIVED, snippet: 'fresh show hit' }], hasMore: false, complete: true })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === true,
+    'the show-filter page settles complete')
+
+  view.setFilter('only')
+  await waitUntil(() => searchCalls.length === 3, 'the only-filter replacement search starts')
+  assert.deepEqual(searchCalls[2], { query: 'needle', archived: 'only' })
+  assert.equal(snapshots.at(-1)?.searchState, 'loading')
+  assert.equal(snapshots.at(-1)?.hasMore, false)
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => result.row.id), [ARCHIVED],
+    'only the archived interim hit remains projected under Only')
+  held[2]!.resolve({ items: [{ sessionId: ARCHIVED, snippet: 'only archived hit' }], hasMore: false, complete: false })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === false,
+    'the only-filter incomplete page settles')
+
+  const callsBeforeLoss = searchCalls.length
+  facts.finishCurrent()
+  await waitUntil(() => snapshots.at(-1)?.workspace?.baselineProven === false
+    && snapshots.at(-1)?.searchState === 'unavailable', 'the proof loss marks content search unavailable')
+  assert.equal(snapshots.at(-1)?.hasMore, false)
+  assert.deepEqual(snapshots.at(-1)?.searchResults, [], 'the withdrawn archive page is cleared')
+  // Negative observation window: the full debounce interval must pass with no dispatch.
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(searchCalls.length, callsBeforeLoss, 'no content request dispatches while proof is unknown')
+
+  searchHolds = false
+  livePage = { items: [{ sessionId: ARCHIVED, snippet: 'recovered archived hit' }], hasMore: false, complete: true }
+  facts.rollGeneration()
+  facts.push({ type: 'baseline', items: [WORKSPACE], archivedSessionIds: [ARCHIVED], pinnedSessionIds: [] })
+  await waitUntil(() => searchCalls.length === callsBeforeLoss + 1, 'the recovered proven baseline reissues one search')
+  assert.deepEqual(searchCalls.at(-1), { query: 'needle', archived: 'only' })
+  await waitUntil(() => snapshots.at(-1)?.searchState === 'ready' && snapshots.at(-1)?.searchComplete === true,
+    'the recovered page settles complete')
+  assert.deepEqual(snapshots.at(-1)?.searchResults.map(result => [result.row.id, result.snippet]), [
+    [ARCHIVED, 'recovered archived hit'],
+  ])
 })

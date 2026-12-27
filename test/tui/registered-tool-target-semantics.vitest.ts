@@ -17,6 +17,7 @@
  * @module @xmoon76/dsh-pi-tui/registered-tool-target-semantics.test
  */
 
+import { registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import assert from 'node:assert/strict'
 import { afterAll, test } from 'vitest'
 import { fakeAgentModel } from '../support/agent-model-double.ts'
@@ -164,7 +165,7 @@ const owner: Agent = {
   runMaintenance: (task: (signal: AbortSignal) => unknown) => task(new AbortController().signal),
   whenIdle: () => Promise.resolve(),
 } as unknown as Agent
-await ctx.agents.register(owner)
+await registerTestAgent(ctx, owner)
 
 /** The EXACT scoped lookup the production bootstrap presenter performs. */
 const registry = (name: string): ToolDefinitionLike | undefined =>

@@ -125,7 +125,6 @@ export interface RunnerHarness {
   readonly defaultModel: unknown
   readonly llm: unknown
   readonly createOptions: { provider?: string; model?: string; reasoningEffort?: string }[]
-  readonly createInheritedEventCounts: (number | undefined)[]
   readonly createSignals: (AbortSignal | undefined)[]
   readonly resumeSignals: (AbortSignal | undefined)[]
   readonly createdSessions: FakeSession[]
@@ -302,7 +301,6 @@ export function makeHarness(
   const deliveredLog: DeliveredPrompt[] = []
   const retirementEvents: string[] = []
   const createOptions: { provider?: string; model?: string; reasoningEffort?: string }[] = []
-  const createInheritedEventCounts: (number | undefined)[] = []
   const createSignals: (AbortSignal | undefined)[] = []
   const resumeSignals: (AbortSignal | undefined)[] = []
   const createdSessions: FakeSession[] = []
@@ -377,17 +375,14 @@ export function makeHarness(
       await resumeGate?.(String(resumeSessionId))
       return handle
     },
-    create: async ({ sessionId, meta, agentOptions, setup, seed, inheritedEventCount, signal }: {
+    create: async ({ sessionId, meta, agentOptions, setup, signal }: {
       sessionId: unknown
       meta?: { readonly cwd?: string }
       agentOptions?: { provider?: string; model?: string; reasoningEffort?: string }
       setup?: (agentCtx: unknown, agent: Agent) => unknown
-      seed?: readonly SessionEvent[]
-      inheritedEventCount?: number
       signal?: AbortSignal
     }) => {
       createOptions.push({ ...agentOptions })
-      createInheritedEventCounts.push(inheritedEventCount)
       createSignals.push(signal)
       if (createGate !== undefined) await createGate()
       const id = String(sessionId)
@@ -397,7 +392,7 @@ export function makeHarness(
         // directory (the Direct adapter passes the Workspace path); `home` is
         // only the fixture fallback for creates without one.
         header: { id, cwd: meta?.cwd ?? home, createdAt: Date.now(), version: SESSION_FORMAT_VERSION },
-        events: seed === undefined ? sessionEvents('created answer') : [...seed],
+        events: sessionEvents('created answer'),
       })
       createdSessions.push(session)
       persisted.set(id, session)
@@ -495,7 +490,7 @@ export function makeHarness(
   const subagentsService = typeof subagents === 'function'
     ? (subagents as (events: string[]) => unknown)(retirementEvents)
     : subagents
-  return { persistence, sessionQuery, agents, sessions, defaultModel, llm, createOptions, createInheritedEventCounts, createSignals, resumeSignals, createdSessions, commands, subagents: subagentsService, retirementEvents, commandSettlements, resumeSessionIds, disposeFailures, promptAcceptance, delivered: deliveredLog, liveAgents: () => [...live.values()] as Array<{ status: string }> }
+  return { persistence, sessionQuery, agents, sessions, defaultModel, llm, createOptions, createSignals, resumeSignals, createdSessions, commands, subagents: subagentsService, retirementEvents, commandSettlements, resumeSessionIds, disposeFailures, promptAcceptance, delivered: deliveredLog, liveAgents: () => [...live.values()] as Array<{ status: string }> }
 }
 
 export async function settle(): Promise<void> {

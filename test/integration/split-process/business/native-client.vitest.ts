@@ -3863,3 +3863,48 @@ test('preserves pending interactions across native root startup and replacement'
     if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, 'split-process startup cleanup failed')
   }
 })
+
+test('installed Native Client searchSessions reads the real indexed Provider with authoritative availability and completeness', { timeout: 900_000 }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  let client: NativeClient | undefined
+  let host: SplitProcessHostHandle | undefined
+  let handle: NativeSession | undefined
+  try {
+    const { attach: attachNativeClient } = await loadInstalledNative(scene)
+    host = await scene.startHost({ scenario: 'long-turn' })
+    client = await attachInstalled(scene, host, attachNativeClient)
+    const created = await createPr4WorkspaceSession(scene, client, 'search')
+    handle = ok(await client.openSession(created.sessionId), 'search: openSession')
+    const needle = `nativesearch${randomUUID().slice(0, 12)}`
+    await promptAndSettle(scene, created.sessionId, handle, `Searchable content ${needle}`, 'search prompt')
+
+    const deadline = Date.now() + 60_000
+    let result = await client.searchSessions(needle)
+    while (!(result.kind === 'ok' && result.value.complete) && Date.now() < deadline) {
+      await sleep(100)
+      result = await client.searchSessions(needle)
+    }
+    assert(result.kind === 'ok', `search result: ${resultSummary(result)}`)
+    expect(result.value.available, 'the official full-text provider is available').toBe(true)
+    expect(result.value.complete, 'the bounded wait observed a complete index').toBe(true)
+    expect(result.value.items.some(item =>
+      item.sessionId === created.sessionId && item.snippet.includes(needle)),
+    'the real indexed prompt text returns the exact Session hit').toBe(true)
+
+    const miss = ok(await client.searchSessions(`absent-${needle}-missing`), 'search miss')
+    expect(miss.available).toBe(true)
+    expect(miss.complete).toBe(true)
+    expect(miss.items).toEqual([])
+    await handle.close()
+    handle = undefined
+    await client.close()
+    client = undefined
+  } finally {
+    try { await handle?.close() } catch { /* primary failure keeps priority */ }
+    try { await client?.close() } catch { /* primary failure keeps priority */ }
+    try { if (host !== undefined && !host.exited) await scene.stopHost(host) } catch { /* primary failure keeps priority */ }
+    restoreEnv()
+    await scene.dispose()
+  }
+})

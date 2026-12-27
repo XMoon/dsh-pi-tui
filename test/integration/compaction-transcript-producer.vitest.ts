@@ -105,7 +105,10 @@ async function bootProducer(life: ReturnType<typeof testLifecycle>, label: strin
   // `auto: false` disables pressure/model-switch/overflow triggers: every
   // compaction event in this file comes from the explicit official entry point.
   const compact = new FixtureCompactionEngine(ctx, { auto: false })
-  const agent = await ctx.agentLoop.create(SessionId(label), { provider: MODEL, model: MODEL })
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId(label),
+    agentOptions: { provider: MODEL, model: MODEL },
+  })
   return { ctx, agent, compact, adapter }
 }
 

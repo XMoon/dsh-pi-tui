@@ -25,6 +25,7 @@
  */
 
 import type { Context, Fiber } from '@deepseek-ai/cordis'
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import type { TypertGateway } from '@deepseek-ai/dsh-api-gateway'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import { apply as applyApiRemotes, inject as apiRemotesInject } from '@deepseek-ai/dsh-api-remotes'
@@ -84,7 +85,7 @@ function firstError(errors: readonly unknown[]): Error {
  * unary and the streaming path; the carrier never creates, caches, or disposes
  * a Peer of its own. */
 function createInProcessCarrier(hostContext: Context): InProcessHostCarrier {
-  const connection = hostContext.connection
+  const connection = hostContext.reflect.get('connection') as HostConnectionHandle
   const peer = connection.browserPeer
   const shared = connection.createSharedFetchHandler('/api')
   const gateway: TypertGateway = hostContext.typertGateway
