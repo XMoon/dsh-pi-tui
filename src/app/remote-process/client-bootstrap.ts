@@ -1526,7 +1526,14 @@ async function startSurfaceLocalClient(
                   break
                 case 'baseline':
                 case 'replace':
-                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, items: frame.items })
+                  emit({
+                    phase: 'workspaces-frame',
+                    handle: logicalHandle,
+                    seq: frameSeq,
+                    type: frame.type,
+                    items: frame.items,
+                    ...(frame.environments === undefined ? {} : { environments: frame.environments }),
+                  })
                   break
                 case 'upsert':
                   emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, workspace: frame.workspace })
@@ -1536,6 +1543,12 @@ async function startSurfaceLocalClient(
                   break
                 case 'order':
                   emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, workspaceIds: frame.workspaceIds })
+                  break
+                case 'environment':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, environment: frame.environment })
+                  break
+                case 'environmentRemoved':
+                  emit({ phase: 'workspaces-frame', handle: logicalHandle, seq: frameSeq, type: frame.type, environmentId: frame.environmentId })
                   break
               }
             }

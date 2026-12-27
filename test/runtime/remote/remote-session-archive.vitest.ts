@@ -9,8 +9,19 @@
  */
 
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { test } from 'vitest'
 import { RemoteSessionArchive } from '../../../src/runtime/remote/session-archive-remote.ts'
+import {
+  RemoteSessionArchiveMutation,
+  type RemoteWorkspaceArchiveNamespaceLike,
+} from '../../../src/runtime/remote/session-archive-mutation-remote.ts'
+import type {
+  RemoteConnectionGeneration,
+  RemoteConnectionGenerationSource,
+  RemoteReadResult,
+} from '../../../src/runtime/remote/session-reader-remote.ts'
+import type { WorkspaceEnvironmentResource } from '../../../src/runtime/session-workspace-facts-port.ts'
 
 interface Recorded {
   readonly url: string
@@ -128,4 +139,238 @@ test('open propagates caller abort before dispatch and through the stream', asyn
   assert.deepEqual([...(await reader.read()).value ?? []], [1])
   abortMid.abort(new Error('export aborted'))
   await assert.rejects(() => reader.read(), /export aborted/u)
+})
+
+const ENV_A = 'env-a'
+const ENV_RESOURCES: readonly WorkspaceEnvironmentResource[] = [
+  { kind: 'dir', path: '/host/a' },
+  { kind: 'dir', path: '/host/extra' },
+]
+
+function workspaceMutation(overrides: Partial<RemoteWorkspaceArchiveNamespaceLike> = {}): {
+  readonly namespace: RemoteWorkspaceArchiveNamespaceLike
+} {
+  return {
+    namespace: {
+      archiveSession: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      unarchiveSession: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      pinSession: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      unpinSession: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      rename: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      delete: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      insertBefore: async () => ({ ok: false, error: { code: 'workspace/unavailable', message: 'not scripted' } }),
+      ...overrides,
+    },
+  }
+}
+
+function mutationGeneration(): {
+  readonly source: RemoteConnectionGenerationSource
+  set(next: RemoteConnectionGeneration | undefined): void
+} {
+  let current: RemoteConnectionGeneration | undefined = { id: 'gen-1' }
+  return {
+    source: {
+      getSnapshot: () => current,
+      subscribe: () => () => {},
+    },
+    set: (next) => { current = next },
+  }
+}
+
+test('updateWorkspaceEnvironment uses the single-argument generated method and returns the detached ACK environment', async () => {
+  const calls: unknown[][] = []
+  const { namespace } = workspaceMutation({
+    updateEnvironment: async function (...args: unknown[]): Promise<RemoteReadResult<{ readonly environment: { readonly environmentId: string; readonly resources: readonly { readonly kind: string; readonly path: string }[] } }>> {
+      calls.push(args)
+      return { ok: true, value: { environment: { environmentId: ENV_A, resources: ENV_RESOURCES } } }
+    },
+  })
+  const generation = mutationGeneration()
+  const port = new RemoteSessionArchiveMutation(namespace, generation.source)
+  assert.deepEqual(await port.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES), {
+    kind: 'environment-updated',
+    environment: { environmentId: ENV_A, resources: ENV_RESOURCES },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.length, 1, 'the generated updateEnvironment accepts ONE request object, never an AbortSignal')
+  assert.deepEqual(calls[0]![0], { environmentId: ENV_A, resources: ENV_RESOURCES })
+})
+
+test('updateWorkspaceEnvironment maps both environment refusal codes to a definite refusal', async () => {
+  for (const code of ['workspace/environment-not-found', 'workspace/environment-resources-invalid']) {
+    const { namespace } = workspaceMutation({
+      updateEnvironment: async () => ({ ok: false, error: { code, message: `refused ${code}` } }),
+    })
+    const port = new RemoteSessionArchiveMutation(namespace, mutationGeneration().source)
+    assert.deepEqual(await port.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES), {
+      kind: 'refused',
+      code,
+      message: `refused ${code}`,
+    })
+  }
+})
+
+test('updateWorkspaceEnvironment classifies a malformed ACK as indeterminate after dispatch', async () => {
+  for (const value of [
+    { environment: { environmentId: ENV_A, resources: [] } },
+    { environment: null },
+    null,
+  ]) {
+    const { namespace } = workspaceMutation({
+      updateEnvironment: async () => ({ ok: true, value }) as never,
+    })
+    const port = new RemoteSessionArchiveMutation(namespace, mutationGeneration().source)
+    const result = await port.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES)
+    assert.equal(result.kind, 'indeterminate', 'an ACKed malformed write is never an uncaught throw or a refusal')
+  }
+})
+
+test('updateWorkspaceEnvironment returns indeterminate without retrying when the generation changes mid-request', async () => {
+  const generation = mutationGeneration()
+  let calls = 0
+  const { namespace } = workspaceMutation({
+    updateEnvironment: async () => {
+      calls += 1
+      generation.set({ id: 'gen-2' })
+      return { ok: true, value: { environment: { environmentId: ENV_A, resources: ENV_RESOURCES } } }
+    },
+  })
+  const port = new RemoteSessionArchiveMutation(namespace, generation.source)
+  const result = await port.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES)
+  assert.equal(result.kind, 'indeterminate')
+  assert.equal(calls, 1, 'the dispatched write is never retried')
+})
+
+test('updateWorkspaceEnvironment prechecks are definite refusals with zero RPC', async () => {
+  const generation = mutationGeneration()
+  let calls = 0
+  const { namespace } = workspaceMutation({
+    updateEnvironment: async () => {
+      calls += 1
+      return { ok: true, value: { environment: { environmentId: ENV_A, resources: ENV_RESOURCES } } }
+    },
+  })
+  const port = new RemoteSessionArchiveMutation(namespace, generation.source)
+  assert.deepEqual(await port.updateWorkspaceEnvironment('', ENV_RESOURCES), {
+    kind: 'refused',
+    code: 'gateway/bad-request',
+    message: 'environment id is required',
+  })
+  assert.equal((await port.updateWorkspaceEnvironment(ENV_A, [])).kind, 'refused')
+  assert.equal((await port.updateWorkspaceEnvironment(ENV_A, []) as { code?: string }).code, 'workspace/environment-resources-invalid')
+  assert.equal(calls, 0)
+
+  generation.set(undefined)
+  assert.equal((await port.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES)).kind, 'refused')
+  generation.set({ id: 'gen-1' })
+  const withoutMethod = new RemoteSessionArchiveMutation(workspaceMutation().namespace, generation.source)
+  const unavailable = await withoutMethod.updateWorkspaceEnvironment(ENV_A, ENV_RESOURCES)
+  assert.equal(unavailable.kind, 'refused')
+  assert.equal((unavailable as { code?: string }).code, 'gateway/invocation-unavailable')
+  assert.equal(calls, 0, 'no precheck dispatches an RPC')
+})
+
+test('checkWorkspaceEnvironmentResources calls the single-argument generated probe and returns unavailable paths', async () => {
+  const calls: unknown[][] = []
+  const { namespace } = workspaceMutation({
+    checkResources: async function (...args: unknown[]): Promise<RemoteReadResult<{ readonly unavailable: readonly WorkspaceEnvironmentResource[] }>> {
+      calls.push(args)
+      return { ok: true, value: { unavailable: [{ kind: 'dir', path: '/host/missing' }] } }
+    },
+  })
+  const port = new RemoteSessionArchiveMutation(namespace, mutationGeneration().source)
+  const controller = new AbortController()
+  assert.deepEqual(await port.checkWorkspaceEnvironmentResources(ENV_RESOURCES, controller.signal), {
+    kind: 'ok',
+    unavailablePaths: ['/host/missing'],
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.length, 1, 'the generated checkResources accepts ONE request object, never an AbortSignal')
+  assert.deepEqual(calls[0]![0], { resources: ENV_RESOURCES })
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0, 'the abort listener is removed on settlement')
+})
+
+test('checkWorkspaceEnvironmentResources cancels client-side with zero RPC before dispatch and one-shot abort cleanup in flight', async () => {
+  let calls = 0
+  let release!: (result: RemoteReadResult<{ readonly unavailable: readonly WorkspaceEnvironmentResource[] }>) => void
+  const { namespace } = workspaceMutation({
+    checkResources: async () => {
+      calls += 1
+      return await new Promise((resolve) => { release = resolve })
+    },
+  })
+  const port = new RemoteSessionArchiveMutation(namespace, mutationGeneration().source)
+  const preAborted = new AbortController()
+  preAborted.abort()
+  assert.deepEqual(await port.checkWorkspaceEnvironmentResources(ENV_RESOURCES, preAborted.signal), {
+    kind: 'unavailable',
+    message: 'Workspace folder check cancelled',
+  })
+  assert.equal(calls, 0, 'a pre-aborted probe dispatches no Host RPC')
+
+  const controller = new AbortController()
+  const pending = port.checkWorkspaceEnvironmentResources(ENV_RESOURCES, controller.signal)
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 1)
+  controller.abort()
+  assert.deepEqual(await pending, {
+    kind: 'unavailable',
+    message: 'Workspace folder check cancelled',
+  })
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0, 'the one-shot listener is removed')
+  // The late Host rejection is absorbed by the .then error branch and never
+  // surfaces as an unhandled rejection after the short-circuit.
+  release({ ok: false, error: { code: 'gateway/internal', message: 'late' } })
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+})
+
+test('checkWorkspaceEnvironmentResources classifies generation loss, thrown dispatch, and access/capability errors honestly', async () => {
+  const resources = ENV_RESOURCES
+  const empty = new RemoteSessionArchiveMutation(workspaceMutation().namespace, mutationGeneration().source)
+  assert.deepEqual(await empty.checkWorkspaceEnvironmentResources([]), { kind: 'ok', unavailablePaths: [] })
+
+  const missing = new RemoteSessionArchiveMutation(workspaceMutation().namespace, mutationGeneration().source)
+  assert.equal((await missing.checkWorkspaceEnvironmentResources(resources)).kind, 'unavailable')
+  const noGeneration = mutationGeneration()
+  noGeneration.set(undefined)
+  const noConn = new RemoteSessionArchiveMutation(workspaceMutation({
+    checkResources: async () => ({ ok: true, value: { unavailable: [] } }),
+  }).namespace, noGeneration.source)
+  assert.equal((await noConn.checkWorkspaceEnvironmentResources(resources)).kind, 'unavailable')
+
+  for (const code of ['remote-access/denied', 'gateway/invocation-unavailable']) {
+    const port = new RemoteSessionArchiveMutation(workspaceMutation({
+      checkResources: async () => ({ ok: false, error: { code, message: `denied ${code}` } }),
+    }).namespace, mutationGeneration().source)
+    assert.deepEqual(await port.checkWorkspaceEnvironmentResources(resources), {
+      kind: 'refused',
+      code,
+      message: `denied ${code}`,
+    })
+  }
+
+  const otherFailure = new RemoteSessionArchiveMutation(workspaceMutation({
+    checkResources: async () => ({ ok: false, error: { code: 'gateway/internal', message: 'internal' } }),
+  }).namespace, mutationGeneration().source)
+  assert.equal((await otherFailure.checkWorkspaceEnvironmentResources(resources)).kind, 'unavailable')
+
+  const thrown = new RemoteSessionArchiveMutation(workspaceMutation({
+    checkResources: async () => { throw new Error('carrier lost') },
+  }).namespace, mutationGeneration().source)
+  assert.deepEqual(await thrown.checkWorkspaceEnvironmentResources(resources), {
+    kind: 'unavailable',
+    message: 'carrier lost',
+  })
+
+  const generation = mutationGeneration()
+  const raced = new RemoteSessionArchiveMutation(workspaceMutation({
+    checkResources: async () => {
+      generation.set({ id: 'gen-2' })
+      return { ok: true, value: { unavailable: [] } }
+    },
+  }).namespace, generation.source)
+  assert.equal((await raced.checkWorkspaceEnvironmentResources(resources)).kind, 'unavailable',
+    'a settled probe on a replaced generation is never published as current')
 })

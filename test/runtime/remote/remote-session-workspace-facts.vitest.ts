@@ -634,13 +634,13 @@ test('the Workspace stream forwards baseline + every official increment includin
   const got: unknown[] = []
   for await (const frame of handle) got.push(frame)
   assert.deepEqual(got, [
-    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }, { workspaceId: 'spare', path: '/host/spare', title: 'Workspace spare', sessionIds: [] }] },
+    { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], environments: [], items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'] }, { workspaceId: 'spare', path: '/host/spare', title: 'Workspace spare', sessionIds: [] }] },
     { type: 'upsert', workspace: { workspaceId: 'b', path: '/host/b', title: 'Workspace b', sessionIds: [] } },
     { type: 'order', workspaceIds: ['b', 'a', 'spare'] },
     { type: 'archived', archivedSessionIds: ['s9'] },
     { type: 'pinned', pinnedSessionIds: ['s1'] },
     { type: 'remove', workspaceId: 'a' },
-    { type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'c', path: '/host/c', title: 'Workspace c', sessionIds: [] }] },
+    { type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], environments: [], items: [{ workspaceId: 'c', path: '/host/c', title: 'Workspace c', sessionIds: [] }] },
   ])
   assert.equal(workspace.follows(), 1)
   assert.equal(workspace.disposed(), 1, 'the per-open stream is disposed exactly once')
@@ -649,11 +649,13 @@ test('the Workspace stream forwards baseline + every official increment includin
   assert.equal(workspace.disposed(), 1)
 })
 
-test('environment increments after a baseline are omitted while the affected Workspace upsert and removal continue', async () => {
+test('environment increments and removals forward as detached environment facts beside Workspace updates', async () => {
+  const envA = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/a' }] }
+  const envUpdated = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/a' }, { kind: 'dir' as const, path: '/host/a-extra' }] }
   const workspace = workspaceNamespace([
-    { type: 'baseline', value: { items: [workspaceView('a', ['s1'])] } },
-    { type: 'environment', environment: { environmentId: 'env-a' } },
-    { type: 'upsert', workspace: { ...workspaceView('a', ['s1']), path: '/host/a-moved' } },
+    { type: 'baseline', value: { items: [{ ...workspaceView('a', ['s1']), defaultEnvironmentId: 'env-a' }], environments: [envA] } },
+    { type: 'environment', environment: envUpdated },
+    { type: 'upsert', workspace: { ...workspaceView('a', ['s1']), path: '/host/a-moved', defaultEnvironmentId: 'env-a' } },
     { type: 'environmentRemoved', environmentId: 'env-a' },
     { type: 'remove', workspaceId: 'a' },
   ])
@@ -661,14 +663,26 @@ test('environment increments after a baseline are omitted while the affected Wor
   const handle = h.facts.followWorkspaces()
   const got: WorkspaceFactsFrame[] = []
   for await (const frame of handle) got.push(frame)
-  assert.deepEqual(got.map(frame => frame.type), ['baseline', 'upsert', 'remove'])
-  assert.deepEqual(got[1], { type: 'upsert', workspace: { workspaceId: 'a', path: '/host/a-moved', title: 'Workspace a', sessionIds: ['s1'] } })
-  assert.equal(workspace.disposed(), 1, 'the raw environment frames never replace the semantic baseline')
+  assert.deepEqual(got.map(frame => frame.type), ['baseline', 'environment', 'upsert', 'environmentRemoved', 'remove'])
+  assert.deepEqual(got[0], {
+    type: 'baseline',
+    items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: ['s1'], defaultEnvironmentId: 'env-a' }],
+    environments: [envA],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  })
+  assert.deepEqual(got[1], { type: 'environment', environment: envUpdated })
+  assert.deepEqual(got[2], {
+    type: 'upsert',
+    workspace: { workspaceId: 'a', path: '/host/a-moved', title: 'Workspace a', sessionIds: ['s1'], defaultEnvironmentId: 'env-a' },
+  })
+  assert.deepEqual(got[3], { type: 'environmentRemoved', environmentId: 'env-a' })
+  assert.equal(workspace.disposed(), 1)
 })
 
 test('a pre-baseline environment frame is still a protocol failure, never a baseline', async () => {
   const workspace = workspaceNamespace([
-    { type: 'environment', environment: { environmentId: 'env-a' } },
+    { type: 'environment', environment: { environmentId: 'env-a', resources: [{ kind: 'dir', path: '/host/a' }] } },
   ])
   const h = harness({ workspace: workspace.namespace })
   const handle = h.facts.followWorkspaces()
@@ -680,7 +694,7 @@ test('a pre-baseline environment frame is still a protocol failure, never a base
 test('a replacement generation cannot accept an environment frame as its opening baseline', async () => {
   const stream = scriptedWorkspaceStream(() => [
     { generation: 1, frame: { type: 'baseline', value: { items: [workspaceView('old')], archivedSessionIds: [], pinnedSessionIds: [] } } },
-    { generation: 2, frame: { type: 'environment', environment: { environmentId: 'env-a' } } },
+    { generation: 2, frame: { type: 'environment', environment: { environmentId: 'env-a', resources: [{ kind: 'dir', path: '/host/a' }] } } },
     { generation: 2, frame: { type: 'upsert', workspace: workspaceView('new') } },
   ], undefined, { emitCarrierFailure: false })
   const h = harness({ workspaceStream: stream.source })
@@ -689,6 +703,117 @@ test('a replacement generation cannot accept an environment frame as its opening
   assert.equal((await iterator.next()).done, false)
   await assert.rejects(() => iterator.next(), /did not begin with a baseline/u)
   assert.deepEqual(stream.accepted, [1], 'the environment frame never publishes or accepts the replacement generation')
+})
+
+test('baseline and replace forward complete environment lists and non-empty defaultEnvironmentId', async () => {
+  const envA = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/a' }] }
+  const envB = { environmentId: 'env-b', resources: [{ kind: 'dir' as const, path: '/host/b' }] }
+  const workspace = workspaceNamespace([
+    {
+      type: 'baseline',
+      value: { items: [{ ...workspaceView('a'), defaultEnvironmentId: 'env-a' }, workspaceView('empty')], environments: [envA] },
+    },
+    {
+      type: 'replace',
+      value: { items: [{ ...workspaceView('b'), defaultEnvironmentId: 'env-b' }], environments: [envB] },
+    },
+  ])
+  const h = harness({ workspace: workspace.namespace })
+  const handle = h.facts.followWorkspaces()
+  const got: WorkspaceFactsFrame[] = []
+  for await (const frame of handle) got.push(frame)
+  assert.deepEqual(got, [
+    {
+      type: 'baseline',
+      items: [
+        { workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: [], defaultEnvironmentId: 'env-a' },
+        { workspaceId: 'empty', path: '/host/empty', title: 'Workspace empty', sessionIds: [] },
+      ],
+      environments: [envA],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+    {
+      type: 'replace',
+      items: [{ workspaceId: 'b', path: '/host/b', title: 'Workspace b', sessionIds: [], defaultEnvironmentId: 'env-b' }],
+      environments: [envB],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  ])
+})
+
+test('recovering environment frames forward with transport provenance and a new baseline replaces the environment set', async () => {
+  const envInitial = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/a' }] }
+  const envUpdated = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/a' }, { kind: 'dir' as const, path: '/host/extra' }] }
+  const envReplacement = { environmentId: 'env-a', resources: [{ kind: 'dir' as const, path: '/host/replacement' }] }
+  const stream = scriptedWorkspaceStream(() => [
+    {
+      generation: 1,
+      frame: {
+        type: 'baseline',
+        value: {
+          items: [{ ...workspaceView('a'), defaultEnvironmentId: 'env-a' }],
+          environments: [envInitial],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      },
+    },
+    { generation: 1, frame: { type: 'environment', environment: envUpdated } },
+    { generation: 1, frame: { type: 'environmentRemoved', environmentId: 'env-a' } },
+    {
+      generation: 2,
+      frame: {
+        type: 'baseline',
+        value: {
+          items: [{ ...workspaceView('a'), defaultEnvironmentId: 'env-a' }],
+          environments: [envReplacement],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      },
+    },
+  ])
+  const h = harness({ workspaceStream: stream.source })
+  const handle = h.facts.followWorkspaces(undefined, 'recovering')
+  const iterator = handle[Symbol.asyncIterator]()
+  const frames: WorkspaceFactsFrame[] = []
+  for (let index = 0; index < 5; index += 1) frames.push((await iterator.next()).value)
+  handle.dispose()
+  await iterator.next()
+  assert.deepEqual(frames[1], { type: 'environment', environment: envUpdated, transportGeneration: { id: 'gen-1' } })
+  assert.deepEqual(frames[2], { type: 'environmentRemoved', environmentId: 'env-a', transportGeneration: { id: 'gen-1' } })
+  assert.deepEqual(frames[3], { type: 'invalidated', reason: 'reconnecting' })
+  assert.deepEqual(frames[4], {
+    type: 'baseline',
+    items: [{ workspaceId: 'a', path: '/host/a', title: 'Workspace a', sessionIds: [], defaultEnvironmentId: 'env-a' }],
+    environments: [envReplacement],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    transportGeneration: { id: 'gen-1' },
+  })
+})
+
+test('malformed and empty environment frames fail loud instead of fabricating an environment', async () => {
+  const malformed: Array<{ readonly label: string; readonly pattern: RegExp; readonly environment: unknown }> = [
+    { label: 'environment id', pattern: /environment id/u, environment: { environmentId: '', resources: [{ kind: 'dir', path: '/host/a' }] } },
+    { label: 'empty resources', pattern: /resource list/u, environment: { environmentId: 'env-a', resources: [] } },
+    { label: 'resource kind', pattern: /not a directory path/u, environment: { environmentId: 'env-a', resources: [{ kind: 'file', path: '/host/a' }] } },
+    { label: 'resource path', pattern: /not a directory path/u, environment: { environmentId: 'env-a', resources: [{ kind: 'dir', path: '' }] } },
+  ]
+  for (const { label, pattern, environment } of malformed) {
+    const workspace = workspaceNamespace([
+      { type: 'baseline', value: { items: [workspaceView('a')], environments: [] } },
+      { type: 'environment', environment: environment as never },
+    ])
+    const h = harness({ workspace: workspace.namespace })
+    const handle = h.facts.followWorkspaces()
+    await assert.rejects(async () => {
+      for await (const _frame of handle) { /* consume */ }
+    }, pattern)
+    assert.equal(workspace.disposed(), 1, `${label}: the malformed frame disposes the stream`)
+  }
 })
 
 test('a raw baseline without complete archive/pin sets is rejected, never an empty ready state', async () => {
@@ -729,7 +854,7 @@ test('a generation replacement ends the open Workspace stream', async () => {
   workspace.onFrame(index => { if (index === 1) h.setGeneration('gen-2') })
   const iterator = handle[Symbol.asyncIterator]()
   const first = await iterator.next()
-  assert.deepEqual(first, { done: false, value: { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [] } })
+  assert.deepEqual(first, { done: false, value: { type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], environments: [], items: [] } })
   await assert.rejects(() => iterator.next(), SupersededReadError)
   assert.equal(workspace.disposed(), 1)
 })

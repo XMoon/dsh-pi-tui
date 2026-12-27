@@ -1103,6 +1103,142 @@ test('Remote New fails closed without latching single-flight and retries after c
   }
 })
 
+test('the real /sessions PiTUI assembly forwards folder probes and updates through ReadOwner and the lease', async () => {
+  const h = harness({ currentSessionId: CURRENT })
+  const observation = h.runner.workspaceArchive
+  assert.ok(observation, 'the harness Client-root observation is the real one')
+  const checks: Array<{ readonly resources: readonly import('../../src/runtime/session-workspace-facts-port.ts').WorkspaceEnvironmentResource[]; readonly signal: AbortSignal | undefined }> = []
+  const updates: Array<{ readonly environmentId: string; readonly paths: readonly string[] }> = []
+  const mutation: import('../../src/runtime/session-archive-mutation-port.ts').SessionArchiveMutationPort = {
+    archiveCurrentSupported: true,
+    archive: async () => ({ kind: 'archived', stopRequested: false }),
+    unarchive: async () => ({ kind: 'unarchived' }),
+    pin: async () => ({ kind: 'pinned' }),
+    unpin: async () => ({ kind: 'unpinned' }),
+    renameWorkspace: async (workspaceId, title) => ({ kind: 'renamed', workspaceId, title }),
+    removeWorkspace: async workspaceId => ({ kind: 'removed', workspaceId }),
+    moveWorkspace: async () => ({ kind: 'moved', workspaceIds: [] }),
+    archiveAllWorkspaceSessions: async workspaceId => ({
+      kind: 'archived-all', workspaceId, archivedSessionIds: [], newlyArchivedSessionIds: [],
+    }),
+    updateWorkspaceEnvironment: async (environmentId, resources) => {
+      updates.push({ environmentId, paths: resources.map(resource => resource.path) })
+      return { kind: 'environment-updated', environment: { environmentId, resources } }
+    },
+    checkWorkspaceEnvironmentResources: async (resources, signal) => {
+      checks.push({ resources, signal })
+      return await new Promise(resolve => {
+        const cancel = (): void => resolve({ kind: 'unavailable', message: 'Workspace folder check cancelled' })
+        if (signal?.aborted === true) {
+          cancel()
+          return
+        }
+        signal?.addEventListener('abort', cancel, { once: true })
+      })
+    },
+  }
+  const { SessionArchiveActionOwner } = await import('../../src/app/command/session-archive-action.ts')
+  const actionOwner = new SessionArchiveActionOwner({
+    mutation,
+    observation,
+    hasUnresolvedContent: () => false,
+    currentSessionId: () => CURRENT,
+    beginClientWrite: () => () => {},
+    diag: h.runner.diag,
+  })
+  ;(h.runner as unknown as { sessionArchiveAction?: typeof actionOwner }).sessionArchiveAction = actionOwner
+  let captured: Parameters<TuiApp['openSessionWorkspace']>[0] | undefined
+  const originalOpen = TuiApp.prototype.openSessionWorkspace
+  TuiApp.prototype.openSessionWorkspace = function (this: TuiApp, options) {
+    captured = options
+    return originalOpen.call(this, options)
+  }
+  try {
+    await h.runSessions('')
+    await h.vt.waitForRender()
+    const envFact = {
+      environmentId: 'env-assembly',
+      resources: [
+        { kind: 'dir' as const, path: '/ws/env' },
+        { kind: 'dir' as const, path: '/ws/extra' },
+      ],
+    }
+    h.facts.handles[0]!.push({
+      type: 'baseline',
+      items: [{
+        workspaceId: 'ws-assembly',
+        path: '/ws/env',
+        title: 'Env Workspace',
+        sessionIds: [CURRENT],
+        defaultEnvironmentId: 'env-assembly',
+      }],
+      environments: [envFact],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    })
+    await waitUntil(() => h.view().includes('Env Workspace · 1'), 'the environment baseline paints the Folder')
+    let folderSelected = false
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (/^> .*Env Workspace/m.test(h.view())) {
+        folderSelected = true
+        break
+      }
+      h.vt.sendInput('\t')
+      await h.vt.waitForRender()
+    }
+    assert.ok(folderSelected, `the Folder is selected:\n${h.view()}`)
+    h.vt.sendInput('\x1bOR')
+    await h.vt.waitForRender()
+    await waitUntil(() => h.view().includes('Workspace Actions'), 'Folder Actions opened from the real lease')
+    h.vt.sendInput('e')
+    await h.vt.waitForRender()
+    await waitUntil(() => h.view().includes('Edit folders · Env Workspace'), 'the folders editor opened')
+    await waitUntil(() => checks.length === 1, 'the panel-driven probe reached the mutation port')
+    assert.ok(captured?.onUpdateWorkspaceEnvironment !== undefined,
+      'the PiTUI presentation forwarded the ReadOwner-wrapped update option')
+    assert.ok(captured.onCheckWorkspaceEnvironmentResources !== undefined,
+      'the PiTUI presentation forwarded the ReadOwner-wrapped check option')
+    assert.ok(checks[0]?.signal !== undefined, 'the probe carries the ReadOwner-composed signal')
+    assert.equal(checks[0]?.signal?.aborted, false)
+
+    const external = new AbortController()
+    const viaCaptured = captured.onCheckWorkspaceEnvironmentResources!(
+      [{ kind: 'dir', path: '/ws/env' }],
+      external.signal,
+    )
+    await waitUntil(() => checks.length === 2, 'the captured option reaches the action owner')
+    assert.notEqual(checks[1]?.signal, external.signal,
+      'ReadOwner composes AbortSignal.any instead of forwarding a raw caller signal')
+    assert.equal(checks[1]?.signal?.aborted, false)
+    external.abort()
+    await waitUntil(() => checks[1]?.signal?.aborted === true, 'the caller abort reaches the composed signal')
+    assert.equal((await viaCaptured).kind, 'unavailable')
+
+    for (let step = 0; step < 5; step += 1) {
+      const view = h.view()
+      if (!view.includes('Edit folders ·') && !view.includes('Workspace Actions') && !view.includes('Sessions ·')) break
+      h.vt.sendInput('\x1b')
+      await h.vt.waitForRender()
+    }
+    await waitUntil(() => {
+      const view = h.view()
+      return !view.includes('Edit folders ·') && !view.includes('Workspace Actions') && !view.includes('Sessions ·')
+    }, 'the leased Session Workspace closes')
+    assert.equal(checks[0]?.signal?.aborted, true,
+      'closing the panel aborts its in-flight probe through the ReadOwner signal')
+    const afterClose = await captured.onUpdateWorkspaceEnvironment!(
+      { workspaceId: 'ws-assembly', viewRevision: 1 },
+      'env-assembly',
+      [{ kind: 'dir', path: '/ws/extra' }],
+    )
+    assert.equal(afterClose.kind, 'stale', 'the closed ReadOwner panel refuses an environment update')
+    assert.deepEqual(updates, [], 'no lease-fenced update reaches the mutation port after close')
+  } finally {
+    TuiApp.prototype.openSessionWorkspace = originalOpen
+    h.close()
+  }
+})
+
 test('sessionless Remote New commits the first actual owner without dropping staged drafts', async () => {
   const capture = { generation: { id: 1 } }
   let cleared = 0

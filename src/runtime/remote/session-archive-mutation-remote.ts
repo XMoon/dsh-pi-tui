@@ -17,6 +17,7 @@
 
 import { safeErrorMessage } from '../process/errors.ts'
 import { detachArchiveActivity } from '../session-archive-mutation-port.ts'
+import { workspaceEnvironmentFactOf } from './session-workspace-facts-remote.ts'
 import {
   remoteFailureCode,
   remoteFailureMessage,
@@ -26,11 +27,14 @@ import type {
   SessionArchiveMutationResult,
   SessionArchiveOptions,
   SessionPinMutationResult,
+  WorkspaceEnvironmentCheckResult,
   WorkspaceMutationResult,
 } from '../session-archive-mutation-port.ts'
+import type { WorkspaceEnvironmentResource } from '../session-workspace-facts-port.ts'
 import type { RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import type { RemoteReadResult } from './session-reader-remote.ts'
 import type { RemoteConnectionGeneration } from './session-reader-remote.ts'
+import type { RemoteWorkspaceEnvironmentViewLike } from './session-lifecycle-remote.ts'
 
 /** The official generated `workspace` mutation face (`WorkspaceController`). */
 export interface RemoteWorkspaceArchiveNamespaceLike {
@@ -64,6 +68,13 @@ export interface RemoteWorkspaceArchiveNamespaceLike {
     readonly workspaceId: string
     readonly beforeWorkspaceId?: string
   }): Promise<RemoteReadResult<{ readonly workspaceIds: readonly string[] }>>
+  updateEnvironment?(request: {
+    readonly environmentId: string
+    readonly resources: readonly WorkspaceEnvironmentResource[]
+  }): Promise<RemoteReadResult<{ readonly environment: RemoteWorkspaceEnvironmentViewLike }>>
+  checkResources?(request: {
+    readonly resources: readonly WorkspaceEnvironmentResource[]
+  }): Promise<RemoteReadResult<{ readonly unavailable: readonly WorkspaceEnvironmentResource[] }>>
 }
 
 /** Proved refusals that never dispatched a business write. */
@@ -88,6 +99,8 @@ const REMOTE_PIN_REFUSAL_CODES = new Set([
 const REMOTE_WORKSPACE_REFUSAL_CODES = new Set([
   'workspace/not-found',
   'workspace/name-conflict',
+  'workspace/environment-not-found',
+  'workspace/environment-resources-invalid',
   'gateway/bad-request',
   'remote-access/denied',
   'gateway/invocation-unavailable',
@@ -265,6 +278,117 @@ export class RemoteSessionArchiveMutation implements SessionArchiveMutationPort 
       value => ({ kind: 'moved', workspaceIds: value.workspaceIds }),
       remoteWorkspaceFailureOf,
       message => ({ kind: 'indeterminate', message }))
+  }
+
+  async updateWorkspaceEnvironment(
+    environmentId: string,
+    resources: readonly WorkspaceEnvironmentResource[],
+  ): Promise<WorkspaceMutationResult> {
+    if (environmentId === '') {
+      return { kind: 'refused', code: 'gateway/bad-request', message: 'environment id is required' }
+    }
+    if (resources.length === 0) {
+      return {
+        kind: 'refused',
+        code: 'workspace/environment-resources-invalid',
+        message: 'At least one folder is required',
+      }
+    }
+    if (typeof this.workspace.updateEnvironment !== 'function') {
+      return {
+        kind: 'refused',
+        code: 'gateway/invocation-unavailable',
+        message: 'Host does not support workspace folder updates',
+      }
+    }
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'refused', code: 'workspace/unavailable', message: 'the Host connection is not ready' }
+    }
+    return this.settle(async () => await this.workspace.updateEnvironment!({ environmentId, resources }),
+      captured,
+      (value) => {
+        try {
+          return { kind: 'environment-updated', environment: workspaceEnvironmentFactOf(value.environment) }
+        } catch (error) {
+          return { kind: 'indeterminate', message: safeErrorMessage(error) }
+        }
+      },
+      remoteWorkspaceFailureOf,
+      message => ({ kind: 'indeterminate', message }))
+  }
+
+  async checkWorkspaceEnvironmentResources(
+    resources: readonly WorkspaceEnvironmentResource[],
+    signal?: AbortSignal,
+  ): Promise<WorkspaceEnvironmentCheckResult> {
+    if (signal?.aborted === true) {
+      return { kind: 'unavailable', message: 'Workspace folder check cancelled' }
+    }
+    if (resources.length === 0) return { kind: 'ok', unavailablePaths: [] }
+    if (typeof this.workspace.checkResources !== 'function') {
+      return { kind: 'unavailable', message: 'Host does not support workspace folder checks' }
+    }
+    const captured = this.generation.getSnapshot()
+    if (captured === undefined) {
+      return { kind: 'unavailable', message: 'the Host connection is not ready' }
+    }
+    const dispatched = this.workspace.checkResources({ resources }).then(
+      result => ({ kind: 'settled' as const, result }),
+      error => ({ kind: 'threw' as const, error }),
+    )
+    if (signal === undefined) {
+      return this.settleEnvironmentCheck(await dispatched, captured, signal)
+    }
+    let onAbort: (() => void) | undefined
+    const aborted = new Promise<{ readonly kind: 'aborted' }>((resolve) => {
+      onAbort = () => resolve({ kind: 'aborted' })
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    try {
+      if (signal.aborted) return { kind: 'unavailable', message: 'Workspace folder check cancelled' }
+      const outcome = await Promise.race([
+        dispatched,
+        aborted,
+      ])
+      if (outcome.kind === 'aborted') {
+        return { kind: 'unavailable', message: 'Workspace folder check cancelled' }
+      }
+      return this.settleEnvironmentCheck(outcome, captured, signal)
+    } finally {
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private settleEnvironmentCheck(
+    outcome:
+      | { readonly kind: 'settled'; readonly result: RemoteReadResult<{ readonly unavailable: readonly WorkspaceEnvironmentResource[] }> }
+      | { readonly kind: 'threw'; readonly error: unknown },
+    captured: RemoteConnectionGeneration,
+    signal: AbortSignal | undefined,
+  ): WorkspaceEnvironmentCheckResult {
+    if (signal?.aborted === true) {
+      return { kind: 'unavailable', message: 'Workspace folder check cancelled' }
+    }
+    const current = this.generation.getSnapshot()
+    if (current === undefined || !Object.is(current, captured)) {
+      return { kind: 'unavailable', message: 'the Host connection changed while the Workspace folders were checked' }
+    }
+    if (outcome.kind === 'threw') {
+      return { kind: 'unavailable', message: safeErrorMessage(outcome.error) }
+    }
+    if (!outcome.result.ok) {
+      const code = remoteFailureCode(outcome.result.error)
+      const message = remoteFailureMessage(outcome.result.error)
+      if (code === 'remote-access/denied' || code === 'gateway/invocation-unavailable') {
+        return { kind: 'refused', code, message }
+      }
+      return { kind: 'unavailable', message }
+    }
+    return {
+      kind: 'ok',
+      unavailablePaths: outcome.result.value.unavailable.map(entry => entry.path),
+    }
   }
 
   private async settle<T, Result>(

@@ -382,6 +382,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
     presentedHandleDisposed: () => presentedHandleDisposed,
     presentedHandleIsDisposed: () => latestPresentedHandle?.isDisposed(),
     latestInspector: () => latestReadSnapshot?.inspector,
+    latestSnapshot: () => latestReadSnapshot,
     publishSnapshot: (
       snapshot: SessionBrowserReadSnapshot,
       options?: { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
@@ -4630,8 +4631,12 @@ function folderWorkspaceFacts(): ReturnType<typeof pinWorkspaceFacts> {
             type: 'baseline' as const,
             archivedSessionIds: [] as const,
             pinnedSessionIds: [] as const,
+            environments: [{
+              environmentId: 'env-a',
+              resources: [{ kind: 'dir' as const, path: '/srv/a' }],
+            }],
             items: [
-              { workspaceId: 'ws-folder-a', path: '/srv/a', title: 'Alpha', sessionIds: [] },
+              { workspaceId: 'ws-folder-a', path: '/srv/a', title: 'Alpha', sessionIds: [], defaultEnvironmentId: 'env-a' },
               { workspaceId: 'ws-folder-b', path: '/srv/b', title: 'Beta', sessionIds: ['session-current', 'session-other'] },
               { workspaceId: 'ws-folder-c', path: '/srv/c', title: 'Gamma', sessionIds: [] },
             ],
@@ -5079,4 +5084,53 @@ test('an unknown local archive membership states unknown in a completed empty On
   await waitUntil('the completed Only search has no locally eligible rows', () =>
     props(pane).layout === 'cards' && props(pane).state === 'ready'
     && props(pane).empty === 'Archive unavailable — Session archive state is unknown')
+})
+
+test('the shared TSP Browser consumes environment frames without disturbing its Folder list', async (t) => {
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts)
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  const updated = {
+    environmentId: 'env-a',
+    resources: [{ kind: 'dir' as const, path: '/srv/a' }, { kind: 'dir' as const, path: '/srv/a-extra' }],
+  }
+  source.push({ type: 'environment', environment: updated })
+  await waitUntil('the accepted environment increment reaches the shared snapshot', () =>
+    m.latestSnapshot()?.workspace?.environments?.[0]?.resources.length === 2)
+  assert.deepEqual(m.latestSnapshot()?.workspace?.environments, [updated])
+  assert.ok(items(pane).some((item) => item.id === 'workspace:ws-folder-a'),
+    'the Folder list remains intact after an environment increment')
+  source.push({ type: 'environmentRemoved', environmentId: 'env-a' })
+  await waitUntil('the environment removal reaches the shared snapshot', () =>
+    m.latestSnapshot()?.workspace?.environments?.length === 0)
+  assert.ok(items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  assert.equal(m.fatals.length, 0)
+})
+
+test('a Folder outcome of environment-updated is reported as an informational notice', async (t) => {
+  const source = folderWorkspaceFacts()
+  const m = await mounted(t, archiveReader(), false, 'ready', {}, { sessionBrowser: true }, source.facts, {
+    onRenameWorkspace: async (target) => ({
+      kind: 'environment-updated',
+      workspaceId: target.workspaceId,
+      environment: { environmentId: 'env-a', resources: [{ kind: 'dir', path: '/srv/a' }] },
+      notice: 'Workspace folders updated',
+    }),
+    workspaceMoveAnchor: () => undefined,
+    workspaceOrderPosition: () => ({ hostPosition: 1, hostCount: 1 }),
+  })
+  const { pane } = m
+  await waitUntil('the Folders are listed', () => items(pane).some((item) => item.id === 'workspace:ws-folder-b'))
+  sendSelect(pane, 'workspace:ws-folder-b', picker(pane)!.id)
+  await waitUntil('the middle Folder is selected', () => props(pane).selected === 'workspace:ws-folder-b')
+  await openActions(pane)
+  await chooseMenuItem(pane, 'Rename workspace [R]')
+  await waitUntil('the Folder Rename editor is painted', () => renameInput(pane) !== undefined)
+  pane.key('\r')
+  await waitUntil('the environment-updated outcome is notified', () =>
+    sheetText(pane, 'dock').includes('Workspace folders updated'))
+  assert.ok(!sheetText(pane, 'dock').includes('! Workspace folders updated'),
+    'environment-updated is a success outcome, never an error notice')
+  assert.equal(m.fatals.length, 0)
 })

@@ -24,7 +24,11 @@ import type {
   SessionBrowserReadSnapshot,
   SessionBrowserSubject,
 } from '../../src/app/command/session-browser-presentation.ts'
-import type { SessionActivityFact } from '../../src/runtime/session-workspace-facts-port.ts'
+import type {
+  SessionActivityFact,
+  WorkspaceEnvironmentFact,
+  WorkspaceEnvironmentResource,
+} from '../../src/runtime/session-workspace-facts-port.ts'
 import type { DirectoryEntry, DirectoryListing } from '@deepseek-ai/dsh-host-directory-picker/types'
 import type { HostDirectoryBrowseOutcome } from '../../src/runtime/host-directory-browse-port.ts'
 import type { SessionMarkdownReadResult } from '../../src/runtime/session-markdown-port.ts'
@@ -114,6 +118,8 @@ function harness(options: {
   readonly onArchiveAllWorkspaceSessions?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onArchiveAllWorkspaceSessions']
   readonly workspaceMoveAnchor?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['workspaceMoveAnchor']
   readonly workspaceOrderPosition?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['workspaceOrderPosition']
+  readonly onUpdateWorkspaceEnvironment?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onUpdateWorkspaceEnvironment']
+  readonly onCheckWorkspaceEnvironmentResources?: import('../../src/app/command/session-browser-presentation.ts').SessionBrowserPanelRequest['onCheckWorkspaceEnvironmentResources']
   readonly isCurrent?: () => boolean
 } = {}): Harness {
   const columns = options.columns ?? 100
@@ -164,6 +170,10 @@ function harness(options: {
     ...(options.onArchiveAllWorkspaceSessions === undefined ? {} : { onArchiveAllWorkspaceSessions: options.onArchiveAllWorkspaceSessions }),
     ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
     ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
+    ...(options.onUpdateWorkspaceEnvironment === undefined ? {} : { onUpdateWorkspaceEnvironment: options.onUpdateWorkspaceEnvironment }),
+    ...(options.onCheckWorkspaceEnvironmentResources === undefined
+      ? {}
+      : { onCheckWorkspaceEnvironmentResources: options.onCheckWorkspaceEnvironmentResources }),
     onClose: () => { state.closes += 1 },
     initialMode: options.initialMode ?? 'browse',
     initialBrowseScope: options.initialBrowseScope ?? 'all',
@@ -9936,4 +9946,540 @@ test('an idle scheduled Session paints one whole muted chip without changing row
     }
     h.dispose()
   }
+})
+
+// ── Workspace folders editor (same lease) ──────────────────────────────────
+
+const ENV_WORKSPACE_ID = 'ws-env'
+const ENV_ID = 'env-1'
+const ENV_TITLE = 'Env'
+
+function envFactOf(paths: readonly string[]): WorkspaceEnvironmentFact {
+  return {
+    environmentId: ENV_ID,
+    resources: paths.map(path => ({ kind: 'dir' as const, path })),
+  }
+}
+
+function envSnapshot(revision = 1, paths: readonly string[] = ['/host/env', '/host/missing', '/host/extra']) {
+  return {
+    revision,
+    state: 'ready' as const,
+    facts: [{
+      workspaceId: ENV_WORKSPACE_ID,
+      path: paths[0] ?? '/host/env',
+      title: ENV_TITLE,
+      sessionIds: [CURRENT, OTHER],
+      defaultEnvironmentId: ENV_ID,
+    }],
+    environments: [envFactOf(paths)],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
+}
+
+async function openEnvironmentPage(h: Harness): Promise<void> {
+  await selectFolder(h, ENV_TITLE)
+  h.vt.sendInput('\x1bOR')
+  await h.paint()
+  assert.ok(h.view().includes('Workspace Actions'), `the Folder Actions page must open first:\n${h.view()}`)
+  h.vt.sendInput('e')
+  await h.paint()
+  await waitUntil(() => h.view().includes('Edit folders ·'), 'the folders editor is painted')
+}
+
+test('Folder Actions offers Edit folders only with the mutation capability and a held default environment', async () => {
+  const withoutCapability = harness({
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: ENV_WORKSPACE_ID, title: ENV_TITLE, notice: 'Workspace renamed' }),
+  })
+  withoutCapability.handle.setSnapshot(snapshot({ workspace: envSnapshot() }))
+  await withoutCapability.paint()
+  await selectFolder(withoutCapability, ENV_TITLE)
+  withoutCapability.vt.sendInput('\x1bOR')
+  await withoutCapability.paint()
+  assert.ok(withoutCapability.view().includes('Workspace Actions'))
+  assert.ok(!withoutCapability.view().includes('Edit folders [E]'), 'no capability paints no entry')
+  withoutCapability.dispose()
+
+  const withoutEnvironment = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+    onRenameWorkspace: async () => ({ kind: 'renamed', workspaceId: ENV_WORKSPACE_ID, title: ENV_TITLE, notice: 'Workspace renamed' }),
+  })
+  withoutEnvironment.handle.setSnapshot(snapshot({ workspace: { ...envSnapshot(), environments: [] } }))
+  await withoutEnvironment.paint()
+  await selectFolder(withoutEnvironment, ENV_TITLE)
+  withoutEnvironment.vt.sendInput('\x1bOR')
+  await withoutEnvironment.paint()
+  assert.ok(withoutEnvironment.view().includes('Workspace Actions'))
+  assert.ok(!withoutEnvironment.view().includes('Edit folders [E]'), 'a missing environment record paints no entry')
+  withoutEnvironment.dispose()
+
+  const ready = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+  })
+  ready.handle.setSnapshot(snapshot({ workspace: envSnapshot() }))
+  await ready.paint()
+  await selectFolder(ready, ENV_TITLE)
+  ready.vt.sendInput('\x1bOR')
+  await ready.paint()
+  const page = ready.view()
+  assert.ok(page.includes('Edit folders [E]'), `the ready entry is painted:\n${page}`)
+  assert.ok(page.includes('Env · /host/env (+2)'), `the additional directory count is stated:\n${page}`)
+  ready.dispose()
+})
+
+test('the folders editor probes availability, blocks Make main on unavailable rows and keeps at least one directory', async () => {
+  const checks: Array<{ readonly paths: readonly string[]; readonly signal: AbortSignal | undefined }> = []
+  let updates = 0
+  const h = harness({
+    onUpdateWorkspaceEnvironment: async () => {
+      updates += 1
+      return {
+        kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+        environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+      }
+    },
+    onCheckWorkspaceEnvironmentResources: async (resources, signal) => {
+      checks.push({ paths: resources.map(resource => resource.path), signal })
+      return { kind: 'ok', unavailablePaths: ['/host/missing'] }
+    },
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot() }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  await waitUntil(() => h.view().includes('[unavailable]'), 'the initial probe marks the unavailable row')
+  assert.equal(checks.length, 1)
+  assert.deepEqual(checks[0]?.paths, ['/host/env', '/host/missing', '/host/extra'])
+  const initial = h.view()
+  assert.ok(initial.includes('Edit folders · Env'), `the header names the editor:\n${initial}`)
+  assert.match(initial, /^> \/host\/env\s+\[main\]/m, `the main directory carries its atomic chip:\n${initial}`)
+  assert.match(initial, /^  \/host\/missing\s+\[unavailable\]/m, `the unavailable row carries its chip:\n${initial}`)
+  assert.ok(initial.includes('Add folder…'))
+  assert.ok(!initial.includes('Make main [M]'), 'index 0 is already main')
+  assert.ok(initial.includes('Remove [X]') && initial.includes('Add [A]') && initial.includes('Back [Esc]'))
+  assert.ok(!initial.includes('Save [S]'), 'no edit offers no Save')
+
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.match(h.view(), /^> \/host\/missing\s+\[unavailable\]/m, 'Down selects the unavailable row')
+  assert.ok(!h.view().includes('Make main [M]'), 'an unavailable row cannot be made main')
+  h.vt.sendInput('m')
+  await h.paint()
+  assert.match(h.view(), /^> \/host\/missing/m, 'the unavailable Make main is refused')
+  assert.match(h.view(), /^  \/host\/env\s+\[main\]/m, 'the main directory stays first')
+
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.match(h.view(), /^> \/host\/extra/m)
+  assert.ok(h.view().includes('Make main [M]'))
+  h.vt.sendInput('m')
+  await h.paint()
+  const moved = h.view()
+  assert.match(moved, /^> \/host\/extra\s+\[main\]/m, `Make main moves the row to index 0:\n${moved}`)
+  assert.match(moved, /^  \/host\/env\s*$/m, 'only index 0 carries the main chip')
+  assert.ok(moved.includes('Save [S]'), 'the edit offers Save')
+  assert.equal(updates, 0, 'local draft edits dispatch no RPC')
+
+  h.vt.sendInput('x')
+  await h.paint()
+  const removed = h.view()
+  assert.ok(!removed.includes('/host/extra'), 'Remove drops the selected directory from the draft')
+  assert.match(removed, /^> \/host\/env\s+\[main\]/m)
+  h.vt.sendInput('x')
+  await h.paint()
+  const last = h.view()
+  assert.ok(!last.includes('Remove [X]'), 'the last remaining directory offers no Remove')
+  assert.ok(last.includes('/host/missing'))
+  h.vt.sendInput('x')
+  await h.paint()
+  assert.ok(h.view().includes('/host/missing'), 'the last remaining directory cannot be removed')
+  h.dispose()
+})
+
+test('the folders editor reuses the real HostDirectoryChooser without onAddDirectory and restores folder-env focus', async () => {
+  const h = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env', '/host/added']), notice: 'Workspace folders updated',
+    }),
+    onListDirectory: async (path) => path === undefined
+      ? readyHostLevel(hostListing('/host', '/host', ['added', 'extra']))
+      : readyHostLevel(hostListing(path, '/host', [])),
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env']) }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  h.vt.sendInput('a')
+  await h.paint()
+  await waitUntil(() => h.view().includes('added/'), 'the real chooser paints the Host candidates')
+  assert.ok(h.view().includes('Host directory:'), 'the inline chooser opened')
+  assert.ok(h.view().includes('Edit folders · Env'), 'the editor keeps its header behind the chooser')
+  assert.ok(h.view().includes('Add [Enter]'), 'the chooser primary uses the real Add verb')
+  assert.ok(!h.view().includes('Verify [Enter]'), 'folder-env never paints the Add-workspace Verify verb')
+  h.vt.sendInput('added')
+  await h.paint()
+  assert.ok(h.view().includes('Host directory: /host/added'), `typed path stays editable:\n${h.view()}`)
+  h.vt.sendInput('\r')
+  await h.paint()
+  const added = h.view()
+  assert.ok(!added.includes('Host directory:'), 'Add closes the chooser')
+  assert.ok(added.includes('Edit folders · Env') && added.includes('/host/added'),
+    `Add appends the path and returns to folder-env:\n${added}`)
+  assert.match(added, /^> \/host\/added/m, 'the appended path is selected')
+
+  // A duplicate path is deduplicated, selected and stated without appending.
+  h.vt.sendInput('a')
+  await h.paint()
+  await waitUntil(() => h.view().includes('added/'), 'the chooser reopens for the duplicate')
+  h.vt.sendInput('added')
+  await h.paint()
+  h.vt.sendInput('\r')
+  await h.paint()
+  const duplicate = h.view()
+  assert.ok(duplicate.includes('Folder already listed'), `duplicate feedback is painted:\n${duplicate}`)
+  assert.equal(duplicate.split('\n').filter(line => line.includes('/host/added')).length, 1,
+    'the duplicate path appears once in the draft')
+  assert.match(duplicate, /^> \/host\/added/m)
+
+  // Cancel follows the real suggestion-first ladder and returns to the editor.
+  h.vt.sendInput('a')
+  await h.paint()
+  await waitUntil(() => h.view().includes('added/'), 'the chooser opens for cancel')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  assert.ok(h.view().includes('Host directory:'), 'the first Esc only hides painted suggestions')
+  h.vt.sendInput('\x1b')
+  await h.paint()
+  const cancelled = h.view()
+  assert.ok(!cancelled.includes('Host directory:'), 'the second Esc closes the chooser')
+  assert.ok(cancelled.includes('Edit folders · Env') && cancelled.includes('Add folder…'),
+    'Cancel restores folder-env focus')
+  h.dispose()
+})
+
+test('saving folders holds busy guards, keeps drafts on refusal and re-probes the refused draft', async () => {
+  let releaseFirst!: (outcome: import('../../src/app/command/session-archive-action.ts').WorkspaceActionOutcome) => void
+  let updates = 0
+  const checks: Array<readonly string[]> = []
+  const h = harness({
+    onUpdateWorkspaceEnvironment: (target, environmentId, resources, liveAdmission) => {
+      updates += 1
+      assert.equal(target.workspaceId, ENV_WORKSPACE_ID)
+      assert.equal(environmentId, ENV_ID)
+      assert.deepEqual(resources.map(resource => resource.path), ['/host/extra', '/host/env'])
+      assert.equal(liveAdmission?.(), true, 'the panel supplies its live seat admission')
+      return new Promise((resolve) => { releaseFirst = resolve })
+    },
+    onCheckWorkspaceEnvironmentResources: async (resources) => {
+      checks.push(resources.map(resource => resource.path))
+      return { kind: 'ok', unavailablePaths: checks.length > 1 ? ['/host/extra'] : [] }
+    },
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env', '/host/extra']) }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  await waitUntil(() => checks.length === 1, 'the initial probe settled')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('m')
+  await h.paint()
+  assert.match(h.view(), /^> \/host\/extra\s+\[main\]/m)
+  h.vt.sendInput('s')
+  await h.paint()
+  assert.equal(updates, 1)
+  assert.ok(h.view().includes('Saving folders…'), 'the busy state is painted')
+  // Busy rejects Esc and every edit/navigation key.
+  h.vt.sendInput('\x1b')
+  h.vt.sendInput('x')
+  h.vt.sendInput('a')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.ok(h.view().includes('Edit folders · Env'), 'Esc does not close a busy editor')
+  assert.ok(h.view().includes('/host/extra') && !h.view().includes('Host directory:'),
+    'busy keys neither remove nor open the chooser')
+  assert.match(h.view(), /^> \/host\/extra/m, 'the selection did not move while busy')
+
+  releaseFirst({
+    kind: 'refused',
+    notice: 'Not updated · Host refused the folder list',
+    code: 'workspace/environment-resources-invalid',
+  })
+  await waitUntil(() => checks.length === 2, 'the invalid refusal re-probes the current draft')
+  await waitUntil(() => h.view().includes('[unavailable]'), 'the re-probe marks the draft directory')
+  const refused = h.view()
+  assert.deepEqual(checks[1], ['/host/extra', '/host/env'])
+  assert.ok(refused.includes('Not updated · Host refused the folder list'), 'the refusal stays visible')
+  assert.ok(refused.includes('/host/extra') && refused.includes('/host/env'), 'both draft rows survive the refusal')
+  assert.match(refused, /^> \/host\/extra\s+\[main\]\s+\[unavailable\]/m, 'the probe result applies to the kept draft')
+  assert.ok(refused.includes('Save [S]'), 'the dirty draft can be saved again')
+  assert.equal(updates, 1, 'the refusal was not retried automatically')
+  h.dispose()
+})
+
+test('saving with no edits returns to Folder Actions with zero RPC and stale/indeterminate saves retire to Browse', async () => {
+  let updates = 0
+  const clean = harness({
+    onUpdateWorkspaceEnvironment: async () => {
+      updates += 1
+      return {
+        kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+        environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+      }
+    },
+  })
+  clean.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env']) }))
+  await clean.paint()
+  await openEnvironmentPage(clean)
+  clean.vt.sendInput('s')
+  await clean.paint()
+  assert.ok(clean.view().includes('Workspace Actions · Env'), 'a clean Save returns to the same Folder Actions page')
+  assert.equal(updates, 0, 'a clean Save dispatches zero RPC')
+  clean.dispose()
+
+  for (const outcome of [
+    { kind: 'stale' as const },
+    { kind: 'indeterminate' as const, notice: 'Workspace change outcome unknown — do not retry automatically' },
+  ]) {
+    let called = 0
+    const h = harness({
+      onUpdateWorkspaceEnvironment: async () => {
+        called += 1
+        return outcome
+      },
+    })
+    h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env', '/host/extra']) }))
+    await h.paint()
+    await openEnvironmentPage(h)
+    h.vt.sendInput('\x1b[B')
+    await h.paint()
+    h.vt.sendInput('m')
+    await h.paint()
+    h.vt.sendInput('s')
+    await h.paint()
+    await waitUntil(() => !h.view().includes('Edit folders ·'), 'the failed save closes the editor')
+    assert.equal(called, 1, 'a failed save is never retried')
+    assert.ok(h.view().includes('Sessions ·') && h.view().includes('Env · 2'), 'the failed save returns to Browse')
+    if (outcome.kind === 'stale') {
+      assert.ok(h.view().includes('Edit folders unavailable — view changed'))
+    } else {
+      assert.ok(h.view().includes('Workspace change outcome unknown — do not retry automatically'))
+    }
+    h.dispose()
+  }
+})
+
+test('external environment frames repaint unedited drafts, never overwrite edited drafts, and retire on removal', async () => {
+  let checks = 0
+  const h = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+    onCheckWorkspaceEnvironmentResources: async (resources) => {
+      checks += 1
+      return { kind: 'ok', unavailablePaths: checks === 1 ? ['/host/missing'] : [] }
+    },
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env', '/host/missing']) }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  await waitUntil(() => h.view().includes('[unavailable]'), 'the initial probe marks missing')
+  assert.equal(checks, 1)
+
+  h.handle.updateWorkspaces({ type: 'environment', environment: envFactOf(['/host/env', '/host/external-new']) })
+  await h.paint()
+  await waitUntil(() => h.view().includes('/host/external-new'), 'the unedited draft follows the live environment')
+  await waitUntil(() => checks === 2, 'the live sync starts a fresh availability probe')
+  await waitUntil(() => !h.view().includes('[unavailable]'), 'the fresh probe clears stale unavailable marks')
+  assert.ok(!h.view().includes('/host/missing'), 'the old resource list is replaced')
+
+  // Make an edit, then an external change must not overwrite the draft.
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('m')
+  await h.paint()
+  const edited = h.view()
+  assert.match(edited, /^> \/host\/external-new\s+\[main\]/m)
+  h.handle.updateWorkspaces({ type: 'environment', environment: envFactOf(['/host/env', '/host/external-second']) })
+  await h.paint()
+  assert.ok(h.view().includes('/host/external-new') && !h.view().includes('/host/external-second'),
+    'an edited draft is never silently overwritten')
+  assert.match(h.view(), /^> \/host\/external-new/m, 'the edited selection survives')
+  assert.equal(checks, 2, 'an edited draft starts no replacement probe')
+
+  h.handle.updateWorkspaces({ type: 'environmentRemoved', environmentId: ENV_ID })
+  await h.paint()
+  await waitUntil(() => !h.view().includes('Edit folders ·'), 'the deleted environment retires the editor')
+  assert.ok(h.view().includes('Workspace folders unavailable — view changed'))
+  assert.ok(h.view().includes('Sessions ·'), 'the fallback is Browse, never a stale editor')
+  h.dispose()
+
+  const removed = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+    onCheckWorkspaceEnvironmentResources: async () => ({ kind: 'ok', unavailablePaths: [] }),
+  })
+  removed.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env']) }))
+  await removed.paint()
+  await openEnvironmentPage(removed)
+  removed.handle.updateWorkspaces({
+    type: 'remove', workspaceId: ENV_WORKSPACE_ID,
+  })
+  await removed.paint()
+  await waitUntil(() => !removed.view().includes('Edit folders ·'), 'removing the Workspace retires its editor')
+  assert.ok(removed.view().includes('Workspace folders unavailable — view changed'))
+  removed.dispose()
+})
+
+test('a pure pointer journey edits, saves and returns through the fullscreen Session Workspace', async () => {
+  const updates: Array<{ readonly workspaceId: string; readonly environmentId: string; readonly paths: readonly string[] }> = []
+  const h = harness({
+    columns: 100, rows: 30,
+    onUpdateWorkspaceEnvironment: async (target, environmentId, resources) => {
+      updates.push({ workspaceId: target.workspaceId, environmentId, paths: resources.map(resource => resource.path) })
+      return {
+        kind: 'environment-updated',
+        workspaceId: target.workspaceId,
+        environment: { environmentId, resources },
+        notice: 'Workspace folders updated',
+      }
+    },
+    onCheckWorkspaceEnvironmentResources: async () => ({ kind: 'ok', unavailablePaths: [] }),
+    onListDirectory: async (path) => path === undefined
+      ? readyHostLevel(hostListing('/host', '/host', ['added']))
+      : readyHostLevel(hostListing(path, '/host', [])),
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env', '/host/old']) }))
+  await h.paint()
+  const folderLine = lineIndexOf(panelFrame(h), '▾ Env')
+  await clickCell(h, 6, folderLine)
+  assert.match(h.view(), /^> .*Env/m, 'the pointer selects the Folder')
+  await clickBarAction(h, 'Actions')
+  await waitUntil(() => h.view().includes('Workspace Actions'), 'the pointer opens Folder Actions')
+  await clickCell(h, 6, lineIndexOf(panelFrame(h), 'Edit folders [E]'))
+  assert.ok(/^> Edit folders/m.test(h.view()), 'a page-row click only highlights the verb')
+  await clickBarAction(h, 'Select')
+  await waitUntil(() => h.view().includes('Edit folders · Env'), 'Select opens the folders editor')
+
+  await clickCell(h, 6, lineIndexOf(panelFrame(h), 'Add folder…'))
+  await waitUntil(() => h.view().includes('added/'), 'Add folder opens the real directory chooser')
+  await clickCell(h, 4, lineIndexOf(panelFrame(h), 'added/'))
+  await waitUntil(() => h.view().includes('Host directory: /host/added/'), 'the candidate click completes the path')
+  await clickBarAction(h, 'Add [Enter]')
+  await waitUntil(() => h.view().includes('/host/added/') && h.view().includes('Edit folders · Env'),
+    'Add returns to the editor with the new draft row')
+
+  await clickCell(h, 6, lineIndexOf(panelFrame(h), '/host/added/'))
+  assert.match(h.view(), /^> \/host\/added\//m, 'clicking a directory row selects it')
+  await clickBarAction(h, 'Make main [M]')
+  assert.match(h.view(), /^> \/host\/added\/\s+\[main\]/m, 'Make main moves the selected row first')
+  await clickCell(h, 6, lineIndexOf(panelFrame(h), '/host/old'))
+  await clickBarAction(h, 'Remove [X]')
+  assert.ok(!h.view().includes('/host/old'), 'Remove deletes the selected draft directory')
+  await clickBarAction(h, 'Save [S]')
+  await waitUntil(() => !h.view().includes('Edit folders ·'), 'Save retires the editor to Browse')
+  assert.deepEqual(updates, [{ workspaceId: ENV_WORKSPACE_ID, environmentId: ENV_ID, paths: ['/host/added/', '/host/env'] }])
+  assert.ok(h.view().includes('Workspace folders updated'))
+  h.dispose()
+})
+
+test('a pressed folders-editor row is rejected after a repaint and 44-column degradation stays safe', async () => {
+  const h = harness({
+    columns: 100, rows: 30,
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+    onCheckWorkspaceEnvironmentResources: async () => ({ kind: 'ok', unavailablePaths: [] }),
+    onListDirectory: async (path) => path === undefined
+      ? readyHostLevel(hostListing('/host', '/host', ['added']))
+      : readyHostLevel(hostListing(path, '/host', [])),
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env', '/host/old']) }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  const addLine = lineIndexOf(panelFrame(h), 'Add folder…')
+  h.vt.sendInput(`\x1b[<0;6;${addLine + 1}M`)
+  await h.paint()
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput(`\x1b[<0;6;${addLine + 1}m`)
+  await h.paint()
+  assert.ok(!h.view().includes('Host directory:'), 'a release on a repainted offset never opens the chooser')
+  h.dispose()
+
+  for (const columns of [44, 80] as const) {
+    const narrow = harness({
+      columns, rows: 24,
+      onUpdateWorkspaceEnvironment: async () => ({
+        kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+        environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+      }),
+      onCheckWorkspaceEnvironmentResources: async () => ({ kind: 'ok', unavailablePaths: [] }),
+    })
+    narrow.handle.setSnapshot(snapshot({
+      workspace: envSnapshot(1, [
+        '/host/very/long/environment/main/folder',
+        '/host/very/long/environment/additional/folder-extra',
+      ]),
+    }))
+    await narrow.paint()
+    await openEnvironmentPage(narrow)
+    assert.ok(narrow.view().includes('[main]'))
+    assert.ok(narrow.view().split('\n').some(line => line.includes('Add folder…')))
+    narrow.vt.sendInput('\x1b[B')
+    await narrow.paint()
+    narrow.vt.sendInput('m')
+    await narrow.paint()
+    assert.ok(narrow.view().includes('Save [S]'), `${columns}: the dirty editor advertises Save`)
+    const frame = panelFrame(narrow)
+    for (const line of frame) {
+      assert.ok(visibleWidth(line) <= columns, `${columns}: a row overflows its width: ${JSON.stringify(line)}`)
+    }
+    const bar = frame[frame.length - 1]!
+    assert.ok(bar.includes('Save') && bar.includes('Back'), `${columns}: Save and Esc stay reachable:\n${bar}`)
+    assert.ok(bar.includes('Back [Esc]') || columns === 44, `${columns}: Esc remains the real Back verb`)
+    narrow.dispose()
+  }
+})
+
+test('disposing the panel aborts the in-flight folder probe and the open directory chooser', async () => {
+  const checkSignals: AbortSignal[] = []
+  const listSignals: AbortSignal[] = []
+  const h = harness({
+    onUpdateWorkspaceEnvironment: async () => ({
+      kind: 'environment-updated', workspaceId: ENV_WORKSPACE_ID,
+      environment: envFactOf(['/host/env']), notice: 'Workspace folders updated',
+    }),
+    onCheckWorkspaceEnvironmentResources: async (_resources, signal) => {
+      if (signal !== undefined) checkSignals.push(signal)
+      return await new Promise(() => {})
+    },
+    onListDirectory: async (_path, signal) => {
+      listSignals.push(signal)
+      return await new Promise(() => {})
+    },
+  })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env']) }))
+  await h.paint()
+  await openEnvironmentPage(h)
+  await waitUntil(() => checkSignals.length === 1, 'the probe is in flight')
+  h.vt.sendInput('a')
+  await h.paint()
+  await waitUntil(() => listSignals.length === 1, 'the chooser home read is in flight')
+  assert.equal(checkSignals[0]?.aborted, false)
+  assert.equal(listSignals[0]?.aborted, false)
+  h.dispose()
+  assert.equal(checkSignals[0]?.aborted, true, 'dispose aborts the environment availability probe')
+  assert.equal(listSignals[0]?.aborted, true, 'dispose releases the open HostDirectoryChooser')
 })

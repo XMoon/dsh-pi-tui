@@ -26,6 +26,7 @@ import type {
   SessionArchiveEligibility,
   SessionWorkspaceFact,
   SessionWorkspaceFactsPort,
+  WorkspaceEnvironmentFact,
   WorkspaceFactsFrame,
   WorkspaceFactsHandle,
 } from '../../runtime/session-workspace-facts-port.ts'
@@ -42,6 +43,8 @@ export type WorkspacePinState = 'pinned' | 'unpinned' | 'unknown'
  *  `generation` advances only when a new baseline opens a new generation. */
 export interface WorkspaceArchiveView {
   readonly items: readonly SessionWorkspaceFact[]
+  /** The complete default-environment map of the accepted generation. */
+  readonly environmentsById: ReadonlyMap<string, WorkspaceEnvironmentFact>
   /** The complete archive set of the accepted generation. */
   readonly archivedSessionIds: ReadonlySet<string>
   /** The complete pin set of the accepted generation, most recent first. */
@@ -63,6 +66,7 @@ export interface WorkspaceArchiveObservationOptions {
 
 const EMPTY_VIEW: WorkspaceArchiveView = {
   items: [],
+  environmentsById: new Map<string, WorkspaceEnvironmentFact>(),
   archivedSessionIds: new Set<string>(),
   pinnedSessionIds: [],
   revision: 0,
@@ -84,6 +88,7 @@ export class WorkspaceArchiveObservation {
   private readyWaiters: Array<{ resolve(): void; onAbort(): void }> = []
   private view: WorkspaceArchiveView = EMPTY_VIEW
   private itemsById = new Map<string, SessionWorkspaceFact>()
+  private environmentsById = new Map<string, WorkspaceEnvironmentFact>()
   private order: string[] = []
   private handle: WorkspaceFactsHandle | undefined
   private generationOff: (() => void) | undefined
@@ -313,10 +318,14 @@ export class WorkspaceArchiveObservation {
       case 'baseline':
       case 'replace': {
         this.itemsById = new Map()
+        this.environmentsById = new Map()
         this.order = []
         for (const item of frame.items) {
           if (!this.itemsById.has(item.workspaceId)) this.order.push(item.workspaceId)
           this.itemsById.set(item.workspaceId, item)
+        }
+        for (const environment of frame.environments ?? []) {
+          this.environmentsById.set(environment.environmentId, environment)
         }
         // Bind the accepted view to the generation THIS frame was produced by
         // (captured at the producer's yield, never re-read here). A later
@@ -324,6 +333,7 @@ export class WorkspaceArchiveObservation {
         this.acceptedTransportGeneration = frame.transportGeneration
         this.view = {
           items: this.itemsOf(),
+          environmentsById: new Map(this.environmentsById),
           archivedSessionIds: new Set(frame.archivedSessionIds),
           pinnedSessionIds: frame.pinnedSessionIds,
           revision: this.view.revision + 1,
@@ -339,6 +349,24 @@ export class WorkspaceArchiveObservation {
         if (!this.itemsById.has(workspaceId)) this.order.push(workspaceId)
         this.itemsById.set(workspaceId, frame.workspace)
         this.view = { ...this.view, items: this.itemsOf(), revision: this.view.revision + 1 }
+        break
+      }
+      case 'environment': {
+        this.environmentsById.set(frame.environment.environmentId, frame.environment)
+        this.view = {
+          ...this.view,
+          environmentsById: new Map(this.environmentsById),
+          revision: this.view.revision + 1,
+        }
+        break
+      }
+      case 'environmentRemoved': {
+        this.environmentsById.delete(frame.environmentId)
+        this.view = {
+          ...this.view,
+          environmentsById: new Map(this.environmentsById),
+          revision: this.view.revision + 1,
+        }
         break
       }
       case 'remove': {
@@ -396,6 +424,7 @@ export class WorkspaceArchiveObservation {
   private markUnknown(frame?: WorkspaceFactsFrame): void {
     if (this.disposed) return
     this.itemsById = new Map()
+    this.environmentsById = new Map()
     this.order = []
     this.view = {
       ...EMPTY_VIEW,
