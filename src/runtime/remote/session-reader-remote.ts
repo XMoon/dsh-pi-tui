@@ -2,10 +2,9 @@
  * Read-only Remote implementation of the semantic SessionReader port.
  *
  * The input faces deliberately mirror the official DSH Client contracts without
- * importing the Host packages into the runtime bundle. Production remains on
- * Direct; this adapter is consumed by the diagnostic/integration shadow only.
- * The official Client owns transport recovery, list projection, search policy,
- * and Session activation. This module only maps those detached read facts.
+ * importing the Host packages into the runtime bundle. The official Client owns
+ * transport recovery, list projection, search policy, and Session activation.
+ * This module only maps those detached read facts.
  *
  * @module @xmoon76/dsh-pi-tui/runtime/remote/session-reader-remote
  */

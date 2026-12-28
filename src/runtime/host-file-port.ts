@@ -2,9 +2,8 @@
  * The Host-file domain port (M1.10, realigned to the official contract in
  * M3-3A) — the semantic contract between the TUI and the HOST filesystem
  * for `@`-file references: COMPLETION DISCOVERY. Implemented by
- * `src/runtime/direct/` (Direct) and
- * `src/runtime/remote/host-file-remote.ts` (the Session-scoped wire
- * adapter). The port is the locality boundary the migration guardrails
+ * `src/runtime/remote/host-file-remote.ts` (the Session-scoped wire adapter).
+ * The port is the locality boundary the migration guardrails
  * demand: the TUI must never assume the Client filesystem IS the Host
  * filesystem — under remote attach, `@src/foo.ts` means the HOST
  * workspace, and this port is where that resolution lives.

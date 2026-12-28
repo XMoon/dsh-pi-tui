@@ -155,10 +155,9 @@ export interface SessionReaderListSnapshot {
 /** The optional push-driven roster face.
  *
  *  Only a backend that already owns an official observable list (Remote's
- *  `ISessions.list`) implements it. Direct keeps its explicit `list()` pull,
- *  because its local reader is the pull authority and must not be wrapped in a
- *  second roster service. A consumer that sees this face subscribes instead of
- *  polling; a consumer that does not keeps its existing pull cadence. */
+ *  `ISessions.list`) implements it. A consumer that sees this face subscribes
+ *  instead of polling; a consumer that does not keeps its existing pull
+ *  cadence. */
 export interface SessionReaderObservableList {
   getSnapshot(): SessionReaderListSnapshot
   subscribe(listener: () => void): () => void
