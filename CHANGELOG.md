@@ -7,6 +7,79 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### 兼容性与升级
+
+0.8.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.4.0-rc.1 <0.4.1-0`，推荐固定使用 DSH **0.4.0-rc.1**（本版本的精确验证目标）。
+
+从 DSH 0.3.x 升级到 0.4.0-rc.1 跨越 DSH Runtime，不是热升级。升级前完成在途 Turn/Job，备份 Profile、Session 与所需数据，使用匹配旧 Host 的 CLI 显式停止旧 Host，再安装匹配的新 DSH 与 TUI；数据迁移与回退见[兼容性指南](docs/user/dsh-compatibility.md)。
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.1
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.0
+dsh --profile pi-tui
+```
+
+也可使用配套 CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 安装或升级：
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.2.0
+dsh-pi-ctl install 0.8.0
+dsh-pi-ctl tui
+```
+
+已有 PiTUI 时可改用：
+
+```sh
+dsh-pi-ctl upgrade 0.8.0 --check
+dsh-pi-ctl upgrade 0.8.0
+```
+
+CTL 不会自动升级 DSH，也不会自动启停或重启 Host。0.2.0 同时兼容 Native API 1/2；0.8.0 新增的 SDK 能力与 Remote Host 接入需要 PiTUI 0.8.0。
+
+历史兼容配对：`@deepseek-ai/dsh@0.3.0-rc.5` + `@xmoon76/dsh-pi-tui@0.7.1`；`@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`。
+
+### 破坏性变更与迁移
+
+- **DSH `0.4.0-rc.1` 最低运行时门槛与上游下线功能收敛**：0.8.0 仅支持 DSH `>=0.4.0-rc.1 <0.4.1-0`，不再兼容 0.3.x Runtime；跨 Runtime 必须按上方流程停止旧 Host 后重装。同步 DSH `0.4.0-rc.1` 后，已由上游下线的 live Workflow/Ralph 入口与动态 CUA PTC 开关不再提供：内置 Preset 与 Web 路由不再挂载 live Workflow 能力，Plugin Manager 不再列出已下线的 Ralph 实验插件，`Settings → Tools → Computer Use` 的 PTC execution 状态改为只读事实，不再提供启用持久 PTC 的操作。历史 Workflow 记录仍可只读查看与搜索。
+- **Native Client 升至 API 2**：`NATIVE_CLIENT_API_VERSION` 从 1 升到 2，文件 API 的公开输入与语义发生不兼容变化。`readFile` / `listFiles` 现在要求 Host 绝对路径并支持可选 `hostId`（省略表示本地 Host）；`readFile` 仅在提供显式绝对 `baseFile` 时接受相对路径，`listFiles` 不再接受 `'.'` 表示工作区根，应传入绝对 Host 目录。旧 API 1 的相对路径或点路径调用方必须适配并在初始化时校验版本。
+- **Native Client 搜索与 Schedule 契约更新**：`searchSessions` 返回值新增 `available` / `complete`，并改为收集官方流式搜索结果直至 `done` 帧；`available: false` 表示官方未建立搜索索引（不是传输失败），`complete: false` 表示部分历史尚未索引，流在收到 `done` 前结束按 `unavailable` 处理而非成功空列表。Schedule 创建目标的 `target.create` 支持官方 `workspaceId`，且 `target.create.workspaceId` 与 `cwd` 互斥，不能同时提供。TUI 与 Native 路径都会保留显式的 Workspace 目标。
+- **Job 观察口径对齐官方 `observeJobs`**：Native Client 的 `observeJobs`（以及基于它的 Job 列表）只观察该 Session 的 detached 或非 attached 后台 Job 及同类非 attached 未归属 Job；attached 前台 Job 在分离前不会出现在结果中。
+
+### 新增
+
+#### Session Workspace 与搜索
+
+- **Workspace 环境编辑**：Session Workspace 的文件夹操作新增 `Edit folders` 编辑页，支持查看主目录与附加目录、通过 Host 目录选择器添加目录、调整主目录顺序与移除目录（至少保留一个），并通过官方 Workspace 环境接口保存。页面被动探测目录可用性，以 `[main]` / `[unavailable]` 标记主目录和不可用目录；写入被拒绝时保留草稿，结果不确定时不会自动重试。TSP 共享 Workspace 环境事实，交互式目录编辑暂未提供。
+- **流式 Session 内容搜索与续页**：Session 内容搜索改用流式结果，呈现真实索引状态，在索引期间自动有限重试（最多 6 次），失败时保留已有结果并给出可重试错误；新增显式 `Load more matches` 续页，保留已加载结果，无新增结果时结束分页。匹配摘录先消毒再高亮，并按显示宽度智能截取命中窗口，不破坏控制序列。PiTUI 与 TSP 共享 loading、indexing、续页与失败状态语义；TSP 的交互式续页卡片暂未提供。
+
+#### 队列、Team 与模型设置
+
+- **停止队列恢复**：Queue Manager 在权威空闲且仍有 pending inbox 的可恢复队列上提供 `Resume [R]`（PiTUI）与原生 `Resume`（TSP）动作，通过官方 `resumeQueue` 唤醒已停止的 pending inbox；PiTUI 在可恢复时以 `Resume [R]` 取代 Browse 操作栏的 `Steer [S]`。恢复仅表示 Host 唤醒准入（提示 `Queue resume requested`），不代表 Turn 已完成，也不会自动触发；Dock 提示会引导用户前往 Queue。
+- **Default Team mode**：`Settings → Agent → Default Team mode` 新增 `On` / `Off` 开关（Host 未提供 `agent-team` 设置时隐藏），保存结果以 Host 权威回读确认。在根会话 `/model` 中成功提交 Team mode 变更后，会自动把 `agent-team.defaultEnabled` 同步为同一值（与官方 Web 一致）；默认保存失败不会回滚已提交的 Session 变更，而是给出一次非阻塞提示。
+- **Auxiliary models 设置页**：`Settings → Agent → Auxiliary models` 新增设置页（Host 未提供 `auxiliary-model` 命名空间时隐藏），支持配置共享默认辅助模型，以及各活动辅助任务槽位的模型覆盖与 reasoning effort；模型目录会反映官方辅助槽位信息并随官方变更事件刷新。
+
+#### Native Client 与扩展 API
+
+- **Remote Native Client SDK**：`@xmoon76/dsh-pi-tui/native-client` 新增 `attachRemoteNativeClient`、`loginNativeRemote`、`logoutNativeRemote` 及类型化 Remote 身份/状态，支持通过规范 HTTP(S) base URL 与显式交互式登录（隐藏输入）接入已认证的 Remote Host。登录凭据仅经显式 login 持久化到缓存，attach 只读缓存且不回退 Local，logout 仅清理本机缓存；Remote Host 必须提供严格的 schema-2 身份，旧 schema-1 Host 返回 `REMOTE_NATIVE_UNSUPPORTED`。Local Native Client 行为不变。
+- **Native API 2 增量能力**：Local 与 Remote Native Client 同步新增 `NativeSession.resumeQueue()`（停止队列的唤醒准入，队列可变性由 Host 判定）；Workspace 环境能力包括读取 `environmentId` / `additionalPaths`、`updateWorkspaceEnvironment` 替换完整资源列表，以及 `checkWorkspaceEnvironmentResources` 被动检查 Host 侧资源可用性（遵循 Host 平台路径规则）。`searchSessions` 新增 `archived`（默认 `'include'` 以保持 API 2 向后兼容）/ `expanded` / `seen` / `continuation` 选项，并透传官方 `progressState`（`'indexing' | 'settled' | 'failed'`）。
+
+### 改进
+
+- **Session Hub Work 单行展示**：Work 标签页的每个任务改为紧凑单行展示，保留选择指针、树前缀、选中标题滚动窗口、弱化元数据与右对齐语义状态；Subagent 行不再重复 `subagent ·`，Job 行不再重复标题中已有的类型。`Finished (N)` 标题按纯历史/混合状态正确定位，并在滚动到历史区时固定在顶部；窄宽度按层级退化元数据并保留状态与标题最小宽度。Work 预览同步重组 Subagent/Job 事实（去重状态头、弱化字段标签、外部叶子显示 `Access: no local session` 与短 ID，无日志时省略 `Latest` 标题），鼠标命中区域与绘制行一致。
+- **TUI 进度提示去重**：适用于 TUI 的 Turn 会保留官方 `behavior:progress-updates` 提示段落但清空其文本，避免与 TUI 自身的进度设置重复；非 TUI、子 Agent 与 Side Turn 不受影响，TUI 进度设置仍是唯一权威。
+- **Preset、Web 路由与文案对齐 DSH `0.4.0-rc.1`**：内置官方 Preset 与 Web 路由同步 DSH `0.4.0-rc.1`，包括官方 `progress-updates` 段落与更新后的 Web 路由集合；TSP Preset 指南文案同步官方 `0.4.0-rc.1` 文案，移除已下线的 workflow 措辞。
+
+### 修复
+
+- **CUA 固定选项审批**：修复 CUA 固定选项审批（fixed-choice approvals）在 PiTUI 与 TSP 中误渲染自由文本输入框或额外 `Other` 行的问题；现在只呈现官方提供的固定选项，保留原始问题、详情、标签与答案，不再暴露自定义答案路径。
+- **归档筛选下的内容搜索**：修复 `/sessions` 在本地归档归属尚未确定时从 Only/Show 切换到 Hide，旧 Only/Show 内容搜索结果页可能短暂泄漏到 Hide 列表的问题；现在会先清除旧页并等待排除搜索完成。
+
 ## [0.7.1] - 2026-12-26
 
 ### 兼容性与升级
@@ -2128,7 +2201,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0
