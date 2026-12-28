@@ -30,6 +30,7 @@ import type { ActionEvent, ChangeEvent, Key, Node, Question, TspEvent } from '@s
 import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from '../../app/command/session-archive-action.ts'
 import { runSyncDisposalSteps } from '../../runtime/process/disposal.ts'
 import { cancellationError } from '../../runtime/process/tasks.ts'
+import { isFixedCuaApproval } from '../interaction/question-kind.ts'
 import type {
   ApprovalOutcome,
   ApprovalPromptRequest,
@@ -663,7 +664,7 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
         value: option.label,
       }
     })
-    if ((question.options?.length ?? 0) > 0) {
+    if ((question.options?.length ?? 0) > 0 && !isFixedCuaApproval(question)) {
       seat.push({ kind: 'other', label: 'Type something.', description: undefined, recommended: false, value: undefined })
     }
     return seat
@@ -1366,7 +1367,9 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
       ...(question.detail === undefined || question.detail === '' ? {} : { description: sanitizeDisplayText(question.detail) }),
       ...plain,
       ...(question.multiSelect === true ? { multi: true } : {}),
-      ...(choices.length === 0 || question.masked === true ? {} : { other: { placeholder: 'Type something…' } }),
+      ...(choices.length === 0 || question.masked === true || isFixedCuaApproval(question)
+        ? {}
+        : { other: { placeholder: 'Type something…' } }),
       required: false,
     }
   })
@@ -1462,7 +1465,9 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
       step: slot.tab,
       answers: nativeAnswers(slot),
       submit: 'Review answers',
-    }, ui.input({ key: otherKey(slot), ...nativeOtherField(slot) })))
+    }, ...(isFixedCuaApproval(question)
+      ? []
+      : [ui.input({ key: otherKey(slot), ...nativeOtherField(slot) })])))
     if (slot.keyboardCursorShown) body.push(ui.text({ key: 'keyboard-cursor', text: keyboardCursorLine(slot) }))
     return ui.overlay({ key: overlayKey(), modal: true, head: `Question ${slot.tab + 1}/${total}`, anchor: 'center', size: 'lg' }, ...body)
   }
@@ -2029,7 +2034,8 @@ export function createTspInteractionSeat(options: TspInteractionSeatOptions): Ts
         // A click that claims THIS page's own answer field is the pointer path
         // into the same editor the keyboard opens; the SDK never becomes a
         // second input owner (a keystroke still arrives as a key).
-        if (event.ev === 'focus' && event.id === otherId(slot)) {
+        if (event.ev === 'focus' && event.id === otherId(slot)
+          && !isFixedCuaApproval(slot.questions[slot.tab] as TuiQuestion)) {
           enterEdit(slot)
           options.render()
           return true

@@ -640,3 +640,81 @@ test('question: Esc between press and release cannot re-enter the free-text edit
   answers.catch(() => {})
   app.stop()
 })
+
+test('a pointer-only CUA approval chooses fixed options, reviews, backs and submits without Other', async () => {
+  const { vt, app } = startApp(110, 40)
+  app.setFullscreen(true)
+  await view(vt)
+  const normalized = (lines: readonly string[]): string => lines.join(' ').replace(/\s+/gu, ' ')
+
+  const appAccessQuestion = {
+    id: 'cua-app-access',
+    question: 'Allow computer use to launch if needed, read, capture, and control Notes?',
+    detail: 'Once allowed, the agent can view and operate this app. You can manage app permissions anytime in plugin settings.',
+    options: [
+      { label: 'Allow for this session' },
+      { label: 'Deny' },
+      { label: 'Always allow' },
+      { label: 'Always deny' },
+    ],
+    intent: { kind: 'approval', approve: 'Allow for this session' },
+  }
+  const appAccess = app.askQuestions([appAccessQuestion])
+  let lines = await view(vt)
+  const appText = normalized(lines)
+  assert.ok(appText.includes(appAccessQuestion.question), 'the app-access question is painted')
+  assert.ok(appText.includes('Risks'), 'the app-access-only Risks warning is painted')
+  for (const label of ['Allow for this session', 'Deny', 'Always allow', 'Always deny']) {
+    assert.ok(lines.some(line => line.includes(label)),
+      `the app-access option is painted: ${label}\n${lines.join('\n')}`)
+  }
+  assert.equal(appText.includes('Type something.'), false,
+    'fixed app access offers no Other row')
+  click(vt, cellOf(lines, 'Deny'))
+  lines = await view(vt)
+  assert.ok(lines.join('\n').includes('Review your answer before submit'),
+    'app-access Deny advances to Review')
+  click(vt, cellOf(lines, 'Submit'))
+  assert.deepEqual(await appAccess, [{ id: 'cua-app-access', selected: ['Deny'] }],
+    'the pointer journey submits the original app-access id and label without custom text')
+
+  const systemQuestion = {
+    id: 'cua-system-input',
+    question: 'Allow the agent to directly control your keyboard and mouse?',
+    detail: 'Once allowed, the agent can send keystrokes and move or click the mouse, which may interrupt what you are doing. This permission applies only to this session and expires when you close the session or restart DeepSeek Harness.',
+    options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    intent: { kind: 'approval', approve: 'Allow for this session' },
+  }
+  const systemInput = app.askQuestions([systemQuestion])
+  lines = await view(vt)
+  let systemText = normalized(lines)
+  assert.ok(systemText.includes(systemQuestion.question), 'the system-input question is painted')
+  assert.ok(systemText.includes('Once allowed, the agent can send keystrokes and move or click the mouse'),
+    'the official system-input detail is painted')
+  assert.equal(systemText.includes('Risks'), false,
+    'the app-access-only Risks warning is absent for system input')
+  assert.equal(systemText.includes('Type something.'), false,
+    'fixed system input offers no Other row')
+  assert.ok(lines.some(line => line.includes('Allow for this session')),
+    `the system-input Allow label is painted\n${lines.join('\n')}`)
+  assert.ok(lines.some(line => line.includes('Deny')),
+    `the system-input Deny label is painted\n${lines.join('\n')}`)
+  click(vt, cellOf(lines, 'Deny'))
+  lines = await view(vt)
+  assert.ok(lines.join('\n').includes('Review your answer before submit'),
+    'system-input Deny advances to Review')
+  click(vt, cellOf(lines, 'Back'))
+  lines = await view(vt)
+  systemText = normalized(lines)
+  assert.ok(systemText.includes(systemQuestion.question),
+    'Review Back returns to the same system-input question')
+  assert.equal(systemText.includes('Type something.'), false,
+    'the returned system-input question still offers no Other row')
+  click(vt, cellOf(lines, 'Deny'))
+  lines = await view(vt)
+  assert.ok(lines.join('\n').includes('Review your answer before submit'),
+    'the second pointer selection reaches Review')
+  click(vt, cellOf(lines, 'Submit'))
+  assert.deepEqual(await systemInput, [{ id: 'cua-system-input', selected: ['Deny'] }],
+    'pointer Submit commits the original system-input id and Deny label without custom text')
+})

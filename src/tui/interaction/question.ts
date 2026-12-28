@@ -20,6 +20,7 @@ import { Frame } from '../components/frame.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
 import { componentKeymap } from '../keybindings/component-keymap.ts'
 import { formatKeyId } from '../keybindings/hints.ts'
+import { isFixedCuaApproval } from './question-kind.ts'
 
 /**
  * Whether the split composition installed the modal-safe no-answer navigation
@@ -1595,13 +1596,7 @@ export class QuestionFlow implements Component, Focusable {
         ...option.description === undefined ? {} : { description: option.description },
       }
     })
-    // The official CUA application consent has a fixed 2–3-option answer
-    // contract; a free-text row would be offered but refused by the Host. Keep
-    // the same Question seat and answer writer, without inventing a writer/app
-    // consent input the official card does not have.
-    const fixedCuaApproval = (question.id === 'cua-app-access' || question.id === 'cua-mouse-control')
-      && question.intent?.kind === 'approval'
-    if ((question.options?.length ?? 0) > 0 && !fixedCuaApproval) {
+    if ((question.options?.length ?? 0) > 0 && !isFixedCuaApproval(question)) {
       rows.push({ key: OTHER_ROW, label: 'Type something.', recommended: false })
     }
     return rows

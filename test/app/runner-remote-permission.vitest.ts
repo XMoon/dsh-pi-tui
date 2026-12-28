@@ -664,6 +664,47 @@ test('a real pending Remote Question survives reconnect — the same flow answer
   // the overlay never re-armed.
   assert.equal((app as unknown as { overlayGraphState(): { handles: number } }).overlayGraphState().handles, 0,
     'the question surface fully retired after the single answer')
+
+  // ── CUA system-input approval: fixed 2-option answer, no free text ──
+  const systemInputPrompt = 'Allow the agent to directly control your keyboard and mouse?'
+  const systemInputAsk = service.ask({
+    agent,
+    questions: [{
+      id: 'cua-system-input',
+      question: systemInputPrompt,
+      detail: 'Once allowed, the agent can send keystrokes and move or click the mouse, which may interrupt what you are doing. This permission applies only to this session and expires when you close the session or restart DeepSeek Harness.',
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' },
+    }],
+  })
+  const normalizedView = (): string => view().replace(/\s+/gu, ' ')
+  await waitFor('the system-input approval is visible', () => {
+    const text = normalizedView()
+    return text.includes(systemInputPrompt)
+      && text.includes('Allow for this session')
+      && text.includes('Deny')
+  }, 20_000)
+  assert.equal(normalizedView().includes('Type something.'), false,
+    'fixed CUA system input offers no Other row')
+  vt.sendInput('3')
+  await vt.waitForRender()
+  assert.ok(normalizedView().includes(systemInputPrompt),
+    'an out-of-range digit stays on the fixed system-input question')
+  assert.equal(view().includes('Review your answer before submit'), false,
+    'an out-of-range digit does not advance')
+  assert.equal(normalizedView().includes('Type your answer'), false,
+    'no free-text editor exists for the fixed approval')
+  vt.sendInput('2')
+  await waitFor('the system-input review page rendered', () =>
+    view().includes('Review your answer before submit'), 10_000)
+  vt.sendInput('\r')
+  const settledSystemInput = await systemInputAsk
+  assert.deepEqual(settledSystemInput.answers, [{ id: 'cua-system-input', selected: ['Deny'] }],
+    'the original system-input id and fixed Deny label reached the official Host ask')
+  await waitFor('the system-input overlay retired after the answer', () =>
+    normalizedView().includes(systemInputPrompt) === false, 10_000)
+  assert.equal((app as unknown as { overlayGraphState(): { handles: number } }).overlayGraphState().handles, 0,
+    'the system-input question surface fully retired')
 })
 
 test('a dispatched continued-answer settlement stays real across reconnect — classified from the Host result, never replayed', { timeout: 120_000 }, async (t) => {
