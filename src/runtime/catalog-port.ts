@@ -67,6 +67,28 @@ export interface ModelDirectoryFailureDto {
   readonly message: string
 }
 
+/** One special data/permission notice an auxiliary task declares. */
+export type AuxiliarySlotNotice = 'history' | 'fullAccess' | 'sessionLog'
+
+/** One active auxiliary task slot of the Host profile (the official
+ * `auxiliarySlots` catalog entry, detached and localized). */
+export interface AuxiliarySlotDto {
+  readonly id: string
+  readonly settingsNs: string
+  readonly label: string
+  readonly defaultModel: 'primary' | 'auxiliary'
+  readonly defaultEffort: 'lowest' | 'inherit'
+  readonly rowId?: string
+  readonly notice?: AuxiliarySlotNotice
+}
+
+/** The `Automatic` preview target: an exact route, the primary model, or null
+ * when the candidate lookup was blocked. */
+export type AuxiliaryAutomaticPreview =
+  | { readonly provider: string; readonly model: string }
+  | 'primary'
+  | null
+
 /** The Host-generation model directory — the semantic equivalent of the
  * official `models.catalog()` value. */
 export interface ModelDirectoryDto {
@@ -79,6 +101,10 @@ export interface ModelDirectoryDto {
   readonly routableProviders: readonly string[]
   readonly groups: readonly ModelDirectoryGroupDto[]
   readonly failures: readonly ModelDirectoryFailureDto[]
+  /** Active auxiliary task slots (absent without the auxiliary service). */
+  readonly auxiliarySlots?: readonly AuxiliarySlotDto[]
+  /** The Automatic preview target (absent without the auxiliary service). */
+  readonly auxiliaryAutomatic?: AuxiliaryAutomaticPreview
 }
 
 /** A detached provider/model/effort selection value. The meaning is

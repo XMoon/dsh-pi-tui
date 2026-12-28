@@ -403,7 +403,7 @@ test('a mounted directory observer coalesces a same-generation event burst into 
   })
   const observer = observeDirectory(harness.catalog)
   assert.equal(observer.pending(), 1)
-  assert.equal(harness.directoryEvents.listenerCount(), 5,
+  assert.equal(harness.directoryEvents.listenerCount(), 6,
     'each official event name owns an independent subscription')
   await Promise.resolve()
   assert.equal(harness.calls.catalog, 1)
@@ -413,6 +413,7 @@ test('a mounted directory observer coalesces a same-generation event burst into 
     'settings/document-updated',
     'credentials/record-updated',
     'credentials/reference-updated',
+    'auxiliary-model/changed',
   ] as const) harness.directoryEvents.emit(event)
   assert.equal(harness.calls.catalog, 1, 'events during one read do not start parallel reads')
   release()
@@ -869,4 +870,120 @@ test('childSessionSelection reads only the child modelSelection projection and n
   harness.generation.set(undefined)
   assert.equal(harness.catalog.childSessionSelection('child-a'), undefined,
     'a disconnected generation hides the child projection')
+})
+
+test("'auxiliary-model/changed' invalidates the directory cache and schedules one trailing read", async () => {
+  const harness = modelHarness()
+  const observer = observeDirectory(harness.catalog)
+  await observer.flush()
+  assert.equal(harness.calls.catalog, 1)
+  harness.directoryEvents.emit('auxiliary-model/changed')
+  assert.equal(observer.pending(), 1, 'the auxiliary-model event schedules one trailing read')
+  await observer.flush()
+  assert.equal(harness.calls.catalog, 2)
+  observer.dispose()
+})
+
+test('copyDirectory projects auxiliary slots with localized labels and the automatic preview', async () => {
+  const harness = modelHarness()
+  harness.setCatalogResult({
+    ok: true,
+    value: {
+      ...DIRECTORY,
+      auxiliarySlots: [
+        {
+          id: 'session-title', settingsNs: 'auxiliary-model-session-title',
+          label: { en: 'Session titles', fr: 'Titres' }, defaultModel: 'auxiliary',
+          defaultEffort: 'lowest', rowId: 'builtin', notice: 'sessionLog',
+        },
+        {
+          id: 'fallback', settingsNs: 'auxiliary-model-fallback',
+          label: { en: '', fr: 'Titres de repli' }, defaultModel: 'primary', defaultEffort: 'inherit',
+        },
+        {
+          id: 'no-label', settingsNs: 'auxiliary-model-no-label', label: '  ', defaultModel: 'primary', defaultEffort: 'inherit',
+        },
+      ],
+      auxiliaryAutomatic: { provider: 'p', model: 'm1' },
+    },
+  })
+  const directory = await harness.catalog.loadDirectory()
+  assert.deepEqual(directory.auxiliarySlots, [
+    {
+      id: 'session-title', settingsNs: 'auxiliary-model-session-title', label: 'Session titles',
+      defaultModel: 'auxiliary', defaultEffort: 'lowest', rowId: 'builtin', notice: 'sessionLog',
+    },
+    {
+      id: 'fallback', settingsNs: 'auxiliary-model-fallback', label: 'Titres de repli',
+      defaultModel: 'primary', defaultEffort: 'inherit',
+    },
+    {
+      id: 'no-label', settingsNs: 'auxiliary-model-no-label', label: 'no-label',
+      defaultModel: 'primary', defaultEffort: 'inherit',
+    },
+  ])
+  assert.deepEqual(directory.auxiliaryAutomatic, { provider: 'p', model: 'm1' })
+})
+
+test('copyDirectory fails closed on malformed auxiliary slots and automatic values', async () => {
+  const valid = {
+    id: 'session-title', settingsNs: 'auxiliary-model-session-title', label: { en: 'Session titles' },
+    defaultModel: 'auxiliary', defaultEffort: 'lowest',
+  }
+  const malformed = [
+    { ...valid, id: '' },
+    { ...valid, id: 'bad-ns', settingsNs: 'aux-model-x' },
+    { ...valid, id: 'empty-suffix', settingsNs: 'auxiliary-model-' },
+    { ...valid, id: 'bad-model', defaultModel: 'bogus' },
+    { ...valid, id: 'bad-effort', defaultEffort: 'bogus' },
+    null,
+    'not-an-object',
+  ]
+  const harness = modelHarness()
+  harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, auxiliarySlots: [valid, ...malformed] } })
+  const directory = await harness.catalog.loadDirectory()
+  assert.deepEqual(directory.auxiliarySlots, [{
+    id: 'session-title', settingsNs: 'auxiliary-model-session-title', label: 'Session titles',
+    defaultModel: 'auxiliary', defaultEffort: 'lowest',
+  }], 'malformed slots are ignored without blocking the valid ones')
+  assert.equal('auxiliaryAutomatic' in directory, false, 'an absent automatic field is omitted')
+})
+
+test('copyDirectory maps auxiliaryAutomatic primary/null/route and omits malformed ones', async () => {
+  const harness = modelHarness()
+  harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, auxiliaryAutomatic: 'primary' } })
+  assert.equal((await harness.catalog.loadDirectory()).auxiliaryAutomatic, 'primary')
+  harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, auxiliaryAutomatic: null } })
+  harness.directoryEvents.emit('settings/document-updated')
+  assert.equal((await harness.catalog.loadDirectory()).auxiliaryAutomatic, null)
+  harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, auxiliaryAutomatic: { provider: 'p', model: 'm1' } } })
+  harness.directoryEvents.emit('settings/document-updated')
+  assert.deepEqual((await harness.catalog.loadDirectory()).auxiliaryAutomatic, { provider: 'p', model: 'm1' })
+  for (const automatic of [{ provider: '', model: 'm1' }, { provider: 'p', model: '' }, 'automatic', 7]) {
+    harness.setCatalogResult({ ok: true, value: { ...DIRECTORY, auxiliaryAutomatic: automatic } })
+    harness.directoryEvents.emit('settings/document-updated')
+    assert.equal('auxiliaryAutomatic' in await harness.catalog.loadDirectory(), false,
+      'a malformed automatic preview is omitted')
+  }
+})
+
+test('the directory cache detaches auxiliary slots and the automatic route from callers', async () => {
+  const harness = modelHarness()
+  harness.setCatalogResult({
+    ok: true,
+    value: {
+      ...DIRECTORY,
+      auxiliarySlots: [{
+        id: 'session-title', settingsNs: 'auxiliary-model-session-title', label: 'Session titles',
+        defaultModel: 'auxiliary', defaultEffort: 'lowest',
+      }],
+      auxiliaryAutomatic: { provider: 'p', model: 'm1' },
+    },
+  })
+  const first = await harness.catalog.loadDirectory()
+  ;(first.auxiliarySlots as unknown as { id: string }[])[0]!.id = 'tampered'
+  ;(first.auxiliaryAutomatic as { provider: string }).provider = 'tampered'
+  const second = await harness.catalog.loadDirectory()
+  assert.equal(second.auxiliarySlots![0]!.id, 'session-title')
+  assert.deepEqual(second.auxiliaryAutomatic, { provider: 'p', model: 'm1' })
 })

@@ -6,6 +6,11 @@ import type {
   ActionCardsConfig,
   AgentLoopSettings,
   AgentTeamDefault,
+  AuxiliaryDefaultModelChoice,
+  AuxiliaryDefaultPreference,
+  AuxiliaryModelRoute,
+  AuxiliaryTaskModelChoice,
+  AuxiliaryTaskPreferenceValue,
   HostShellExecutor,
   SessionLogUpload,
   ShellExecutionSettings,
@@ -119,5 +124,98 @@ export function projectAgentTeamDefault(
     effective: Object.freeze({ defaultEnabled: effectiveRecord.defaultEnabled }),
     inherited: Object.freeze({ defaultEnabled: inheritedRecord.defaultEnabled }),
     overridden: Object.freeze({ defaultEnabled: effectiveRecord.defaultEnabled !== inheritedRecord.defaultEnabled }),
+  })
+}
+
+function auxiliaryRouteOf(value: unknown): AuxiliaryModelRoute | undefined {
+  const record = plainRecord(value)
+  if (record === undefined) return undefined
+  if (typeof record.provider !== 'string' || record.provider === '') return undefined
+  if (typeof record.model !== 'string' || record.model === '') return undefined
+  return Object.freeze({ provider: record.provider, model: record.model })
+}
+
+function auxiliaryEffortFact(value: unknown): { readonly ok: boolean; readonly value?: string } {
+  if (value === undefined) return { ok: true }
+  if (typeof value !== 'string' || value === '') return { ok: false }
+  return { ok: true, value }
+}
+
+function sameAuxiliaryChoice(
+  left: AuxiliaryDefaultModelChoice | AuxiliaryTaskModelChoice | undefined,
+  right: AuxiliaryDefaultModelChoice | AuxiliaryTaskModelChoice | undefined,
+): boolean {
+  if (typeof left === 'string' || left === undefined) return left === right
+  if (typeof right === 'string' || right === undefined) return false
+  return left.provider === right.provider && left.model === right.model
+}
+
+/** The official `auxiliary-model` shared default. */
+export function projectAuxiliaryDefault(
+  effectiveValue: unknown,
+  inheritedValue: unknown,
+): SectionFacts<AuxiliaryDefaultPreference> | undefined {
+  const effectiveRecord = plainRecord(effectiveValue)
+  const inheritedRecord = plainRecord(inheritedValue)
+  if (effectiveRecord === undefined || inheritedRecord === undefined) return undefined
+  const effectiveModel = effectiveRecord.model === 'automatic'
+    ? 'automatic' as const
+    : auxiliaryRouteOf(effectiveRecord.model)
+  const inheritedModel = inheritedRecord.model === 'automatic'
+    ? 'automatic' as const
+    : auxiliaryRouteOf(inheritedRecord.model)
+  if (effectiveModel === undefined || inheritedModel === undefined) return undefined
+  const effectiveEffort = auxiliaryEffortFact(effectiveRecord.reasoningEffort)
+  const inheritedEffort = auxiliaryEffortFact(inheritedRecord.reasoningEffort)
+  if (!effectiveEffort.ok || !inheritedEffort.ok) return undefined
+  return Object.freeze({
+    effective: Object.freeze({
+      model: effectiveModel,
+      ...effectiveEffort.value === undefined ? {} : { reasoningEffort: effectiveEffort.value },
+    }),
+    inherited: Object.freeze({
+      model: inheritedModel,
+      ...inheritedEffort.value === undefined ? {} : { reasoningEffort: inheritedEffort.value },
+    }),
+    overridden: Object.freeze({
+      model: !sameAuxiliaryChoice(effectiveModel, inheritedModel),
+      reasoningEffort: effectiveEffort.value !== inheritedEffort.value,
+    }),
+  })
+}
+
+function auxiliaryTaskChoiceOf(value: unknown): AuxiliaryTaskModelChoice | undefined | null {
+  if (value === undefined) return undefined
+  if (value === 'auxiliary' || value === 'primary') return value
+  return auxiliaryRouteOf(value) ?? null
+}
+
+/** The official `auxiliary-model-<taskId>` task override row. */
+export function projectAuxiliaryTask(
+  effectiveValue: unknown,
+  inheritedValue: unknown,
+): SectionFacts<AuxiliaryTaskPreferenceValue> | undefined {
+  const effectiveRecord = plainRecord(effectiveValue)
+  const inheritedRecord = plainRecord(inheritedValue)
+  if (effectiveRecord === undefined || inheritedRecord === undefined) return undefined
+  const effectiveModel = auxiliaryTaskChoiceOf(effectiveRecord.model)
+  const inheritedModel = auxiliaryTaskChoiceOf(inheritedRecord.model)
+  if (effectiveModel === null || inheritedModel === null) return undefined
+  const effectiveEffort = auxiliaryEffortFact(effectiveRecord.reasoningEffort)
+  const inheritedEffort = auxiliaryEffortFact(inheritedRecord.reasoningEffort)
+  if (!effectiveEffort.ok || !inheritedEffort.ok) return undefined
+  return Object.freeze({
+    effective: Object.freeze({
+      ...effectiveModel === undefined ? {} : { model: effectiveModel },
+      ...effectiveEffort.value === undefined ? {} : { reasoningEffort: effectiveEffort.value },
+    }),
+    inherited: Object.freeze({
+      ...inheritedModel === undefined ? {} : { model: inheritedModel },
+      ...inheritedEffort.value === undefined ? {} : { reasoningEffort: inheritedEffort.value },
+    }),
+    overridden: Object.freeze({
+      model: !sameAuxiliaryChoice(effectiveModel, inheritedModel),
+      reasoningEffort: effectiveEffort.value !== inheritedEffort.value,
+    }),
   })
 }
