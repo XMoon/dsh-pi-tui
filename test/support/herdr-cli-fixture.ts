@@ -16,6 +16,7 @@
  * @module @xmoon76/dsh-pi-tui/test/support/herdr-cli-fixture
  */
 
+import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { testLifecycle } from './temp-lifecycle.ts'
@@ -78,6 +79,8 @@ export interface HerdrCliFixture {
 const FAKE_CLI_SOURCE = `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs'
 
+if (process.env.HERDR_FAKE_WARM === '1') process.exit(0)
+
 const log = process.env.HERDR_FAKE_LOG
 const argv = process.argv.slice(2)
 let prior = 0
@@ -127,6 +130,16 @@ export function createHerdrCliFixture(t: Parameters<typeof testLifecycle>[0], op
     HERDR_FAKE_SESSION_DELAY_MS: String(options.sessionDelayMs ?? 0),
     HERDR_FAKE_SESSION_EXIT_CODE: String(options.sessionExitCode ?? ''),
     HERDR_FAKE_EXIT_CODE: String(options.exitCode ?? 0),
+  }
+  // A newly written executable can pay a one-time host launch scan (about
+  // 200-300 ms on macOS) before its first run. The production reporter bounds
+  // every child to 500 ms, so warm this fixture's executable outside the
+  // observable invocation log; each test then measures only its scripted delay.
+  if (options.binPath === undefined) {
+    execFileSync(scriptPath, [], {
+      env: { ...env, HERDR_FAKE_WARM: '1' },
+      stdio: 'ignore',
+    })
   }
   const entries = (): HerdrCliEntry[] => {
     if (!existsSync(logPath)) return []

@@ -36,7 +36,11 @@ import { parseKittyApc, type KittyApc } from '../../src/tui/graphics/kitty-nativ
 import { KittyTerminalFacade, TmuxGraphicsRevokedError } from '../../src/tui/graphics/kitty-terminal.ts'
 import { createTmuxKittyGraphics, TmuxKittyImage } from '../../src/tui/graphics/tmux-image.ts'
 import type { KittyGraphics, NativeKittyImageOptions } from '../../src/tui/graphics/native-image.ts'
-import { TmuxKittyAdmission, probeTmuxKittyIdentity } from '../../src/tui/graphics/tmux-admission.ts'
+import {
+  TmuxKittyAdmission,
+  probeTmuxKittyIdentity,
+  type TmuxKittyIdentity,
+} from '../../src/tui/graphics/tmux-admission.ts'
 import {
   KITTY_VIRTUAL_PLACEHOLDER,
   encodeKittyPlaceholderGrid,
@@ -821,16 +825,23 @@ test('alt screen: a fresh session re-uploads after its own clear and re-places',
  * A scripted facade over the real Core for the permission cases: the factory's
  * own admission is exercised separately, and this fixture needs direct control
  * of core ids to pick a guaranteed-foreign id.
+ *
+ * A caller that needs many independent facades in one case can pass a shared
+ * fake server and identity: each facade still gets fresh Core/admission state
+ * without creating and cold-starting a new executable per iteration.
  */
-function directFacade(t: TestContext): {
+function directFacade(t: TestContext, shared?: {
+  readonly cli: FakeTmuxCli
+  readonly identity: TmuxKittyIdentity
+}): {
   terminal: RecordingTerminal
   core: KittyGraphicsCore
   facade: KittyTerminalFacade
   admission: TmuxKittyAdmission
   dispose(): void
 } {
-  const cli = createFakeTmuxCli({ after: t.onTestFinished })
-  const identity = probeTmuxKittyIdentity(cli.env)
+  const cli = shared?.cli ?? createFakeTmuxCli({ after: t.onTestFinished })
+  const identity = shared?.identity ?? probeTmuxKittyIdentity(cli.env)
   assert.ok(identity)
   const admission = new TmuxKittyAdmission(identity, cli.env)
   const terminal = new RecordingTerminal()
@@ -844,7 +855,7 @@ function directFacade(t: TestContext): {
     dispose() {
       facade.dispose()
       core.dispose()
-      cli.dispose()
+      if (shared === undefined) cli.dispose()
     },
   }
 }
@@ -1313,8 +1324,11 @@ test('tmux virtual: the provenance marker never reaches the terminal across spli
     assert.ok(line.startsWith(prefix), 'the managed component really marks its anchor line')
     const markerEnd = line.indexOf('\x1b\\', prefix.length) + 2
     const marker = line.slice(0, markerEnd)
+    const identity = probeTmuxKittyIdentity(h.cli.env)
+    assert.ok(identity)
+    const shared = { cli: h.cli, identity }
     for (let cut = 1; cut <= marker.length; cut++) {
-      const single = directFacade(t)
+      const single = directFacade(t, shared)
       try {
         const anchored = new TmuxKittyImage(single.core, source(), fallbackOptions(), single.admission)
         const anchoredLine = anchored.render(80)[0]!
