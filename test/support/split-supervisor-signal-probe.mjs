@@ -508,7 +508,6 @@ async function loadPublicObservation(receipt) {
   publicObservationCache = {
     anchor,
     observation,
-    evaluatePublicGlobalCandidate: seam.evaluatePublicGlobalCandidate,
     formatUnknownProcessDiagnostic: seam.formatUnknownProcessDiagnostic,
   }
   return observation
@@ -1179,16 +1178,15 @@ async function assertCrossHomeProbeTerminal(receipt, kernel, observation) {
     if (uid !== undefined && basic.uid !== uid) continue
     if (basic.pgid !== pid) continue
     if (probeStartedBefore(basic, crossHomeProducerStart)) continue
-    const decision = seamHelpers.evaluatePublicGlobalCandidate({
-      executable: obs.executable(pid),
+    const decision = obs.evaluateGlobalCandidate(pid, {
+      identity: basic,
       expectedExecutable: expectedExe,
-      readArgv: () => obs.argvEntry(pid),
       entry,
       role: 'local-host.mjs',
     })
     if (decision.kind === 'gone' || decision.kind === 'not-target') continue
     if (decision.kind === 'unknown') {
-      failUnknown(pid, formatDiag(decision.argv?.code ?? 'ARGV_UNKNOWN', { ...basic, ...decision.argv }))
+      failUnknown(pid, formatDiag(decision.argv?.code ?? 'ARGV_UNKNOWN', { ...basic, ...decision.basic, ...decision.argv }))
       continue
     }
     const captured = obs.capture(pid, {

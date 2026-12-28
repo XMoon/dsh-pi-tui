@@ -57,6 +57,9 @@ const ENOMEM = 12
 
 const MAX_PID_ENUMERATION = 1_048_576
 const MAX_DESCENDANTS = 4096
+/** Bounded retry window for Linux `/proc` exit_mm/execve transition reads. */
+const TRANSIENT_OBSERVATION_ATTEMPTS = 8
+const TRANSIENT_OBSERVATION_DELAY_MS = 2
 /** The XNU kernel appends these non-environment strings after the env section. */
 const DARWIN_APPLE_STRING_KEYS = new Set([
   'ptr_munge', 'main_stack', 'executable_file', 'dyld_file', 'executable_cdhash',
@@ -140,16 +143,148 @@ export function publicExecutableMatches(observedExe, expectedExe) {
  * scan on its own and falls through to `readArgv()` + `publicNamedEntryCandidate`.
  */
 export function evaluatePublicGlobalCandidate({ executable, expectedExecutable, readArgv, entry, role }) {
+  const excluded = executableExclusion(executable, expectedExecutable)
+  if (excluded !== undefined) return excluded
+  return classifyPublicArgvCandidate(readArgv(), entry, role)
+}
+
+function executableExclusion(executable, expectedExecutable) {
   if (executable?.kind === 'gone') return { kind: 'gone' }
   if (executable?.kind === 'ok' && publicExecutableMatches(executable.executable, expectedExecutable) === false) {
     return { kind: 'not-target' }
   }
-  const argv = readArgv()
+  return undefined
+}
+
+function classifyPublicArgvCandidate(argv, entry, role) {
   if (argv?.kind === 'gone') return { kind: 'gone' }
   const candidate = publicNamedEntryCandidate(argv, entry, role)
   if (candidate === undefined) return { kind: 'unknown', argv }
   if (!candidate) return { kind: 'not-target', argv }
   return { kind: 'candidate', argv }
+}
+
+/**
+ * Linux `/proc/<pid>/cmdline` returns zero bytes while the task is in the
+ * exit_mm() window (before the Z state) or between execve() mm replacement and
+ * the new argv becoming visible. Only that empty framing is transient: a
+ * non-empty malformed frame or an authorization failure stays fail-closed.
+ */
+export function isTransientLinuxArgvObservation(observed) {
+  return observed?.kind === 'unknown' && observed.code === 'ARGV_FRAMING'
+    && observed.cmdlineBytes === 0 && observed.trailingByte === null
+}
+
+function waitForTransientObservation(delayMs) {
+  if (delayMs <= 0) return
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs)
+}
+
+function samePublicProcessStart(left, right) {
+  if (left?.pid !== right?.pid) return false
+  if (left?.uid !== undefined && right?.uid !== undefined && left.uid !== right.uid) return false
+  const a = processStartFacts(left)
+  const b = processStartFacts(right)
+  if (a === undefined || b === undefined || a.platform !== b.platform) return false
+  if (a.platform === 'linux') return BigInt(a.ticks) === BigInt(b.ticks)
+  return BigInt(a.sec) === BigInt(b.sec) && BigInt(a.usec) === BigInt(b.usec)
+}
+
+/**
+ * Bounded convergence for one global-scan candidate. A transient empty Linux
+ * cmdline re-reads the same PID's basic/exe/argv facts within a short window:
+ * gone/zombie converges to `gone`, completed exec converges to the real argv,
+ * and exhausting the window fails closed with the original ARGV_FRAMING
+ * diagnostics. Every retry is bound to the initial process start facts so a
+ * reused PID is never merged into the original candidate.
+ */
+export function settlePublicGlobalCandidate({
+  identity,
+  readBasic,
+  readExecutable,
+  readArgv,
+  expectedExecutable,
+  entry,
+  role,
+  attempts = TRANSIENT_OBSERVATION_ATTEMPTS,
+  delayMs = TRANSIENT_OBSERVATION_DELAY_MS,
+  wait = waitForTransientObservation,
+}) {
+  const anchor = identity ?? readBasic()
+  if (anchor?.kind === 'gone') return { kind: 'gone' }
+  if (anchor?.kind !== 'ok') {
+    return {
+      kind: 'unknown',
+      argv: { kind: 'unknown', code: anchor?.code ?? 'BASIC_UNKNOWN' },
+      basic: anchor,
+    }
+  }
+  let lastBasic = anchor
+  let lastTransient
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0) {
+      wait(delayMs)
+      const basic = readBasic()
+      lastBasic = basic
+      if (basic?.kind === 'gone') return { kind: 'gone' }
+      if (basic?.kind !== 'ok') {
+        return { ...(lastTransient ?? { kind: 'unknown', argv: { kind: 'unknown', code: basic?.code ?? 'BASIC_UNKNOWN' } }), basic }
+      }
+      if (!samePublicProcessStart(anchor, basic)) {
+        return {
+          kind: 'unknown',
+          argv: { kind: 'unknown', code: 'TORN_OBSERVATION' },
+          basic,
+        }
+      }
+    }
+    const executable = readExecutable()
+    const excluded = executableExclusion(executable, expectedExecutable)
+    let decision
+    if (excluded !== undefined) {
+      decision = excluded
+    } else {
+      const argv = readArgv()
+      decision = classifyPublicArgvCandidate(argv, entry, role)
+      if (decision.kind === 'unknown' && isTransientLinuxArgvObservation(argv)) {
+        lastTransient = { ...decision, basic: lastBasic }
+        continue
+      }
+    }
+    if (decision.kind === 'gone') return { ...decision, basic: lastBasic }
+    if (decision.kind === 'unknown') return { ...decision, basic: lastBasic }
+    if (attempt > 0) {
+      const after = readBasic()
+      lastBasic = after
+      if (after?.kind === 'gone') return { kind: 'gone' }
+      if (after?.kind !== 'ok' || !samePublicProcessStart(anchor, after)) {
+        return {
+          kind: 'unknown',
+          argv: { kind: 'unknown', code: 'TORN_OBSERVATION' },
+          basic: after,
+        }
+      }
+      return { ...decision, basic: after }
+    }
+    return { ...decision, basic: lastBasic }
+  }
+  const finalBasic = readBasic()
+  if (finalBasic?.kind === 'gone') return { kind: 'gone' }
+  if (finalBasic?.kind === 'ok' && !samePublicProcessStart(anchor, finalBasic)) {
+    return {
+      kind: 'unknown',
+      argv: { kind: 'unknown', code: 'TORN_OBSERVATION' },
+      basic: finalBasic,
+    }
+  }
+  return {
+    ...(lastTransient ?? {
+      kind: 'unknown',
+      argv: { kind: 'unknown', code: 'BASIC_UNKNOWN' },
+      basic: lastBasic,
+    }),
+    basic: finalBasic ?? lastBasic,
+  }
 }
 
 /** Format non-sensitive kernel metadata for an unverifiable process error. */
@@ -176,6 +311,15 @@ export function isPublicObservationPlatformSupported(platform = process.platform
 
 function unknown(code, detail = {}) {
   return { kind: 'unknown', code, ...detail }
+}
+
+function observationFailureDiagnostics(observation) {
+  if (observation?.kind !== 'unknown') return {}
+  const diagnostic = {}
+  for (const key of ['cmdlineBytes', 'trailingByte', 'stage', 'errno']) {
+    if (observation[key] !== undefined) diagnostic[key] = observation[key]
+  }
+  return diagnostic
 }
 
 function gone(detail = {}) {
@@ -814,6 +958,18 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     }
   }
 
+  function linuxKernelTransition(pid, expectedStartTicks) {
+    const current = kernelState(pid)
+    if (current.state === 'gone') return gone()
+    if (current.state !== 'alive') return unknown(current.code)
+    if (typeof expectedStartTicks === 'string'
+      && current.identity?.platform === 'linux'
+      && current.identity.startTicks !== expectedStartTicks) {
+      return unknown('TORN_OBSERVATION')
+    }
+    return undefined
+  }
+
   function readDarwinTty(pid) {
     const bsd = darwin.readBsd(pid)
     if (bsd.kind !== 'ok') return bsd
@@ -894,7 +1050,11 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
       // unreadable value stays unknown.
       uid = readProcDirUid(pid)
     }
-    if (!Number.isInteger(uid) || uid < 0) return unknown('ACCESS_DENIED')
+    if (!Number.isInteger(uid) || uid < 0) {
+      const transition = linuxKernelTransition(pid, stat.stat.starttime)
+      if (transition !== undefined) return transition
+      return unknown('ACCESS_DENIED')
+    }
     const comm = readLinuxComm(pid) ?? ''
     return {
       kind: 'ok',
@@ -975,7 +1135,9 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     if (before.kind !== 'ok') return before
     if (!linuxStatBindsIdentity(before.stat, stateBefore.identity)) return unknown('TORN_OBSERVATION')
     const uidBefore = readLinuxUid(pid)
-    if (!Number.isInteger(uidBefore) || uidBefore < 0) return unknown('ACCESS_DENIED')
+    if (!Number.isInteger(uidBefore) || uidBefore < 0) {
+      return linuxKernelTransition(pid, stateBefore.identity?.startTicks) ?? unknown('ACCESS_DENIED')
+    }
     const stateAfter = kernelState(pid)
     if (stateAfter.state !== 'alive') return stateAfter.state === 'gone' ? gone() : unknown(stateAfter.code)
     if (stateAfter.birth !== stateBefore.birth
@@ -984,7 +1146,9 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     if (after.kind !== 'ok') return after
     if (!linuxStatBindsIdentity(after.stat, stateAfter.identity)) return unknown('TORN_OBSERVATION')
     const uidAfter = readLinuxUid(pid)
-    if (!Number.isInteger(uidAfter) || uidAfter < 0) return unknown('ACCESS_DENIED')
+    if (!Number.isInteger(uidAfter) || uidAfter < 0) {
+      return linuxKernelTransition(pid, stateBefore.identity?.startTicks) ?? unknown('ACCESS_DENIED')
+    }
     const a = before.stat
     const b = after.stat
     if (a.starttime !== b.starttime || a.ppid !== b.ppid || a.pgid !== b.pgid
@@ -1116,66 +1280,96 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
       return observation
     }
 
-    const stateBefore = kernelState(pid)
-    if (stateBefore.state !== 'alive') return stateBefore.state === 'gone' ? gone() : unknown(stateBefore.code)
-    const before = readLinuxTty(pid)
-    if (before.kind !== 'ok') return before
-    if (!linuxStatBindsIdentity(before.stat, stateBefore.identity)) return unknown('TORN_OBSERVATION')
-    const uidBefore = readLinuxUid(pid)
-    if (!Number.isInteger(uidBefore) || uidBefore < 0) return unknown('ACCESS_DENIED')
-    let cmdline
-    let environ
-    try {
-      cmdline = readFileSync(`/proc/${String(pid)}/cmdline`)
-    } catch (error) {
-      return unknown('ARGV_UNREADABLE', { errno: error.code })
+    let anchorBirth
+    let lastTransientArgv
+    for (let attempt = 0; attempt < TRANSIENT_OBSERVATION_ATTEMPTS; attempt += 1) {
+      if (attempt > 0) waitForTransientObservation(TRANSIENT_OBSERVATION_DELAY_MS)
+      const stateBefore = kernelState(pid)
+      if (stateBefore.state !== 'alive') return stateBefore.state === 'gone' ? gone() : unknown(stateBefore.code)
+      if (anchorBirth === undefined) anchorBirth = stateBefore.birth
+      else if (stateBefore.birth !== anchorBirth) return unknown('TORN_OBSERVATION')
+      const before = readLinuxTty(pid)
+      if (before.kind !== 'ok') return before
+      if (!linuxStatBindsIdentity(before.stat, stateBefore.identity)) return unknown('TORN_OBSERVATION')
+      const uidBefore = readLinuxUid(pid)
+      if (!Number.isInteger(uidBefore) || uidBefore < 0) {
+        return linuxKernelTransition(pid, stateBefore.identity?.startTicks) ?? unknown('ACCESS_DENIED')
+      }
+      let cmdline
+      let environ
+      try {
+        cmdline = readFileSync(`/proc/${String(pid)}/cmdline`)
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ESRCH') {
+          const transition = linuxKernelTransition(pid, stateBefore.identity?.startTicks)
+          if (transition !== undefined) return transition
+        }
+        return unknown('ARGV_UNREADABLE', { errno: error?.code })
+      }
+      try {
+        environ = readFileSync(`/proc/${String(pid)}/environ`)
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ESRCH') {
+          const transition = linuxKernelTransition(pid, stateBefore.identity?.startTicks)
+          if (transition !== undefined) return transition
+        }
+        return unknown('ENV_UNREADABLE', { errno: error?.code })
+      }
+      const parsedArgv = parseLinuxCommandLine(cmdline)
+      if (parsedArgv.kind !== 'ok') {
+        if (isTransientLinuxArgvObservation(parsedArgv)) {
+          lastTransientArgv = parsedArgv
+          continue
+        }
+        return parsedArgv
+      }
+      const parsedEnv = parseLinuxEnvironment(environ)
+      if (parsedEnv.kind !== 'ok') return parsedEnv
+      const stateAfter = kernelState(pid)
+      if (stateAfter.state !== 'alive') return stateAfter.state === 'gone' ? gone() : unknown(stateAfter.code)
+      if (stateAfter.birth !== stateBefore.birth
+        || !identityTopologyMatches(stateBefore.identity, stateAfter.identity)) return unknown('TORN_OBSERVATION')
+      const after = readLinuxTty(pid)
+      if (after.kind !== 'ok') return after
+      if (!linuxStatBindsIdentity(after.stat, stateAfter.identity)) return unknown('TORN_OBSERVATION')
+      const uidAfter = readLinuxUid(pid)
+      if (!Number.isInteger(uidAfter) || uidAfter < 0) {
+        return linuxKernelTransition(pid, stateBefore.identity?.startTicks) ?? unknown('ACCESS_DENIED')
+      }
+      const a = before.stat
+      const b = after.stat
+      if (a.starttime !== b.starttime || a.ppid !== b.ppid || a.pgid !== b.pgid
+        || a.sid !== b.sid || a.ttyNr !== b.ttyNr || uidBefore !== uidAfter) {
+        return unknown('TORN_OBSERVATION')
+      }
+      const observation = {
+        kind: 'alive',
+        pid,
+        birth: stateAfter.birth,
+        identity: stateAfter.identity,
+        ppid: stateAfter.identity.ppid,
+        pgid: stateAfter.identity.pgid,
+        sid: stateAfter.identity.sid,
+        uid: uidAfter,
+        tty: before.value,
+        execPath: parsedArgv.argv[0],
+        argv: parsedArgv.argv,
+        envEntries: parsedEnv.envEntries,
+        envMap: parsedEnv.envMap,
+        envPresent: parsedEnv.envPresent,
+        envSectionBytes: parsedEnv.envSectionBytes,
+        argc: parsedArgv.argv.length,
+      }
+      if (options.parentPid !== undefined) {
+        observation.parentEdge = readParentEdge(pid, options.parentPid, options.parentBirth, observation.uid, observation.birth)
+      }
+      return observation
     }
-    try {
-      environ = readFileSync(`/proc/${String(pid)}/environ`)
-    } catch (error) {
-      return unknown('ENV_UNREADABLE', { errno: error.code })
-    }
-    const parsedArgv = parseLinuxCommandLine(cmdline)
-    if (parsedArgv.kind !== 'ok') return parsedArgv
-    const parsedEnv = parseLinuxEnvironment(environ)
-    if (parsedEnv.kind !== 'ok') return parsedEnv
-    const stateAfter = kernelState(pid)
-    if (stateAfter.state !== 'alive') return stateAfter.state === 'gone' ? gone() : unknown(stateAfter.code)
-    if (stateAfter.birth !== stateBefore.birth
-      || !identityTopologyMatches(stateBefore.identity, stateAfter.identity)) return unknown('TORN_OBSERVATION')
-    const after = readLinuxTty(pid)
-    if (after.kind !== 'ok') return after
-    if (!linuxStatBindsIdentity(after.stat, stateAfter.identity)) return unknown('TORN_OBSERVATION')
-    const uidAfter = readLinuxUid(pid)
-    if (!Number.isInteger(uidAfter) || uidAfter < 0) return unknown('ACCESS_DENIED')
-    const a = before.stat
-    const b = after.stat
-    if (a.starttime !== b.starttime || a.ppid !== b.ppid || a.pgid !== b.pgid
-      || a.sid !== b.sid || a.ttyNr !== b.ttyNr || uidBefore !== uidAfter) {
-      return unknown('TORN_OBSERVATION')
-    }
-    const observation = {
-      kind: 'alive',
-      pid,
-      birth: stateAfter.birth,
-      identity: stateAfter.identity,
-      ppid: stateAfter.identity.ppid,
-      pgid: stateAfter.identity.pgid,
-      sid: stateAfter.identity.sid,
-      uid: uidAfter,
-      tty: before.value,
-      execPath: parsedArgv.argv[0],
-      argv: parsedArgv.argv,
-      envEntries: parsedEnv.envEntries,
-      envMap: parsedEnv.envMap,
-      envPresent: parsedEnv.envPresent,
-      envSectionBytes: parsedEnv.envSectionBytes,
-      argc: parsedArgv.argv.length,
-    }
-    if (options.parentPid !== undefined) {
-      observation.parentEdge = readParentEdge(pid, options.parentPid, options.parentBirth, observation.uid, observation.birth)
-    }
-    return observation
+    const finalState = kernelState(pid)
+    if (finalState.state === 'gone') return gone()
+    if (finalState.state !== 'alive') return unknown(finalState.code)
+    if (finalState.birth !== anchorBirth) return unknown('TORN_OBSERVATION')
+    return lastTransientArgv ?? unknown('ARGV_FRAMING', { cmdlineBytes: null, trailingByte: null })
   }
 
   /**
@@ -1183,7 +1377,7 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
    * an unrelated same-user Node process with an unreadable env tail is not
    * mistaken for a target; a real target still goes through full admission.
    */
-  function argvEntry(pid) {
+  function argvEntryOnce(pid) {
     if (platform === 'darwin') {
       const stateBefore = kernelState(pid)
       if (stateBefore.state !== 'alive') {
@@ -1233,6 +1427,42 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
   }
 
   /**
+   * Bounded convergence for one direct argv lookup. Only a Linux empty cmdline
+   * transition is retried; the same kernel birth must hold across the window
+   * so a reused PID is never merged into the original process.
+   */
+  function argvEntry(pid) {
+    const first = argvEntryOnce(pid)
+    if (!isTransientLinuxArgvObservation(first)) return first
+    const state = kernelState(pid)
+    if (state.state === 'gone') return gone()
+    if (state.state !== 'alive') return unknown(state.code)
+    const anchorBirth = state.birth
+    let last = first
+    for (let attempt = 1; attempt < TRANSIENT_OBSERVATION_ATTEMPTS; attempt += 1) {
+      waitForTransientObservation(TRANSIENT_OBSERVATION_DELAY_MS)
+      const current = kernelState(pid)
+      if (current.state === 'gone') return gone()
+      if (current.state !== 'alive') return unknown(current.code)
+      if (current.birth !== anchorBirth) return unknown('TORN_OBSERVATION')
+      last = argvEntryOnce(pid)
+      if (isTransientLinuxArgvObservation(last)) continue
+      if (last.kind === 'ok') {
+        const after = kernelState(pid)
+        if (after.state === 'gone') return gone()
+        if (after.state !== 'alive') return unknown(after.code)
+        if (after.birth !== anchorBirth) return unknown('TORN_OBSERVATION')
+      }
+      return last
+    }
+    const final = kernelState(pid)
+    if (final.state === 'gone') return gone()
+    if (final.state !== 'alive') return last
+    if (final.birth !== anchorBirth) return unknown('TORN_OBSERVATION')
+    return last
+  }
+
+  /**
    * Kernel-authoritative executable path for one PID (Linux `/proc/<pid>/exe`,
    * Darwin `proc_pidpath`). Used as a global-scan prefilter to exclude
    * non-Node processes before reading or strictly parsing their `argv`.
@@ -1259,6 +1489,21 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     return { kind: 'ok', executable: canonicalEntry(target) ?? target }
   }
 
+  function evaluateGlobalCandidate(pid, options = {}) {
+    return settlePublicGlobalCandidate({
+      identity: options.identity,
+      readBasic: () => basic(pid),
+      readExecutable: () => executable(pid),
+      readArgv: () => argvEntryOnce(pid),
+      expectedExecutable: options.expectedExecutable,
+      entry: options.entry,
+      role: options.role,
+      attempts: options.attempts,
+      delayMs: options.delayMs,
+      wait: options.wait,
+    })
+  }
+
   function capture(pid, expected = {}) {
     const light = observe(pid)
     if (light.kind === 'gone') return { kind: 'gone' }
@@ -1281,6 +1526,7 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
         kind: 'unknown',
         pid,
         code: full.kind !== 'alive' ? full.code : (full.birth !== light.birth ? 'TORN_OBSERVATION' : `ADMISSION_${String(admitted.reason).toUpperCase().replaceAll('-', '_')}`),
+        ...observationFailureDiagnostics(full),
         detail: admitted,
       }
     }
@@ -1437,6 +1683,7 @@ export function createPublicObservation({ anchor, koffiEntry, kernel, platform =
     capture,
     argvEntry,
     executable,
+    evaluateGlobalCandidate,
     scan,
     children,
     descendants,
