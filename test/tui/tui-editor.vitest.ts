@@ -312,7 +312,6 @@ test('a catalog-driven provider replacement re-asks the CURRENT @ draft', async 
       queries += 1
       return port.listReferences(scope, query, options)
     },
-    resolveReference: (scope: HostFileScope, path: string, options?: { signal?: AbortSignal }) => port.resolveReference(scope, path, options),
     canonicalizeMentions: (scope: HostFileScope, text: string) => port.canonicalizeMentions(scope, text),
   }
   const vt = new VirtualTerminal(100, 24)

@@ -25,7 +25,7 @@ function capability(overrides: Partial<ProgramResumeCapability['facts']> = {}): 
       ownerPid: OWNER,
       home: '/home/user/.dsh',
       profile: 'custom-profile',
-      backend: 'direct',
+      backend: 'daemon',
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',
@@ -95,7 +95,7 @@ test('the initial committed Session offers one exact report and duplicate observ
   assert.deepEqual(decodedArgv(body), [
     '/usr/bin/env',
     'DSH_HOME=/home/user/.dsh',
-    'DSH_PI_TUI_BACKEND=direct',
+    'DSH_PI_TUI_BACKEND=daemon',
     '/usr/local/bin/node',
     '/opt/dsh/lib/bin.js',
     '--profile',

@@ -35,8 +35,8 @@ export class RemoteHostShellCompletionPort implements HostShellCompletionPort {
     readonly signal: AbortSignal
   }): Promise<HostShellCompletionOutcome> {
     input.signal.throwIfAborted()
-    // Only a live Session dispatches: the sessionless workspace/unselected
-    // scopes dispatch NOTHING (no Host read, no fabricated empty answer and
+    // Only a live Session dispatches: the sessionless unselected scope
+    // dispatches NOTHING (no Host read, no fabricated empty answer and
     // no Client-only fallback; the legacy `local/3` endpoint stays on Host).
     if (input.target.kind !== 'session') {
       return { kind: 'unavailable', reason: 'Host shell completion requires a live Session' }

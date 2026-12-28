@@ -145,7 +145,6 @@ const TUI_TOOL_TITLES: Record<string, string> = {
   shell: 'Shell',
   subagent: 'Subagent',
   workflow: 'Workflow',
-  'workflow-member': 'Workflow Agent',
   error: 'Error',
   interrupted: 'Interrupted',
   // The ask_user_question tool carries no tool-owned presentation; its card
@@ -244,16 +243,12 @@ const WAIT_AGENT_MAX_TIMEOUT_MS = 3_600_000
  * result). The TUI keeps its result-preview row but shows a parsed summary
  * instead — and nothing at all when the result cannot be parsed.
  *
- * `ralph`'s render already leads with a friendly line ("Ralph worker
- * reported completion after N rounds.") before the JSON report, so its
- * summary IS that first line. The four rc.3 `team_task_*` result tools and
- * `wait_agent` are safe to name here: their names collide with no subagent
- * tool. Only the SHARED `send_message` / `interrupt_agent` names stay
- * excluded — a name-keyed set cannot tell them apart from subagent tools
- * whose render text is friendly.
+ * The four rc.3 `team_task_*` result tools and `wait_agent` are safe to name
+ * here: their names collide with no subagent tool. Only the SHARED
+ * `send_message` / `interrupt_agent` names stay excluded — a name-keyed set
+ * cannot tell them apart from subagent tools whose render text is friendly.
  */
 export const FOLDED_JSON_RESULT_TOOLS: ReadonlySet<string> = new Set([
-  'ralph',
   ...SCHEDULE_TOOL_NAMES,
   'cordis_inspect_list',
   'cordis_inspect_query',
@@ -265,25 +260,13 @@ export const FOLDED_JSON_RESULT_TOOLS: ReadonlySet<string> = new Set([
   'wait_agent',
 ])
 
-/** Parse a result text as JSON, tolerating a friendly prefix line before
- * the JSON document (e.g. ralph's "…\nFinal report:\n{…}"). */
+/** Parse a result text as JSON, or return undefined when it is not JSON. */
 function parseJsonValue(text: string): unknown {
   try {
     return JSON.parse(text)
   } catch {
-    // Fall through to the prefix-tolerant scan.
+    return undefined
   }
-  const brace = text.indexOf('{')
-  const bracket = text.indexOf('[')
-  const start = bracket !== -1 && (brace === -1 || bracket < brace) ? bracket : brace
-  if (start > 0) {
-    try {
-      return JSON.parse(text.slice(start))
-    } catch {
-      return undefined
-    }
-  }
-  return undefined
 }
 
 /** A non-empty string field, or undefined. */
@@ -428,25 +411,6 @@ function waitAgentSummary(value: unknown): string | undefined {
  * @param text - the settled result text.
  */
 export function foldedResultSummaryFor(name: string, text: string): string | undefined {
-  if (name === 'ralph') {
-    // The render text leads with a friendly line before the JSON report;
-    // that line is the best folded summary. A bare-JSON result (e.g. a
-    // replay without the render prefix) falls back to status/rounds. The
-    // JSON decision is made on the TRIMMED first line so a result that
-    // legally starts with whitespace before its JSON document never leaks
-    // the raw machine text as a human phrase.
-    const line = firstLine(text).trim()
-    if (line !== '' && !line.startsWith('{') && !line.startsWith('[')) return line
-    const parsed = parseJsonValue(text)
-    if (typeof parsed === 'object' && parsed !== null) {
-      const record = parsed as Record<string, unknown>
-      const status = stringField(record.status)
-      const rounds = typeof record.roundsStarted === 'number' ? String(record.roundsStarted) : undefined
-      const parts = [status, rounds === undefined ? undefined : `${rounds} rounds`].filter((part): part is string => part !== undefined)
-      return parts.length === 0 ? undefined : parts.join(' · ')
-    }
-    return undefined
-  }
   const parsed = parseJsonValue(text)
   if (name === 'team_task_create' || name === 'team_task_get' || name === 'team_task_update') {
     return teamTaskSummary(parsed)
@@ -1442,7 +1406,6 @@ const TOOL_SEMANTICS: Record<string, IconSemantic> = {
   subagent: 'subagent',
   subagent_fork: 'subagent',
   workflow: 'workflow',
-  'workflow-member': 'subagent',
   error: 'error',
   interrupted: 'interrupted',
   ask_user_question: 'question',

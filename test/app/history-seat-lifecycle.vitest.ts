@@ -46,6 +46,7 @@ import {
   type SessionRuntime,
   type SessionRuntimeSurface,
 } from '../../src/app/session/runtime.ts'
+import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import type { SessionOwnerRef } from '../../src/app/session/subject.ts'
 import type { SessionOwnerRetirement } from '../../src/app/session/owner-access.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
@@ -388,7 +389,6 @@ function buildSessionFixture(life: TestLifecycle, options: {
     reportFirstSessionCreateFailure: () => {},
     notifyResumeFailure: () => {},
     newSessionId: () => 'session-first',
-    initialWorkspaceIntent: () => ({ kind: 'host-path', path: '/work/a' }),
     currentOpening: () => undefined,
     resetOpening: () => {},
   }
@@ -459,6 +459,7 @@ function buildSessionFixture(life: TestLifecycle, options: {
     owners,
     retirement,
     lifecycle,
+    workspaceNextIntent: createWorkspaceNextIntentOwner('/work/a', 'manual'),
     lifecycleSignal: new AbortController().signal,
     surface,
     isScopeCurrent: scope => sessionScope.isCurrent(scope),

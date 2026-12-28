@@ -49,3 +49,17 @@ test('the admitted foreground Client alone receives the token and non-secret fac
   assert.deepEqual(facts, capability.facts)
   assert.equal(JSON.stringify(facts).includes(capability.token), false, 'the private facts never repeat the secret')
 })
+
+test('a v1 handoff naming the retired Direct backend is rejected', () => {
+  const raw = JSON.stringify({
+    version: 1,
+    ownerPid: 4242,
+    home: '/home/user/.dsh',
+    profile: 'pi-tui',
+    backend: 'direct',
+    cwd: '/home/user/project',
+    nodePath: '/usr/local/bin/node',
+    cliPath: '/opt/dsh/lib/bin.js',
+  })
+  assert.equal(decodeProgramResumeHandoff(raw), undefined)
+})

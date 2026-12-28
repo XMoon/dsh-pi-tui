@@ -42,7 +42,7 @@ import { settingsDirectPageConfig } from '../support/settings-direct-page-stubs.
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
 import type { ModelSelectionValue } from '../../src/domain/session/model-selection.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
-import { createWorkspaceNextIntentOwner, type WorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
+import type { WorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 
 process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
@@ -329,7 +329,7 @@ function fakeRunnerDeps(options: {
     agents: {} as never,
     sessionReader: {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false, complete: true }),
+      searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     },
@@ -344,7 +344,7 @@ function fakeRunnerDeps(options: {
     config,
     // The Remote branch shape: no Host registry mirror (Client-only view).
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {

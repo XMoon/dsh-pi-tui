@@ -7,7 +7,6 @@ import {
   clientProgramResumeCapability,
   clientProgramResumeWithdrawal,
   daemonProgramResumeCapability,
-  directProgramResumeCapability,
   programResumeTarget,
   resolveOfficialCliEntry,
   type ProgramResumeLaunchEnvironment,
@@ -72,7 +71,7 @@ function launchFrom(entries: Readonly<Record<string, { readonly value: string; r
   }
 }
 
-function directInput(f: Fixture, launch: ProgramResumeLaunchEnvironment, overrides: Partial<Parameters<typeof directProgramResumeCapability>[0]> = {}) {
+function daemonInput(f: Fixture, launch: ProgramResumeLaunchEnvironment, overrides: Partial<Parameters<typeof daemonProgramResumeCapability>[0]> = {}) {
   return {
     profileContext: f.profileContext,
     launch,
@@ -110,92 +109,86 @@ test('a leading-dash or control-bearing Profile is never placed into argv', t =>
   const f = fixture(t)
   const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
   for (const name of ['-danger', 'bad\nname', '']) {
-    assert.equal(directProgramResumeCapability(directInput(f, inherited, {
+    assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
       profileContext: { ...f.profileContext, name },
     })), undefined, name)
   }
 })
 
-test('the inherited capability builds the exact Direct and daemon targets', t => {
+test('the inherited capability builds the exact daemon target', t => {
   const f = fixture(t)
-  const input = directInput(f, launchFrom({
+  const input = daemonInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'process' },
   }))
-  for (const [backend, build] of [
-    ['direct', directProgramResumeCapability],
-    ['daemon', daemonProgramResumeCapability],
-  ] as const) {
-    const capability = build(input)
-    assert.ok(capability)
-    assert.deepEqual(capability, {
-      token: TOKEN,
-      facts: {
-        version: 1, ownerPid: process.pid, home: f.home,
-        profile: PROFILE, backend, cwd: f.cwd,
-        nodePath: process.execPath, cliPath: f.entry,
-      },
-    })
-    assert.deepEqual(programResumeTarget(capability, SESSION), {
-      token: TOKEN,
-      ownerPid: process.pid,
-      cwd: f.cwd,
-      argv: [
-        '/usr/bin/env', `DSH_HOME=${f.home}`, `DSH_PI_TUI_BACKEND=${backend}`,
-        process.execPath, f.entry, '--profile', PROFILE, '--session', SESSION,
-      ],
-    })
-    assert.equal(programResumeTarget(capability, 'short-id'), undefined)
-    assert.equal(programResumeTarget(capability, undefined), undefined)
-  }
+  const capability = daemonProgramResumeCapability(input)
+  assert.ok(capability)
+  assert.deepEqual(capability, {
+    token: TOKEN,
+    facts: {
+      version: 1, ownerPid: process.pid, home: f.home,
+      profile: PROFILE, backend: 'daemon', cwd: f.cwd,
+      nodePath: process.execPath, cliPath: f.entry,
+    },
+  })
+  assert.deepEqual(programResumeTarget(capability, SESSION), {
+    token: TOKEN,
+    ownerPid: process.pid,
+    cwd: f.cwd,
+    argv: [
+      '/usr/bin/env', `DSH_HOME=${f.home}`, 'DSH_PI_TUI_BACKEND=daemon',
+      process.execPath, f.entry, '--profile', PROFILE, '--session', SESSION,
+    ],
+  })
+  assert.equal(programResumeTarget(capability, 'short-id'), undefined)
+  assert.equal(programResumeTarget(capability, undefined), undefined)
 })
 
 test('a project/user .env token never grants the capability', t => {
   const f = fixture(t)
-  assert.equal(directProgramResumeCapability(directInput(f, launchFrom({
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'project-env' },
   }))), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, launchFrom({
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'user-env' },
   }))), undefined)
 })
 
-test('an environment preset disables both Direct and daemon capabilities', t => {
+test('an environment preset disables the daemon capability', t => {
   const f = fixture(t)
   const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
-  const input = directInput(f, inherited, { env: { DSH_PI_TUI_PRESET: ' standard ' } })
-  assert.equal(directProgramResumeCapability(input), undefined)
+  const input = daemonInput(f, inherited, { env: { DSH_PI_TUI_PRESET: ' standard ' } })
   assert.equal(daemonProgramResumeCapability(input), undefined)
   // The official launch fallback treats whitespace as absent.
-  assert.ok(directProgramResumeCapability(directInput(f, inherited, { env: { DSH_PI_TUI_PRESET: '   ' } })))
+  assert.ok(daemonProgramResumeCapability(daemonInput(f, inherited, { env: { DSH_PI_TUI_PRESET: '   ' } })))
 })
 
 test('launch forms the command cannot express fail closed', t => {
   const f = fixture(t)
   const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { presetId: 'standard' })), undefined)
-  assert.equal(daemonProgramResumeCapability(directInput(f, inherited, {
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { presetId: 'standard' })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
     profileContext: { ...f.profileContext, overlayPaths: [join(f.root, 'user.patch.yml')] },
   })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, {
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
     profileContext: { ...f.profileContext, telemetryDisabledEnv: '1' },
   })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { execArgv: ['--require', 'x'] })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { env: { NODE_OPTIONS: '--require x' } })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { env: { TMUX: '/tmp/tmux' } })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { env: { STY: 'x' } })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { env: { ZELLIJ: 'x' } })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { stdinIsTTY: false })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { stdoutIsTTY: false })), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, inherited, { platform: 'win32' })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { execArgv: ['--require', 'x'] })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { env: { NODE_OPTIONS: '--require x' } })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { env: { TMUX: '/tmp/tmux' } })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { env: { STY: 'x' } })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { env: { ZELLIJ: 'x' } })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { stdinIsTTY: false })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { stdoutIsTTY: false })), undefined)
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, { platform: 'win32' })), undefined)
 })
 
 test('an SSH marker in the inherited layer disables the capability', t => {
   const f = fixture(t)
-  assert.equal(directProgramResumeCapability(directInput(f, launchFrom({
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'process' },
     SSH_CONNECTION: { value: '1.2.3.4 1 5.6.7.8 2', source: 'process' },
   }))), undefined)
-  assert.equal(directProgramResumeCapability(directInput(f, launchFrom({
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, launchFrom({
     OSC7577_TOKEN: { value: TOKEN, source: 'process' },
     SSH_TTY: { value: '/dev/pts/1', source: 'process' },
   }))), undefined)

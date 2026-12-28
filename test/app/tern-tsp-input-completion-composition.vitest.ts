@@ -59,7 +59,7 @@ import type { HumanSkillSummary } from '../../src/domain/catalog/skill.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { CommandBridge } from '../../src/extension/internal/command-bridge.ts'
 import type { TuiAutocompleteQuery, TuiAutocompleteSuggestions } from '../../src/extension/public-types.ts'
-import type { HostFileListResult, HostFilePort, HostFileResolveResult, HostFileScope } from '../../src/runtime/host-file-port.ts'
+import type { HostFileListResult, HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import {
   createSurfaceRuntime,
@@ -311,7 +311,6 @@ type HostFileScript = (query: string, scope: HostFileScope) => HostFileListResul
  */
 function scriptedHostFilePort(script?: HostFileScript) {
   let listCalls = 0
-  let resolveCalls = 0
   let canonicalizeCalls = 0
   const asked: Array<{ query: string; scope: HostFileScope; signal?: AbortSignal }> = []
   const held: Array<() => void> = []
@@ -328,10 +327,6 @@ function scriptedHostFilePort(script?: HostFileScript) {
         held.push(() => { void answer().then(resolve, reject) })
       })
     },
-    async resolveReference(): Promise<HostFileResolveResult> {
-      resolveCalls += 1
-      return { kind: 'unavailable', reason: 'the witness port never probes a path' }
-    },
     async canonicalizeMentions(_scope: HostFileScope, text: string): Promise<string> {
       canonicalizeCalls += 1
       return text
@@ -340,9 +335,8 @@ function scriptedHostFilePort(script?: HostFileScript) {
   return {
     port,
     /** Total calls across the port surface (the I-C absence witness). */
-    calls: () => listCalls + resolveCalls + canonicalizeCalls,
+    calls: () => listCalls + canonicalizeCalls,
     listCalls: () => listCalls,
-    resolveCalls: () => resolveCalls,
     canonicalizeCalls: () => canonicalizeCalls,
     queries: () => asked.map(entry => entry.query),
     /** Every (query, scope) pair the port was asked with, in order. */
@@ -1511,7 +1505,6 @@ test('a bare @ queries the Host even when empty; a scoped mention reaches the re
   assert.equal(written.message.text, '请看 @src/deep.ts ', 'the submitted draft travelled verbatim into the real prompt')
   assert.deepEqual(written.message.segments.map(segment => segment.type), ['text'],
     'a Host @ reference is ordinary text — never a staged attachment')
-  assert.equal(h.host.resolveCalls(), 0, 'the send path never probed the reference for existence')
   assert.equal(h.host.canonicalizeCalls(), 0, 'the send path never canonicalized the reference')
 })
 
@@ -2134,7 +2127,7 @@ test('a Client-local read still in flight when the seat moves commits nothing ->
     commands: [],
     cwd: home,
     fileReferences: null,
-    scope: () => ({ kind: 'workspace', workspaceId: 'workspace-home', selectionRevision: 1 }),
+    scope: () => ({ kind: 'workspace', selectionRevision: 1 }),
     localCwd: () => home,
     skillReferences: [],
     hostShellCompletion: undefined,

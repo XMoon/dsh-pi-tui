@@ -32,7 +32,7 @@ import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
-import type { SessionContentSearchPage, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type { SessionContentSearchFrame, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import type { SessionMarkdownReadResult } from '../../src/runtime/session-markdown-port.ts'
 import type {
   ActivityObservation,
@@ -416,12 +416,12 @@ function harness(options: {
   readonly list?: () => Promise<readonly SessionSummary[]>
   /** Give the reader the push-driven roster face; publish with `pushRoster`. */
   readonly observableList?: boolean
-  readonly search?: (
+  readonly searchStream?: (
     query: string,
     signal?: AbortSignal,
     archived?: import('@deepseek-ai/dsh-api-session-controller/client').SessionSearchArchived,
     options?: import('../../src/runtime/session-reader-port.ts').SessionContentSearchRequestOptions,
-  ) => Promise<SessionContentSearchPage | undefined>
+  ) => AsyncIterable<SessionContentSearchFrame>
   readonly nativePresentation?: SessionBrowserPresentation
   /** The Client-root forwarded-answer eligibility read view (G567). Absent on
    *  the Direct/TSP composition. */
@@ -577,9 +577,9 @@ function harness(options: {
       [OTHER, { title: 'Other session' }],
       [THIRD, { title: 'Third session' }],
     ])),
-    search: options.search === undefined
-      ? async () => ({ items: [], hasMore: false, complete: true })
-      : (query, signal, archived, searchOptions) => options.search!(query, signal, archived, searchOptions),
+    searchStream: options.searchStream === undefined
+      ? async function* () { yield { type: 'done' as const, available: true, hasMore: false, complete: true } }
+      : (query, signal, archived, searchOptions) => options.searchStream!(query, signal, archived, searchOptions),
     blank: () => undefined,
     measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -841,7 +841,10 @@ test('/sessions opens the ONE fullscreen lease and lists sibling official Worksp
 test('global search remains a flat union and Host-only hits still paint', async () => {
   const h = harness({
     currentSessionId: CURRENT,
-    search: async () => ({ items: [{ sessionId: OTHER, snippet: 'host excerpt without the literal term' }], hasMore: false, complete: true }),
+    searchStream: async function* () {
+      yield { type: 'matches', items: [{ sessionId: OTHER, snippet: 'host excerpt without the literal term' }] }
+      yield { type: 'done', available: true, hasMore: false, complete: true }
+    },
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -1251,6 +1254,7 @@ test('sessionless Remote New commits the first actual owner without dropping sta
   let cleared = 0
   const h = harness({
     backendKind: 'remote',
+    workspaceNextIntent: createWorkspaceNextIntentOwner('/ws', 'manual'),
     agents: {
       captureWorkspaceNewConversation: () => capture,
       resolveWorkspace: (async () => ({ workspaceId: 'ws-a', path: '/ws' })) as never,
@@ -1272,6 +1276,7 @@ test('a committed but non-ready actual New reports Session committed', async () 
   const capture = { generation: { id: 1 } }
   const h = harness({
     backendKind: 'remote',
+    workspaceNextIntent: createWorkspaceNextIntentOwner('/ws', 'manual'),
     agents: {
       captureWorkspaceNewConversation: () => capture,
       resolveWorkspace: (async () => ({ workspaceId: 'ws-a', path: '/ws' })) as never,
@@ -1296,6 +1301,7 @@ test('a thrown superseded actual commit is UI-silent and consumes no staged refs
   let cleared = 0
   const h = harness({
     backendKind: 'remote',
+    workspaceNextIntent: createWorkspaceNextIntentOwner('/ws', 'manual'),
     agents: {
       captureWorkspaceNewConversation: () => capture,
       resolveWorkspace: (async () => ({ workspaceId: 'ws-a', path: '/ws' })) as never,
@@ -1913,15 +1919,17 @@ test('a roster refresh drops search results for removed Sessions before the next
     // The projection batch is held FOREVER: no later enrichment may filter the
     // search results for us, so only the accepted roster can close them.
     projection: () => new Promise(() => {}),
-    search: async () => {
+    searchStream: async function* () {
       searchCalls += 1
       if (searchCalls === 1) {
-        return { items: [{ sessionId: OTHER, snippet: 'needle in other' }], hasMore: false, complete: true }
+        yield { type: 'matches', items: [{ sessionId: OTHER, snippet: 'needle in other' }] }
+        yield { type: 'done', available: true, hasMore: false, complete: true }
+        return
       }
       // The refreshed Host search is HELD: only the accepted roster can close
       // the stale result in this window.
       await new Promise<void>(resolve => heldSearches.push(resolve))
-      return { items: [], hasMore: false, complete: true }
+      yield { type: 'done', available: true, hasMore: false, complete: true }
     },
   })
   await h.runSessions('')
@@ -2678,7 +2686,7 @@ function pr3Ready(listing: DirectoryListing): HostDirectoryBrowseOutcome {
 }
 
 test('the real /sessions Add browses the Host, commits only on Enter and never creates a Session', async () => {
-  const nextIntent = createWorkspaceNextIntentOwner('/ws')
+  const nextIntent = createWorkspaceNextIntentOwner('/ws', 'manual')
   const listCalls: Array<string | undefined> = []
   const resolveCalls: unknown[] = []
   let releaseResolve!: (value: { workspaceId: string; path: string }) => void
@@ -2740,7 +2748,7 @@ test('the real /sessions Add browses the Host, commits only on Enter and never c
 })
 
 test('the Sessionless chooser verifies a Host path and returns to Welcome without creating a Session', async () => {
-  const nextIntent = createWorkspaceNextIntentOwner('/ws')
+  const nextIntent = createWorkspaceNextIntentOwner('/ws', 'manual')
   let resolveCalls = 0
   const h = harness({
     workspaceNextIntent: nextIntent,
@@ -2853,7 +2861,7 @@ test('a refused /new Host pre-selection opens the full Workspace tree without cr
 })
 
 test('Esc on a /new recovery Browser leaves the old Session, draft and next-create intent unchanged', async () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const creates: unknown[] = []
   const h = harness({
     workspaceNextIntent: owner,
@@ -2884,7 +2892,7 @@ test('Esc on a /new recovery Browser leaves the old Session, draft and next-crea
 })
 
 test('a Sessionless /new refusal lets Add register the Host directory before an explicit Folder New creates', async () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const resolutions: unknown[] = []
   const creates: Array<{ workspaceId: string }> = []
   const h = harness({
@@ -3032,7 +3040,7 @@ test('an unavailable selection or an unknown refusal code keeps the original /ne
 })
 
 test('a /new preselection whose sessionless next intent changed settles silently and opens nothing', async () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   let rejectResolve!: (error: unknown) => void
   let resolveCalls = 0
   const h = harness({
@@ -3333,7 +3341,6 @@ test('after a REFUSED Add of another directory, sessionless @file carries no Wor
       scopes.push(scope)
       return { kind: 'ok', items: [{ path: 'alpha.ts', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'unavailable', reason: 'not under test' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   const h = harness({
@@ -3407,7 +3414,6 @@ test('a SUCCESSFUL Add replaces the target; sessionless @ carries no Workspace t
       scopes.push(scope)
       return { kind: 'ok', items: [{ path: 'beta.ts', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'unavailable', reason: 'not under test' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   const h = harness({
@@ -3771,7 +3777,7 @@ test('the full Inspector page reuses the SAME admitted source and a held cut nev
 
 test('chooser explicit Use and Verify activate once on no-owner Remote, while ordinary Browser Add and Close create zero Sessions', async () => {
   const activations: Array<{ trigger: string; intent: unknown }> = []
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const h = harness({
     backendKind: 'remote',
     workspaceNextIntent: owner,
@@ -3854,7 +3860,7 @@ test('chooser explicit Use and Verify activate once on no-owner Remote, while or
 
 test('live-session Add/Use only updates next-intent without triggering first-session activation', async () => {
   const activations: string[] = []
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const h = harness({
     backendKind: 'remote',
     currentSessionId: CURRENT,
@@ -3908,7 +3914,7 @@ test('the real /sessions assembly forwards onLoadMoreSearch through the lease an
   const h = harness({
     currentSessionId: CURRENT,
     rows: [row(CURRENT, 3_000), row(OTHER, 2_000), row(THIRD, 1_000), row('session-fourth', 500)],
-    search: async (query, _signal, archived, options) => {
+    searchStream: async function* (query, _signal, archived, options) {
       searchCalls.push({
         query,
         ...(archived === undefined ? {} : { archived }),
@@ -3916,20 +3922,21 @@ test('the real /sessions assembly forwards onLoadMoreSearch through the lease an
       })
       page += 1
       if (page === 1) {
-        return {
+        yield {
+          type: 'matches',
           items: [
             { sessionId: OTHER, snippet: 'first page needle' },
             { sessionId: THIRD, snippet: 'second page needle' },
           ],
-          hasMore: true,
-          complete: true,
         }
+        yield { type: 'done', available: true, hasMore: true, complete: true }
+        return
       }
-      return {
+      yield {
+        type: 'matches',
         items: [{ sessionId: 'session-fourth', snippet: 'third page needle' }],
-        hasMore: false,
-        complete: true,
       }
+      yield { type: 'done', available: true, hasMore: false, complete: true }
     },
   })
   let captured: Parameters<TuiApp['openSessionWorkspace']>[0] | undefined

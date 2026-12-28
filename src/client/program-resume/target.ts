@@ -159,7 +159,7 @@ function presetAdmitted(presetId: string | undefined, env: NodeJS.ProcessEnv): b
     && (env.DSH_PI_TUI_PRESET?.trim() ?? '') === ''
 }
 
-/** The one official-profile admission shared by Direct and the daemon supervisor. */
+/** The one official-profile admission for the daemon supervisor. */
 function profileAdmitted(input: {
   readonly profileContext: ProgramResumeProfileContext
   readonly launch: ProgramResumeLaunchEnvironment
@@ -200,7 +200,7 @@ function capabilityOf(input: {
   readonly profileContext: ProgramResumeProfileContext
   readonly launch: ProgramResumeLaunchEnvironment
   readonly token: string
-  readonly backend: 'direct' | 'daemon'
+  readonly backend: 'daemon'
   readonly ownerPid: number
   readonly nodePath: string
   readonly cliPath: string
@@ -223,37 +223,6 @@ function capabilityOf(input: {
       cliPath: input.cliPath,
     },
   }
-}
-
-/** The Direct CLI's capability: token must come from the inherited layer only. */
-export function directProgramResumeCapability(input: {
-  readonly profileContext: ProgramResumeProfileContext
-  readonly launch: ProgramResumeLaunchEnvironment
-  readonly presetId: string | undefined
-  readonly env: NodeJS.ProcessEnv
-  readonly execArgv: readonly string[]
-  readonly argv: readonly string[]
-  readonly execPath: string
-  readonly stdinIsTTY: boolean
-  readonly stdoutIsTTY: boolean
-  readonly platform: NodeJS.Platform
-}): ProgramResumeCapability | undefined {
-  if (!profileAdmitted(input)) return undefined
-  const token = processLayer(input.launch, 'OSC7577_TOKEN')
-  if (token === undefined) return undefined
-  const argv1 = input.argv[1]
-  if (argv1 === undefined) return undefined
-  const cli = resolveOfficialCliEntry(input.profileContext.installAnchor, argv1)
-  if (cli === undefined) return undefined
-  return capabilityOf({
-    profileContext: input.profileContext,
-    launch: input.launch,
-    token,
-    backend: 'direct',
-    ownerPid: process.pid,
-    nodePath: input.execPath,
-    cliPath: cli,
-  })
 }
 
 /** The daemon supervisor's capability: same proof, daemon backend and own PID. */
@@ -323,7 +292,7 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
     if (value !== undefined && value !== '') return undefined
   }
   const facts = decodeProgramResumeHandoff(input.handoff)
-  if (facts === undefined || facts.backend !== 'daemon') return undefined
+  if (facts === undefined) return undefined
   if (facts.profile !== input.expectedProfile) return undefined
   if (facts.profile === '' || facts.profile.startsWith('-') || FORBIDDEN_PATH_TEXT.test(facts.profile)) return undefined
   if (!pathTextAdmitted(facts.home) || !pathTextAdmitted(facts.cwd)) return undefined

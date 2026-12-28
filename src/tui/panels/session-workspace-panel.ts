@@ -83,7 +83,6 @@ import type {
   SessionWorkspaceFact,
   WorkspaceEnvironmentFact,
   WorkspaceEnvironmentResource,
-  WorkspaceFactsFrame,
 } from '../../runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from '../../runtime/session-markdown-port.ts'
 import type { SessionBrowserStatusRow } from '../../runtime/session-browser-status.ts'
@@ -724,93 +723,6 @@ function sameResources(
     && left.every((resource, index) => resource.kind === right[index]?.kind && resource.path === right[index]?.path)
 }
 
-/** Fold ONE official follow frame. Unknown `order` ids are ignored; an
- *  `upsert` appends a genuinely new WorkspaceId. */
-function foldWorkspaceFrame(projection: WorkspaceProjection, frame: WorkspaceFactsFrame): WorkspaceProjection {
-  switch (frame.type) {
-    case 'baseline':
-    case 'replace': {
-      const byId = new Map<string, SessionWorkspaceFact>()
-      const order: string[] = []
-      for (const item of frame.items) {
-        if (!byId.has(item.workspaceId)) order.push(item.workspaceId)
-        byId.set(item.workspaceId, item)
-      }
-      const environmentsById = new Map<string, WorkspaceEnvironmentFact>()
-      for (const environment of frame.environments ?? []) {
-        environmentsById.set(environment.environmentId, environment)
-      }
-      return {
-        order,
-        byId,
-        environmentsById,
-        pinned: frame.pinnedSessionIds,
-        proven: true,
-      }
-    }
-    case 'upsert': {
-      const byId = new Map(projection.byId)
-      byId.set(frame.workspace.workspaceId, frame.workspace)
-      const order = projection.byId.has(frame.workspace.workspaceId)
-        ? projection.order
-        : [...projection.order, frame.workspace.workspaceId]
-      return {
-        order,
-        byId,
-        environmentsById: projection.environmentsById,
-        pinned: projection.pinned,
-        proven: projection.proven,
-      }
-    }
-    case 'environment': {
-      const environmentsById = new Map(projection.environmentsById)
-      environmentsById.set(frame.environment.environmentId, frame.environment)
-      return { ...projection, environmentsById }
-    }
-    case 'environmentRemoved': {
-      if (!projection.environmentsById.has(frame.environmentId)) return projection
-      const environmentsById = new Map(projection.environmentsById)
-      environmentsById.delete(frame.environmentId)
-      return { ...projection, environmentsById }
-    }
-    case 'remove': {
-      if (!projection.byId.has(frame.workspaceId)) return projection
-      const byId = new Map(projection.byId)
-      byId.delete(frame.workspaceId)
-      return {
-        order: projection.order.filter((id) => id !== frame.workspaceId),
-        byId,
-        environmentsById: projection.environmentsById,
-        pinned: projection.pinned,
-        proven: projection.proven,
-      }
-    }
-    case 'order': {
-      const known = frame.workspaceIds.filter((id) => projection.byId.has(id))
-      const listed = new Set(known)
-      return {
-        order: [...known, ...projection.order.filter((id) => !listed.has(id))],
-        byId: projection.byId,
-        environmentsById: projection.environmentsById,
-        pinned: projection.pinned,
-        proven: projection.proven,
-      }
-    }
-    case 'archived':
-      // The accepted rows carry their own archive state; this renderer-local
-      // membership projection never needs a second archive copy.
-      return projection
-    case 'pinned':
-      // SB-4A: the pin set drives group leading/quota, so this projection must
-      // carry the SAME official complete list the snapshot does.
-      return { ...projection, pinned: frame.pinnedSessionIds }
-    case 'invalidated':
-      // The current generation's membership is no longer proven: drop it now
-      // and keep the panel's flat fallback until a fresh baseline arrives.
-      return EMPTY_PROJECTION
-  }
-}
-
 /** One clickable Action Bar verb of the LAST painted frame. Every id maps onto
  *  an EXISTING panel method; the bar never grows a second navigation state. */
 type SessionBarAction =
@@ -1285,16 +1197,6 @@ export class SessionWorkspacePanel implements Component {
     this.activityError = message
     this.activitySampleRevision = this.snapshot.listRevision
     this.applyActivityChange()
-  }
-
-  /** Apply ONE official Workspace follow frame. Only the membership projection
-   *  and the Current-intent notice change; Session rows stay the read owner's. */
-  updateWorkspaces(frame: WorkspaceFactsFrame): void {
-    if (this.disposed) return
-    this.workspaces = foldWorkspaceFrame(this.workspaces, frame)
-    this.recomputeCurrentWorkspaceNotice()
-    this.ensureSelection()
-    this.host.requestRender()
   }
 
   /** A failed/closed Workspace stream is ONE visible state; the Session list

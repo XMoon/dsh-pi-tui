@@ -122,7 +122,7 @@ function setupSettings(options: { iconStyle?: string } = {}) {
     agents: {} as never,
     sessionReader: {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false, complete: true }),
+      searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
@@ -130,7 +130,7 @@ function setupSettings(options: { iconStyle?: string } = {}) {
     catalog: { models: { available: () => false }, presets: { available: () => false }, skills: { list: async () => ({ skills: [], complete: true }) } } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined }, footerCustomItems: { get: () => ({ items: [], invalidCount: 0, userCommandItemActivationIds: new Set(), userCommandItemFallbackActivationIds: new Set() }), rawForPersistence: () => ({ kind: 'available' as const, value: undefined }) }, web: { available: () => false, read: async () => undefined }, subagentLimits: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) }, subagentModelSelection: { read: () => ({ kind: 'unavailable' as const, reason: 'unavailable' }) } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'ok', candidates: [] }) },
     interaction: {
       questions: {

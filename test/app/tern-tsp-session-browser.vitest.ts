@@ -10,7 +10,7 @@ import type {
   SessionBrowserReadSnapshot,
 } from '../../src/app/command/session-browser-presentation.ts'
 import { TspSessionBrowser } from '../../src/tui/tsp/session-browser.ts'
-import type { SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type { SessionContentSearchFrame, SessionContentSearchPage, SessionProjectionSummary, SessionReader, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import type { SessionForkTarget } from '../../src/app/command/session-archive-action.ts'
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
@@ -191,11 +191,26 @@ const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummar
   ...overrides,
 })
 
+async function* searchPages(page: SessionContentSearchPage | undefined): AsyncIterable<SessionContentSearchFrame> {
+  if (page === undefined) {
+    yield { type: 'done' as const, available: false, hasMore: false, complete: true }
+    return
+  }
+  if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+  yield {
+    type: 'done' as const,
+    available: true,
+    hasMore: page.hasMore,
+    complete: page.complete,
+    ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
+  }
+}
+
 function reader(overrides: Partial<SessionReader> = {}): SessionReader {
   return {
     list: async () => [],
     projectionBatch: async () => new Map(),
-    search: async () => undefined,
+    searchStream: async function* () { yield* searchPages(undefined) },
     blank: () => undefined,
     measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -230,7 +245,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
       : entry.id === 'session-other' ? 'Other title' : 'Unrelated title',
     preset: 'reviewer',
   }])),
-  search: async () => ({
+  searchStream: async function* () { yield* searchPages({
     items: [
       { sessionId: 'session-content', snippet: '\u001b[31mHost content excerpt\u001b[0m' },
       { sessionId: 'session-current', snippet: 'Host current excerpt' },
@@ -238,7 +253,7 @@ async function mounted(t: { onTestFinished(fn: () => unknown): void }, read: Ses
       { sessionId: 'session-foreign', snippet: 'unlisted hit' },
     ],
     hasMore: true, complete: true,
-  }),
+  }) },
 }), waitForProjection = true, expectedState: 'ready' | 'loading' | 'error' = 'ready', openOptions: SessionBrowserOpenOptions = {},
   // The pane's OWN advertised capability set. A case defaults to the native Browser
   // opt-in; a case that must prove the no-`kv` degradation passes its kinds verbatim,
@@ -402,9 +417,9 @@ test('raw query text and cursor survive a late projection while input continues'
       projectionStarted = true
       return projection.promise
     },
-    search: async (query) => {
+    searchStream: async function* (query) {
       searches.push(query)
-      return { items: [], hasMore: false, complete: true }
+      yield* searchPages({ items: [], hasMore: false, complete: true })
     },
   }), false, 'ready', { initialQuery: 'hello' })
   const { pane } = m
@@ -509,9 +524,9 @@ test('whitespace-only input while typed Resume loads suppresses the native direc
   t.onTestFinished(() => listed.resolve([row('session-target')]))
   const m = await mounted(t, reader({
     list: async () => listed.promise,
-    search: async (query) => {
+    searchStream: async function* (query) {
       searches.push(query)
-      return undefined
+      yield* searchPages(undefined)
     },
   }), false, 'loading', {
     directMatch: { query: 'session-target', find: findSessionMatch },
@@ -1450,7 +1465,7 @@ test('query over failed listing remains an error instead of content-search loadi
   let searchCalls = 0
   const m = await mounted(t, reader({
     list: async () => { throw new Error('list failed') },
-    search: async () => { searchCalls++; return undefined },
+    searchStream: async function* () { searchCalls++; yield* searchPages(undefined) },
   }), false, 'error')
   const { pane } = m
 
@@ -1520,7 +1535,7 @@ test('unavailable Host search with no metadata match is not presented as an ordi
   const m = await mounted(t, reader({
     list: async () => [row('session-other')],
     projectionBatch: async (batch) => new Map(batch.map((entry) => [entry.id, { title: 'An unrelated title' }])),
-    search: async () => undefined,
+    searchStream: async function* () { yield* searchPages(undefined) },
   }), false)
   const { pane } = m
   pane.key('needle')
@@ -1534,7 +1549,7 @@ test('projection failure does not mask unavailable Host search status', async (t
   const m = await mounted(t, reader({
     list: async () => [row('needle-session')],
     projectionBatch: async () => { throw new Error('Projection unavailable') },
-    search: async () => undefined,
+    searchStream: async function* () { yield* searchPages(undefined) },
   }), false)
   const { pane } = m
   await waitUntil('projection failure is visible before search', () =>
@@ -1553,7 +1568,7 @@ test('projection failure does not mask thrown Host search status', async (t) => 
   const m = await mounted(t, reader({
     list: async () => [row('needle-session')],
     projectionBatch: async () => { throw new Error('Projection unavailable') },
-    search: async () => { throw new Error('Host index failed') },
+    searchStream: async function* () { throw new Error('Host index failed') },
   }), false)
   const { pane } = m
   await waitUntil('projection failure is visible before search', () =>
@@ -1574,7 +1589,7 @@ test('projection failure remains secondary to loading and hasMore search status'
   const m = await mounted(t, reader({
     list: async () => [row('needle-session')],
     projectionBatch: async () => { throw new Error('Projection unavailable') },
-    search: async () => { searchCalls += 1; return page.promise },
+    searchStream: async function* () { searchCalls += 1; yield* searchPages(await page.promise) },
   }), false)
   const { pane } = m
   await waitUntil('projection failure is visible before search', () =>
@@ -1601,7 +1616,7 @@ test('native compact preview clamps a long Host excerpt to three lines while Det
   const m = await mounted(t, reader({
     list: async () => [row('session-current'), row('session-content', { cwd: '/workspace/other' })],
     projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: entry.id === 'session-content' ? 'Content title' : 'Current title' }])),
-    search: async () => ({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false, complete: true }),
+    searchStream: async function* () { yield* searchPages({ items: [{ sessionId: 'session-content', snippet: longSnippet }], hasMore: false, complete: true }) },
   }), false, 'ready')
   const { pane } = m
   pane.key('needle')
@@ -1657,13 +1672,13 @@ test('Search keyboard navigation follows the painted cards, not the Browse proje
   const m = await mounted(t, reader({
     list: async () => rows,
     projectionBatch: async (batch) => new Map(batch.map(entry => [entry.id, { title: `${entry.id} title` }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [
         { sessionId: 'session-content', snippet: 'content hit' },
         { sessionId: 'session-other', snippet: 'other hit' },
       ],
       hasMore: false, complete: true,
-    }),
+    }) },
   }), false, 'ready', {}, { sessionBrowser: true }, undefined, {
     sessionBrowserView: view,
   }, null)
@@ -1874,10 +1889,10 @@ test('host migration-required state is read-only in row detail, content hits, an
       row('session-absent', { cwd: '/workspace/other' }),
     ],
     projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, { title: `${entry.id} title` }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [{ sessionId: 'session-other', snippet: 'Host content excerpt' }],
       hasMore: false, complete: true,
-    }),
+    }) },
   }), false)
   const { pane } = m
   await waitUntil('the three rows are listed', () => items(pane).length === 3)
@@ -2043,7 +2058,7 @@ test('native Session: a pane WITHOUT the kv kind still opens the complete text D
   const m = await mounted(t, reader({
     list: async () => [row('session-current', { live: true, preset: 'reviewer', parentSession: undefined })],
     projectionBatch: async (rows) => new Map(rows.map((entry) => [entry.id, { title: 'Current title', preset: 'reviewer' }])),
-    search: async () => undefined,
+    searchStream: async function* () { yield* searchPages(undefined) },
   }), false, 'ready', {}, {
     kinds: ['col', 'card', 'section', 'md', 'code', 'badge', 'tool', 'picker', 'row', 'overlay', 'text'],
     features: ['flow', 'styles', 'scroll'],
@@ -2485,13 +2500,13 @@ test('TSP F2: Details revocation re-anchors ONE coherent surviving selection', a
       title: entry.id === 'session-current' ? 'Current title' : `${entry.id} title`,
       preset: 'reviewer',
     }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [
         { sessionId: 'session-other', snippet: 'other host hit' },
         { sessionId: 'session-content', snippet: 'content host hit' },
       ],
       hasMore: false, complete: true,
-    }),
+    }) },
   }), false)
   const { pane } = m
   pane.key('needle')
@@ -2651,13 +2666,13 @@ function archiveReader(): SessionReader {
       title: `${entry.id} title`,
       preset: 'reviewer',
     }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [
         { sessionId: 'session-other', snippet: 'other hit' },
         { sessionId: 'session-archived', snippet: 'archived hit' },
       ],
       hasMore: false, complete: true,
-    }),
+    }) },
   })
 }
 
@@ -3824,7 +3839,7 @@ test('the danger confirmation defaults to Cancel, dispatches ONE stop and withho
       title: `${entry.id} title`,
       preset: 'reviewer',
     }])),
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   }), false, 'ready', {}, { sessionBrowser: true },
     archiveWorkspaceFacts(), {
       onAddDirectory: () => {},
@@ -5050,11 +5065,11 @@ test('incomplete search coverage paints Index incomplete and never claims a comp
   const withHit = await mounted(t, reader({
     list: async () => archiveRows(),
     projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: `${entry.id} title`, preset: 'reviewer' }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [{ sessionId: 'session-other', snippet: 'other hit' }],
       hasMore: true,
       complete: false,
-    }),
+    }) },
   }), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), { onAddDirectory: () => {} })
   withHit.pane.key('needle')
   await waitUntil('the incomplete search card is ready', () =>
@@ -5065,7 +5080,7 @@ test('incomplete search coverage paints Index incomplete and never claims a comp
   const empty = await mounted(t, reader({
     list: async () => archiveRows(),
     projectionBatch: async (rows) => new Map(rows.map(entry => [entry.id, { title: `${entry.id} title`, preset: 'reviewer' }])),
-    search: async () => ({ items: [], hasMore: false, complete: false }),
+    searchStream: async function* () { yield* searchPages({ items: [], hasMore: false, complete: false }) },
   }), false, 'ready', {}, { sessionBrowser: true }, archiveWorkspaceFacts(), { onAddDirectory: () => {} })
   empty.pane.key('needle')
   await waitUntil('the incomplete empty card is ready', () =>

@@ -198,7 +198,7 @@ async function mountChain(): Promise<Chain> {
       kind: 'remote',
       sessionReader: {
         list: async () => [],
-        search: async () => ({ items: [], hasMore: false, complete: true }),
+        searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
         projectionBatch: async () => new Map(),
         blank: () => undefined,
         measureContext: () => undefined,

@@ -992,16 +992,16 @@ test('an unrelated root revision change never stales a Folder gesture; a missing
   assert.deepEqual(unknown.renames, [])
 })
 
-test('a Rename reports the official title and keeps a real name conflict as a refusal', async (t) => {
+test('a Rename reports the official title and keeps a real refusal', async (t) => {
   const f = folderHarness(t, {
     rename: async (workspaceId, title) => {
-      if (title === 'A') return { kind: 'refused', code: 'workspace/name-conflict', message: 'name in use' }
+      if (title === 'A') return { kind: 'refused', code: 'workspace/not-found', message: 'workspace not found' }
       return { kind: 'renamed', workspaceId, title: title.trim() }
     },
   })
   await f.h.publish([])
   const refused = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), 'A')
-  assert.deepEqual(refused, { kind: 'refused', notice: 'Not renamed · name in use', code: 'workspace/name-conflict' })
+  assert.deepEqual(refused, { kind: 'refused', notice: 'Not renamed · workspace not found', code: 'workspace/not-found' })
   const renamed = await f.h.owner.renameWorkspace(folderTarget(f.h, 'ws-b'), '  B2  ')
   assert.deepEqual(renamed, { kind: 'renamed', workspaceId: 'ws-b', title: 'B2', notice: WORKSPACE_RENAMED_NOTICE })
 })

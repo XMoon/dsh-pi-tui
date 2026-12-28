@@ -1,6 +1,6 @@
 /**
- * The ONE OSC 7577 admission gate shared by the Direct root, the daemon
- * supervisor and the Client entry. `DSH_PI_TUI_RENDERER=tsp` is an explicit
+ * The ONE OSC 7577 admission gate shared by the daemon supervisor and the
+ * Client entry. `DSH_PI_TUI_RENDERER=tsp` is an explicit
  * renderer opt-in: even when the SDK later declines and PiTui fallback mounts,
  * the boot is still a TSP attempt and must not publish a program-resume record.
  *

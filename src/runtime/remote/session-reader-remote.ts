@@ -22,7 +22,6 @@ import {
   type SessionContentSearchFrame,
   type SessionContentSearchHighlightSpan,
   type SessionContentSearchItem,
-  type SessionContentSearchPage,
   type SessionContentSearchProgressState,
   type SessionContentSearchRequestOptions,
   type SessionProjectionSummary,
@@ -512,29 +511,6 @@ export class RemoteSessionReader implements SessionReader {
     } finally {
       unsubscribeGeneration()
     }
-  }
-
-  async search(
-    query: string,
-    signal: AbortSignal | undefined,
-    archived: SessionSearchArchived,
-    options?: SessionContentSearchRequestOptions,
-  ): Promise<SessionContentSearchPage | undefined> {
-    const items: { readonly sessionId: string; readonly snippet: string }[] = []
-    for await (const frame of this.searchStream(query, signal, archived, options)) {
-      if (frame.type === 'matches') {
-        for (const item of frame.items) items.push({ sessionId: item.sessionId, snippet: item.snippet })
-        continue
-      }
-      if (!frame.available) return undefined
-      return {
-        items,
-        complete: frame.complete,
-        hasMore: frame.hasMore,
-        ...(frame.progressState === undefined ? {} : { progressState: frame.progressState }),
-      }
-    }
-    throw new Error('session search stream ended without done')
   }
 
   measureContext(sessionId: string): number | undefined {

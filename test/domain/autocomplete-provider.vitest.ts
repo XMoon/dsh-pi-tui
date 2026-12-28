@@ -304,7 +304,6 @@ test('a late port result is dropped when the request was aborted; a port rejecti
       await gate
       return { kind: 'ok', items: [{ path: 'file-one.txt', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'missing' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   const provider = new MentionProvider([], root, seam, undefined, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
@@ -317,7 +316,6 @@ test('a late port result is dropped when the request was aborted; a port rejecti
   assert.deepEqual(fresh?.items.map(item => item.value), ['@file-one.txt'])
   const throwing: import('../../src/runtime/host-file-port.ts').HostFilePort = {
     listReferences: async () => { throw new Error('discovery exploded') },
-    resolveReference: async () => ({ kind: 'missing' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   const resilient = new MentionProvider([], root, throwing, undefined, undefined, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
@@ -451,14 +449,13 @@ test('the completion scope is resolved at SUGGESTION time, so a session switch n
       scopes.push(scope)
       return { kind: 'ok', items: [{ path: 'file-one.txt', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'missing' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   // The runner's live agent — the scope source reads it at suggestion time.
   let liveAgent: { session: { id: string } } | undefined = { session: { id: 'session-a' } }
   const provider = new MentionProvider([], root, seam, undefined, () =>
     liveAgent === undefined
-      ? { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 7 }
+      ? { kind: 'workspace', selectionRevision: 7 }
       : { kind: 'session', sessionId: liveAgent.session.id }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   await provider.getSuggestions(['@file'], 0, 5, { signal: abort })
   assert.deepEqual(scopes[0], { kind: 'session', sessionId: 'session-a' }, 'the first suggestion resolves session A')
@@ -470,8 +467,8 @@ test('the completion scope is resolved at SUGGESTION time, so a session switch n
   // And a sessionless install (deferred start) resolves the workspace.
   liveAgent = undefined
   await provider.getSuggestions(['@file'], 0, 5, { signal: abort })
-  assert.deepEqual(scopes[2], { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 7 },
-    'the sessionless scope is the confirmed Workspace selection snapshot (id + revision), never a cwd')
+  assert.deepEqual(scopes[2], { kind: 'workspace', selectionRevision: 7 },
+    'the sessionless scope is the confirmed Workspace selection snapshot (revision), never a cwd')
 })
 
 test('a scope switch MID-FLIGHT drops the in-flight candidate list (no cross-session commit)', async (t) => {
@@ -489,13 +486,12 @@ test('a scope switch MID-FLIGHT drops the in-flight candidate list (no cross-ses
       await gate
       return { kind: 'ok', items: [{ path: 'file-one.txt', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'missing' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
   let liveAgent: { session: { id: string } } | undefined = { session: { id: 'session-a' } }
   const provider = new MentionProvider([], root, seam, undefined, () =>
     liveAgent === undefined
-      ? { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 1 }
+      ? { kind: 'workspace', selectionRevision: 1 }
       : { kind: 'session', sessionId: liveAgent.session.id }, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   const pending = provider.getSuggestions(['@file'], 0, 5, { signal: abort })
   // The switch lands while the discovery is in flight (no abort).
@@ -634,13 +630,13 @@ test('a CLIENT-local inline dropdown survives a Host workspace selection change 
   const result = await provider.getSuggestions(['请用 /el'], 0, 6, { signal: abort })
   assert.ok(result !== null)
   // The sessionless workspace preflight confirms the launch directory while
-  // the dropdown is open: the Host scope gains its identity and a new
-  // revision. The inline lexicon (and the fixed attachment actions beside it)
+  // the dropdown is open: the Host scope gains a new revision. The inline
+  // lexicon (and the fixed attachment actions beside it)
   // never read the Host filesystem, so its rows are still the exact ones THIS
   // Client wrote and the accept must land — the seat keeps them PAINTED (it
   // holds no Host scope of its own), so refusing here is an Enter that
   // silently completes nothing.
-  scope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 1 }
+  scope = { kind: 'workspace', selectionRevision: 1 }
   const applied = provider.applyCompletion(['请用 /el'], 0, 6, result.items[0]!, result.prefix)
   assert.deepEqual(applied, { lines: ['请用 /eli5 '], cursorLine: 0, cursorCol: 9 },
     'a Host scope change must not fence a Client-local inline dropdown')
@@ -730,15 +726,14 @@ test('an A→B→A Workspace selection drops the first A late answer (same id, n
       }
       return { kind: 'ok', items: [{ path: 'current-a.txt', kind: 'file' }] }
     },
-    resolveReference: async () => ({ kind: 'missing' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
-  let scope: import('../../src/runtime/host-file-port.ts').HostFileScope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 1 }
+  let scope: import('../../src/runtime/host-file-port.ts').HostFileScope = { kind: 'workspace', selectionRevision: 1 }
   const provider = new MentionProvider([], root, seam, undefined, () => scope, undefined, undefined, [], EMPTY_HOST_SHELL_COMPLETION)
   const stale = provider.getSuggestions(['@stale'], 0, 6, { signal: abort })
-  // A→B→A: the SAME WorkspaceId returns under a newer selection revision.
-  scope = { kind: 'workspace', workspaceId: 'workspace-b', selectionRevision: 2 }
-  scope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 3 }
+  // A→B→A: the Workspace scope returns under newer selection revisions.
+  scope = { kind: 'workspace', selectionRevision: 2 }
+  scope = { kind: 'workspace', selectionRevision: 3 }
   releaseFirst!()
   assert.equal(await stale, null, 'the first A answer is fenced by the newer revision')
   const fresh = await provider.getSuggestions(['@current'], 0, 8, { signal: abort })

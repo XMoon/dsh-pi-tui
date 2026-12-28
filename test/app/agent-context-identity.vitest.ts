@@ -24,7 +24,7 @@ import {
 } from '../../src/app/surface/agent-context-identity.ts'
 import type { TranscriptMessage } from '../../src/domain/transcript/types.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
-import type { SessionContentSearchPage, SessionReader, SessionStatusProjection, SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type { SessionReader, SessionStatusProjection, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 
 const MAIN: AgentContextIdentitySubject = { subjectKind: 'main', subjectId: 'session-main', sourceIdentity: {} }
 const VIEWED: AgentContextIdentitySubject = { subjectKind: 'viewed-child', subjectId: 'session-child', sourceIdentity: {} }
@@ -83,8 +83,8 @@ class FakeSessionReader implements SessionReader {
     return result
   }
 
-  async search(): Promise<SessionContentSearchPage | undefined> {
-    return undefined
+  async *searchStream() {
+    yield { type: 'done', available: true, hasMore: false, complete: true } as const
   }
 
   blank(): boolean | undefined {

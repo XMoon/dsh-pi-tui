@@ -545,7 +545,6 @@ test('a natural trigger on a leading / in a shell mode completes through the Hos
 function unavailableHostFilePort(): HostFilePort {
   return {
     listReferences: async () => ({ kind: 'unavailable', reason: 'test double' }),
-    resolveReference: async () => ({ kind: 'unavailable', reason: 'test double' }),
     canonicalizeMentions: async (_scope, text) => text,
   }
 }
@@ -649,7 +648,7 @@ test('Remote shell commands and paths use only Host candidates and fail closed o
     'Remote must not fall back to the Client filesystem when Host paths are unavailable')
 })
 
-test('the completion target follows the CAPTURED Host scope: session, workspace and unselected', async (t) => {
+test('the completion target follows the CAPTURED Host scope: session and unselected', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const targets: HostShellCompletionTarget[] = []
@@ -668,17 +667,14 @@ test('the completion target follows the CAPTURED Host scope: session, workspace 
   assert.ok(sessionSuggestions !== null)
   assert.deepEqual(targets, [{ kind: 'session', sessionId: 'session-a' }])
 
-  scope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
-  await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
-  scope = { kind: 'workspace', selectionRevision: 2 }
+  scope = { kind: 'workspace', selectionRevision: 1 }
   await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
   assert.deepEqual(targets.slice(1), [
-    { kind: 'workspace', workspaceId: 'workspace-live' },
     { kind: 'unselected' },
-  ], 'a Workspace scope maps its Host-issued id; no id is the explicit unselected target')
+  ], 'a Workspace scope maps to the explicit unselected target')
 })
 
-test('a completed answer is fenced by the Workspace selectionRevision, not only the id (A→B→A)', async (t) => {
+test('a completed answer is fenced by the Workspace selectionRevision (A→B→A)', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   let release: () => void = () => {}
@@ -690,7 +686,7 @@ test('a completed answer is fenced by the Workspace selectionRevision, not only 
       return { kind: 'ok', candidates: ['candidate-a'] }
     },
   }
-  let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 1 }
+  let scope: HostFileScope = { kind: 'workspace', selectionRevision: 1 }
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, () => scope, null, root, [], port)
   const line = 'can'
   // The answer is produced and BOUND while the scope is still revision 1 (its
@@ -703,12 +699,11 @@ test('a completed answer is fenced by the Workspace selectionRevision, not only 
   const liveApply = provider.applyCompletion([line], 0, line.length, first.items[0]!, first.prefix)
   assert.deepEqual(liveApply.lines, ['candidate-a '], 'an answer bound at the current revision applies')
 
-  // A→B→A: the SAME WorkspaceId returns under a NEW selectionRevision. The
-  // already-produced answer must be refused — proving the revision (not just
-  // the id) is the admission epoch. Removing the revision compare would apply
-  // it and fail here.
-  scope = { kind: 'workspace', workspaceId: 'workspace-b', selectionRevision: 2 }
-  scope = { kind: 'workspace', workspaceId: 'workspace-a', selectionRevision: 3 }
+  // A→B→A: the Workspace scope returns under NEW selectionRevisions. The
+  // already-produced answer must be refused — proving the revision is the
+  // admission epoch. Removing the revision compare would apply it and fail here.
+  scope = { kind: 'workspace', selectionRevision: 2 }
+  scope = { kind: 'workspace', selectionRevision: 3 }
   const staleApply = provider.applyCompletion([line], 0, line.length, first.items[0]!, first.prefix)
   assert.deepEqual(staleApply, { lines: [line], cursorLine: 0, cursorCol: line.length },
     'the pre-A→B→A answer must not rewrite the document after the revision change')
@@ -841,7 +836,7 @@ test('a stale multiline shell result is never applied after the edit, scope or r
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ commands: ['zoom'] })
-  let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
+  let scope: HostFileScope = { kind: 'workspace', selectionRevision: 1 }
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, () => scope, undefined, undefined, [], port)
   const lines = ['git status', 'zo']
   const first = await provider.getSuggestions(lines, 1, 2, { signal: abort, force: true })
@@ -976,13 +971,13 @@ test('Host path and variable candidates obey the same Session currentness fence'
   const life = testLifecycle({ after: t.onTestFinished })
   const root = fixtureWorkspace(life)
   const port = fixedShellPort({ variables: ['HOME'], paths: ['src/deep-nested.ts'] })
-  let scope: HostFileScope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
+  let scope: HostFileScope = { kind: 'workspace', selectionRevision: 1 }
   const provider = new MentionProvider([], root, null, modeSource('shell-context').source, () => scope, undefined, undefined, [], port)
   for (const [line, expected] of [
     ['echo "$HO', 'echo "$HOME'],
     ['cat src/de', "cat 'src/deep-nested.ts'"],
   ]) {
-    scope = { kind: 'workspace', workspaceId: 'workspace-live', selectionRevision: 1 }
+    scope = { kind: 'workspace', selectionRevision: 1 }
     const current = await provider.getSuggestions([line], 0, line.length, { signal: abort, force: true })
     assert.ok(current)
     assert.deepEqual(provider.applyCompletion([line], 0, line.length, current.items[0]!, current.prefix).lines, [expected])

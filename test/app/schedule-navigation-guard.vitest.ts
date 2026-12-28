@@ -90,7 +90,7 @@ class StubPort implements SchedulePort {
 const sessionReader: SessionReader = {
   list: async () => [],
   projectionBatch: async () => new Map(),
-  search: async () => undefined,
+  searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } as const },
   blank: () => undefined,
   measureContext: () => undefined,
   turnOutline: () => undefined,

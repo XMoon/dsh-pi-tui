@@ -29,7 +29,6 @@ import { createPiTuiHostFileReferenceRuntime } from '../../src/runtime/remote/pi
 import type { HostFilePort, HostFileScope } from '../../src/runtime/host-file-port.ts'
 
 /** The fixture's confirmed Workspace scope + registry over its root. */
-const SHELL_WORKSPACE_ID = 'workspace-shell'
 
 function workspacePort(cwd: string): HostFilePort {
   const runtime = createPiTuiHostFileReferenceRuntime({
@@ -47,7 +46,7 @@ function workspacePort(cwd: string): HostFilePort {
 }
 
 function workspaceScope(): HostFileScope {
-  return { kind: 'workspace', workspaceId: SHELL_WORKSPACE_ID, selectionRevision: 1 }
+  return { kind: 'workspace', selectionRevision: 1 }
 }
 import { createHostShellPathCompletionBridge } from '../../src/runtime/remote/pi-tui-host-user-shell-host-bridge.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'

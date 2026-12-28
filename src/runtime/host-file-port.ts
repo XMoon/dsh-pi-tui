@@ -20,10 +20,10 @@
  * bytes for the same input, and duplicated a resolution the Host/model
  * already owns).
  *
- * Only identity/data crosses the port: scopes are serializable
- * (`sessionId` / Host-issued `workspaceId`), candidates are path-only DTOs,
- * and NO Node fs object, `Dirent`, `Stats` or live Agent ever appears. The
- * workspace scope's Client-local `selectionRevision` never crosses the wire.
+ * Only identity/data crosses the port: scopes are serializable (`sessionId`
+ * on the wire; the workspace selection epoch stays Client-local), candidates
+ * are path-only DTOs, and NO Node fs object, `Dirent`, `Stats` or live Agent
+ * ever appears.
  *
  * NOT in this port (deliberate domain split): the `!`/`!!` user shell
  * (Host-owned execution — `HostUserShellPort`, M3-4 PR3), `/image` local
@@ -75,30 +75,19 @@ export interface HostFileCandidate {
 }
 
 /** The filesystem scope one reference resolves against: a live SESSION
- * (identity-addressed; the Direct adapter resolves the agent internally,
- * a Remote adapter maps the official identity) or the sessionless
- * WORKSPACE (the Host-issued, currently confirmed `workspaceId`). The
- * workspace scope never carries a cwd: the Host Workspace registry is the
- * only directory authority. `undefined` means UNSELECTED — the callers
- * answer `unavailable` without dispatching any Host read; `selectionRevision`
- * is Client-local currentness (monotonic across A→B→A) and never crosses
- * the wire. */
+ * (identity-addressed; a Remote adapter maps the official identity) or the
+ * sessionless WORKSPACE selection (tracked only by its Client-local selection
+ * epoch). The workspace scope never carries a cwd or workspace id: the Host
+ * Workspace registry is the only directory authority. `undefined` means
+ * UNSELECTED — the callers answer `unavailable` without dispatching any Host
+ * read; `selectionRevision` is Client-local currentness (monotonic across
+ * A→B→A) and never crosses the wire. */
 export type HostFileScope =
   | { readonly kind: 'session'; readonly sessionId: string }
   | {
       readonly kind: 'workspace'
-      readonly workspaceId?: string
       readonly selectionRevision: number
     }
-
-/** The outcome of one existence probe. `unavailable` is DISTINCT from
- * `missing`: the capability could not answer at all (no official carrier,
- * unresolvable scope, lost connection), while `missing` asserts the Host
- * checked and the path does not exist. */
-export type HostFileResolveResult =
-  | { readonly kind: 'found'; readonly path: string }
-  | { readonly kind: 'missing' }
-  | { readonly kind: 'unavailable'; readonly reason: string }
 
 /** The outcome of one completion discovery: an authoritative empty `ok`
  * (the Host answered: nothing matches) is never conflated with an
@@ -133,21 +122,6 @@ export interface HostFilePort {
     query: string,
     options?: { signal?: AbortSignal },
   ): Promise<HostFileListResult>
-  /** Probe one raw mention path (`src/foo.ts`, `~/x`, `/abs/x`) for
-   * existence in the scope, resolving it to the absolute Host path
-   * (`~` expansion; relative against the scope workspace; absolute kept;
-   * symlinks absolutized, never realpath'd). DIRECT-ONLY compatibility
-   * seam (M3-3A): the official wire has no existence carrier — the
-   * Remote adapter answers `unavailable` — and nothing in the submission
-   * path consumes it anymore (mentions stay literal on BOTH backends).
-   * Retained for Direct-local diagnostics only; it is NOT part of the
-   * cross-backend semantic contract. An aborted signal rejects
-   * (entry-time, both adapters — cancellation outranks `unavailable`). */
-  resolveReference(
-    scope: HostFileScope,
-    path: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<HostFileResolveResult>
   /** The official mention semantics: the submitted text is returned
    * VERBATIM. The selected `@`-reference is literal prompt text — the
    * Host's `FILE_REFERENCE_PROMPT` owns its resolution — so no backend

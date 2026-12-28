@@ -98,7 +98,7 @@ function workspaceContext(root: string, extra: {
 }
 
 function workspaceScope(selectionRevision = 1): HostFileScope {
-  return { kind: 'workspace', workspaceId: WORKSPACE_ID, selectionRevision }
+  return { kind: 'workspace', selectionRevision }
 }
 
 function hostFilePort(
@@ -198,10 +198,6 @@ test('a cancelled discovery rejects even with an UNRESOLVABLE scope (cancellatio
     fallbackPort(root).listReferences({ kind: 'session', sessionId: 'no-such-agent' }, '@file', { signal: controller.signal }),
     /aborted/u,
     'the entry-time cancellation check precedes the unresolvable-scope unavailable')
-  await assert.rejects(
-    fallbackPort(root).resolveReference({ kind: 'session', sessionId: 'no-such-agent' }, 'file', { signal: controller.signal }),
-    /aborted/u,
-    'the entry-time cancellation check precedes the unresolvable-scope unavailable (resolve)')
 })
 
 test('the session scope fails closed without a live agent, and an explicit scope needs no official service', async (t) => {

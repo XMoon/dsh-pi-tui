@@ -2582,20 +2582,6 @@ test('goalResultSummary and goalResultLines parse the shared goal shape', async 
 
 test('foldedResultSummaryFor derives a friendly phrase, never the JSON', async () => {
   const { foldedResultSummaryFor } = await import('../../src/tui/transcript/tool-presentation.ts')
-  // ralph: the render text's friendly first line is the summary.
-  assert.equal(
-    foldedResultSummaryFor('ralph', 'Ralph worker reported completion after 2 rounds.\nFinal report:\n{"status":"complete"}'),
-    'Ralph worker reported completion after 2 rounds.',
-  )
-  // A bare-JSON ralph result (no render prefix) falls back to status/rounds.
-  assert.equal(foldedResultSummaryFor('ralph', '{"status":"blocked","roundsStarted":3,"report":{}}'), 'blocked · 3 rounds')
-  // A JSON document with legal leading whitespace is still machine JSON: the
-  // trimmed first line starts with `{`, so the parsed summary wins, never the
-  // raw payload as a human phrase.
-  assert.equal(
-    foldedResultSummaryFor('ralph', '  {"status":"completed","roundsStarted":2}'),
-    'completed · 2 rounds',
-  )
   // schedule family — current schema (create/view/edit task + paged list).
   assert.equal(foldedResultSummaryFor('schedule_create', '{"kind":"after","id":"s1","status":"active"}'), 'after · active')
   assert.equal(foldedResultSummaryFor('schedule_view', '{"kind":"weekly","id":"s1","status":"paused"}'), 'weekly · paused')
@@ -2693,19 +2679,12 @@ test('folded JSON-result cards show the summary, never the raw JSON', async () =
       result: '{"providers":[{"platform":"p","id":"i","purpose":"x","methods":[]}]}',
       status: 'ok',
     },
-    {
-      kind: 'tool', turn: 0, name: 'ralph', args: '{}',
-      result: 'Ralph worker reported completion after 2 rounds.\nFinal report:\n{"status":"complete","report":{"summary":"done"}}',
-      status: 'ok',
-    },
   ])
   const view = await viewport(vt)
   assert.ok(view.includes('— 1 scheduled'), `schedule summary missing:\n${view}`)
   assert.ok(view.includes('— 1 providers'), `cordis summary missing:\n${view}`)
-  assert.ok(view.includes('— Ralph worker reported completion after 2 rounds.'), `ralph summary missing:\n${view}`)
   assert.ok(!view.includes('"afterSeconds"'), `raw schedule JSON leaked into the fold:\n${view}`)
   assert.ok(!view.includes('"providers"'), `raw cordis JSON leaked into the fold:\n${view}`)
-  assert.ok(!view.includes('"summary"'), `raw ralph report JSON leaked into the fold:\n${view}`)
   app.stop()
 })
 

@@ -52,11 +52,26 @@ const row = (id: string, overrides: Partial<SessionSummary> = {}): SessionSummar
   ...overrides,
 })
 
+async function* searchPages(page: SessionContentSearchPage | undefined): AsyncIterable<SessionContentSearchFrame> {
+  if (page === undefined) {
+    yield { type: 'done' as const, available: false, hasMore: false, complete: true }
+    return
+  }
+  if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+  yield {
+    type: 'done' as const,
+    available: true,
+    hasMore: page.hasMore,
+    complete: page.complete,
+    ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
+  }
+}
+
 function reader(overrides: Partial<SessionReader> = {}): SessionReader {
   return {
     list: async () => [],
     projectionBatch: async () => new Map(),
-    search: async () => undefined,
+    searchStream: () => searchPages(undefined),
     blank: () => undefined,
     measureContext: () => undefined,
     turnOutline: () => undefined,
@@ -198,7 +213,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
   const unavailable = new PresentationProbe()
   const unavailableOwner = ownerFor(unavailable, reader({
     list: async () => undefined,
-    search: async () => { unavailableSearches++; return undefined },
+    searchStream: async function* () { unavailableSearches++; yield* searchPages(undefined) },
   }))
   t.onTestFinished(() => { unavailableOwner.owner.dispose(); unavailableOwner.diag.dispose() })
   unavailableOwner.owner.open()
@@ -211,7 +226,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
   const empty = new PresentationProbe()
   const emptyOwner = ownerFor(empty, reader({
     list: async () => [],
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   }))
   t.onTestFinished(() => { emptyOwner.owner.dispose(); emptyOwner.diag.dispose() })
   emptyOwner.owner.open()
@@ -225,7 +240,7 @@ test('listing unavailable, empty, and list failure remain distinct', async (t) =
   let failedSearches = 0
   const failedOwner = ownerFor(failed, reader({
     list: async () => { throw new Error('list failed') },
-    search: async () => { failedSearches++; return undefined },
+    searchStream: async function* () { failedSearches++; yield* searchPages(undefined) },
   }))
   t.onTestFinished(() => { failedOwner.owner.dispose(); failedOwner.diag.dispose() })
   failedOwner.owner.open()
@@ -255,9 +270,9 @@ test('projection enriches listed main rows and Host search merges in authoritati
       ...(item.id === 'session-meta' || item.id === 'session-both' ? { title: `Needle ${item.id}` } : { title: 'Unrelated title' }),
       preset: 'reviewer',
     }])),
-    search: async (query) => {
+    searchStream: async function* (query) {
       searchQueries.push(query)
-      return {
+      yield* searchPages({
         items: [
           { sessionId: 'session-content', snippet: 'host excerpt content' },
           { sessionId: 'session-both', snippet: 'host excerpt both' },
@@ -265,7 +280,7 @@ test('projection enriches listed main rows and Host search merges in authoritati
           { sessionId: 'session-not-listed', snippet: 'foreign hit must be excluded' },
         ],
         hasMore: true, complete: true,
-      }
+      })
     },
   })
   const { owner, diag } = ownerFor(presentation, read)
@@ -311,13 +326,13 @@ test('local metadata search ranks by relevance before Host content-only hits and
   const read = reader({
     list: async () => listed,
     projectionBatch: async (batch) => new Map(batch.map((item) => [item.id, { title: titles[item.id] ?? 'Other' }])),
-    search: async () => ({
+    searchStream: async function* () { yield* searchPages({
       items: [
         { sessionId: 'session-content-only', snippet: 'host content excerpt' },
         { sessionId: 'session-substring', snippet: 'host both excerpt' },
       ],
       hasMore: false, complete: true,
-    }),
+    }) },
   })
   const { owner, diag } = ownerFor(presentation, read)
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -348,9 +363,9 @@ test('a blank-only roster revision prunes accepted search without projection/sea
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => rows,
     projectionBatch: async () => { projectionCalls += 1; return new Map() },
-    search: async () => {
+    searchStream: async function* () {
       searchCalls += 1
-      return { items: [{ sessionId: 'session-target', snippet: 'needle excerpt' }], hasMore: false, complete: true }
+      yield* searchPages({ items: [{ sessionId: 'session-target', snippet: 'needle excerpt' }], hasMore: false, complete: true })
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -397,9 +412,9 @@ test('Host content search is canonical, debounced, and canceled with its panel',
   const searchQueries: string[] = []
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-needle')],
-    search: async (query) => {
+    searchStream: async function* (query) {
       searchQueries.push(query)
-      return { items: [], hasMore: false, complete: true }
+      yield* searchPages({ items: [], hasMore: false, complete: true })
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -532,9 +547,9 @@ test('an ambiguous main-session prefix keeps the Browser open on the same global
       listCalls += 1
       return [row('session-alpha-first-main'), row('session-alpha-second-main')]
     },
-    search: async (query) => {
+    searchStream: async function* (query) {
       searchQueries.push(query)
-      return { items: [], hasMore: false, complete: true }
+      yield* searchPages({ items: [], hasMore: false, complete: true })
     },
   }), { onResumeIntent: (intent) => intents.push(intent) })
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -626,7 +641,7 @@ test('metadata search re-evaluates when projection titles arrive after the Host 
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-title-arrives-late')],
     projectionBatch: async () => projection.promise,
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
@@ -644,9 +659,9 @@ test('unavailable and failed content search preserve metadata results separately
     const presentation = new PresentationProbe()
     const { owner, diag } = ownerFor(presentation, reader({
       list: async () => [row('session-needle')],
-      search: mode === 'unavailable'
-        ? async () => undefined
-        : async () => { throw new Error('search failed') },
+      searchStream: mode === 'unavailable'
+        ? async function* () { yield* searchPages(undefined) }
+        : async function* () { throw new Error('search failed') },
     }))
     t.onTestFinished(() => { owner.dispose(); diag.dispose() })
     owner.open()
@@ -667,11 +682,11 @@ test('aborted and stale query generations cannot publish late results', async (t
   const calls: Array<{ query: string; signal: AbortSignal; result: ReturnType<typeof deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>> }> = []
   const read = reader({
     list: async () => [row('session-alpha'), row('session-beta')],
-    search: (query, signal) => {
+    searchStream: async function* (query, signal) {
       assert.ok(signal)
       const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ query, signal, result })
-      return result.promise
+      yield* searchPages(await result.promise)
     },
   })
   const { owner, diag } = ownerFor(presentation, read)
@@ -704,11 +719,11 @@ test('closing and disposing during active Host searches abort and reject late pa
   }> = []
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-search-result')],
-    search: (_query, signal) => {
+    searchStream: async function* (_query, signal) {
       assert.ok(signal)
       const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ signal, result })
-      return result.promise
+      yield* searchPages(await result.promise)
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -774,11 +789,11 @@ test('opening a new panel aborts a pending Host search before its late page can 
   }> = []
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-search-result')],
-    search: (_query, signal) => {
+    searchStream: async function* (_query, signal) {
       assert.ok(signal)
       const result = deferred<{ items: { sessionId: string; snippet: string }[]; hasMore: boolean; complete: boolean }>()
       calls.push({ signal, result })
-      return result.promise
+      yield* searchPages(await result.promise)
     },
   }))
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
@@ -1376,7 +1391,7 @@ test('an accepted Search result removal retires the Inspector in the SAME public
   }
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row(INS_A), row(INS_B)],
-    search: async () => page,
+    searchStream: async function* () { yield* searchPages(page) },
   }), { sessionWorkspaceFacts: inspectorFactsOf(probe) })
   t.onTestFinished(() => { owner.dispose(); diag.dispose() })
   owner.open()
@@ -1568,12 +1583,12 @@ test('a settled selected rename requests ONE coalesced trailing authoritative re
     }])),
     // ONE authoritative Host content page for the query: the selected target
     // has an independent content hit, in a known order with a known hasMore.
-    search: async () => {
+    searchStream: async function* () {
       searchCalls += 1
-      return {
+      yield* searchPages({
         items: [{ sessionId: 'session-other', snippet: 'sibling excerpt' }],
         hasMore: true, complete: true,
-      }
+      })
     },
   })
   const probe = new PresentationProbe()
@@ -2042,34 +2057,37 @@ test('a metadata refresh keeps the accepted page visible and a late stale replac
         row('session-b', { title: `Other ${listCalls}` }),
       ]
     },
-    search: async (_query, signal) => {
+    searchStream: async function* (_query, signal) {
       searchCalls += 1
       if (searchCalls === 1) {
-        return {
+        yield* searchPages({
           items: [
             { sessionId: 'session-a', snippet: 'rank-1' },
             { sessionId: 'session-b', snippet: 'rank-2' },
           ],
           hasMore: true,
           complete: false,
-        }
+        })
+        return
       }
       if (searchCalls === 2) {
-        return await new Promise<SessionContentSearchPage>((resolve, reject) => {
+        yield* searchPages(await new Promise<SessionContentSearchPage>((resolve, reject) => {
           signal?.addEventListener('abort', () => {
             abortedSecond = true
             reject(new Error('aborted replacement'))
           }, { once: true })
           second.promise.then(resolve, reject)
-        })
+        }))
+        return
       }
       if (searchCalls === 3) {
-        return await new Promise<SessionContentSearchPage>((resolve, reject) => {
+        yield* searchPages(await new Promise<SessionContentSearchPage>((resolve, reject) => {
           signal?.addEventListener('abort', () => reject(new Error('aborted replacement')), { once: true })
           third.promise.then(resolve, reject)
-        })
+        }))
+        return
       }
-      return undefined
+      yield* searchPages(undefined)
     },
   })
   const probe = new PresentationProbe()
@@ -2121,19 +2139,20 @@ test('a delayed projection batch settling during a same-text archive switch keep
   const read = reader({
     list: async () => [row(INS_A, { title: 'Alpha' }), row(INS_B, { title: 'Beta' })],
     projectionBatch: async () => await projection.promise,
-    search: async () => {
+    searchStream: async function* () {
       searchCalls += 1
       if (searchCalls === 1) {
-        return {
+        yield* searchPages({
           items: [
             { sessionId: INS_A, snippet: 'eligible content hit' },
             { sessionId: INS_B, snippet: 'archived content hit' },
           ],
           hasMore: true,
           complete: false,
-        }
+        })
+        return
       }
-      return await replacement.promise
+      yield* searchPages(await replacement.promise)
     },
   })
   const baseFacts = inspectorFactsOf(probe)
@@ -2306,9 +2325,9 @@ test('ReadOwner publishes accepted environment facts and keeps search stable acr
   const presentation = new PresentationProbe()
   const { owner, diag } = ownerFor(presentation, reader({
     list: async () => [row('session-alpha', { title: 'Alpha' })],
-    search: async () => {
+    searchStream: async function* () {
       searchCalls += 1
-      return { items: [{ sessionId: 'session-alpha', snippet: 'needle hit' }], hasMore: false, complete: true }
+      yield* searchPages({ items: [{ sessionId: 'session-alpha', snippet: 'needle hit' }], hasMore: false, complete: true })
     },
   }), {
     sessionWorkspaceFacts: facts.port,

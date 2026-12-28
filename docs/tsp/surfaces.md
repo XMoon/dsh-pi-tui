@@ -27,7 +27,7 @@ This document consolidates the non-code-derivable interaction and ownership inva
 
 ## Work Hub
 
-- **Scope & Ownership**: Native TSP Work Hub surface for background jobs, subagents, and workflow inspection, sharing the Host read-only job/workflow authorities (linked from [../user/footer.md](../user/footer.md)).
+- **Scope & Ownership**: Native TSP Work Hub surface for background jobs, subagents, and historical workflow inspection, sharing the Host read-only job and current-reader event authorities (linked from [../user/footer.md](../user/footer.md)).
 - **Entry & Capability Admission**: Gated through the canonical capability/command path; never opens a second business store.
 - **Job History & Read-Only Work Details**: Workflow datasets and job details are strictly read-only projections; terminal states come exclusively from `tool-workflow/*` events.
 - **Input, Focus & Return**: Closing Work Hub returns focus cleanly to the resident base surface without disturbing active composer drafts or running Turns.

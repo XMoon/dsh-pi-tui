@@ -5,9 +5,8 @@
  * the OFFICIAL Host discovery authority (`ctx.fileReferences` / the wire),
  * whose candidates arrive already filtered, ranked and bounded, while an
  * explicit path scope (`@src/`, `@../`, `@/abs`, `@~/`) maps the Host scoped
- * discovery through the SAME port. The Direct WORKSPACE scope keeps the legacy
- * scanner as a sessionless compatibility path — plus the fork's usual
- * slash-command completion and the CLIENT-local `/attach` + `/image`
+ * discovery through the SAME port — plus the fork's usual slash-command
+ * completion and the CLIENT-local `/attach` + `/image`
  * path-argument completion. The FILE-COMPLETION CONTEXT classifier
  * (`tui/file-completion/context.ts`) is the ONE gate: file completion opens
  * ONLY on `@...`, `/attach ...` and `/image ...`.
@@ -61,7 +60,6 @@ import type {
   HostFileCandidate,
   HostFileListResult,
   HostFilePort,
-  HostFileResolveResult,
   HostFileScope,
 } from '../../../runtime/host-file-port.ts'
 
@@ -70,35 +68,28 @@ const NO_HOST_REFERENCES: HostFilePort = {
   async listReferences(): Promise<HostFileListResult> {
     return { kind: 'unavailable', reason: 'Host file discovery is not available' }
   },
-  async resolveReference(): Promise<HostFileResolveResult> {
-    return { kind: 'unavailable', reason: 'Host file existence probing is not available' }
-  },
   async canonicalizeMentions(_scope: HostFileScope, text: string): Promise<string> {
     return text
   },
 }
 
 /** Whether two Host file scopes are the same (a session switch or a Workspace
- * selection change mid-flight must drop the old candidate list). The Workspace
- * identity AND its Client-local selection revision must both match: an A→B→A
- * return to the same WorkspaceId still invalidates the first A's late answer. */
+ * selection change mid-flight must drop the old candidate list). The Client-local
+ * workspace selection revision must match: an A→B→A return under the same
+ * WorkspaceId still invalidates the first A's late answer. */
 function sameHostFileScope(left: HostFileScope, right: HostFileScope): boolean {
   if (left.kind !== right.kind) return false
   if (left.kind === 'session') return left.sessionId === (right as { sessionId: string }).sessionId
-  const other = right as { workspaceId?: string; selectionRevision: number }
-  return left.workspaceId === other.workspaceId && left.selectionRevision === other.selectionRevision
+  return left.selectionRevision === (right as { selectionRevision: number }).selectionRevision
 }
 
 /** Map ONE captured Host file scope to the completion target the Shell port
- * takes: the exact live Session, the Host-issued Workspace id, or the explicit
- * unselected state. The Client-local `selectionRevision` stays in the request
- * identity (`sameHostFileScope` / `shellResultIdentity`) and is never sent. */
+ * takes: the exact live Session or the explicit unselected state. The
+ * Client-local `selectionRevision` stays in the request identity
+ * (`sameHostFileScope` / `shellResultIdentity`) and is never sent. */
 function shellCompletionTargetOf(scope: HostFileScope): HostShellCompletionTarget {
   if (scope.kind === 'session') return { kind: 'session', sessionId: scope.sessionId }
-  const workspaceId = scope.workspaceId
-  return workspaceId === undefined || workspaceId === ''
-    ? { kind: 'unselected' }
-    : { kind: 'workspace', workspaceId }
+  return { kind: 'unselected' }
 }
 
 /**
@@ -106,11 +97,10 @@ function shellCompletionTargetOf(scope: HostFileScope): HostShellCompletionTarge
  * port (the SESSION scope's Host router answers a bare query from the
  * OFFICIAL `ctx.fileReferences` authority — `ctx.fileReferences` / the wire —
  * whose candidates arrive already filtered, ranked and bounded, and an
- * explicit path scope from the Host scoped scanner; the Direct WORKSPACE
- * scope keeps the legacy scanner as a sessionless compatibility path) plus
- * the fork's usual slash-command and path completion (client-local editor
- * machinery). The FILE-COMPLETION CONTEXT classifier (plan §4) drives
- * which positions ever complete files.
+ * explicit path scope from the Host scoped scanner) plus the fork's usual
+ * slash-command and path completion (client-local editor machinery). The
+ * FILE-COMPLETION CONTEXT classifier (plan §4) drives which positions ever
+ * complete files.
  */
 export class MentionProvider implements AutocompleteProvider {
   private readonly inner: CombinedAutocompleteProvider

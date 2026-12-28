@@ -33,7 +33,6 @@ export type WorkspaceRecoveryDecision =
 const NAVIGABLE_REFUSALS: ReadonlySet<string> = new Set([
   'workspace/invalid-path',
   'workspace/not-found',
-  'workspace/name-conflict',
 ])
 
 /** True only for an authoritative, human-reselectable PRE-CREATE refusal. */

@@ -270,20 +270,14 @@ test('the same authenticated Host namespace answers read-only Host completion', 
   }
 })
 
-test('the Client refuses a Workspace completion target with ZERO Host dispatch', async () => {
+test('the Client refuses an unselected completion target with ZERO Host dispatch', async () => {
   const { namespace, calls } = completionNamespace()
   const port = new RemoteHostShellCompletionPort(namespace, generationOf())
-  for (const target of [
-    { kind: 'workspace' as const, workspaceId: 'workspace-a' },
-    { kind: 'workspace' as const, workspaceId: 'workspace-a', selectionRevision: 2 },
-    { kind: 'unselected' as const },
-  ]) {
-    assert.deepEqual(await port.complete({
-      target,
-      request: { kind: 'commands', prefix: 'ba' },
-      signal: new AbortController().signal,
-    }), { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
-  }
+  assert.deepEqual(await port.complete({
+    target: { kind: 'unselected' },
+    request: { kind: 'commands', prefix: 'ba' },
+    signal: new AbortController().signal,
+  }), { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
   assert.deepEqual(calls, [], 'sessionless completion never reaches the Host complete endpoint')
 })
 
@@ -346,21 +340,15 @@ test('the Remote completion adapter dispatches only a live Session target', asyn
     request: { kind: 'commands', prefix: 'ba' },
     signal: new AbortController().signal,
   })
-  const workspace = await port.complete({
-    target: { kind: 'workspace', workspaceId: 'workspace-a' },
-    request: { kind: 'commands', prefix: 'ba' },
-    signal: new AbortController().signal,
-  })
   const unselected = await port.complete({
     target: { kind: 'unselected' },
     request: { kind: 'commands', prefix: 'ba' },
     signal: new AbortController().signal,
   })
   assert.deepEqual(calls, [{ method: 'complete', id: 'session-a' }],
-    'only a live Session target dispatches; workspace and unselected targets dispatch nothing')
+    'only a live Session target dispatches; unselected targets dispatch nothing')
   assert.deepEqual(session, { kind: 'ok', candidates: ['session-candidate'] })
-  assert.deepEqual(workspace, { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
-  assert.equal(unselected.kind, 'unavailable')
+  assert.deepEqual(unselected, { kind: 'unavailable', reason: 'Host shell completion requires a live Session' })
 })
 
 test('a completion reply that lands after the Connection generation changed is superseded, never applied', async () => {

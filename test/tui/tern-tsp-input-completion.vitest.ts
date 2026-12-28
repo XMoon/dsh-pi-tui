@@ -181,10 +181,6 @@ function scriptedHostFilePort(
         queries.push({ scope, query })
         return typeof answer === 'function' ? answer(query) : answer
       },
-      async resolveReference () {
-        calls += 1
-        return { kind: 'unavailable', reason: 'the scripted port never probes existence' }
-      },
       async canonicalizeMentions (_scope, text) {
         calls += 1
         return text
@@ -250,10 +246,6 @@ function countingHostFilePort(onCall: () => void): HostFilePort {
     async listReferences () {
       onCall()
       return { kind: 'unavailable', reason: 'the witness port never discovers files' }
-    },
-    async resolveReference () {
-      onCall()
-      return { kind: 'unavailable', reason: 'the witness port never probes a path' }
     },
     async canonicalizeMentions (_scope, text) {
       onCall()
@@ -322,7 +314,7 @@ async function mountSlashPane(
       commands: options.commands ?? COMMANDS,
       cwd: '/work',
       fileReferences: hostFile,
-      scope: () => ({ kind: 'workspace', workspaceId: 'workspace-work', selectionRevision: 1 }),
+      scope: () => ({ kind: 'workspace', selectionRevision: 1 }),
       localCwd: () => localCwd,
       skillReferences: options.skillReferences ?? [],
       hostShellCompletion: undefined,
@@ -785,7 +777,7 @@ test('a Host @ mention paints the official @ rows and accepting one inserts the 
   assert.equal(staged.length, 0, 'a Host mention acceptance never reaches the inline-attachment stager')
   assert.deepEqual(host.queries.map(entry => entry.query), ['src/fo'],
     'the Host port received the official query form (the @ stripped, exactly once)')
-  assert.deepEqual(host.queries[0]!.scope, { kind: 'workspace', workspaceId: 'workspace-work', selectionRevision: 1 },
+  assert.deepEqual(host.queries[0]!.scope, { kind: 'workspace', selectionRevision: 1 },
     'the query was addressed to the mounted workspace scope')
   // The next Enter is the one explicit submission; it sends the literal text.
   await m.key(ENTER)
@@ -1638,9 +1630,6 @@ test('a late Host answer after a new catalog, a draft clear or the hydration win
     async listReferences (_scope, _query) {
       return new Promise<HostFileListResult>(resolve => { pending.push(resolve) })
     },
-    async resolveReference () {
-      return { kind: 'unavailable', reason: 'the deferred port never probes' }
-    },
     async canonicalizeMentions (_scope, text) {
       return text
     },
@@ -1758,7 +1747,7 @@ test('a disposed mount cannot be painted or written by a late catalog or a late 
     commands: [{ name: 'model', description: 'Choose a model' }],
     cwd: '/work',
     fileReferences: null,
-    scope: () => ({ kind: 'workspace', workspaceId: 'workspace-work', selectionRevision: 1 }),
+    scope: () => ({ kind: 'workspace', selectionRevision: 1 }),
     localCwd: () => '/work',
     skillReferences: [],
     hostShellCompletion: undefined,

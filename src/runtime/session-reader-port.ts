@@ -1,10 +1,10 @@
 /**
  * The session READ domain port (M1.3) — the semantic contract between the
- * TUI and persisted-session reads (list / projection / search), implemented
- * by `src/runtime/direct/` (Direct) and the experimental D1.1 Remote adapter. The port owns the domain semantics (semantic lightweight listing,
- * the combined `title`+`agentPreset` projection batch with zero-I/O cold cache
- * hints and unknown-on-miss semantics, bounded content search); the consumer
- * keeps the picker presentation.
+ * TUI and persisted-session reads (list / projection / searchStream), owned
+ * by the Remote adapter. The port owns the domain semantics (semantic
+ * lightweight listing, the combined `title`+`agentPreset` projection batch
+ * with zero-I/O cold cache hints and unknown-on-miss semantics, bounded
+ * content search); the consumer keeps the picker presentation.
  *
  * Full contract: docs/architecture/host-client.md + docs/architecture/host-client.md.
  * @module @xmoon76/dsh-pi-tui/runtime/session-reader-port
@@ -188,24 +188,16 @@ export interface SessionReader {
    * batch. */
   projectionBatch(rows: readonly SessionSummary[], signal?: AbortSignal): Promise<Map<string, SessionProjectionSummary>>
   /**
-   * Search Host-owned visible Session message content.
+   * Stream authorized content-search matches before the final `done` fact.
    *
-   * `undefined` means the content-search capability is unavailable or
-   * explicitly disabled in this deployment. It does NOT mean session
-   * persistence/listing is unavailable — the picker keeps its local
-   * metadata filtering either way.
-   *
-   * Implementations must honor caller cancellation: an aborted signal
-   * rejects with an abort-shaped error, never a normal empty result.
+   * A `done` frame with `available: false` means content search is unavailable
+   * or explicitly disabled in this deployment. It does NOT mean Session
+   * persistence/listing is unavailable — the picker keeps its local metadata
+   * filtering either way. Implementations must honor caller cancellation: an
+   * aborted signal rejects with an abort-shaped error, never a normal empty
+   * result.
    */
-  search(
-    query: string,
-    signal: AbortSignal | undefined,
-    archived: SessionSearchArchived,
-    options?: SessionContentSearchRequestOptions,
-  ): Promise<SessionContentSearchPage | undefined>
-  /** Stream authorized content-search matches before the final `done` fact. */
-  searchStream?(
+  searchStream(
     query: string,
     signal: AbortSignal | undefined,
     archived: SessionSearchArchived,
