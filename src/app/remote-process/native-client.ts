@@ -37,10 +37,6 @@ import type { LocalInstanceRecord } from './local-discovery.ts'
 import type { PiTuiSessionPolicyNamespace } from '../../runtime/remote/pi-tui-session-policy-contract.ts'
 import type { SessionPolicyRead } from '../../runtime/session-policy-port.ts'
 import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
-import {
-  collectSessionSearchStream,
-  type CollectedSessionSearchPage,
-} from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
 import type { RemoteWriteFailure } from '../../runtime/remote/write-failure.ts'
 import { createRemoteFileReceiptUploader } from '../../runtime/remote/file-upload-remote.ts'
@@ -113,9 +109,16 @@ import {
 import { abortable } from './native-client-operations.ts'
 import { executeNativeForkSession } from './native-client-fork.ts'
 import type { NativeForkResult, NativeForkSessionOptions } from './native-client-fork.ts'
+import { executeNativeSessionSearch } from './native-client-search.ts'
 import { promptResolutionOf } from './native-client-prompt.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from './native-client-realm.ts'
-import { nativeSessionIdListOf, readNativeWorkspaceBaseline } from './native-client-workspace.ts'
+import {
+  checkNativeWorkspaceEnvironmentResources,
+  nativeSessionIdListOf,
+  readNativeWorkspaceBaseline,
+  updateNativeWorkspaceEnvironment,
+  workspaceCreateResultOf,
+} from './native-client-workspace.ts'
 import {
   listRootFiles,
   type NativeFileDirectoryListing,
@@ -163,6 +166,7 @@ import {
   nativeContributionOpenFailure,
   nativePromptWriteFailure,
   nativeWriteFailure,
+  executeNativeResumeQueue,
 } from './native-client-write-result.ts'
 import {
   NATIVE_PROJECTION_KEYS,
@@ -647,11 +651,26 @@ export interface NativeSessionInfo {
 }
 
 /** One bounded official Session content-search result. */
+export type NativeSessionSearchArchived = 'exclude' | 'include' | 'only'
+export type NativeSessionSearchProgressState = 'indexing' | 'settled' | 'failed'
+
+export interface NativeSessionSearchOptions extends NativeReadOptions {
+  /** Which archived Sessions to include; defaults to `'include'` for Native API 2 backward compatibility. */
+  readonly archived?: NativeSessionSearchArchived
+  /** Request the larger official bounded result window after an initial page. */
+  readonly expanded?: boolean
+  /** Previously returned Session ids to skip when fetching another bounded page. */
+  readonly seen?: readonly string[]
+  /** Follow an existing query without starting a new discovery sweep. */
+  readonly continuation?: boolean
+}
+
 export interface NativeSessionSearchResult {
   readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
   readonly hasMore: boolean
   readonly available: boolean
   readonly complete: boolean
+  readonly progressState?: NativeSessionSearchProgressState
 }
 
 export interface NativeSessionQueuedItem {
@@ -936,14 +955,37 @@ export type NativeCommandOutcome =
 /** The settlement arms a typed caller consumes; caller cancellation stays public-only. */
 type NativeCommandExecutionResult = Exclude<NativeCommandOutcome, NativeNotDispatchedFailure>
 
+/** One directory resource belonging to a Host Workspace environment. */
+export interface NativeWorkspaceEnvironmentResource {
+  readonly kind: 'dir'
+  readonly path: string
+}
+
+/** One saved Host Workspace environment snapshot. */
+export interface NativeWorkspaceEnvironment {
+  readonly environmentId: string
+  /** Complete resource list in Host order; the first entry is the main directory. */
+  readonly resources: readonly NativeWorkspaceEnvironmentResource[]
+}
+
+/** One passive availability check over candidate Host environment resources. */
+export interface NativeWorkspaceEnvironmentCheckResult {
+  /** Unavailable resources in the order they were supplied. */
+  readonly unavailable: readonly NativeWorkspaceEnvironmentResource[]
+}
+
 export interface NativeWorkspace {
   readonly workspaceId: string
   readonly path: string
   readonly title: string
+  /** Official default environment id when supplied by the Host. */
+  readonly environmentId?: string
 }
 
 export interface NativeWorkspaceSummary extends NativeWorkspace {
   readonly sessionIds: readonly string[]
+  /** Additional directory paths beyond the main `path`, in Host order, when supplied by the Host baseline. */
+  readonly additionalPaths?: readonly string[]
 }
 
 export interface NativeWorkspaceCreateResult {
@@ -1108,6 +1150,7 @@ export interface NativeSession {
   prompt(input: NativePromptInput): Promise<NativePromptResult>
   cancel(): Promise<NativeAdmissionResult<undefined>>
   updateQueue(itemId: string, action: NativeQueueAction): Promise<NativeAdmissionResult<undefined>>
+  resumeQueue(): Promise<NativeAdmissionResult<undefined>>
   rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>>
   selectModel(input: Omit<NativeModelSelection, 'reasoningEffort'> & { readonly reasoningEffort?: string }): Promise<NativeMutationResult<NativeModelSelection>>
   selectPreset(presetId: string): Promise<NativeMutationResult<string>>
@@ -1137,7 +1180,10 @@ export interface NativeClient {
   status(): NativeReadResult<NativeClientStatus>
   subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
   listSessions(options?: NativeReadOptions): Promise<NativeCancellableReadResult<readonly NativeSessionSummary[]>>
-  searchSessions(query: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionSearchResult>>
+  searchSessions(
+    query: string,
+    options?: NativeSessionSearchOptions,
+  ): Promise<NativeCancellableReadResult<NativeSessionSearchResult>>
   readSessionInfo(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionInfo>>
   readSessionState(sessionId: string, options?: NativeReadOptions): Promise<NativeCancellableReadResult<NativeSessionState>>
   waitSession(sessionId: string, options?: NativeWaitOptions): Promise<NativeCancellableReadResult<NativeSessionWaitResult>>
@@ -1183,6 +1229,14 @@ export interface NativeClient {
     options?: NativePromptResolutionOptions,
   ): Promise<NativePromptResolutionResult>
   createWorkspace(path: string): Promise<NativeMutationResult<NativeWorkspaceCreateResult>>
+  updateWorkspaceEnvironment(
+    environmentId: string,
+    resources: readonly NativeWorkspaceEnvironmentResource[],
+  ): Promise<NativeMutationResult<NativeWorkspaceEnvironment>>
+  checkWorkspaceEnvironmentResources(
+    resources: readonly NativeWorkspaceEnvironmentResource[],
+    options?: NativeReadOptions,
+  ): Promise<NativeCancellableReadResult<NativeWorkspaceEnvironmentCheckResult>>
   createSession(input?: {
     readonly workspaceId?: string
     readonly cwd?: string
@@ -2390,15 +2444,6 @@ function sessionWaitValueOf(value: SessionWaitValue): NativeSessionWaitResult {
   }
 }
 
-function sessionSearchResultOf(value: CollectedSessionSearchPage): NativeSessionSearchResult {
-  return {
-    items: value.items,
-    hasMore: value.hasMore,
-    available: value.available,
-    complete: value.complete,
-  }
-}
-
 /** The exact projection values one configuration read may consume. */
 function sequencedConfigurationValues(value: SessionProjectionsValue): Readonly<Record<string, unknown>> | undefined {
   return value !== null && value.kind === 'sequenced' ? value.values : undefined
@@ -2450,36 +2495,14 @@ async function readRootSessionWait(
 async function readRootSessionSearch(
   state: NativeClientState,
   query: string,
-  signal?: AbortSignal,
+  options?: NativeSessionSearchOptions,
 ): Promise<NativeCancellableReadResult<NativeSessionSearchResult>> {
-  requireNonEmpty(query, 'query')
-  const admission = admitRootRead(state, signal)
-  if ('kind' in admission) return admission
-  try {
-    let stream: ReturnType<NativeRemote['session']['searchStream']>
-    try {
-      stream = state.remote.session.searchStream({ query, archived: 'include' }, admission.signal)
-    } catch (error) {
-      return rootReadInterruption(state, admission) ?? readFailure(error, false)
-    }
-    let collected: CollectedSessionSearchPage
-    try {
-      collected = await collectSessionSearchStream(stream)
-    } catch (error) {
-      return rootReadInterruption(state, admission) ?? readFailure(error, true)
-    } finally {
-      stream.dispose()
-    }
-    let candidate: RootReadValue<NativeSessionSearchResult>
-    try {
-      candidate = { kind: 'ok', value: sessionSearchResultOf(collected) }
-    } catch {
-      candidate = unavailableResult('NATIVE_INVALID_RESPONSE', 'The official service returned an unusable response.')
-    }
-    return rootReadInterruption(state, admission) ?? candidate
-  } finally {
-    admission.release()
-  }
+  return await executeNativeSessionSearch(query, options, {
+    readFailure,
+    admitRootRead: signal => admitRootRead(state, signal),
+    rootReadInterruption: admission => rootReadInterruption(state, admission),
+    searchStream: (request, signal) => state.remote.session.searchStream(request, signal),
+  })
 }
 
 async function readRootConfiguration(
@@ -4388,6 +4411,18 @@ class OwnedNativeSession implements NativeSession {
     ))
   }
 
+  async resumeQueue(): Promise<NativeAdmissionResult<undefined>> {
+    const admission = this.admission()
+    if ('kind' in admission) return admission
+    const session = this.binding.session as {
+      resumeQueue?: () => Promise<RemoteResult<{ readonly accepted?: unknown }>>
+    }
+    return await this.track(executeNativeResumeQueue({
+      signal: admission.signal,
+      ...(typeof session.resumeQueue === 'function' ? { resumeQueue: () => session.resumeQueue!() } : {}),
+    }))
+  }
+
   async rename(title: string): Promise<NativeMutationResult<{ readonly title: string; readonly seq: number }>> {
     requireNonEmpty(title, 'title')
     const admission = this.admission()
@@ -5943,7 +5978,7 @@ async function attachNativeClientComposition<I extends NativeIdentity>(
           admission.release()
         }
       })()),
-      searchSessions: (query, readOptions) => trackClientOperation(activeState, readRootSessionSearch(activeState, query, readOptions?.signal)),
+      searchSessions: (query, readOptions) => trackClientOperation(activeState, readRootSessionSearch(activeState, query, readOptions)),
       readSessionInfo: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionInfo(activeState, sessionId, readOptions?.signal)),
       readSessionState: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionState(activeState, sessionId, readOptions?.signal)),
       waitSession: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionWait(activeState, sessionId, readOptions)),
@@ -6039,16 +6074,43 @@ async function attachNativeClientComposition<I extends NativeIdentity>(
         return await settleWrite(
           () => abortable(activeState.remote.workspace.create({ path }), activeState.lifetime.signal),
           'committed',
-          value => ({
-            workspace: {
-              workspaceId: value.workspace.workspaceId,
-              path: value.workspace.path,
-              title: value.workspace.title,
-            },
-            created: value.created,
-          }),
+          workspaceCreateResultOf,
           classifyPreInvocationWriteFailure,
         )
+      })()),
+      updateWorkspaceEnvironment: (environmentId, resources) => trackClientOperation(activeState, (() => {
+        const workspace = activeState.remote.workspace as unknown as {
+          readonly updateEnvironment?: (request: {
+            readonly environmentId: string
+            readonly resources: readonly NativeWorkspaceEnvironmentResource[]
+          }) => Promise<RemoteResult<{ readonly environment: unknown }>>
+        }
+        return updateNativeWorkspaceEnvironment(environmentId, resources, {
+          get closed() { return activeState.closed },
+          lifetime: activeState.lifetime,
+          generation: activeState.generation,
+          isValidWorkspacePath: path => activeState.mode === 'remote'
+            ? isFullyQualifiedHostWorkspacePath(activeState.hostPlatform, path)
+            : isAbsolute(path),
+          ...(typeof workspace.updateEnvironment === 'function'
+            ? { updateEnvironment: request => workspace.updateEnvironment!(request) }
+            : {}),
+        })
+      })()),
+      checkWorkspaceEnvironmentResources: (resources, readOptions) => trackClientOperation(activeState, (() => {
+        const workspace = activeState.remote.workspace as unknown as {
+          readonly checkResources?: (request: {
+            readonly resources: readonly NativeWorkspaceEnvironmentResource[]
+          }) => Promise<RemoteResult<unknown>>
+        }
+        return checkNativeWorkspaceEnvironmentResources(resources, readOptions, {
+          admitRootRead: signal => admitRootRead(activeState, signal),
+          awaitRootRead,
+          rootReadCandidate,
+          finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
+          hasCheckResources: () => typeof workspace.checkResources === 'function',
+          checkResources: request => workspace.checkResources!(request),
+        })
       })()),
       createSession: sessionInput => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
