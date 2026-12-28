@@ -32,7 +32,7 @@ function capability(): ProgramResumeCapability {
       ownerPid: 4242,
       home: '/home/user/.dsh',
       profile: 'custom-profile',
-      backend: 'direct',
+      backend: 'daemon',
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',

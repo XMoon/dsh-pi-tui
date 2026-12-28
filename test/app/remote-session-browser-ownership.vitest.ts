@@ -166,9 +166,14 @@ test('the real Client store drives the Browser owner roster and its Workspace re
   const initialProjection = (await reader.projectionBatch(initialRows)).get(CURRENT)
   assert.deepEqual(initialProjection, { title: INITIAL_TITLE, preset: INITIAL_PRESET },
     'the reader projectionBatch returns the exact initial title and preset')
-  const initialSearch = await reader.search(INITIAL_NEEDLE, undefined, 'include')
-  assert.ok(initialSearch !== undefined, 'the official session search is available')
-  assert.ok(initialSearch.items.some(item =>
+  const initialMatches: Array<{ readonly sessionId: string; readonly snippet: string }> = []
+  let initialDone: { readonly available: boolean } | undefined
+  for await (const frame of reader.searchStream(INITIAL_NEEDLE, undefined, 'include')) {
+    if (frame.type === 'matches') initialMatches.push(...frame.items)
+    else initialDone = frame
+  }
+  assert.ok(initialDone?.available === true, 'the official session search is available')
+  assert.ok(initialMatches.some(item =>
     item.sessionId === CURRENT && item.snippet.includes(INITIAL_NEEDLE)),
   'the reader search finds the seeded content needle')
 
@@ -194,9 +199,14 @@ test('the real Client store drives the Browser owner roster and its Workspace re
   const updatedProjection = (await reader.projectionBatch(updatedRows)).get(CURRENT)
   assert.deepEqual(updatedProjection, { title: UPDATED_TITLE, preset: UPDATED_PRESET },
     'the reader projectionBatch returns the exact updated title and preset')
-  const updatedSearch = await reader.search(UPDATED_NEEDLE, undefined, 'include')
-  assert.ok(updatedSearch !== undefined, 'the official session search remains available')
-  assert.ok(updatedSearch.items.some(item =>
+  const updatedMatches: Array<{ readonly sessionId: string; readonly snippet: string }> = []
+  let updatedDone: { readonly available: boolean } | undefined
+  for await (const frame of reader.searchStream(UPDATED_NEEDLE, undefined, 'include')) {
+    if (frame.type === 'matches') updatedMatches.push(...frame.items)
+    else updatedDone = frame
+  }
+  assert.ok(updatedDone?.available === true, 'the official session search remains available')
+  assert.ok(updatedMatches.some(item =>
     item.sessionId === CURRENT && item.snippet.includes(UPDATED_NEEDLE)),
   'the reader search finds the updated content needle')
 

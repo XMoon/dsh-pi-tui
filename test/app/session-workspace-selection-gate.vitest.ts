@@ -89,7 +89,7 @@ function lifecycle(options: {
 
 function bind(input: {
   readonly launchCwd: string | undefined
-  readonly provenance?: 'launch' | 'auto' | 'manual'
+  readonly provenance?: 'auto' | 'manual'
   readonly autoWorkspaceRevalidate?: (signal?: AbortSignal) => Promise<boolean>
   readonly host?: HostTape
   readonly sampled?: SampledSurface
@@ -101,7 +101,9 @@ function bind(input: {
   readonly host: HostTape
   readonly sampled: SampledSurface
 } {
-  const owner = createWorkspaceNextIntentOwner(input.launchCwd, input.provenance)
+  const owner = input.launchCwd === undefined
+    ? createWorkspaceNextIntentOwner(undefined)
+    : createWorkspaceNextIntentOwner(input.launchCwd, input.provenance ?? 'manual')
   const host = input.host ?? lifecycle({ ...(input.resolve === undefined ? {} : { resolve: input.resolve }) })
   const sampled = input.sampled ?? surface()
   const core = createSessionOwnershipCore({
@@ -178,13 +180,6 @@ test('an UNSELECTED first-session create refuses before any Host write and opens
   assert.equal(sampled.prompts, 1, 'the EXISTING Workspace Browser is opened once')
 })
 
-test('a LAUNCH proposal keeps the Direct launch provenance', async () => {
-  const { runtime, owner } = bind({ launchCwd: '/launch' })
-  await runtime.preflightWorkspace()
-  assert.equal(owner.snapshot().status, 'confirmed')
-  assert.equal(owner.snapshot().provenance, 'launch')
-})
-
 test('a refused Add leaves the confirmed target intact for the first-session boundary', async () => {
   const { runtime, owner, host } = bind({ launchCwd: undefined, autoWorkspaceRevalidate: async () => false })
   owner.setResolvedWorkspace('workspace-a', '/host/a')
@@ -251,7 +246,7 @@ test('a late revoked AUTO proof never clears a manual target chosen while the ad
   await pending
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-manual' },
     'the newer manual target survives the late auto revocation')
-  assert.equal(owner.snapshot().provenance, 'manual', 'the manual provenance is not degraded to launch')
+  assert.equal(owner.snapshot().provenance, 'manual', 'the manual provenance survives the late auto revocation')
   assert.deepEqual(host.resolves, [], 'the revoked auto candidate never reaches the Host')
 })
 

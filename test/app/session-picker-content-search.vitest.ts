@@ -26,7 +26,7 @@ import { sessionScopeFacts } from '../support/session-scope-facts.ts'
 import type { Catalog } from '../../src/runtime/catalog-port.ts'
 import type { ConfigPort } from '../../src/runtime/config-port.ts'
 import type { HostFilePort } from '../../src/runtime/host-file-port.ts'
-import type { SessionContentSearchPage, SessionReader } from '../../src/runtime/session-reader-port.ts'
+import type { SessionContentSearchFrame, SessionContentSearchPage, SessionReader } from '../../src/runtime/session-reader-port.ts'
 import { unconfiguredPolicyObservation, unconfiguredSessionPolicyPort } from '../support/session-policy-fake.ts'
 
 /** Poll `predicate` until true or the timeout elapses. */
@@ -42,6 +42,21 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3000, stepMs = 10
 interface SearchCall {
   query: string
   signal?: AbortSignal
+}
+
+async function* searchPages(page: SessionContentSearchPage | undefined): AsyncIterable<SessionContentSearchFrame> {
+  if (page === undefined) {
+    yield { type: 'done' as const, available: false, hasMore: false, complete: true }
+    return
+  }
+  if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+  yield {
+    type: 'done' as const,
+    available: true,
+    hasMore: page.hasMore,
+    complete: page.complete,
+    ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
+  }
 }
 
 interface Harness {
@@ -70,7 +85,7 @@ interface Row {
 /** Mount the command surface with an injectable sessionReader. */
 function harness(t: TestContext, options: {
   rows?: Row[]
-  search?: (query: string, signal?: AbortSignal) => Promise<SessionContentSearchPage | undefined>
+  searchStream?: (query: string, signal?: AbortSignal) => AsyncIterable<SessionContentSearchFrame>
   list?: (id: string | undefined, signal?: AbortSignal) => Promise<Row[] | undefined>
   projectionBatch?: () => Promise<Map<string, { title?: string; preset?: string }>>
   switchSession?: (id: string) => Promise<string | undefined>
@@ -103,7 +118,9 @@ function harness(t: TestContext, options: {
   const switched: string[] = []
   const searchCalls: SearchCall[] = []
   const rows = options.rows ?? []
-  const search = options.search ?? (async () => ({ items: [], hasMore: false, complete: true }))
+  const searchStream = options.searchStream ?? (async function* () {
+    yield { type: 'done' as const, available: true, hasMore: false, complete: true }
+  })
   const rawList = options.list ?? (async () => rows)
   const list: SessionReader['list'] = async (id, signal) => {
     const listed = await rawList(id, signal)
@@ -111,9 +128,9 @@ function harness(t: TestContext, options: {
   }
   const sessionReader: SessionReader = {
     list,
-    search: async (query: string, signal?: AbortSignal) => {
+    searchStream: (query: string, signal?: AbortSignal) => {
       searchCalls.push({ query, signal })
-      return search(query, signal)
+      return searchStream(query, signal)
     },
     projectionBatch: options.projectionBatch ?? (async () => new Map()),
     blank: () => undefined, measureContext: () => undefined,
@@ -253,16 +270,18 @@ test('/search renders the authoritative global union in Host page order without 
       { id: 'session-blank', updatedAt: 100, cwd: '/ws', blank: true },
       { id: 'session-child', updatedAt: 80, cwd: '/ws', origin: 'subagent' },
     ],
-    search: async () => ({
-      items: [
-        { sessionId: 'session-beta', snippet: 'first excerpt' },
-        { sessionId: 'session-alpha', snippet: 'second excerpt' },
-        { sessionId: 'session-blank', snippet: 'hidden blank' },
-        { sessionId: 'session-child', snippet: 'hidden child' },
-        { sessionId: 'session-ghost', snippet: 'hidden foreign hit' },
-      ],
-      hasMore: true, complete: true,
-    }),
+    searchStream: async function* () {
+      yield* searchPages({
+        items: [
+          { sessionId: 'session-beta', snippet: 'first excerpt' },
+          { sessionId: 'session-alpha', snippet: 'second excerpt' },
+          { sessionId: 'session-blank', snippet: 'hidden blank' },
+          { sessionId: 'session-child', snippet: 'hidden child' },
+          { sessionId: 'session-ghost', snippet: 'hidden foreign hit' },
+        ],
+        hasMore: true, complete: true,
+      })
+    },
   })
   await h.runSearch('needle')
   await waitUntil(() => h.view().includes('second excerpt') && h.view().includes('Refine for more'))
@@ -280,7 +299,7 @@ test('/search renders the authoritative global union in Host page order without 
 })
 
 test('content search unavailable keeps metadata filtering live and states Metadata only without a notice', async (t) => {
-  const h = harness(t, { rows: rows(), search: async () => undefined })
+  const h = harness(t, { rows: rows(), searchStream: async function* () { yield* searchPages(undefined) } })
   await h.runSearch('alpha')
   await waitUntil(() => h.view().includes('alpha'))
   await waitUntil(() => h.view().includes('Metadata only'))
@@ -306,12 +325,13 @@ test('rapid query changes abort the superseded search and only the latest result
   const fooSignal: AbortSignal[] = []
   const h = harness(t, {
     rows: rows(),
-    search: async (query, signal) => {
+    searchStream: async function* (query, signal) {
       if (query === 'foo') {
         fooSignal.push(signal!)
-        return new Promise<SessionContentSearchPage>(resolve => { resolveFoo = resolve })
+        yield* searchPages(await new Promise<SessionContentSearchPage>(resolve => { resolveFoo = resolve }))
+        return
       }
-      return { items: [{ sessionId: 'session-beta', snippet: 'bar result' }], hasMore: false, complete: true }
+      yield* searchPages({ items: [{ sessionId: 'session-beta', snippet: 'bar result' }], hasMore: false, complete: true })
     },
   })
   await h.runSessions('foo')
@@ -335,9 +355,9 @@ test('a delayed search failure from a replaced workspace does not notify the new
   const observed: AbortSignal[] = []
   const h = harness(t, {
     rows: rows(),
-    search: async (_query, signal) => {
+    searchStream: async function* (_query, signal) {
       observed.push(signal!)
-      return new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject })
+      yield* searchPages(await new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }))
     },
   })
   await h.runSearch('needle')
@@ -362,7 +382,7 @@ test('a delayed search failure from a replaced workspace does not notify the new
 test('a provider failure keeps the local rows and the workspace open', async (t) => {
   const h = harness(t, {
     rows: rows(),
-    search: async () => { throw new Error('fts backend exploded') },
+    searchStream: async function* () { throw new Error('fts backend exploded') },
   })
   await h.runSearch('alpha')
   await waitUntil(() => h.view().includes('alpha'))
@@ -381,7 +401,9 @@ test('a delayed content-search failure after a refused resume stays within 44x20
   const searchError = `session "session-alpha" contains event type "unknown/custom-event" (seq 0) not marked ignorable; refusing to interpret the log (raw log: ${hostilePath})`
   const h = harness(t, {
     rows: rows(),
-    search: async () => new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }),
+    searchStream: async function* () {
+      yield* searchPages(await new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }))
+    },
     switchSession: async () => 'the selected Session refused this open',
   })
   h.vt.resize(44, 20)
@@ -421,7 +443,9 @@ test('a delayed content-search failure notifies normally once a prior foreground
   let rejectSearch!: (error: unknown) => void
   const h = harness(t, {
     rows: rows(),
-    search: async () => new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }),
+    searchStream: async function* () {
+      yield* searchPages(await new Promise<SessionContentSearchPage>((_resolve, reject) => { rejectSearch = reject }))
+    },
     switchSession: async () => 'the selected Session refused this open',
   })
   await h.runSearch('alpha')
@@ -479,7 +503,9 @@ test('/resume with an ambiguous prefix seeds the same global search and never sw
       { id: 'session-alpha', updatedAt: 300, cwd: '/ws' },
       { id: 'session-alpine', updatedAt: 200, cwd: '/ws' },
     ],
-    search: async (query) => ({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false, complete: true }),
+    searchStream: async function* (query) {
+      yield* searchPages({ items: [{ sessionId: 'session-alpha', snippet: `hit ${query}` }], hasMore: false, complete: true })
+    },
   })
   await h.runResume('session-al')
   await waitUntil(() => h.searchCalls.length === 1)
@@ -502,11 +528,12 @@ test('a query change drops the previous query enrichment immediately', async (t)
       { id: 'session-one', updatedAt: 300, cwd: '/ws' },
       { id: 'session-two', updatedAt: 200, cwd: '/ws' },
     ],
-    search: async (query) => {
+    searchStream: async function* (query) {
       if (query === 'needle') {
-        return new Promise<SessionContentSearchPage>(resolve => { resolveFirst = resolve })
+        yield* searchPages(await new Promise<SessionContentSearchPage>(resolve => { resolveFirst = resolve }))
+        return
       }
-      return { items: [], hasMore: false, complete: true }
+      yield* searchPages({ items: [], hasMore: false, complete: true })
     },
   })
   await h.runSearch('needle')
@@ -530,7 +557,9 @@ test('a query change drops the previous query enrichment immediately', async (t)
 test('a malicious snippet with terminal control sequences renders inert', async (t) => {
   const h = harness(t, {
     rows: rows(),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: '\x1b]0;PWNED\x07\u009b2Jneedle' }], hasMore: false, complete: true }),
+    searchStream: async function* () {
+      yield* searchPages({ items: [{ sessionId: 'session-alpha', snippet: '\x1b]0;PWNED\x07\u009b2Jneedle' }], hasMore: false, complete: true })
+    },
   })
   await h.runSearch('needle')
   await waitUntil(() => h.searchCalls.length === 1)
@@ -550,7 +579,7 @@ test('a malicious snippet with terminal control sequences renders inert', async 
 test('a malicious provider error message never reaches the terminal raw', async (t) => {
   const h = harness(t, {
     rows: rows(),
-    search: async () => { throw new Error('\x1b]0;PWNED\x07boom') },
+    searchStream: async function* () { throw new Error('\x1b]0;PWNED\x07boom') },
   })
   await h.runSearch('alpha')
   await waitUntil(() => h.notices.some(notice => notice.text.startsWith('Search failed:')))
@@ -568,7 +597,9 @@ test('a pre-list whitespace-padded filter is canonicalized before the client cap
   let resolveList!: (rows: Row[]) => void
   const h = harness(t, {
     list: () => new Promise<Row[]>(resolve => { resolveList = resolve }),
-    search: async () => ({ items: [{ sessionId: 'session-alpha', snippet: 'bounded excerpt' }], hasMore: false, complete: true }),
+    searchStream: async function* () {
+      yield* searchPages({ items: [{ sessionId: 'session-alpha', snippet: 'bounded excerpt' }], hasMore: false, complete: true })
+    },
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -592,7 +623,7 @@ test('enriched title and preset feed the local metadata search', async (t) => {
   const h = harness(t, {
     rows: rows(),
     projectionBatch: async () => new Map([['session-alpha', { title: 'the fixed title', preset: 'minimal' }]]),
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('the fixed title'))
@@ -619,7 +650,7 @@ test('a cwd query finds rows through the searchable description', async (t) => {
       { id: 'session-aaa', updatedAt: 300, cwd: '/ws' },
       { id: 'session-bbb', updatedAt: 200, cwd: '/other' },
     ],
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('aaa'))
@@ -637,7 +668,7 @@ test('a cwd query finds rows through the searchable description', async (t) => {
 test('a malicious cwd never reaches the terminal through the search description', async (t) => {
   const h = harness(t, {
     rows: [{ id: 'session-evil', updatedAt: 300, cwd: '/ws\x1b]0;PWNED\x07' }],
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   })
   await h.runSessions('')
   await h.vt.waitForRender()
@@ -659,7 +690,7 @@ test('a malicious session title never reaches the terminal through the workspace
   const hostileTitle = 'evil\x1b]0;PWNED\x07\x1b[2J title'
   const h = harness(t, {
     rows: [{ id: 'session-evil-title', updatedAt: 300, cwd: '/ws' }],
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
     // The Host title arrives through the projection replay, exactly like the
     // production background title read.
     projectionBatch: async () => new Map([['session-evil-title', { title: hostileTitle, preset: hostileTitle }]]),
@@ -677,7 +708,7 @@ test('a malicious session id never reaches the terminal through ID-derived meta'
   const hostileId = 'session-ab\u001b]0;PWNED\u0007cd'
   const h = harness(t, {
     rows: [{ id: hostileId, updatedAt: 300, cwd: '/ws' }],
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('ab'))
@@ -692,7 +723,7 @@ test('the fullscreen search frame keeps the action bar on the last physical row'
   // share the same frame, so the Esc row must stay reachable and the frame
   // must never paint past the granted height.
   const many = Array.from({ length: 30 }, (_, i) => ({ id: `session-${i}`, updatedAt: 1_000_000_000_000 + i, cwd: `/ws-${i}` }))
-  const h = harness(t, { rows: many, search: async () => ({ items: [], hasMore: false, complete: true }) })
+  const h = harness(t, { rows: many, searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } } })
   await h.runSessions('')
   await waitUntil(() => h.view().includes('Sessions · 30'))
   h.vt.sendInput('/')
@@ -756,7 +787,7 @@ test('the one-shot seed fills the search editor when no row matches', async (t) 
   // seed itself (a Host search still runs from the owner's canonical query).
   const h = harness(t, {
     rows: rows(),
-    search: async () => ({ items: [], hasMore: false, complete: true }),
+    searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
   })
   await h.runSessions('needle')
   await waitUntil(() => h.searchCalls.length === 1)

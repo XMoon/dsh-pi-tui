@@ -1,4 +1,4 @@
-/** Host-owned, read-only completion facts for one live Session or one selected Host Workspace. */
+/** Host-owned, read-only completion facts for one live Session. */
 export type HostShellCompletionRequest =
   | { readonly kind: 'commands'; readonly prefix: string }
   | { readonly kind: 'variables'; readonly prefix: string }
@@ -7,15 +7,13 @@ export type HostShellCompletionRequest =
 
 /**
  * The MUTUALLY EXCLUSIVE completion target the caller resolved from its
- * CURRENT Host scope: one exact live Session, one exact Host-issued
- * Workspace id, or the explicit absence of either. There is no optional
- * sessionId+workspaceId pair, so a both/none ambiguity cannot cross the port.
- * `selectionRevision` stays a Client-local admission epoch and never becomes
- * a target here.
+ * CURRENT Host scope: one exact live Session or the explicit absence of one.
+ * There is no optional sessionId pair, so a both/none ambiguity cannot cross
+ * the port. `selectionRevision` stays a Client-local admission epoch and never
+ * becomes a target here.
  */
 export type HostShellCompletionTarget =
   | { readonly kind: 'session'; readonly sessionId: string }
-  | { readonly kind: 'workspace'; readonly workspaceId: string }
   | { readonly kind: 'unselected' }
 
 export type HostShellCompletionOutcome =

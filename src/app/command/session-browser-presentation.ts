@@ -323,7 +323,7 @@ export type SessionInspectorSnapshot =
   | { readonly sessionId: string; readonly state: 'ready'; readonly data: SessionInspectorData; readonly refreshing: boolean }
   | { readonly sessionId: string; readonly state: 'unavailable' | 'denied' | 'migration-required' | 'error'; readonly message: string }
 
-/** Detached state produced only by SessionReader.list/projectionBatch/search. */
+/** Detached state produced only by SessionReader.list/projectionBatch/searchStream. */
 export interface SessionBrowserReadSnapshot {
   readonly listState: SessionBrowserListState
   readonly rows: readonly SessionBrowserRow[]

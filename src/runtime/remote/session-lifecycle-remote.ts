@@ -523,7 +523,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     this.requireCurrent(captured, signal)
     if (!result.ok) {
       const code = errorCode(result.error)
-      if (code === 'workspace/invalid-path' || code === 'workspace/name-conflict') {
+      if (code === 'workspace/invalid-path') {
         throw new WorkspaceSelectionError('refused', 'the Host refused the proposed workspace directory', code)
       }
       throw new WorkspaceSelectionError('unavailable', 'the Host Workspace state is unavailable', code)

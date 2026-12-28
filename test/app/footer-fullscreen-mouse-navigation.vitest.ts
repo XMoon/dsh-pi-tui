@@ -432,7 +432,7 @@ async function startHarness(options: {
     agents: {} as never,
     sessionReader: {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false, complete: true }),
+      searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     } as never,
@@ -479,7 +479,7 @@ async function startHarness(options: {
     } as never,
     config: settingsDirectPageConfig({ configReadiness: () => 'ready' as const, permissions: { presetNames: () => [], defaultPreset: () => undefined, approvalOverrideOf: () => undefined } }) as never,
     clientCommands: createClientCommandRegistry(parseCommand),
-    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), resolveReference: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
+    hostFile: { listReferences: async () => ({ kind: 'unavailable' as const, reason: 'no workspace' }), canonicalizeMentions: async (_scope: unknown, text: string) => text },
     hostShellCompletion: { pathLiteralDialect: 'bash', complete: async () => ({ kind: 'unavailable' as const, reason: 'test Host unavailable' }) },
     interaction: {
       questions: {

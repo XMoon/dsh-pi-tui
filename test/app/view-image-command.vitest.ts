@@ -105,7 +105,7 @@ function setup(options: {
     agents: {} as never,
     sessionReader: {
       list: async () => [],
-      search: async () => ({ items: [], hasMore: false, complete: true }),
+      searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined,
       sessionStatus: () => undefined,
@@ -560,7 +560,7 @@ test('a user Enter on /view-image routes through the REAL controller into the pi
     tuiSettings: undefined,
     applyFooterSettings: () => {},
     agents: {} as never,
-    sessionReader: { list: async () => [], search: async () => ({ items: [], hasMore: false, complete: true }), projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined, turnOutline: () => undefined, sessionStatus: () => undefined },
+    sessionReader: { list: async () => [], searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } }, projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined, turnOutline: () => undefined, sessionStatus: () => undefined },
     catalog: {
       models: { readDirectory: async () => ({ default: undefined, providers: [], groups: [], errors: [] }), setSessionModel: async () => ({ kind: 'unavailable', reason: 'test' }), readSessionDefault: () => undefined, readLastUsed: () => undefined },
       presets: { list: async () => ({ default: undefined, presets: [] }), selectBlank: async () => ({ kind: 'unavailable', reason: 'test' }) },

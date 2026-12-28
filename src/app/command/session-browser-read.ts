@@ -1206,47 +1206,27 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
 
     const iterate = async (
       requestOptions: SessionContentSearchRequestOptions | undefined,
-      onMatches: (items: readonly SessionContentSearchItem[], progressive: boolean) => void,
+      onMatches: (items: readonly SessionContentSearchItem[]) => void,
       onDone: (frame: SessionContentSearchDoneFrame) => void,
     ): Promise<void> => {
-      const searchStream = options.reader.searchStream
-      if (searchStream !== undefined) {
-        const frames = requestOptions === undefined
-          ? searchStream.call(options.reader, query, signal, archived)
-          : searchStream.call(options.reader, query, signal, archived, requestOptions)
-        for await (const frame of frames) {
-          if (!isCurrent()) return
-          if (frame.type === 'matches') {
-            onMatches(frame.items, true)
-            if (!isCurrent()) return
-            continue
-          }
-          if (frame.type === 'done') {
-            onDone(frame)
-            return
-          }
-          throw new Error('session browser content search forwarded an unknown frame')
-        }
+      const frames = requestOptions === undefined
+        ? options.reader.searchStream(query, signal, archived)
+        : options.reader.searchStream(query, signal, archived, requestOptions)
+      for await (const frame of frames) {
         if (!isCurrent()) return
-        throw new Error('session browser content search ended without done')
+        if (frame.type === 'matches') {
+          onMatches(frame.items)
+          if (!isCurrent()) return
+          continue
+        }
+        if (frame.type === 'done') {
+          onDone(frame)
+          return
+        }
+        throw new Error('session browser content search forwarded an unknown frame')
       }
-      const page = requestOptions === undefined
-        ? await options.reader.search(query, signal, archived)
-        : await options.reader.search(query, signal, archived, requestOptions)
       if (!isCurrent()) return
-      if (page === undefined) {
-        onDone({ type: 'done', available: false, hasMore: false, complete: true })
-        return
-      }
-      onMatches(page.items, false)
-      if (!isCurrent()) return
-      onDone({
-        type: 'done',
-        available: true,
-        hasMore: page.hasMore,
-        complete: page.complete,
-        ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
-      })
+      throw new Error('session browser content search ended without done')
     }
 
     runOwned('session browser content search', async () => {
@@ -1254,7 +1234,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       if (mode.kind === 'initial') {
         const streamed: SessionContentSearchItem[] = []
         const seenIds = new Set<string>()
-        const applyMatches = (items: readonly SessionContentSearchItem[], progressive: boolean): void => {
+        const applyMatches = (items: readonly SessionContentSearchItem[]): void => {
           let added = false
           for (const item of items) {
             if (seenIds.has(item.sessionId)) continue
@@ -1262,7 +1242,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
             streamed.push(item)
             added = true
           }
-          if (!progressive || !added || !isCurrent()) return
+          if (!added || !isCurrent()) return
           panel.searchPage = { items: [...streamed], hasMore: false, complete: true }
           acceptSearchResults(panel, mergeSearchPage(panel.rows, query, panel.searchPage, panel.archiveFilter))
           publish(panel)
@@ -1303,7 +1283,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         const before = mode.before
         const seenIds = new Set(before.map(item => item.sessionId))
         const added: SessionContentSearchItem[] = []
-        const applyMatches = (items: readonly SessionContentSearchItem[], progressive: boolean): void => {
+        const applyMatches = (items: readonly SessionContentSearchItem[]): void => {
           let appended = false
           for (const item of items) {
             if (seenIds.has(item.sessionId)) continue
@@ -1311,7 +1291,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
             added.push(item)
             appended = true
           }
-          if (!progressive || !appended || !isCurrent()) return
+          if (!appended || !isCurrent()) return
           const previous = loadMoreBasePage
           panel.searchPage = {
             items: [...before, ...added],

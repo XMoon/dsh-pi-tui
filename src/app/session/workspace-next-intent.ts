@@ -5,10 +5,9 @@ import type { WorkspaceSelectionIntent } from '../../runtime/session-lifecycle-p
  *  proposal (a one-shot AUTO adoption must not survive as an assumed
  *  selection; an explicit user choice must), never what the Host is asked.
  *
- *  - `launch`: the Direct/sessionless launch directory (same Host machine).
  *  - `auto`: a verified local Client launch cwd adopted for THIS create only.
  *  - `manual`: an explicit Host picker/path choice by the user. */
-export type WorkspaceNextIntentProvenance = 'launch' | 'auto' | 'manual'
+export type WorkspaceNextIntentProvenance = 'auto' | 'manual'
 
 export interface WorkspaceNextIntentCapture {
   readonly intent: WorkspaceSelectionIntent
@@ -86,29 +85,37 @@ export interface WorkspaceNextIntentOwner {
   rejectCreateResolution(capture: WorkspaceNextIntentCapture, message: string): void
   /** An authoritative committed removal of the registered Workspace `id`.
    *  When `id` is the confirmed create target, its authority is revoked and
-   *  the owner becomes truly `unselected` (never the launch-cwd proposal). An
+   *  the owner becomes truly `unselected` (never a fabricated Host path). An
    *  in-flight verification of ANOTHER path keeps running; a verification whose
    *  id is still unknown records the removal so its late result cannot revive
    *  the deleted registration. Any other id changes nothing. */
   revokeRemovedWorkspace(id: string): void
-  resetToLaunchCwd(): void
+  clearToUnselected(): void
   consumeAfterCommittedCreate(capture: WorkspaceNextIntentCapture): void
   dispose(): void
 }
 
 /** Owns the Client-local intent for the next create; Host resolution stays at each create boundary.
  *
- *  `launchCwd === undefined` starts UNSELECTED (the Remote sessionless surface
- *  before a verified auto candidate or an explicit user choice). A string is
- *  the launch-directory proposal: `launch` on Direct/sessionless, `auto` for a
- *  verified local Client cwd adopted for one create. */
+ *  `initialPath === undefined` starts UNSELECTED (the Remote sessionless
+ *  surface before a verified auto candidate or an explicit user choice). A
+ *  string starts a Host-path proposal and requires an explicit `auto` or
+ *  `manual` provenance. */
+export function createWorkspaceNextIntentOwner(initialPath?: undefined): WorkspaceNextIntentOwner
 export function createWorkspaceNextIntentOwner(
-  launchCwd: string | undefined,
-  initialProvenance: WorkspaceNextIntentProvenance = 'launch',
+  initialPath: string,
+  initialProvenance: WorkspaceNextIntentProvenance,
+): WorkspaceNextIntentOwner
+export function createWorkspaceNextIntentOwner(
+  initialPath: string | undefined,
+  initialProvenance?: WorkspaceNextIntentProvenance,
 ): WorkspaceNextIntentOwner {
-  let intent: WorkspaceSelectionIntent | undefined = launchCwd === undefined
+  if (initialPath !== undefined && initialProvenance === undefined) {
+    throw new Error('initial workspace path requires an explicit provenance')
+  }
+  let intent: WorkspaceSelectionIntent | undefined = initialPath === undefined
     ? undefined
-    : { kind: 'host-path', path: launchCwd }
+    : { kind: 'host-path', path: initialPath }
   let revision = 0
   let pathGeneration = 0
   let verificationPath: string | undefined
@@ -120,7 +127,7 @@ export function createWorkspaceNextIntentOwner(
   let removedDuringVerification: Set<string> | undefined
   let status: WorkspaceNextIntentStatus = intent === undefined ? 'unselected' : 'proposed'
   let provenance: WorkspaceNextIntentProvenance | undefined = intent === undefined ? undefined : initialProvenance
-  let displayPath: string | undefined = launchCwd
+  let displayPath: string | undefined = initialPath
   let workspaceId: string | undefined
   let error: string | undefined
   let disposed = false
@@ -184,27 +191,6 @@ export function createWorkspaceNextIntentOwner(
     status = 'unselected'
     provenance = undefined
     displayPath = undefined
-    workspaceId = undefined
-    error = undefined
-    notify()
-  }
-
-  const resetToLaunchCwd = (): void => {
-    // A revoked/consumed AUTO candidate never degrades into a raw launch-cwd
-    // proposal: the Client cwd is not a Host Workspace until it is re-proved.
-    if (launchCwd === undefined || provenance === 'auto') {
-      clearToUnselected()
-      return
-    }
-    pathGeneration += 1
-    verificationPath = undefined
-    verificationProvenance = undefined
-    removedDuringVerification = undefined
-    intent = { kind: 'host-path', path: launchCwd }
-    revision += 1
-    status = 'proposed'
-    provenance = 'launch'
-    displayPath = launchCwd
     workspaceId = undefined
     error = undefined
     notify()
@@ -321,9 +307,9 @@ export function createWorkspaceNextIntentOwner(
       if (verificationPath === undefined) removedDuringVerification = undefined
       notify()
     },
-    resetToLaunchCwd() {
+    clearToUnselected() {
       if (disposed) throw new Error('workspace next-intent owner is disposed')
-      resetToLaunchCwd()
+      clearToUnselected()
     },
     consumeAfterCommittedCreate(token) {
       if (!token.isCurrent() || disposed || token.revision !== revision) return
@@ -331,9 +317,6 @@ export function createWorkspaceNextIntentOwner(
         case 'auto':
           // A one-shot auto adoption never becomes an assumed selection.
           clearToUnselected()
-          return
-        case 'launch':
-          resetToLaunchCwd()
           return
         case 'manual':
           // An explicit user Workspace choice persists across this Client's

@@ -21,14 +21,14 @@ const MAX_HANDOFF_BYTES = 16 * 1024
 /** The non-secret launch facts one OSC 7577 sender may use. */
 export interface ProgramResumeLaunchFacts {
   readonly version: 1
-  /** The real owning process: Direct itself, or the public daemon supervisor. */
+  /** The real owning public daemon supervisor process. */
   readonly ownerPid: number
   /** The official absolute DSH home. */
   readonly home: string
   /** The official Profile name. */
   readonly profile: string
   /** The backend the launch actually used, pinned into the resume command. */
-  readonly backend: 'direct' | 'daemon'
+  readonly backend: 'daemon'
   /** The real Client launch cwd, not a later Host working directory. */
   readonly cwd: string
   /** The absolute Node executable that will run the resume command. */
@@ -104,7 +104,7 @@ export function decodeProgramResumeHandoff(raw: string): ProgramResumeLaunchFact
   if (typeof cwd !== 'string' || cwd === '') return undefined
   if (typeof nodePath !== 'string' || nodePath === '') return undefined
   if (typeof cliPath !== 'string' || cliPath === '') return undefined
-  if (parsed.backend !== 'direct' && parsed.backend !== 'daemon') return undefined
+  if (parsed.backend !== 'daemon') return undefined
   return {
     version: 1,
     ownerPid: parsed.ownerPid,

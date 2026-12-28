@@ -355,10 +355,21 @@ async function main() {
     // TUI Remote adapter only reads the detached projection values.
     assert.equal(projections.get(SEQUENCED_ID)?.title, 'Sequenced projection hint')
     assert.equal(projections.get(SEQUENCED_ID)?.preset, 'sequenced-preset')
-    const search = await reader.search('fixture', undefined, 'include')
-    assert.ok(search !== undefined && search.items.length > 0, 'official Session search must return fixture hits')
-    const emptySearch = await reader.search('definitely-not-in-fixture', undefined, 'include')
-    assert.deepEqual(emptySearch, { items: [], hasMore: false, complete: true })
+    const collectSearch = async (query) => {
+      const items = []
+      let done
+      for await (const frame of reader.searchStream(query, undefined, 'include')) {
+        if (frame.type === 'matches') items.push(...frame.items)
+        else done = frame
+      }
+      return { items, done }
+    }
+    const search = await collectSearch('fixture')
+    assert.ok(search.items.length > 0, 'official Session search must return fixture hits')
+    assert.deepEqual(search.done, { type: 'done', available: true, hasMore: false, complete: true })
+    const emptySearch = await collectSearch('definitely-not-in-fixture')
+    assert.deepEqual(emptySearch.items, [])
+    assert.deepEqual(emptySearch.done, { type: 'done', available: true, hasMore: false, complete: true })
 
     // Opening and paging the binding exercises the official Session object,
     // event window, and loadOlder contract without changing production state.

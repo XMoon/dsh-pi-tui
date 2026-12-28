@@ -209,7 +209,6 @@ import type {
 } from './app/command/session-browser-presentation.ts'
 import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
 import { recordClientCommandErrorNotice } from './app/command/client-command-registry.ts'
-import type { WorkspaceFactsFrame } from './runtime/session-workspace-facts-port.ts'
 import type { SessionMarkdownReadResult } from './runtime/session-markdown-port.ts'
 import type { ScheduleIntent, ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
 import type { TaskPanelItem } from './app/surface/task-presentation.ts'
@@ -2403,7 +2402,6 @@ export interface SessionWorkspaceHandle {
     snapshot: SessionBrowserReadSnapshot,
     options?: string | { readonly initialQuery?: string; readonly inspectorOnly?: boolean },
   ): void
-  updateWorkspaces(frame: WorkspaceFactsFrame): void
   workspaceUnavailable(message: string): void
   /** M5-U-D: ONE accepted official Activity sample for the accepted roster
    *  revision it belongs to, plus the Client-root forwarded-answer eligibility
@@ -24955,9 +24953,9 @@ export class TuiApp {
         resultPreview = summary === undefined ? '' : ` — ${summary}`
       } else if (FOLDED_JSON_RESULT_TOOLS.has(message.name)) {
         // Web parity: the folded row never shows the result JSON. The TUI
-        // keeps its result-preview row but shows a parsed summary (ralph:
-        // its friendly first line; schedule/cordis: derived phrases) — and
-        // NO preview at all when nothing can be derived, never raw JSON.
+        // keeps its result-preview row but shows a parsed summary (schedule/
+        // cordis: derived phrases) — and NO preview at all when nothing can be
+        // derived, never raw JSON.
         // A failed call's summary doubles as its error identity (e.g. a
         // schedule error object's code), so it is NOT suppressed.
         const summary = foldedResultSummaryFor(message.name, message.result)
@@ -31711,10 +31709,6 @@ export class TuiApp {
           ...(normalized.initialQuery === undefined ? {} : { initialQuery: normalized.initialQuery }),
           ...(normalized.inspectorOnly === true ? { inspectorOnly: true } : {}),
         })
-      },
-      updateWorkspaces: (frame) => {
-        if (!owns()) return
-        panel.updateWorkspaces(frame)
       },
       workspaceUnavailable: (message) => {
         if (!owns()) return

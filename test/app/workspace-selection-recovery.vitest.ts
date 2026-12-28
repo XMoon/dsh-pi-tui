@@ -17,7 +17,7 @@ import { LifecycleError, WorkspaceSelectionError } from '../../src/runtime/sessi
 import { cancellationError } from '../../src/runtime/process/tasks.ts'
 
 test('every standard pre-create refusal code is navigable and keeps its official code', () => {
-  for (const code of ['workspace/invalid-path', 'workspace/not-found', 'workspace/name-conflict']) {
+  for (const code of ['workspace/invalid-path', 'workspace/not-found']) {
     assert.deepEqual(
       recoverableWorkspaceSelection(new WorkspaceSelectionError('refused', 'the Host refused the Workspace', code)),
       { kind: 'select-workspace', reason: 'refused', code },
@@ -45,11 +45,13 @@ test('an unavailable or superseded selection never navigates', () => {
 })
 
 test('an unknown refused code is never widened into a recovery', () => {
-  assert.deepEqual(
-    recoverableWorkspaceSelection(new WorkspaceSelectionError('refused', 'the Host refused for another reason', 'workspace/quota')),
-    { kind: 'none' },
-    'a future official code needs its own contract before it can navigate',
-  )
+  for (const code of ['workspace/quota', 'workspace/name-conflict']) {
+    assert.deepEqual(
+      recoverableWorkspaceSelection(new WorkspaceSelectionError('refused', 'the Host refused for another reason', code)),
+      { kind: 'none' },
+      'a future official code needs its own contract before it can navigate',
+    )
+  }
 })
 
 test('a post-create lifecycle failure, a plain error and a cancellation are never navigable', () => {

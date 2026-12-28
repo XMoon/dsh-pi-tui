@@ -43,10 +43,6 @@ function hostPort(cwd: string): HostFilePort {
       }
       return Promise.resolve({ kind: 'unavailable', reason: 'no live session' })
     },
-    resolveReference: async (_scope, _path, options) => {
-      options?.signal?.throwIfAborted()
-      return { kind: 'unavailable', reason: 'not supported' }
-    },
     canonicalizeMentions: async (_scope, text) => text,
   }
 }

@@ -262,12 +262,17 @@ test('the read owner publishes archive facts, borrows the filter and refuses an 
         return [row(CURRENT), row(ARCHIVED), row(OTHER)]
       },
       projectionBatch: async () => new Map(),
-      search: async () => {
+      searchStream: async function* () {
         calls.search += 1
-        if (holdSearch) {
-          return await new Promise(resolve => { releaseSearch = resolve })
-        }
-        return { items: [], hasMore: false, complete: true }
+        const page = holdSearch
+          ? await new Promise<{
+              readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+              readonly hasMore: boolean
+              readonly complete: boolean
+            }>(resolve => { releaseSearch = resolve })
+          : { items: [] as readonly { readonly sessionId: string; readonly snippet: string }[], hasMore: false, complete: true }
+        if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+        yield { type: 'done' as const, available: true, hasMore: page.hasMore, complete: page.complete }
       },
       blank: () => undefined,
       measureContext: () => undefined,
@@ -419,14 +424,21 @@ test('same-text archive replacement keeps only eligible interim hits while proof
     reader: {
       list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 }), row(OTHER, { updatedAt: 1 })],
       projectionBatch: async () => new Map(),
-      search: async (query, signal, archived) => {
+      searchStream: async function* (query, signal, archived) {
         searchCalls.push({ query, archived })
-        if (!searchHolds) return livePage
-        return await new Promise((resolve, reject) => {
-          const requestSignal = signal ?? new AbortController().signal
-          requestSignal.addEventListener('abort', () => reject(new Error('search aborted')), { once: true })
-          held.push({ signal: requestSignal, resolve })
-        })
+        const page = searchHolds
+          ? await new Promise<{
+              readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
+              readonly hasMore: boolean
+              readonly complete: boolean
+            }>((resolve, reject) => {
+              const requestSignal = signal ?? new AbortController().signal
+              requestSignal.addEventListener('abort', () => reject(new Error('search aborted')), { once: true })
+              held.push({ signal: requestSignal, resolve })
+            })
+          : livePage
+        if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+        yield { type: 'done' as const, available: true, hasMore: page.hasMore, complete: page.complete }
       },
       blank: () => undefined,
       measureContext: () => undefined,
@@ -557,9 +569,10 @@ test('official search dispatches before local archive proof and known recovery r
     reader: {
       list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 })],
       projectionBatch: async () => new Map(),
-      search: async (query, _signal, archived) => {
+      searchStream: async function* (query, _signal, archived) {
         searchCalls.push({ query, archived })
-        return { items: [{ sessionId: ARCHIVED, snippet: 'archived hit' }], hasMore: false, complete: true }
+        yield { type: 'matches' as const, items: [{ sessionId: ARCHIVED, snippet: 'archived hit' }] }
+        yield { type: 'done' as const, available: true, hasMore: false, complete: true }
       },
       blank: () => undefined,
       measureContext: () => undefined,
@@ -637,16 +650,23 @@ test('switching unknown archive membership from Only to Hide drops the old Only 
     reader: {
       list: async () => [row(CURRENT, { updatedAt: 3 }), row(ARCHIVED, { updatedAt: 2 })],
       projectionBatch: async () => new Map(),
-      search: async (query, _signal, archived) => {
+      searchStream: async function* (query, _signal, archived) {
         calls.push({ query, archived })
-        if (calls.length === 1) {
-          return {
+        const page: SessionContentSearchPage = calls.length === 1
+          ? {
             items: [{ sessionId: ARCHIVED, snippet: 'archived Only hit' }],
             hasMore: true,
             complete: true,
           }
+          : await secondSearch
+        if (page.items.length > 0) yield { type: 'matches' as const, items: page.items }
+        yield {
+          type: 'done' as const,
+          available: true,
+          hasMore: page.hasMore,
+          complete: page.complete,
+          ...(page.progressState === undefined ? {} : { progressState: page.progressState }),
         }
-        return await secondSearch
       },
       blank: () => undefined,
       measureContext: () => undefined,

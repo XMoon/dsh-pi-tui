@@ -335,7 +335,6 @@ function harness(options: {
     reportFirstSessionCreateFailure: (message) => { events.push(`firstfail:${message}`) },
     notifyResumeFailure: () => {},
     newSessionId: () => 'session-first',
-    initialWorkspaceIntent: () => ({ kind: 'host-path', path: '/workspace' }),
     currentOpening: () => undefined,
     resetOpening: () => {},
   }
@@ -364,6 +363,7 @@ function harness(options: {
     owners: countingOwners.owners,
     retirement,
     lifecycle,
+    workspaceNextIntent: createWorkspaceNextIntentOwner('/workspace', 'manual'),
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: (scope) => scopeAuthority?.isCurrent(scope) ?? currentScope,

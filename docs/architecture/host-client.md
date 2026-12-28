@@ -6,7 +6,7 @@ This document owns the long-lived Host/Client boundary: locality, semantic-port 
 
 | Owner | Authoritative responsibilities |
 | --- | --- |
-| **Host-owned** | Agent, Session, subagents, jobs, tools, LLM/provider/model catalog, skills, agent presets, persistence, session search, approval/question authority, Host workspace/filesystem (`@file`, delivered files), MCP server manager, Plugin Manager packages/profiles, schedules, Agent Team/Workflow state, credentials & DeepSeek Account. |
+| **Host-owned** | Agent, Session, subagents, jobs, tools, LLM/provider/model catalog, skills, agent presets, persistence, session search, approval/question authority, Host workspace/filesystem (`@file`, delivered files), MCP server manager, Plugin Manager packages/profiles, schedules, Agent Team state, credentials & DeepSeek Account. |
 | **Client-owned** | Mounted TUI/TSP surface, composer draft, local display disclosure (Compact/Full/Focus), overlays/focus, keybindings, local terminal sanitization, Client-local `./tui` extension UI slots. |
 
 Load-bearing rules:

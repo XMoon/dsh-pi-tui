@@ -122,7 +122,7 @@ function createLife(): Life {
       return rows
     },
     async projectionBatch() { return new Map() },
-    async search() { return undefined },
+    async *searchStream() { yield { type: 'done', available: true, hasMore: false, complete: true } as const },
     blank() { return undefined },
     measureContext() { return undefined },
     turnOutline() { return undefined },

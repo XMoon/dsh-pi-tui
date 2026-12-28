@@ -242,10 +242,20 @@ test('folder pointer collapses default-expanded active rows and Show more pointe
   const history = Array.from({ length: 30 }, (_, index) => row(`session-panel-history-${index}`, 900 - index, { title: `History ${index}` }))
   const h = harness({ columns: 100, rows: 34 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), row('session-panel-active', 2_000, { title: 'Active row' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), row('session-panel-active', 2_000, { title: 'Active row' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-current', path: '/ws', title: 'Current', sessionIds: [CURRENT] },
     { workspaceId: 'ws-other', path: '/other', title: 'Other', sessionIds: ['session-panel-active', ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
@@ -284,10 +294,18 @@ test('the sessionless Folder New session action uses the shared command callback
     onNewSession: (workspaceId) => { requested.push(workspaceId) },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-current', path: '/ws', title: 'Current', sessionIds: [] },
     { workspaceId: 'ws-other', path: '/other', title: 'Other', sessionIds: [CURRENT, OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   // The next-create destination is the initial cursor and starts expanded;
   // Right enters its first child, the New row.
@@ -506,20 +524,35 @@ test('Workspace-first browse lists every official Workspace without inferring me
   assert.ok(!h.view().includes('▾'), 'without a Host baseline no Folder claim is painted')
   assert.ok(h.view().includes('Other session'), 'without a Host baseline the ordinary roster stays flat and usable')
 
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 1,
+    state: 'ready',
+    facts: [
       { workspaceId: 'ws-a', path: '/ws/project', title: 'project', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/other', title: 'other', sessionIds: [OTHER] },
     ],
-  })
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   const grouped = h.view()
   assert.ok(grouped.includes('project') && grouped.includes('other'), `both official folders are visible:\n${grouped}`)
   assert.ok(!grouped.includes('Workspace:'), 'the official tree is never announced as a scope selector')
   assert.ok(!grouped.includes('Current workspace unavailable'), 'membership is not a browse scope fallback')
 
-  h.handle.updateWorkspaces({ type: 'remove', workspaceId: 'ws-a' })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 2,
+    state: 'ready',
+    facts: [
+      { workspaceId: 'ws-b', path: '/ws/other', title: 'other', sessionIds: [OTHER] },
+    ],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   const after = h.view()
   assert.ok(after.includes('other'), `the remaining official Workspace stays browsable:\n${after}`)
@@ -535,7 +568,15 @@ test('every Browser entry lists the ONE global Workspace tree', async () => {
   for (const initialBrowseScope of ['current', 'all'] as const) {
     const h = harness({ initialBrowseScope, onAddDirectory: () => {} })
     h.handle.setSnapshot(snapshot())
-    h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }] })
+    h.handle.setSnapshot(snapshot({ workspace: {
+        revision: 1,
+        state: 'ready',
+        facts: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }],
+        archivedSessionIds: new Set<string>(),
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      } }))
     await h.paint()
     const view = h.view()
     assert.ok(view.includes('Add directory'), `the ${initialBrowseScope} entry exposes the root Add row:\n${view}`)
@@ -549,7 +590,15 @@ test('every Browser entry lists the ONE global Workspace tree', async () => {
 test('a missing current-session membership remains in the proved Unassigned folder', async () => {
   const h = harness({ initialBrowseScope: 'current' })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-b', path: '/other', title: 'other', sessionIds: [OTHER] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-b', path: '/other', title: 'other', sessionIds: [OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   assert.ok(!h.view().includes('Workspace:'))
   assert.ok(h.view().includes('Unassigned'), `the current Session is not guessed into a Workspace:\n${h.view()}`)
@@ -558,13 +607,18 @@ test('a missing current-session membership remains in the proved Unassigned fold
 test('an ambiguous current-session membership stays out of official folders', async () => {
   const h = harness({ initialBrowseScope: 'current' })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/other', title: 'b', sessionIds: [CURRENT] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const view = h.view()
   assert.ok(view.includes('Membership ambiguous'), `no first-match membership is guessed:\n${view}`)
@@ -575,19 +629,29 @@ test('a later official replace proves the current Workspace folder without stale
   const h = harness({ initialBrowseScope: 'current' })
   h.handle.setSnapshot(snapshot())
   await h.paint()
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [{ workspaceId: 'ws-b', path: '/other', title: 'other', sessionIds: [OTHER] }],
-  })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 1,
+    state: 'ready',
+    facts: [{ workspaceId: 'ws-b', path: '/other', title: 'other', sessionIds: [OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(h.view().includes('Current workspace unavailable — showing all workspaces'))
-  h.handle.updateWorkspaces({
-    type: 'replace', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 2,
+    state: 'ready',
+    facts: [
       { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/other', title: 'b', sessionIds: [OTHER] },
     ],
-  })
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(!h.view().includes('Current workspace unavailable'), 'the old fallback line is cleared')
 })
@@ -595,13 +659,37 @@ test('a later official replace proves the current Workspace folder without stale
 test('Workspace remove/upsert updates official folder rows without cwd inference', async () => {
   const h = harness({ initialBrowseScope: 'current' })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 1,
+    state: 'ready',
+    facts: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(h.view().includes('a · 1'))
-  h.handle.updateWorkspaces({ type: 'remove', workspaceId: 'ws-a' })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 2,
+    state: 'ready',
+    facts: [],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(!h.view().includes('a · 1'))
-  h.handle.updateWorkspaces({ type: 'upsert', workspace: { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] } })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 3,
+    state: 'ready',
+    facts: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(h.view().includes('a · 1'))
   assert.ok(!h.view().includes('Workspace:'), 'the restored membership stays in the global tree')
@@ -609,22 +697,53 @@ test('Workspace remove/upsert updates official folder rows without cwd inference
 
 test('replace and upsert refold the official Workspace folders', async () => {
   const h = harness()
+  const rows = [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' }), row(THIRD, 1_000, { title: 'Third session' })]
   h.handle.setSnapshot(snapshot({
-    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' }), row(THIRD, 1_000, { title: 'Third session' })],
+    rows,
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] },
+        { workspaceId: 'ws-b', path: '/other', title: 'b', sessionIds: [OTHER] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
   }))
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
-      { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT] },
-      { workspaceId: 'ws-b', path: '/other', title: 'b', sessionIds: [OTHER] },
-    ],
-  })
   await h.paint()
   assert.ok(h.view().includes('a · 1') && h.view().includes('b · 1'))
-  h.handle.updateWorkspaces({ type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT, OTHER] }] })
+  h.handle.setSnapshot(snapshot({
+    rows,
+    workspace: {
+      revision: 2,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.ok(h.view().includes('Other session'), 'a replace membership change updates the official member row')
-  h.handle.updateWorkspaces({ type: 'upsert', workspace: { workspaceId: 'ws-c', path: '/third', title: 'c', sessionIds: [THIRD] } })
+  h.handle.setSnapshot(snapshot({
+    rows,
+    workspace: {
+      revision: 3,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-a', path: '/ws', title: 'a', sessionIds: [CURRENT, OTHER] },
+        { workspaceId: 'ws-c', path: '/third', title: 'c', sessionIds: [THIRD] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.ok(h.view().includes('c · 1'), 'an official upsert creates its own Folder row')
 })
@@ -647,9 +766,19 @@ test('a short frame scrolls the Workspace tree so the selected Session stays pai
   const history = Array.from({ length: 8 }, (_, index) => row(`session-tree-scroll-${index}`, 8_000 - index, { title: `History ${index}` }))
   const h = harness({ columns: 80, rows: 10 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 9_000, { title: 'Current session' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 9_000, { title: 'Current session' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Project', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   // Walk past the first painted page. The tree must scroll with the cursor:
   // a selected row that is not painted can never be opened.
@@ -1096,9 +1225,22 @@ test('R1: a long current title never drops its complete Plan review status at 44
     row(CURRENT, 3_000, { title: sharedTitle }),
     row(OTHER, 2_000, { title: sharedTitle }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: sharedTitle }),
+    row(OTHER, 2_000, { title: sharedTitle }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-plan', path: '/ws/plan', title: 'Plan', sessionIds: [CURRENT, OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [fact(CURRENT, {
@@ -1326,7 +1468,17 @@ test('a released handle is inert and cannot repaint or close a newer workspace',
   await h.paint()
   assert.equal(h.handle.isDisposed(), true)
   h.handle.setSnapshot(snapshot({ rows: [row(THIRD, 1_000, { title: 'Must not paint' })] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [] })
+  h.handle.setSnapshot(snapshot({ rows: [row(THIRD, 1_000, { title: 'Must not paint' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.workspaceUnavailable('must not paint')
   await h.paint()
   assert.ok(!h.view().includes('Must not paint'), 'a stale handle never repaints')
@@ -1488,10 +1640,18 @@ async function clickBarAction(h: Harness, verb: string): Promise<void> {
 test('the per-open folder expansion and selection survive one global-search round trip', async () => {
   const h = harness({ columns: 100, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT] },
     { workspaceId: 'ws-b', path: '/other', title: 'Beta', sessionIds: [OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   assert.ok(!h.view().includes('Other session'), 'the inactive non-current Workspace starts collapsed')
   // The current Session is the initial cursor; the official Folder children
@@ -1533,7 +1693,23 @@ test('a folder keeps Needs, Working and Recent priority in its Session rows', as
       row('session-unverified', 500, { title: 'Unproved row' }),
     ],
   }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-project', path: '/project', title: 'Project', sessionIds: ['session-needs', 'session-working', 'session-unverified', ...history.map(item => item.id)] }] })
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row('session-needs', 4_000, { title: 'Needs row' }),
+      row('session-working', 3_000, { title: 'Working row' }),
+      ...history,
+      row('session-unverified', 500, { title: 'Unproved row' }),
+    ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-project', path: '/project', title: 'Project', sessionIds: ['session-needs', 'session-working', 'session-unverified', ...history.map(item => item.id)] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -1907,14 +2083,22 @@ test('all official Workspace folders, including empty and Unassigned, stay in on
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 4_000, { title: 'Current session' }), row(OTHER, 3_000, { title: 'Other session' }), row(THIRD, 2_000, { title: 'Cold session' })],
   }))
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 4_000, { title: 'Current session' }), row(OTHER, 3_000, { title: 'Other session' }), row(THIRD, 2_000, { title: 'Cold session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
       { workspaceId: 'ws-empty', path: '/ws/empty', title: 'Empty', sessionIds: [] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const view = h.view()
   for (const label of ['Add directory', 'Alpha', 'Beta', 'Empty', 'Unassigned']) {
@@ -1927,13 +2111,18 @@ test('all official Workspace folders, including empty and Unassigned, stay in on
 test('duplicate Workspace titles are disambiguated by the official id, never guessed from a path', async () => {
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-duplicate-one', path: '/ws/one', title: 'Same title', sessionIds: [CURRENT] },
       { workspaceId: 'ws-duplicate-two', path: '/ws/two', title: 'Same title', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const view = h.view()
   const folders = view.split('\n').filter(line => /[▾▸] Same title/.test(line))
@@ -2027,10 +2216,18 @@ test('the Workspace header exposes only Search while attention stays on its Sess
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
   }))
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
-  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -2204,9 +2401,10 @@ test('a Reader opened from search results also exits when its target leaves the 
 test('the workspace header has no w hit target and Search retains its real hit target', async () => {
   const h = harness({ columns: 60, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [{
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{
       workspaceId: 'ws-long',
       path: '/ws/long',
       // 60 columns: a long Workspace label competes with the trailing Search
@@ -2215,7 +2413,11 @@ test('the workspace header has no w hit target and Search retains its real hit t
       title: 'Long workspace name pushing hint off row',
       sessionIds: [CURRENT],
     }],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const header = panelFrame(h)[0]!
   assert.ok(header.includes('Sessions · 2'), `the ONE header states the official count:\n${header}`)
@@ -2257,13 +2459,18 @@ test('compact Working rows omit unknown pending spam', async () => {
 test('the Reader opens the exact selected Session official Markdown', async () => {
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   // Beta has no confirmed activity, so its Folder starts collapsed: Tab jumps
   // to it from the current Session's own Folder, Right expands it, then two
@@ -2289,15 +2496,20 @@ test('the Reader opens the exact selected Session official Markdown', async () =
 test('Host titles that sanitize identically use distinct Host path-tail Folder labels', async () => {
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       // The raw titles differ, but the visible one-physical-row text is the
       // same: a duplicated VISIBLE label needs the official id.
       { workspaceId: 'ws-collision-one', path: '/ws/1', title: 'Alpha\u001b[31m', sessionIds: [CURRENT] },
       { workspaceId: 'ws-collision-two', path: '/ws/2', title: 'Alpha', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const options = h.view().split('\n').filter(line => /[▾▸] Alpha/.test(line))
   assert.equal(options.length, 2, `both colliding Workspaces are listed:\n${h.view()}`)
@@ -2308,13 +2520,18 @@ test('Host titles that sanitize identically use distinct Host path-tail Folder l
 test('same-title Workspaces use unique Host path tails in Folder rows and Preview', async () => {
   const h = harness({ columns: 160, rows: 30 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'workspace-abcdef-1', path: '/ws/1', title: 'Shared', sessionIds: [CURRENT] },
       { workspaceId: 'workspace-abcdef-2', path: '/ws/2', title: 'Shared', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const options = h.view().split('\n').filter(line => /[▾▸] Shared/.test(line))
   assert.equal(options.length, 2, `both same-title Workspaces are listed:\n${h.view()}`)
@@ -2337,14 +2554,22 @@ test('Tab/Shift+Tab hop between Folder TITLES and never enter a hidden action ri
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 10_000, { title: 'Current session' }), ...history],
   }))
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 10_000, { title: 'Current session' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [] },
       { workspaceId: 'ws-c', path: '/ws/c', title: 'Gamma', sessionIds: [] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   // Home lands on the root Add row; three Down presses reach an ordinary Session
   // row inside the Folder, which is the starting point for Tab.
@@ -2386,7 +2611,15 @@ test('Tab/Shift+Tab hop between Folder TITLES and never enter a hidden action ri
 test('one Folder keeps Tab on itself and no Folder is a no-op', async () => {
   const h = harness({ columns: 100, rows: 24 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-only', path: '/ws', title: 'Only', sessionIds: [CURRENT, OTHER] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-only', path: '/ws', title: 'Only', sessionIds: [CURRENT, OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\t')
   await h.paint()
@@ -2419,13 +2652,21 @@ test('root Add, official first-child New, synthetic exclusion and explicit mouse
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
   }))
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
-      { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
-      { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
-    ],
-  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
+        { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const view = h.view()
   assert.ok(view.includes('Add directory'), `the root Add row paints:\n${view}`)
@@ -2460,13 +2701,21 @@ test('root Add, official first-child New, synthetic exclusion and explicit mouse
   h.vt.sendInput('\r')
   await h.paint()
   assert.ok(!h.view().includes('+ New session'), `a collapsed Folder hides New:\n${h.view()}`)
-  h.handle.updateWorkspaces({
-    type: 'replace', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
-      { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
-      { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
-    ],
-  })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 2,
+      state: 'ready',
+      facts: [
+        { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
+        { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
+      ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
 })
 
@@ -2476,10 +2725,20 @@ test('Show more reveals one painted page and selects the first new history row',
   // keeps its Show-more row inside the real list budget.
   const h = harness({ columns: 100, rows: 14 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
     { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: history.map(item => item.id) },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   // Beta is not current: Tab jumps to it, Right expands it with five ordinary
   // history rows, then seven Down presses reach the Show-more watermark.
@@ -2516,7 +2775,17 @@ test('the Sessionless chooser chooses an existing Folder without creating a Sess
     onUseDirectory: (workspaceId, canonicalPath) => { used.push([workspaceId, canonicalPath]) },
   })
   h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }] })
+  h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.ok(h.view().includes('Choose workspace'), 'the chooser has its own title')
   assert.ok(!h.view().includes('+ New session'), 'the chooser never paints a create action')
@@ -2539,7 +2808,17 @@ test('chooser Right/Left and disclosure only browse; the label click is the choo
       onUseDirectory: (workspaceId, canonicalPath) => { used.push([workspaceId, canonicalPath]) },
     })
     h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-    h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }] })
+    h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+      workspace: {
+        revision: 1,
+        state: 'ready',
+        facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }],
+        archivedSessionIds: new Set<string>(),
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      },
+    }))
     return h
   }
   const h = make()
@@ -2573,7 +2852,17 @@ test('chooser Right/Left and disclosure only browse; the label click is the choo
     onUseDirectory: (workspaceId, canonicalPath) => { plainUsed.push([workspaceId, canonicalPath]) },
   })
   browse.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-  browse.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }] })
+  browse.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await browse.paint()
   browse.vt.sendInput('\r')
   await browse.paint()
@@ -2584,13 +2873,18 @@ test('chooser Right/Left and disclosure only browse; the label click is the choo
 test('the typed selection drives Preview, Enter and Space; Folder selection never keeps a stale Session Reader', async () => {
   const h = harness({ columns: 120, rows: 30, onNewSession: () => {} })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   // Click Beta's Folder label: selection and preview are the Folder.
   const betaLine = folderLineIndexOf(panelFrame(h), 'Beta')
@@ -2624,19 +2918,32 @@ test('a New-row press is dropped when the official Folder disappears before the 
   const requested: string[] = []
   const h = harness({ columns: 110, rows: 30, onNewSession: (workspaceId) => { requested.push(workspaceId) } })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 1,
+    state: 'ready',
+    facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   const newLine = lineIndexOf(panelFrame(h), '+ New session')
   h.vt.sendInput(`\x1b[<0;6;${newLine + 1}M`)
   await h.paint()
   // The official folder leaves between press and release.
-  h.handle.updateWorkspaces({ type: 'replace', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 2,
+    state: 'ready',
+    facts: [{ workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   h.vt.sendInput(`\x1b[<0;6;${newLine + 1}m`)
   await h.paint()
@@ -2646,13 +2953,18 @@ test('a New-row press is dropped when the official Folder disappears before the 
 test('one-line header, truthful Current/Next, and a Footer of the live typed verbs', async () => {
   const h = harness({ columns: 120, rows: 30, onAddDirectory: () => {}, onNewSession: () => {} })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   const view = h.view()
   assert.ok(view.includes('Sessions · 2'))
@@ -2701,7 +3013,17 @@ test('one-line header, truthful Current/Next, and a Footer of the live typed ver
   // A sessionless verified next-create destination is Next, never Current.
   const next = harness({ columns: 100, rows: 24, currentSessionId: null, currentWorkspaceId: 'ws-next', onAddDirectory: () => {} })
   next.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-  next.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-next', path: '/ws/next', title: 'Next ws', sessionIds: [OTHER] }] })
+  next.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-next', path: '/ws/next', title: 'Next ws', sessionIds: [OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await next.paint()
   assert.ok(/^[ >]*[▾▸] Next ws · 1 · Next/m.test(next.view()), 'the verified next destination paints Next')
   assert.ok(!next.view().includes('· Current'), 'a next-create destination is never Current')
@@ -2710,13 +3032,18 @@ test('one-line header, truthful Current/Next, and a Footer of the live typed ver
 test('search saves and restores the typed tree target and expansion from any row kind', async () => {
   const h = harness({ columns: 100, rows: 30, onNewSession: () => {} })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\t') // Beta Folder
   await h.paint()
@@ -2741,13 +3068,18 @@ test('search saves and restores the typed tree target and expansion from any row
 test('Reader is pinned to a Session row and refuses Folder targets', async () => {
   const h = harness({ columns: 120, rows: 30, onNewSession: () => {} })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   // Folders never open a Reader.
   h.vt.sendInput('\t')
@@ -2782,7 +3114,15 @@ test('the inline Add editor stays single-flight, keeps failures, and returns to 
     onNewSession: (workspaceId) => { requested.push(workspaceId) },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -2828,7 +3168,18 @@ test('CJK titles and long Host ids keep every action reachable at the frozen siz
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: '当前会话' }), row(longId, 2_000, { title: cjkTitle })],
   }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-cjk', path: '/工作区/目录', title: '工作区', sessionIds: [CURRENT, longId] }] })
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: '当前会话' }), row(longId, 2_000, { title: cjkTitle })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-cjk', path: '/工作区/目录', title: '工作区', sessionIds: [CURRENT, longId] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   for (const [columns, rows] of [[200, 50], [120, 40], [100, 40], [80, 24], [80, 10], [80, 3], [72, 24], [44, 20]] as const) {
     h.vt.resize(columns, rows)
@@ -2906,13 +3257,18 @@ test('Folder New is locked by ONE per-operation settlement, never by a notice', 
     },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -3000,7 +3356,15 @@ test('a completed Folder New unlocks a fresh pending object for the next operati
     },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -3021,25 +3385,53 @@ test('a completed Folder New unlocks a fresh pending object for the next operati
 test('official reorder keeps the typed Folder and removal re-anchors on its neighbor', async () => {
   const h = harness({ columns: 120, rows: 30 })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 1,
+    state: 'ready',
+    facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
       { workspaceId: 'ws-c', path: '/ws/c', title: 'Gamma', sessionIds: [] },
     ],
-  })
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   h.vt.sendInput('\t') // from the current Session's Alpha -> Beta
   await h.paint()
   assert.ok(/^> .*Beta/m.test(h.view()))
   // An official order frame never steals a typed selection.
-  h.handle.updateWorkspaces({ type: 'order', workspaceIds: ['ws-c', 'ws-b', 'ws-a'] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 2,
+    state: 'ready',
+    facts: [
+      { workspaceId: 'ws-c', path: '/ws/c', title: 'Gamma', sessionIds: [] },
+      { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
+    ],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(/^> .*Beta/m.test(h.view()), `the same Folder row id survives the reorder:\n${h.view()}`)
   // The selected Folder is removed: re-anchor on the nearest surviving Folder,
   // never on Current and never on no selection.
-  h.handle.updateWorkspaces({ type: 'remove', workspaceId: 'ws-b' })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    revision: 3,
+    state: 'ready',
+    facts: [
+      { workspaceId: 'ws-c', path: '/ws/c', title: 'Gamma', sessionIds: [] },
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
+    ],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  } }))
   await h.paint()
   assert.ok(/^> .*Gamma/m.test(h.view()), `the removed Folder re-anchors on its neighbor:\n${h.view()}`)
   assert.ok(h.view().includes('Sessions: 0'), `the Preview follows the re-anchored Folder target:\n${h.view()}`)
@@ -3052,7 +3444,15 @@ test('a synchronous owner close from New/Choose leaves no stale panel write', as
     onNewSession: () => { h.handle.close() },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -3079,7 +3479,17 @@ test('a synchronous owner close from New/Choose leaves no stale panel write', as
     onUseDirectory: () => { chooser.handle.close() },
   })
   chooser.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-  chooser.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }] })
+  chooser.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [OTHER] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await chooser.paint()
   chooser.vt.sendInput('\r')
   await chooser.paint()
@@ -3403,7 +3813,15 @@ test('a late settlement from a disposed open is inert for the next open', async 
     onNewSession: (_workspaceId, settle) => { settleFirst = settle },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -3583,7 +4001,15 @@ test('missing optional capabilities paint no fake Add or New action', async () =
   }, expectAdd: boolean, expectNew: boolean): Promise<void> => {
     const h = harness({ columns: 120, rows: 30, ...options })
     h.handle.setSnapshot(snapshot())
-    h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+    h.handle.setSnapshot(snapshot({ workspace: {
+        revision: 1,
+        state: 'ready',
+        facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+        archivedSessionIds: new Set<string>(),
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      } }))
     await h.paint()
     assert.equal(h.view().includes('Add directory'), expectAdd,
       expectAdd ? 'a real Add callback paints the root Add row' : 'no Add callback paints no fake Add row')
@@ -3641,7 +4067,15 @@ test('Preview and Reader keep one truthful pending admission', async () => {
     onNewSession: (_workspaceId, settle) => { settles.push(settle!) },
   })
   create.handle.setSnapshot(snapshot())
-  create.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }] })
+  create.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [{ workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] }],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await create.paint()
   create.vt.sendInput('\x1b[H')
   await create.paint()
@@ -3670,13 +4104,18 @@ test('the pending path verification blocks mouse tree actions and inert editor v
     onAddDirectory: (path, settle) => { submitted.push(path); outcomes.push(settle) },
   })
   h.handle.setSnapshot(snapshot())
-  h.handle.updateWorkspaces({
-    type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [],
-    items: [
+  h.handle.setSnapshot(snapshot({ workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
       { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
       { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: [OTHER] },
     ],
-  })
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    } }))
   await h.paint()
   h.vt.sendInput('\x1b[H')
   await h.paint()
@@ -4630,10 +5069,20 @@ test('G01: a Session child row indents two cells inside its Folder and keeps eve
   history[3] = row('session-g01-history-3', 897, { title: '中文会话 标题' })
   const h = harness({ columns: 100, rows: 24, onNewSession: () => {} })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current title' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current title' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-current', path: '/ws', title: 'dsh-pi-tui', sessionIds: [CURRENT, ...history.map(item => item.id)] },
     { workspaceId: 'ws-other', path: '/other', title: 'Unassigned Other', sessionIds: [] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const frame = panelFrame(h)
   const view = frame.join('\n')
@@ -4673,9 +5122,26 @@ test('G02: the flat search result keeps its own columns while Browse indents its
       { row: row(OTHER, 2_000, { title: 'Other title' }), source: 'Metadata' },
     ],
   }), 'needle')
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current title' }), row(OTHER, 2_000, { title: 'Other title' })],
+    query: 'needle',
+    searchState: 'ready', searchComplete: true,
+    searchResults: [
+      { row: row(CURRENT, 3_000, { title: 'Current title' }), source: 'Content', snippet: 'needle a' },
+      { row: row(OTHER, 2_000, { title: 'Other title' }), source: 'Metadata' },
+    ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }), 'needle')
   await h.paint()
   let frame = panelFrame(h)
   const currentResult = frame.findIndex(line => line.startsWith('> Current t') && line.includes('[current]'))
@@ -4701,10 +5167,24 @@ test('M01: a Browse Folder title click toggles it once and never writes the offi
     row(OTHER, 2_000, { title: 'Other title' }),
     row(THIRD, 1_000, { title: 'Third title' }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current title' }),
+    row(OTHER, 2_000, { title: 'Other title' }),
+    row(THIRD, 1_000, { title: 'Third title' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [THIRD] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.ok(h.view().includes('Other title'), 'the current Folder starts expanded')
   await clickCell(h, 6, folderLineIndexOf(panelFrame(h), 'Alpha'))
@@ -4733,10 +5213,24 @@ test('M02: the disclosure and the blank title area are the same one-shot Folder 
     row(OTHER, 2_000, { title: 'Other title' }),
     row(THIRD, 1_000, { title: 'Third title' }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current title' }),
+    row(OTHER, 2_000, { title: 'Other title' }),
+    row(THIRD, 1_000, { title: 'Third title' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [THIRD] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   await clickCell(h, 2, folderLineIndexOf(panelFrame(h), 'Alpha'))
   assert.ok(!h.view().includes('Other title'), 'the disclosure collapses the Folder')
@@ -4765,9 +5259,19 @@ test('M03: the Sessionless chooser keeps title=choose and disclosure=browse', as
     onUseDirectory: (workspaceId, canonicalPath) => { used.push([workspaceId, canonicalPath]) },
   })
   h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other title' })] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other title' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [fact(OTHER, { running: true, attention: 'none', attentionSourceState: 'known' })],
@@ -4792,10 +5296,23 @@ test('M04: a Folder gesture is dropped when the frame changes between press and 
     row(CURRENT, 3_000, { title: 'Current title' }),
     row(OTHER, 2_000, { title: 'Other title' }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current title' }),
+    row(OTHER, 2_000, { title: 'Other title' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const line = folderLineIndexOf(panelFrame(h), 'Beta')
   h.vt.sendInput(`\x1b[<0;7;${line + 1}M`)
@@ -4826,9 +5343,19 @@ test('H01: the real list height fills ordinary history until the roster or viewp
   for (const rows of [24, 40, 60] as const) {
     const h = harness({ columns: 100, rows })
     h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H01 current' }), ...history] }))
-    h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H01 current' }), ...history],
+      workspace: {
+        revision: 1,
+        state: 'ready',
+        facts: [
       { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-    ] })
+    ],
+        archivedSessionIds: new Set<string>(),
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      },
+    }))
     await h.paint()
     const frame = panelFrame(h)
     const view = frame.join('\n')
@@ -4855,9 +5382,19 @@ test('H02: resizing never rewinds a watermark and never moves the typed selectio
   const history = Array.from({ length: 30 }, (_, index) => row(`session-h02-${index}`, 900 - index, { title: `H02 ${index}` }))
   const h = harness({ columns: 100, rows: 24 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H02 current' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H02 current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   for (let step = 0; step < 10; step += 1) {
     h.vt.sendInput('\x1b[B')
@@ -4892,9 +5429,19 @@ test('H02B: a growth that exhausts the selected Show more row keeps a painted cu
   const history = Array.from({ length: 14 }, (_, index) => row(`session-h02b-${index}`, 900 - index, { title: `H02B ${index}` }))
   const h = harness({ columns: 100, rows: 16 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H02B current' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H02B current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   h.vt.sendInput('\x1b[F')
   await h.paint()
@@ -4923,10 +5470,17 @@ test('H02B: a growth that exhausts the selected Show more row keeps a painted cu
   const settledHistory = Array.from({ length: 14 }, (_, index) => row(`session-h02c-${index}`, 900 - index, { title: `H02C ${index}` }))
   const settledRows = [row(CURRENT, 3_000, { title: 'H02C current' }), ...settledHistory]
   const status = harness({ columns: 100, rows: 20 })
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-s', path: '/ws/s', title: 'Status', sessionIds: [CURRENT, ...settledHistory.map(item => item.id)] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   status.handle.setSnapshot(snapshot({ rows: settledRows, refreshError: 'host roster refresh failed' }))
-  status.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-s', path: '/ws/s', title: 'Status', sessionIds: [CURRENT, ...settledHistory.map(item => item.id)] },
-  ] })
+  status.handle.setSnapshot(snapshot({ rows: settledRows, refreshError: 'host roster refresh failed', workspace }))
   await status.paint()
   status.vt.sendInput('\x1b[F')
   await status.paint()
@@ -4935,14 +5489,14 @@ test('H02B: a growth that exhausts the selected Show more row keeps a painted cu
     `the real Host status line is painted:\n${status.view()}`)
   // The real status line disappears with the next settled snapshot: one body
   // row returns and automatic growth exhausts the remaining one row of history.
-  status.handle.setSnapshot(snapshot({ rows: settledRows }))
+  status.handle.setSnapshot(snapshot({ rows: settledRows, workspace }))
   await status.paint()
   const settled = status.view()
   assert.ok(!settled.includes('Show more sessions'), `the freed row lets growth exhaust the remaining history:\n${settled}`)
   assert.ok(/^> .*Status/m.test(settled), `the cursor re-anchored on the parent Folder:\n${settled}`)
   assert.ok(panelFrame(status).at(-1)!.includes('Collapse [Enter]'), 'the Footer advertises the painted row')
   // Re-adding the real status line never resurrects a transient Activity row.
-  status.handle.setSnapshot(snapshot({ rows: settledRows, refreshError: 'host roster refresh failed' }))
+  status.handle.setSnapshot(snapshot({ rows: settledRows, refreshError: 'host roster refresh failed', workspace }))
   await status.paint()
   assert.ok(status.view().includes('session list refresh failed: host roster refresh failed'))
   assert.ok(!status.view().includes('Reading session activity…'), 'no status transition paints the retired transient row')
@@ -4961,11 +5515,28 @@ test('H03: spare rows fill the priority Workspace first and then the other expan
     ...b,
     ...c,
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 10_000, { title: 'Current session' }),
+    row('session-h03-needs', 9_500, { title: 'B need' }),
+    row('session-h03-working', 9_400, { title: 'B working' }),
+    ...a,
+    ...b,
+    ...c,
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: ['session-h03-needs', 'session-h03-working', ...b.map(item => item.id)] },
     { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, ...a.map(item => item.id)] },
     { workspaceId: 'ws-c', path: '/ws/c', title: 'Gamma', sessionIds: c.map(item => item.id) },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5011,10 +5582,20 @@ test('H04: Show more reveals one painted page from the current watermark and kee
   const other = Array.from({ length: 10 }, (_, index) => row(`session-h04-other-${index}`, 800 - index, { title: `Other ${index}` }))
   const h = harness({ columns: 100, rows: 40 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H04 current' }), ...history, ...other] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H04 current' }), ...history, ...other],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
     { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: other.map(item => item.id) },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   // The inline Inspector repeats the selected title in the right column; the
   // watermark fact is the LEFT tree only (100 columns => 55-cell left pane).
@@ -5055,9 +5636,19 @@ test('H04B: two consecutive Show more pages each select their own first new row 
   const history = Array.from({ length: 60 }, (_, index) => row(`session-h04b-${index}`, 900 - index, { title: `H04B ${index}` }))
   const h = harness({ columns: 100, rows: 24 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H04B current' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H04B current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const selectedIndex = (): number => {
     const match = /^> .*H04B (\d+)/m.exec(h.view())
@@ -5109,9 +5700,24 @@ test('Needs attention and Working stay complete right-aligned status groups acro
     row('session-status-working', 2_000, { title: 'Working title' }),
     row('session-status-pending', 1_500, { title: 'Pending title' }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current session' }),
+    row('session-status-needs', 2_500, { title: longCjkTitle }),
+    row('session-status-working', 2_000, { title: 'Working title' }),
+    row('session-status-pending', 1_500, { title: 'Pending title' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-status', path: '/ws/status', title: 'Status', sessionIds: [CURRENT, 'session-status-needs', 'session-status-working', 'session-status-pending'] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5159,9 +5765,22 @@ test('a 50/52-column CJK row drops the optional Working segment before the title
       row(CURRENT, 3_000, { title: 'Current session' }),
       row('session-status-needs', 2_500, { title: longCjkTitle }),
     ] }))
-    h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+    h.handle.setSnapshot(snapshot({ rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row('session-status-needs', 2_500, { title: longCjkTitle }),
+    ],
+      workspace: {
+        revision: 1,
+        state: 'ready',
+        facts: [
       { workspaceId: 'ws-status', path: '/ws/status', title: 'Status', sessionIds: [CURRENT, 'session-status-needs'] },
-    ] })
+    ],
+        archivedSessionIds: new Set<string>(),
+        pinnedSessionIds: [],
+        baselineProven: true,
+        answerEligibility: undefined,
+      },
+    }))
     h.handle.setActivityFacts({
       listRevision: 1,
       facts: [
@@ -5206,11 +5825,20 @@ test('a collapsed Folder keeps complete Needs/Working counts that follow same-fr
     row('session-folder-working', 2_000, { title: 'Working title' }),
     row('session-folder-history', 1_000, { title: 'History title' }),
   ]
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [
+      { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
+      { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: ['session-folder-needs', 'session-folder-working', 'session-folder-history'] },
+    ],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   h.handle.setSnapshot(snapshot({ rows }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-a', path: '/ws/a', title: 'Alpha', sessionIds: [CURRENT] },
-    { workspaceId: 'ws-b', path: '/ws/b', title: 'Beta', sessionIds: ['session-folder-needs', 'session-folder-working', 'session-folder-history'] },
-  ] })
+  h.handle.setSnapshot(snapshot({ rows, workspace }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5232,7 +5860,7 @@ test('a collapsed Folder keeps complete Needs/Working counts that follow same-fr
   assert.ok(h.view().includes('Needs title'), `a click on the count area runs the one Folder toggle:\n${h.view()}`)
   await clickCell(h, 2, folderLineIndexOf(panelFrame(h), 'Beta'))
   // The same official facts reclassify this roster revision: Needs is revoked.
-  h.handle.setSnapshot(snapshot({ rows, listRevision: 2 }))
+  h.handle.setSnapshot(snapshot({ rows, listRevision: 2, workspace }))
   h.handle.setActivityFacts({
     listRevision: 2,
     facts: [
@@ -5257,10 +5885,23 @@ test('a 44-column Folder drops zero counts before the Workspace identity', async
     row(CURRENT, 3_000, { title: 'Current session' }),
     row('session-folder-needs2', 2_500, { title: 'Needs child' }),
   ] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current session' }),
+    row('session-folder-needs2', 2_500, { title: 'Needs child' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'team-accounts-service', sessionIds: [CURRENT] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'incident-response-service', sessionIds: ['session-folder-needs2'] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   h.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5294,10 +5935,19 @@ test('roster and Activity refreshes add no transient layout row and keep the pai
   const history = Array.from({ length: 24 }, (_, index) => row(`session-activity-${index}`, 900 - index, { title: `Activity ${index}` }))
   const rows = [row(CURRENT, 3_000, { title: 'Current session' }), ...history]
   const h = harness({ columns: 100, rows: 40 })
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [
+      { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
+    ],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   h.handle.setSnapshot(snapshot({ rows }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  h.handle.setSnapshot(snapshot({ rows, workspace }))
   const knownFacts = [
     fact(CURRENT, { running: false, attention: 'none', attentionSourceState: 'known' }),
     ...history.map(item => fact(item.id, { running: false, attention: 'none', attentionSourceState: 'known' })),
@@ -5307,7 +5957,7 @@ test('roster and Activity refreshes add no transient layout row and keep the pai
   const firstY = lineIndexOf(panelFrame(h), 'Activity 0')
   // Revision 2 is accepted before its Activity sample: the known facts may be
   // Unknown for one frame, but that is not a new layout row.
-  h.handle.setSnapshot(snapshot({ rows, listRevision: 2 }))
+  h.handle.setSnapshot(snapshot({ rows, listRevision: 2, workspace }))
   await h.paint()
   const sampled = h.view()
   assert.ok(!sampled.includes('Reading session activity…'), `the sampling interval paints no transient row:\n${sampled}`)
@@ -5318,14 +5968,14 @@ test('roster and Activity refreshes add no transient layout row and keep the pai
   assert.ok(!h.view().includes('Reading session activity…'), 'the settled sample removes no row because none was added')
   assert.equal(lineIndexOf(panelFrame(h), 'Activity 0'), firstY, 'the settled sample keeps the same physical list origin')
   // A real failure is a real status line, not the retired transient row.
-  h.handle.setSnapshot(snapshot({ rows, listRevision: 3 }))
+  h.handle.setSnapshot(snapshot({ rows, listRevision: 3, workspace }))
   h.handle.activityUnavailable('scan failed')
   await h.paint()
   const failed = h.view()
   assert.ok(failed.includes('Activity unavailable: scan failed'), `a real Activity failure stays visible:\n${failed}`)
   assert.ok(!failed.includes('Reading session activity…'), 'the failure path never paints the transient row')
   // A real classification change may reorder rows, but the cursor keeps its id.
-  h.handle.setSnapshot(snapshot({ rows, listRevision: 4 }))
+  h.handle.setSnapshot(snapshot({ rows, listRevision: 4, workspace }))
   h.handle.setActivityFacts({
     listRevision: 4,
     facts: [
@@ -5358,9 +6008,19 @@ test('H07: the Sessionless Choose workspace chooser never grows the history wate
     onUseDirectory: (workspaceId, canonicalPath) => { used.push([workspaceId, canonicalPath]) },
   })
   chooser.handle.setSnapshot(snapshot({ rows: [row('session-h07-working', 10_000, { title: 'H07 working' }), ...history] }))
-  chooser.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  chooser.handle.setSnapshot(snapshot({ rows: [row('session-h07-working', 10_000, { title: 'H07 working' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: ['session-h07-working', ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   chooser.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5392,9 +6052,19 @@ test('H07: the Sessionless Choose workspace chooser never grows the history wate
   // Positive control: the same roster and size in ORDINARY Browse still grows.
   const browse = harness({ columns: 120, rows: 40 })
   browse.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 10_000, { title: 'H07 current' }), ...history] }))
-  browse.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  browse.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 10_000, { title: 'H07 current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   browse.handle.setActivityFacts({
     listRevision: 1,
     facts: [
@@ -5418,9 +6088,19 @@ test('H08: the wide two-column list spends its own pane budget on history', asyn
   // 17-row watermark (current row is forced visible and costs no extra row).
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H08 current' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H08 current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   let frame = panelFrame(h)
   assert.ok(frame.join('\n').includes('Overview'),
@@ -5450,9 +6130,19 @@ test('H05: search, Reader, the Host editor and tiny frames never move the Browse
     onAddDirectory: () => {},
   })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H05 current' }), ...history] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'H05 current' }), ...history],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-a', path: '/ws', title: 'Alpha', sessionIds: [CURRENT, ...history.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   const count = (): number => panelFrame(h).filter(line => /H05 \d+/.test(line)).length
   const browse = count()
@@ -5576,11 +6266,25 @@ test('F2/W02: a 44x20 long list keeps the wheel-selected typed row painted and n
     row(OTHER, 2_000, { title: 'Other session' }),
     row(THIRD, 1_000, { title: 'Third session' }),
   ] }))
-  tree.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  tree.handle.setSnapshot(snapshot({ rows: [
+    row(CURRENT, 3_000, { title: 'Current session' }),
+    row(OTHER, 2_000, { title: 'Other session' }),
+    row(THIRD, 1_000, { title: 'Third session' }),
+  ],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [OTHER] },
     { workspaceId: 'ws-gamma', path: '/ws/gamma', title: 'Gamma', sessionIds: [THIRD] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   settleActivity(tree)
   await tree.paint()
   const treeTop = bodyTopRow(tree)
@@ -5603,9 +6307,19 @@ test('F2/W02: a 44x20 long list keeps the wheel-selected typed row painted and n
   const more = harness({ columns: 100, rows: 24 })
   const moreHistory = Array.from({ length: 30 }, (_, index) => row(`session-wheel-more-${index}`, 900 - index, { title: `More ${index}` }))
   more.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...moreHistory] }))
-  more.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  more.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...moreHistory],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-more', path: '/ws', title: 'More', sessionIds: [CURRENT, ...moreHistory.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   settleActivity(more)
   await more.paint()
   // The left row owns the `remaining` count; the right Show-more preview does
@@ -5665,10 +6379,50 @@ test('F2/W03: the passive right Overview and its gap are inert; only the list wh
       },
     },
   }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({
+    rows: [
+      row(CURRENT, 3_000, { title: 'Current session' }),
+      row(OTHER, 2_000, { title: 'Other session' }),
+      row(THIRD, 1_000, { title: 'Third session' }),
+    ],
+    inspector: {
+      sessionId: OTHER,
+      state: 'ready',
+      refreshing: false,
+      data: {
+        sessionId: OTHER,
+        asOfSeq: 9,
+        stats: { turns: 38, steps: 216, llmMs: 1_122_000, toolMs: 378_000, avgTtftMs: 1_800, decodeTokensPerSec: 82.4 },
+        usage: {
+          uncachedInputTokens: 184_200,
+          outputTokens: 96_400,
+          cacheReadTokens: 4_820_000,
+          cacheWriteTokens: 12_000,
+          totalTokens: 5_112_600,
+          cacheHitPct: 96.1,
+        },
+        context: { usedTokens: 84_000, windowTokens: 200_000, percent: 42, approximate: true as const },
+        model: { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'high' },
+        preset: 'coding',
+        effectiveCwd: '/ws/alpha',
+        title: 'Other session',
+        goal: { objective: 'Finish the workspace UX', phase: 'active' },
+        todos: { pending: 2, inProgress: 1, completed: 3 },
+      },
+    },
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [THIRD] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   settleActivity(h)
   await h.paint()
   const top = bodyTopRow(h)
@@ -5958,10 +6712,20 @@ test('F2/W10+W11: inert cells consume the wheel without navigating and the choos
     onNewSession: () => {},
   })
   chooser.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })] }))
-  chooser.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  chooser.handle.setSnapshot(snapshot({ rows: [row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [OTHER] },
     { workspaceId: 'ws-beta', path: '/ws/beta', title: 'Beta', sessionIds: [] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   settleActivity(chooser)
   await chooser.paint()
   const chooserTop = bodyTopRow(chooser)
@@ -6103,9 +6867,19 @@ test('F2/W13: wheel hit zones follow the 110/112 column threshold and tiny frame
   const sessions = Array.from({ length: 8 }, (_, index) => row(`session-wheel-threshold-${index}`, 900 - index, { title: `Threshold ${index}` }))
   const h = harness({ columns: 120, rows: 40 })
   h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...sessions] }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({ rows: [row(CURRENT, 3_000, { title: 'Current session' }), ...sessions],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-threshold', path: '/ws', title: 'Threshold', sessionIds: [CURRENT, ...sessions.map(item => item.id)] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   settleActivity(h)
   await h.paint()
   await wheelCell(h, 5, bodyTopRow(h), 'down')
@@ -6601,11 +7375,18 @@ test('F3: a same-id data-only reflow keeps the semantic Inspector fact at the to
     ],
     inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: inspectorData },
   })
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   const h = harness({ columns: 120, rows: 24 })
   h.handle.setSnapshot(base)
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
-  ] })
+  h.handle.setSnapshot({ ...base, workspace })
   settleActivity(h)
   await h.paint()
   h.vt.sendInput('\x1b[B')
@@ -6633,7 +7414,7 @@ test('F3: a same-id data-only reflow keeps the semantic Inspector fact at the to
   // Change ONLY the Inspector data for the SAME id: the SAME compact groups
   // repaint in the SAME fixed identity region, with no stale previous data.
   const longModel = { ...inspectorData, model: { ...inspectorData.model, model: 'deepseek-v4-pro-with-a-very-long-model-name' } }
-  h.handle.setSnapshot({ ...base, inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: longModel } }, { inspectorOnly: true })
+  h.handle.setSnapshot({ ...base, workspace, inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: longModel } }, { inspectorOnly: true })
   await h.paint()
   assert.equal(rightLine(top), 'Overview')
   assert.ok(panelFrame(h).join('\n').replace(/\s+/gu, '').includes('deepseek-v4-pro-with-a-very-long-model-name'),
@@ -6661,7 +7442,7 @@ test('F3: a same-id data-only reflow keeps the semantic Inspector fact at the to
     await h.paint()
   }
   assert.equal(pageLine(pageTop + 4), 'Token usage', `the page wheel anchors the named group:\n${h.view()}`)
-  h.handle.setSnapshot({ ...base, inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: longModel } }, { inspectorOnly: true })
+  h.handle.setSnapshot({ ...base, workspace, inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: longModel } }, { inspectorOnly: true })
   await h.paint()
   assert.equal(pageLine(pageTop + 4), 'Token usage', `the page keeps its semantic fact after a same-id wrap change:\n${h.view()}`)
   h.vt.sendInput('\x1b')
@@ -6690,10 +7471,17 @@ test('F3: loading/error keeps the split, fixed freshness and a readable short pa
       },
     },
   })
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   h.handle.setSnapshot(ready)
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
-  ] })
+  h.handle.setSnapshot({ ...ready, workspace })
   settleActivity(h)
   await h.paint()
   h.vt.sendInput('\x1b[B')
@@ -6710,7 +7498,7 @@ test('F3: loading/error keeps the split, fixed freshness and a readable short pa
 
   // A loading publication changes only the notice row: the split, the left
   // list and the one granted fact row stay exactly where they were.
-  h.handle.setSnapshot({ ...ready, inspector: { sessionId: OTHER, state: 'loading' } })
+  h.handle.setSnapshot({ ...ready, workspace, inspector: { sessionId: OTHER, state: 'loading' } })
   await h.paint()
   const loadingFrame = panelFrame(h)
   assert.equal(loadingFrame.map(line => line.slice(0, 44)).join('\n'), readyLeft,
@@ -6733,6 +7521,7 @@ test('F3: loading/error keeps the split, fixed freshness and a readable short pa
   const longError = 'Host denied the read: the complete saved diagnostic remains readable at the tail DENIED_TAIL'
   h.handle.setSnapshot({
     ...ready,
+    workspace,
     inspector: { sessionId: OTHER, state: 'error', message: longError },
   })
   await h.paint()
@@ -6965,9 +7754,20 @@ test('F4: the Sessionless chooser keeps Choose but never offers or opens the Ins
   h.handle.setSnapshot(snapshot({
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
   }))
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
+  h.handle.setSnapshot(snapshot({
+    rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+    workspace: {
+      revision: 1,
+      state: 'ready',
+      facts: [
     { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
-  ] })
+  ],
+      archivedSessionIds: new Set<string>(),
+      pinnedSessionIds: [],
+      baselineProven: true,
+      answerEligibility: undefined,
+    },
+  }))
   await h.paint()
   assert.ok(!h.view().includes('Inspect [F2]'), `the chooser bar offers no Inspector verb:\n${h.view()}`)
   h.vt.sendInput('\x1bOQ')
@@ -7005,10 +7805,17 @@ test('PR3 visual checklist: the Inspector holds the frozen size matrix and palet
     rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
     inspector: { sessionId: OTHER, state: 'ready', refreshing: false, data: inspectorData },
   })
+  const workspace = {
+    revision: 1,
+    state: 'ready' as const,
+    facts: [{ workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] }],
+    archivedSessionIds: new Set<string>(),
+    pinnedSessionIds: [],
+    baselineProven: true,
+    answerEligibility: undefined,
+  }
   h.handle.setSnapshot(base)
-  h.handle.updateWorkspaces({ type: 'baseline', archivedSessionIds: [], pinnedSessionIds: [], items: [
-    { workspaceId: 'ws-alpha', path: '/ws/alpha', title: 'Alpha', sessionIds: [CURRENT, OTHER] },
-  ] })
+  h.handle.setSnapshot({ ...base, workspace })
   settleActivity(h)
   await h.paint()
   h.vt.sendInput('\x1b[B')
@@ -7052,7 +7859,7 @@ test('PR3 visual checklist: the Inspector holds the frozen size matrix and palet
     await h.paint()
     assert.equal(stripTerminalSequences(h.view()), stripTerminalSequences(wording), 'light keeps the same layout and wording')
     setTheme('custom', { ...currentPalette, primary: '#123456', accent: '#654321', textStrong: '#abcdef' })
-    h.handle.setSnapshot(base)
+    h.handle.setSnapshot({ ...base, workspace })
     await h.paint()
     assert.ok(h.view().includes('Other session') && h.view().includes('Model & Context'), 'custom keeps the Overview identity and body')
     for (const line of panelFrame(h)) assert.ok(visibleWidth(line) <= 120, 'custom palette never overflows')
@@ -10296,7 +11103,7 @@ test('external environment frames repaint unedited drafts, never overwrite edite
   await waitUntil(() => h.view().includes('[unavailable]'), 'the initial probe marks missing')
   assert.equal(checks, 1)
 
-  h.handle.updateWorkspaces({ type: 'environment', environment: envFactOf(['/host/env', '/host/external-new']) })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(2, ['/host/env', '/host/external-new']) }))
   await h.paint()
   await waitUntil(() => h.view().includes('/host/external-new'), 'the unedited draft follows the live environment')
   await waitUntil(() => checks === 2, 'the live sync starts a fresh availability probe')
@@ -10310,14 +11117,17 @@ test('external environment frames repaint unedited drafts, never overwrite edite
   await h.paint()
   const edited = h.view()
   assert.match(edited, /^> \/host\/external-new\s+\[main\]/m)
-  h.handle.updateWorkspaces({ type: 'environment', environment: envFactOf(['/host/env', '/host/external-second']) })
+  h.handle.setSnapshot(snapshot({ workspace: envSnapshot(3, ['/host/env', '/host/external-second']) }))
   await h.paint()
   assert.ok(h.view().includes('/host/external-new') && !h.view().includes('/host/external-second'),
     'an edited draft is never silently overwritten')
   assert.match(h.view(), /^> \/host\/external-new/m, 'the edited selection survives')
   assert.equal(checks, 2, 'an edited draft starts no replacement probe')
 
-  h.handle.updateWorkspaces({ type: 'environmentRemoved', environmentId: ENV_ID })
+  h.handle.setSnapshot(snapshot({ workspace: {
+    ...envSnapshot(4, ['/host/env']),
+    environments: [],
+  } }))
   await h.paint()
   await waitUntil(() => !h.view().includes('Edit folders ·'), 'the deleted environment retires the editor')
   assert.ok(h.view().includes('Workspace folders unavailable — view changed'))
@@ -10334,9 +11144,10 @@ test('external environment frames repaint unedited drafts, never overwrite edite
   removed.handle.setSnapshot(snapshot({ workspace: envSnapshot(1, ['/host/env']) }))
   await removed.paint()
   await openEnvironmentPage(removed)
-  removed.handle.updateWorkspaces({
-    type: 'remove', workspaceId: ENV_WORKSPACE_ID,
-  })
+  removed.handle.setSnapshot(snapshot({ workspace: {
+    ...envSnapshot(2, ['/host/env']),
+    facts: [],
+  } }))
   await removed.paint()
   await waitUntil(() => !removed.view().includes('Edit folders ·'), 'removing the Workspace retires its editor')
   assert.ok(removed.view().includes('Workspace folders unavailable — view changed'))

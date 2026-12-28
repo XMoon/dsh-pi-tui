@@ -127,7 +127,7 @@ export function filterSessionRows<T extends SessionSearchRow>(
   return new TextSearchIndex(rows, sessionSearchKeys).search(query)
 }
 
-/** Metadata-only membership; content membership belongs to SessionReader.search(). */
+/** Metadata-only membership; content membership belongs to SessionReader.searchStream(). */
 export function sessionRowMatchesQuery(row: SessionSearchRow, query: string): boolean {
   return filterSessionRows([row], query).length > 0
 }

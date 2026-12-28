@@ -13,7 +13,7 @@ test('an unselected owner has NO capture and no Host-resolvable intent', () => {
 })
 
 test('a failed initial Host path preflight is visible without changing the create proposal', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const create = owner.capture()
   assert.ok(create !== undefined)
   owner.rejectCreateResolution(create, 'Host cannot use the launch directory')
@@ -25,7 +25,7 @@ test('a failed initial Host path preflight is visible without changing the creat
 })
 
 test('a verified Workspace intent remains a create proposal until the Host resolves it again', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-a', '/host/canonical')
 
   const capture = owner.capture()
@@ -39,7 +39,7 @@ test('a verified Workspace intent remains a create proposal until the Host resol
 })
 
 test('path verification fences in-flight creates without replacing the last confirmed create intent', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-a', '/host/a')
   const submit = owner.capture()
   const verification = owner.beginPathVerification('/client/new')
@@ -57,7 +57,7 @@ test('path verification fences in-flight creates without replacing the last conf
 })
 
 test('a newer directory intent fences an older path verification and create settlement', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const verification = owner.beginPathVerification()
   const createdIntent = owner.capture()
   assert.ok(createdIntent !== undefined)
@@ -68,19 +68,6 @@ test('a newer directory intent fences an older path verification and create sett
 
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-b' })
   assert.equal(owner.snapshot().displayPath, '/host/b')
-})
-
-test('a committed launch-cwd create resets to the launch proposal', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
-  const capture = owner.capture()
-  assert.ok(capture !== undefined)
-
-  owner.consumeAfterCommittedCreate(capture)
-
-  assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/launch' })
-  assert.equal(owner.snapshot().status, 'proposed')
-  assert.equal(owner.snapshot().displayPath, '/launch')
-  assert.equal(owner.snapshot().provenance, 'launch')
 })
 
 test('a committed create keeps an explicit user Workspace selection (no silent cwd reset)', () => {
@@ -112,7 +99,7 @@ test('a committed create consumes the ONE-SHOT auto proposal back to unselected'
 
 test('a one-shot auto candidate can be released back to unselected without a Host call', () => {
   const owner = createWorkspaceNextIntentOwner('/client/cwd', 'auto')
-  owner.resetToLaunchCwd()
+  owner.clearToUnselected()
   assert.equal(owner.capture(), undefined)
   assert.equal(owner.snapshot().status, 'unselected')
 })
@@ -134,7 +121,7 @@ test('the revision is monotonic across A→B→A so a stale A answer is distingu
 })
 
 test('a subscription observes committed intent changes, including same-revision verification states', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const seen: Array<{ status: string; revision: number; workspaceId?: string }> = []
   const seenIds: string[] = []
   const unsubscribe = owner.subscribe((snapshot) => {
@@ -156,9 +143,9 @@ test('a subscription observes committed intent changes, including same-revision 
   assert.deepEqual(owner.capture()?.intent, { kind: 'workspace-id', workspaceId: 'workspace-a' })
 
   const beforeReset = seen.length
-  owner.resetToLaunchCwd()
-  assert.ok(seen.length > beforeReset, 'a real reset publishes its new proposal')
-  assert.equal(seen.at(-1)?.status, 'proposed')
+  owner.clearToUnselected()
+  assert.ok(seen.length > beforeReset, 'a real clear publishes unselected')
+  assert.equal(seen.at(-1)?.status, 'unselected')
   assert.equal(seen.at(-1)?.revision, 2)
   assert.deepEqual(seenIds, [...new Set(seenIds)], 'each committed transition is published once')
 
@@ -183,7 +170,7 @@ test('a listener that unsubscribes during publication does not stop the remainin
 })
 
 test('disposing the owner invalidates every capture', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const capture = owner.capture()
   assert.ok(capture !== undefined)
   owner.dispose()
@@ -193,8 +180,8 @@ test('disposing the owner invalidates every capture', () => {
 
 // ── SB-5: a really removed registered Workspace revokes the create authority ──
 
-test('removing the confirmed Workspace revokes its create capture and never falls back to the launch proposal', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+test('removing the confirmed Workspace revokes its create capture and never falls back to an unverified path proposal', () => {
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-b', '/host/b')
   const before = owner.capture()
   assert.ok(before !== undefined)
@@ -208,12 +195,12 @@ test('removing the confirmed Workspace revokes its create capture and never fall
   assert.equal(snapshot.intent, undefined)
   assert.equal(snapshot.workspaceId, undefined)
   assert.equal(snapshot.provenance, undefined)
-  assert.equal(snapshot.displayPath, undefined, 'no launch-cwd proposal is revived by a removal')
+  assert.equal(snapshot.displayPath, undefined, 'no unregistered path proposal is revived by a removal')
   assert.equal(snapshot.error, undefined, 'a removal is not a rejection')
 })
 
 test('removing another Workspace leaves the confirmed selection and its capture current', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-b', '/host/b')
   const capture = owner.capture()
   assert.ok(capture !== undefined)
@@ -226,7 +213,7 @@ test('removing another Workspace leaves the confirmed selection and its capture 
 })
 
 test('removing the confirmed Workspace while another path verifies keeps that verification alive and current', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-b', '/host/b')
   const verification = owner.beginPathVerification('/host/c')
 
@@ -245,7 +232,7 @@ test('removing the confirmed Workspace while another path verifies keeps that ve
 })
 
 test('a failed verification after the confirmed Workspace was removed leaves the owner unselected and never restores it', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-b', '/host/b')
   const verification = owner.beginPathVerification('/host/c')
   owner.revokeRemovedWorkspace('workspace-b')
@@ -262,7 +249,7 @@ test('a failed verification after the confirmed Workspace was removed leaves the
 })
 
 test('a newer selection supersedes the older verification and its late commit is inert', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   owner.setResolvedWorkspace('workspace-b', '/host/b')
   const verification = owner.beginPathVerification('/host/c')
   owner.revokeRemovedWorkspace('workspace-b')
@@ -274,9 +261,9 @@ test('a newer selection supersedes the older verification and its late commit is
 })
 
 test('a Workspace really removed before its late resolve reply cannot be revived as the next-create authority', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const verification = owner.beginPathVerification()
-  // The removal lands while the launch path's Host-issued id is still unknown.
+  // The removal lands while the Host path's id is still unknown.
   owner.revokeRemovedWorkspace('workspace-c')
 
   assert.equal(verification.isCurrent(), true, 'the verification itself is not cancelled')
@@ -285,13 +272,13 @@ test('a Workspace really removed before its late resolve reply cannot be revived
   const snapshot = owner.snapshot()
   assert.equal(snapshot.workspaceId, undefined, 'no confirmed id was adopted')
   assert.notEqual(snapshot.status, 'confirmed')
-  // The unregistered launch-path PROPOSAL is a different authority: the
+  // The unregistered Host-path PROPOSAL is a different authority: the
   // removal of an id it never knew does not clear it (no cwd guess).
   assert.deepEqual(owner.capture()?.intent, { kind: 'host-path', path: '/launch' })
 })
 
 test('a removal recorded for one verification does not leak into a later verification of the same path', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const first = owner.beginPathVerification('/host/c')
   owner.revokeRemovedWorkspace('workspace-c')
   owner.rejectPathVerification(first, 'first attempt refused')
@@ -304,7 +291,7 @@ test('a removal recorded for one verification does not leak into a later verific
 })
 
 test('a plain Host-path proposal is never cleared by a removal guessed from its path', () => {
-  const owner = createWorkspaceNextIntentOwner('/launch')
+  const owner = createWorkspaceNextIntentOwner('/launch', 'manual')
   const before = owner.capture()
   assert.ok(before !== undefined)
 

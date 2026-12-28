@@ -28,9 +28,8 @@ import {
   type ResolvedWorkspaceSelection,
   type SessionHandle,
   type SessionLifecycle,
-  type WorkspaceSelectionIntent,
 } from '../../runtime/session-lifecycle-port.ts'
-import { createWorkspaceNextIntentOwner, type WorkspaceNextIntentCapture, type WorkspaceNextIntentOwner } from './workspace-next-intent.ts'
+import { type WorkspaceNextIntentCapture, type WorkspaceNextIntentOwner } from './workspace-next-intent.ts'
 import { isRewindIdentityCurrent, type RewindNavigationIdentity } from './navigation-identity.ts'
 import { publishFirstSessionOwner, runFirstSessionCommit, runForkCommit, runOrdinaryCommit, runResumeCommit } from './commit-order.ts'
 import type {
@@ -171,8 +170,7 @@ export interface SessionRuntimeSurface {
   /** Generate the first session's id (the runner owns the Host id type). */
   newSessionId(): string
   /** The current opening-journal token (opaque to the session layer). */
-  initialWorkspaceIntent?(): WorkspaceSelectionIntent
-   currentOpening(): unknown
+  currentOpening(): unknown
   /** Reset the whole opening journal (the first-session finally). */
   resetOpening(): void
 }
@@ -191,8 +189,6 @@ export interface SessionRuntimeDeps {
    *  returned id is adopted; `undefined` means there is no auto proposal, so a
    *  one-shot `auto` intent fails closed. */
   readonly autoWorkspaceRevalidate?: (signal?: AbortSignal) => Promise<boolean>
-  /** Legacy structural caller input; production composition supplies workspaceNextIntent. */
-  initialWorkspaceIntent?(): WorkspaceSelectionIntent
   /** The runner lifecycle abort signal (the quiesces observe it). */
   readonly lifecycleSignal: AbortSignal
   readonly surface: SessionRuntimeSurface
@@ -1820,17 +1816,11 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
       targetRevision: active.targetRevision,
     }
   }
-  // Production supplies the runner-lifetime owner. A legacy structural caller
-  // may still supply only `initialWorkspaceIntent`; its owner is created at the
-  // first create attempt, so a sessionless mount that never creates (and never
-  // provides the legacy intent) is still a valid composition.
-  let nextIntentOwner = deps.workspaceNextIntent
-  const intentOwner = (): WorkspaceNextIntentOwner => {
-    if (nextIntentOwner !== undefined) return nextIntentOwner
-    const intent = deps.initialWorkspaceIntent?.()
-    if (intent?.kind !== 'host-path') throw new Error('legacy session runtime requires a host-path workspace intent')
-    nextIntentOwner = createWorkspaceNextIntentOwner(intent.path)
-    return nextIntentOwner
+  const requireIntentOwner = (): WorkspaceNextIntentOwner => {
+    if (deps.workspaceNextIntent === undefined) {
+      throw new Error('session runtime requires workspaceNextIntent')
+    }
+    return deps.workspaceNextIntent
   }
 
   /**
@@ -1878,7 +1868,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
     if (deps.workspaceNextIntent === undefined) return Promise.resolve()
     if (creating !== undefined || core.owner() !== undefined) return Promise.resolve()
     if (workspacePreflight !== undefined) return workspacePreflight.promise
-    const owner = intentOwner()
+    const owner = requireIntentOwner()
     const snapshot = owner.snapshot()
     // Unselected is a real state: ZERO Host call (no registry read, no
     // workspace.create, no Session.create). The Welcome/Browser owns the next
@@ -1894,12 +1884,12 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // The automatic Client launch-cwd candidate is re-proved BEFORE the
         // Host sees it; a revoked proof releases the candidate and stays
         // unselected — but ONLY while this operation still owns the captured
-        // intent. A newer manual/launch choice or a Session owner that appeared
+        // intent. A newer manual choice or a Session owner that appeared
         // during the await must never be cleared by this late result.
         if (snapshot.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
           if (deps.lifecycleSignal.aborted) return
           if (core.owner() !== undefined || owner.snapshot().revision !== snapshot.revision) return
-          owner.resetToLaunchCwd()
+          owner.clearToUnselected()
           deps.diag.warn('first session automatic workspace candidate was revoked', {})
           return
         }
@@ -1915,7 +1905,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // registration (if any) stays with the official registry.
           if (snapshot.provenance === 'auto' && !(await autoWorkspaceEvidenceCurrent())) {
             if (!token.isCurrent() || deps.lifecycleSignal.aborted) return
-            owner.resetToLaunchCwd()
+            owner.clearToUnselected()
             deps.diag.warn('first session automatic workspace candidate changed during resolution', {})
             return
           }
@@ -2067,7 +2057,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           return { kind: 'superseded', reason: 'connection-changed' }
         }
 
-        let workspaceIntent = intentOwner().capture()
+        let workspaceIntent = requireIntentOwner().capture()
         if (workspaceIntent === undefined) {
           const message = 'Choose a Host workspace before starting a session'
           const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
@@ -2114,7 +2104,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           const reason = supersededReasonOf()
           if (reason !== undefined) return { kind: 'superseded', reason }
           if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-          intentOwner().resetToLaunchCwd()
+          requireIntentOwner().clearToUnselected()
           const message = 'The verified local workspace changed before the first session — choose a Host workspace'
           const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
           deps.surface.reportFirstSessionCreateFailure(message)
@@ -2136,7 +2126,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // the owner; the late commit below keeps its original position and
         // confirms nothing early.
         const verifyToken = workspaceIntent.intent.kind === 'host-path'
-          ? intentOwner().beginPathVerification()
+          ? requireIntentOwner().beginPathVerification()
           : undefined
         // ONE guard spans the resolve AND the launch phases: every superseded,
         // aborted or refused exit that never reached the commit must terminate
@@ -2159,10 +2149,10 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
               return { kind: 'superseded', reason: 'connection-changed' }
             }
             const message = safeErrorMessage(error)
-            intentOwner().rejectCreateResolution(workspaceIntent, message)
+            requireIntentOwner().rejectCreateResolution(workspaceIntent, message)
             // Keep the REAL failure reason visible; the finally below is then a
             // no-op because this token is no longer current.
-            if (verifyToken !== undefined) intentOwner().rejectPathVerification(verifyToken, message)
+            if (verifyToken !== undefined) requireIntentOwner().rejectPathVerification(verifyToken, message)
             deps.surface.reportFirstSessionCreateFailure(message)
             return {
               kind: 'refused',
@@ -2189,7 +2179,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
             const reason = supersededReasonOf()
             if (reason !== undefined) return { kind: 'superseded', reason }
             if (!workspaceIntent.isCurrent()) return { kind: 'superseded', reason: 'workspace-changed' }
-            intentOwner().resetToLaunchCwd()
+            requireIntentOwner().clearToUnselected()
             const message = 'The verified local workspace changed before the first session — choose a Host workspace'
             const error = new WorkspaceSelectionError('refused', message, 'workspace/not-selected')
             deps.surface.reportFirstSessionCreateFailure(message)
@@ -2212,7 +2202,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // confirmed Workspace for one standing-catalog recovery without another
           // resolve RPC.
           if (verifyToken !== undefined) {
-            const confirmed = intentOwner().commitVerifiedPath(verifyToken, workspace.workspaceId, workspace.path)
+            const confirmed = requireIntentOwner().commitVerifiedPath(verifyToken, workspace.workspaceId, workspace.path)
             if (confirmed === undefined) return { kind: 'superseded', reason: 'workspace-changed' }
             workspaceIntent = confirmed
             activationRecord.targetRevision = confirmed.revision
@@ -2222,7 +2212,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           // not leave a live verification behind; a committed (or replaced)
           // token is already stale and nothing happens.
           if (verifyToken !== undefined && verifyToken.isCurrent()) {
-            intentOwner().rejectPathVerification(verifyToken, 'Workspace selection changed before the first session')
+            requireIntentOwner().rejectPathVerification(verifyToken, 'Workspace selection changed before the first session')
           }
         }
 
@@ -2342,7 +2332,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           }
         }
 
-        intentOwner().consumeAfterCommittedCreate(workspaceIntent)
+        requireIntentOwner().consumeAfterCommittedCreate(workspaceIntent)
         deps.surface.notifyResumeFailure()
         // Never fall back to a late scope sample: only the scope minted
         // synchronously at commit C belongs to this operation.

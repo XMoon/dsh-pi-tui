@@ -14,8 +14,8 @@
  * Host returned. The Client's `selectionRevision` is currentness bookkeeping
  * and never reaches the wire.
  *
- * An UNSELECTED workspace scope (no `workspaceId`) answers `unavailable`
- * WITHOUT dispatching anything. Explicitly unsupported (requalified through
+ * A sessionless workspace scope answers `unavailable` WITHOUT dispatching
+ * anything. Explicitly unsupported (requalified through
  * 0.2.0-rc.2): existence probing (no public existence verb —
  * `piTuiFileReferences/list` is discovery only). It is
  * returned as `unavailable` with a reason, never as an authoritative empty
@@ -30,7 +30,6 @@ import type {
   HostFileCandidate,
   HostFileListResult,
   HostFilePort,
-  HostFileResolveResult,
   HostFileScope,
 } from '../host-file-port.ts'
 import type {
@@ -122,23 +121,6 @@ export class RemoteHostFilePort implements HostFilePort {
       kind: candidate.kind,
     }))
     return { kind: 'ok', items }
-  }
-
-  async resolveReference(
-    _scope: HostFileScope,
-    _path: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<HostFileResolveResult> {
-    // A cancelled probe rejects even though the capability answer is
-    // synchronous — cancellation wins over the unavailable below (M3-3A
-    // failure vocabulary).
-    options?.signal?.throwIfAborted()
-    // No public existence/canonicalization verb exists: unavailable, never
-    // `missing` (which would assert the Host checked and the path is gone).
-    return {
-      kind: 'unavailable',
-      reason: 'Host file existence probing has no Remote carrier',
-    }
   }
 
   async canonicalizeMentions(_scope: HostFileScope, text: string): Promise<string> {

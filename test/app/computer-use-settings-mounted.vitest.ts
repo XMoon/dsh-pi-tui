@@ -179,7 +179,7 @@ function setup(options: {
     tuiSettings: settings,
     agents: {} as never,
     sessionReader: {
-      list: async () => [], search: async () => ({ items: [], hasMore: false, complete: true }),
+      list: async () => [], searchStream: async function* () { yield { type: 'done', available: true, hasMore: false, complete: true } },
       projectionBatch: async () => new Map(), blank: () => undefined, measureContext: () => undefined,
       turnOutline: () => undefined, sessionStatus: () => undefined,
     },

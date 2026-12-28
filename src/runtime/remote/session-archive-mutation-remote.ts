@@ -98,7 +98,6 @@ const REMOTE_PIN_REFUSAL_CODES = new Set([
  *  request rejections plus the same pre-write denial/unavailable codes. */
 const REMOTE_WORKSPACE_REFUSAL_CODES = new Set([
   'workspace/not-found',
-  'workspace/name-conflict',
   'workspace/environment-not-found',
   'workspace/environment-resources-invalid',
   'gateway/bad-request',

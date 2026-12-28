@@ -119,6 +119,9 @@ test('a synchronous schedule subscription failure closes the mounted lease and a
   const sessionReader = {
     list: async () => [],
     projectionBatch: async () => new Map(),
+    searchStream: async function* () {
+      yield { type: 'done', available: true, hasMore: false, complete: true } as const
+    },
   } as unknown as SessionReader
   const open = () => openScheduleWorkspace({
     port,

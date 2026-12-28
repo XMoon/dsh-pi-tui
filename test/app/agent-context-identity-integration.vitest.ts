@@ -29,7 +29,7 @@ import { createSurfaceRuntime, type SurfaceEventRoutingSource, type SurfaceViewe
 import type { TaskSurfaceSource } from '../../src/app/surface/task-runtime.ts'
 import type { TaskSubagentEntry } from '../../src/runtime/task-read-port.ts'
 import type { JobObservationPort, JobStopOutcome } from '../../src/runtime/job-observation-port.ts'
-import type { SessionContentSearchPage, SessionReader, SessionStatusProjection, SessionSummary } from '../../src/runtime/session-reader-port.ts'
+import type { SessionReader, SessionStatusProjection, SessionSummary } from '../../src/runtime/session-reader-port.ts'
 import type { SessionSubject } from '../../src/app/session/subject.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
@@ -149,8 +149,8 @@ class FakeSessionReader implements SessionReader {
     return result
   }
 
-  async search(): Promise<SessionContentSearchPage | undefined> {
-    return undefined
+  async *searchStream() {
+    yield { type: 'done', available: true, hasMore: false, complete: true } as const
   }
 
   blank(): boolean | undefined {

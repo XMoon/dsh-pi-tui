@@ -171,7 +171,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
     notifyTitleSuccess,
   } = deps
   const { signal } = runner
-  const workspaceNextIntent = runner.workspaceNextIntent ?? createWorkspaceNextIntentOwner(runner.cwd ?? process.cwd())
+  const workspaceNextIntent = runner.workspaceNextIntent ?? createWorkspaceNextIntentOwner(undefined)
 
   /** The tracked switch settlement used by `/resume` and by an interactive
    * Picker selection: `matched`/accepted is not success; only a committed
@@ -1277,10 +1277,10 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
             // surface returns to unselected; an explicit choice is unaffected.
             if (nextIntentCapture.provenance === 'auto' && await runner.validateAutoWorkspace?.() !== true) {
               // The late false result may only reset the intent it captured.
-              // A newer manual/launch choice that appeared during the await
+              // A newer manual choice that appeared during the await
               // owns the current state and must never be cleared here.
               if (nextIntentCapture.isCurrent()) {
-                workspaceNextIntent.resetToLaunchCwd()
+                workspaceNextIntent.clearToUnselected()
                 return done({ kind: 'error', text: 'The verified local workspace changed — choose a Host workspace' })
               }
               return done({ kind: 'error', text: 'workspace selection changed before fresh session creation' })
@@ -1359,7 +1359,7 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
                   if (!nextIntentCapture.isCurrent()) {
                     throw new WorkspaceSelectionError('superseded', 'workspace selection changed before fresh session creation')
                   }
-                  workspaceNextIntent.resetToLaunchCwd()
+                  workspaceNextIntent.clearToUnselected()
                   throw new WorkspaceSelectionError(
                     'refused',
                     'The verified local workspace changed before fresh session creation — choose a Host workspace',

@@ -10,7 +10,7 @@ import {
   type RemoteSessionsReadSource,
 } from '../../../src/runtime/remote/session-reader-remote.ts'
 import { createObservableGenerationHarness } from '../../support/remote-generation.ts'
-import type { SessionContentSearchPage, SessionSummary } from '../../../src/runtime/session-reader-port.ts'
+import type { SessionSummary } from '../../../src/runtime/session-reader-port.ts'
 import type { SessionSearchFrame, SessionSearchStreamRequest } from '@deepseek-ai/dsh-api-session-controller/client'
 import { SessionId } from '@deepseek-ai/dsh-session'
 function listRow(
@@ -94,8 +94,6 @@ function directRow(id: string, updatedAt: number, extra: Partial<SessionSummary>
   return { id, updatedAt, createdAt: updatedAt, live: false, ...extra }
 }
 
-const emptyPage = (): SessionContentSearchPage => ({ items: [], hasMore: false, complete: true })
-
 test('list maps official ids/order/activity and never treats running as Direct live', async () => {
   const generations = createObservableGenerationHarness()
   const source = remoteSource({
@@ -135,7 +133,7 @@ test('read operations never touch a write-capable source surface', async () => {
   const reader = new RemoteSessionReader(guarded, generations.source)
   const rows = await reader.list(undefined)
   await reader.projectionBatch(rows ?? [])
-  await reader.search('fixture', undefined, 'include')
+  for await (const _frame of reader.searchStream('fixture', undefined, 'include')) { /* consume */ }
   assert.deepEqual(writes, [])
 })
 
@@ -266,47 +264,45 @@ test('projectionBatch rejects pre-aborted calls and returns no values while disc
   assert.deepEqual(await reader.projectionBatch([directRow('missing', 1)]), new Map())
 })
 
-test('search maps multi-batch streamed matches in order with authoritative done flags', async () => {
+test('searchStream preserves multi-batch match order and done flags', async () => {
   const generations = createObservableGenerationHarness()
-  let receivedSignal: AbortSignal | undefined
-  let receivedRequest: SessionSearchStreamRequest | undefined
   const source = remoteSource({
     state: state([], {}),
-    searchStream: (request, signal) => {
-      receivedRequest = request
-      receivedSignal = signal
-      return streamOf(
-        { type: 'matches', items: [hit('session-a', 'answer')] },
-        { type: 'matches', items: [hit('session-b', 'second')] },
-        { type: 'done', hasMore: true, available: true, complete: false },
-      )
+    searchStream: () => streamOf(
+      { type: 'matches', items: [hit('session-a', 'answer')] },
+      { type: 'matches', items: [hit('session-b', 'second')] },
+      { type: 'done', hasMore: true, available: true, complete: false },
+    ),
+  })
+  const frames: unknown[] = []
+  for await (const frame of new RemoteSessionReader(source, generations.source).searchStream('needle', undefined, 'include')) {
+    frames.push(frame)
+  }
+  assert.deepEqual(frames, [
+    {
+      type: 'matches',
+      items: [{ sessionId: 'session-a', snippet: 'answer', field: 'prompt', highlights: [] }],
     },
-  })
-  const reader = new RemoteSessionReader(source, generations.source)
-  assert.deepEqual(await reader.search('needle', undefined, 'include'), {
-    items: [
-      { sessionId: 'session-a', snippet: 'answer' },
-      { sessionId: 'session-b', snippet: 'second' },
-    ],
-    hasMore: true,
-    complete: false,
-  })
-  assert.deepEqual(receivedRequest, { query: 'needle', archived: 'include' })
-  assert.ok(receivedSignal !== undefined)
+    {
+      type: 'matches',
+      items: [{ sessionId: 'session-b', snippet: 'second', field: 'prompt', highlights: [] }],
+    },
+    { type: 'done', available: true, hasMore: true, complete: false },
+  ])
   assert.equal(source.searchCalls[0], 'needle')
-  assert.deepEqual(
-    await new RemoteSessionReader(remoteSource({ state: state([], {}) }), generations.source).search('empty', undefined, 'exclude'),
-    emptyPage(),
-  )
 })
 
-test('search maps unavailable provider frames to undefined while preserving business failures', async () => {
+test('searchStream forwards provider availability and preserves business failures', async () => {
   const generations = createObservableGenerationHarness()
   const unavailable = remoteSource({
     state: state([], {}),
     searchStream: () => doneStream({ available: false, complete: false }),
   })
-  assert.equal(await new RemoteSessionReader(unavailable, generations.source).search('needle', undefined, 'exclude'), undefined)
+  const unavailableFrames: unknown[] = []
+  for await (const frame of new RemoteSessionReader(unavailable, generations.source).searchStream('needle', undefined, 'exclude')) {
+    unavailableFrames.push(frame)
+  }
+  assert.deepEqual(unavailableFrames, [{ type: 'done', available: false, hasMore: false, complete: false }])
 
   const failure = { code: 'session/backend-failed', message: 'not empty' }
   const failed = remoteSource({
@@ -315,10 +311,9 @@ test('search maps unavailable provider frames to undefined while preserving busi
       async *[Symbol.asyncIterator]() { throw failure },
     }),
   })
-  await assert.rejects(
-    new RemoteSessionReader(failed, generations.source).search('needle', undefined, 'exclude'),
-    error => error === failure,
-  )
+  await assert.rejects(async () => {
+    for await (const _frame of new RemoteSessionReader(failed, generations.source).searchStream('needle', undefined, 'exclude')) { /* consume */ }
+  }, error => error === failure)
 
   const internalFailure = { code: 'gateway/internal', message: 'session search failed unexpectedly' }
   const internalFailed = remoteSource({
@@ -327,36 +322,9 @@ test('search maps unavailable provider frames to undefined while preserving busi
       async *[Symbol.asyncIterator]() { throw internalFailure },
     }),
   })
-  await assert.rejects(
-    new RemoteSessionReader(internalFailed, generations.source).search('needle', undefined, 'exclude'),
-    error => error === internalFailure,
-  )
-})
-
-test('search rejects a missing done frame and preserves abort semantics', async () => {
-  const generations = createObservableGenerationHarness()
-  const missingDone = remoteSource({
-    state: state([], {}),
-    searchStream: () => streamOf({ type: 'matches', items: [hit('session-a', 'partial')] }),
-  })
-  await assert.rejects(
-    new RemoteSessionReader(missingDone, generations.source).search('needle', undefined, 'exclude'),
-    /ended without done/u,
-  )
-
-  const controller = new AbortController()
-  controller.abort()
-  let calls = 0
-  const source = remoteSource({
-    state: state([], {}),
-    searchStream: () => {
-      calls += 1
-      return doneStream()
-    },
-  })
-  const reader = new RemoteSessionReader(source, generations.source)
-  await assert.rejects(reader.search('needle', controller.signal, 'exclude'), /abort/i)
-  assert.equal(calls, 0)
+  await assert.rejects(async () => {
+    for await (const _frame of new RemoteSessionReader(internalFailed, generations.source).searchStream('needle', undefined, 'exclude')) { /* consume */ }
+  }, error => error === internalFailure)
 
   const cancelled = remoteSource({
     state: state([], {}),
@@ -364,45 +332,12 @@ test('search rejects a missing done frame and preserves abort semantics', async 
       async *[Symbol.asyncIterator]() { throw { code: 'gateway/cancelled' } },
     }),
   })
-  await assert.rejects(new RemoteSessionReader(cancelled, generations.source).search('needle', undefined, 'exclude'), /abort/i)
-
-  const duringController = new AbortController()
-  const during = remoteSource({
-    state: state([], {}),
-    searchStream: (_request, signal) => ({
-      async *[Symbol.asyncIterator]() {
-        yield await new Promise<SessionSearchFrame>((_resolve, reject) => {
-          signal.addEventListener('abort', () => { reject({ code: 'gateway/cancelled' }) }, { once: true })
-        })
-      },
-    }),
-  })
-  const pending = new RemoteSessionReader(during, generations.source).search('needle', duringController.signal, 'exclude')
-  duringController.abort()
-  await assert.rejects(pending, /abort/i)
+  await assert.rejects(async () => {
+    for await (const _frame of new RemoteSessionReader(cancelled, generations.source).searchStream('needle', undefined, 'exclude')) { /* consume */ }
+  }, /abort/i)
 })
 
-test('search discards a result whose Connection generation changed while it was in flight', async () => {
-  const generations = createObservableGenerationHarness()
-  const deferred = Promise.withResolvers<void>()
-  const source = remoteSource({
-    state: state([], {}),
-    searchStream: () => ({
-      async *[Symbol.asyncIterator]() {
-        await deferred.promise
-        yield { type: 'matches', items: [hit('stale', 'old match')] } as const
-        yield { type: 'done', available: true, complete: true, hasMore: false } as const
-      },
-    }),
-  })
-  const reader = new RemoteSessionReader(source, generations.source)
-  const pending = reader.search('needle', undefined, 'exclude')
-  generations.set({ id: 2 })
-  deferred.resolve()
-  assert.equal(await pending, undefined)
-})
-
-test('searchStream yields detached match batches and follow-up options while search keeps its old shape', async () => {
+test('searchStream yields detached match batches and follow-up options', async () => {
   const generations = createObservableGenerationHarness()
   let receivedRequest: SessionSearchStreamRequest | undefined
   const source = remoteSource({
@@ -480,18 +415,6 @@ test('searchStream yields detached match batches and follow-up options while sea
   assert.equal(Object.hasOwn(defaultRequest ?? {}, 'continuation'), false)
   assert.deepEqual(defaultFrames.at(-1), {
     type: 'done', available: true, hasMore: false, complete: false, progressState: 'settled',
-  })
-
-  const page = await reader.search('needle', undefined, 'include', {
-    expanded: true,
-    seen: ['session-a', 'session-b'],
-    continuation: true,
-  })
-  assert.deepEqual(page, {
-    items: [{ sessionId: 'session-a', snippet: 'needle in answer' }],
-    hasMore: true,
-    complete: false,
-    progressState: 'indexing',
   })
 
   const collected = await collectSessionSearchStream(streamOf(

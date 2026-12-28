@@ -116,29 +116,12 @@ test('a pre-aborted WORKSPACE request rejects before the unselected answer', asy
   assert.deepEqual(calls, [], 'the rejected request never dispatches')
 })
 
-test('a pre-aborted resolveReference rejects instead of answering unavailable', async () => {
-  const { port } = harness()
-  const controller = new AbortController()
-  controller.abort()
-  await assert.rejects(
-    port.resolveReference({ kind: 'session', sessionId: 's' }, 'a.ts', { signal: controller.signal }),
-    /aborted/u,
-    'cancellation outranks the no-carrier unavailable on the synchronous resolve path')
-})
-
 test('a workspace scope is unavailable with ZERO Remote calls', async () => {
   const { port, calls } = harness()
   const result = await port.listReferences({ kind: 'workspace', selectionRevision: 3 }, 'a')
   assert.equal(result.kind, 'unavailable')
   assert.match(result.kind === 'unavailable' ? result.reason : '', /requires a live Session/)
   assert.deepEqual(calls, [], 'a workspace scope never dispatches')
-})
-
-test('no existence carrier — unavailable, never missing', async () => {
-  const { port, calls } = harness()
-  const result = await port.resolveReference({ kind: 'session', sessionId: 's' }, 'a.ts')
-  assert.equal(result.kind, 'unavailable')
-  assert.deepEqual(calls, [], 'existence never dispatches a discovery call')
 })
 
 test('canonicalization keeps every relative mention literal', async () => {

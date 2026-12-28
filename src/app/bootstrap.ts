@@ -267,7 +267,9 @@ export function applyRunnerWithRuntime(
   const remoteLaunch = launchWorkspace?.kind === 'verified' && launchWorkspace.launchCwd !== undefined
     ? { path: launchWorkspace.launchCwd, provenance: 'auto' as const }
     : undefined
-  const workspaceNextIntent = createWorkspaceNextIntentOwner(remoteLaunch?.path, remoteLaunch?.provenance)
+  const workspaceNextIntent = remoteLaunch === undefined
+    ? createWorkspaceNextIntentOwner(undefined)
+    : createWorkspaceNextIntentOwner(remoteLaunch.path, remoteLaunch.provenance)
   // The auto evidence must be re-observed at the first create boundary: a
   // Host restart / mount-view change between the mount and the create revokes
   // the automatic candidate instead of adopting a stale proof.

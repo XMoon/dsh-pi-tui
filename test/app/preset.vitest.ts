@@ -35,14 +35,14 @@ test('presetDisplayText renders declaration metadata for everything else', () =>
 test('builtInGuide carries the five shipped presets\u2019 official copy verbatim, sectioned in the official order', () => {
   // The upstream seat values this module pins (the exact composition the official
   // Web dialog renders): `## Mode details` -> intro + explanation, `## How to use`
-  // -> usage. Source: deepseek-ai/deepseek-harness@42235f1263a2e7bd2e07617d27f498dcbb77a261
-  // (dsh-v0.3.0-rc.5) `packages/client/ui-agent-preset/src/client/guide-locales.ts` (`guideEn`).
+  // -> usage. Source: deepseek-ai/deepseek-harness@a27af8b2726eccfcbdbffc1c79b5100248bb81bc
+  // (dsh-v0.4.0-rc.1) `packages/client/ui-agent-preset/src/client/guide-locales.ts` (`guideEn`).
   const shipped = {
     standard: {
       intro: 'Choose Standard mode when starting a new task. Describe what you want to accomplish, point to the relevant files, and explain how to check the result.',
       explanation: [
         '### How it works',
-        'The agent calls tools directly to read and edit files, search, and run terminal commands. It includes Skills, planning, goals, subagents, workflows, plugin management, read-only runtime inspection, and context compaction.',
+        'The agent calls tools directly to read and edit files, search, and run terminal commands. It includes Skills, planning, goals, subagents, plugin management, read-only runtime inspection, and context compaction.',
         'For questions about DSH and plugin or preset work you request, the dsh-doc skill guides the agent to the installed documentation and source. Its instructions load only when requested or relevant; loading it does not change files, tools, or the profile.',
         '### When to choose it',
         'Start here for everyday coding, file work, and research. Standard mode can also write scripts and process files in batches. PTC changes how tool calls are organized; it is not required for batch tasks.',
@@ -81,7 +81,7 @@ test('builtInGuide carries the five shipped presets\u2019 official copy verbatim
         '### What reaches the model',
         'Tool results first reach the program, which can filter and combine them. The model receives what the program prints or returns; image results are attached separately. Nested tool calls are still recorded and remain subject to tool permissions.',
         '### Compared with Standard mode',
-        'Both modes can handle coding and batch tasks. Standard mode exposes individual tools directly; PTC organizes tool calls in code. The current PTC preset leaves the workflow tool disabled. Speed and token use depend on the task and how the program handles its results.',
+        'Both modes can handle coding and batch tasks. Standard mode exposes individual tools directly; PTC organizes tool calls in code. Speed and token use depend on the task and how the program handles its results.',
       ].join('\n\n'),
       usage: [
         '### Check a set of configuration files',

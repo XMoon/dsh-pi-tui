@@ -204,7 +204,7 @@ class FakeSessionReader implements SessionReader {
     return out
   }
 
-  async search(): Promise<undefined> { return undefined }
+  async *searchStream() { yield { type: 'done', available: true, hasMore: false, complete: true } as const }
   blank(): undefined { return undefined }
   measureContext(): undefined { return undefined }
   turnOutline(): undefined { return undefined }

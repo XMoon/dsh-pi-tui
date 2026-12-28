@@ -25,6 +25,7 @@ import {
   bindSessionRuntime,
   type SessionRuntimeSurface,
 } from '../../src/app/session/runtime.ts'
+import { createWorkspaceNextIntentOwner } from '../../src/app/session/workspace-next-intent.ts'
 import type { SessionOwnerRef } from '../../src/app/session/subject.ts'
 import type { SessionScope } from '../../src/app/session/scope.ts'
 import {
@@ -162,7 +163,6 @@ test('released migration-required history refuses implicit fork and failed expli
     reportFirstSessionCreateFailure: () => {},
     notifyResumeFailure: () => {},
     newSessionId: () => 'session-first',
-    initialWorkspaceIntent: () => ({ kind: 'host-path', path: host.anchorDir }),
     currentOpening: () => undefined,
     resetOpening: () => {},
   }
@@ -172,6 +172,7 @@ test('released migration-required history refuses implicit fork and failed expli
     owners: services.owners,
     retirement: services.retirement,
     lifecycle,
+    workspaceNextIntent: createWorkspaceNextIntentOwner(host.anchorDir, 'manual'),
     lifecycleSignal: controller.signal,
     surface,
     isScopeCurrent: () => true,

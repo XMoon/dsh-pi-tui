@@ -245,14 +245,22 @@ test('Remote: rename, remove and move go through the generated workspace namespa
   assert.deepEqual(calls, [`rename:${workspaceId}:Renamed`, `delete:${workspaceId}`, `move:${workspaceId}:ws-anchor`])
 
   const refused = remoteWorkspaceNamespace({
-    rename: async () => ({ ok: false, error: { code: 'workspace/name-conflict', message: 'dup' } }),
+    rename: async () => ({ ok: false, error: { code: 'gateway/bad-request', message: 'dup' } }),
     delete: async () => ({ ok: false, error: { code: 'workspace/not-found', message: 'gone' } }),
     insertBefore: async () => ({ ok: false, error: { code: 'gateway/internal', message: 'boom' } }),
   })
   const refusedPort = new RemoteSessionArchiveMutation(refused.namespace, generation.source)
-  assert.deepEqual(await refusedPort.renameWorkspace(workspaceId, 'dup'), { kind: 'refused', code: 'workspace/name-conflict', message: 'dup' })
+  assert.deepEqual(await refusedPort.renameWorkspace(workspaceId, 'dup'), { kind: 'refused', code: 'gateway/bad-request', message: 'dup' })
   assert.deepEqual(await refusedPort.removeWorkspace(workspaceId), { kind: 'refused', code: 'workspace/not-found', message: 'gone' })
   assert.equal((await refusedPort.moveWorkspace(workspaceId)).kind, 'indeterminate', 'an unknown official fault is never a refusal')
+  const unknown = remoteWorkspaceNamespace({
+    rename: async () => ({ ok: false, error: { code: 'workspace/name-conflict', message: 'dup' } }),
+  })
+  assert.equal(
+    (await new RemoteSessionArchiveMutation(unknown.namespace, generation.source).renameWorkspace(workspaceId, 'dup')).kind,
+    'indeterminate',
+    'an unrecognized error code is never a refusal',
+  )
 })
 
 test('Remote: a lost ACK or a replaced generation is indeterminate and never replayed', async () => {
