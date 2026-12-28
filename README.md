@@ -27,25 +27,25 @@ dsh --profile pi-tui daemon stop
 
 如已先更新 TUI，请按 [Daemon 指南](docs/user/daemon.md) 受控停止旧 Host 后重启。
 
-### 精确版本配对（0.7.1）
+### 精确版本配对（0.8.0）
 
-**0.7.1 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.3.0-rc.2 <0.3.1-0`，推荐使用 DSH 0.3.0-rc.5**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
+**0.8.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.4.0-rc.1 <0.4.1-0`，推荐使用 DSH 0.4.0-rc.1**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.3.0-rc.5
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.7.1
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.1
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | 状态 |
 |---|---|---|
-| `0.7.1` | `>=0.3.0-rc.2 <0.3.1-0`；推荐 `0.3.0-rc.5` | **本发布版本** |
+| `0.8.0` | `>=0.4.0-rc.1 <0.4.1-0`；推荐 `0.4.0-rc.1` | **本发布版本** |
+| `0.7.1` | `>=0.3.0-rc.2 <0.3.1-0`；推荐 `0.3.0-rc.5` | 历史兼容版本 |
 | `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | 历史兼容版本 |
-| `0.5.6` | `0.2.2-rc.1` | 历史兼容版本 |
 
 **干净安装**：只需执行上面的 DSH 插件安装命令，不需要手动安装 `@deepseek-ai/dsh-client-store`、`zustand` 或 `immer`。Daemon Client 自身启动失败时会提供 `$DSH_HOME/logs/pi-tui-client/startup-*.log` 诊断文件位置；`daemon logs` 仅查看 Host 日志。
 
-npm `@latest` 跟随已发布的稳定线；需要精确复现 0.7.1 时请使用上述固定版本。历史配对见[兼容性指南](docs/user/dsh-compatibility.md)。
+npm `@latest` 跟随已发布的稳定线；需要精确复现 0.8.0 时请使用上述固定版本。历史配对见[兼容性指南](docs/user/dsh-compatibility.md)。
 
 ### 使用 dsh-pi-ctl 安装与升级
 
@@ -66,7 +66,7 @@ dsh-pi-ctl upgrade --check
 dsh-pi-ctl upgrade
 ~~~
 
-需要固定安装或升级至 0.7.1 时，可使用 `dsh-pi-ctl install 0.7.1` 或 `dsh-pi-ctl upgrade 0.7.1`（需已安装兼容的 DSH）。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
+需要固定安装或升级至 0.8.0 时，可使用 `dsh-pi-ctl install 0.8.0` 或 `dsh-pi-ctl upgrade 0.8.0`（需已安装兼容的 DSH）。CTL 不会自动升级 DSH，也不会在安装或升级时自动启动、停止或重启 Host。
 
 ### Next / npm 线（验证）
 
@@ -82,9 +82,9 @@ dsh --profile pi-tui
 
 [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 是可选的独立配套 CLI，面向日常管理、Shell 脚本及 AI Agent。
 支持 PiTUI 启动、安装升级、Daemon 管理、Session 查询/fork/deliverables、消息投递、实时观察、显式实时 Question / Approval 交互、Host Schedule / MCP 管理与 Agent 自动化。
-Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
+Native 业务命令可接入同一用户已运行的本地 Daemon Host 或已认证的 Remote Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
 
-支持 Linux、macOS 和 Windows x64；配套 `dsh-pi-ctl` 0.1.3 的 Native 业务命令基础门槛为稳定版 PiTUI ≥0.6.0 及 Native API 1，其中 `session fork`、`file list`、`interaction`、Schedule/MCP 等 0.7.1 新增 SDK 能力以及长等待行为需要 PiTUI 0.7.1；实际 DSH Runtime 与 Host 兼容性由已安装 SDK 判定，缺失能力会返回 `CTL_SDK_CAPABILITY`。详细兼容性和使用方式见配套项目。
+支持 Linux、macOS 和 Windows x64；配套 `dsh-pi-ctl` 0.2.0 同时兼容 Native API 1/2，支持 Remote Host 接入，并可使用 PiTUI 0.8.0 新增的 Workspace Environment、Queue resume 与搜索参数等 SDK 能力（这些 0.8.0 能力需要 PiTUI 0.8.0）。实际 DSH Runtime 与 Host 兼容性由已安装 SDK 判定，缺失能力会返回 `CTL_SDK_CAPABILITY`。详细兼容性和使用方式见配套项目。
 
 安装与升级方式见上文；执行 `dsh-pi-ctl --help` 查看命令。
 
@@ -93,8 +93,8 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 ### Agent、任务与会话
 
 - **Agent 与工具**：流式 Markdown、Thinking / Tool / Context 展开、审批与 Question、模型与 Reasoning Effort、Plan、Goal 和 Todo；展示 `apply_patch` 多文件 diff、`web_search` / `web_fetch` 元数据及模型语义色徽章。
-- **Session Browser 与 Workspace**：`/sessions` 支持 Workspace / Tree / Flat 视图、Activity / Updated 排序、归档筛选、Pin/Unpin、重命名和 Fork。按 `F2` 查看详情，`Space` 阅读已提交 Transcript，无需切换会话；选中已注册 Workspace 后按 `F3` 重命名、调整顺序、移除注册或批量归档该 Workspace 的全部会话（`Archive all sessions [A]`，需二次确认；不删除目录、文件或 Session）。支持 `/new`、`/resume`、`/fork`、`/rewind`、`--session` 和 `--continue`。Daemon 自动新建可复用符合条件且未被其他 TUI 占用的空白会话；显式恢复仍可有意共享。
-- **Session Hub、终端与 Side**：`/tasks`、`/side list`、`/terminals`（`/term`）共用 Work / Side / Terminals / Team 标签页；Work 保持 DSH 稳定顺序并把结束的终端分支折叠到 `Finished`，Side 支持搜索、重命名、归档/撤销与复制 Session ID。Task Quick 汇总 Work、活跃 Side 与运行中的终端。`/terminals` 支持新建终端（`n`）、Agent/用户控制标记与全屏附加，附加状态栏显示 `Ctrl+]` detach。Team 为只读面板，Subagent 默认展开，已完成的 Job 历史可以按需展开。
+- **Session Browser 与 Workspace**：`/sessions` 支持 Workspace / Tree / Flat 视图、Activity / Updated 排序、归档筛选、Pin/Unpin、重命名和 Fork。按 `F2` 查看详情，`Space` 阅读已提交 Transcript，无需切换会话；选中已注册 Workspace 后按 `F3` 重命名、调整顺序、移除注册、编辑目录环境（`Edit folders`：增删/重排主目录与附加目录、被动探测并标记不可用目录），或批量归档该 Workspace 的全部会话（`Archive all sessions [A]`，需二次确认；不删除目录、文件或 Session）。支持 `/new`、`/resume`、`/fork`、`/rewind`、`--session` 和 `--continue`。Daemon 自动新建可复用符合条件且未被其他 TUI 占用的空白会话；显式恢复仍可有意共享。
+- **Session Hub、终端与 Side**：`/tasks`、`/side list`、`/terminals`（`/term`）共用 Work / Side / Terminals / Team 标签页；Work 保持 DSH 稳定顺序、以紧凑单行展示任务并把结束的终端分支折叠到 `Finished`，Side 支持搜索、重命名、归档/撤销与复制 Session ID。Task Quick 汇总 Work、活跃 Side 与运行中的终端。`/terminals` 支持新建终端（`n`）、Agent/用户控制标记与全屏附加，附加状态栏显示 `Ctrl+]` detach。Team 为只读面板，Subagent 默认展开，已完成的 Job 历史可以按需展开。Queue Manager 在可恢复的已停止队列上提供 `Resume [R]`，通过官方 `resumeQueue` 唤醒 pending inbox（TSP 为原生 `Resume` 动作）。
 - **Side 会话**：`/side [prompt]` 开始、`/side list` 查看列表、`/side quote` 引用回复；`/back`（别名 `/main`）与 `Alt+S` 切换回主对话或最近 Side。Side 拥有独立的模型、草稿、队列、权限与审批上下文，继承的父会话历史默认折叠（`Alt+H` 切换）；不可嵌套，且 `/preset`、`/fork`、`/rewind` 与 `Ctrl+R` 在 Side 中不可用。
 - **Companion 面板**：`/settings → Input & Terminal → Companion pane…` 配置分栏打开模式、宿主适配器（tmux、zellij、wezterm、tern、rex、herdr-app）、最小列宽、分栏比例以及内置 `terminal` / `job` / `subagent` / `side` 面板开关；Session Hub 的相应行可右分栏打开或 `Shift+F` 全屏。插件可通过 Advanced 扩展 API `advanced.companion.panel` 注册并打开自绘 Companion 面板（见[扩展作者指南](docs/extensions/advanced.md)）。
 - **Subagent**：`Settings → Agent → Subagent settings` 支持默认模型及重置；交互式可续聊 Subagent 查看器中 `/model` 切换子会话模型，`Ctrl+V` 可粘贴图片到子会话草稿，`Ctrl+F` / `Ctrl+Shift+F` 搜索子会话记录、`Ctrl+T` / `Alt+T` 与已发布的视觉操作继续可用；仅交互式直系子会话允许 `$EDITOR`，one-shot 与只读嵌套查看器保持只读。
@@ -103,8 +103,8 @@ Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI �
 - **Preset**：裸 `/preset` 打开两页 Catalog + Details——搜索、Built-in/Custom 分组与状态标记，阅读与打开详情不会写入；只有底部的 `Use next` / `Use session` 和 `Set default` 显式动作才会应用预设或保存新会话默认值。`/preset status`、`/preset default [<id>]` 与 `/preset <id>` 保留；官方内置目录包含 `chat` 预设。
 - **Action Cards**：在已完成的根会话回答下方展示官方建议，可通过 `/card` 查看详情、批准、忽略或启用；`Settings → Conversation → Action cards` 控制 Host 开关。
 - **输入与终端操作**：`@file` 补全、图片/普通文件附件、`Ctrl+V` 图片粘贴、`!` 和 `!!` Shell、外部编辑器和可编辑的 Footer。Windows 下 `!`/`!!` 在 Host 使用官方 PowerShell；sandbox 使用 DSH ACL 后端（partial enforcement），Windows 没有原生命令/变量/git 补全（普通路径补全保留）。
-- **阅读与搜索**：`/display` 切换 Full / Focus / Compact（未配置时默认 Compact，已有显式偏好不变）；Transcript View / Full 搜索、卡片折叠、`Ctrl+R` 历史输入搜索。Daemon 使用 Host 历史，支持跨 Client 搜索、增量结果及自动分页；上下方向键召回当前 Session 的输入，未使用的空白 Session 可临时借用同目录历史。`/sessions`、`/tasks`、`/schedule`、选择器、键位、模型设置与插件列表的搜索使用官方文本搜索索引；归档会话不进入历史搜索。
-- **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台（含 OAuth 诊断）、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。Plugin Manager 可用大写 `U` 只读批量检查 Registry 更新，并在 Update 完成页显式重试需要批准的构建；`/settings → Host` 提供 Remote access 与状态优先的 Daemon setup 页面。
+- **阅读与搜索**：`/display` 切换 Full / Focus / Compact（未配置时默认 Compact，已有显式偏好不变）；Transcript View / Full 搜索、卡片折叠、`Ctrl+R` 历史输入搜索。Daemon 使用 Host 历史，支持跨 Client 搜索、增量结果及自动分页；上下方向键召回当前 Session 的输入，未使用的空白 Session 可临时借用同目录历史。`/sessions` 的 Session 内容搜索采用流式结果，显示真实索引状态、索引中有限自动重试、显式 `Load more matches` 续页与消毒后匹配高亮/智能摘录；`/sessions`、`/tasks`、`/schedule`、选择器、键位、模型设置与插件列表的搜索使用官方文本搜索索引；归档会话不进入历史搜索。
+- **Settings / 插件**：统一自适应 Settings 布局、分组配置编辑、Web Search / Fetch 与 MCP 工作台（含 OAuth 诊断）、Computer Use 应用管理、Provider 登录和凭据、审批、Plugin Manager、动态 Extension Settings 及 Client-local `./tui` 扩展加载。`Settings → Agent` 新增 `Default Team mode`（并随根会话 `/model` 的 Team mode 提交同步默认值）与 `Auxiliary models`（共享默认辅助模型及各活动任务槽位的模型/reasoning effort 覆盖）；适用于 TUI 的 Turn 自动去重官方 `behavior:progress-updates` 提示段落。Plugin Manager 可用大写 `U` 只读批量检查 Registry 更新，并在 Update 完成页显式重试需要批准的构建；`/settings → Host` 提供 Remote access 与状态优先的 Daemon setup 页面。
 - **图像与交付**：受终端能力约束的图片、静态 SVG、图表、`/view-image`、`/deliverables`、`/export`；支持 Kitty、SIXEL 和受支持的 iTerm2 图像路径。
 
 ### 常用命令和快捷键
@@ -160,7 +160,7 @@ Windows 支持独立 Host、交互式 Daemon Client、管理命令、官方 Web 
 
 在 Linux / macOS 上，显式 `daemon stop` / `daemon restart` 停止或替换 Host 后，安全空闲的 PiTui Client 会等待最多 60 秒连接同一 Profile 内的兼容新 Host，并恢复原已提交 Session 或 sessionless 视图；不会启动、停止 Host 或重放工作，Windows 需手动恢复。详见 [Daemon 用户指南](docs/user/daemon.md)。
 
-仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 DSH runtime（例如 0.6.0 / DSH 0.2.2 → 0.7.0 / DSH 0.3.0）或协议边界时须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/user/daemon.md)。
+仅在相同 DSH Runtime 且 Host/Client 协议兼容时，更新插件后旧 Host 才可继续服务；需要采用新 Host 代码时显式执行 `daemon restart`。跨越 DSH runtime（例如 0.7.1 / DSH 0.3.0 → 0.8.0 / DSH 0.4.0-rc.1）或协议边界时须遵循前述先停止再升级流程。兼容的已有服务定义无需例行卸载，详见 [Daemon 指南](docs/user/daemon.md)。
 
 ## 多客户端接入
 
@@ -221,7 +221,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 `@xmoon76/dsh-pi-tui/native-client` 是面向第三方应用及自动化程序的类型化、无界面 ESM API。支持 Linux、macOS 和 Windows x64，要求 Node.js `^24.22.3 || >=26.13.1` 及处于 [DSH 兼容窗口](docs/user/dsh-compatibility.md#semver-window-matching) 内的已安装 DSH 运行时。
 
-通过 `attachNativeClient` 连接已运行的同用户本地 Host，调用官方 Session、Workspace、Prompt、Command、Job、文件/目录、附件、Host Schedule 与 MCP manager 能力；支持 `forkSession`、`listFiles` 以及 `interactionMode: 'live-query'` 下的 `readPendingInteractions` / `answerQuestion` / `respondApproval`，订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
+通过 `attachNativeClient` 连接已运行的同用户本地 Host，或通过 `attachRemoteNativeClient` / `loginNativeRemote` / `logoutNativeRemote` 接入已认证的 Remote Host（显式交互式登录、凭据缓存、仅缓存 attach、本地 logout）。Native API 2 支持 Host 绝对文件路径与可选 `hostId`/`baseFile`、Workspace 环境读写与被动资源检查、`resumeQueue()`、带 `archived`/`expanded`/`seen`/`continuation` 与 `available`/`complete`/`progressState` 的 `searchSessions`、Schedule `workspaceId`/`cwd` 互斥创建目标，以及 `forkSession`、`listFiles`、`observeJobs`、`interactionMode: 'live-query'` 下的 `readPendingInteractions` / `answerQuestion` / `respondApproval` 和 Host Schedule / MCP manager 能力；订阅会话状态，并按需提供审批、问题及会话级 MCP / System Prompt。不会自动启动 Host、TUI、Web 或 ACP；关闭 Client 不会停止 Host。
 
 完整 API、安装入口、身份验证与结果语义见 [Native Client 指南](docs/user/native-client.md)。
 
@@ -239,7 +239,7 @@ Daemon 是 Linux、macOS 和 Windows 上的唯一运行模式；不支持的平�
 
 ## 设置、扩展与开发
 
-`/settings` 是统一的自适应全屏设置入口，支持分组编辑、Web Search / Fetch 与 MCP Servers 工作台、Computer Use 应用管理、Remote access、Daemon setup、Subagent settings 与 Companion pane 配置；`/plugins`、`/footer`、`/keybindings` 是快捷入口，`/keybindings conflicts` 直接打开 Keyboard shortcuts 的 Conflicts 视图。Host 配置以官方回读确认，当前 Client 的 `./tui` 激活状态与 Host 包是否启用是不同事实。
+`/settings` 是统一的自适应全屏设置入口，支持分组编辑、Web Search / Fetch 与 MCP Servers 工作台、Computer Use 应用管理、Remote access、Daemon setup、Subagent settings、Default Team mode、Auxiliary models 与 Companion pane 配置；`/plugins`、`/footer`、`/keybindings` 是快捷入口，`/keybindings conflicts` 直接打开 Keyboard shortcuts 的 Conflicts 视图。Host 配置以官方回读确认，当前 Client 的 `./tui` 激活状态与 Host 包是否启用是不同事实。
 
 扩展按 **Stable / Advanced / Unstable** 三层发布，详见 [扩展作者指南](docs/extensions/authoring.md)、[Stable API](docs/extensions/stable.md) 和 [兼容性分层](docs/extensions/tiers.md)。Advanced 层提供 `advanced.companion.panel` 能力，插件可通过 `ui.companion.registerPanel` / `openPanel` 注册并打开 Companion 面板，见 [Advanced 指南](docs/extensions/advanced.md)。支持 Client-local `./tui` 加载与按包持久设置；尚未交付 Forge 或 Plugin Marketplace。
 

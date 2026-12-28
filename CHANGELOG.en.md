@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### Compatibility and upgrade
+
+0.8.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.4.0-rc.1 <0.4.1-0`. The recommended exact pairing is DSH **0.4.0-rc.1** (the exact qualification target for this release).
+
+Upgrading from DSH 0.3.x to 0.4.0-rc.1 crosses a DSH runtime and is not a hot upgrade. Finish in-flight Turns and Jobs, back up the Profile, Sessions and required data, and explicitly stop the old Host with its matching CLI before installing the matched new DSH and TUI; see the [compatibility guide](docs/user/dsh-compatibility.md) for data migration and rollback.
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.1
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.0
+dsh --profile pi-tui
+```
+
+The companion CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) can also install or upgrade PiTUI:
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.2.0
+dsh-pi-ctl install 0.8.0
+dsh-pi-ctl tui
+```
+
+For an existing PiTUI installation:
+
+```sh
+dsh-pi-ctl upgrade 0.8.0 --check
+dsh-pi-ctl upgrade 0.8.0
+```
+
+CTL does not upgrade DSH or start, stop or restart the Host automatically. Version 0.2.0 is compatible with both Native API 1 and 2; the new 0.8.0 SDK capabilities and Remote Host access require PiTUI 0.8.0.
+
+Historical compatible pairings: `@deepseek-ai/dsh@0.3.0-rc.5` + `@xmoon76/dsh-pi-tui@0.7.1`; `@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`.
+
+### Breaking changes and migration
+
+- **DSH `0.4.0-rc.1` runtime floor and upstream feature withdrawal:** 0.8.0 supports only DSH `>=0.4.0-rc.1 <0.4.1-0` and no longer supports 0.3.x runtimes; changing runtimes requires stopping the old Host and reinstalling as described above. With DSH `0.4.0-rc.1`, the upstream-retired live Workflow/Ralph entry points and dynamic CUA PTC switch are no longer provided: built-in Presets and Web routes no longer mount live Workflow capabilities, Plugin Manager no longer lists the retired experimental Ralph plugin, and PTC execution in `Settings → Tools → Computer Use` is now a read-only fact with no action to enable persistent PTC. Historical Workflow records remain readable and searchable in read-only form.
+- **Native Client moves to API 2:** `NATIVE_CLIENT_API_VERSION` rises from 1 to 2, with incompatible public input and semantics changes for file APIs. `readFile` / `listFiles` now require absolute Host paths and accept an optional `hostId` (omitted means the local Host); `readFile` accepts a relative path only with an explicit absolute `baseFile`, and `listFiles` no longer accepts `'.'` for the workspace root — pass an absolute Host directory instead. Callers using API 1 relative or dot paths must adapt and check the version during initialization.
+- **Native Client search and Schedule contract updates:** `searchSessions` now returns `available` / `complete` and collects the official streamed search results through the `done` frame; `available: false` is the official no-index answer (not a transport failure), `complete: false` means some stored history is not indexed yet, and a stream that ends before `done` settles as `unavailable` rather than a successful empty list. Schedule creation targets (`target.create`) support the official `workspaceId`, and `target.create.workspaceId` and `cwd` are mutually exclusive and cannot be supplied together. Both TUI and Native paths preserve an explicit Workspace target.
+- **Job observation aligns with official `observeJobs`:** Native Client `observeJobs` (and Job lists based on it) observes only detached or otherwise non-attached background Jobs of that Session plus the same non-attached unowned Jobs; an attached foreground Job is omitted until it detaches.
+
+### Added
+
+#### Session Workspace and search
+
+- **Workspace environment editing:** Session Workspace folder actions gain an `Edit folders` page for viewing the main and additional folders, adding folders through the Host directory chooser, reordering the main folder, and removing folders (keeping at least one), saved through the official Workspace environment API. The page passively checks folder availability and marks the main folder and unavailable folders with `[main]` / `[unavailable]`; a refused write keeps the draft, and an indeterminate outcome is never retried automatically. TSP shares the Workspace environment facts; interactive folder editing is not yet available there.
+- **Streaming Session content search and paging:** Session content search now streams results with truthful index status, performs bounded automatic retries while indexing (at most 6 attempts), and preserves earlier results with a retryable error on failure. An explicit `Load more matches` action pages forward, keeping loaded results and ending paging when a page adds nothing new. Match excerpts are sanitized before highlighting and intelligently windowed around the hit by display width without corrupting control sequences. PiTUI and TSP share loading, indexing, load-more and failure status semantics; interactive load-more cards are not yet available in TSP.
+
+#### Queue, Team and model settings
+
+- **Stopped-queue recovery:** the Queue Manager offers `Resume [R]` (PiTUI) and a native `Resume` action (TSP) for a resumable queue that is authoritatively idle with pending inbox work, waking the stopped pending inbox through the official `resumeQueue`. When resumable, PiTUI shows `Resume [R]` in place of `Steer [S]` in the Browse action bar. Resume confirms only Host wake admission (`Queue resume requested`), never Turn completion, and is never triggered automatically; the Dock hint points users to Queue.
+- **Default Team mode:** `Settings → Agent → Default Team mode` adds an `On` / `Off` switch (hidden when the Host exposes no `agent-team` settings), with its saved value confirmed by authoritative Host readback. A committed Team mode change from a root-session `/model` selector now also syncs `agent-team.defaultEnabled` to the same value (matching the official Web frontend); a failed default save never rolls back the committed Session change and instead shows one non-blocking notice.
+- **Auxiliary models settings page:** `Settings → Agent → Auxiliary models` adds a settings page (hidden when the Host exposes no `auxiliary-model` namespace) for configuring the shared default auxiliary model and model/reasoning-effort overrides for each active auxiliary task slot. The model directory reflects official auxiliary-slot information and refreshes on the official change event.
+
+#### Native Client
+
+- **Remote Native Client SDK:** `@xmoon76/dsh-pi-tui/native-client` adds `attachRemoteNativeClient`, `loginNativeRemote`, `logoutNativeRemote` and typed Remote identity/status, supporting authenticated attachment to a Remote Host through a canonical HTTP(S) base URL and an explicit interactive login with hidden input. Login credentials are persisted only by explicit login, attach is cache-only and never falls back to Local, and logout clears only the local cache; a Remote Host must present a strict schema-2 identity, and a legacy schema-1 Host returns `REMOTE_NATIVE_UNSUPPORTED`. Local Native Client behavior is unchanged.
+- **Additive Native API 2 capabilities:** Local and Remote Native Clients both add `NativeSession.resumeQueue()` (wake admission for a stopped queue, with queue mutability enforced by the Host) and Workspace environment capabilities for reading `environmentId` / `additionalPaths`, replacing the full resource list with `updateWorkspaceEnvironment`, and passively checking Host-side resource availability with `checkWorkspaceEnvironmentResources` (following Host-platform path rules). `searchSessions` adds `archived` (defaults to `'include'` for Native API 2 backward compatibility) / `expanded` / `seen` / `continuation` options and passes through the official `progressState` (`'indexing' | 'settled' | 'failed'`).
+
+### Changed
+
+- **Session Hub Work single-line layout:** each Work task now renders on one compact physical line, keeping the selection pointer, tree prefix, selected-label marquee window, weak secondary metadata and right-aligned semantic status; Subagent rows no longer repeat `subagent ·`, and Job rows do not repeat a kind already present in the label. The `Finished (N)` header is placed above pure-finished rows, between active and finished rows when mixed, and pinned to the viewport top while scrolling the history; narrow widths degrade metadata in stages while preserving status and a minimum label width. The Work preview reorganizes Subagent/Job facts (deduplicated status header, dim field labels, external leaves showing `Access: no local session` and a short ID, and a `Latest` heading omitted when no log line fits), with pointer hit regions aligned to the painted line.
+- **TUI progress-update dedupe:** TUI-eligible turns retain the official `behavior:progress-updates` prompt section with its text emptied so it no longer duplicates the TUI's own progress setting; non-TUI, subagent and Side turns are unchanged, and the TUI progress setting remains the sole authority.
+- **Preset, Web route and copy alignment with DSH `0.4.0-rc.1`:** built-in official Presets and Web routes are synced with DSH `0.4.0-rc.1`, including the official `progress-updates` section and the updated Web route set; TSP Preset guide copy is synced with the official `0.4.0-rc.1` wording and drops the retired workflow references.
+
+### Fixed
+
+- **CUA fixed-choice approvals:** fixed CUA fixed-choice approvals rendering a free-text input or an extra `Other` row in PiTUI and TSP; only the officially offered fixed options are shown now, preserving the original question, details, labels and answer without exposing a custom-answer path.
+- **Content search under archive filters:** fixed `/sessions` briefly leaking an old Only/Show content-search results page into Hide when switching to Hide while local archive membership is still unknown; the old page is now cleared before the exclude search settles.
+
 ## [0.7.1] - 2026-12-26
 
 ### Compatibility and upgrade
@@ -2591,7 +2664,8 @@ Users who must keep DSH `0.1.1-rc.2` should use `@xmoon76/dsh-pi-tui@0.3`.
 - Fullscreen layout, Ctrl+F transcript search, theme system.
 - Single-package release model.
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.5.9...v0.6.0

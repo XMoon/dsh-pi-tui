@@ -19,6 +19,7 @@ import {
   admitPublicObservation,
   evaluatePublicGlobalCandidate,
   formatUnknownProcessDiagnostic,
+  isTransientLinuxArgvObservation,
   parseDarwinProcargs,
   parseDarwinProcargsArgv,
   parseLinuxCommandLine,
@@ -28,6 +29,7 @@ import {
   publicCaptureDisposition,
   publicExecutableMatches,
   publicNamedEntryCandidate,
+  settlePublicGlobalCandidate,
   startedBeforeBaseline,
   decodePidSlots,
   publicPathPresence,
@@ -394,6 +396,208 @@ test('global candidate evaluation treats executable as positive-exclusion only a
     role: 'local-host.mjs',
   })
   assert.equal(plausible.kind, 'candidate')
+})
+
+const LINUX_CANDIDATE_BASIC = {
+  kind: 'ok',
+  platform: 'linux',
+  pid: 4321,
+  uid: 501,
+  ppid: 4320,
+  pgid: 4321,
+  sid: 4321,
+  state: 'R',
+  comm: 'MainThread',
+  name: 'MainThread',
+  startTicks: '100',
+}
+const TRANSIENT_EMPTY_CMDLINE = {
+  kind: 'unknown',
+  code: 'ARGV_FRAMING',
+  cmdlineBytes: 0,
+  trailingByte: null,
+}
+const NODE_EXECUTABLE = { kind: 'ok', executable: '/usr/bin/node' }
+
+test('a transient empty Linux cmdline that exits converges to gone instead of unknown', () => {
+  let waits = 0
+  let basicReads = 0
+  let executableReads = 0
+  let argvReads = 0
+  const result = settlePublicGlobalCandidate({
+    identity: LINUX_CANDIDATE_BASIC,
+    readBasic: () => {
+      basicReads += 1
+      return { kind: 'gone' }
+    },
+    readExecutable: () => {
+      executableReads += 1
+      return NODE_EXECUTABLE
+    },
+    readArgv: () => {
+      argvReads += 1
+      return TRANSIENT_EMPTY_CMDLINE
+    },
+    expectedExecutable: '/usr/bin/node',
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+    attempts: 4,
+    delayMs: 1,
+    wait: () => { waits += 1 },
+  })
+  assert.deepEqual(result, { kind: 'gone' })
+  assert.equal(waits, 1)
+  assert.equal(basicReads, 1)
+  assert.equal(executableReads, 1)
+  assert.equal(argvReads, 1)
+})
+
+test('a transient empty Linux cmdline that completes exec settles to target or non-target argv', () => {
+  for (const [expectedKind, recoveredArgv] of [
+    ['candidate', { kind: 'ok', entry: REAL_ENTRY, argv: ['/usr/bin/node', REAL_ENTRY] }],
+    ['not-target', { kind: 'ok', entry: null, argv: ['/usr/bin/node', '-e', ''] }],
+  ]) {
+    let waits = 0
+    let basicReads = 0
+    let executableReads = 0
+    let argvReads = 0
+    const result = settlePublicGlobalCandidate({
+      identity: LINUX_CANDIDATE_BASIC,
+      readBasic: () => {
+        basicReads += 1
+        return LINUX_CANDIDATE_BASIC
+      },
+      readExecutable: () => {
+        executableReads += 1
+        return NODE_EXECUTABLE
+      },
+      readArgv: () => {
+        argvReads += 1
+        return argvReads === 1 ? TRANSIENT_EMPTY_CMDLINE : recoveredArgv
+      },
+      expectedExecutable: '/usr/bin/node',
+      entry: REAL_ENTRY,
+      role: 'local-host.mjs',
+      attempts: 4,
+      delayMs: 1,
+      wait: () => { waits += 1 },
+    })
+    assert.equal(result.kind, expectedKind)
+    assert.deepEqual(result.argv.argv, recoveredArgv.argv)
+    assert.equal(waits, 1)
+    assert.equal(basicReads, 2)
+    assert.equal(executableReads, 2)
+    assert.equal(argvReads, 2)
+  }
+})
+
+test('persistent transient or malformed Linux argv framing stays fail-closed unknown', () => {
+  assert.equal(isTransientLinuxArgvObservation(TRANSIENT_EMPTY_CMDLINE), true)
+  assert.equal(isTransientLinuxArgvObservation({
+    kind: 'unknown', code: 'ARGV_FRAMING', cmdlineBytes: 10, trailingByte: 100,
+  }), false)
+  assert.equal(isTransientLinuxArgvObservation({
+    kind: 'unknown', code: 'ARGV_UNREADABLE',
+  }), false)
+
+  let waits = 0
+  let basicReads = 0
+  let executableReads = 0
+  let argvReads = 0
+  const pending = settlePublicGlobalCandidate({
+    identity: LINUX_CANDIDATE_BASIC,
+    readBasic: () => {
+      basicReads += 1
+      return LINUX_CANDIDATE_BASIC
+    },
+    readExecutable: () => {
+      executableReads += 1
+      return NODE_EXECUTABLE
+    },
+    readArgv: () => {
+      argvReads += 1
+      return TRANSIENT_EMPTY_CMDLINE
+    },
+    expectedExecutable: '/usr/bin/node',
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+    attempts: 3,
+    delayMs: 1,
+    wait: () => { waits += 1 },
+  })
+  assert.equal(pending.kind, 'unknown')
+  assert.equal(pending.argv.code, 'ARGV_FRAMING')
+  assert.equal(pending.argv.cmdlineBytes, 0)
+  assert.equal(pending.argv.trailingByte, null)
+  assert.equal(waits, 2)
+  assert.equal(basicReads, 3)
+  assert.equal(executableReads, 3)
+  assert.equal(argvReads, 3)
+
+  let malformedWaits = 0
+  let malformedBasicReads = 0
+  let malformedReads = 0
+  const malformed = settlePublicGlobalCandidate({
+    identity: LINUX_CANDIDATE_BASIC,
+    readBasic: () => {
+      malformedBasicReads += 1
+      return LINUX_CANDIDATE_BASIC
+    },
+    readExecutable: () => NODE_EXECUTABLE,
+    readArgv: () => {
+      malformedReads += 1
+      return { kind: 'unknown', code: 'ARGV_FRAMING', cmdlineBytes: 10, trailingByte: 100 }
+    },
+    expectedExecutable: '/usr/bin/node',
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+    attempts: 3,
+    delayMs: 1,
+    wait: () => { malformedWaits += 1 },
+  })
+  assert.equal(malformed.kind, 'unknown')
+  assert.equal(malformed.argv.code, 'ARGV_FRAMING')
+  assert.equal(malformed.argv.cmdlineBytes, 10)
+  assert.equal(malformed.argv.trailingByte, 100)
+  assert.equal(malformedWaits, 0)
+  assert.equal(malformedBasicReads, 0)
+  assert.equal(malformedReads, 1)
+})
+
+test('a reused PID during transient argv retry is never merged into the original candidate', () => {
+  let waits = 0
+  let basicReads = 0
+  let executableReads = 0
+  let argvReads = 0
+  const result = settlePublicGlobalCandidate({
+    identity: LINUX_CANDIDATE_BASIC,
+    readBasic: () => {
+      basicReads += 1
+      return { ...LINUX_CANDIDATE_BASIC, startTicks: '101', comm: 'other', name: 'other' }
+    },
+    readExecutable: () => {
+      executableReads += 1
+      return NODE_EXECUTABLE
+    },
+    readArgv: () => {
+      argvReads += 1
+      return argvReads === 1
+        ? TRANSIENT_EMPTY_CMDLINE
+        : { kind: 'ok', entry: REAL_ENTRY, argv: ['/usr/bin/node', REAL_ENTRY] }
+    },
+    expectedExecutable: '/usr/bin/node',
+    entry: REAL_ENTRY,
+    role: 'local-host.mjs',
+    attempts: 4,
+    delayMs: 1,
+    wait: () => { waits += 1 },
+  })
+  assert.equal(result.kind, 'unknown')
+  assert.equal(result.argv.code, 'TORN_OBSERVATION')
+  assert.equal(waits, 1)
+  assert.equal(basicReads, 1)
+  assert.equal(executableReads, 1)
+  assert.equal(argvReads, 1)
 })
 
 
