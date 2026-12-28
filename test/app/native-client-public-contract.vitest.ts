@@ -127,6 +127,9 @@ import type {
   NativeSubagentModelSettingsInput,
   NativeSubagentModelSettingsMutationResult,
   NativeSessionQueuedItem,
+  NativeSessionSearchArchived,
+  NativeSessionSearchOptions,
+  NativeSessionSearchProgressState,
   NativeSessionSearchResult,
   NativeSessionState,
   NativeSessionSummary,
@@ -135,6 +138,10 @@ import type {
   NativeStoredImage,
   NativeUnknownFailure,
   NativeWaitOptions,
+  NativeWorkspace,
+  NativeWorkspaceEnvironment,
+  NativeWorkspaceEnvironmentCheckResult,
+  NativeWorkspaceEnvironmentResource,
   NativeWorkspaceRoster,
   NativeWorkspaceSummary,
 } from '../../src/app/remote-process/native-client.ts'
@@ -368,6 +375,45 @@ const _workspaceRosterShape: AssertAssignable<NativeWorkspaceRoster, {
 }> = true
 const _workspaceRosterIsNotBareArray:
   AssertEqual<NativeWorkspaceRoster extends readonly unknown[] ? true : false, false> = true
+const _workspaceShape: AssertEqual<NativeWorkspace, {
+  readonly workspaceId: string
+  readonly path: string
+  readonly title: string
+  readonly environmentId?: string
+}> = true
+const _workspaceEnvironmentResourceShape: AssertEqual<NativeWorkspaceEnvironmentResource, {
+  readonly kind: 'dir'
+  readonly path: string
+}> = true
+const _workspaceEnvironmentShape: AssertEqual<NativeWorkspaceEnvironment, {
+  readonly environmentId: string
+  readonly resources: readonly NativeWorkspaceEnvironmentResource[]
+}> = true
+const _workspaceEnvironmentCheckShape: AssertEqual<NativeWorkspaceEnvironmentCheckResult, {
+  readonly unavailable: readonly NativeWorkspaceEnvironmentResource[]
+}> = true
+const _workspaceSummaryEnvironmentShape: AssertEqual<
+  Pick<NativeWorkspaceSummary, 'environmentId' | 'additionalPaths'>,
+  { readonly environmentId?: string; readonly additionalPaths?: readonly string[] }
+> = true
+const _updateWorkspaceEnvironmentMethod: AssertEqual<
+  NativeClient['updateWorkspaceEnvironment'],
+  (
+    environmentId: string,
+    resources: readonly NativeWorkspaceEnvironmentResource[],
+  ) => Promise<NativeMutationResult<NativeWorkspaceEnvironment>>
+> = true
+const _checkWorkspaceEnvironmentResourcesMethod: AssertEqual<
+  NativeClient['checkWorkspaceEnvironmentResources'],
+  (
+    resources: readonly NativeWorkspaceEnvironmentResource[],
+    options?: NativeReadOptions,
+  ) => Promise<NativeCancellableReadResult<NativeWorkspaceEnvironmentCheckResult>>
+> = true
+const _workspaceEnvironmentUpdateUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeClient['updateWorkspaceEnvironment']>>> ? true : false,
+  false
+> = true
 const _archiveResultShape: AssertAssignable<NativeSessionArchiveResult, {
   readonly archivedSessionIds: readonly string[]
 }> = true
@@ -620,12 +666,41 @@ const _sessionInfoShape: AssertAssignable<NativeSessionInfo, {
   readonly delegationDepth?: number
   readonly agentPreset?: string
 }> = true
-const _searchShape: AssertAssignable<NativeSessionSearchResult, {
+const _searchShape: AssertEqual<NativeSessionSearchResult, {
   readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]
   readonly hasMore: boolean
   readonly available: boolean
   readonly complete: boolean
+  readonly progressState?: NativeSessionSearchProgressState
 }> = true
+const _searchOptionsShape: AssertEqual<NativeSessionSearchOptions, {
+  readonly signal?: AbortSignal
+  readonly archived?: NativeSessionSearchArchived
+  readonly expanded?: boolean
+  readonly seen?: readonly string[]
+  readonly continuation?: boolean
+}> = true
+const _searchArchivedShape: AssertEqual<NativeSessionSearchArchived, 'exclude' | 'include' | 'only'> = true
+const _searchProgressShape: AssertEqual<NativeSessionSearchProgressState, 'indexing' | 'settled' | 'failed'> = true
+const _searchSessionsMethod: AssertEqual<
+  NativeClient['searchSessions'],
+  (
+    query: string,
+    options?: NativeSessionSearchOptions,
+  ) => Promise<NativeCancellableReadResult<NativeSessionSearchResult>>
+> = true
+const _resumeQueueMethod: AssertEqual<
+  NativeSession['resumeQueue'],
+  () => Promise<NativeAdmissionResult<undefined>>
+> = true
+const _remoteClientInheritsAdditions: AssertEqual<
+  Pick<NativeRemoteClient, 'searchSessions' | 'updateWorkspaceEnvironment' | 'checkWorkspaceEnvironmentResources'>,
+  Pick<NativeClient, 'searchSessions' | 'updateWorkspaceEnvironment' | 'checkWorkspaceEnvironmentResources'>
+> = true
+const _resumeQueueUnknownHasNoCommandId: AssertEqual<
+  'commandId' extends keyof UnknownOf<Awaited<ReturnType<NativeSession['resumeQueue']>>> ? true : false,
+  false
+> = true
 const _queuedItemShape: AssertAssignable<NativeSessionQueuedItem, {
   readonly id: string
   readonly placement: 'queued' | 'steering' | 'context'
@@ -1320,6 +1395,56 @@ test('the packed native-client declaration exports the Remote identity and typed
   assert.doesNotMatch(declaration, /^import\s/m)
 })
 
+test('the packed native-client declaration exports structural workspace environment, search and queue additions without leakage', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of [
+    'NativeSessionSearchArchived',
+    'NativeSessionSearchOptions',
+    'NativeSessionSearchProgressState',
+    'NativeWorkspaceEnvironment',
+    'NativeWorkspaceEnvironmentCheckResult',
+    'NativeWorkspaceEnvironmentResource',
+  ]) {
+    assert.match(declaration, new RegExp(`\\b(?:interface|type) ${name}\\b`))
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /declare const NATIVE_CLIENT_API_VERSION: 2;/)
+  assert.match(declaration, /resumeQueue\(\): Promise<NativeAdmissionResult<undefined>>;/)
+  assert.match(declaration,
+    /updateWorkspaceEnvironment\(environmentId: string, resources: readonly NativeWorkspaceEnvironmentResource\[\]\): Promise<NativeMutationResult<NativeWorkspaceEnvironment>>;/)
+  assert.match(declaration,
+    /checkWorkspaceEnvironmentResources\(resources: readonly NativeWorkspaceEnvironmentResource\[\], options\?: NativeReadOptions\): Promise<NativeCancellableReadResult<NativeWorkspaceEnvironmentCheckResult>>;/)
+  assert.match(declaration,
+    /searchSessions\(query: string, options\?: NativeSessionSearchOptions\): Promise<NativeCancellableReadResult<NativeSessionSearchResult>>;/)
+  assert.doesNotMatch(declaration,
+    /@deepseek-ai|RemoteResult|\bSessionId\b|\bEnvironmentId\b|\bWorkspaceId\b|\bEnvironmentView\b|\bEnvironmentResource\b|\bSessionSearchStreamRequest\b/)
+  for (const name of [
+    'executeNativeResumeQueue',
+    'workspaceCreateResultOf',
+    'updateNativeWorkspaceEnvironment',
+    'checkNativeWorkspaceEnvironmentResources',
+    'buildNativeSessionSearchRequest',
+    'executeNativeSessionSearch',
+    'NativeWorkspaceEnvironmentUpdateSource',
+    'NativeWorkspaceEnvironmentCheckDeps',
+    'NativeResumeQueueSource',
+    'NativeSessionSearchDeps',
+  ]) {
+    assert.doesNotMatch(declaration, new RegExp(`\\b${name}\\b`), `the packed declaration must not expose ${name}`)
+  }
+  assert.doesNotMatch(declaration, /^import\s/m)
+  const regions = [...declaration.matchAll(/\/\/#region\s+(\S+)/gu)].map(match => match[1])
+  for (const region of regions) {
+    assert.match(
+      region ?? '',
+      /^src\/(?:app\/remote-process\/native-client(?:-(?:interactions|files|fork|schedule|mcp))?|runtime\/remote\/pi-tui-native-contributions-types)\.d\.ts$/,
+      `the packed declaration must not expose a new region: ${String(region)}`,
+    )
+  }
+})
+
 test('the packed native-client declaration exports structural fork types with no Host type leakage', () => {
   const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
   const exported = declaration.split('\n').find(line => line.startsWith('export {'))
@@ -1793,6 +1918,154 @@ describe('one-shot Workspace baseline reader', () => {
     assert.equal(result.kind, 'stale')
     assert.equal(disposed, true)
     assert.equal(listeners.size, 0)
+  })
+
+  test('projects default environment ids and detached additional paths in Host order', async () => {
+    const generation = { id: 1 }
+    const singleResources = [{ kind: 'dir', path: '/host/single' }]
+    const multiResources = [
+      { kind: 'dir', path: '/host/main' },
+      { kind: 'dir', path: '/host/extra-1' },
+      { kind: 'dir', path: '/host/extra-2' },
+    ]
+    const environments = [
+      { environmentId: 'env-single', resources: singleResources, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+      { environmentId: 'env-multi', resources: multiResources, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+    ]
+    const rows = [
+      {
+        workspaceId: 'workspace-single',
+        path: '/host/single',
+        title: 'Single',
+        sessionIds: ['session-single'],
+        defaultEnvironmentId: 'env-single',
+      },
+      {
+        workspaceId: 'workspace-multi',
+        path: '/host/main',
+        title: 'Multi',
+        sessionIds: ['session-a', 'session-b'],
+        defaultEnvironmentId: 'env-multi',
+      },
+    ]
+    let disposed = 0
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: 'baseline',
+            value: { items: rows, environments, archivedSessionIds: [], pinnedSessionIds: [] },
+          }
+        },
+        dispose: () => { disposed += 1 },
+      }),
+      generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.deepEqual(result, {
+      kind: 'ok',
+      value: {
+        items: [
+          {
+            workspaceId: 'workspace-single',
+            path: '/host/single',
+            title: 'Single',
+            sessionIds: ['session-single'],
+            environmentId: 'env-single',
+            additionalPaths: [],
+          },
+          {
+            workspaceId: 'workspace-multi',
+            path: '/host/main',
+            title: 'Multi',
+            sessionIds: ['session-a', 'session-b'],
+            environmentId: 'env-multi',
+            additionalPaths: ['/host/extra-1', '/host/extra-2'],
+          },
+        ],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    })
+    multiResources[0]!.path = '/late-main'
+    environments[1]!.environmentId = 'env-late'
+    environments.push({ environmentId: 'env-extra', resources: [{ kind: 'dir', path: '/host/late' }], createdAt: '', updatedAt: '' })
+    rows[0]!.sessionIds.push('late-session')
+    rows[1]!.defaultEnvironmentId = 'env-late'
+    assert.deepEqual(result.kind === 'ok' ? result.value.items[1].additionalPaths : undefined,
+      ['/host/extra-1', '/host/extra-2'])
+    assert.equal(result.kind === 'ok' ? result.value.items[1].environmentId : undefined, 'env-multi')
+    assert.deepEqual(result.kind === 'ok' ? result.value.items[0].sessionIds : undefined, ['session-single'])
+    assert.equal(disposed, 1)
+  })
+
+  test('a defaultEnvironmentId without environments keeps only the environment id', async () => {
+    const generation = { id: 1 }
+    const result = await readNativeWorkspaceBaseline({
+      follow: () => ({
+        async *[Symbol.asyncIterator]() {
+          yield {
+            type: 'baseline',
+            value: {
+              items: [{
+                workspaceId: 'workspace-id-only',
+                path: '/host/main',
+                title: 'Id only',
+                sessionIds: [],
+                defaultEnvironmentId: 'env-main',
+              }],
+              archivedSessionIds: [],
+              pinnedSessionIds: [],
+            },
+          }
+        },
+        dispose: () => {},
+      }),
+      generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+      lifetime: new AbortController().signal,
+      isClosed: () => false,
+    }, unavailable)
+    assert.equal(result.kind, 'ok')
+    if (result.kind !== 'ok') throw new Error('unreachable')
+    assert.equal(result.value.items[0]?.environmentId, 'env-main')
+    assert.equal(Object.hasOwn(result.value.items[0] ?? {}, 'additionalPaths'), false)
+  })
+
+  test('malformed environment baselines fail as invalid responses', async () => {
+    const generation = { id: 1 }
+    const complete = { archivedSessionIds: [] as string[], pinnedSessionIds: [] as string[] }
+    const environment = { environmentId: 'env-1', resources: [{ kind: 'dir', path: '/host/a' }] }
+    const row = {
+      workspaceId: 'workspace-a',
+      path: '/host/a',
+      title: 'A',
+      sessionIds: [],
+      defaultEnvironmentId: 'env-1',
+    }
+    const cases: readonly unknown[] = [
+      { type: 'baseline', value: { items: [], environments: 'not-an-array', ...complete } },
+      { type: 'baseline', value: { items: [], environments: [{ environmentId: 'env-1', resources: [] }], ...complete } },
+      { type: 'baseline', value: { items: [], environments: [{ environmentId: 'env-1', resources: [{ kind: 'file', path: '/host/a' }] }], ...complete } },
+      { type: 'baseline', value: { items: [], environments: [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '' }] }], ...complete } },
+      { type: 'baseline', value: { items: [], environments: [environment, { ...environment }], ...complete } },
+      { type: 'baseline', value: { items: [row], environments: [{ ...environment, environmentId: 'env-other' }], ...complete } },
+    ]
+    for (const frame of cases) {
+      const result = await readNativeWorkspaceBaseline({
+        follow: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield frame as { readonly type: string; readonly value?: unknown }
+          },
+          dispose: () => {},
+        }),
+        generation: { getSnapshot: () => generation, subscribe: () => () => {} },
+        lifetime: new AbortController().signal,
+        isClosed: () => false,
+      }, unavailable)
+      assert.equal(result.kind, 'unavailable')
+      assert.equal(result.kind === 'unavailable' ? result.code : undefined, 'NATIVE_INVALID_RESPONSE')
+    }
   })
 })
 

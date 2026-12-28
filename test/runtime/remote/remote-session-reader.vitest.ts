@@ -511,7 +511,20 @@ test('searchStream yields detached match batches and follow-up options while sea
     available: true,
     complete: false,
     hasMore: true,
+    progressState: 'indexing',
   })
+  const withoutProgress = await collectSessionSearchStream(doneStream())
+  assert.deepEqual(withoutProgress, {
+    items: [],
+    available: true,
+    complete: true,
+    hasMore: false,
+  })
+  assert.equal(Object.hasOwn(withoutProgress, 'progressState'), false)
+  const invalidProgress = await collectSessionSearchStream(doneStream({
+    progress: { state: 'not-a-state' } as never,
+  }))
+  assert.equal(Object.hasOwn(invalidProgress, 'progressState'), false)
 })
 
 test('searchStream aborts the underlying stream on a Connection generation switch and converges unavailable', async () => {

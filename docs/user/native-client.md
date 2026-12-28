@@ -323,7 +323,8 @@ The public operations are:
 - `listSessions`, `searchSessions`, `readSessionInfo`, `readSessionState`,
   `waitSession`, `readSession`, `readConfiguration`, `readSessionPolicy`,
   `resolvePrompt`
-- `listWorkspaces`, `createWorkspace`, `createSession`, `forkSession`,
+- `listWorkspaces`, `createWorkspace`, `updateWorkspaceEnvironment`,
+  `checkWorkspaceEnvironmentResources`, `createSession`, `forkSession`,
   `setSessionArchived`, `openSession`
 - `readSubagentModelSettings`, `setSubagentModelSettings`
 - `modelCatalog`, `listPresets`, `permissionCatalog`
@@ -332,7 +333,7 @@ The public operations are:
   `readScheduleHistory`, `createSchedule`, `editSchedule`, `runSchedule`
 - `listMcpServers`, `probeMcpServer`, `restartMcpServer`
 - `NativeSession.snapshot`, `history`, `subscribe`
-- `prompt`, `cancel`, `updateQueue`, `rename`
+- `prompt`, `cancel`, `updateQueue`, `resumeQueue`, `rename`
 - `selectModel`, `selectPreset`, `selectPermissionPreset`, `selectPlanMode`
 - `commands`, `command`, `skills`, `observeSubagents`
 - `readPendingInteractions`, `answerQuestion`, `respondApproval` (owned handle, `interactionMode: 'live-query'` only)
@@ -344,14 +345,18 @@ configuration, and the opening observation is disposed after its first
 snapshot. `readSessionState` and `waitSession` expose the official passive state
 and wait samples: `queue` is `null` for a Session with no live Agent, and a wait
 reports the official `idle`, `input-required` or `timeout` stopping reason, never
-a prompt or Turn outcome. `searchSessions` is the official literal, host-bounded
-message-content search over the streamed search provider, covering archived
-Sessions with the all-visible `include` choice. It collects ranked `matches`
+a prompt or Turn outcome. `searchSessions(query, options?)` is the official
+literal, host-bounded message-content search over the streamed search provider.
+`options` accepts `{ archived?, expanded?, seen?, continuation?, signal? }`:
+`archived` is `'exclude' | 'include' | 'only'` and defaults to `'include'` for
+Native API 2 backward compatibility, while `expanded`, `seen` and `continuation`
+request later bounded pages without duplicates. It collects ranked `matches`
 batches until the single `done` frame and returns `{ items, hasMore, available,
-complete }`: `available: false` is the official no-index answer, not a
-transport failure; `complete: false` means some stored history is not indexed
-yet; a stream that ends without `done` is an unavailable read, never a
-successful empty list. `readConfiguration` consumes only exact sequenced
+complete, progressState? }`: `available: false` is the official no-index answer,
+not a transport failure; `complete: false` means some stored history is not
+indexed yet; `progressState` is the official `'indexing' | 'settled' | 'failed'`
+state when supplied; a stream that ends without `done` is an unavailable read,
+never a successful empty list. `readConfiguration` consumes only exact sequenced
 projections; a cached migration hint or an absent baseline stays unavailable.
 `readSessionPolicy` is the separate live-only policy read: a cold Session is
 `unavailable`, a Host that does not expose the optional method is `unsupported`,
@@ -511,8 +516,12 @@ its literal `/name ...` prompt; the Host owns skill-body admission.
 `listWorkspaces()` returns one official Workspace-registry baseline:
 `{ items, archivedSessionIds, pinnedSessionIds }`. `items` preserves Host order
 and each row's official Session membership; the archive and pin sets are
-registry-global facts, not per-row membership. `createSession` takes exactly one
-location: an official `workspaceId` or one absolute Host `cwd` (for example, `C:\work\project` on Windows). The cwd
+registry-global facts, not per-row membership. When the Host supplies them, each
+item's `environmentId` is the official default environment id and
+`additionalPaths` lists saved extra directory paths beyond the main `path` in
+Host order; `createWorkspace(path)` likewise includes the official
+`environmentId` on its returned Workspace when supplied. `createSession` takes
+exactly one location: an official `workspaceId` or one absolute Host `cwd` (for example, `C:\work\project` on Windows). The cwd
 string is sent verbatim; the Client never trims, resolves, stats or rewrites it
 to its own filesystem. Omitting both keeps the official Host default. The
 WorkspaceId-only rule in
@@ -541,6 +550,16 @@ the official archive mutation also clears that Session's pin. Unarchive is the
 official idempotent no-op for an already unarchived id. An unknown id is
 `session/not-found` for archive. A dispatched outcome that cannot be proven is
 `unknown` and is never retried or rolled back.
+
+`updateWorkspaceEnvironment(environmentId, resources)` replaces the complete
+saved resource list and returns a detached
+`NativeMutationResult<NativeWorkspaceEnvironment>`. Paths obey the
+authenticated Host platform's fully-qualified Workspace rules; the Client never
+stats, resolves or deduplicates them.
+`checkWorkspaceEnvironmentResources(resources, { signal? })` is a passive
+single-argument Host availability check with Client-side abort; empty lists
+and relative candidate paths are forwarded to the Host rather than rejected
+locally. An unknown dispatched result is never retried.
 
 `readSubagentModelSettings()` reads the official
 `subagent-model-selection-settings` namespace once and projects typed
@@ -592,7 +611,7 @@ result type.
   `client.readConfiguration(sessionId)` and `client.readSessionPolicy(sessionId)`
   independently.
 - `NativeMutationResult<T>` is `committed(value)` plus the actual write
-  failures. Workspace create, `setSessionArchived`, rename,
+  failures. Workspace create, `updateWorkspaceEnvironment`, `setSessionArchived`, rename,
   model/preset/permission/Plan selection use it. `command()` returns its own
   `NativeCommandOutcome`: `completed` with the
   official `commandId`/`result`, `not-matched`, or a real failure (the
@@ -602,9 +621,10 @@ result type.
   that could not be reconfirmed, or the actual `rejected`/`unknown`/`stale`/
   `closed`/`unavailable` failure. It is never a `NativeMutationResult` commit.
   The read is a `NativeCancellableReadResult<NativeSubagentModelSettings>`.
-  `cancel` and `updateQueue` return `NativeAdmissionResult<undefined>`:
+  `cancel`, `updateQueue` and `resumeQueue` return `NativeAdmissionResult<undefined>`:
   `accepted` is an official admission acknowledgement, not proof that a Turn
-  stopped or queue content changed.
+  stopped or queue content changed; `resumeQueue` is wake admission only, never
+  Turn completion, and the Host enforces queue mutability.
 - `createSession` returns `NativeCreateResult`: `committed({sessionId})` for an
   actual official identity; `published-with-error` when the official
   `session/workspace-attach-failed` error carries the actual, non-empty
@@ -665,9 +685,10 @@ Host identity and open the Session again. `connected` describes the carrier,
 not aggregate freshness. The Client never restarts the Host or replays a
 mutation.
 
-Independent root reads and creates (`listSessions`, `searchSessions`,
+Independent root reads, creates and mutations (`listSessions`, `searchSessions`,
 `readSessionInfo`, `readSessionState`, `waitSession`, `readSession`,
 `readConfiguration`, `readSessionPolicy`, `listWorkspaces`, `createWorkspace`,
+`updateWorkspaceEnvironment`, `checkWorkspaceEnvironmentResources`,
 `createSession`) and actual Job observation keep their own official
 generation/stream contracts. A live forwarded
 Question/Approval is likewise governed by its actual invocation identity and

@@ -157,6 +157,7 @@ export interface CollectedSessionSearchPage {
   readonly available: boolean
   readonly complete: boolean
   readonly hasMore: boolean
+  readonly progressState?: SessionContentSearchProgressState
 }
 
 /**
@@ -174,7 +175,14 @@ export async function collectSessionSearchStream(
       continue
     }
     if (frame.type === 'done') {
-      return { items, available: frame.available, complete: frame.complete, hasMore: frame.hasMore }
+      const progressState = normalizeProgressState(frame.progress)
+      return {
+        items,
+        available: frame.available,
+        complete: frame.complete,
+        hasMore: frame.hasMore,
+        ...(progressState === undefined ? {} : { progressState }),
+      }
     }
     throw new Error('session search stream forwarded an unknown frame')
   }
