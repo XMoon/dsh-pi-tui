@@ -2360,7 +2360,7 @@ export async function publishLocalHost(
       path: LOCAL_REMOTE_HOST_ROUTE,
       methods: ['GET'],
       requestBody: 'buffered',
-      fetch: createLocalRemoteHostHandler(remoteHostIdentity),
+      fetch: createLocalRemoteHostHandler(remoteHostIdentity, scope.scopeId),
     })
     // The headless remote CLI adapter joins the SAME official Owner-only
     // admission and the SAME publication lifetime. It borrows the existing

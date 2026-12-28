@@ -349,6 +349,149 @@ test('wire FIFO keeps request fingerprints and ignores unrelated waterfall event
   assert.equal(wire.popWaterfall('user-questions/request'), undefined)
 })
 
+test('wire E2 handoff guard admits only the exact current application result and denies stale or disposed proofs', async () => {
+  const wire = createNativeLiveInteractionWire(createDiag({ stderrLevel: 'off' }))
+  const genA = { id: 'audited-A' }
+  const genB = { id: 'audited-B' }
+  const state = {
+    audited: genA as object | undefined,
+    raw: genA as object | undefined,
+    rootClosed: false,
+    rootFatal: false,
+  }
+  const denied: Array<{ readonly reason: string; readonly eventId: string }> = []
+  const dispatched: string[] = []
+  const settled: Array<{ readonly acknowledged: boolean; readonly httpStatus: number | undefined }> = []
+  wire.configureHandoffGuard({
+    baseUrl: 'https://host.example/ui/',
+    rawGeneration: { getSnapshot: () => state.raw },
+    auditedGeneration: { getSnapshot: () => state.audited },
+    isRootClosed: () => state.rootClosed,
+    isRootFatal: () => state.rootFatal,
+  })
+  wire.setResultSink({
+    onDispatched: outbound => { dispatched.push(outbound.eventId) },
+    onSettled: settledEvent => { settled.push({ acknowledged: settledEvent.acknowledged, httpStatus: settledEvent.httpStatus }) },
+    onDenied: (outbound, reason) => { denied.push({ reason, eventId: outbound.eventId }) },
+  })
+  let sends = 0
+  const sendOk = async (): Promise<Response> => {
+    sends += 1
+    return resultBody('rpc-1', { ok: true })
+  }
+  const facts = openEventsStream(wire, 'stream-1', 'client-1')
+  const resultRoute = 'api/$events/result'
+  const resultCall = (signal: AbortSignal, clientId = 'client-1', eventId = 'evt-1'): Promise<Response> =>
+    wire.observeFetch(resultRoute, { ...resultInit('rpc-1', clientId, eventId), signal }, sendOk)
+
+  // Successful exact final proof.
+  const delivered = new AbortController()
+  wire.markApplicationDelivery(delivered.signal)
+  state.rootClosed = true
+  assert.equal(wire.finalizeApplicationDelivery(delivered.signal, { eventId: 'evt-1' }), false)
+  state.rootClosed = false
+  assert.equal(wire.finalizeApplicationDelivery(delivered.signal, { eventId: 'evt-1' }), true)
+  const response = await resultCall(delivered.signal)
+  assert.equal(response.status, 200)
+  assert.equal(sends, 1)
+  assert.deepEqual(dispatched, ['evt-1'])
+  assert.deepEqual(settled, [{ acknowledged: true, httpStatus: 200 }])
+  assert.equal(denied.length, 0)
+
+  // Unmarked official next/control result passes unchanged.
+  const unmarked = new AbortController()
+  const unmarkedResponse = await resultCall(unmarked.signal, 'other-client', 'evt-other')
+  assert.equal(unmarkedResponse.status, 200)
+  assert.equal(sends, 2)
+  assert.deepEqual(dispatched, ['evt-1'])
+  assert.equal(denied.length, 0)
+
+  // Missing final proof, stream replacement and unadmitted generation refuse finalize.
+  const missing = new AbortController()
+  wire.markApplicationDelivery(missing.signal)
+  await assert.rejects(resultCall(missing.signal), /missing-final-proof/u)
+  assert.deepEqual(denied.at(-1), { reason: 'missing-final-proof', eventId: 'evt-1' })
+  assert.equal(sends, 2)
+
+  const replacedStream = new AbortController()
+  wire.markApplicationDelivery(replacedStream.signal)
+  openEventsStream(wire, 'stream-2', 'client-2')
+  assert.equal(wire.finalizeApplicationDelivery(replacedStream.signal), false)
+  assert.equal(wire.isActiveStream('client-1', 'stream-1'), false)
+  assert.equal(wire.isActiveStream('client-2', 'stream-2'), true)
+  // Restore the original ready stream for the remaining proofs.
+  openEventsStream(wire, 'stream-1', 'client-1')
+
+  const unadmitted = new AbortController()
+  wire.markApplicationDelivery(unadmitted.signal)
+  state.audited = undefined
+  assert.equal(wire.finalizeApplicationDelivery(unadmitted.signal), false)
+  state.audited = genA
+  assert.equal(wire.finalizeApplicationDelivery(unadmitted.signal), true)
+
+  // Final generation replacement and raw replacement both deny dispatch.
+  const staleGen = new AbortController()
+  wire.markApplicationDelivery(staleGen.signal)
+  assert.equal(wire.finalizeApplicationDelivery(staleGen.signal), true)
+  state.audited = genB
+  state.raw = genB
+  await assert.rejects(resultCall(staleGen.signal), /generation-not-current/u)
+  assert.deepEqual(denied.at(-1), { reason: 'generation-not-current', eventId: 'evt-1' })
+  state.audited = genA
+  state.raw = genA
+
+  // Root close/fatal, abort, client/event mismatch and observer disposal deny.
+  const rootCases: Array<{ readonly label: string; readonly reason: string; readonly mutate: () => void; readonly restore: () => void }> = [
+    {
+      label: 'root closed',
+      reason: 'root-closed',
+      mutate: () => { state.rootClosed = true },
+      restore: () => { state.rootClosed = false },
+    },
+    {
+      label: 'root fatal',
+      reason: 'root-fatal',
+      mutate: () => { state.rootFatal = true },
+      restore: () => { state.rootFatal = false },
+    },
+    {
+      label: 'delivery aborted',
+      reason: 'delivery-aborted',
+      mutate: () => {},
+      restore: () => {},
+    },
+  ]
+  for (const testCase of rootCases) {
+    const controller = new AbortController()
+    wire.markApplicationDelivery(controller.signal)
+    assert.equal(wire.finalizeApplicationDelivery(controller.signal, { eventId: 'evt-1' }), true)
+    testCase.mutate()
+    if (testCase.reason === 'delivery-aborted') controller.abort(new Error('delivery ended'))
+    await assert.rejects(resultCall(controller.signal), new RegExp(testCase.reason, 'u'), testCase.label)
+    assert.equal(denied.at(-1)?.reason, testCase.reason, testCase.label)
+    testCase.restore()
+  }
+  const wrongClient = new AbortController()
+  wire.markApplicationDelivery(wrongClient.signal)
+  assert.equal(wire.finalizeApplicationDelivery(wrongClient.signal, { eventId: 'evt-1' }), true)
+  await assert.rejects(resultCall(wrongClient.signal, 'client-x', 'evt-1'), /client-mismatch/u)
+  assert.equal(denied.at(-1)?.reason, 'client-mismatch')
+  const wrongEvent = new AbortController()
+  wire.markApplicationDelivery(wrongEvent.signal)
+  assert.equal(wire.finalizeApplicationDelivery(wrongEvent.signal, { eventId: 'evt-1' }), true)
+  await assert.rejects(resultCall(wrongEvent.signal, 'client-1', 'evt-2'), /event-mismatch/u)
+  assert.equal(denied.at(-1)?.reason, 'event-mismatch')
+  const sendsBeforeDispose = sends
+  const disposedProof = new AbortController()
+  wire.markApplicationDelivery(disposedProof.signal)
+  assert.equal(wire.finalizeApplicationDelivery(disposedProof.signal, { eventId: 'evt-1' }), true)
+  wire.dispose()
+  await assert.rejects(resultCall(disposedProof.signal), /observer-disposed/u)
+  assert.equal(denied.at(-1)?.reason, 'event-mismatch')
+  assert.equal(sends, sendsBeforeDispose)
+  void facts
+})
+
 test('readPendingInteractions returns an observed-only snapshot without private wire identity', async () => {
   const h = createHarness()
   try {
@@ -802,6 +945,47 @@ test('pre-handoff refusals keep the delivery parked and post-handoff interruptio
         assert.equal(result.kind === 'unknown' ? result.code : '', 'NATIVE_OPERATION_CANCELLED_AFTER_DISPATCH', mode)
       }
       assert.equal(h.nextCalls(), 0)
+    } finally {
+      h.dispose()
+    }
+  }
+})
+
+test('guarded Remote post-handoff root and generation retirement settle before dispatch', async () => {
+  for (const mode of ['root', 'generation'] as const) {
+    const h = createHarness()
+    try {
+      const generation = { id: 'guarded-generation' }
+      h.wire.configureHandoffGuard({
+        baseUrl: 'https://host.example/ui/',
+        rawGeneration: { getSnapshot: () => generation },
+        auditedGeneration: { getSnapshot: () => generation },
+        isRootClosed: () => h.viewState.rootClosed,
+        isRootFatal: () => false,
+      })
+      const facts = openEventsStream(h.wire)
+      const eventId = `evt-guarded-${mode}`
+      pushWaterfall(facts, 'user-questions/request', eventId, h.target.sessionId, questionRequest())
+      const delivery = h.deliver('user-questions/request', questionRequest())
+      delivery.promise.catch(() => {})
+      const answerPromise = h.manager.answerQuestion(h.view, refOf(eventId), answer)
+      await delivery.promise
+      if (mode === 'root') {
+        h.viewState.rootClosed = true
+        h.rootSignal.abort(new Error('root closed after handoff'))
+      } else {
+        h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
+        h.notifyGeneration()
+      }
+      const result = await answerPromise
+      if (mode === 'root') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_CLIENT_CLOSED')
+      } else {
+        assert.equal(result.kind, 'stale')
+        assert.equal(result.kind === 'stale' ? result.code : '', 'NATIVE_GENERATION_STALE')
+      }
+      delivery.controller.abort(new Error('test cleanup'))
     } finally {
       h.dispose()
     }

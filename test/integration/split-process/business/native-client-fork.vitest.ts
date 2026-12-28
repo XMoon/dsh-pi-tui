@@ -6,24 +6,25 @@
  * the real long-turn workload. ABSENT: a physical terminal.
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
   type SessionEvent,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import {
+  createInstalledAttacher,
+  preserveNativeEnvironment,
+} from '../../../support/native-remote-fixture.ts'
 import type {
-  NativeAttachOptions,
   NativeClient,
   NativeForkResult,
   NativePromptResult,
+  NativeRemoteClient,
 } from '../../../../src/app/remote-process/native-client.ts'
-
-let attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
 
 function acceptedRequestId(result: NativePromptResult): string {
   expect(result.kind, JSON.stringify(result)).toBe('accepted')
@@ -62,40 +63,17 @@ function bodyEvents(events: readonly SessionEvent[]): readonly SessionEvent[] {
   return events.filter(event => event.type !== 'session')
 }
 
-test('qualifies installed Native Client forkSession over the real Host wire', { timeout: 600_000 }, async () => {
+test.each(['local', 'remote'] as const)('qualifies installed Native Client forkSession over the real Host wire (%s)', { timeout: 600_000 }, async (mode) => {
   const scene = await createSplitProcessScene()
-  const previousEnv = {
-    HOME: process.env.HOME,
-    DSH_HOME: process.env.DSH_HOME,
-    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
+  const restoreEnv = preserveNativeEnvironment()
+  const attacher = await createInstalledAttacher(scene, mode, { label: 'fork' })
   let primary: unknown
   try {
-    process.env.HOME = scene.installation.base.env.HOME
-    process.env.DSH_HOME = scene.installation.dshHome
-    process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-    const nativeEntry = join(
-      scene.installation.profileDir,
-      'node_modules',
-      '@xmoon76',
-      'dsh-pi-tui',
-      'dist',
-      'native-client.mjs',
-    )
-    expect(existsSync(nativeEntry), `installed Native entry is absent: ${nativeEntry}`).toBe(true)
-    ;({ attachNativeClient } = await import(pathToFileURL(nativeEntry).href) as {
-      attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-    })
-
     const host = await scene.startHost({ scenario: 'long-turn' })
-    let client: NativeClient | undefined
+    let client: NativeClient | NativeRemoteClient | undefined
     try {
-      client = await attachNativeClient({
-        dshAnchor: scene.installation.anchor,
-        profile: 'pi-tui',
-        expectedScopeId: scene.scope.scopeId,
-        expectedInstanceId: host.ready.localHost.instanceId,
-      })
+      await attacher.login(host)
+      client = await attacher.attach(host)
       const workspacePath = join(scene.workDir, 'native-fork-workspace')
       mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
       const workspace = await client.createWorkspace(workspacePath)
@@ -218,12 +196,8 @@ test('qualifies installed Native Client forkSession over the real Host wire', { 
     primary = error
     throw error
   } finally {
-    if (previousEnv.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = previousEnv.HOME
-    if (previousEnv.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = previousEnv.DSH_HOME
-    if (previousEnv.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = previousEnv.SPLIT_PROCESS_DSH_ANCHOR
+    await attacher.close().catch(() => undefined)
+    restoreEnv()
     try {
       await scene.dispose()
     } catch (cleanupError) {

@@ -17,7 +17,10 @@ import { test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
-import type { LocalRemoteHostIdentity } from '../../src/app/remote-process/local-remote-host-route.ts'
+import type {
+  LocalRemoteHostIdentity,
+  LocalRemoteHostIdentityV2,
+} from '../../src/app/remote-process/local-remote-host-route.ts'
 import { RemoteAuthFailureError } from '../../src/app/remote-process/local-transport.ts'
 import {
   REMOTE_CLIENT_LAUNCH_WORKSPACE,
@@ -96,6 +99,7 @@ interface FixtureOptions {
   readonly handleDisposeError?: Error
   readonly stallStartForSignal?: boolean
   readonly logPath?: string
+  readonly identity?: LocalRemoteHostIdentity | LocalRemoteHostIdentityV2
 }
 
 function makeFixture(options: FixtureOptions = {}) {
@@ -104,6 +108,8 @@ function makeFixture(options: FixtureOptions = {}) {
   const state: {
     capturedComposition?: import('../../src/app/remote-process/client-bootstrap.ts').LocalClientComposition
     renewalOptions?: import('../../src/app/remote-process/remote-auth.ts').RemoteRenewalStartOptions
+    authenticateOptions?: Record<string, unknown>
+    installOptions?: Record<string, unknown>
   } = {}
   let onFatal: ((error: unknown) => void) | undefined
   let pendingReject: ((reason: unknown) => void) | undefined
@@ -131,13 +137,14 @@ function makeFixture(options: FixtureOptions = {}) {
     dropWebSocketsForQualification: (): void => {},
     dispose: async (): Promise<void> => { order.push('transport-dispose') },
   }
-  const authenticateRemoteClient = async () => {
+  const authenticateRemoteClient = async (authOptions: Record<string, unknown>) => {
     order.push('auth-authenticate')
+    state.authenticateOptions = authOptions
     let renewalController: { start(): void; dispose(): Promise<void> } | undefined
     let renewalDisposed = false
     return {
       baseUrl: BASE,
-      identity: IDENTITY,
+      identity: options.identity ?? IDENTITY,
       cookieSource: { current: () => ({ cookie: 'dsh-auth=entry-cookie', revision: 1 }) },
       store: {} as never,
       ownedCacheRevision: 'rev-entry-1',
@@ -216,6 +223,7 @@ function makeFixture(options: FixtureOptions = {}) {
   }
   const installLocalTransport = async (_ctx: Context, installOptions: { onFatal?: (error: unknown) => void }) => {
     order.push('transport-install')
+    state.installOptions = installOptions as Record<string, unknown>
     onFatal = installOptions.onFatal
     return transportHandle
   }
@@ -340,6 +348,8 @@ test('successful composition awaits the Lease before mount and isolates every im
   assert.ok(fixture.order.indexOf('lease-acquired') < fixture.order.indexOf('start-local-client'))
   assert.equal(composition.mode, 'surface')
   assert.deepEqual(composition.host, { kind: 'remote', identity: IDENTITY, baseUrl: BASE })
+  assert.equal(fixture.state.authenticateOptions?.policy, 'tui')
+  assert.deepEqual(fixture.state.installOptions?.expectedIdentity, IDENTITY)
   assert.equal(composition.leaseSource !== undefined, true)
   assert.equal(typeof composition.disposeLeaseSource, 'function')
   for (const key of ['profileDaemonAdmin', 'programResume', 'trustedHostOrigin', 'authenticatedBuilds']) {
@@ -398,4 +408,22 @@ test('env-derived diagnostics record a sanitized cleanup warning outside the liv
   assert.doesNotMatch(log, /dsh-auth=|entry-cookie|token=/u)
   const lines = fixture.stderr.text.split('\n').filter(line => line !== '')
   assert.equal(lines.length, 1, 'cleanup warnings never add stray terminal lines')
+})
+
+test('a schema-2 authenticated remote identity is passed unchanged to the pinned transport', async () => {
+  const identityV2: LocalRemoteHostIdentityV2 = {
+    ...IDENTITY,
+    schema: 2,
+    scopeId: 'd'.repeat(64),
+  }
+  const fixture = makeFixture({ identity: identityV2 })
+  await waitUntil('surface assembly entered', () => fixture.order.includes('start-local-client'))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const composition = fixture.state.capturedComposition
+  assert.ok(composition !== undefined)
+  assert.deepEqual(composition.host, { kind: 'remote', identity: identityV2, baseUrl: BASE })
+  assert.equal(fixture.state.authenticateOptions?.policy, 'tui')
+  assert.deepEqual(fixture.state.installOptions?.expectedIdentity, identityV2)
+  fixture.fireFatal(AUTH_401)
+  assert.equal(await fixture.promise, 1)
 })

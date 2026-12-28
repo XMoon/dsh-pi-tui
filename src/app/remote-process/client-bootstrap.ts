@@ -70,6 +70,7 @@ import type { Diag } from '../../runtime/process/diagnostics.ts'
 import type { LocalInstanceRecord } from './local-discovery.ts'
 import type {
   LocalRemoteHostIdentity,
+  LocalRemoteHostIdentityV2,
   LocalRemoteHostPlatform,
 } from './local-remote-host-route.ts'
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
@@ -137,7 +138,11 @@ export interface RemoteClientHostFacts {
  *  authenticated remote Host identity and canonical base URL. */
 export type ClientHostTarget =
   | { readonly kind: 'local'; readonly record: LocalInstanceRecord }
-  | { readonly kind: 'remote'; readonly identity: LocalRemoteHostIdentity; readonly baseUrl: string }
+  | {
+    readonly kind: 'remote'
+    readonly identity: LocalRemoteHostIdentity | LocalRemoteHostIdentityV2
+    readonly baseUrl: string
+  }
 
 /** A status snapshot built from the official Connection at call time. */
 export interface LocalClientStatus {

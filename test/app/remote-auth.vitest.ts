@@ -47,6 +47,18 @@ const IDENTITY = {
   hostPlatform: 'linux' as const,
   advertisedBaseUrl: BASE,
 }
+const SCOPE_ID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+const IDENTITY_V2 = {
+  schema: 2 as const,
+  protocol: LOCAL_PROTOCOL,
+  instanceId: IDENTITY.instanceId,
+  bundleVersion: IDENTITY.bundleVersion,
+  dshVersion: DSH_VERSION,
+  buildId: IDENTITY.buildId,
+  hostPlatform: 'linux' as const,
+  advertisedBaseUrl: BASE,
+  scopeId: SCOPE_ID,
+}
 
 class FakeTty extends EventEmitter {
   isTTY = true
@@ -148,6 +160,7 @@ test('a cross-host pasted login link is refused before any network call or echo'
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl: BASE,
+    policy: 'tui',
     dshHome: join('/nonexistent-remote-auth-root', 'home'),
     store: await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: join('/nonexistent-remote-auth-root', 'home') }),
     stdin: tty,
@@ -192,6 +205,7 @@ test('credential precheck 401 enters interactive login and conditionally replace
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl: BASE,
+    policy: 'tui',
     store,
     dshHome: home,
     stdin: tty,
@@ -233,6 +247,7 @@ test('credential precheck 403 fails closed with no prompt, no exchange and no ca
       dshAnchor: ANCHOR,
       dshVersion: DSH_VERSION,
       baseUrl: BASE,
+      policy: 'tui',
       store,
       dshHome: home,
       stdin: tty,
@@ -285,6 +300,7 @@ test('a non-loopback plaintext Host prints the risk warning on the login prompt'
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl: 'http://192.168.1.99:3081/',
+    policy: 'tui',
     dshHome: home,
     store: await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home }),
     stdin: tty,
@@ -561,4 +577,279 @@ test('auth warnings and errors redact URLs, cookies and token parameters', () =>
   const warning = new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: unsafe cache')
   assert.doesNotMatch(warning.message, /cookie|token/iu)
   assert.throws(() => parseRemoteCredentialInput('http://evil/?token=abc', BASE), RemoteCredentialInputError)
+})
+
+test('TUI identity probes request explicit schema 2 and accept strict schema 2', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('remote-auth-schema2-')
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  const saved = await store.commit({ baseUrl: BASE, expected: { kind: 'absent' }, fields: seedFields('dsh-auth=old') })
+  assert.equal(saved.saved, true)
+  const urls: URL[] = []
+  const session = await authenticateRemoteClient({
+    dshAnchor: ANCHOR,
+    dshVersion: DSH_VERSION,
+    baseUrl: BASE,
+    policy: 'tui',
+    store,
+    dshHome: home,
+    fetch: async (input) => {
+      urls.push(new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url))
+      return jsonResponse(IDENTITY_V2)
+    },
+  })
+  assert.equal(session.identity.schema, 2)
+  assert.deepEqual(session.identity, IDENTITY_V2)
+  assert.equal(urls.length, 1)
+  assert.equal(urls[0]?.pathname, '/api/pi-tui.remote-host')
+  assert.deepEqual(urls[0]?.searchParams.getAll('schema'), ['2'])
+})
+
+test('Native cache-only attach refuses missing and expired cache before any network or prompt', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('remote-native-attach-cache-')
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  const tty = new FakeTty()
+  const stderr = new CaptureSink()
+  let fetches = 0
+  await assert.rejects(
+    authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-attach',
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr,
+      fetch: async () => { fetches += 1; throw new Error('network must not be reached') },
+    }),
+    (error: unknown) => error instanceof Error && (error as { code?: string }).code === 'REMOTE_CREDENTIAL_MISSING',
+  )
+  const expired = await store.commit({
+    baseUrl: BASE,
+    expected: { kind: 'absent' },
+    fields: { cookie: 'dsh-auth=old', expiresAtMs: Date.now() - 1, maxAgeMs: 10_000, updatedAtMs: Date.now() - 10_001 },
+  })
+  assert.equal(expired.saved, true)
+  await assert.rejects(
+    authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-attach',
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr,
+      fetch: async () => { fetches += 1; throw new Error('network must not be reached') },
+    }),
+    (error: unknown) => error instanceof Error && (error as { code?: string }).code === 'REMOTE_CREDENTIAL_EXPIRED',
+  )
+  assert.equal(fetches, 0)
+  assert.deepEqual(tty.rawCalls, [])
+  assert.equal(stderr.text, '')
+})
+
+test('Native cache-only attach requires schema 2 and preserves the stable error classification', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('remote-native-attach-errors-')
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  const seeded = await store.commit({ baseUrl: BASE, expected: { kind: 'absent' }, fields: seedFields('dsh-auth=cached') })
+  assert.equal(seeded.saved, true)
+  const cached = async () => await store.read(BASE)
+  const run = (fetch: typeof globalThis.fetch) => authenticateRemoteClient({
+    dshAnchor: ANCHOR,
+    dshVersion: DSH_VERSION,
+    baseUrl: BASE,
+    policy: 'native-attach',
+    store,
+    dshHome: home,
+    fetch,
+    stderr: new CaptureSink(),
+  })
+  const ok = await run(async (input) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+    assert.deepEqual(url.searchParams.getAll('schema'), ['2'])
+    return jsonResponse(IDENTITY_V2)
+  })
+  assert.deepEqual(ok.identity, IDENTITY_V2)
+  assert.equal(ok.cookieSource.current().cookie, 'dsh-auth=cached')
+  assert.equal((await cached())?.revision, seeded.saved ? seeded.entry.revision : '')
+  await assert.rejects(run(async () => new Response(null, { status: 401 })), (error: unknown) =>
+    error instanceof RemoteAuthFailureError && error.code === 'HOST_AUTH_FAILED' && error.status === 401 && error.kind === 'expired')
+  await assert.rejects(run(async () => new Response(null, { status: 403 })), (error: unknown) =>
+    error instanceof RemoteAuthFailureError && error.code === 'HOST_AUTH_FAILED' && error.status === 403 && error.kind === 'access-denied')
+  await assert.rejects(run(async () => jsonResponse(IDENTITY)), (error: unknown) =>
+    error instanceof Error && (error as { code?: string }).code === 'REMOTE_NATIVE_UNSUPPORTED')
+  await assert.rejects(run(async () => jsonResponse({ ...IDENTITY, dshVersion: '0.3.0-rc.4' })), (error: unknown) =>
+    error instanceof Error && (error as { code?: string }).code === 'HOST_PROTOCOL_INCOMPATIBLE')
+  await assert.rejects(run(async () => new Response('not json', { status: 200 })), (error: unknown) =>
+    error instanceof Error && (error as { code?: string }).code === 'HOST_PROTOCOL_INCOMPATIBLE')
+  await assert.rejects(run(async () => { throw new Error('network down') }), (error: unknown) =>
+    error instanceof Error && (error as { code?: string }).code === 'HOST_UNRESPONSIVE')
+})
+
+test('Native explicit login reports already-authenticated, persists after a real commit and never overwrites a conflict', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  {
+    const home = life.tempDir('remote-native-login-cached-')
+    const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+    const seeded = await store.commit({ baseUrl: BASE, expected: { kind: 'absent' }, fields: seedFields('dsh-auth=cached') })
+    assert.equal(seeded.saved, true)
+    const tty = new FakeTty()
+    let fetches = 0
+    const session = await authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-login',
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr: new CaptureSink(),
+      fetch: async () => { fetches += 1; return jsonResponse(IDENTITY_V2) },
+    })
+    assert.equal(session.loginOutcome, 'already-authenticated')
+    assert.equal(fetches, 1)
+    assert.deepEqual(tty.rawCalls, [])
+    assert.equal((await store.read(BASE))?.revision, seeded.saved ? seeded.entry.revision : '')
+  }
+  {
+    const home = life.tempDir('remote-native-login-persist-')
+    const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+    const tty = new FakeTty()
+    const calls: string[] = []
+    const promise = authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-login',
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr: new CaptureSink(),
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+        if (url.searchParams.get('token') === 'native-token') {
+          calls.push('exchange')
+          return loginResponse('dsh-auth=native; Max-Age=2592000; Path=/; HttpOnly')
+        }
+        calls.push('probe')
+        assert.deepEqual(url.searchParams.getAll('schema'), ['2'])
+        assert.equal(new Headers(init?.headers).get('cookie'), 'dsh-auth=native')
+        return jsonResponse(IDENTITY_V2)
+      },
+    })
+    await waitFor(() => tty.listenerCount('data') > 0, 'native login prompt')
+    tty.emit('data', 'native-token\r')
+    const session = await promise
+    assert.equal(session.loginOutcome, 'persisted')
+    assert.deepEqual(calls, ['exchange', 'probe'])
+    const stored = await store.read(BASE)
+    assert.ok(stored !== undefined)
+    assert.equal(stored.cookie, 'dsh-auth=native')
+    assert.equal(session.ownedCacheRevision, stored.revision)
+  }
+  {
+    const home = life.tempDir('remote-native-login-conflict-')
+    const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+    const seeded = await store.commit({ baseUrl: BASE, expected: { kind: 'absent' }, fields: seedFields('dsh-auth=old') })
+    assert.equal(seeded.saved, true)
+    const initialRevision = seeded.saved ? seeded.entry.revision : ''
+    const tty = new FakeTty()
+    const promise = authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-login',
+      relogin: true,
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr: new CaptureSink(),
+      fetch: async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+        if (url.searchParams.get('token') === 'relogin-token') {
+          return loginResponse('dsh-auth=relogin; Max-Age=2592000; Path=/; HttpOnly')
+        }
+        const competing = await store.commit({
+          baseUrl: BASE,
+          expected: { kind: 'revision', revision: initialRevision },
+          fields: seedFields('dsh-auth=competitor'),
+        })
+        assert.equal(competing.saved, true)
+        return jsonResponse(IDENTITY_V2)
+      },
+    })
+    await waitFor(() => tty.listenerCount('data') > 0, 'native relogin prompt')
+    tty.emit('data', 'relogin-token\r')
+    await assert.rejects(promise, (error: unknown) =>
+      error instanceof Error && (error as { code?: string }).code === 'REMOTE_LOGIN_NOT_PERSISTED')
+    const stored = await store.read(BASE)
+    assert.equal(stored?.cookie, 'dsh-auth=competitor', 'a conflicting committed entry is never overwritten')
+  }
+})
+
+test('Native explicit login cancellation, explicit commit signal and a known commit receipt stay honest', async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  {
+    const home = life.tempDir('remote-native-login-cancel-')
+    const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+    const tty = new FakeTty()
+    const promise = authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-login',
+      store,
+      dshHome: home,
+      stdin: tty,
+      stderr: new CaptureSink(),
+      fetch: async () => { throw new Error('unused') },
+    })
+    await waitFor(() => tty.listenerCount('data') > 0, 'native cancellation prompt')
+    tty.emit('data', '\u0003')
+    await assert.rejects(promise, (error: unknown) =>
+      error instanceof Error && (error as { code?: string }).code === 'REMOTE_LOGIN_CANCELLED')
+  }
+  {
+    const controller = new AbortController()
+    const committed = seedFields('dsh-auth=commit')
+    const entry = { ...committed, revision: 'rev-known' }
+    let commitSignal: AbortSignal | undefined
+    const fakeStore = {
+      read: async () => undefined,
+      commit: async (request: { readonly signal?: AbortSignal }) => {
+        commitSignal = request.signal
+        controller.abort(new Error('late cancel'))
+        return { saved: true as const, entry }
+      },
+      delete: async () => 'absent' as const,
+    }
+    const tty = new FakeTty()
+    const promise = authenticateRemoteClient({
+      dshAnchor: ANCHOR,
+      dshVersion: DSH_VERSION,
+      baseUrl: BASE,
+      policy: 'native-login',
+      store: fakeStore as never,
+      dshHome: join('/nonexistent-native-commit-root', 'home'),
+      stdin: tty,
+      stderr: new CaptureSink(),
+      signal: controller.signal,
+      fetch: async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+        if (url.searchParams.get('token') === 'commit-token') {
+          return loginResponse('dsh-auth=commit; Max-Age=2592000; Path=/; HttpOnly')
+        }
+        return jsonResponse(IDENTITY_V2)
+      },
+    })
+    await waitFor(() => tty.listenerCount('data') > 0, 'native commit prompt')
+    tty.emit('data', 'commit-token\r')
+    const session = await promise
+    assert.equal(session.loginOutcome, 'persisted')
+    assert.equal(commitSignal, controller.signal, 'the explicit login signal reaches store.commit')
+  }
 })

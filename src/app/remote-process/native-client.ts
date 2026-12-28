@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, posix, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { IJobs } from '@deepseek-ai/dsh-api-job-controller/client'
@@ -72,8 +72,24 @@ import {
 import {
   installedPackageRootFromEntry,
   inspectInstalledProfileScope,
+  LocalScopeError,
   readInstalledDshVersion,
 } from './local-scope.ts'
+import {
+  canonicalRemoteBaseUrl,
+  logoutRemoteCredential,
+} from './remote-credential-store.ts'
+import {
+  authenticateRemoteClient,
+  RemoteLoginCancelledError,
+  type NativeRemoteAuthSession,
+  type RemoteAuthSession,
+  type RemoteRenewalController,
+} from './remote-auth.ts'
+import type {
+  LocalRemoteHostIdentityV2,
+  LocalRemoteHostPlatform,
+} from './local-remote-host-route.ts'
 import {
   createNativeContinuedQuestionReceiver,
   type NativeContinuedDeliveryReservation,
@@ -510,6 +526,34 @@ export interface NativeClientStatus {
   readonly sessionAccess: 'current' | 'expired' | 'closed'
   readonly pendingInteractions: number
   readonly identity: NativeHostIdentity
+}
+
+/** The typed public identity of one authenticated Remote Host (no local kernel facts). */
+export interface NativeRemoteHostIdentity {
+  readonly kind: 'remote'
+  readonly scopeId: string
+  readonly instanceId: string
+  readonly protocol: string
+  readonly dshVersion: string
+  readonly bundleVersion: string
+  readonly buildId: string
+  readonly hostPlatform: 'linux' | 'darwin' | 'win32'
+}
+
+/** Additive Remote attach options: the same headless root plus one canonical URL. */
+export interface NativeRemoteAttachOptions extends NativeAttachOptions {
+  readonly baseUrl: string
+}
+
+/** The Remote root status keeps every local status field and swaps only identity. */
+export type NativeRemoteClientStatus = Omit<NativeClientStatus, 'identity'> & {
+  readonly identity: NativeRemoteHostIdentity
+}
+
+/** The additive Remote root replaces only its typed status entry points. */
+export type NativeRemoteClient = Omit<NativeClient, 'status' | 'subscribeStatus'> & {
+  status(): NativeReadResult<NativeRemoteClientStatus>
+  subscribeStatus(listener: (result: NativeReadResult<NativeRemoteClientStatus>) => void): () => void
 }
 
 export interface NativeSessionSummary {
@@ -1163,6 +1207,11 @@ export interface NativeClient {
 
 type NativeRemote = MountedRemoteClientDomains['remote']
 type Generation = object | undefined
+type NativeIdentity = NativeHostIdentity | NativeRemoteHostIdentity
+type NativeHostPlatform = LocalRemoteHostPlatform
+type NativeClientStatusShape<I extends NativeIdentity> = Omit<NativeClientStatus, 'identity'> & {
+  readonly identity: I
+}
 
 interface OfficialLoader {
   readonly builtins: Record<string, () => Promise<void>>
@@ -1196,20 +1245,21 @@ interface NativeClientState {
   readonly sessions: ISessions
   readonly remote: NativeRemote
   jobs: IJobs | undefined
+  readonly mode: 'local' | 'remote'
+  readonly hostPlatform: NativeHostPlatform
   interactionMode: NativeInteractionMode
   liveInteractions: NativeLiveInteractions | undefined
+  readonly liveEventsWire?: NativeLiveInteractionWire
   readonly transport: LocalClientTransport
   readonly uploader: RemoteFileReceiptUploader
   readonly generation: RemoteConnectionGenerationSource
   initialGeneration: Generation
   carrierError?: new (message: string, options?: ErrorOptions) => Error
-  readonly identity: NativeHostIdentity
+  readonly identity: NativeIdentity
   readonly diag: Diag
   readonly handles: Set<OwnedNativeSession>
   readonly handlesBySession: Map<string, Set<OwnedNativeSession>>
   readonly handleListeners: Set<() => void>
-  readonly statusListeners: Set<(result: NativeReadResult<NativeClientStatus>) => void>
-  readonly statusSubscriptions: Array<() => void>
   readonly lifetime: AbortController
   readonly operations: Set<Promise<unknown>>
   /** Current root-owned long-lived resource stream releases, joined by root close. */
@@ -1450,6 +1500,29 @@ function projectIdentity(identity: LocalInstanceRecord): NativeHostIdentity {
   return Object.freeze({ ...shared, kernel: Object.freeze({ ...identity.hostKernelIdentity }) })
 }
 
+function projectRemoteIdentity(identity: LocalRemoteHostIdentityV2): NativeRemoteHostIdentity {
+  return Object.freeze({
+    kind: 'remote',
+    scopeId: identity.scopeId,
+    instanceId: identity.instanceId,
+    protocol: identity.protocol,
+    dshVersion: identity.dshVersion,
+    bundleVersion: identity.bundleVersion,
+    buildId: identity.buildId,
+    hostPlatform: identity.hostPlatform,
+  })
+}
+
+function isHostAbsolutePath(platform: NativeHostPlatform, value: string): boolean {
+  return platform === 'win32' ? win32.isAbsolute(value) : posix.isAbsolute(value)
+}
+
+function isFullyQualifiedHostWorkspacePath(platform: NativeHostPlatform, value: string): boolean {
+  if (platform !== 'win32') return posix.isAbsolute(value)
+  const root = win32.parse(value).root
+  return win32.isAbsolute(value) && root !== '\\' && root !== '/'
+}
+
 function failureOf(error: unknown, fallbackCode: string, fallbackMessage: string, officialMessage: boolean): NativeFailure {
   const code = remoteFailureCode(error)
   return {
@@ -1532,7 +1605,7 @@ function readFailure(error: unknown, officialMessage: boolean): NativeReadFailur
 }
 
 function currentGeneration(state: NativeClientState): Generation {
-  return state.transport.connection.generation.getSnapshot()
+  return state.generation.getSnapshot()
 }
 
 function isInitialGenerationCurrent(state: NativeClientState): boolean {
@@ -3309,11 +3382,66 @@ function observeRootJobs(
     name: 'native-client: Job roster observation',
     open: signal => {
       if (released || state.closed) throw new Error('native-client: the Job roster observer is closed')
-      openedGeneration = currentGeneration(state)
-      if (openedGeneration === undefined) {
-        throw new carrierError('native-client: the Job roster open is waiting for an authenticated generation')
+      if (state.mode !== 'remote') {
+        openedGeneration = currentGeneration(state)
+        if (openedGeneration === undefined) {
+          throw new carrierError('native-client: the Job roster open is waiting for an authenticated generation')
+        }
+        return state.remote.job.list({ sessionId: sessionId as SessionId }, signal)
       }
-      return state.remote.job.list({ sessionId: sessionId as SessionId }, signal)
+      return (async function* (): AsyncGenerator<JobListFrame> {
+        const waitGeneration = (): Promise<Generation> => {
+          const current = currentGeneration(state)
+          if (current !== undefined) return Promise.resolve(current)
+          if (signal.aborted) return Promise.resolve(undefined)
+          return new Promise<Generation>(resolve => {
+            let settled = false
+            let off: (() => void) | undefined
+            const cleanup = (): void => {
+              off?.()
+              off = undefined
+              signal.removeEventListener('abort', onAbort)
+            }
+            const finish = (generation: Generation): void => {
+              if (settled) return
+              settled = true
+              cleanup()
+              resolve(generation)
+            }
+            const onAbort = (): void => { finish(undefined) }
+            off = state.generation.subscribe(() => {
+              const next = currentGeneration(state)
+              if (next !== undefined) finish(next)
+            })
+            signal.addEventListener('abort', onAbort, { once: true })
+            if (signal.aborted) onAbort()
+            else {
+              const afterSubscribe = currentGeneration(state)
+              if (afterSubscribe !== undefined) finish(afterSubscribe)
+            }
+          })
+        }
+        for (;;) {
+          if (signal.aborted || state.closed || released) return
+          const generation = await waitGeneration()
+          if (signal.aborted || state.closed || released) return
+          if (generation === undefined) continue
+          if (!Object.is(generation, currentGeneration(state))) continue
+          openedGeneration = generation
+          const handle = state.remote.job.list({ sessionId: sessionId as SessionId }, signal)
+          const iterator = handle[Symbol.asyncIterator]()
+          try {
+            for (;;) {
+              const item = await iterator.next()
+              if (item.done === true) return
+              yield item.value
+            }
+          } finally {
+            try { await iterator.return?.() } finally { handle.dispose() }
+          }
+          return
+        }
+      })()
     },
     ended: accepted => accepted
       ? new carrierError('native-client: the Job roster stream ended after an accepted frame')
@@ -3801,7 +3929,8 @@ class OwnedNativeSession implements NativeSession {
   private contributionsRevoked = false
 
   private readonly state: NativeClientState
-  private readonly reference: SessionReference
+  private readonly sessionIdValue: string
+  private readonly releaseReference: () => void
   private readonly binding: SessionBinding
   private readonly historyAddress: SessionAddress
   private readonly contributionScope: NativeContributionAcquisition | undefined
@@ -3812,9 +3941,11 @@ class OwnedNativeSession implements NativeSession {
     binding: SessionBinding,
     historyAddress: SessionAddress,
     contributionScope?: NativeContributionAcquisition,
+    releaseReference?: () => void,
   ) {
     this.state = state
-    this.reference = reference
+    this.sessionIdValue = reference.sessionId
+    this.releaseReference = releaseReference ?? (() => { reference.release() })
     this.binding = binding
     this.historyAddress = historyAddress
     this.contributionScope = contributionScope
@@ -3826,7 +3957,7 @@ class OwnedNativeSession implements NativeSession {
     }
   }
 
-  get sessionId(): string { return this.reference.sessionId }
+  get sessionId(): string { return this.sessionIdValue }
   get isClosed(): boolean { return this.closed }
   matchesSession(session: unknown): boolean { return this.binding.session === session }
   bindingIdentity(): object { return this.binding }
@@ -4204,6 +4335,9 @@ class OwnedNativeSession implements NativeSession {
         const result = await this.binding.session.prompt(content, mode, signal, submission.requestId)
         if (accepted) return { kind: 'accepted', requestId: submission.requestId }
         if (!result.ok) return nativePromptWriteFailure(classifyRemoteWriteFailure(result.error), submission.requestId)
+        if (this.state.mode === 'remote' && result.value?.accepted === true) {
+          return { kind: 'accepted', requestId: submission.requestId }
+        }
         return {
           kind: 'unknown',
           code: 'NATIVE_ACCEPTANCE_UNCONFIRMED',
@@ -4843,7 +4977,7 @@ class OwnedNativeSession implements NativeSession {
     this.contributionScope?.revoke()
     errors.push(...await disposeContributionHolds(this.contributionScope?.holds ?? []))
     await Promise.allSettled([...this.operations])
-    try { this.reference.release() } catch (error) { errors.push(error) }
+    try { this.releaseReference() } catch (error) { errors.push(error) }
     this.state.handles.delete(this)
     const siblings = this.state.handlesBySession.get(this.sessionId)
     siblings?.delete(this)
@@ -4922,8 +5056,12 @@ function createNativeInteractionReceivers(
     if (!continuedFencesValid(reservation) || lifetime.aborted) {
       throw nativeError('NATIVE_INTERACTION_STALE', 'the continued Question answer is no longer current')
     }
+    const mappedAnswers = officialQuestionAnswers(answer)
+    if (!continuedFencesValid(reservation) || lifetime.aborted) {
+      throw nativeError('NATIVE_INTERACTION_STALE', 'the continued Question answer is no longer current')
+    }
     const result = await state.remote.userQuestions.answer(reservation.sessionId as SessionId, callId as ToolCallId, {
-      answers: officialQuestionAnswers(answer),
+      answers: mappedAnswers,
     })
     if (!result.ok) {
       throw nativeError(remoteFailureCode(result.error) ?? 'NATIVE_QUESTION_ANSWER_FAILED', 'The continued Question answer was not accepted.')
@@ -5150,6 +5288,7 @@ function createNativeInteractionReceivers(
         const publication = attemptClass(invocation, handle)
         if (publication === 'permanent') return await awaitOfficialAbort(invocation.official)
         if (publication === 'retry') continue
+        state.liveEventsWire?.finalizeApplicationDelivery(invocation.official)
         if (outcome.kind === 'error') throw outcome.error
         return outcome.value as T
       }
@@ -5183,6 +5322,7 @@ function createNativeInteractionReceivers(
       questionRecord: record,
       captured: currentGeneration(state),
     }
+    state.liveEventsWire?.markApplicationDelivery(official)
     pending += 1
     changed()
     try {
@@ -5219,6 +5359,7 @@ function createNativeInteractionReceivers(
       questionRecord: undefined,
       captured: currentGeneration(state),
     }
+    state.liveEventsWire?.markApplicationDelivery(official)
     pending += 1
     changed()
     try {
@@ -5242,7 +5383,11 @@ function createNativeInteractionReceivers(
   }))
 
   return {
-    get pendingCount(): number { return pending },
+    get pendingCount(): number {
+      if (state.mode !== 'remote') return pending
+      if (state.closed || state.fatalError !== undefined || !isInitialGenerationCurrent(state)) return 0
+      return pending
+    },
     dispose(): void {
       if (disposed) return
       disposed = true
@@ -5253,8 +5398,7 @@ function createNativeInteractionReceivers(
   }
 }
 
-export async function attachNativeClient(options: NativeAttachOptions): Promise<NativeClient> {
-  options.signal?.throwIfAborted()
+function validateNativeInteractionOptions(options: NativeAttachOptions): NativeInteractionMode {
   const interactionMode: NativeInteractionMode = options.interactionMode ?? 'callbacks'
   if (interactionMode !== 'callbacks' && interactionMode !== 'live-query') {
     throw nativeError('NATIVE_CLIENT_INVALID_INPUT', "interactionMode must be 'callbacks' or 'live-query'")
@@ -5265,18 +5409,63 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       "interactionMode 'live-query' cannot be combined with onQuestion or onApproval",
     )
   }
-  validateNodeAndPlatform()
-  const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
-  const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
-  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
-  const profile = requireNonEmpty(options.profile, 'profile')
-  validateProfileName(profile)
-  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
-  if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
-  if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
-  options.signal?.throwIfAborted()
+  return interactionMode
+}
 
-  const releaseRealm = reserveNativeClientRealm()
+interface NativeTransportInstallInput {
+  readonly context: Context
+  readonly diag: Diag
+  readonly liveEventsWire: NativeLiveInteractionWire
+  readonly rootLifetime: AbortSignal
+  readonly startupSignal: AbortSignal | undefined
+  readonly onFatal: (error: unknown) => void
+}
+
+interface NativeTransportInstallation {
+  readonly installed: InstalledLocalClientTransport
+}
+
+interface NativeCompositionInput<I extends NativeIdentity> {
+  readonly options: NativeAttachOptions
+  readonly mode: 'local' | 'remote'
+  readonly dshAnchor: string
+  readonly dshVersion: string
+  readonly profileDir: string
+  readonly hostModules: OfficialClientHostModules
+  readonly loadedProfile: unknown
+  readonly identity: I
+  readonly hostPlatform: NativeHostPlatform
+  readonly interactionMode: NativeInteractionMode
+  readonly releaseRealm: () => void
+  readonly installTransport: (input: NativeTransportInstallInput) => Promise<NativeTransportInstallation>
+  readonly remoteAuth?: NativeRemoteAuthSession
+}
+
+interface NativeClientCompositionResult<I extends NativeIdentity> {
+  readonly operations: Omit<NativeClient, 'status' | 'subscribeStatus'>
+  readonly status: () => NativeReadResult<NativeClientStatusShape<I>>
+  readonly subscribeStatus: (
+    listener: (result: NativeReadResult<NativeClientStatusShape<I>>) => void,
+  ) => () => void
+}
+
+async function attachNativeClientComposition<I extends NativeIdentity>(
+  input: NativeCompositionInput<I>,
+): Promise<NativeClientCompositionResult<I>> {
+  const {
+    options,
+    mode,
+    dshAnchor,
+    profileDir,
+    hostModules,
+    loadedProfile,
+    identity,
+    hostPlatform,
+    interactionMode,
+    releaseRealm,
+    installTransport,
+    remoteAuth,
+  } = input
   let cleanupStarted = false
   let cleanupPromise: Promise<void> | undefined
   let context: Context | undefined
@@ -5286,28 +5475,95 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
   let prerequisites: MountedRemoteClientDomainPrerequisites | undefined
   let mountedDomains: MountedRemoteClientDomains | undefined
   let interactions: NativeInteractionReceivers | undefined
+  let liveEventsWire: NativeLiveInteractionWire | undefined
   let gate: StartupGate | undefined
   let state: NativeClientState | undefined
+  let renewal: RemoteRenewalController | undefined
+  let published = false
+  let remoteFatalError: unknown
+  let remoteFatalReported = false
+  let unlinkCallerSignal: (() => void) | undefined
+  let beginClose: (reason: Error) => Promise<void> = () => Promise.resolve()
+  const rootLifetime = new AbortController()
+  const startupAbort = new AbortController()
+  const statusListeners = new Set<(result: NativeReadResult<NativeClientStatusShape<I>>) => void>()
+  const statusSubscriptions: Array<() => void> = []
+
+  if (mode === 'remote' && options.signal !== undefined) {
+    const callerSignal = options.signal
+    const abortStartup = (): void => { startupAbort.abort(callerSignal.reason) }
+    if (callerSignal.aborted) abortStartup()
+    else {
+      callerSignal.addEventListener('abort', abortStartup, { once: true })
+      unlinkCallerSignal = () => { callerSignal.removeEventListener('abort', abortStartup) }
+    }
+  }
+  const lifecycleSignal = mode === 'remote' ? startupAbort.signal : options.signal
+  const throwIfAborted = (): void => {
+    if (mode === 'remote') {
+      if (remoteFatalError !== undefined) throw remoteFatalError
+      startupAbort.signal.throwIfAborted()
+    } else {
+      options.signal?.throwIfAborted()
+    }
+  }
+
+  const reportRemoteFatal = (error: unknown): void => {
+    if (mode !== 'remote' || remoteFatalReported) return
+    remoteFatalReported = true
+    remoteFatalError = error
+    const failure = error instanceof Error ? error : new Error(String(error))
+    if (state !== undefined) {
+      state.fatalError = error
+      state.closed = true
+      rootLifetime.abort(failure)
+      state.notifyStatus()
+      state.notifyHandles()
+    } else {
+      rootLifetime.abort(failure)
+    }
+    startupAbort.abort(failure)
+    if (published && state !== undefined) {
+      const activeState = state
+      runDetached('native-client: remote fatal cleanup', async () => {
+        await Promise.resolve()
+        await beginClose(failure)
+      }, { diag: activeState.diag })
+    }
+  }
+
+  const onTransportFatal = (error: unknown): void => {
+    if (mode === 'remote') {
+      reportRemoteFatal(error)
+      return
+    }
+    if (state !== undefined) {
+      state.fatalError = error
+      state.notifyStatus()
+    }
+  }
 
   const cleanup = (reason: Error): Promise<void> => {
     if (cleanupStarted) return cleanupPromise ?? Promise.resolve()
     cleanupStarted = true
     cleanupPromise = completeNativeClientRealm(releaseRealm, async () => {
       const errors: unknown[] = []
+      unlinkCallerSignal?.()
+      unlinkCallerSignal = undefined
+      const fatalTerminal = mode === 'remote' && state?.fatalError !== undefined
       if (state !== undefined) {
         state.closed = true
-        // Close admission retires the status observation before any remaining
-        // teardown can publish: take the current listeners once, release both
-        // official sources, then report the single terminal failure.
-        const listeners = [...state.statusListeners]
-        state.statusListeners.clear()
-        for (const release of state.statusSubscriptions.splice(0)) {
+        const listeners = [...statusListeners]
+        statusListeners.clear()
+        for (const release of statusSubscriptions.splice(0)) {
           try { release() } catch (error) { errors.push(error) }
         }
-        const terminal = closedResult()
-        for (const listener of listeners) {
-          try { listener(terminal) } catch (error) {
-            state.diag.error('native-client: status listener failed', { error: safeErrorMessage(error) })
+        if (!fatalTerminal) {
+          const terminal = closedResult()
+          for (const listener of listeners) {
+            try { listener(terminal as NativeReadResult<NativeClientStatusShape<I>>) } catch (error) {
+              state.diag.error('native-client: status listener failed', { error: safeErrorMessage(error) })
+            }
           }
         }
         state.lifetime.abort(new Error('native-client: closed'))
@@ -5319,9 +5575,22 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         for (const handle of [...state.handles]) {
           try { await handle.close() } catch (error) { errors.push(error) }
         }
+      } else {
+        rootLifetime.abort(new Error('native-client: closed'))
       }
       try { interactions?.dispose() } catch (error) { errors.push(error) }
       try { state?.liveInteractions?.dispose() } catch (error) { errors.push(error) }
+      try { liveEventsWire?.dispose() } catch (error) { errors.push(error) }
+      if (mode === 'remote') {
+        if (renewal !== undefined) {
+          const current = renewal
+          renewal = undefined
+          try { await current.dispose() } catch (error) { errors.push(error) }
+        }
+        if (remoteAuth !== undefined) {
+          try { await remoteAuth.dispose() } catch (error) { errors.push(error) }
+        }
+      }
       try { await installedTransport?.dispose() } catch (error) { errors.push(error) }
       try { await prerequisites?.dispose() } catch (error) { errors.push(error) }
       try { await mountedDomains?.dispose() } catch (error) { errors.push(error) }
@@ -5339,95 +5608,66 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
   }
 
   try {
-    const hostModules = await loadOfficialClientHost(dshAnchor)
-    options.signal?.throwIfAborted()
-    const dshHome = hostModules.resolveDshHome()
-    const profileDir = hostModules.resolveProfileDir(profile, dshHome)
-    try {
-      hostModules.readProfileManifest('native-client', profileDir)
-    } catch {
-      throw nativeError('NATIVE_CLIENT_PROFILE_NOT_INITIALIZED', 'the official profile is not initialized')
-    }
-    const scope = inspectInstalledProfileScope({
-      dshHome,
-      profileDir,
-      packageRoot,
-      dshVersion: readInstalledDshVersion(dshAnchor),
-    }, dshAnchor)
-    if (options.expectedScopeId !== undefined && scope.scopeId !== options.expectedScopeId) {
-      throw nativeError('NATIVE_CLIENT_SCOPE_MISMATCH', 'the resolved profile scope does not match expectedScopeId')
-    }
-    const record = readLocalRecord(scope, dshAnchor)
-    if (record === undefined) throw nativeError('NATIVE_CLIENT_HOST_UNAVAILABLE', 'the target Host is not running')
-    if (inspectHostProcess(record, undefined, readKernel) !== 'alive') throw nativeError('NATIVE_CLIENT_HOST_STALE', 'the target Host process is not alive')
-    if (options.expectedInstanceId !== undefined && record.instanceId !== options.expectedInstanceId) {
-      throw nativeError('NATIVE_CLIENT_INSTANCE_MISMATCH', 'the target Host instance does not match expectedInstanceId')
-    }
-    assertClientHostCompatible(record, scope)
-    const host = await authenticateLocalHost(record, scope, options.signal, dshAnchor)
-    assertRecordedHostKernelIdentityCurrent(host.identity, readKernel)
-    options.signal?.throwIfAborted()
-
-    const loadedProfile = hostModules.loadProfileDirectory('native-client', profileDir, dshAnchor)
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     const resolution = await hostModules.createRuntimeResolution({ installAnchor: dshAnchor, profile: loadedProfile })
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     context = new hostModules.Context()
     diag = createDiag({ stderrLevel: 'off' })
     const nativeDiag = diag
     const packageFiber = context.plugin(hostModules.PluginPackages as never, { resolution } as never)
     await packageFiber
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     const { mountRemoteClientDomainPrerequisites } = await import('./native-client-domains.ts')
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     loaderFiber = context.plugin(hostModules.Loader as never, {
       baseUrl: pathToFileURL(join(profileDir, 'package.json')).href,
     } as never)
     await loaderFiber
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     const loader = context.get('loader') as OfficialLoader | undefined
     if (loader === undefined) throw new Error('native-client: official Loader did not install')
     gate = createStartupGate()
     loader.builtins['pi-tui-interaction-startup-gate'] = gate.plugin
     await loader.create({ name: 'cordis:pi-tui-interaction-startup-gate' })
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     if (!gate.pending) throw new Error('native-client: interaction startup gate failed before transport install')
-    const localTransport = await import('./local-transport.ts')
-    options.signal?.throwIfAborted()
-    // The wire observer object exists for either mode, but only live-query
-    // attach hands it to the official transport. Callback mode stays exactly
-    // the old per-instance carrier.
-    const liveEventsWire = createNativeLiveInteractionWire(nativeDiag)
-    installedTransport = await localTransport.installLocalTransport(context, {
-      dshAnchor,
-      host,
-      scope,
-      diag,
-      signal: options.signal,
-      ...(interactionMode === 'live-query' ? { liveEventsObserver: liveEventsWire } : {}),
-      onFatal: error => {
-        if (state !== undefined) {
-          state.fatalError = error
-          state.notifyStatus()
-        }
-      },
+    liveEventsWire = createNativeLiveInteractionWire(nativeDiag, {
+      collectWaterfall: interactionMode === 'live-query',
     })
-    options.signal?.throwIfAborted()
+    const transportInstall = await installTransport({
+      context,
+      diag: nativeDiag,
+      liveEventsWire,
+      rootLifetime: rootLifetime.signal,
+      startupSignal: lifecycleSignal,
+      onFatal: onTransportFatal,
+    })
+    installedTransport = transportInstall.installed
+    throwIfAborted()
     prerequisites = await mountRemoteClientDomainPrerequisites({ context, dshAnchor })
-    options.signal?.throwIfAborted()
+    throwIfAborted()
     const nativeTransport = installedTransport
-    const generationSource: RemoteConnectionGenerationSource = {
-      getSnapshot: () => nativeTransport.connection.generation.getSnapshot(),
-      subscribe: listener => nativeTransport.connection.generation.subscribe(listener),
+    let generationSource: RemoteConnectionGenerationSource
+    if (mode === 'remote') {
+      const audited = nativeTransport.auditedGeneration
+      if (audited === undefined) {
+        throw new Error('native-client: the Remote transport did not expose its audited generation source')
+      }
+      generationSource = audited
+    } else {
+      generationSource = {
+        getSnapshot: () => nativeTransport.connection.generation.getSnapshot(),
+        subscribe: listener => nativeTransport.connection.generation.subscribe(listener),
+      }
     }
-    const identity = projectIdentity(host.identity)
     const handles = new Set<OwnedNativeSession>()
     const handlesBySession = new Map<string, Set<OwnedNativeSession>>()
     const handleListeners = new Set<() => void>()
-    const statusListeners = new Set<(result: NativeReadResult<NativeClientStatus>) => void>()
-    const statusSubscriptions: Array<() => void> = []
     const notifyHandles = (): void => { for (const listener of [...handleListeners]) listener() }
-    const status = (): NativeReadResult<NativeClientStatus> => {
+    const status = (): NativeReadResult<NativeClientStatusShape<I>> => {
+      if (mode === 'remote' && state?.fatalError !== undefined) {
+        return unavailableResult('NATIVE_CLIENT_FATAL', 'The authenticated Native Client transport failed.')
+      }
       if (state?.closed === true) {
         if (!state.closeCompleted) return closedResult()
         return {
@@ -5452,9 +5692,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     }
     const notifyStatus = (): void => {
       for (const listener of [...statusListeners]) {
-        // A callback may close the root or unsubscribe a later listener; neither
-        // may receive a captured pre-close status from this outer broadcast.
-        if (state?.closed === true || !statusListeners.has(listener)) continue
+        if (!statusListeners.has(listener)) continue
+        if (state?.closed === true && !(mode === 'remote' && state.fatalError !== undefined)) continue
         const result = status()
         try { listener(result) } catch (error) { nativeDiag.error('native-client: status listener failed', { error: safeErrorMessage(error) }) }
       }
@@ -5463,6 +5702,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       sessions: prerequisites.sessions,
       remote: prerequisites.remote,
       jobs: undefined,
+      mode,
+      hostPlatform,
       interactionMode,
       liveInteractions: undefined,
       transport: nativeTransport,
@@ -5474,9 +5715,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       handles,
       handlesBySession,
       handleListeners,
-      statusListeners,
-      statusSubscriptions,
-      lifetime: new AbortController(),
+      lifetime: rootLifetime,
       operations: new Set(),
       rootStreamReleases: new Set(),
       closed: false,
@@ -5484,8 +5723,42 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       fatalError: undefined,
       notifyStatus,
       notifyHandles,
+      ...(mode === 'remote' || interactionMode === 'live-query' ? { liveEventsWire } : {}),
     }
     state = activeState
+    if (mode === 'remote') {
+      if (remoteAuth === undefined) throw new Error('native-client: remote authentication session is missing')
+      liveEventsWire.configureHandoffGuard({
+        baseUrl: remoteAuth.baseUrl,
+        rawGeneration: nativeTransport.connection.generation,
+        auditedGeneration: generationSource,
+        isRootClosed: () => activeState.closed,
+        isRootFatal: () => activeState.fatalError !== undefined,
+      })
+    }
+    beginClose = (reason: Error): Promise<void> => {
+      if (activeState.closePromise !== undefined) return activeState.closePromise
+      let settle!: () => void
+      let fail!: (error: unknown) => void
+      const promise = new Promise<void>((resolve, reject) => {
+        settle = resolve
+        fail = reject
+      })
+      activeState.closePromise = promise
+      activeState.closed = true
+      runOwned('native-client: Client close', async () => {
+        await cleanup(reason)
+      }, {
+        diag: activeState.diag,
+        onResult: () => {
+          activeState.closeCompleted = true
+          settle()
+        },
+        onError: error => fail(error),
+      })
+      promise.catch(() => {})
+      return promise
+    }
     const liveInteractions = createNativeLiveInteractions({
       scopeId: activeState.identity.scopeId,
       instanceId: activeState.identity.instanceId,
@@ -5495,6 +5768,18 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         sessionOf: owner => activeState.sessions.sessionOf(owner as Context),
         binding: sessionId => activeState.sessions.binding(sessionId as SessionId),
       },
+      ...(mode === 'remote'
+        ? {
+            auditedAdmission: {
+              rawGeneration: nativeTransport.connection.generation,
+              generation: activeState.generation,
+              initialGeneration: () => activeState.initialGeneration,
+              isClosed: () => activeState.closed,
+              isFatal: () => activeState.fatalError !== undefined,
+              wire: liveEventsWire,
+            },
+          }
+        : {}),
       notifyStatus: activeState.notifyStatus,
       on: (event, listener) => activeState.remote.$on(event as never, listener as never) as () => void,
       wire: liveEventsWire,
@@ -5512,19 +5797,88 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       throw new Error('native-client: Session Agent resolver was not ready before interaction gate release')
     }
     statusSubscriptions.push((nativeTransport.connection.state as unknown as { subscribe(listener: () => void): () => void }).subscribe(notifyStatus))
-    statusSubscriptions.push(nativeTransport.connection.generation.subscribe(notifyStatus))
+    statusSubscriptions.push(generationSource.subscribe(notifyStatus))
     gate.release()
-    await localTransport.awaitLocalTransportReady(nativeTransport, { signal: options.signal })
-    mountedDomains = await prerequisites.complete({ signal: options.signal })
-    prerequisites = undefined
+    const localTransport = await import('./local-transport.ts')
+    if (mode === 'remote') {
+      const transportReady = localTransport.awaitLocalTransportReady(nativeTransport, {
+        ...(lifecycleSignal === undefined ? {} : { signal: lifecycleSignal }),
+      })
+      const domainsReady = prerequisites.complete({
+        ...(lifecycleSignal === undefined ? {} : { signal: lifecycleSignal }),
+      })
+      let firstFailure: unknown
+      let failureSeen = false
+      const recordFailure = (error: unknown): never => {
+        if (!failureSeen) {
+          failureSeen = true
+          firstFailure = error
+        }
+        startupAbort.abort(error)
+        throw error
+      }
+      const [transportResult, domainsResult] = await Promise.allSettled([
+        transportReady.catch(error => recordFailure(error)),
+        domainsReady.catch(error => recordFailure(error)),
+      ])
+      if (domainsResult.status === 'fulfilled') {
+        mountedDomains = domainsResult.value
+        prerequisites = undefined
+      }
+      if (remoteFatalError !== undefined) throw remoteFatalError
+      if (failureSeen) throw firstFailure
+      if (transportResult.status === 'rejected') throw transportResult.reason
+      if (domainsResult.status === 'rejected') throw domainsResult.reason
+      if (mountedDomains === undefined) throw new Error('native-client: Remote Domain completion did not settle')
+    } else {
+      await localTransport.awaitLocalTransportReady(nativeTransport, {
+        ...(lifecycleSignal === undefined ? {} : { signal: lifecycleSignal }),
+      })
+      mountedDomains = await prerequisites.complete({
+        ...(lifecycleSignal === undefined ? {} : { signal: lifecycleSignal }),
+      })
+      prerequisites = undefined
+    }
     activeState.jobs = mountedDomains.jobs
     activeState.carrierError = mountedDomains.workspaceStream.carrierError
     activeState.initialGeneration = mountedDomains.initialGeneration
-    options.signal?.throwIfAborted()
-    if (!isInitialGenerationCurrent(activeState)) {
+    throwIfAborted()
+    if (mode === 'remote') {
+      if (remoteFatalError !== undefined) throw remoteFatalError
+      const initial = activeState.initialGeneration
+      if (initial === undefined
+        || !Object.is(currentGeneration(activeState), initial)
+        || !Object.is(nativeTransport.connection.generation.getSnapshot(), initial)) {
+        throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
+      }
+    } else if (!isInitialGenerationCurrent(activeState)) {
       throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
     }
+    if (mode === 'remote') {
+      if (remoteAuth === undefined) throw new Error('native-client: remote authentication session is missing')
+      const remoteAccess = (mountedDomains.remote as unknown as {
+        readonly piTuiRemoteAccess?: {
+          getLoginUrl(request?: { readonly baseUrl?: string }): Promise<RemoteResult<{ readonly url: string }>>
+        }
+      }).piTuiRemoteAccess
+      renewal = remoteAuth.startRenewal({
+        getLoginUrl: remoteAccess === undefined
+          ? async () => { throw new Error('the Host does not provide the piTuiRemoteAccess namespace') }
+          : request => remoteAccess.getLoginUrl(request),
+        generation: activeState.generation,
+        onAuthFailure: error => { reportRemoteFatal(error) },
+        diag: nativeDiag,
+        signal: activeState.lifetime.signal,
+      })
+      if (remoteFatalError !== undefined) throw remoteFatalError
+      throwIfAborted()
+      if (!Object.is(currentGeneration(activeState), activeState.initialGeneration)
+        || !Object.is(nativeTransport.connection.generation.getSnapshot(), activeState.initialGeneration)) {
+        throw nativeError('NATIVE_GENERATION_STALE', 'the first authenticated Connection generation was replaced before the Native Client was published')
+      }
+    }
     activeState.notifyHandles()
+    published = true
     const nativeFileListRead: NativeFileListReadDeps = {
       admitRootRead: signal => admitRootRead(activeState, signal),
       rootResourceTarget: sessionId => rootResourceTarget(activeState, sessionId),
@@ -5559,24 +5913,25 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       rootReadCandidate,
       finalizeRootRead: (admission, candidate) => finalizeRootRead(activeState, admission, candidate),
     }
-    const client: NativeClient = {
-      status,
-      subscribeStatus: listener => {
-        if (activeState.closed) {
-          try { listener(status()) } catch (error) { nativeDiag.error('native-client: status listener failed', { error: safeErrorMessage(error) }) }
-          return () => {}
-        }
-        statusListeners.add(listener)
+    const subscribeStatus = (
+      listener: (result: NativeReadResult<NativeClientStatusShape<I>>) => void,
+    ): (() => void) => {
+      if (activeState.closed) {
         try { listener(status()) } catch (error) { nativeDiag.error('native-client: status listener failed', { error: safeErrorMessage(error) }) }
-        let active = true
-        return () => {
-          if (!active) return
-          active = false
-          statusListeners.delete(listener)
-        }
-      },
-      listSessions: options => trackClientOperation(activeState, (async () => {
-        const admission = admitRootRead(activeState, options?.signal)
+        return () => {}
+      }
+      statusListeners.add(listener)
+      try { listener(status()) } catch (error) { nativeDiag.error('native-client: status listener failed', { error: safeErrorMessage(error) }) }
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        statusListeners.delete(listener)
+      }
+    }
+    const operations: Omit<NativeClient, 'status' | 'subscribeStatus'> = {
+      listSessions: readOptions => trackClientOperation(activeState, (async () => {
+        const admission = admitRootRead(activeState, readOptions?.signal)
         if ('kind' in admission) return admission
         try {
           const outcome = await awaitRootRead(
@@ -5588,63 +5943,63 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           admission.release()
         }
       })()),
-      searchSessions: (query, options) => trackClientOperation(activeState, readRootSessionSearch(activeState, query, options?.signal)),
-      readSessionInfo: (sessionId, options) => trackClientOperation(activeState, readRootSessionInfo(activeState, sessionId, options?.signal)),
-      readSessionState: (sessionId, options) => trackClientOperation(activeState, readRootSessionState(activeState, sessionId, options?.signal)),
-      waitSession: (sessionId, options) => trackClientOperation(activeState, readRootSessionWait(activeState, sessionId, options)),
+      searchSessions: (query, readOptions) => trackClientOperation(activeState, readRootSessionSearch(activeState, query, readOptions?.signal)),
+      readSessionInfo: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionInfo(activeState, sessionId, readOptions?.signal)),
+      readSessionState: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionState(activeState, sessionId, readOptions?.signal)),
+      waitSession: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionWait(activeState, sessionId, readOptions)),
       listWorkspaces: () => trackClientOperation(activeState, readNativeWorkspaceBaseline({
         follow: signal => activeState.remote.workspace.follow(signal),
         generation: activeState.generation,
         lifetime: activeState.lifetime.signal,
         isClosed: () => activeState.closed,
       }, error => readFailure(error, false))),
-      readSession: (sessionId, options) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, options)),
+      readSession: (sessionId, readOptions) => trackClientOperation(activeState, readRootHistory(activeState, sessionId, readOptions)),
       readFile: (sessionId, input) => trackClientOperation(activeState, readRootFile(activeState, sessionId, input)),
       listFiles: (sessionId, input) => trackClientOperation(activeState, listRootFiles(sessionId, input, nativeFileListRead)),
-      readScheduleDeliveryLimits: options => trackClientOperation(
+      readScheduleDeliveryLimits: readOptions => trackClientOperation(
         activeState,
-        readRootScheduleDeliveryLimits(nativeSchedule, options),
+        readRootScheduleDeliveryLimits(nativeSchedule, readOptions),
       ),
-      scheduleCatalog: options => trackClientOperation(activeState, readRootScheduleCatalog(nativeSchedule, options)),
-      listSchedules: input => trackClientOperation(activeState, readRootScheduleList(nativeSchedule, input)),
-      readSchedule: (scheduleId, options) => trackClientOperation(
+      scheduleCatalog: readOptions => trackClientOperation(activeState, readRootScheduleCatalog(nativeSchedule, readOptions)),
+      listSchedules: scheduleInput => trackClientOperation(activeState, readRootScheduleList(nativeSchedule, scheduleInput)),
+      readSchedule: (scheduleId, readOptions) => trackClientOperation(
         activeState,
-        readRootSchedule(nativeSchedule, scheduleId, options),
+        readRootSchedule(nativeSchedule, scheduleId, readOptions),
       ),
-      readScheduleHistory: (scheduleId, input) => trackClientOperation(
+      readScheduleHistory: (scheduleId, scheduleInput) => trackClientOperation(
         activeState,
-        readRootScheduleHistory(nativeSchedule, scheduleId, input),
+        readRootScheduleHistory(nativeSchedule, scheduleId, scheduleInput),
       ),
-      createSchedule: input => trackClientOperation(activeState, createRootSchedule(nativeSchedule, input)),
-      editSchedule: (scheduleId, input) => trackClientOperation(
+      createSchedule: scheduleInput => trackClientOperation(activeState, createRootSchedule(nativeSchedule, scheduleInput)),
+      editSchedule: (scheduleId, scheduleInput) => trackClientOperation(
         activeState,
-        editRootSchedule(nativeSchedule, scheduleId, input),
+        editRootSchedule(nativeSchedule, scheduleId, scheduleInput),
       ),
-      runSchedule: (scheduleId, options) => trackClientOperation(
+      runSchedule: (scheduleId, readOptions) => trackClientOperation(
         activeState,
-        runRootSchedule(nativeSchedule, scheduleId, options),
+        runRootSchedule(nativeSchedule, scheduleId, readOptions),
       ),
-      listMcpServers: options => trackClientOperation(activeState, listNativeMcpServers(nativeMcpSource, options)),
-      probeMcpServer: (name, options) => trackClientOperation(
+      listMcpServers: readOptions => trackClientOperation(activeState, listNativeMcpServers(nativeMcpSource, readOptions)),
+      probeMcpServer: (name, readOptions) => trackClientOperation(
         activeState,
-        probeNativeMcpServer(name, options, nativeMcpProbeRead),
+        probeNativeMcpServer(name, readOptions, nativeMcpProbeRead),
       ),
-      restartMcpServer: (name, options) => trackClientOperation(
+      restartMcpServer: (name, readOptions) => trackClientOperation(
         activeState,
-        restartNativeMcpServer(name, options, nativeMcpSource),
+        restartNativeMcpServer(name, readOptions, nativeMcpSource),
       ),
-      readAttachment: (sessionId, attachment, options) => trackClientOperation(
+      readAttachment: (sessionId, attachment, readOptions) => trackClientOperation(
         activeState,
-        readRootAttachment(activeState, sessionId, attachment, options),
+        readRootAttachment(activeState, sessionId, attachment, readOptions),
       ),
       observeJobs: (sessionId, listener) => observeRootJobs(activeState, sessionId, listener),
-      followJob: (sessionId, jobId, options) => {
+      followJob: (sessionId, jobId, followOptions) => {
         requireNonEmpty(sessionId, 'sessionId')
         requireNonEmpty(jobId, 'jobId')
-        if (options?.from !== undefined && (!Number.isSafeInteger(options.from) || options.from < 0)) {
+        if (followOptions?.from !== undefined && (!Number.isSafeInteger(followOptions.from) || followOptions.from < 0)) {
           throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'job follow offset is invalid')
         }
-        return new NativeJobFollow(activeState, sessionId, jobId, options)
+        return new NativeJobFollow(activeState, sessionId, jobId, followOptions)
       },
       stopJob: (sessionId, jobId) => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
@@ -5665,13 +6020,19 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           classifyJobStopFailure,
         )
       })()),
-      resolvePrompt: (sessionId, requestId, options) => trackClientOperation(
+      resolvePrompt: (sessionId, requestId, resolveOptions) => trackClientOperation(
         activeState,
-        resolveRootPrompt(activeState, sessionId, requestId, options),
+        resolveRootPrompt(activeState, sessionId, requestId, resolveOptions),
       ),
       createWorkspace: path => trackClientOperation(activeState, (async () => {
         requireNonEmpty(path, 'path')
-        if (!isAbsolute(path)) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'workspace path must be absolute')
+        if (activeState.mode === 'remote') {
+          if (!isFullyQualifiedHostWorkspacePath(activeState.hostPlatform, path)) {
+            throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'workspace path must be a fully qualified Host path')
+          }
+        } else if (!isAbsolute(path)) {
+          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'workspace path must be absolute')
+        }
         if (activeState.closed) return closedResult()
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
@@ -5689,19 +6050,23 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           classifyPreInvocationWriteFailure,
         )
       })()),
-      createSession: input => trackClientOperation(activeState, (async () => {
+      createSession: sessionInput => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
-        const workspaceId = input?.workspaceId
-        const cwd = input?.cwd
+        const workspaceId = sessionInput?.workspaceId
+        const cwd = sessionInput?.cwd
         if (workspaceId !== undefined && cwd !== undefined) {
           throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'createSession accepts workspaceId or cwd, not both')
         }
         if (workspaceId !== undefined) requireNonEmpty(workspaceId, 'workspaceId')
-        if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.includes('\0') || !isAbsolute(cwd))) {
-          throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'cwd must be an absolute Host path')
+        if (cwd !== undefined) {
+          const valid = typeof cwd === 'string' && cwd !== '' && !cwd.includes('\0')
+            && (activeState.mode === 'remote'
+              ? isHostAbsolutePath(activeState.hostPlatform, cwd)
+              : isAbsolute(cwd))
+          if (!valid) throw nativeError('NATIVE_CLIENT_INVALID_INPUT', 'cwd must be an absolute Host path')
         }
-        if (input?.agentPreset !== undefined) requireNonEmpty(input.agentPreset, 'agentPreset')
-        const requestedSessionId = input?.sessionId === undefined ? `session-${randomUUID()}` : requireNonEmpty(input.sessionId, 'sessionId')
+        if (sessionInput?.agentPreset !== undefined) requireNonEmpty(sessionInput.agentPreset, 'agentPreset')
+        const requestedSessionId = sessionInput?.sessionId === undefined ? `session-${randomUUID()}` : requireNonEmpty(sessionInput.sessionId, 'sessionId')
         if (currentGeneration(activeState) === undefined) {
           return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
         }
@@ -5710,27 +6075,23 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             ...workspaceId === undefined ? {} : { workspaceId: workspaceId as WorkspaceId },
             ...cwd === undefined ? {} : { cwd },
             sessionId: requestedSessionId as SessionId,
-            ...input?.agentPreset === undefined ? {} : { agentPreset: input.agentPreset },
+            ...sessionInput?.agentPreset === undefined ? {} : { agentPreset: sessionInput.agentPreset },
           }), activeState.lifetime.signal)
           if (sessionId === '') return unknownResult({ code: 'NATIVE_INVALID_RESPONSE', message: 'The official Session create returned an empty identity.' }, { requestedSessionId })
           return { kind: 'committed', value: { sessionId } }
         } catch (error) {
           const officialError = sessionCreateRpcErrorOf(error)
-          const published = publishedSessionIdOfCreateError(officialError)
-          if (published !== undefined) {
+          const publishedId = publishedSessionIdOfCreateError(officialError)
+          if (publishedId !== undefined) {
             return {
               kind: 'published-with-error',
-              sessionId: published,
+              sessionId: publishedId,
               code: 'session/workspace-attach-failed',
               message: 'The Session was published but its workspace attachment failed.',
               requestedSessionId,
             }
           }
           const code = remoteFailureCode(officialError)
-          // The official create entry runs its target-shape guard and Workspace
-          // lookup before creating anything. Only those two facts (plus the
-          // pinned pre-invocation Gateway set) prove that no Session was made;
-          // every other domain code can follow a real publication.
           if (code !== undefined && (code === 'workspace/not-found' || GATEWAY_PRE_INVOCATION_CODES.has(code))) {
             return rejectedResult({ code, message: 'The official Session create refused the request.' })
           }
@@ -5740,7 +6101,7 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           )
         }
       })()),
-      forkSession: (sourceSessionId, options) => trackClientOperation(activeState, executeNativeForkSession(activeState, sourceSessionId, options)),
+      forkSession: (sourceSessionId, forkOptions) => trackClientOperation(activeState, executeNativeForkSession(activeState, sourceSessionId, forkOptions)),
       setSessionArchived: (sessionId, archived) => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
         if (typeof archived !== 'boolean') {
@@ -5750,8 +6111,6 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         if (currentGeneration(activeState) === undefined) {
           return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
         }
-        // The Registry owns existence, activity and idempotency. No
-        // stopActivity, roster pre-read, Session handle or retry is involved.
         return await settleWrite(
           () => abortable(archived
             ? activeState.remote.workspace.archiveSession({ sessionId: sessionId as SessionId })
@@ -5762,31 +6121,74 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           error => classifySessionArchiveFailure(error, archived),
         )
       })()),
-      openSession: (sessionId, options) => trackClientOperation(activeState, (async () => {
+      openSession: (sessionId, openOptions) => trackClientOperation(activeState, (async () => {
         requireNonEmpty(sessionId, 'sessionId')
-        // Full public options capture happens before retain or any dispatch.
-        const contributions = captureContributionOptions(options)
+        const contributions = captureContributionOptions(openOptions)
         if (activeState.closed) return closedResult()
         if (!isInitialGenerationCurrent(activeState)) return staleResult()
         const captured = currentGeneration(activeState)
         if (captured === undefined) return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        const rawSource = activeState.transport.connection.generation
+        const rawAtRetain = activeState.mode === 'remote' ? rawSource.getSnapshot() : undefined
+        if (activeState.mode === 'remote' && rawAtRetain === undefined) {
+          return unavailableResult('NATIVE_DISCONNECTED', 'No authenticated Host generation is current.')
+        }
         const reference = activeState.sessions.retain(sessionId as SessionId, {
           source: 'controllerOperation',
           signal: activeState.lifetime.signal,
         })
         let acquisition: NativeContributionAcquisition | undefined
         let referenceTransferred = false
+        let referenceReleased = false
+        let referenceRetired = false
+        let rawUnsubscribe: (() => void) | undefined
+        let releaseFailure: unknown
+        const releaseReferenceOnce = (): void => {
+          if (referenceReleased) return
+          referenceReleased = true
+          const off = rawUnsubscribe
+          rawUnsubscribe = undefined
+          off?.()
+          reference.release()
+        }
+        const retireReference = (): void => {
+          if (referenceRetired || referenceReleased) return
+          referenceRetired = true
+          try { releaseReferenceOnce() } catch (error) { releaseFailure ??= error }
+        }
+        const releaseOwnedReference = (): void => {
+          try { releaseReferenceOnce() } catch (error) { releaseFailure ??= error }
+          if (releaseFailure !== undefined) {
+            const error = releaseFailure
+            releaseFailure = undefined
+            throw error
+          }
+        }
         try {
-          await abortable(reference.ready, activeState.lifetime.signal)
-          const binding = reference.binding
-          const snapshot = binding.session.getSnapshot()
+          if (activeState.mode === 'remote') {
+            const checkRaw = (): void => {
+              if (referenceRetired) return
+              const rawNow = rawSource.getSnapshot()
+              if (rawNow === undefined || !Object.is(rawNow, rawAtRetain)) retireReference()
+            }
+            rawUnsubscribe = rawSource.subscribe(checkRaw)
+            checkRaw()
+            if (referenceRetired) return staleResult()
+          }
+          const binding = await abortable(reference.ready, activeState.lifetime.signal)
+          if (referenceRetired) return staleResult()
           if (activeState.closed) return closedResult()
+          if (activeState.mode === 'remote') {
+            const rawNow = rawSource.getSnapshot()
+            if (rawNow === undefined || !Object.is(rawNow, rawAtRetain)) return staleResult()
+          }
           if (!Object.is(captured, currentGeneration(activeState)) || !isInitialGenerationCurrent(activeState)) {
             return staleResult()
           }
           if (activeState.sessions.binding(sessionId as SessionId) !== binding) {
             return { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
           }
+          const snapshot = binding.session.getSnapshot()
           if (snapshot.openState !== 'open') {
             return unavailableResult('NATIVE_SESSION_OPEN_FAILED', 'The official Session history open did not complete.')
           }
@@ -5796,9 +6198,28 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           if (contributions.systemPromptAppend !== undefined || contributions.mcpServers !== undefined) {
             acquisition = await acquireNativeContributions(activeState, sessionId, contributions, captured, binding)
           }
-          const handle = new OwnedNativeSession(activeState, reference, binding, historyAddress, acquisition)
-          // The reference and the exact hold scope now belong to the handle's
-          // ONE settlement; no later failure path may release them separately.
+          if (referenceRetired || activeState.closed || !Object.is(captured, currentGeneration(activeState))
+            || !isInitialGenerationCurrent(activeState)
+            || activeState.sessions.binding(sessionId as SessionId) !== binding) {
+            if (acquisition !== undefined) {
+              acquisition.revoke()
+              await disposeContributionHolds(acquisition.holds)
+              acquisition = undefined
+            }
+            if (activeState.closed) return closedResult()
+            return referenceRetired || !Object.is(captured, currentGeneration(activeState))
+              || !isInitialGenerationCurrent(activeState)
+              ? staleResult()
+              : { kind: 'stale', code: 'NATIVE_BINDING_STALE', message: 'The owned Session binding is no longer current.' }
+          }
+          const handle = new OwnedNativeSession(
+            activeState,
+            reference,
+            binding,
+            historyAddress,
+            acquisition,
+            releaseOwnedReference,
+          )
           referenceTransferred = true
           activeState.handles.add(handle)
           const siblings = activeState.handlesBySession.get(sessionId) ?? new Set<OwnedNativeSession>()
@@ -5806,8 +6227,6 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
           activeState.handlesBySession.set(sessionId, siblings)
           activeState.notifyHandles()
           acquisition = undefined
-          // The ONE publication sink: the last synchronous currentness check
-          // before returning ok. No later await may turn ok into stale.
           if (activeState.closed || handle.isClosed || !handle.isCurrentBinding()
             || !Object.is(captured, currentGeneration(activeState))
             || !isInitialGenerationCurrent(activeState)
@@ -5822,25 +6241,25 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
             await disposeContributionHolds(acquisition.holds)
           }
           if (activeState.closed) return closedResult()
-          if (!isInitialGenerationCurrent(activeState)) return staleResult()
+          if (referenceRetired || !isInitialGenerationCurrent(activeState)) return staleResult()
           if (error instanceof NativeContributionAcquireError) return error.failure
           return unknownResult(
             failureOf(error, 'NATIVE_SESSION_OPEN_UNKNOWN', 'The Session open outcome could not be determined.', false),
             { requestedSessionId: sessionId },
           )
         } finally {
-          if (!referenceTransferred) reference.release()
+          if (!referenceTransferred) releaseOwnedReference()
         }
       })()),
-      readConfiguration: (sessionId, options) => trackClientOperation(activeState, readRootConfiguration(activeState, sessionId, options?.signal)),
-      readSessionPolicy: (sessionId, options) => trackClientOperation(activeState, readRootSessionPolicy(activeState, sessionId, options?.signal)),
-      readSubagentModelSettings: options => trackClientOperation(
+      readConfiguration: (sessionId, readOptions) => trackClientOperation(activeState, readRootConfiguration(activeState, sessionId, readOptions?.signal)),
+      readSessionPolicy: (sessionId, readOptions) => trackClientOperation(activeState, readRootSessionPolicy(activeState, sessionId, readOptions?.signal)),
+      readSubagentModelSettings: readOptions => trackClientOperation(
         activeState,
-        readRootSubagentModelSettings(activeState, options),
+        readRootSubagentModelSettings(activeState, readOptions),
       ),
-      setSubagentModelSettings: input => trackClientOperation(
+      setSubagentModelSettings: settingsInput => trackClientOperation(
         activeState,
-        writeRootSubagentModelSettings(activeState, input),
+        writeRootSubagentModelSettings(activeState, settingsInput),
       ),
       modelCatalog: () => trackClientOperation(activeState, (async () => {
         if (activeState.closed) return closedResult()
@@ -5884,31 +6303,9 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
         if (!Object.is(captured, currentGeneration(activeState))) return staleResult()
         return result
       })()),
-      close: () => {
-        if (activeState.closePromise !== undefined) return activeState.closePromise
-        let settle!: () => void
-        let fail!: (error: unknown) => void
-        activeState.closePromise = new Promise<void>((resolve, reject) => {
-          settle = resolve
-          fail = reject
-        })
-        activeState.closed = true
-        runOwned('native-client: Client close', async () => {
-          await cleanup(new Error('native-client: closed'))
-        }, {
-          diag: activeState.diag,
-          onResult: () => {
-            // The realm owner has released the reservation only after the
-            // cleanup task settled; this is the first proven completion point.
-            activeState.closeCompleted = true
-            settle()
-          },
-          onError: error => fail(error),
-        })
-        return activeState.closePromise
-      },
+      close: () => beginClose(new Error('native-client: closed')),
     }
-    return client
+    return { operations, status, subscribeStatus }
   } catch (error) {
     const failure = error instanceof Error ? error : new Error(String(error))
     try {
@@ -5919,4 +6316,236 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
     }
     throw error
   }
+}
+
+export async function attachNativeClient(options: NativeAttachOptions): Promise<NativeClient> {
+  options.signal?.throwIfAborted()
+  const interactionMode = validateNativeInteractionOptions(options)
+  validateNodeAndPlatform()
+  const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
+  const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
+  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const profile = requireNonEmpty(options.profile, 'profile')
+  validateProfileName(profile)
+  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
+  if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
+  options.signal?.throwIfAborted()
+  const releaseRealm = reserveNativeClientRealm()
+  let compositionInput: NativeCompositionInput<NativeHostIdentity>
+  try {
+    const hostModules = await loadOfficialClientHost(dshAnchor)
+    options.signal?.throwIfAborted()
+    const dshHome = hostModules.resolveDshHome()
+    const profileDir = hostModules.resolveProfileDir(profile, dshHome)
+    try {
+      hostModules.readProfileManifest('native-client', profileDir)
+    } catch {
+      throw nativeError('NATIVE_CLIENT_PROFILE_NOT_INITIALIZED', 'the official profile is not initialized')
+    }
+    const scope = inspectInstalledProfileScope({
+      dshHome,
+      profileDir,
+      packageRoot,
+      dshVersion: readInstalledDshVersion(dshAnchor),
+    }, dshAnchor)
+    if (options.expectedScopeId !== undefined && scope.scopeId !== options.expectedScopeId) {
+      throw nativeError('NATIVE_CLIENT_SCOPE_MISMATCH', 'the resolved profile scope does not match expectedScopeId')
+    }
+    const record = readLocalRecord(scope, dshAnchor)
+    if (record === undefined) throw nativeError('NATIVE_CLIENT_HOST_UNAVAILABLE', 'the target Host is not running')
+    if (inspectHostProcess(record, undefined, readKernel) !== 'alive') throw nativeError('NATIVE_CLIENT_HOST_STALE', 'the target Host process is not alive')
+    if (options.expectedInstanceId !== undefined && record.instanceId !== options.expectedInstanceId) {
+      throw nativeError('NATIVE_CLIENT_INSTANCE_MISMATCH', 'the target Host instance does not match expectedInstanceId')
+    }
+    assertClientHostCompatible(record, scope)
+    const host = await authenticateLocalHost(record, scope, options.signal, dshAnchor)
+    assertRecordedHostKernelIdentityCurrent(host.identity, readKernel)
+    options.signal?.throwIfAborted()
+    const loadedProfile = hostModules.loadProfileDirectory('native-client', profileDir, dshAnchor)
+    options.signal?.throwIfAborted()
+    const hostPlatform: NativeHostPlatform = process.platform === 'win32'
+      ? 'win32'
+      : process.platform === 'darwin'
+        ? 'darwin'
+        : 'linux'
+    compositionInput = {
+      options,
+      mode: 'local',
+      dshAnchor,
+      dshVersion,
+      profileDir,
+      hostModules,
+      loadedProfile,
+      identity: projectIdentity(host.identity),
+      hostPlatform,
+      interactionMode,
+      releaseRealm,
+      installTransport: async installInput => {
+        const localTransport = await import('./local-transport.ts')
+        const installed = await localTransport.installLocalTransport(installInput.context, {
+          dshAnchor,
+          host,
+          scope,
+          diag: installInput.diag,
+          ...(installInput.startupSignal === undefined ? {} : { signal: installInput.startupSignal }),
+          ...(interactionMode === 'live-query' ? { liveEventsObserver: installInput.liveEventsWire } : {}),
+          onFatal: installInput.onFatal,
+        })
+        return { installed }
+      },
+    }
+  } catch (error) {
+    releaseRealm()
+    throw error
+  }
+  const result = await attachNativeClientComposition(compositionInput)
+  return {
+    ...result.operations,
+    status: result.status,
+    subscribeStatus: result.subscribeStatus,
+  }
+}
+
+export async function attachRemoteNativeClient(options: NativeRemoteAttachOptions): Promise<NativeRemoteClient> {
+  options.signal?.throwIfAborted()
+  const interactionMode = validateNativeInteractionOptions(options)
+  validateNodeAndPlatform()
+  const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
+  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const profile = requireNonEmpty(options.profile, 'profile')
+  validateProfileName(profile)
+  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
+  if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
+  const baseUrl = canonicalRemoteBaseUrl(options.baseUrl)
+  options.signal?.throwIfAborted()
+  const releaseRealm = reserveNativeClientRealm()
+  let compositionInput: NativeCompositionInput<NativeRemoteHostIdentity>
+  try {
+    const hostModules = await loadOfficialClientHost(dshAnchor)
+    options.signal?.throwIfAborted()
+    const dshHome = hostModules.resolveDshHome()
+    const profileDir = hostModules.resolveProfileDir(profile, dshHome)
+    try {
+      hostModules.readProfileManifest('native-client', profileDir)
+    } catch {
+      throw nativeError('NATIVE_CLIENT_PROFILE_NOT_INITIALIZED', 'the official profile is not initialized')
+    }
+    const auth = await authenticateRemoteClient({
+      policy: 'native-attach',
+      dshAnchor,
+      dshVersion,
+      dshHome,
+      baseUrl,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
+    if (options.expectedScopeId !== undefined && auth.identity.scopeId !== options.expectedScopeId) {
+      throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'the authenticated Host scope does not match expectedScopeId')
+    }
+    if (options.expectedInstanceId !== undefined && auth.identity.instanceId !== options.expectedInstanceId) {
+      throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'the authenticated Host instance does not match expectedInstanceId')
+    }
+    options.signal?.throwIfAborted()
+    const loadedProfile = hostModules.loadProfileDirectory('native-client', profileDir, dshAnchor)
+    options.signal?.throwIfAborted()
+    compositionInput = {
+      options,
+      mode: 'remote',
+      dshAnchor,
+      dshVersion,
+      profileDir,
+      hostModules,
+      loadedProfile,
+      identity: projectRemoteIdentity(auth.identity),
+      hostPlatform: auth.identity.hostPlatform,
+      interactionMode,
+      releaseRealm,
+      remoteAuth: auth,
+      installTransport: async installInput => {
+        const localTransport = await import('./local-transport.ts')
+        const installed = await localTransport.installLocalTransport(installInput.context, {
+          mode: 'remote',
+          baseUrl: auth.baseUrl,
+          cookieSource: auth.cookieSource,
+          dshVersion,
+          expectedIdentity: auth.identity,
+          admission: 'audited',
+          rootLifetime: installInput.rootLifetime,
+          dshAnchor,
+          diag: installInput.diag,
+          signal: installInput.startupSignal,
+          liveEventsObserver: installInput.liveEventsWire,
+          onFatal: installInput.onFatal,
+        })
+        return { installed }
+      },
+    }
+  } catch (error) {
+    releaseRealm()
+    throw error
+  }
+  const result = await attachNativeClientComposition(compositionInput)
+  return {
+    ...result.operations,
+    status: result.status,
+    subscribeStatus: result.subscribeStatus,
+  }
+}
+
+export async function loginNativeRemote(options: {
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly baseUrl: string
+  readonly signal?: AbortSignal
+  readonly relogin?: boolean
+}): Promise<{ readonly kind: 'persisted' | 'already-authenticated'; readonly identity: NativeRemoteHostIdentity }> {
+  const signalAborted = (): boolean => options.signal?.aborted === true
+  if (signalAborted()) throw new RemoteLoginCancelledError()
+  validateNodeAndPlatform()
+  const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
+  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const profile = requireNonEmpty(options.profile, 'profile')
+  validateProfileName(profile)
+  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  const baseUrl = canonicalRemoteBaseUrl(options.baseUrl)
+  if (signalAborted()) throw new RemoteLoginCancelledError()
+  const hostModules = await loadOfficialClientHost(dshAnchor)
+  if (signalAborted()) throw new RemoteLoginCancelledError()
+  const dshHome = hostModules.resolveDshHome()
+  const profileDir = hostModules.resolveProfileDir(profile, dshHome)
+  try {
+    hostModules.readProfileManifest('native-client', profileDir)
+  } catch {
+    throw nativeError('NATIVE_CLIENT_PROFILE_NOT_INITIALIZED', 'the official profile is not initialized')
+  }
+  const auth = await authenticateRemoteClient({
+    policy: 'native-login',
+    dshAnchor,
+    dshVersion,
+    dshHome,
+    baseUrl,
+    ...(options.relogin === true ? { relogin: true } : {}),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
+  return {
+    kind: auth.loginOutcome,
+    identity: projectRemoteIdentity(auth.identity),
+  }
+}
+
+export async function logoutNativeRemote(options: {
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly baseUrl: string
+  readonly signal?: AbortSignal
+}): Promise<'removed' | 'absent'> {
+  const { anchor: dshAnchor } = validateDshAnchor(options.dshAnchor)
+  const profile = requireNonEmpty(options.profile, 'profile')
+  validateProfileName(profile)
+  const baseUrl = canonicalRemoteBaseUrl(options.baseUrl)
+  return await logoutRemoteCredential({
+    dshAnchor,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  }, baseUrl)
 }

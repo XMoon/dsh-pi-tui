@@ -13,15 +13,18 @@
 import { createRequire } from 'node:module'
 import { realpathSync } from 'node:fs'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import type { Duplex } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { mergeCause } from '../remote/dispose-cause.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
-import { runDetached } from '../../runtime/process/tasks.ts'
+import { observeSettled, runDetached } from '../../runtime/process/tasks.ts'
 import { readKernelProcess } from '../../runtime/native-process/identity.ts'
-import { LocalScopeError } from './local-scope.ts'
+import { LocalScopeError, RemoteAuthFailureError } from './local-scope.ts'
+export { RemoteAuthFailureError } from './local-scope.ts'
+export type { RemoteAuthFailureKind } from './local-scope.ts'
 import {
   assertRecordedHostKernelIdentityCurrent,
   connectForCookie,
@@ -34,8 +37,12 @@ import {
 } from './local-discovery.ts'
 import {
   parseLocalRemoteHostIdentity,
+  parseLocalRemoteHostIdentityV2,
   type LocalRemoteHostIdentity,
+  type LocalRemoteHostIdentityV2,
+  type RemoteHostIdentity,
 } from './local-remote-host-route.ts'
+import type { RemoteConnectionGenerationSource } from '../../runtime/remote/session-reader-remote.ts'
 
 /** The three official Node Client module entry specifiers. */
 const NODE_CLIENT_MODULES = [
@@ -83,6 +90,8 @@ export interface LocalTransportStatus {
 /** One live official Client transport; the caller owns its disposal. */
 export interface LocalClientTransport {
   readonly connection: LocalTransportConnection
+  /** Native Remote's audited generation source; absent on Local and TUI transports. */
+  readonly auditedGeneration?: RemoteConnectionGenerationSource
   status(): LocalTransportStatus
   /**
    * Borrow the SAME authenticated HTTP fetch the official Connection owns:
@@ -122,6 +131,8 @@ export interface RemoteCookieSnapshot {
  *  never mutates it and keeps no second mutable Cookie copy. */
 export interface RemoteCookieSource {
   current(): RemoteCookieSnapshot
+  /** Optional synchronous notification when the current revision changes. */
+  subscribe?(listener: () => void): () => void
 }
 
 /** Options shared by both transport modes. */
@@ -186,30 +197,107 @@ export interface StartLocalTransportOptionsRemote extends StartLocalTransportOpt
   readonly cookieSource: RemoteCookieSource
   /** The installed DSH runtime version this Client requires the Host to match. */
   readonly dshVersion: string
+  /**
+   * The authenticated identity pinned by the root before this transport mounts.
+   * TUI accepts schema 2 or strict legacy schema 1; Native always schema 2.
+   */
+  readonly expectedIdentity: RemoteHostIdentity
+  /**
+   * Native Remote uses one audited generation source and the exact wait/result
+   * carriers; TUI keeps the raw existing Remote behavior.
+   */
+  readonly admission?: 'raw' | 'audited'
+  /** Native root lifetime merged into the exact renewal carrier abort. */
+  readonly rootLifetime?: AbortSignal
 }
 
 export type StartLocalTransportOptions =
   | StartLocalTransportOptionsLocal
   | StartLocalTransportOptionsRemote
 
-/** Why a remote authentication failure was reported (401 vs 403 copy). */
-export type RemoteAuthFailureKind = 'expired' | 'access-denied'
+/** A valid legacy schema-1 Host cannot serve the Native schema-2 contract. */
+export class RemoteNativeUnsupportedError extends Error {
+  readonly code = 'REMOTE_NATIVE_UNSUPPORTED' as const
 
-/**
- * A CURRENT remote authentication failure (401 expired Cookie or 403 access
- * denied). It carries the stable `HOST_AUTH_FAILED` code and never any Cookie
- * or token value.
- */
-export class RemoteAuthFailureError extends LocalScopeError {
-  readonly kind: RemoteAuthFailureKind
-  readonly status: 401 | 403
-
-  constructor(kind: RemoteAuthFailureKind, status: 401 | 403, message: string) {
-    super('HOST_AUTH_FAILED', message)
-    this.name = 'RemoteAuthFailureError'
-    this.kind = kind
-    this.status = status
+  constructor(message: string) {
+    super(message)
+    this.name = 'RemoteNativeUnsupportedError'
   }
+}
+
+function parseAnyRemoteHostIdentity(value: unknown): RemoteHostIdentity {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('local remote host: the reply must be an object')
+  }
+  return (value as { readonly schema?: unknown }).schema === 2
+    ? parseLocalRemoteHostIdentityV2(value)
+    : parseLocalRemoteHostIdentity(value)
+}
+
+function verifyPinnedRemoteIdentity(
+  value: unknown,
+  expected: RemoteHostIdentity,
+  dshVersion: string,
+  native: boolean,
+): RemoteHostIdentity {
+  let parsed: RemoteHostIdentity
+  try {
+    parsed = parseAnyRemoteHostIdentity(value)
+  } catch (error) {
+    throw new LocalScopeError(
+      'HOST_PROTOCOL_INCOMPATIBLE',
+      'remote transport: the Host identity reply is malformed',
+      error,
+    )
+  }
+  if (parsed.dshVersion !== dshVersion) {
+    throw new LocalScopeError(
+      'HOST_PROTOCOL_INCOMPATIBLE',
+      'remote transport: the Host DSH runtime version does not match this Client',
+    )
+  }
+  if (expected.schema === 2) {
+    if (parsed.schema !== 2) {
+      if (native) {
+        throw new RemoteNativeUnsupportedError(
+          'remote transport: the Host does not support the required schema-2 remote identity',
+        )
+      }
+      throw new LocalScopeError(
+        'HOST_PROTOCOL_INCOMPATIBLE',
+        'remote transport: the Host identity schema changed after selection',
+      )
+    }
+    if (
+      parsed.protocol !== expected.protocol
+      || parsed.instanceId !== expected.instanceId
+      || parsed.bundleVersion !== expected.bundleVersion
+      || parsed.dshVersion !== expected.dshVersion
+      || parsed.buildId !== expected.buildId
+      || parsed.hostPlatform !== expected.hostPlatform
+      || parsed.advertisedBaseUrl !== expected.advertisedBaseUrl
+      || parsed.scopeId !== expected.scopeId
+    ) {
+      throw new LocalScopeError(
+        'HOST_IDENTITY_MISMATCH',
+        'remote transport: the Host identity does not match the pinned identity',
+      )
+    }
+    return parsed
+  }
+  if (parsed.schema !== 1) {
+    throw new LocalScopeError(
+      'HOST_PROTOCOL_INCOMPATIBLE',
+      'remote transport: the Host identity schema changed after selection',
+    )
+  }
+  if (parsed.protocol !== expected.protocol || parsed.instanceId !== expected.instanceId) {
+    throw new LocalScopeError(
+      'HOST_IDENTITY_MISMATCH',
+      'remote transport: the Host instanceId changed across reconnect',
+    )
+  }
+  return parsed
 }
 
 /** Validate and normalize a remote transport base URL. A trailing slash is
@@ -402,7 +490,7 @@ type LocalRequestInit = RequestInit & { readonly cache?: 'no-store' }
  * non-final status. Normal `Response` semantics are rebuilt from the wire
  * bytes once the exchange is complete.
  */
-function nodeHttpWait(url: URL, init: LocalRequestInit): Promise<Response> {
+function nodeHttpWait(url: URL, init: LocalRequestInit, label = 'Local'): Promise<Response> {
   const signal = init.signal ?? undefined
   if (signal?.aborted === true) return Promise.reject(abortReasonOf(signal, undefined))
   const body = init.body as string
@@ -473,17 +561,17 @@ function nodeHttpWait(url: URL, init: LocalRequestInit): Promise<Response> {
     }
 
     function onAborted(): void {
-      fail(new Error('local transport: the Local wait response was aborted before the complete body arrived'))
+      fail(new Error(`local transport: the ${label} wait response was aborted before the complete body arrived`))
     }
 
     function onClose(): void {
-      fail(new Error('local transport: the Local wait response closed before the complete body arrived'))
+      fail(new Error(`local transport: the ${label} wait response closed before the complete body arrived`))
     }
 
     function onEnd(): void {
       if (settled || response === undefined) return
       if (response.complete !== true) {
-        fail(new Error('local transport: the Local wait response ended before the complete body arrived'))
+        fail(new Error(`local transport: the ${label} wait response ended before the complete body arrived`))
         return
       }
       const status = response.statusCode ?? 0
@@ -509,14 +597,14 @@ function nodeHttpWait(url: URL, init: LocalRequestInit): Promise<Response> {
     function onUpgrade(upgradeResponse: IncomingMessage, socket: Duplex): void {
       socket.destroy()
       upgradeResponse.destroy()
-      fail(new Error('local transport: the Local wait response must not change protocol'))
+      fail(new Error(`local transport: the ${label} wait response must not change protocol`))
     }
 
     function onResponse(incoming: IncomingMessage): void {
       response = incoming
       const status = incoming.statusCode ?? 0
       if (status < 200 || status > 599) {
-        fail(new Error(`local transport: the Local wait response has a non-final HTTP status ${String(status)}`))
+        fail(new Error(`local transport: the ${label} wait response has a non-final HTTP status ${String(status)}`))
         return
       }
       incoming.on('data', onData)
@@ -527,7 +615,8 @@ function nodeHttpWait(url: URL, init: LocalRequestInit): Promise<Response> {
     }
 
     try {
-      request = httpRequest(url, {
+      const requestImpl = url.protocol === 'https:' ? httpsRequest : httpRequest
+      request = requestImpl(url, {
         method: 'POST',
         headers: requestHeaders,
         agent: false,
@@ -1452,7 +1541,14 @@ async function installRemoteTransport(
   const { dshAnchor, diag } = options
   const base = canonicalRemoteBaseUrl(options.baseUrl)
   const cookieSource = options.cookieSource
+  const expectedIdentity = options.expectedIdentity
+  const audited = options.admission === 'audited'
+  if (audited && expectedIdentity.schema !== 2) {
+    throw new Error('remote transport: audited admission requires a schema-2 expected identity')
+  }
   const modules = options.modulesOverride ?? await loadLocalTransportModules(dshAnchor)
+  const waitPathname = new URL('api/session/wait', base).pathname
+  const renewalPathname = new URL('api/piTuiRemoteAccess/getLoginUrl', base).pathname
 
   let disposed = false
   let disposalPromise: Promise<void> | undefined
@@ -1469,14 +1565,228 @@ async function installRemoteTransport(
   let connectionEpoch = 0
   let observedGeneration: unknown
   let unsubscribeRemoteGeneration: (() => void) | undefined
-  let verifiedInstanceId: string | undefined
+  let unsubscribeCookieRevision: (() => void) | undefined
   let identityVerified = false
   let identityCheckSeq = 0
+  let auditedRaw: ConnectionGeneration | undefined
+  let auditedController: AbortController | undefined
+  const auditedListeners = new Set<() => void>()
+  interface AuditRecord {
+    readonly attempt: number
+    readonly raw: ConnectionGeneration
+    readonly revision: number
+    readonly controller: AbortController
+  }
+  let auditAttemptSeq = 0
+  let auditInFlight: AuditRecord | undefined
+  const auditTasks = new Set<Promise<void>>()
+
+  const auditedSnapshot = (): ConnectionGeneration | undefined => {
+    if (disposed || fatalReported || auditedRaw === undefined) return undefined
+    const raw = connection?.generation.getSnapshot()
+    if (raw === undefined || !Object.is(raw, auditedRaw)) return undefined
+    return auditedRaw
+  }
+  const auditedGeneration: RemoteConnectionGenerationSource = {
+    getSnapshot: auditedSnapshot,
+    subscribe: listener => {
+      auditedListeners.add(listener)
+      return () => { auditedListeners.delete(listener) }
+    },
+  }
+  const notifyAudited = (): void => {
+    for (const listener of [...auditedListeners]) {
+      try {
+        listener()
+      } catch (error) {
+        diag.error('remote transport: audited generation listener failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  }
+  const waitForAuditedReady = (signal: AbortSignal): Promise<ConnectionGeneration> => {
+    const current = auditedSnapshot()
+    if (current !== undefined) return Promise.resolve(current)
+    return new Promise<ConnectionGeneration>((resolve, reject) => {
+      let settled = false
+      let unsubscribe: (() => void) | undefined
+      const cleanup = (): void => {
+        settled = true
+        unsubscribe?.()
+        unsubscribe = undefined
+        signal.removeEventListener('abort', onAbort)
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        cleanup()
+        reject(signal.reason ?? new Error('remote transport: audited readiness wait aborted'))
+      }
+      const inspect = (): void => {
+        if (settled || signal.aborted) return
+        const generation = auditedSnapshot()
+        if (generation === undefined) return
+        cleanup()
+        resolve(generation)
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      unsubscribe = auditedGeneration.subscribe(inspect)
+      signal.addEventListener('abort', onAbort, { once: true })
+      inspect()
+    })
+  }
+  const invalidateAudited = (reason: string, notify: boolean): void => {
+    let changed = false
+    if (auditInFlight !== undefined) {
+      const record = auditInFlight
+      auditInFlight = undefined
+      record.controller.abort(new Error(reason))
+    }
+    if (auditedRaw !== undefined) {
+      auditedRaw = undefined
+      changed = true
+    }
+    if (auditedController !== undefined) {
+      const controller = auditedController
+      auditedController = undefined
+      controller.abort(new Error(reason))
+    }
+    if (notify && changed) notifyAudited()
+  }
+
+  const startAudit = (raw: ConnectionGeneration): void => {
+    if (disposed || fatalReported) return
+    if (auditInFlight !== undefined) {
+      const previous = auditInFlight
+      auditInFlight = undefined
+      previous.controller.abort(new Error('remote transport: superseded identity audit'))
+    }
+    const attempt = ++auditAttemptSeq
+    const snapshot = cookieSource.current()
+    const controller = new AbortController()
+    const record: AuditRecord = { attempt, raw, revision: snapshot.revision, controller }
+    auditInFlight = record
+    const restartForRevision = (): void => {
+      if (disposed || fatalReported || auditInFlight !== record) return
+      const rawNow = connection?.generation.getSnapshot()
+      if (rawNow === undefined || !Object.is(rawNow, record.raw)) return
+      startAudit(rawNow)
+    }
+    const isStale = (): boolean => disposed || fatalReported || auditInFlight !== record
+      || !Object.is(connection?.generation.getSnapshot(), record.raw)
+    const run = async (): Promise<void> => {
+      const failed = (error: unknown): void => {
+        if (isStale() || record.controller.signal.aborted) return
+        if (snapshot.revision !== cookieSource.current().revision) {
+          restartForRevision()
+          return
+        }
+        reportFatal(error)
+      }
+      const revisionChanged = (): boolean => {
+        if (isStale() || record.controller.signal.aborted) return false
+        if (snapshot.revision === cookieSource.current().revision) return false
+        restartForRevision()
+        return true
+      }
+      let response: Response
+      try {
+        const url = new URL('api/pi-tui.remote-host', base)
+        url.searchParams.set('schema', '2')
+        const request: LocalRequestInit = {
+          method: 'GET',
+          headers: { accept: 'application/json', cookie: snapshot.cookie },
+          redirect: 'manual',
+          cache: 'no-store',
+          signal: AbortSignal.any([disposal.signal, record.controller.signal]),
+        }
+        response = await fetch(url, request)
+      } catch (error) {
+        if (isStale() || record.controller.signal.aborted) return
+        if (revisionChanged()) return
+        failed(new LocalScopeError('HOST_UNRESPONSIVE', 'remote transport: the Host identity probe request failed', error))
+        return
+      }
+      if (isStale() || record.controller.signal.aborted || revisionChanged()) {
+        try { await response.body?.cancel() } catch { /* body already consumed */ }
+        return
+      }
+      if (response.status === 401 || response.status === 403) {
+        try { await response.body?.cancel() } catch { /* body already consumed */ }
+        if (!isStale() && !record.controller.signal.aborted
+          && snapshot.revision === cookieSource.current().revision) {
+          reportRemoteAuthFailure(response.status)
+        }
+        return
+      }
+      if (response.status !== 200) {
+        const status = response.status
+        try { await response.body?.cancel() } catch { /* body already consumed */ }
+        failed(new LocalScopeError(
+          'HOST_UNRESPONSIVE',
+          `remote transport: the Host identity probe answered HTTP ${String(status)}`,
+        ))
+        return
+      }
+      let body: unknown
+      try {
+        body = await response.json() as unknown
+      } catch (error) {
+        failed(new LocalScopeError(
+          'HOST_PROTOCOL_INCOMPATIBLE',
+          'remote transport: the Host identity reply is not valid JSON',
+          error,
+        ))
+        return
+      }
+      if (isStale() || record.controller.signal.aborted || revisionChanged()) return
+      try {
+        verifyPinnedRemoteIdentity(body, expectedIdentity, options.dshVersion, true)
+      } catch (error) {
+        failed(error)
+        return
+      }
+      if (isStale() || record.controller.signal.aborted || revisionChanged()) return
+      auditedRaw = record.raw
+      auditedController = new AbortController()
+      auditInFlight = undefined
+      notifyAudited()
+    }
+    const task = run().catch((error: unknown) => {
+      if (!disposed && !fatalReported) {
+        diag.error('remote transport: identity audit task failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+    auditTasks.add(task)
+    observeSettled(task, () => {
+      auditTasks.delete(task)
+      if (auditInFlight === record) auditInFlight = undefined
+    })
+  }
 
   const reportFatal = (error: unknown): void => {
     if (disposed || fatalReported) return
     fatalReported = true
     fatalError = error
+    if (audited) {
+      if (auditInFlight !== undefined) {
+        const record = auditInFlight
+        auditInFlight = undefined
+        record.controller.abort(new Error('remote transport: identity audit invalidated by fatal'))
+      }
+      if (auditedRaw !== undefined) {
+        auditedRaw = undefined
+        notifyAudited()
+      }
+      const controller = auditedController
+      auditedController = undefined
+      controller?.abort(error instanceof Error ? error : new Error(String(error)))
+    }
     // Synchronous close of every live handle, never waiting for the async
     // outer stop(): no later request or socket may slip through this window.
     for (const wrapper of [...wrappers]) {
@@ -1509,12 +1819,40 @@ async function installRemoteTransport(
     const url = resolveRemoteUrlUnderBase(base, input)
     const snapshot = cookieSource.current()
     const epochAtDispatch = connectionEpoch
-    const headers = new Headers(init.headers)
+    let requestInit = init
+    if (audited) {
+      const method = (init.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.pathname === renewalPathname && url.search === '' && url.hash === '') {
+        if (auditedSnapshot() === undefined || auditedController === undefined) {
+          throw new LocalScopeError(
+            'HOST_UNRESPONSIVE',
+            'remote transport: no audited Host generation is current for renewal',
+          )
+        }
+        const signals: AbortSignal[] = [auditedController.signal]
+        if (init.signal !== undefined && init.signal !== null) signals.push(init.signal)
+        if (options.rootLifetime !== undefined) signals.push(options.rootLifetime)
+        requestInit = { ...init, signal: AbortSignal.any(signals) }
+      }
+    }
+    const headers = new Headers(requestInit.headers)
     headers.set('cookie', snapshot.cookie)
-    const request: LocalRequestInit = { ...init, headers, redirect: 'manual', cache: 'no-store' }
-    const response = await fetch(url, request)
+    const request: LocalRequestInit = { ...requestInit, headers, redirect: 'manual', cache: 'no-store' }
+    const method = (request.method ?? 'GET').toUpperCase()
+    const nativeWait = audited
+      && method === 'POST'
+      && url.pathname === waitPathname
+      && url.search === ''
+      && url.hash === ''
+      && typeof request.body === 'string'
+    let response: Response
+    if (nativeWait) {
+      response = await nodeHttpWait(url, request, 'remote')
+    } else {
+      response = await fetch(url, request)
+    }
     if (response.status === 401 || response.status === 403) {
-      if (init.signal?.aborted !== true
+      if (request.signal?.aborted !== true
         && !disposed && !fatalReported
         && authDispatchIsCurrent(snapshot.revision, epochAtDispatch)) {
         reportRemoteAuthFailure(response.status)
@@ -1568,8 +1906,9 @@ async function installRemoteTransport(
     return wrapper
   }
 
-  const readRemoteIdentity = async (signal?: AbortSignal): Promise<LocalRemoteHostIdentity> => {
+  const readRemoteIdentity = async (signal?: AbortSignal): Promise<RemoteHostIdentity> => {
     const url = new URL('api/pi-tui.remote-host', base)
+    url.searchParams.set('schema', '2')
     const response = await fetchRemote(url, {
       method: 'GET',
       headers: { accept: 'application/json' },
@@ -1582,25 +1921,17 @@ async function installRemoteTransport(
         `remote transport: the Host identity probe answered HTTP ${response.status}`,
       )
     }
-    const body: unknown = await response.json()
-    let identity: LocalRemoteHostIdentity
+    let body: unknown
     try {
-      identity = parseLocalRemoteHostIdentity(body)
+      body = await response.json() as unknown
     } catch (error) {
-      throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'remote transport: the Host identity reply is malformed', error)
+      throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'remote transport: the Host identity reply is not valid JSON', error)
     }
-    if (identity.dshVersion !== options.dshVersion) {
-      throw new LocalScopeError('HOST_PROTOCOL_INCOMPATIBLE', 'remote transport: the Host DSH runtime version does not match this Client')
-    }
-    return identity
+    return verifyPinnedRemoteIdentity(body, expectedIdentity, options.dshVersion, false)
   }
 
   const verifyRemoteIdentity = async (signal?: AbortSignal): Promise<void> => {
-    const identity = await readRemoteIdentity(signal)
-    if (verifiedInstanceId === undefined) verifiedInstanceId = identity.instanceId
-    else if (identity.instanceId !== verifiedInstanceId) {
-      throw new LocalScopeError('HOST_IDENTITY_MISMATCH', 'remote transport: the Host instanceId changed across reconnect')
-    }
+    await readRemoteIdentity(signal)
   }
 
   let typertFiber: Fiber | undefined
@@ -1612,6 +1943,17 @@ async function installRemoteTransport(
     disposal.abort(new Error('remote transport: disposed'))
     unsubscribeRemoteGeneration?.()
     unsubscribeRemoteGeneration = undefined
+    unsubscribeCookieRevision?.()
+    unsubscribeCookieRevision = undefined
+    if (auditInFlight !== undefined) {
+      const record = auditInFlight
+      auditInFlight = undefined
+      record.controller.abort(new Error('remote transport: disposed'))
+    }
+    if (auditedRaw !== undefined) auditedRaw = undefined
+    const auditedAbort = auditedController
+    auditedController = undefined
+    auditedAbort?.abort(new Error('remote transport: disposed'))
     const errors: unknown[] = []
     for (const wrapper of wrappers) {
       try { wrapper.close() } catch (error) { errors.push(error) }
@@ -1625,6 +1967,7 @@ async function installRemoteTransport(
       if (fiber === undefined) continue
       try { await disposeFiberWithinDeadline(fiber, label, diag) } catch (error) { errors.push(error) }
     }
+    await Promise.allSettled([...auditTasks])
     return errors
   }
 
@@ -1638,11 +1981,18 @@ async function installRemoteTransport(
       modules.connection.installConnection(connectionContext, {
         interactions: 'answer',
         transport: {
-          fetch: fetchRemote,
+          fetch: (input, init) => {
+            const send = () => fetchRemote(input, init)
+            return options.liveEventsObserver === undefined
+              ? send()
+              : options.liveEventsObserver.observeFetch(input, init, send)
+          },
           createWebSocket: url => {
             const socket = createWebSocket(url)
             options.qualificationWebSocketObserver?.(url, socket)
-            return socket
+            return options.liveEventsObserver === undefined
+              ? socket
+              : options.liveEventsObserver.observeWebSocket(url, socket)
           },
           streamBaseUrl: options.baseUrl,
         },
@@ -1663,12 +2013,23 @@ async function installRemoteTransport(
       const next = installed.generation.getSnapshot()
       if (Object.is(next, observedGeneration)) return
       observedGeneration = next
+      if (audited) {
+        if (next !== undefined) connectionEpoch += 1
+        invalidateAudited(
+          next === undefined
+            ? 'remote transport: raw generation lost'
+            : 'remote transport: raw generation replaced',
+          true,
+        )
+        if (next !== undefined) startAudit(next)
+        return
+      }
       if (next === undefined) return
-      // Only a NEW CONNECTED generation invalidates prior dispatch fences: a
-      // plain disconnect must not silently swallow a CURRENT 401/403 that is
-      // still answering an in-flight request.
-      connectionEpoch += 1
       if (!identityVerified) return
+      // Only a NEW CONNECTED generation after initial verification invalidates
+      // prior dispatch fences: a plain disconnect must not silently swallow a
+      // CURRENT 401/403 that is still answering an in-flight request.
+      connectionEpoch += 1
       const seq = ++identityCheckSeq
       void (async () => { // allowlist: identity verify on reconnect — every rejection is caught and routed to reportFatal, never unhandled
         try {
@@ -1680,12 +2041,45 @@ async function installRemoteTransport(
         }
       })()
     })
+    if (audited) {
+      if (typeof cookieSource.subscribe === 'function') {
+        unsubscribeCookieRevision = cookieSource.subscribe(() => {
+          if (disposed || fatalReported || auditedRaw !== undefined) return
+          const rawNow = installed.generation.getSnapshot()
+          if (rawNow === undefined) return
+          if (auditInFlight === undefined || !Object.is(auditInFlight.raw, rawNow)) {
+            startAudit(rawNow)
+          } else if (auditInFlight.revision !== cookieSource.current().revision) {
+            startAudit(rawNow)
+          }
+        })
+      }
+      const initialRaw = installed.generation.getSnapshot()
+      if (initialRaw !== undefined) startAudit(initialRaw)
+    }
 
     let readyPromise: Promise<LocalClientTransport> | undefined
     const handle: InstalledLocalClientTransport = {
       connection: installed,
+      ...(audited ? { auditedGeneration } : {}),
       status(): LocalTransportStatus {
         const state = installed.state.getSnapshot()
+        if (audited) {
+          const currentAudited = auditedSnapshot()
+          if (state === 'disconnected') {
+            return { transport: 'disconnected', activeWrappers: wrappers.size, liveSockets: sockets.size }
+          }
+          if (state === 'connected' && currentAudited !== undefined) {
+            return {
+              transport: 'connected',
+              generationId: currentAudited.id,
+              hostHome: currentAudited.host.home,
+              activeWrappers: wrappers.size,
+              liveSockets: sockets.size,
+            }
+          }
+          return { transport: 'connecting', activeWrappers: wrappers.size, liveSockets: sockets.size }
+        }
         const generation = installed.generation.getSnapshot()
         const transport: ConnectionState = state === 'disconnected'
           ? 'disconnected'
@@ -1712,13 +2106,23 @@ async function installRemoteTransport(
             ? AbortSignal.any([startupLifetime.signal, disposal.signal])
             : AbortSignal.any([startupLifetime.signal, disposal.signal, readyOptions.signal])
           try {
-            await Promise.race([waitForFirstGeneration(installed, readySignal), fatal])
-            try {
-              await verifyRemoteIdentity(readySignal)
-            } catch (error) {
-              if (readySignal.aborted) throw error
-              reportFatal(error)
-              throw fatalError ?? error
+            if (audited) {
+              await Promise.race([waitForAuditedReady(readySignal), fatal])
+            } else {
+              for (;;) {
+                await Promise.race([waitForFirstGeneration(installed, readySignal), fatal])
+                const raw = installed.generation.getSnapshot()
+                if (raw === undefined) continue
+                try {
+                  await verifyRemoteIdentity(readySignal)
+                } catch (error) {
+                  if (readySignal.aborted) throw error
+                  reportFatal(error)
+                  throw fatalError ?? error
+                }
+                if (fatalError !== undefined) throw fatalError
+                if (Object.is(installed.generation.getSnapshot(), raw)) break
+              }
             }
             if (fatalError !== undefined) throw fatalError
             identityVerified = true
@@ -1736,6 +2140,19 @@ async function installRemoteTransport(
           throw new Error('remote transport: the authenticated fetch is unavailable before connection or after disposal')
         }
         if (fatalError !== undefined) throw fatalError
+        if (audited) {
+          const current = auditedSnapshot()
+          if (current === undefined || auditedController === undefined) {
+            throw new LocalScopeError('HOST_UNRESPONSIVE', 'remote transport: no current audited Host generation')
+          }
+          const signals: AbortSignal[] = [auditedController.signal]
+          if (init?.signal !== undefined && init.signal !== null) signals.push(init.signal)
+          if (options.rootLifetime !== undefined) signals.push(options.rootLifetime)
+          if (!Object.is(auditedSnapshot(), current)) {
+            throw new LocalScopeError('HOST_UNRESPONSIVE', 'remote transport: the audited Host generation changed')
+          }
+          return await fetchRemote(input, { ...init, signal: AbortSignal.any(signals) })
+        }
         if (installed.generation.getSnapshot() === undefined) {
           throw new LocalScopeError('HOST_UNRESPONSIVE', 'remote transport: no current authenticated Host generation')
         }

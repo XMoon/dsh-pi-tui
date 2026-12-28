@@ -1,11 +1,12 @@
 # Native Client public entry
 
 `@xmoon76/dsh-pi-tui/native-client` is the typed, headless ESM entry for a
-same-user local process that attaches to an already-running PiTUI daemon Host.
-It is supported on Node.js `^24.22.3 || >=26.13.1`, Linux, macOS and Windows x64 (ordinary
+same-user local process that attaches to an already-running PiTUI daemon Host,
+or to a Remote PiTUI Host through a canonical HTTP(S) base URL. It is supported
+on Node.js `^24.22.3 || >=26.13.1`, Linux, macOS and Windows x64 (ordinary
 local fixed-NTFS profiles) with an installed DSH runtime inside the package's
-declared [DSH compatibility window](./dsh-compatibility.md#semver-window-matching)
-and the existing `local/3` Host/Client contract. It does not change the
+declared [DSH compatibility window](./dsh-compatibility.md#semver-window-matching);
+Local uses the existing `local/3` Host/Client contract. It does not change the
 package-wide DSH floor or the TUI/ACP support matrix.
 
 The entry imports inertly. It does not start a TUI, PTY, Web frontend, ACP
@@ -69,6 +70,97 @@ a `closed` failure until its Client-owned cleanup has settled successfully;
 only that settlement reports `transport: 'closed'`, zero pending interactions
 and no generation, and a fresh `subscribeStatus()` after close reports it once
 as an inert observation.
+
+## Remote Hosts
+
+```ts
+import {
+  attachRemoteNativeClient,
+  loginNativeRemote,
+  logoutNativeRemote,
+} from '@xmoon76/dsh-pi-tui/native-client'
+
+const baseUrl = 'https://host.example/ui/'
+const login = await loginNativeRemote({ dshAnchor, profile: 'pi-tui', baseUrl })
+const client = await attachRemoteNativeClient({
+  dshAnchor,
+  profile: 'pi-tui',
+  baseUrl,
+  expectedScopeId: login.identity.scopeId,
+  expectedInstanceId: login.identity.instanceId,
+  signal,
+})
+const removed = await logoutNativeRemote({ dshAnchor, profile: 'pi-tui', baseUrl })
+```
+
+The Remote additions are additive under Native API version `2`:
+`NativeRemoteHostIdentity` contains `kind: 'remote'`, the authenticated
+`scopeId`, `instanceId`, protocol, DSH/PiTUI build facts and `hostPlatform`
+(never an advertised URL, Cookie, Host PID, local kernel identity or local
+path). `NativeRemoteAttachOptions` adds only `baseUrl`; its status and
+subscribeStatus carry the Remote identity under the same result/currentness
+shape as Local. Explicit login and attach validate the installed
+runtime/profile; logout validates only the anchor, profile name and base
+URL/cache location. Login returns the projected identity and no Session graph
+or TUI; logout is local-cache-only (no network, Host contact, Context or TUI)
+and idempotently returns `removed` or `absent`.
+
+Explicit login is the only path that prompts: it reads the login link or token
+from the hidden TTY prompt, exchanges it through the target base URL, verifies
+the strict schema-2 Host identity and only reports `persisted` when the
+credential store's revision-conditional commit actually saved the new entry.
+A fresh valid cache returns `already-authenticated` unless `relogin` is
+requested; a concurrent cache update is never overwritten and reports
+`REMOTE_LOGIN_NOT_PERSISTED`; a cancellation after a successful known commit
+never erases that persisted receipt, and cancellation before or during the
+prompt reports `REMOTE_LOGIN_CANCELLED`. Login links, tokens and cookies never
+appear in arguments, configuration, environment, public output or status.
+
+Attach is cache-only and never prompts, exchanges or falls back to Local. It
+requires a strict schema-2 authenticated Host identity (`?schema=2`); a valid
+older schema-1 Host is `REMOTE_NATIVE_UNSUPPORTED`, malformed or
+version-mismatched identity is `HOST_PROTOCOL_INCOMPATIBLE`, missing/expired
+cached credentials are `REMOTE_CREDENTIAL_MISSING`/`REMOTE_CREDENTIAL_EXPIRED`,
+HTTP 401/403 is `HOST_AUTH_FAILED`, a different expected scope or instance is
+`HOST_IDENTITY_MISMATCH`, and network failure is `HOST_UNRESPONSIVE`. The
+authenticated identity is pinned for the root and re-checked on every
+reconnect; a changed schema, scope or instance fails closed without business
+dispatch.
+
+A Remote root publishes business only after both the official raw Connection
+generation and an independent schema-2 identity audit admit the exact same
+generation. While only the raw generation exists the carrier reports
+`connecting` with no generation id; a current audit failure is fatal
+(`NATIVE_CLIENT_FATAL`) and remains fatal after cleanup. Stale audits never
+publish or report fatal. The root's first continuous authenticated generation
+governs `sessionAccess` and retained Session handles: raw generation loss or
+replacement terminally stales existing handles, releasing the original
+retained reference exactly once, while an accepted prompt already returned
+keeps its original request id. Independent root reads and a fresh attach may
+use a later authenticated same-identity generation. Closing is idempotent and
+joins the same cleanup; cancellation and fatal cleanup never revive a stale
+handle or replay a business mutation.
+
+The live Remote root renews its own cached credential in the background under
+the same existing credential-store lock and revision CAS after Domain and
+audited readiness, advancing memory only for the current generation and owning
+revision; it never resurrects a deleted entry or overwrites another update.
+The exact `api/session/wait` POST on a Remote Native root uses a direct
+HTTP(S) request without a global timeout, preserving one request, the official
+long-wait result/output bounds, cancellation of the wait (not the Host Turn)
+and the official timeout reason through reverse-proxy prefixes and verified
+TLS. Remote callback and live-query final application results are dispatched
+only after the exact current admitted generation and active event stream are
+proven; stale, replaced or closed-root proofs are denied before dispatch and
+never retried.
+
+Remote Workspace and Session path arguments follow the authenticated Host
+platform rather than the Client OS: Workspace creation uses fully-qualified
+Host path semantics and Session `cwd` uses that platform's absolute path rule
+(distinct from the Workspace root guard), preserving the literal Host path
+without a Client `resolve`, `stat` or `cwd` fallback. Actual Windows
+cross-OS qualification remains a separate follow-up; do not infer it from
+POSIX Remote tests.
 
 ## Owned Session handles
 
@@ -666,9 +758,11 @@ Question responses are not claimed by this mode.
   The Native entry does not compensate with an extra WebSocket, retry an unknown
   authentication exchange, maintain a Peer registry or claim global quiescence.
 - Official `loadProfileDirectory` / runtime resolution may perform
-  installation-owned profile normalization. Native attach does not initialize
-  a profile, install dependencies, edit user configuration, credentials, plugin
-  selection or Sessions, and does not alter the TUI's profile-loading path.
+  installation-owned profile normalization. Native attach itself does not
+  initialize a profile, install dependencies, edit user configuration, plugin
+  selection or Sessions, and does not alter the TUI's profile-loading path. A
+  Local attach does not edit credentials; a live Remote root owns only the
+  existing credential store's background renewal lock/CAS described above.
 - `selectModel` uses official Session selection. Its best-effort default
   model save is an accepted intrinsic side effect; API success means the Session
   selection was accepted, not that the global default save succeeded. PiTUI does

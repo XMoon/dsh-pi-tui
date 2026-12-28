@@ -7,67 +7,22 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
-  type SplitProcessHostHandle,
-  type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import {
+  createInstalledAttacher,
+  preserveNativeEnvironment,
+} from '../../../support/native-remote-fixture.ts'
 import type {
-  NativeAttachOptions,
   NativeClient,
+  NativeRemoteClient,
   NativeScheduleCatalogEntry,
 } from '../../../../src/app/remote-process/native-client.ts'
-
-function preserveNativeEnvironment(): () => void {
-  const saved = {
-    HOME: process.env.HOME,
-    DSH_HOME: process.env.DSH_HOME,
-    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  return () => {
-    if (saved.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = saved.HOME
-    if (saved.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = saved.DSH_HOME
-    if (saved.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = saved.SPLIT_PROCESS_DSH_ANCHOR
-  }
-}
-
-function installEnv(scene: SplitProcessScene): void {
-  process.env.HOME = scene.installation.base.env.HOME
-  process.env.DSH_HOME = scene.installation.dshHome
-  process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-}
-
-async function loadInstalledNative(scene: SplitProcessScene): Promise<{
-  readonly attach: (options: NativeAttachOptions) => Promise<NativeClient>
-}> {
-  installEnv(scene)
-  const entry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
-  expect(existsSync(entry), `installed Native entry is absent: ${entry}`).toBe(true)
-  const module = await import(pathToFileURL(entry).href) as {
-    attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-  }
-  return { attach: module.attachNativeClient }
-}
-
-async function attach(
-  scene: SplitProcessScene,
-  host: SplitProcessHostHandle,
-  attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>,
-): Promise<NativeClient> {
-  return await attachNativeClient({
-    dshAnchor: scene.installation.anchor,
-    profile: 'pi-tui',
-    expectedScopeId: scene.scope.scopeId,
-    expectedInstanceId: host.ready.localHost.instanceId,
-  })
-}
 
 function summarize(result: { readonly kind: string; readonly code?: string }): string {
   return JSON.stringify({ kind: result.kind, ...result.code === undefined ? {} : { code: result.code } })
@@ -93,15 +48,15 @@ function rejectedCode(result: { readonly kind: string; readonly code?: string },
   return result.code ?? ''
 }
 
-test('installed Native Client manages Host schedules through the real split wire', { timeout: 900_000 }, async () => {
+test.each(['local', 'remote'] as const)('installed Native Client manages Host schedules through the real split wire (%s)', { timeout: 900_000 }, async (mode) => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
-  let client: NativeClient | undefined
+  const attacher = await createInstalledAttacher(scene, mode, { label: 'schedule' })
+  let client: NativeClient | NativeRemoteClient | undefined
   try {
-    const { attach: attachNativeClient } = await loadInstalledNative(scene)
     const host = await scene.startHost()
-    installEnv(scene)
-    client = await attach(scene, host, attachNativeClient)
+    await attacher.login(host)
+    client = await attacher.attach(host)
 
     const limits = await client.readScheduleDeliveryLimits()
     expect(limits.kind, summarize(limits)).toBe('ok')
@@ -200,6 +155,61 @@ test('installed Native Client manages Host schedules through the real split wire
     const missing = await client.readSchedule(`missing-schedule-${marker}`)
     expect(rejectedCode(missing, 'readSchedule missing id')).toBe('schedule_not_found')
 
+    // A real Host-path workspace destination receives the delivered Session
+    // and membership; the Host owns the cross-field validation.
+    const workspacePath = join(scene.workDir, `x5-schedule-workspace-${marker}`)
+    mkdirSync(workspacePath, { recursive: true, mode: 0o700 })
+    const workspace = await client.createWorkspace(workspacePath)
+    expect(workspace.kind, summarize(workspace)).toBe('committed')
+    if (workspace.kind !== 'committed') throw new Error('unreachable')
+    const workspaceId = workspace.value.workspace.workspaceId
+    const workspaceSchedule = committedEntry(await client.createSchedule({
+      title: `x5 workspace schedule ${marker}`,
+      prompt: `x5 workspace prompt ${marker}`,
+      timing: { kind: 'after', after_seconds: 3600 },
+      target: { kind: 'new_once', create: { workspaceId, agentPreset: 'standard' } },
+    }), 'createSchedule workspace destination')
+    expect(workspaceSchedule.target.kind).toBe('new_once')
+    if (workspaceSchedule.target.kind === 'new_once') {
+      expect(workspaceSchedule.target.create.workspaceId).toBe(workspaceId)
+    }
+    const ranWorkspace = await client.runSchedule(workspaceSchedule.id)
+    expect(ranWorkspace.kind, summarize(ranWorkspace)).toBe('accepted')
+    if (ranWorkspace.kind !== 'accepted') throw new Error('unreachable')
+    const workspaceReceipt = ranWorkspace.value.lastDelivery
+    assert.ok(workspaceReceipt !== undefined, 'workspace schedule returned no delivery receipt')
+    const deliveredSessionId = workspaceReceipt.targetSessionId
+    expect(deliveredSessionId).not.toBe('')
+    const deliveredInfo = await (async () => {
+      const deadline = Date.now() + 60_000
+      for (;;) {
+        const info = await client!.readSessionInfo(deliveredSessionId)
+        if (info.kind === 'ok') return info.value
+        if (Date.now() >= deadline) throw new Error(`delivered Session info did not appear: ${summarize(info)}`)
+        await sleep(50)
+      }
+    })()
+    expect(deliveredInfo.cwd).toBe(workspacePath)
+    const roster = await client.listWorkspaces()
+    expect(roster.kind, summarize(roster)).toBe('ok')
+    if (roster.kind === 'ok') {
+      const row = roster.value.items.find(item => item.workspaceId === workspaceId)
+      expect(row, 'the delivered Session membership names its workspace').toBeDefined()
+      expect(row?.sessionIds).toContain(deliveredSessionId)
+    }
+    const both = await client.createSchedule({
+      title: `x5 invalid target ${marker}`,
+      prompt: `x5 invalid prompt ${marker}`,
+      timing: { kind: 'after', after_seconds: 3600 },
+      target: { kind: 'new_once', create: { workspaceId, cwd: workspacePath } },
+    })
+    expect(both.kind, summarize(both)).toBe('rejected')
+    const catalogAfterBoth = await client.scheduleCatalog()
+    expect(catalogAfterBoth.kind).toBe('ok')
+    if (catalogAfterBoth.kind === 'ok') {
+      expect(catalogAfterBoth.value.some(entry => entry.title === `x5 invalid target ${marker}`)).toBe(false)
+    }
+
     await client.close()
     client = undefined
   } finally {
@@ -208,6 +218,7 @@ test('installed Native Client manages Host schedules through the real split wire
     } catch {
       // Primary failure keeps priority over an already-closed cleanup.
     }
+    await attacher.close().catch(() => undefined)
     restoreEnv()
     await scene.dispose()
   }

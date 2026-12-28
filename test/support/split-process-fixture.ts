@@ -209,6 +209,8 @@ export interface StartProcessHostOptions {
   acpMutationBarrier?: true
   /** Opt-in only: allow one ACP stale-endpoint SIGKILL without the LLM long-turn workload. */
   acpCrash?: true
+  /** Opt-in only: launch this isolated Host with a loopback read-only inspector. */
+  inspectWait?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -252,6 +254,64 @@ export interface SplitProcessHostHandle {
   /** The fixed exit-UI stop admission this Host was started with. */
   exited: boolean
   exitResult?: { code: number | null; signal: NodeJS.Signals | null }
+  /** Private loopback Host inspector endpoint (never persisted in receipts). */
+  readonly inspectEndpoint?: { readonly host: string; readonly port: number; readonly path: string } | null
+}
+
+export interface RemoteQualificationRecord {
+  readonly qualificationId: string
+  readonly mode: 'native-login' | 'remote-tui'
+  readonly label: string
+  readonly buildId: string
+  readonly expectedVersion: string
+  readonly sessionId: string
+  readonly shellPid: number | null
+  readonly shellBirth: string | null
+  readonly promptObserved: boolean
+  readonly reservedAt: string
+  readonly openedAt?: string
+  readonly readyAt?: string
+  readonly exited: boolean
+  readonly exitCode: number | null
+  readonly exitSignal: string | null
+  readonly verifiedTerminal: Record<string, unknown> | null
+  readonly closed: boolean
+  readonly closedAt?: string
+}
+
+export interface RemoteQualificationStartOptions {
+  readonly mode: 'native-login' | 'remote-tui'
+  readonly baseUrl: string
+  readonly label?: string
+  readonly cols?: number
+  readonly rows?: number
+  readonly caCertPath?: string
+  readonly relogin?: true
+}
+
+export interface RemoteQualificationIdentity {
+  readonly kind: 'remote'
+  readonly scopeId: string
+  readonly instanceId: string
+  readonly protocol: string
+  readonly dshVersion: string
+  readonly bundleVersion: string
+  readonly buildId: string
+  readonly hostPlatform: 'linux' | 'darwin' | 'win32'
+}
+
+export interface RemoteQualificationStartResult {
+  readonly action: 'login' | 'ready'
+  readonly result?: {
+    readonly kind: 'persisted' | 'already-authenticated'
+    readonly identity: RemoteQualificationIdentity
+  }
+  readonly record: RemoteQualificationRecord
+}
+
+export interface RemoteQualificationCloseResult {
+  readonly action: 'closed'
+  readonly record: RemoteQualificationRecord
 }
 
 export interface SplitProcessClientReady {
@@ -1184,6 +1244,10 @@ export interface SplitProcessScene {
   webServingFacts(host: SplitProcessHostHandle): Promise<Record<string, any>>
   /** One real installed `dsh --profile pi-tui web <verb>` run. */
   webCli(verb: WebCliVerb): Promise<WebCliFacts>
+  /** Run one fixed Supervisor-owned installed Remote qualification terminal. */
+  remoteQualificationStart(options: RemoteQualificationStartOptions): Promise<RemoteQualificationStartResult>
+  /** Exit one ready installed Remote TUI qualification through the normal action. */
+  remoteQualificationClose(qualificationId: string): Promise<RemoteQualificationCloseResult>
   /** One fixed public ACP help/usage invocation (no Host probe). */
   runAcpCli(kind: AcpCliKind): Promise<AcpCliFacts>
   /** Real Owner-only ACP status/control HTTP negatives; no Cookie/path escapes. */
@@ -2265,6 +2329,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.herdr === undefined ? {} : { herdr: options.herdr }),
       ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
+      ...(options.inspectWait === undefined ? {} : { inspectWait: options.inspectWait }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -2299,6 +2364,7 @@ class ProcessScene implements SplitProcessScene {
       promptEvidencePath: payload.promptEvidencePath ?? null,
       herdr: payload.herdr ?? null,
       exited: false,
+      inspectEndpoint: payload.inspectEndpoint ?? null,
     }
     return host
   }
@@ -2561,6 +2627,26 @@ class ProcessScene implements SplitProcessScene {
 
   async webCli(verb: WebCliVerb): Promise<WebCliFacts> {
     return await this.request('WEB_CLI', { verb }, 300_000) as WebCliFacts
+  }
+
+  async remoteQualificationStart(options: RemoteQualificationStartOptions): Promise<RemoteQualificationStartResult> {
+    return await this.request('REMOTE_QUALIFICATION', {
+      action: 'start',
+      mode: options.mode,
+      baseUrl: options.baseUrl,
+      ...(options.label === undefined ? {} : { label: options.label }),
+      ...(options.cols === undefined ? {} : { cols: options.cols }),
+      ...(options.rows === undefined ? {} : { rows: options.rows }),
+      ...(options.caCertPath === undefined ? {} : { caCertPath: options.caCertPath }),
+      ...(options.relogin === undefined ? {} : { relogin: options.relogin }),
+    }, 600_000) as RemoteQualificationStartResult
+  }
+
+  async remoteQualificationClose(qualificationId: string): Promise<RemoteQualificationCloseResult> {
+    return await this.request('REMOTE_QUALIFICATION', {
+      action: 'close',
+      qualificationId,
+    }, 180_000) as RemoteQualificationCloseResult
   }
 
   async webControlNegatives(host: SplitProcessHostHandle): Promise<Record<string, any>> {

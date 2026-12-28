@@ -78,6 +78,10 @@ import type {
   NativeReadFailure,
   NativeReadOptions,
   NativeReadResult,
+  NativeRemoteAttachOptions,
+  NativeRemoteClient,
+  NativeRemoteClientStatus,
+  NativeRemoteHostIdentity,
   NativeRootHistoryOptions,
   NativeScheduleAtInput,
   NativeScheduleCatalogEntry,
@@ -134,7 +138,13 @@ import type {
   NativeWorkspaceRoster,
   NativeWorkspaceSummary,
 } from '../../src/app/remote-process/native-client.ts'
-import { attachNativeClient, NATIVE_CLIENT_API_VERSION } from '../../src/app/remote-process/native-client.ts'
+import {
+  attachNativeClient,
+  attachRemoteNativeClient,
+  loginNativeRemote,
+  logoutNativeRemote,
+  NATIVE_CLIENT_API_VERSION,
+} from '../../src/app/remote-process/native-client.ts'
 import { createNativeContinuedQuestionReceiver } from '../../src/app/remote-process/native-client-continued.ts'
 import { abortable } from '../../src/app/remote-process/native-client-operations.ts'
 import { completeNativeClientRealm, reserveNativeClientRealm } from '../../src/app/remote-process/native-client-realm.ts'
@@ -161,6 +171,47 @@ const _attachOptionsShape: AssertAssignable<NativeAttachOptions, {
   readonly signal?: AbortSignal
 }> = true
 const _packageRootRemoved: AssertEqual<'packageRoot' extends keyof NativeAttachOptions ? true : false, false> = true
+const _remoteIdentityShape: AssertEqual<NativeRemoteHostIdentity, {
+  readonly kind: 'remote'
+  readonly scopeId: string
+  readonly instanceId: string
+  readonly protocol: string
+  readonly dshVersion: string
+  readonly bundleVersion: string
+  readonly buildId: string
+  readonly hostPlatform: 'linux' | 'darwin' | 'win32'
+}> = true
+const _remoteAttachShape: AssertAssignable<NativeRemoteAttachOptions, NativeAttachOptions & {
+  readonly baseUrl: string
+}> = true
+const _remoteAttachHasOnlyOneAddedField: AssertEqual<
+  Exclude<keyof NativeRemoteAttachOptions, keyof NativeAttachOptions>,
+  'baseUrl'
+> = true
+const _remoteStatusShape: AssertEqual<
+  NativeRemoteClientStatus,
+  Omit<NativeClientStatus, 'identity'> & { readonly identity: NativeRemoteHostIdentity }
+> = true
+const _remoteClientShape: AssertAssignable<NativeRemoteClient, Omit<NativeClient, 'status' | 'subscribeStatus'> & {
+  status(): NativeReadResult<NativeRemoteClientStatus>
+  subscribeStatus(listener: (result: NativeReadResult<NativeRemoteClientStatus>) => void): () => void
+}> = true
+const _loginRemoteSignature: AssertAssignable<typeof loginNativeRemote, (options: {
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly baseUrl: string
+  readonly signal?: AbortSignal
+  readonly relogin?: boolean
+}) => Promise<{ readonly kind: 'persisted' | 'already-authenticated'; readonly identity: NativeRemoteHostIdentity }>> = true
+const _logoutRemoteSignature: AssertAssignable<typeof logoutNativeRemote, (options: {
+  readonly dshAnchor: string
+  readonly profile: string
+  readonly baseUrl: string
+  readonly signal?: AbortSignal
+}) => Promise<'removed' | 'absent'>> = true
+const _attachRemoteSignature: AssertAssignable<typeof attachRemoteNativeClient, (
+  options: NativeRemoteAttachOptions,
+) => Promise<NativeRemoteClient>> = true
 const _clientShape: AssertAssignable<NativeClient, {
   status(): NativeReadResult<NativeClientStatus>
   subscribeStatus(listener: (result: NativeReadResult<NativeClientStatus>) => void): () => void
@@ -1191,11 +1242,82 @@ test('the Native Client guide Session example typechecks against the public cont
   assert.deepEqual(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')), [])
 })
 
+test('the Native Client guide Remote example typechecks against the public contract', () => {
+  const guide = readFileSync(join(packageRoot, 'docs', 'user', 'native-client.md'), 'utf8')
+  const section = guide.slice(guide.indexOf('## Remote Hosts'))
+  const example = /```ts\n([\s\S]*?)\n```/u.exec(section)?.[1]
+  assert.ok(example !== undefined, 'the Native Client guide must contain a Remote example')
+  const virtualPath = join(packageRoot, 'test', 'app', 'native-client-guide-remote-example.ts')
+  const source = [
+    'declare const dshAnchor: string',
+    "declare const profile: 'pi-tui'",
+    'declare const signal: AbortSignal',
+    example,
+  ].join('\n')
+  const options: ts.CompilerOptions = {
+    noEmit: true,
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    allowImportingTsExtensions: true,
+    skipLibCheck: true,
+    types: ['node'],
+  }
+  const host = ts.createCompilerHost(options)
+  const getSourceFile = host.getSourceFile.bind(host)
+  const fileExists = host.fileExists.bind(host)
+  const readFile = host.readFile.bind(host)
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => fileName === virtualPath
+    ? ts.createSourceFile(fileName, source, languageVersion, true)
+    : getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+  host.fileExists = fileName => fileName === virtualPath || fileExists(fileName)
+  host.readFile = fileName => fileName === virtualPath ? source : readFile(fileName)
+  const program = ts.createProgram([virtualPath], options, host)
+  const diagnostics = ts.getPreEmitDiagnostics(program).filter(diagnostic => diagnostic.file?.fileName === virtualPath)
+  assert.deepEqual(diagnostics.map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')), [])
+})
+
 test('the headless entry exports the frozen API version and attach factory', () => {
   assert.equal(NATIVE_CLIENT_API_VERSION, 2)
   assert.equal(typeof attachNativeClient, 'function')
+  assert.equal(typeof attachRemoteNativeClient, 'function')
+  assert.equal(typeof loginNativeRemote, 'function')
+  assert.equal(typeof logoutNativeRemote, 'function')
   // The DTO assignments above are verified by the existing TypeScript check,
   // not by asserting their constant runtime value.
+})
+
+test('the packed native-client declaration exports the Remote identity and typed client contract', () => {
+  const declaration = readFileSync(join(packageRoot, 'dist', 'native-client.d.mts'), 'utf8')
+  const exported = declaration.split('\n').find(line => line.startsWith('export {'))
+  assert.ok(exported !== undefined, 'the packed declaration has an export list')
+  for (const name of [
+    'NativeRemoteHostIdentity',
+    'NativeRemoteAttachOptions',
+    'NativeRemoteClientStatus',
+    'NativeRemoteClient',
+    'attachRemoteNativeClient',
+    'loginNativeRemote',
+    'logoutNativeRemote',
+  ]) {
+    assert.ok(exported.includes(name), `the packed declaration exports ${name}`)
+  }
+  assert.match(declaration, /interface NativeRemoteHostIdentity \{/)
+  assert.match(declaration, /readonly kind: 'remote';/)
+  assert.match(declaration, /readonly scopeId: string;/)
+  assert.match(declaration, /interface NativeRemoteAttachOptions extends NativeAttachOptions \{/)
+  assert.match(declaration, /readonly baseUrl: string;/)
+  assert.match(declaration, /type NativeRemoteClientStatus = Omit<NativeClientStatus, 'identity'> & \{/)
+  assert.match(declaration, /type NativeRemoteClient = Omit<NativeClient, 'status' \| 'subscribeStatus'> & \{/)
+  assert.match(declaration, /declare function attachRemoteNativeClient\(options: NativeRemoteAttachOptions\): Promise<NativeRemoteClient>;/)
+  assert.match(declaration, /declare function loginNativeRemote\(options: \{/)
+  assert.match(declaration, /declare function logoutNativeRemote\(options: \{/)
+  const remoteIdentityBlock = /interface NativeRemoteHostIdentity \{[\s\S]*?\n\}/u.exec(declaration)?.[0]
+  assert.ok(remoteIdentityBlock !== undefined, 'the packed declaration contains the Remote identity block')
+  assert.doesNotMatch(remoteIdentityBlock, /\b(?:cookie|cookieSource|advertisedBaseUrl|hostPid|kernel)\b/u)
+  assert.doesNotMatch(declaration, /@deepseek-ai|RemoteResult|\bSessionId\b/)
+  assert.doesNotMatch(declaration, /^import\s/m)
 })
 
 test('the packed native-client declaration exports structural fork types with no Host type leakage', () => {

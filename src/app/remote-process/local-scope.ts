@@ -93,6 +93,26 @@ export class LocalScopeError extends Error {
   }
 }
 
+/** Why a remote authentication failure was reported (401 vs 403 copy). */
+export type RemoteAuthFailureKind = 'expired' | 'access-denied'
+
+/**
+ * A CURRENT remote authentication failure (401 expired Cookie or 403 access
+ * denied). It carries the stable `HOST_AUTH_FAILED` code and never any Cookie
+ * or token value.
+ */
+export class RemoteAuthFailureError extends LocalScopeError {
+  readonly kind: RemoteAuthFailureKind
+  readonly status: 401 | 403
+
+  constructor(kind: RemoteAuthFailureKind, status: 401 | 403, message: string) {
+    super('HOST_AUTH_FAILED', message)
+    this.name = 'RemoteAuthFailureError'
+    this.kind = kind
+    this.status = status
+  }
+}
+
 /** The two exact publication transitions that may precede a Host replacement. */
 export type HostPublicationChangeKind = 'launch-missing' | 'instance-replaced'
 

@@ -25,6 +25,7 @@ import {
 } from '../../../support/split-process-fixture.ts'
 import { submitFirstPrompt } from '../../../support/split-process-skills-ui.ts'
 import { AcpRawPeer } from '../../../support/split-acp-client.ts'
+import { createInstalledAttacher } from '../../../support/native-remote-fixture.ts'
 import { readKernelProcess, sameKernelProcess, type KernelProcessIdentity } from '../../../../src/runtime/native-process/identity.ts'
 import type {
   NativeAttachOptions,
@@ -32,6 +33,7 @@ import type {
   NativeCommandAttachment,
   NativeImageAttachmentRef,
   NativePromptResult,
+  NativeRemoteClient,
   NativeSession,
   NativeScopedMcpServer,
   NativeSubagentSnapshot,
@@ -1851,7 +1853,7 @@ async function attachInstalled(
 
 async function createPr4WorkspaceSession(
   scene: SplitProcessScene,
-  client: NativeClient,
+  client: NativeClient | NativeRemoteClient,
   label: string,
 ): Promise<{ readonly sessionId: string; readonly cwd: string; readonly workspaceId: string }> {
   const cwd = join(scene.workDir, `pr4-workspace-${label}`)
@@ -3864,16 +3866,17 @@ test('preserves pending interactions across native root startup and replacement'
   }
 })
 
-test('installed Native Client searchSessions reads the real indexed Provider with authoritative availability and completeness', { timeout: 900_000 }, async () => {
+test.each(['local', 'remote'] as const)('installed Native Client searchSessions reads the real indexed Provider with authoritative availability and completeness (%s)', { timeout: 900_000 }, async (mode) => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
-  let client: NativeClient | undefined
+  const attacher = await createInstalledAttacher(scene, mode, { label: 'search' })
+  let client: NativeClient | NativeRemoteClient | undefined
   let host: SplitProcessHostHandle | undefined
   let handle: NativeSession | undefined
   try {
-    const { attach: attachNativeClient } = await loadInstalledNative(scene)
     host = await scene.startHost({ scenario: 'long-turn' })
-    client = await attachInstalled(scene, host, attachNativeClient)
+    await attacher.login(host)
+    client = await attacher.attach(host)
     const created = await createPr4WorkspaceSession(scene, client, 'search')
     handle = ok(await client.openSession(created.sessionId), 'search: openSession')
     const needle = `nativesearch${randomUUID().slice(0, 12)}`
@@ -3910,6 +3913,7 @@ test('installed Native Client searchSessions reads the real indexed Provider wit
     try { await handle?.close() } catch { /* primary failure keeps priority */ }
     try { await client?.close() } catch { /* primary failure keeps priority */ }
     try { if (host !== undefined && !host.exited) await scene.stopHost(host) } catch { /* primary failure keeps priority */ }
+    await attacher.close().catch(() => undefined)
     restoreEnv()
     await scene.dispose()
   }

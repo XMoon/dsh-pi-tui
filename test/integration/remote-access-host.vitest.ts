@@ -35,6 +35,7 @@ import {
   createLocalRemoteHostHandler,
   LOCAL_REMOTE_HOST_ROUTE,
   parseLocalRemoteHostIdentity,
+  parseLocalRemoteHostIdentityV2,
 } from '../../src/app/remote-process/local-remote-host-route.ts'
 import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
 import {
@@ -49,6 +50,7 @@ import {
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const INSTANCE = '11111111-1111-4111-8111-111111111111'
+const SCOPE_ID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 const ANCHOR = fileURLToPath(new URL('../../package.json', import.meta.url))
 const DSH_VERSION = '0.3.0-rc.5'
 
@@ -199,16 +201,23 @@ test('with Web OFF the real AuthenticationToken stack yields the advertised logi
     path: LOCAL_REMOTE_HOST_ROUTE,
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: createLocalRemoteHostHandler(remoteHostIdentity(host.origin)),
+    fetch: createLocalRemoteHostHandler(remoteHostIdentity(host.origin), SCOPE_ID),
   })
   try {
     const admitted = await fetch(`${host.origin}${LOCAL_REMOTE_HOST_ROUTE}`, { headers: { cookie } })
     assert.equal(admitted.status, 200)
     assert.ok(admitted.headers.get('cache-control')?.includes('no-store'))
     assert.deepEqual(parseLocalRemoteHostIdentity(await admitted.json()), remoteHostIdentity(host.origin))
+    const explicit = await fetch(`${host.origin}${LOCAL_REMOTE_HOST_ROUTE}?schema=2`, { headers: { cookie } })
+    assert.equal(explicit.status, 200)
+    assert.deepEqual(parseLocalRemoteHostIdentityV2(await explicit.json()), {
+      ...remoteHostIdentity(host.origin),
+      schema: 2,
+      scopeId: SCOPE_ID,
+    })
     const refused = await fetch(`${host.origin}${LOCAL_REMOTE_HOST_ROUTE}`)
     assert.ok([401, 403].includes(refused.status), 'the exact route rejects a request with no admitted peer')
-    await refused.body?.cancel()
+    assert.equal((await refused.text()).includes(SCOPE_ID), false, 'a rejected response carries no scope metadata')
   } finally {
     await unregister()
   }
@@ -366,7 +375,7 @@ test('real interactive exchange and cached precheck authenticate against the off
     path: LOCAL_REMOTE_HOST_ROUTE,
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: createLocalRemoteHostHandler(identity),
+    fetch: createLocalRemoteHostHandler(identity, SCOPE_ID),
   })
   life.defer(async () => { await unregister() })
   const home = life.tempDir('remote-auth-real-')
@@ -378,6 +387,7 @@ test('real interactive exchange and cached precheck authenticate against the off
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl,
+    policy: 'tui',
     dshHome: home,
     stdin: tty,
     stderr,
@@ -386,7 +396,8 @@ test('real interactive exchange and cached precheck authenticate against the off
   tty.emit('data', `${login.url}\r`)
   const session = await auth
   life.defer(() => session.dispose())
-  assert.deepEqual(session.identity, identity)
+  const expectedIdentity = { ...identity, schema: 2 as const, scopeId: SCOPE_ID }
+  assert.deepEqual(session.identity, expectedIdentity)
   assert.equal(session.cookieSource.current().revision, 1)
   assert.equal(stderr.text.includes(login.url) || stderr.text.includes('?token='), false)
   assert.deepEqual(tty.rawCalls, [true, false])
@@ -405,13 +416,14 @@ test('real interactive exchange and cached precheck authenticate against the off
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl,
+    policy: 'tui',
     dshHome: home,
     store: session.store,
     stdin: cachedTty,
     stderr: cachedStderr,
   })
   life.defer(() => cached.dispose())
-  assert.deepEqual(cached.identity, identity)
+  assert.deepEqual(cached.identity, expectedIdentity)
   assert.equal(cached.cookieSource.current().cookie, stored.cookie)
   assert.equal(cached.ownedCacheRevision, stored.revision)
   assert.deepEqual(cachedTty.rawCalls, [])
@@ -428,7 +440,7 @@ test('background renewal exchanges a real Host login URL and conditionally updat
     path: LOCAL_REMOTE_HOST_ROUTE,
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: createLocalRemoteHostHandler(identity),
+    fetch: createLocalRemoteHostHandler(identity, SCOPE_ID),
   })
   life.defer(async () => { await unregister() })
   const baseUrl = `${host.origin}/`
@@ -454,6 +466,7 @@ test('background renewal exchanges a real Host login URL and conditionally updat
     dshAnchor: ANCHOR,
     dshVersion: DSH_VERSION,
     baseUrl,
+    policy: 'tui',
     dshHome: home,
     store,
     stdin: tty,
