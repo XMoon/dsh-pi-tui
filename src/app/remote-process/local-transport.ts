@@ -2031,8 +2031,8 @@ async function installRemoteTransport(
       const next = installed.generation.getSnapshot()
       if (Object.is(next, observedGeneration)) return
       observedGeneration = next
-      if (next !== undefined) connectionEpoch += 1
       if (audited) {
+        if (next !== undefined) connectionEpoch += 1
         invalidateAudited(
           next === undefined
             ? 'remote transport: raw generation lost'
@@ -2044,6 +2044,10 @@ async function installRemoteTransport(
       }
       if (next === undefined) return
       if (!identityVerified) return
+      // Only a NEW CONNECTED generation after initial verification invalidates
+      // prior dispatch fences: a plain disconnect must not silently swallow a
+      // CURRENT 401/403 that is still answering an in-flight request.
+      connectionEpoch += 1
       const seq = ++identityCheckSeq
       void (async () => { // allowlist: identity verify on reconnect — every rejection is caught and routed to reportFatal, never unhandled
         try {

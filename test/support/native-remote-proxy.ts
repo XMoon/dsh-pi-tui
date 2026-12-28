@@ -14,6 +14,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { connect } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { readFileSync } from 'node:fs'
+import { constants as zlibConstants, createInflateRaw, type InflateRaw } from 'node:zlib'
 
 export interface NativeRemoteRequestFacts {
   readonly seq: number
@@ -32,7 +33,7 @@ export interface NativeRemoteRequestFacts {
 }
 
 export interface NativeRemoteObservation {
-  readonly type: 'http_request' | 'http_response' | 'http_aborted' | 'ws_upgrade' | 'ws_closed'
+  readonly type: 'http_request' | 'http_response' | 'http_aborted' | 'ws_upgrade' | 'ws_closed' | 'ws_frame'
   readonly seq?: number
   readonly method?: string
   readonly path?: string
@@ -46,17 +47,26 @@ export interface NativeRemoteObservation {
   readonly responseErrorCode?: string
   readonly responseErrorMessage?: string
   readonly elapsedMs?: number
+  /** Client-to-server logical stream frame facts; payload bytes stay unlogged. */
+  readonly endpoint?: string
+  readonly streamId?: string
+  readonly activate?: boolean
+  readonly sessionId?: string
 }
 
 export interface NativeRemoteProxyHold {
   readonly whenHeld: Promise<void>
   release(): void
+  /** Drop the held real upstream response before it reaches the client. */
+  drop(): void
 }
 
 export interface NativeRemoteProxyOptions {
   readonly origin: string
   readonly prefix?: string
   readonly label?: string
+  /** Preserve the Client-facing Host authority so BrowserAuth cookies stay valid across Host ports. */
+  readonly preserveHost?: boolean
   readonly tls?: {
     readonly keyPath: string
     readonly certPath: string
@@ -80,8 +90,130 @@ export interface NativeRemoteProxy {
     predicate: (facts: Readonly<NativeRemoteRequestFacts>) => boolean,
     transform: (headers: Record<string, string | string[] | undefined>) => void,
   ): void
+  suppressMuxDownlink(upgradeSeq?: number): number
   terminateMuxSockets(): number
+  terminateMuxSocket(upgradeSeq: number): boolean
   close(): Promise<void>
+}
+
+function summarizeClientWsFrame(text: string): {
+  readonly endpoint?: string
+  readonly streamId?: string
+  readonly activate?: boolean
+  readonly sessionId?: string
+} | undefined {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const frame = parsed as Record<string, unknown>
+  if (frame.type === 'cancel') return { streamId: typeof frame.streamId === 'string' ? frame.streamId : undefined }
+  if (frame.type !== 'open' || typeof frame.endpoint !== 'string' || typeof frame.streamId !== 'string') return undefined
+  let activate: boolean | undefined
+  let sessionId: string | undefined
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 5 || typeof value !== 'object' || value === null) return
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1)
+      return
+    }
+    const record = value as Record<string, unknown>
+    if (typeof record.activate === 'boolean' && activate === undefined) activate = record.activate
+    if (sessionId === undefined && typeof record.sessionId === 'string') sessionId = record.sessionId
+    const address = record.address
+    if (sessionId === undefined && typeof address === 'object' && address !== null) {
+      const addressRecord = address as Record<string, unknown>
+      if (typeof addressRecord.sessionId === 'string') sessionId = addressRecord.sessionId
+      if (typeof addressRecord.childSessionId === 'string') sessionId = addressRecord.childSessionId
+    }
+    for (const child of Object.values(record)) visit(child, depth + 1)
+  }
+  visit(frame.payload, 0)
+  return {
+    endpoint: frame.endpoint,
+    streamId: frame.streamId,
+    ...(activate === undefined ? {} : { activate }),
+    ...(sessionId === undefined ? {} : { sessionId }),
+  }
+}
+
+function parseClientWsFrames(
+  state: {
+    buffer: Buffer
+    onText: (text: string) => void
+    inflate?: InflateRaw
+    chain: Promise<void>
+    closed: boolean
+  },
+  chunk: Buffer,
+): void {
+  state.buffer = state.buffer.length === 0 ? chunk : Buffer.concat([state.buffer, chunk])
+  for (;;) {
+    if (state.buffer.length < 2) return
+    const first = state.buffer[0]!
+    const second = state.buffer[1]!
+    const opcode = first & 0x0f
+    const masked = (second & 0x80) !== 0
+    let length = second & 0x7f
+    let offset = 2
+    if (length === 126) {
+      if (state.buffer.length < offset + 2) return
+      length = state.buffer.readUInt16BE(offset)
+      offset += 2
+    } else if (length === 127) {
+      if (state.buffer.length < offset + 8) return
+      const big = state.buffer.readBigUInt64BE(offset)
+      if (big > BigInt(16 * 1024 * 1024)) {
+        state.buffer = Buffer.alloc(0)
+        return
+      }
+      length = Number(big)
+      offset += 8
+    }
+    const maskOffset = offset
+    if (masked) offset += 4
+    if (state.buffer.length < offset + length) return
+    const payload = Buffer.from(state.buffer.subarray(offset, offset + length))
+    if (masked) {
+      for (let index = 0; index < payload.length; index += 1) {
+        payload[index] = payload[index]! ^ state.buffer[maskOffset + (index % 4)]!
+      }
+    }
+    state.buffer = state.buffer.subarray(offset + length)
+    if (opcode === 1) {
+      const compressed = (first & 0x40) !== 0
+      if (!compressed) {
+        state.onText(payload.toString('utf8'))
+        continue
+      }
+      const inflate = state.inflate ??= createInflateRaw()
+      const body = Buffer.concat([payload, Buffer.from([0x00, 0x00, 0xff, 0xff])])
+      state.chain = state.chain.then(() => new Promise<void>((resolve) => {
+        if (state.closed) { resolve(); return }
+        const chunks: Buffer[] = []
+        let finished = false
+        const finish = (): void => {
+          if (finished) return
+          finished = true
+          inflate.off('data', onData)
+          inflate.off('error', onError)
+          if (!state.closed) state.onText(Buffer.concat(chunks).toString('utf8'))
+          resolve()
+        }
+        const onData = (data: Buffer): void => { chunks.push(data) }
+        const onError = (): void => { finish() }
+        inflate.on('data', onData)
+        inflate.on('error', onError)
+        inflate.write(body, () => {
+          if (finished) return
+          inflate.flush(zlibConstants.Z_SYNC_FLUSH, finish)
+        })
+      })).catch(() => undefined)
+    }
+  }
 }
 
 function parseResultFacts(body: Buffer): NativeRemoteRequestFacts['result'] | undefined {
@@ -156,6 +288,7 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
     readonly whenHeld: PromiseWithResolvers<void>
     readonly release: PromiseWithResolvers<void>
     released: boolean
+    dropped: boolean
   }
   const pendingHolds: PendingHold[] = []
   const pendingResponseRewrites: Array<{
@@ -176,7 +309,7 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
     readonly result: NativeRemoteRequestFacts['result']
   }
   const heldResponses = new Map<number, HeldResponse>()
-  const muxSockets = new Set<Duplex>()
+  const muxSockets = new Map<Duplex, { readonly seq: number; suppressed: boolean }>()
   const allSockets = new Set<Duplex>()
 
   const findHold = (facts: NativeRemoteRequestFacts, phase: 'request' | 'response'): PendingHold | undefined => {
@@ -237,7 +370,7 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
       const responseHold = findHold(facts, 'response')
       const receivedAt = Date.now()
       const headers: Record<string, string | string[] | undefined> = { ...req.headers }
-      headers.host = upstreamSnapshot.host
+      if (options.preserveHost !== true) headers.host = upstreamSnapshot.host
       if (body !== undefined) headers['content-length'] = String(body.byteLength)
       const upstreamRequest = httpRequest({
         protocol: upstreamSnapshot.protocol,
@@ -260,6 +393,11 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
           responseHeaders = clone
         }
         const finishResponse = (responseBody: Buffer): void => {
+          if (responseHold?.dropped === true) {
+            record({ type: 'http_aborted', seq: requestSeq, method, path: parsed.pathname, upstream: labelSnapshot, ...(result === undefined ? {} : { result }) })
+            try { res.destroy() } catch { /* client may be gone */ }
+            return
+          }
           if (responseHold !== undefined && !responseHold.released) {
             heldResponses.set(requestSeq, {
               hold: responseHold, res, status, headers: responseHeaders,
@@ -341,8 +479,11 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
       return
     }
     allSockets.add(socket)
-    muxSockets.add(socket)
+    const muxState = { seq: upgradeSeq, suppressed: false }
+    muxSockets.set(socket, muxState)
     socket.on('close', () => {
+      clientFrames.closed = true
+      clientFrames.inflate?.destroy()
       allSockets.delete(socket)
       muxSockets.delete(socket)
       record({ type: 'ws_closed', seq: upgradeSeq, path: parsed.pathname, upstream: labelSnapshot })
@@ -352,20 +493,52 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
       queryKeys: [...parsed.searchParams.keys()], upstream: labelSnapshot,
       cookiePresent: typeof req.headers.cookie === 'string' && req.headers.cookie.length > 0,
     })
+    const clientFrames: {
+      buffer: Buffer
+      onText: (text: string) => void
+      inflate?: InflateRaw
+      chain: Promise<void>
+      closed: boolean
+    } = {
+      buffer: Buffer.alloc(0),
+      chain: Promise.resolve(),
+      closed: false,
+      onText: (text: string): void => {
+        const summary = summarizeClientWsFrame(text)
+        if (summary === undefined) return
+        record({
+          type: 'ws_frame',
+          seq: upgradeSeq,
+          path: parsed.pathname,
+          upstream: labelSnapshot,
+          ...summary,
+        })
+      },
+    }
+    if (head.length > 0) parseClientWsFrames(clientFrames, head)
     const upstream = connect(upstreamSnapshot.port === '' ? 80 : Number(upstreamSnapshot.port), upstreamSnapshot.hostname, () => {
       const lines = [`${req.method ?? 'GET'} ${upstreamPath}${parsed.search} HTTP/${req.httpVersion}`]
       for (let index = 0; index < req.rawHeaders.length; index += 2) {
         const name = req.rawHeaders[index]!
         const value = req.rawHeaders[index + 1]!
-        lines.push(`${name}: ${name.toLowerCase() === 'host' ? upstreamSnapshot.host : value}`)
+        lines.push(`${name}: ${name.toLowerCase() === 'host' && options.preserveHost !== true ? upstreamSnapshot.host : value}`)
       }
       upstream.write(`${lines.join('\r\n')}\r\n\r\n`)
       if (head.length > 0) upstream.write(head)
-      upstream.pipe(socket)
-      socket.pipe(upstream)
+      socket.on('data', (chunk: Buffer) => {
+        parseClientWsFrames(clientFrames, chunk)
+        if (!upstream.destroyed) upstream.write(chunk)
+      })
+      socket.on('end', () => { upstream.end() })
+      upstream.on('data', (chunk: Buffer) => {
+        if (muxState.suppressed || socket.destroyed) return
+        socket.write(chunk)
+      })
+      upstream.on('end', () => { socket.end() })
     })
     upstream.on('error', () => socket.destroy())
     socket.on('error', () => upstream.destroy())
+    socket.on('close', () => { upstream.destroy() })
   })
 
   await new Promise<void>((resolve, reject) => {
@@ -393,6 +566,7 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
       whenHeld: Promise.withResolvers<void>(),
       release: Promise.withResolvers<void>(),
       released: false,
+      dropped: false,
     }
     pendingHolds.push(hold)
     return {
@@ -405,6 +579,17 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
           if (held.hold.id !== hold.id) continue
           heldResponses.delete(requestSeq)
           forwardHeldResponse(held)
+        }
+      },
+      drop: () => {
+        if (hold.dropped) return
+        hold.dropped = true
+        hold.release.resolve()
+        for (const [requestSeq, held] of [...heldResponses]) {
+          if (held.hold.id !== hold.id) continue
+          heldResponses.delete(requestSeq)
+          record({ type: 'http_aborted', seq: requestSeq, method: held.facts.method, path: held.facts.path, upstream: held.upstreamLabel, ...(held.result === undefined ? {} : { result: held.result }) })
+          try { held.res.destroy() } catch { /* client may be gone */ }
         }
       },
     }
@@ -436,13 +621,31 @@ export async function startNativeRemoteProxy(options: NativeRemoteProxyOptions):
     rewriteNextResponseHeader(predicate, transform) {
       pendingResponseRewrites.push({ predicate, transform })
     },
+    suppressMuxDownlink(upgradeSeq) {
+      let count = 0
+      for (const [, state] of muxSockets) {
+        if (upgradeSeq !== undefined && state.seq !== upgradeSeq) continue
+        if (state.suppressed) continue
+        state.suppressed = true
+        count += 1
+      }
+      return count
+    },
     terminateMuxSockets() {
       let count = 0
-      for (const socket of [...muxSockets]) {
+      for (const socket of [...muxSockets.keys()]) {
         count += 1
         socket.destroy()
       }
       return count
+    },
+    terminateMuxSocket(upgradeSeq) {
+      for (const [socket, state] of muxSockets) {
+        if (state.seq !== upgradeSeq) continue
+        socket.destroy()
+        return true
+      }
+      return false
     },
     async close() {
       for (const hold of pendingHolds.splice(0)) {

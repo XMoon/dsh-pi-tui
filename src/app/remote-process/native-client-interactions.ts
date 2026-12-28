@@ -139,6 +139,7 @@ export interface NativeApplicationDeliveryDetails {
 /** Per-instance read-only wire observer plus the live-query correlation FIFO. */
 export interface NativeLiveInteractionWire extends LocalTransportLiveEventsObserver {
   configureHandoffGuard(context: NativeHandoffGuardContext): void
+  applicationHandoffGuarded(): boolean
   markApplicationDelivery(signal: AbortSignal): void
   finalizeApplicationDelivery(signal: AbortSignal, details?: NativeApplicationDeliveryDetails): boolean
   isActiveStream(clientId: string, streamId: string): boolean
@@ -641,6 +642,7 @@ export function createNativeLiveInteractionWire(
       guardBase = new URL(context.baseUrl)
       guardResultPathname = new URL('api/$events/result', guardBase).pathname
     },
+    applicationHandoffGuarded(): boolean { return guard !== undefined },
     markApplicationDelivery(signal): void {
       if (guard === undefined || disposed || proofs.has(signal)) return
       proofs.set(signal, {
@@ -1176,8 +1178,15 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
      * it can never claim a pre-dispatch cancellation.
      */
     const postHandoffInterruption = (): NativeInteractionRespondResult => {
-      if (entry.official.aborted && !responder.dispatched) return revokedResult()
+      if (!responder.dispatched && entry.official.aborted) return revokedResult()
       return unknownAfterDispatchResult()
+    }
+    const guardedPostHandoffInterruption = (
+      deniedResult: NativeInteractionRespondResult,
+    ): NativeInteractionRespondResult => {
+      if (responder.dispatched) return unknownAfterDispatchResult()
+      if (entry.official.aborted) return revokedResult()
+      return deps.wire.applicationHandoffGuarded() ? deniedResult : unknownAfterDispatchResult()
     }
     const onCallerAbort = (): void => {
       finish(handedOff ? postHandoffInterruption() : notDispatchedResult())
@@ -1194,8 +1203,14 @@ export function createNativeLiveInteractions(deps: NativeLiveInteractionDeps): N
           : view.staleFailure()
       finish(failure ?? staleGenerationResult())
     }
-    const onRootAbort = (): void => { onHandleAbort() }
-    const onGenerationChange = (): void => { onHandleAbort() }
+    const onRootAbort = (): void => {
+      if (!handedOff) { onHandleAbort(); return }
+      finish(guardedPostHandoffInterruption(closedClientResult()))
+    }
+    const onGenerationChange = (): void => {
+      if (!handedOff) { onHandleAbort(); return }
+      finish(guardedPostHandoffInterruption(staleGenerationResult()))
+    }
 
     const addAbortListener = (signal: AbortSignal | undefined, listener: () => void): void => {
       if (signal === undefined) return

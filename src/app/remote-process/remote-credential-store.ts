@@ -527,6 +527,7 @@ async function writeStoreAtomically(
       await renameWindowsWithRetry(temp, filePath)
     } catch (error) {
       if (error instanceof RemoteCredentialStoreError) throw error
+      if (signal?.aborted === true) throw signal.reason ?? error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_IO', 'remote credential store: the cache could not be written atomically', error)
     } finally {
       if (fd !== undefined) {
@@ -548,6 +549,7 @@ async function writeStoreAtomically(
     renameSync(temp, filePath)
   } catch (error) {
     if (error instanceof RemoteCredentialStoreError) throw error
+    if (signal?.aborted === true) throw signal.reason ?? error
     throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_IO', 'remote credential store: the cache could not be written atomically', error)
   } finally {
     if (fd !== undefined) {

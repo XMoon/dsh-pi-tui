@@ -108,6 +108,7 @@ export async function startRemoteProxyForHost(
     origin: hostOriginOf(host),
     ...(options.prefix === undefined ? {} : { prefix: options.prefix }),
     ...(options.label === undefined ? {} : { label: options.label }),
+    ...(options.preserveHost === undefined ? {} : { preserveHost: options.preserveHost }),
     ...(options.tls === undefined ? {} : { tls: options.tls }),
   })
 }

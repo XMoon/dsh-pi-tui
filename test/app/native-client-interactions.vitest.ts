@@ -950,3 +950,44 @@ test('pre-handoff refusals keep the delivery parked and post-handoff interruptio
     }
   }
 })
+
+test('guarded Remote post-handoff root and generation retirement settle before dispatch', async () => {
+  for (const mode of ['root', 'generation'] as const) {
+    const h = createHarness()
+    try {
+      const generation = { id: 'guarded-generation' }
+      h.wire.configureHandoffGuard({
+        baseUrl: 'https://host.example/ui/',
+        rawGeneration: { getSnapshot: () => generation },
+        auditedGeneration: { getSnapshot: () => generation },
+        isRootClosed: () => h.viewState.rootClosed,
+        isRootFatal: () => false,
+      })
+      const facts = openEventsStream(h.wire)
+      const eventId = `evt-guarded-${mode}`
+      pushWaterfall(facts, 'user-questions/request', eventId, h.target.sessionId, questionRequest())
+      const delivery = h.deliver('user-questions/request', questionRequest())
+      delivery.promise.catch(() => {})
+      const answerPromise = h.manager.answerQuestion(h.view, refOf(eventId), answer)
+      await delivery.promise
+      if (mode === 'root') {
+        h.viewState.rootClosed = true
+        h.rootSignal.abort(new Error('root closed after handoff'))
+      } else {
+        h.viewState.stale = { kind: 'stale', code: 'NATIVE_GENERATION_STALE', message: 'stale' }
+        h.notifyGeneration()
+      }
+      const result = await answerPromise
+      if (mode === 'root') {
+        assert.equal(result.kind, 'closed')
+        assert.equal(result.kind === 'closed' ? result.code : '', 'NATIVE_CLIENT_CLOSED')
+      } else {
+        assert.equal(result.kind, 'stale')
+        assert.equal(result.kind === 'stale' ? result.code : '', 'NATIVE_GENERATION_STALE')
+      }
+      delivery.controller.abort(new Error('test cleanup'))
+    } finally {
+      h.dispose()
+    }
+  }
+})

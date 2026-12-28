@@ -1195,3 +1195,375 @@ test('Remote background renewal uses the real cache CAS and accelerated metadata
     }
   }
 })
+
+test('Remote prompt receipts survive raw retirement and lost ACKs without replay', { timeout: 600_000 }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  let proxy: NativeRemoteProxy | undefined
+  let client: NativeRemoteClient | undefined
+  let primary: unknown
+  try {
+    const host = await scene.startHost({ scenario: 'long-turn' })
+    proxy = await startRemoteProxyForHost(scene, host, { prefix: '/ui/' })
+    const { module } = await loadInstalledNativeRemote(scene)
+    const baseUrl = proxy.baseUrl
+    await loginInstalledRemoteViaSupervisor(scene, baseUrl, { label: 'receipt-login' })
+    const isPromptRequest = (observation: {
+      readonly type: string
+      readonly method?: string
+      readonly upstreamPath?: string
+    }): boolean => observation.type === 'http_request'
+      && observation.method === 'POST'
+      && (observation.upstreamPath === '/api/session/prompt'
+        || observation.upstreamPath === '/api/session/prompt/')
+    const promptRequestCount = (): number => proxy!.observations.filter(isPromptRequest).length
+    const durableUserMessages = (sessionId: string, requestId: string): number =>
+      (scene.sessionEvents(sessionId) ?? []).filter(event => event.type === 'user/message'
+        && event.data?.source?.rpcId === requestId).length
+    const releasePath = host.holdReleasePath
+    assert.ok(releasePath !== undefined && releasePath !== null)
+    let barrierReleased = false
+    const releaseTurnBarrier = (): void => {
+      if (barrierReleased) return
+      barrierReleased = true
+      writeFileSync(releasePath, 'release\n', { mode: 0o600, flag: 'wx' })
+    }
+
+    // 1. The Held ACK after Host commit plus a suppressed WS observation:
+    //    terminating the mux retires the retained reference and disposes the
+    //    official submission before the real accepted reply is released.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl))
+    const held = await createNativeSession(scene, client, 'held-ack')
+    expect(proxy.suppressMuxDownlink()).toBeGreaterThan(0)
+    const heldAck = proxy.holdNext(
+      facts => facts.method === 'POST' && facts.upstreamPath === '/api/session/prompt',
+      { phase: 'response' },
+    )
+    let heldRequestId = ''
+    const heldPrompt = held.session.prompt({
+      content: [{ type: 'text', text: `remote held-ack ${randomUUID()}` }],
+      onRequestId: requestId => { heldRequestId = requestId },
+    })
+    await Promise.race([
+      heldAck.whenHeld,
+      sleep(60_000).then(() => { throw new Error('the held prompt ACK was not produced by the real Host') }),
+    ])
+    expect(heldRequestId).not.toBe('')
+    await scene.waitForSessionEvent(
+      held.sessionId,
+      0,
+      event => event.type === 'user/message' && event.data?.source?.rpcId === heldRequestId,
+      'durable user/message before the held ACK',
+      60_000,
+    )
+    const heldSnapshot = held.session.snapshot()
+    expect(heldSnapshot.kind, summarize(heldSnapshot)).toBe('ok')
+    if (heldSnapshot.kind === 'ok') {
+      expect(heldSnapshot.value.pendingSubmissions.some(item => item.requestId === heldRequestId),
+        'the suppressed mux downlink must prevent the observed acceptance echo').toBe(false)
+    }
+    expect(proxy.terminateMuxSockets()).toBeGreaterThan(0)
+    await waitFor('raw generation retired before releasing the held ACK', () => client!.status(), result =>
+      result.kind === 'unavailable' || (result.kind === 'ok' && result.value.sessionAccess !== 'current'), 60_000)
+    heldAck.release()
+    const heldResult = await heldPrompt
+    expect(heldResult.kind, summarize(heldResult)).toBe('accepted')
+    if (heldResult.kind === 'accepted') expect(heldResult.requestId).toBe(heldRequestId)
+    expect(promptRequestCount()).toBe(1)
+    expect(durableUserMessages(held.sessionId, heldRequestId)).toBe(1)
+    releaseTurnBarrier()
+    await scene.waitForSessionEvent(held.sessionId, 0, event => event.type === 'turn/end', 'held-ack turn/end', 60_000)
+    await client.close()
+    client = undefined
+
+    // 2. Lost ACK with no observed acceptance: the committed Host write stays
+    //    unknown, carries the original requestId and is never replayed.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl))
+    const lost = await createNativeSession(scene, client, 'lost-ack')
+    expect(proxy.suppressMuxDownlink()).toBeGreaterThan(0)
+    const lostAck = proxy.holdNext(
+      facts => facts.method === 'POST' && facts.upstreamPath === '/api/session/prompt',
+      { phase: 'response' },
+    )
+    let lostRequestId = ''
+    const requestsBeforeLost = promptRequestCount()
+    const lostPrompt = lost.session.prompt({
+      content: [{ type: 'text', text: `remote lost-ack ${randomUUID()}` }],
+      onRequestId: requestId => { lostRequestId = requestId },
+    })
+    await Promise.race([
+      lostAck.whenHeld,
+      sleep(60_000).then(() => { throw new Error('the lost prompt ACK was not produced by the real Host') }),
+    ])
+    expect(lostRequestId).not.toBe('')
+    await scene.waitForSessionEvent(
+      lost.sessionId,
+      0,
+      event => event.type === 'user/message' && event.data?.source?.rpcId === lostRequestId,
+      'durable user/message before the lost ACK',
+      60_000,
+    )
+    const lostSnapshot = lost.session.snapshot()
+    expect(lostSnapshot.kind, summarize(lostSnapshot)).toBe('ok')
+    if (lostSnapshot.kind === 'ok') {
+      expect(lostSnapshot.value.pendingSubmissions.some(item => item.requestId === lostRequestId)).toBe(false)
+    }
+    lostAck.drop()
+    const lostResult = await lostPrompt
+    expect(lostResult.kind, summarize(lostResult)).toBe('unknown')
+    if (lostResult.kind === 'unknown') expect(lostResult.requestId).toBe(lostRequestId)
+    expect(promptRequestCount()).toBe(requestsBeforeLost + 1)
+    expect(durableUserMessages(lost.sessionId, lostRequestId)).toBe(1)
+    // bounded observation window: allow any illegal replay request to surface
+    await sleep(250)
+    expect(promptRequestCount(), 'a lost ACK must never be replayed').toBe(requestsBeforeLost + 1)
+    expect(durableUserMessages(lost.sessionId, lostRequestId)).toBe(1)
+    await client.close()
+    client = undefined
+
+    // 3. Observed acceptance before ACK loss remains the winning positive
+    //    receipt with the original requestId.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl))
+    const observed = await createNativeSession(scene, client, 'observed-accept')
+    const observedAck = proxy.holdNext(
+      facts => facts.method === 'POST' && facts.upstreamPath === '/api/session/prompt',
+      { phase: 'response' },
+    )
+    let observedRequestId = ''
+    const requestsBeforeObserved = promptRequestCount()
+    const observedPrompt = observed.session.prompt({
+      content: [{ type: 'text', text: `remote observed-accept ${randomUUID()}` }],
+      onRequestId: requestId => { observedRequestId = requestId },
+    })
+    await Promise.race([
+      observedAck.whenHeld,
+      sleep(60_000).then(() => { throw new Error('the observed prompt ACK was not produced by the real Host') }),
+    ])
+    await waitFor('official onAccept observed before the ACK is lost', () => observed.session.snapshot(),
+      snapshot => snapshot.kind === 'ok'
+        && snapshot.value.pendingSubmissions.some(item => item.requestId === observedRequestId),
+      60_000)
+    await scene.waitForSessionEvent(
+      observed.sessionId,
+      0,
+      event => event.type === 'user/message' && event.data?.source?.rpcId === observedRequestId,
+      'durable user/message before observed ACK loss',
+      60_000,
+    )
+    observedAck.drop()
+    const observedResult = await observedPrompt
+    expect(observedResult.kind, summarize(observedResult)).toBe('accepted')
+    if (observedResult.kind === 'accepted') expect(observedResult.requestId).toBe(observedRequestId)
+    expect(promptRequestCount()).toBe(requestsBeforeObserved + 1)
+    expect(durableUserMessages(observed.sessionId, observedRequestId)).toBe(1)
+    await client.close()
+    client = undefined
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    try { await client?.close() } catch { /* primary cleanup owns failure */ }
+    try { await proxy?.close() } catch { /* primary cleanup owns failure */ }
+    restoreEnv()
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Remote receipt qualification and Scene cleanup both failed')
+      throw cleanupError
+    }
+  }
+})
+
+test('Remote live interaction guard denies retired handoffs while official answers remain available', { timeout: 900_000 }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  let proxy: NativeRemoteProxy | undefined
+  let client: NativeRemoteClient | undefined
+  let primary: unknown
+  const holds: Array<{ release(): void }> = []
+  try {
+    const host = await scene.startHost({ scenario: 'question' })
+    proxy = await startRemoteProxyForHost(scene, host, { prefix: '/ui/' })
+    const { module } = await loadInstalledNativeRemote(scene)
+    const baseUrl = proxy.baseUrl
+    await loginInstalledRemoteViaSupervisor(scene, baseUrl, { label: 'e2-live-login' })
+    const resultRequests = () => proxy!.observations.filter(observation =>
+      observation.type === 'http_request' && observation.upstreamPath === '/api/$events/result')
+    const resultResponses = () => proxy!.observations.filter(observation =>
+      observation.type === 'http_response' && observation.path === '/ui/api/$events/result')
+    const questionSettled = (sessionId: string): boolean =>
+      fixtureHelpers.readC1WorkEvents(host.workloadRoot!).some(event =>
+        event.kind === 'question-settled' && event.sessionId === sessionId)
+    const observeQuestion = async (
+      session: NativeSession,
+      sessionId: string,
+    ): Promise<{ readonly ref: NativeInteractionRef; readonly questionId: string }> => {
+      const pending = await session.readPendingInteractions({ waitMs: 120_000 })
+      expect(pending.kind, summarize(pending)).toBe('ok')
+      if (pending.kind !== 'ok') throw new Error('unreachable')
+      const observed = pending.value.interactions.find(item =>
+        item.ref.kind === 'question' && item.ref.sessionId === sessionId) as NativeObservedQuestion | undefined
+      assert.ok(observed !== undefined, 'the real Host Question was not observed')
+      return { ref: observed.ref as NativeInteractionRef, questionId: observed.questions[0]!.id }
+    }
+
+    // 1. Generation replacement under a held re-audit: the stale handle
+    //    refuses the observed ref with no result POST and no Host settlement.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl, {
+      interactionMode: 'live-query',
+    }))
+    const first = await createNativeSession(scene, client, 'e2-stale-generation')
+    const firstPrompt = await first.session.prompt({
+      content: [{ type: 'text', text: 'Remote stale generation question' }],
+    })
+    acceptedRequestId(firstPrompt)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === first.sessionId,
+      'E2 stale-generation Host question-request',
+      120_000,
+    )
+    const firstObserved = await observeQuestion(first.session, first.sessionId)
+    const resultCountBeforeStale = resultRequests().length
+    const auditHold = proxy.holdNextIdentityResponse()
+    holds.push(auditHold)
+    expect(proxy.terminateMuxSockets()).toBeGreaterThan(0)
+    await Promise.race([
+      auditHold.whenHeld,
+      sleep(60_000).then(() => { throw new Error('the replacement raw generation did not start its held identity audit') }),
+    ])
+    const staleAnswer = await first.session.answerQuestion(firstObserved.ref, {
+      answers: [{ id: firstObserved.questionId, selected: ['Proceed'] }],
+    })
+    expect(staleAnswer.kind, summarize(staleAnswer)).toBe('stale')
+    if (staleAnswer.kind === 'stale') expect(staleAnswer.code).toBe('NATIVE_GENERATION_STALE')
+    expect(resultRequests().length, 'a stale generation answer must not post a result').toBe(resultCountBeforeStale)
+    expect(resultRequests().filter(observation => observation.result?.eventId === firstObserved.ref.eventId)).toHaveLength(0)
+    expect(questionSettled(first.sessionId), 'the real Host Question must remain pending after a stale refusal').toBe(false)
+    auditHold.release()
+    await waitFor('replacement audited generation admitted', () => client!.listWorkspaces(), result => result.kind === 'ok', 60_000)
+    await client.close()
+    client = undefined
+
+    // 2. Ordinary official next/result control on a fresh public root.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl, {
+      interactionMode: 'live-query',
+    }))
+    const ordinary = await createNativeSession(scene, client, 'e2-ordinary')
+    const ordinaryPrompt = await ordinary.session.prompt({
+      content: [{ type: 'text', text: 'Remote ordinary live-query question' }],
+    })
+    acceptedRequestId(ordinaryPrompt)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === ordinary.sessionId,
+      'E2 ordinary Host question-request',
+      120_000,
+    )
+    const ordinaryObserved = await observeQuestion(ordinary.session, ordinary.sessionId)
+    const resultCountBeforeOrdinary = resultRequests().length
+    const ordinaryAnswer = await ordinary.session.answerQuestion(ordinaryObserved.ref, {
+      answers: [{ id: ordinaryObserved.questionId, selected: ['Proceed'] }],
+    })
+    expect(ordinaryAnswer.kind, summarize(ordinaryAnswer)).toBe('acknowledged-unconfirmed')
+    await waitFor('ordinary result POST and response', () => ({
+      requests: resultRequests().slice(resultCountBeforeOrdinary),
+      responses: resultResponses().slice(-1),
+    }), value => value.requests.length === 1 && value.responses.length === 1
+      && value.responses[0]?.responseOk === true, 60_000)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-settled' && event.sessionId === ordinary.sessionId,
+      'E2 ordinary Host question-settled',
+      120_000,
+    )
+    await scene.waitForSessionEvent(ordinary.sessionId, 0, event => event.type === 'turn/end', 'ordinary turn/end')
+    await ordinary.session.close()
+
+    // 3. The production E2 guard denial: the payload was handed to the
+    //    official waterfall, then the root retired before the result fetch.
+    const guarded = await createNativeSession(scene, client, 'e2-guard-denied')
+    const guardedPrompt = await guarded.session.prompt({
+      content: [{ type: 'text', text: 'Remote guard-denied live-query question' }],
+    })
+    acceptedRequestId(guardedPrompt)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === guarded.sessionId,
+      'E2 guard-denied Host question-request',
+      120_000,
+    )
+    const guardedObserved = await observeQuestion(guarded.session, guarded.sessionId)
+    const resultCountBeforeGuarded = resultRequests().length
+    const guardedAnswerPromise = guarded.session.answerQuestion(guardedObserved.ref, {
+      answers: [{ id: guardedObserved.questionId, selected: ['Proceed'] }],
+    })
+    const closing = client.close()
+    const guardedAnswer = await guardedAnswerPromise
+    await closing
+    client = undefined
+    expect(guardedAnswer.kind, summarize(guardedAnswer)).toBe('closed')
+    if (guardedAnswer.kind === 'closed') expect(guardedAnswer.code).toBe('NATIVE_CLIENT_CLOSED')
+    expect(resultRequests().length, 'the guard must deny the retired handoff before any result POST').toBe(resultCountBeforeGuarded)
+    expect(resultRequests().filter(observation => observation.result?.eventId === guardedObserved.ref.eventId)).toHaveLength(0)
+    expect(questionSettled(guarded.sessionId), 'a guard denial must not manufacture Host success').toBe(false)
+
+    // 4. A fresh root still observes and answers a real Host Question after the
+    //    denial, proving ordinary next/control remains enabled.
+    client = await module.attachRemoteNativeClient(remoteAttachOptions(scene, host, baseUrl, {
+      interactionMode: 'live-query',
+    }))
+    const afterDenial = await createNativeSession(scene, client, 'e2-after-denial')
+    const afterPrompt = await afterDenial.session.prompt({
+      content: [{ type: 'text', text: 'Remote after-denial question' }],
+    })
+    acceptedRequestId(afterPrompt)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-request' && event.sessionId === afterDenial.sessionId,
+      'E2 after-denial Host question-request',
+      120_000,
+    )
+    const afterObserved = await observeQuestion(afterDenial.session, afterDenial.sessionId)
+    const resultCountBeforeAfter = resultRequests().length
+    const afterAnswer = await afterDenial.session.answerQuestion(afterObserved.ref, {
+      answers: [{ id: afterObserved.questionId, selected: ['Proceed'] }],
+    })
+    expect(afterAnswer.kind, summarize(afterAnswer)).toBe('acknowledged-unconfirmed')
+    await waitFor('after-denial result POST and response', () => ({
+      requests: resultRequests().slice(resultCountBeforeAfter),
+      responses: resultResponses().slice(-1),
+    }), value => value.requests.length === 1 && value.responses.length === 1
+      && value.responses[0]?.responseOk === true, 60_000)
+    await fixtureHelpers.waitForC1WorkEvent(
+      host.workloadRoot!,
+      event => event.kind === 'question-settled' && event.sessionId === afterDenial.sessionId,
+      'E2 after-denial Host question-settled',
+      120_000,
+    )
+    await scene.waitForSessionEvent(afterDenial.sessionId, 0, event => event.type === 'turn/end', 'after-denial turn/end')
+    expect(questionSettled(first.sessionId), 'the stale-generation Host Question settled later').toBe(false)
+    expect(questionSettled(guarded.sessionId), 'the guard-denied Host Question settled later').toBe(false)
+    await afterDenial.session.close()
+    await client.close()
+    client = undefined
+    await scene.stopHost(host)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    for (const hold of holds) {
+      try { hold.release() } catch { /* ignored */ }
+    }
+    try { await client?.close() } catch { /* primary cleanup owns failure */ }
+    try { await proxy?.close() } catch { /* primary cleanup owns failure */ }
+    restoreEnv()
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) throw new AggregateError([primary, cleanupError], 'Remote E2 qualification and Scene cleanup both failed')
+      throw cleanupError
+    }
+  }
+})

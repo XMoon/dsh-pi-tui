@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
@@ -25,6 +26,7 @@ import {
 } from '../../../support/native-remote-proxy.ts'
 import {
   expectRejectionCode,
+  hostOriginOf,
   installedNativeEntry,
   loadInstalledNativeRemote,
   loginInstalledRemoteViaSupervisor,
@@ -192,7 +194,7 @@ test('authenticated identity gates actual Native business admission', { timeout:
   let client: NativeRemoteClient | undefined
   let attaching: Promise<NativeRemoteClient> | undefined
   let primary: unknown
-  const holds: Array<{ release(): void }> = []
+  const holds: Array<{ readonly whenHeld: Promise<void>; release(): void }> = []
   try {
     let host = await scene.startHost()
     proxy = await startRemoteProxyForHost(scene, host, { prefix: '/ui/' })
@@ -485,7 +487,124 @@ const TWO_ROOT_CHILD_SCRIPT = [
   "}",
 ].join('\n')
 
-async function spawnRootChild(scene: SplitProcessScene, baseUrl: string, instanceId: string, label: string): Promise<{
+const A3_ROOT_CHILD_SCRIPT = [
+  "const module = await import(process.env.REMOTE_ENTRY_URL)",
+  "const inbox = []",
+  "const waiters = []",
+  "process.on('message', message => {",
+  "  if (waiters.length > 0) { waiters.shift()(message) }",
+  "  else inbox.push(message)",
+  "})",
+  "const next = () => new Promise((resolve, reject) => {",
+  "  if (inbox.length > 0) { resolve(inbox.shift()); return }",
+  "  const waiter = message => { clearTimeout(timer); resolve(message) }",
+  "  const timer = setTimeout(() => { const position = waiters.indexOf(waiter); if (position >= 0) waiters.splice(position, 1); reject(new Error('timed out waiting for child command')) }, 120000)",
+  "  waiters.push(waiter)",
+  "})",
+  "let client",
+  "const handles = []",
+  "async function cleanup() {",
+  "  for (const handle of handles) { try { await handle.close() } catch {} }",
+  "  if (client !== undefined) { try { await client.close() } catch {} }",
+  "}",
+  "try {",
+  "  client = await module.attachRemoteNativeClient({",
+  "    dshAnchor: process.env.REMOTE_ANCHOR,",
+  "    profile: 'pi-tui',",
+  "    baseUrl: process.env.REMOTE_BASE_URL,",
+  "    expectedScopeId: process.env.REMOTE_SCOPE,",
+  "    expectedInstanceId: process.env.REMOTE_INSTANCE,",
+  "  })",
+  "  process.send({ type: 'attached' })",
+  "  for (;;) {",
+  "    const command = await next()",
+  "    if (command.type === 'create') {",
+  "      const workspace = await client.createWorkspace(command.workspacePath)",
+  "      if (workspace.kind !== 'committed') throw new Error('createWorkspace ' + JSON.stringify(workspace))",
+  "      const created = await client.createSession({ workspaceId: workspace.value.workspace.workspaceId, agentPreset: 'standard' })",
+  "      if (created.kind !== 'committed') throw new Error('createSession ' + JSON.stringify(created))",
+  "      process.send({ type: 'created', sessionId: created.value.sessionId })",
+  "    } else if (command.type === 'open') {",
+  "      const result = await client.openSession(command.sessionId)",
+  "      if (result.kind === 'ok') handles.push(result.value)",
+  "      process.send({ type: 'opened', index: result.kind === 'ok' ? handles.length - 1 : -1, kind: result.kind, code: result.kind === 'ok' ? null : result.code ?? null })",
+  "    } else if (command.type === 'open-pending') {",
+  "      process.send({ type: 'open-started', label: command.label })",
+  "      void client.openSession(command.sessionId).then(",
+  "        result => process.send({ type: 'open-result', label: command.label, kind: result.kind, code: result.kind === 'ok' ? null : result.code ?? null }),",
+  "        error => process.send({ type: 'open-result', label: command.label, kind: 'error', code: typeof error?.code === 'string' ? error.code : null, message: String(error?.message ?? error) }),",
+  "      )",
+  "    } else if (command.type === 'snapshot') {",
+  "      const result = handles[command.index].snapshot()",
+  "      process.send({ type: 'snapshot-result', label: command.label, index: command.index, kind: result.kind, code: result.kind === 'ok' ? null : result.code ?? null })",
+  "    } else if (command.type === 'rename') {",
+  "      const result = await handles[command.index].rename(command.title)",
+  "      process.send({ type: 'rename-result', label: command.label, kind: result.kind, code: result.kind === 'committed' ? null : result.code ?? null })",
+  "    } else if (command.type === 'close-handle') {",
+  "      await handles[command.index].close()",
+  "      process.send({ type: 'handle-closed', index: command.index })",
+  "    } else if (command.type === 'status') {",
+  "      const result = client.status()",
+  "      process.send({ type: 'status-result', label: command.label, kind: result.kind, sessionAccess: result.kind === 'ok' ? result.value.sessionAccess : null, code: result.kind === 'ok' ? null : result.code })",
+  "    } else if (command.type === 'wait-list') {",
+  "      const deadline = Date.now() + command.timeoutMs",
+  "      for (;;) {",
+  "        const result = await client.listWorkspaces()",
+  "        if (result.kind === 'ok') {",
+  "          process.send({ type: 'list-result', label: command.label, kind: 'ok', code: null })",
+  "          break",
+  "        }",
+  "        if (Date.now() >= deadline) {",
+  "          process.send({ type: 'list-result', label: command.label, kind: result.kind, code: result.code ?? null })",
+  "          break",
+  "        }",
+  "        await new Promise(resolve => setTimeout(resolve, 50))",
+  "      }",
+  "    } else if (command.type === 'wait-expired') {",
+  "      const deadline = Date.now() + command.timeoutMs",
+  "      for (;;) {",
+  "        const result = client.status()",
+  "        const expired = result.kind === 'unavailable' || (result.kind === 'ok' && result.value.sessionAccess !== 'current')",
+  "        if (expired || Date.now() >= deadline) {",
+  "          process.send({ type: 'expired-result', label: command.label, expired, kind: result.kind, sessionAccess: result.kind === 'ok' ? result.value.sessionAccess : null, code: result.kind === 'ok' ? null : result.code })",
+  "          break",
+  "        }",
+  "        await new Promise(resolve => setTimeout(resolve, 50))",
+  "      }",
+  "    } else if (command.type === 'wait-fatal') {",
+  "      const deadline = Date.now() + command.timeoutMs",
+  "      for (;;) {",
+  "        const result = client.status()",
+  "        if (result.kind === 'unavailable' || Date.now() >= deadline) {",
+  "          process.send({ type: 'fatal-result', label: command.label, kind: result.kind, code: result.kind === 'ok' ? null : result.code })",
+  "          break",
+  "        }",
+  "        await new Promise(resolve => setTimeout(resolve, 50))",
+  "      }",
+  "    } else if (command.type === 'close-client') {",
+  "      await client.close()",
+  "      client = undefined",
+  "      process.send({ type: 'client-closed' })",
+  "    } else if (command.type === 'exit') {",
+  "      break",
+  "    }",
+  "  }",
+  "  await cleanup()",
+  "  process.exit(0)",
+  "} catch (error) {",
+  "  process.send({ type: 'error', code: typeof error?.code === 'string' ? error.code : null, message: String(error?.message ?? error) })",
+  "  await cleanup()",
+  "  process.exit(1)",
+  "}",
+].join('\n')
+
+async function spawnRootChild(
+  scene: SplitProcessScene,
+  baseUrl: string,
+  instanceId: string,
+  label: string,
+  script = TWO_ROOT_CHILD_SCRIPT,
+): Promise<{
   readonly child: ReturnType<typeof spawn>
   readonly stderr: () => string
   readonly send: (message: Record<string, unknown>) => void
@@ -500,7 +619,7 @@ async function spawnRootChild(scene: SplitProcessScene, baseUrl: string, instanc
     timer: NodeJS.Timeout
   }> = []
   let stderr = ''
-  const child = spawn(process.execPath, ['--input-type=module', '--eval', TWO_ROOT_CHILD_SCRIPT], {
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', script], {
     env: {
       ...process.env,
       HOME: scene.installation.base.env.HOME,
@@ -581,6 +700,55 @@ async function spawnRootChild(scene: SplitProcessScene, baseUrl: string, instanc
     send: (message) => { child.send(message) },
     expectMessage,
     exit,
+  }
+}
+
+async function directHostCookie(scene: SplitProcessScene, origin: string): Promise<string> {
+  const launch = JSON.parse(readFileSync(join(scene.scopeDir, 'launch.json'), 'utf8')) as { readonly connectUrl?: unknown }
+  const connectUrl = typeof launch.connectUrl === 'string' ? new URL(launch.connectUrl) : undefined
+  const token = connectUrl?.searchParams.get('token')
+  assert.ok(token !== null && token !== undefined && token !== '', 'the replacement Host launch record carries no token')
+  const login = new URL(origin)
+  login.searchParams.set('token', token)
+  const response = await fetch(login, { redirect: 'manual' })
+  const cookies = response.headers.getSetCookie()
+  const cookie = cookies.length > 0 ? cookies[0]!.split(';', 1)[0]!.trim() : ''
+  await response.body?.cancel()
+  expect(response.status, 'direct replacement Host BrowserAuth exchange failed').toBe(303)
+  expect(cookie).not.toBe('')
+  return cookie
+}
+
+async function directSessionState(origin: string, cookie: string, sessionId: string): Promise<{
+  readonly httpStatus: number
+  readonly ok: boolean | undefined
+  readonly active: boolean | undefined
+  readonly running: boolean | undefined
+  readonly resultCode: string | undefined
+}> {
+  const response = await fetch(new URL('api/session/state', origin.endsWith('/') ? origin : `${origin}/`), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie },
+    body: JSON.stringify({
+      type: 'client-request',
+      rpcId: `r1-a3-state-${process.pid}-${Date.now()}`,
+      method: 'session/state',
+      payload: { args: { request: { sessionId } } },
+    }),
+  })
+  const body = await response.json() as {
+    result?: {
+      ok?: boolean
+      value?: { active?: boolean; running?: boolean }
+      error?: { code?: string }
+    }
+  }
+  return {
+    httpStatus: response.status,
+    ok: body.result?.ok,
+    active: body.result?.value?.active,
+    running: body.result?.value?.running,
+    resultCode: body.result?.error?.code,
   }
 }
 
@@ -778,5 +946,195 @@ test('worker disconnect reclaims a registered Remote qualification before root r
     expect(supervisorAlive, 'the Supervisor did not exit after worker-disconnect cleanup').toBe(false)
   } finally {
     try { child.kill('SIGKILL') } catch { /* already gone */ }
+  }
+})
+
+test('Remote owned and pending references retire without re-follow and a cold replacement Host stays inactive', { timeout: 900_000 }, async () => {
+  const restoreEnv = preserveNativeEnvironment()
+  const scene = await createSplitProcessScene()
+  let proxy: NativeRemoteProxy | undefined
+  let childA: Awaited<ReturnType<typeof spawnRootChild>> | undefined
+  let childB: Awaited<ReturnType<typeof spawnRootChild>> | undefined
+  let childC: Awaited<ReturnType<typeof spawnRootChild>> | undefined
+  let primary: unknown
+  const holds: Array<{ readonly whenHeld: Promise<void>; release(): void }> = []
+  try {
+    const host1 = await scene.startHost()
+    proxy = await startRemoteProxyForHost(scene, host1, { prefix: '/ui/', preserveHost: true })
+    const baseUrl = proxy.baseUrl
+    await loginInstalledRemoteViaSupervisor(scene, baseUrl, { label: 'a3-retirement-login' })
+    const instance1 = String(host1.ready.localHost.instanceId)
+    childA = await spawnRootChild(scene, baseUrl, instance1, 'a3-root-a', A3_ROOT_CHILD_SCRIPT)
+    await childA.expectMessage('attached')
+    const aMuxSeq = proxy.observations.filter(observation => observation.type === 'ws_upgrade').at(-1)?.seq
+    assert.ok(aMuxSeq !== undefined, 'root A opened no real mux socket')
+    const workspaceX = join(scene.workDir, 'a3-workspace-x')
+    const workspaceY = join(scene.workDir, 'a3-workspace-y')
+    mkdirSync(workspaceX, { recursive: true, mode: 0o700 })
+    mkdirSync(workspaceY, { recursive: true, mode: 0o700 })
+    childA.send({ type: 'create', workspacePath: workspaceX })
+    const sessionX = String((await childA.expectMessage('created')).sessionId)
+    childA.send({ type: 'create', workspacePath: workspaceY })
+    const sessionY = String((await childA.expectMessage('created')).sessionId)
+    // Two owned handles for the same Session ID.
+    childA.send({ type: 'open', sessionId: sessionX })
+    const openX1 = await childA.expectMessage('opened')
+    expect(openX1.kind, JSON.stringify(openX1)).toBe('ok')
+    expect(openX1.index).toBe(0)
+    childA.send({ type: 'open', sessionId: sessionX })
+    const openX2 = await childA.expectMessage('opened')
+    expect(openX2.kind, JSON.stringify(openX2)).toBe('ok')
+    expect(openX2.index).toBe(1)
+
+    // An independently spawned public SDK root retains the same Session.
+    childB = await spawnRootChild(scene, baseUrl, instance1, 'a3-root-b', A3_ROOT_CHILD_SCRIPT)
+    await childB.expectMessage('attached')
+    childB.send({ type: 'open', sessionId: sessionX })
+    const openB = await childB.expectMessage('opened')
+    expect(openB.kind, JSON.stringify(openB)).toBe('ok')
+    childB.send({ type: 'snapshot', index: 0, label: 'b-before-a-loss' })
+    const bBefore = await childB.expectMessage('snapshot-result')
+    expect(bBefore.kind).toBe('ok')
+
+    // Hold root A's mux downlink so its pending open of cold Session Y sends
+    // the real follow(activate:true) but never receives the opening snapshot.
+    expect(proxy.suppressMuxDownlink(aMuxSeq), 'root A mux socket was not the expected one').toBe(1)
+    const followMarker = proxy.observations.length
+    childA.send({ type: 'open-pending', sessionId: sessionY, label: 'pending-y' })
+    await childA.expectMessage('open-started')
+    await waitFor('pending open Y real follow frame', () => proxy!.observations.slice(followMarker).filter(observation =>
+      observation.type === 'ws_frame' && observation.endpoint === 'session/follow'
+      && observation.activate === true && observation.sessionId === sessionY), frames => frames.length >= 1, 30_000)
+
+    // Retire ONLY root A's raw generation. Its two owned same-ID handles and
+    // the pending open reference must synchronously release without re-follow.
+    const lossMarker = proxy.observations.length
+    expect(proxy.terminateMuxSocket(aMuxSeq)).toBe(true)
+    const pendingOpen = await childA.expectMessage('open-result', 60_000)
+    expect(pendingOpen.label).toBe('pending-y')
+    expect(pendingOpen.kind, JSON.stringify(pendingOpen)).toBe('stale')
+    if (pendingOpen.kind === 'stale') expect(pendingOpen.code).toBe('NATIVE_GENERATION_STALE')
+    for (const index of [0, 1]) {
+      childA.send({ type: 'snapshot', index, label: `x-${String(index)}-after-loss` })
+      const stale = await childA.expectMessage('snapshot-result')
+      expect(stale.kind, JSON.stringify(stale)).toBe('stale')
+      if (stale.kind === 'stale') expect(stale.code).toBe('NATIVE_GENERATION_STALE')
+    }
+
+    // The independent root B reference remains current and usable throughout.
+    childB.send({ type: 'snapshot', index: 0, label: 'b-after-a-loss' })
+    const bAfter = await childB.expectMessage('snapshot-result')
+    expect(bAfter.kind, JSON.stringify(bAfter)).toBe('ok')
+    childB.send({ type: 'rename', index: 0, title: 'independent root remains current' })
+    const bRename = await childB.expectMessage('rename-result')
+    expect(bRename.kind, JSON.stringify(bRename)).toBe('committed')
+
+    // Root A's same Host reconnect reaches a new audited generation without
+    // reissuing follow(activate:true) for either retired Session.
+    childA.send({ type: 'wait-list', label: 'a-reconnected', timeoutMs: 60_000 })
+    const aList = await childA.expectMessage('list-result', 70_000)
+    expect(aList.kind, JSON.stringify(aList)).toBe('ok')
+    const sameHostFollows = proxy.observations.slice(lossMarker).filter(observation =>
+      observation.type === 'ws_frame' && observation.endpoint === 'session/follow'
+      && observation.activate === true
+      && (observation.sessionId === sessionX || observation.sessionId === sessionY))
+    expect(sameHostFollows, 'retired root A references must not reissue follow activate:true on the same Host').toEqual([])
+    childA.send({ type: 'close-handle', index: 0 })
+    await childA.expectMessage('handle-closed')
+    childA.send({ type: 'close-handle', index: 1 })
+    await childA.expectMessage('handle-closed')
+    childA.send({ type: 'close-client' })
+    await childA.expectMessage('client-closed')
+    childA.send({ type: 'exit' })
+    const exitA = await childA.exit
+    expect({ code: exitA.code, signal: exitA.signal }).toEqual({ code: 0, signal: null })
+    childA = undefined
+    childB.send({ type: 'close-handle', index: 0 })
+    await childB.expectMessage('handle-closed')
+    childB.send({ type: 'close-client' })
+    await childB.expectMessage('client-closed')
+    childB.send({ type: 'exit' })
+    const exitB = await childB.exit
+    expect({ code: exitB.code, signal: exitB.signal }).toEqual({ code: 0, signal: null })
+    childB = undefined
+
+    // Wrong-instance cold Host: create and retain Session Z on Host 1, then
+    // stop Host 1 and start a disposable Host 2 on the same profile.
+    childC = await spawnRootChild(scene, baseUrl, instance1, 'a3-root-c', A3_ROOT_CHILD_SCRIPT)
+    await childC.expectMessage('attached')
+    const workspaceZ = join(scene.workDir, 'a3-workspace-z')
+    mkdirSync(workspaceZ, { recursive: true, mode: 0o700 })
+    childC.send({ type: 'create', workspacePath: workspaceZ })
+    const sessionZ = String((await childC.expectMessage('created')).sessionId)
+    childC.send({ type: 'open', sessionId: sessionZ })
+    const openZ = await childC.expectMessage('opened')
+    expect(openZ.kind, JSON.stringify(openZ)).toBe('ok')
+    await scene.stopHost(host1)
+
+    const host2 = await scene.startHost()
+    const origin2 = hostOriginOf(host2)
+    const cookie2 = await directHostCookie(scene, origin2)
+    const coldBefore = await directSessionState(origin2, cookie2, sessionZ)
+    expect(coldBefore.httpStatus).toBe(200)
+    expect(coldBefore.ok, JSON.stringify(coldBefore)).toBe(true)
+    expect(coldBefore.active, 'the replacement Host Session must start cold').toBe(false)
+    expect(coldBefore.running).toBe(false)
+
+    for (let index = 0; index < 3; index += 1) holds.push(proxy.holdNextIdentityResponse())
+    const coldMarker = proxy.observations.length
+    proxy.setUpstream(origin2, 'H2')
+    await waitFor('replacement Host H2 raw mux connects', () => proxy!.observations.slice(coldMarker).some(observation =>
+      observation.type === 'ws_upgrade' && observation.upstream === 'H2'), value => value, 60_000)
+    await waitFor('replacement Host identity probe held', () => proxy!.observations.slice(coldMarker).filter(observation =>
+      observation.type === 'http_request' && observation.upstreamPath === '/api/pi-tui.remote-host'
+      && observation.upstream === 'H2'), list => list.length >= 1, 60_000)
+    await Promise.race([
+      holds[0]!.whenHeld as Promise<void>,
+      sleep(60_000).then(() => { throw new Error('the replacement Host identity response never reached the held proxy') }),
+    ])
+    // bounded observation window: allow any unauthorized follow promotion to surface
+    await sleep(500)
+    const coldFollows = proxy.observations.slice(coldMarker).filter(observation =>
+      observation.type === 'ws_frame' && observation.endpoint === 'session/follow'
+      && observation.activate === true && observation.sessionId === sessionZ)
+    expect(coldFollows, 'a retired reference must not follow activate:true on the wrong-instance cold Host').toEqual([])
+    const coldDuring = await directSessionState(origin2, cookie2, sessionZ)
+    expect(coldDuring.active, 'the cold replacement Host Session was activated before audit admission').toBe(false)
+    for (const hold of holds) hold.release()
+    childC.send({ type: 'wait-fatal', label: 'c-replacement-fatal', timeoutMs: 60_000 })
+    const fatalResult = await childC.expectMessage('fatal-result', 70_000)
+    expect(fatalResult.kind, JSON.stringify(fatalResult)).toBe('unavailable')
+    if (fatalResult.kind === 'unavailable') expect(fatalResult.code).toBe('NATIVE_CLIENT_FATAL')
+    const coldAfter = await directSessionState(origin2, cookie2, sessionZ)
+    expect(coldAfter.active, 'the cold replacement Host Session activated after the identity refusal').toBe(false)
+    childC.send({ type: 'close-client' })
+    await childC.expectMessage('client-closed')
+    childC.send({ type: 'exit' })
+    const exitC = await childC.exit
+    expect({ code: exitC.code, signal: exitC.signal }).toEqual({ code: 0, signal: null })
+    childC = undefined
+    await scene.stopHost(host2)
+  } catch (error) {
+    primary = error
+    throw error
+  } finally {
+    for (const hold of holds) {
+      try { hold.release() } catch { /* ignored */ }
+    }
+    for (const child of [childA, childB, childC]) {
+      if (child === undefined) continue
+      try { child.child.kill('SIGKILL') } catch { /* ignored */ }
+      await child.exit.catch(() => undefined)
+    }
+    try { await proxy?.close() } catch { /* primary cleanup owns failure */ }
+    restoreEnv()
+    try {
+      await scene.dispose()
+    } catch (cleanupError) {
+      if (primary !== undefined) {
+        throw new AggregateError([primary, cleanupError], 'Remote A3 retirement qualification and Scene cleanup both failed')
+      }
+      throw cleanupError
+    }
   }
 })
