@@ -99,10 +99,11 @@ The Remote additions are additive under Native API version `2`:
 (never an advertised URL, Cookie, Host PID, local kernel identity or local
 path). `NativeRemoteAttachOptions` adds only `baseUrl`; its status and
 subscribeStatus carry the Remote identity under the same result/currentness
-shape as Local. Explicit login, attach and logout validate the installed
-runtime/profile. Login returns the projected identity and no Session graph or
-TUI; logout is local-cache-only (no network, Host contact, Context or TUI) and
-idempotently returns `removed` or `absent`.
+shape as Local. Explicit login and attach validate the installed
+runtime/profile; logout validates only the anchor, profile name and base
+URL/cache location. Login returns the projected identity and no Session graph
+or TUI; logout is local-cache-only (no network, Host contact, Context or TUI)
+and idempotently returns `removed` or `absent`.
 
 Explicit login is the only path that prompts: it reads the login link or token
 from the hidden TTY prompt, exchanges it through the target base URL, verifies
