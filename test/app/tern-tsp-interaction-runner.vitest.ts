@@ -676,6 +676,50 @@ test('an official Question request is answered through the real controller and t
   }
 })
 
+test('an official CUA system-input approval renders fixed legacy rows without Other', { timeout: 30_000 }, async () => {
+  const harness = await mountRunnerHarness()
+  try {
+    const delivered = harness.questionRequest({
+      agent: { session: { id: SESSION_ID } },
+      wait: { callId: 'call-legacy-cua-system-input' },
+      questions: [{
+        id: 'cua-system-input',
+        question: 'Allow the agent to directly control your keyboard and mouse?',
+        detail: 'Once allowed, the agent can send keystrokes and move or click the mouse, which may interrupt what you are doing. This permission applies only to this session and expires when you close the session or restart DeepSeek Harness.',
+        options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+        intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' },
+      }],
+      signal: new AbortController().signal,
+    })
+    await waitFor(() => wireNodes({ frames: () => harness.tern.frames }).some(node => node.id.endsWith('.row-1')),
+      'the fixed legacy rows reached the pane')
+    const live = (): WireNode[] => wireNodes({ frames: () => harness.tern.frames })
+    const row = (index: number): WireNode | undefined =>
+      live().find(node => node.id.endsWith(`.row-${index}`))
+    assert.ok(String(row(0)?.p.text ?? '').includes('Allow for this session'),
+      'row 0 is the original Allow label')
+    assert.ok(String(row(1)?.p.text ?? '').includes('Deny'),
+      'row 1 is the original Deny label')
+    assert.equal(row(2), undefined, 'fixed CUA system input offers no third Other row')
+    assert.equal(live().some(node => String(node.p.text ?? '').includes('Type something.')), false,
+      'no Other label is painted on the legacy form')
+    harness.tern.key('\x1b[B')
+    harness.tern.key('\x1b[B')
+    await waitFor(() => String(row(1)?.p.text ?? '').startsWith('❯'),
+      'Down clamps the cursor on Deny after two presses')
+    assert.ok(!String(row(0)?.p.text ?? '').startsWith('❯'),
+      'the cursor stayed on row 1 instead of wrapping to row 0')
+    harness.tern.key('\r')
+    await waitFor(() => live().some(node => node.id.endsWith('.review')
+      && String(node.p.text ?? '').includes('Review your answers')), 'Enter opens Review')
+    harness.tern.key('\r')
+    assert.deepEqual(await delivered, { answers: [{ id: 'cua-system-input', selected: ['Deny'] }] },
+      'the original fixed system-input answer reached the official sink')
+  } finally {
+    await harness.dispose()
+  }
+})
+
 // ── Cold continued: projection → parked count → Alt+Q → late answer ─────────
 
 test('a cold continued projection is parked, counted in the dock, and answered through Alt+Q', { timeout: 30_000 }, async () => {
@@ -1898,6 +1942,122 @@ test('NATIVE chain: pointer events on the real form reach the official answer si
     assert.deepEqual(await delivered,
       { answers: [{ id: 'q1', selected: ['beta'] }, { id: 'q2', selected: ['smoke', 'metrics'] }] },
       'the official producer observed the real labels in source option order')
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('NATIVE chain: CUA fixed-choice approvals omit Other, ignore hidden focus and submit exact labels', { timeout: 30_000 }, async () => {
+  const harness = await mountRunnerHarness({ nativeInteraction: true })
+  try {
+    const liveNodes = (): WireNode[] => wireNodes({ frames: () => harness.tern.frames })
+    const itemsOf = (form: WireNode): readonly {
+      id: string
+      other?: unknown
+      choices?: readonly { value: string; label: string }[]
+      required?: boolean
+    }[] => form.p.items as readonly {
+      id: string
+      other?: unknown
+      choices?: readonly { value: string; label: string }[]
+      required?: boolean
+    }[]
+
+    const systemDelivered = harness.questionRequest({
+      agent: { session: { id: SESSION_ID } },
+      wait: { callId: 'call-native-cua-system-input' },
+      questions: [{
+        id: 'cua-system-input',
+        question: 'Allow the agent to directly control your keyboard and mouse?',
+        detail: 'Once allowed, the agent can send keystrokes and move or click the mouse, which may interrupt what you are doing. This permission applies only to this session and expires when you close the session or restart DeepSeek Harness.',
+        options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+        intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny' },
+      }],
+      signal: new AbortController().signal,
+    })
+    const form = await nativeFormOf(harness, 'the native CUA system-input form reached the pane')
+    const items = itemsOf(form)
+    assert.equal(items.length, 1)
+    assert.equal(items[0]?.id, 'q-0')
+    assert.equal(Object.hasOwn(items[0]!, 'other'), false,
+      'fixed CUA system input omits the native other prop')
+    assert.deepEqual(items[0]?.choices?.map(choice => choice.value), ['o-0', 'o-1'])
+    assert.deepEqual(items[0]?.choices?.map(choice => choice.label),
+      ['Allow for this session', 'Deny'])
+    assert.equal(items[0]?.required, false,
+      'fixed approval keeps the source request required flag false')
+    assert.equal(liveNodes().some(node => node.k === 'input' && node.id.endsWith('.q-0.other')), false,
+      'fixed CUA system input emits no live native Other input child')
+
+    harness.tern.event({ ev: 'change', id: form.id, item: 'q-0', value: 'o-1' })
+    await waitFor(() => projectedAnswers(harness)['q-0'] === 'o-1',
+      'the Deny choice is projected from the source draft')
+
+    harness.tern.event({ ev: 'focus', id: `${form.id}.q-0.other` })
+    harness.tern.key('x')
+    harness.tern.key('\x1b[B')
+    await waitFor(() => liveNodes().some(node => node.k === 'text'
+      && node.id.endsWith('.keyboard-cursor')
+      && node.p.text === 'Keyboard cursor: [2] Deny · enter select'),
+    'the external focus claim leaves keyboard navigation active on Deny')
+    assert.equal(projectedAnswers(harness)['q-0'], 'o-1',
+      'typing after a missing focus claim never clears the selected Deny answer')
+    assert.equal(liveNodes().some(node => node.k === 'input' && node.id.endsWith('.q-0.other')), false,
+      'the focus claim never materialises a native Other input child')
+
+    harness.tern.event({ ev: 'action', id: nativeFormOfNode(harness).id, act: 'submit' })
+    const systemSubmit = await buttonOf(harness, '.submit')
+    harness.tern.event({ ev: 'action', id: systemSubmit.id, act: 'review-submit' })
+    assert.deepEqual(await systemDelivered,
+      { answers: [{ id: 'cua-system-input', selected: ['Deny'] }] },
+      'the native system-input Review submit reaches the official sink with the original fixed label')
+    await waitFor(() => !liveNodes().some(node =>
+      node.k === 'questions' || (node.k === 'button' && node.id.endsWith('.submit'))),
+    'the system-input form and Review are gone before the app-access request')
+
+    const appAccessDelivered = harness.questionRequest({
+      agent: { session: { id: SESSION_ID } },
+      wait: { callId: 'call-native-cua-app-access' },
+      questions: [{
+        id: 'cua-app-access',
+        question: 'Allow computer use to launch if needed, read, capture, and control Notes?',
+        detail: 'Once allowed, the agent can view and operate this app. You can manage app permissions anytime in plugin settings.',
+        options: [
+          { label: 'Allow for this session' },
+          { label: 'Deny' },
+          { label: 'Always allow' },
+          { label: 'Always deny' },
+        ],
+        intent: {
+          kind: 'approval',
+          approve: 'Allow for this session',
+          reject: 'Deny',
+          remember: { approve: 'Always allow', reject: 'Always deny' },
+        },
+      }],
+      signal: new AbortController().signal,
+    })
+    const accessForm = await nativeFormOf(harness, 'the native CUA app-access form reached the pane')
+    const accessItems = itemsOf(accessForm)
+    assert.equal(accessItems.length, 1)
+    assert.equal(accessItems[0]?.id, 'q-0')
+    assert.equal(Object.hasOwn(accessItems[0]!, 'other'), false,
+      'fixed CUA app access omits the native other prop')
+    assert.deepEqual(accessItems[0]?.choices?.map(choice => choice.value),
+      ['o-0', 'o-1', 'o-2', 'o-3'])
+    assert.deepEqual(accessItems[0]?.choices?.map(choice => choice.label),
+      ['Allow for this session', 'Deny', 'Always allow', 'Always deny'])
+    assert.equal(liveNodes().some(node => node.k === 'input' && node.id.endsWith('.q-0.other')), false,
+      'fixed CUA app access emits no live native Other input child')
+    harness.tern.event({ ev: 'change', id: accessForm.id, item: 'q-0', value: 'o-1' })
+    await waitFor(() => projectedAnswers(harness)['q-0'] === 'o-1',
+      'the app-access Deny choice is projected')
+    harness.tern.event({ ev: 'action', id: nativeFormOfNode(harness).id, act: 'submit' })
+    const accessSubmit = await buttonOf(harness, '.submit')
+    harness.tern.event({ ev: 'action', id: accessSubmit.id, act: 'review-submit' })
+    assert.deepEqual(await appAccessDelivered,
+      { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] },
+      'the native app-access Review submit reaches the official sink with the original fixed label')
   } finally {
     await harness.dispose()
   }
