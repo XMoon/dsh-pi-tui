@@ -393,7 +393,12 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     const snapshot = this.controller.snapshot()
     const candidates = this.filteredModelCandidates(snapshot)
     const candidate = candidates[this.pickerIndex]
-    if (candidate === undefined || candidate.disabled || this.pickerTargetNs === undefined) return
+    if (candidate === undefined || this.pickerTargetNs === undefined) return
+    if (candidate.disabled) {
+      this.revealSelection = true
+      this.changed()
+      return
+    }
     this.controller.commitModel(this.pickerTargetNs, candidate.value)
     this.closePicker()
   }
@@ -402,7 +407,12 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     const snapshot = this.controller.snapshot()
     const candidates = this.effortPickCandidates(snapshot)
     const candidate = candidates[this.pickerIndex]
-    if (candidate === undefined || candidate.disabled || this.pickerTargetNs === undefined) return
+    if (candidate === undefined || this.pickerTargetNs === undefined) return
+    if (candidate.disabled) {
+      this.revealSelection = true
+      this.changed()
+      return
+    }
     this.controller.commitEffort(this.pickerTargetNs, candidate.value)
     this.closePicker()
   }
@@ -715,18 +725,18 @@ export class AuxiliaryModelsSettingsPage implements EmbeddedSpecialistPage {
     }
     if (selectedRow !== undefined) {
       lines.push({ text: '' })
-      lines.push({ text: `${color.textDim('Model')}  ${color.text(modelChoiceLabel(selectedRow.effectiveModel))}` })
+      lines.push({ text: `${color.textDim('Model')}  ${color.text(sanitizedPhysicalLine(modelChoiceLabel(selectedRow.effectiveModel)))}` })
       if (selectedRow.effectiveModel === 'automatic') {
         const directory = snapshot.catalogState.kind === 'ready' ? snapshot.catalogState.directory : undefined
         if (selectedRow.previewRoute !== undefined) {
           const kind = directory?.auxiliaryAutomatic === 'primary' ? 'primary model' : selectedRow.previewRoute.model
-          lines.push({ text: color.textDim(`Preview: ${kind}`) })
+          lines.push({ text: color.textDim(sanitizedPhysicalLine(`Preview: ${kind}`)) })
         }
       } else if (selectedRow.effectiveModel === 'auxiliary') {
         const shared = snapshot.rows[0]?.effectiveModel
-        lines.push({ text: color.textDim(`Follows default: ${modelChoiceLabel(shared)}`) })
+        lines.push({ text: color.textDim(sanitizedPhysicalLine(`Follows default: ${modelChoiceLabel(shared)}`)) })
       }
-      lines.push({ text: `${color.textDim('Reasoning')}  ${color.text(selectedRow.reasoningEffort ?? selectedRow.defaultEffortLabel)}` })
+      lines.push({ text: `${color.textDim('Reasoning')}  ${color.text(sanitizedPhysicalLine(selectedRow.reasoningEffort ?? selectedRow.defaultEffortLabel))}` })
       if (selectedRow.noticeText !== undefined) lines.push(...this.note(selectedRow.noticeText, copyWidth, color.textDim))
       if (selectedRow.status !== undefined && selectedRow.status.kind !== 'verified' && selectedRow.status.kind !== 'saving') {
         const ink = selectedRow.status.kind === 'not-saved' ? color.error : color.warning

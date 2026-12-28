@@ -620,20 +620,81 @@ test('the empty-sentinel default route never renders a malformed preview', async
   }
 })
 
-test('picker candidate labels are sanitized before styling', async () => {
-  const fixture = setupAuxiliaryModels({
+test('picker candidate labels and browse facts are sanitized before styling', async () => {
+  const evilModelId = 'm1\r\n\x1b[31mINJECTED'
+  const evilEffortName = '\x1b[31mEFFORT\x1b[0m\r\ninjected'
+  const evilModelName = '\x1b[31mEVIL\x1b[0m\r\ninjected'
+  const evilRoute = { provider: 'p', model: evilModelId }
+  const options: AuxiliaryFixtureOptions = {
     groups: [{
       id: 'p',
       name: 'Provider P',
       models: [{
-        id: 'm1',
-        name: '\x1b[31mEVIL\x1b[0m\r\ninjected',
-        reasoning: { efforts: [{ id: 'low', name: '\x1b[31mEFFORT\x1b[0m\r\ninjected' }], defaultEffort: 'low' },
+        id: evilModelId,
+        name: evilModelName,
+        reasoning: { efforts: [{ id: 'low', name: evilEffortName }], defaultEffort: 'low' },
       }],
     }],
-  })
+    defaultPreference: { model: evilRoute, reasoningEffort: evilEffortName },
+    auxiliaryAutomatic: evilRoute,
+  }
+  const assertSanitizedRender = (lines: readonly string[], expected: string): void => {
+    assert.ok(
+      lines.map(stripTerminalSequences).some(line => line.includes(expected)),
+      `expected ${JSON.stringify(expected)} in rendered lines:\n${lines.map(stripTerminalSequences).join('\n')}`,
+    )
+    for (const line of lines) {
+      assert.equal(line.includes('\r'), false, 'a rendered row must not contain a raw carriage return')
+      assert.equal(line.includes('\n'), false, 'a rendered row must not contain a raw line feed')
+      assert.equal(line.includes('\x1b[31m'), false, 'a rendered row must not contain the injected SGR sequence')
+    }
+  }
+
+  // Raw page output: browse selected-row facts (exact route, malicious effort
+  // name and preview) plus both picker builders keep one sanitized row each.
+  const rawFixture = setupAuxiliaryModels(options)
+  try {
+    const page = directPage(rawFixture)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    page.setMaxRows(30)
+    let raw = page.render(120)
+    assertSanitizedRender(raw, 'Model  p/m1 INJECTED')
+    assertSanitizedRender(raw, 'Reasoning  EFFORT injected')
+    page.handleInput('\x1b[B')
+    raw = page.render(120)
+    assertSanitizedRender(raw, 'Follows default: p/m1 INJECTED')
+    assertSanitizedRender(raw, 'Reasoning  Default (EFFORT injected)')
+    page.handleInput('\x1b[A')
+    page.render(120)
+    page.handleInput('\r')
+    raw = page.render(120)
+    assertSanitizedRender(raw, 'EVIL injected')
+    page.handleInput('\x1b')
+    page.render(120)
+    page.handleInput('e')
+    raw = page.render(120)
+    assertSanitizedRender(raw, 'EFFORT injected')
+    page.handleInput('\x1b')
+    page.render(120)
+    page.handleInput('\r')
+    page.render(120)
+    page.handleInput('\r')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    raw = page.render(120)
+    assertSanitizedRender(raw, 'Preview: m1 INJECTED')
+    page.dispose()
+  } finally {
+    rawFixture.close()
+  }
+
+  // The mounted settings page presents the same sanitized text to the terminal.
+  const fixture = setupAuxiliaryModels(options)
   try {
     await openAuxiliaryPage(fixture)
+    await waitForView(fixture, /Model  p\/m1 INJECTED/u)
+    const browseDefault = await fixture.view()
+    assert.match(browseDefault, /Model  p\/m1 INJECTED/u)
+    assert.match(browseDefault, /Reasoning  EFFORT injected/u)
     fixture.vt.sendInput('\r')
     await fixture.vt.waitForRender()
     assert.match(await fixture.view(), /EVIL injected/u)
@@ -642,6 +703,22 @@ test('picker candidate labels are sanitized before styling', async () => {
     fixture.vt.sendInput('e')
     await fixture.vt.waitForRender()
     assert.match(await fixture.view(), /EFFORT injected/u)
+    fixture.vt.sendInput('\x1b')
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\x1b[B')
+    await fixture.vt.waitForRender()
+    const task = await fixture.view()
+    assert.match(task, /Follows default: p\/m1 INJECTED/u)
+    assert.match(task, /Reasoning  Default \(EFFORT injected\)/u)
+    fixture.vt.sendInput('\x1b[A')
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    fixture.vt.sendInput('\r')
+    await waitForView(fixture, /Preview: m1 INJECTED/u)
+    assert.match(await fixture.view(), /Preview: m1 INJECTED/u)
+    assert.equal(fixture.vt.writes.join('').includes('\x1b[31m'), false,
+      'the mounted terminal stream must never carry the injected SGR sequence')
   } finally {
     fixture.close()
   }
@@ -660,6 +737,7 @@ test('a saved exact route missing from the catalog is shown unavailable and cann
     fixture.vt.sendInput('\r')
     await fixture.vt.waitForRender()
     assert.equal(fixture.writes.length, 0, 'a disabled unavailable choice cannot confirm')
+    assert.match(await fixture.view(), /Model · Default auxiliary model/u, 'a disabled choice keeps the picker open')
   } finally {
     fixture.close()
   }
@@ -684,7 +762,9 @@ test('blocksParentNavigation and requestParentLeave refuse pickers and allow cle
   const fixture = setupAuxiliaryModels()
   try {
     const page = directPage(fixture)
-    await new Promise(resolve => setTimeout(resolve, 5))
+    for (let turn = 0; turn < 10 && page.blocksParentNavigation(); turn += 1) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
     assert.equal(page.blocksParentNavigation(), false)
     assert.equal(page.requestParentLeave({} as never, () => {}), 'allow')
     page.setMaxRows(20)
@@ -693,6 +773,33 @@ test('blocksParentNavigation and requestParentLeave refuse pickers and allow cle
     assert.equal(page.blocksParentNavigation(), true)
     assert.equal(page.requestParentLeave({} as never, () => {}), 'refuse')
     page.dispose()
+  } finally {
+    fixture.close()
+  }
+})
+
+test('Tab in the model picker keeps the page mounted while Tab in clean browse yields parent focus', async () => {
+  const fixture = setupAuxiliaryModels()
+  try {
+    await openAuxiliaryPage(fixture)
+    await waitForView(fixture, /Model \[Enter\]/u)
+    fixture.vt.sendInput('\r')
+    await fixture.vt.waitForRender()
+    await waitForView(fixture, /Model · Default auxiliary model/u)
+    fixture.vt.sendInput('\t')
+    await fixture.vt.waitForRender()
+    const picker = await fixture.view()
+    assert.match(picker, /Model · Default auxiliary model/u, 'Tab inside the picker must not leave the page')
+    assert.match(picker, /> Model One · Provider P/u, 'Tab moves the picker candidate cursor locally')
+    assert.doesNotMatch(picker, /\[Categories \(10\)\]/u)
+    fixture.vt.sendInput('\x1b')
+    await fixture.vt.waitForRender()
+    await waitForView(fixture, /Model \[Enter\]/u)
+    fixture.vt.sendInput('\t')
+    await fixture.vt.waitForRender()
+    const parent = await fixture.view()
+    assert.match(parent, /\[Categories \(10\)\]/u, 'clean browse Tab yields focus back to the Categories rail')
+    assert.doesNotMatch(parent, /Model \[Enter\]/u, 'the mounted detail tenant closed when the parent navigation was allowed')
   } finally {
     fixture.close()
   }
