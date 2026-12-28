@@ -82,7 +82,7 @@ dsh --profile pi-tui
 
 [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 是可选的独立配套 CLI，面向日常管理、Shell 脚本及 AI Agent。
 支持 PiTUI 启动、安装升级、Daemon 管理、Session 查询/fork/deliverables、消息投递、实时观察、显式实时 Question / Approval 交互、Host Schedule / MCP 管理与 Agent 自动化。
-Native 业务命令接入同一用户已运行的本地 Daemon Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
+Native 业务命令可接入同一用户已运行的本地 Daemon Host 或已认证的 Remote Host，与 TUI 共享 Session，不安装第二套 Agent Runtime。
 
 支持 Linux、macOS 和 Windows x64；配套 `dsh-pi-ctl` 0.2.0 同时兼容 Native API 1/2，支持 Remote Host 接入，并可使用 PiTUI 0.8.0 新增的 Workspace Environment、Queue resume 与搜索参数等 SDK 能力（这些 0.8.0 能力需要 PiTUI 0.8.0）。实际 DSH Runtime 与 Host 兼容性由已安装 SDK 判定，缺失能力会返回 `CTL_SDK_CAPABILITY`。详细兼容性和使用方式见配套项目。
 

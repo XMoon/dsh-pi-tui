@@ -64,7 +64,7 @@ CTL 不会自动升级 DSH，也不会自动启停或重启 Host。0.2.0 同时�
 - **Default Team mode**：`Settings → Agent → Default Team mode` 新增 `On` / `Off` 开关（Host 未提供 `agent-team` 设置时隐藏），保存结果以 Host 权威回读确认。在根会话 `/model` 中成功提交 Team mode 变更后，会自动把 `agent-team.defaultEnabled` 同步为同一值（与官方 Web 一致）；默认保存失败不会回滚已提交的 Session 变更，而是给出一次非阻塞提示。
 - **Auxiliary models 设置页**：`Settings → Agent → Auxiliary models` 新增设置页（Host 未提供 `auxiliary-model` 命名空间时隐藏），支持配置共享默认辅助模型，以及各活动辅助任务槽位的模型覆盖与 reasoning effort；模型目录会反映官方辅助槽位信息并随官方变更事件刷新。
 
-#### Native Client 与扩展 API
+#### Native Client
 
 - **Remote Native Client SDK**：`@xmoon76/dsh-pi-tui/native-client` 新增 `attachRemoteNativeClient`、`loginNativeRemote`、`logoutNativeRemote` 及类型化 Remote 身份/状态，支持通过规范 HTTP(S) base URL 与显式交互式登录（隐藏输入）接入已认证的 Remote Host。登录凭据仅经显式 login 持久化到缓存，attach 只读缓存且不回退 Local，logout 仅清理本机缓存；Remote Host 必须提供严格的 schema-2 身份，旧 schema-1 Host 返回 `REMOTE_NATIVE_UNSUPPORTED`。Local Native Client 行为不变。
 - **Native API 2 增量能力**：Local 与 Remote Native Client 同步新增 `NativeSession.resumeQueue()`（停止队列的唤醒准入，队列可变性由 Host 判定）；Workspace 环境能力包括读取 `environmentId` / `additionalPaths`、`updateWorkspaceEnvironment` 替换完整资源列表，以及 `checkWorkspaceEnvironmentResources` 被动检查 Host 侧资源可用性（遵循 Host 平台路径规则）。`searchSessions` 新增 `archived`（默认 `'include'` 以保持 API 2 向后兼容）/ `expanded` / `seen` / `continuation` 选项，并透传官方 `progressState`（`'indexing' | 'settled' | 'failed'`）。
