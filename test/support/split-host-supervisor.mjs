@@ -110,6 +110,13 @@ let processFallbackScratchBaseline = []
 /** Process-scene native Clients this Supervisor owns; the Worker never holds one. */
 const processClients = []
 /**
+ * Narrow Supervisor-owned Remote qualification terminals (fixed Native login
+ * and installed Remote TUI modes). They carry no Local Client record ledger;
+ * each row is joined and reclaimed before the Host stops and the root leaves.
+ */
+const remoteQualifications = []
+let remoteQualificationSequence = 0
+/**
  * Public daemon launches this Supervisor owns. A public launch is the REAL
  * installed `dsh --profile …` CLI under a native PTY; the product itself spawns
  * the foreground Client and the detached public Host, so these rows are an
@@ -690,6 +697,7 @@ function initReceipt(tmpBase, worker, extra = {}) {
     host: undefined,
     hosts: [],
     clients: [],
+    remoteQualifications: [],
     qualificationClients: [],
     fallbackHosts: [],
     notes: [],
@@ -3281,6 +3289,20 @@ async function cleanup(reason, options = {}) {
           } catch (error) {
             clean = false
             appendNote('process-client-reclaim-failed', { clientId: handle.clientId, reason: boundedError(error) })
+          }
+        }
+      }
+      if (remoteQualifications.length > 0) {
+        for (const handle of [...remoteQualifications].reverse()) {
+          try {
+            await settleRemoteQualificationSettlements(handle, `cleanup:${reason}`)
+            await reclaimRemoteQualification(handle, `cleanup:${reason}`)
+          } catch (error) {
+            clean = false
+            appendNote('remote-qualification-reclaim-failed', {
+              qualificationId: handle.qualificationId,
+              reason: boundedError(error),
+            })
           }
         }
       }
@@ -6107,6 +6129,8 @@ async function handleStartHost(message) {
   let buildId
   let expectedVersion
   let expectedScopeId
+  let inspectWait = false
+  let inspectEndpoint
   let workRoot
   let env
   let scenario
@@ -6201,6 +6225,10 @@ async function handleStartHost(message) {
       && (processExtensionFixtures === undefined || processExtensionFixtures.mode !== 'loader')) {
       throw new Error('START_HOST: extensionFixtures requires the loaded Client-extension fixture set')
     }
+    if (message.inspectWait !== undefined && message.inspectWait !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST inspectWait may only be true when set')
+    }
+    inspectWait = message.inspectWait === true
     if (scenario === 'mcp-server-lifecycle') requirePreparedMcpFixtures('lifecycle', 'START_HOST')
     if (message.shellCompletionLocality !== undefined && message.shellCompletionLocality !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST shellCompletionLocality may only be true when set')
@@ -6671,6 +6699,9 @@ async function handleStartHost(message) {
       delete env.C1_SCENARIO
     }
   } else {
+    if (message.inspectWait !== undefined) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST inspectWait is only available in a process Scene')
+    }
     source = message.source ?? 'profile'
     if (source !== 'profile' && source !== 'side-old') {
       throw new Error(`START_HOST: upgrade scenes only start profile or side-old Hosts, got ${String(source)}`)
@@ -6726,7 +6757,7 @@ async function handleStartHost(message) {
   // Same lifecycle gate as the qualification Client: a queued/in-flight
   // START_HOST must never create a detached Host after cleanup took over.
   assertLifecycleOpen('START_HOST')
-  const child = spawn(process.execPath, [entryRealpath], {
+  const child = spawn(process.execPath, [...(inspectWait ? ['--inspect=127.0.0.1:0'] : []), entryRealpath], {
     cwd: scene.installation.base.cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -6746,7 +6777,19 @@ async function handleStartHost(message) {
     }
   })
   child.stderr.setEncoding('utf8')
-  child.stderr.on('data', chunk => { stderr += chunk })
+  child.stderr.on('data', chunk => {
+    stderr += chunk
+    if (inspectWait && inspectEndpoint === undefined) {
+      const match = /Debugger listening on ws:\/\/127\.0\.0\.1:(\d+)\/([0-9a-fA-F-]+)/u.exec(stderr)
+      if (match !== null) {
+        inspectEndpoint = {
+          host: '127.0.0.1',
+          port: Number(match[1]),
+          path: `/${match[2]}`,
+        }
+      }
+    }
+  })
   const generation = hosts.length + 1
   const hostId = `host-${String(generation)}-${String(child.pid)}-${String(Date.now())}`
   const handle = {
@@ -6825,6 +6868,16 @@ async function handleStartHost(message) {
   })
   syncHostReceipt({ phase: 'HOST_SPAWNED' })
   progress(message.requestId, 'HOST_SPAWNED', { hostId, generation, pid: child.pid ?? null, workRoot })
+  if (inspectWait) {
+    const inspectDeadline = Date.now() + 15_000
+    while (inspectEndpoint === undefined && Date.now() < inspectDeadline && !handle.exited) {
+      await sleep(25)
+    }
+    if (inspectEndpoint === undefined) {
+      await terminateHost(handle, 'START_HOST inspect endpoint missing').catch(() => undefined)
+      throw new Error('START_HOST: the owned Host did not announce its loopback inspector endpoint')
+    }
+  }
   if (scene.kind === 'process') {
     // The durable checkpoint (host PID/birth/group and, once known, the seat)
     // is written BEFORE this bounded hold; only an external Worker death
@@ -6943,6 +6996,7 @@ async function handleStartHost(message) {
     scopeId: expectedScopeId,
     pgid: hostPgid(handle),
     entryRealpath: handle.entryRealpath,
+    ...(inspectWait ? { inspectEndpoint } : {}),
   }
 }
 
@@ -7115,8 +7169,12 @@ function requireWebSceneHost(message, label) {
  * function's caller; the Web consumer receives only the index URL it must
  * navigate to, and no Worker payload ever carries it.
  */
-function webHostAccess(handle = activeHost) {
-  requireProcessScene('WEB_HOST_ACCESS')
+function webHostAccess(handle = activeHost, options = {}) {
+  if (options.allowUpgrade === true) {
+    if (scene?.kind !== 'process' && scene?.kind !== 'upgrade') throw new Error('WEB_HOST_ACCESS: no Scene')
+  } else {
+    requireProcessScene('WEB_HOST_ACCESS')
+  }
   if (handle === undefined || handle.exited) throw new Error('WEB_HOST_ACCESS: no live Host')
   const scopeId = handle.ready?.localHost?.scopeId ?? processScope?.scopeId
   if (typeof scopeId !== 'string' || scopeId === '') throw new Error('WEB_HOST_ACCESS: the Host scope is not recorded')
@@ -7477,15 +7535,19 @@ async function projectWebCliStdout(verb, stdout, stderr, access, exit, truncated
 }
 
 async function handleWebCli(message) {
-  requireProcessScene('WEB_CLI')
+  if (scene?.kind !== 'process' && scene?.kind !== 'upgrade') throw new Error('WEB_CLI: no Scene')
   assertLifecycleOpen('WEB_CLI')
   const verb = message.verb
-  if (verb !== 'status' && verb !== 'enable' && verb !== 'disable' && verb !== 'url' && verb !== 'open') {
+  if (scene.kind === 'upgrade') {
+    if (verb !== 'enable' && verb !== 'url') {
+      throw new Error('WEB_CLI: upgrade scenes expose only the bounded Web enable/url operation')
+    }
+  } else if (verb !== 'status' && verb !== 'enable' && verb !== 'disable' && verb !== 'url' && verb !== 'open') {
     throw codedInputError('INPUT_WEB_CLI_VERB', `WEB_CLI: unknown verb ${JSON.stringify(verb)}`)
   }
   const handle = activeHost
   const live = handle !== undefined && !handle.exited
-  const access = live ? webHostAccess(handle) : undefined
+  const access = live ? webHostAccess(handle, { allowUpgrade: scene.kind === 'upgrade' }) : undefined
   const openerToken = access === undefined ? undefined : new URL(access.launchUrl).searchParams.get('token') ?? undefined
   const opener = webCliOpenerStub(access?.origin ?? '', openerToken)
   const env = {
@@ -10254,6 +10316,626 @@ async function handleWorkspaceCreate(message) {
     }
     throw error
   }
+}
+
+// ── narrow Remote qualification terminals (fixed installed modes) ──────────
+//
+// The Supervisor owns every real PTY of a Remote qualification. Two fixed
+// modes exist: an installed public Native explicit login (`native-login`) and
+// the installed Remote TUI entry (`remote-tui`). The Host launch token stays
+// in this process's memory and is submitted only through the real hidden TTY
+// prompt; it never enters IPC payloads, receipts, argv, environment or output.
+
+const REMOTE_QUALIFICATION_MODES = new Set(['native-login', 'remote-tui'])
+// `terminal.text()` strips trailing cell padding, so match the exact prompt
+// without its one trailing space.
+const REMOTE_LOGIN_PROMPT = 'Paste the Host login link or token (input hidden):'
+const NATIVE_REMOTE_LOGIN_EVAL = [
+  "import { writeFileSync } from 'node:fs'",
+  "import { pathToFileURL } from 'node:url'",
+  "const resultPath = process.env.REMOTE_QUALIFICATION_RESULT",
+  "try {",
+  "  const module = await import(pathToFileURL(process.env.REMOTE_QUALIFICATION_ENTRY).href)",
+  "  const result = await module.loginNativeRemote({",
+  "    dshAnchor: process.env.SPLIT_PROCESS_DSH_ANCHOR,",
+  "    profile: process.env.SPLIT_PROCESS_PROFILE,",
+  "    baseUrl: process.env.REMOTE_QUALIFICATION_BASE_URL,",
+  "    ...(process.env.REMOTE_QUALIFICATION_RELOGIN === '1' ? { relogin: true } : {}),",
+  "  })",
+  "  writeFileSync(resultPath, JSON.stringify({ ok: true, kind: result.kind, identity: result.identity }), { mode: 0o600 })",
+  "} catch (error) {",
+  "  writeFileSync(resultPath, JSON.stringify({",
+  "    ok: false,",
+  "    code: typeof error?.code === 'string' ? error.code : null,",
+  "    name: typeof error?.name === 'string' ? error.name : 'Error',",
+  "    message: String(error?.message ?? error),",
+  "  }), { mode: 0o600 })",
+  "  process.exitCode = 1",
+  "}",
+].join('\n')
+
+function publicRemoteQualificationFacts(handle) {
+  return {
+    qualificationId: handle.qualificationId,
+    mode: handle.mode,
+    label: handle.label,
+    buildId: handle.buildId,
+    expectedVersion: handle.expectedVersion,
+    sessionId: handle.sessionId,
+    shellPid: handle.shellPid ?? null,
+    shellBirth: handle.shellIdentity?.birth ?? null,
+    promptObserved: handle.promptObserved === true,
+    reservedAt: handle.reservedAt,
+    openedAt: handle.openedAt,
+    readyAt: handle.readyAt,
+    exited: handle.exited === true,
+    exitCode: handle.exitResult?.code ?? null,
+    exitSignal: handle.exitResult?.signal ?? null,
+    verifiedTerminal: handle.verifiedTerminal ?? null,
+    closed: handle.closed === true,
+    closedAt: handle.closedAt,
+  }
+}
+
+function syncRemoteQualificationsReceipt(update = {}) {
+  writeReceipt({
+    ...update,
+    remoteQualifications: remoteQualifications.map(publicRemoteQualificationFacts),
+  })
+}
+
+function requireRemoteQualificationScene(label) {
+  if (scene?.kind !== 'process' && scene?.kind !== 'upgrade') {
+    throw new Error(`${label}: no process or upgrade Scene`)
+  }
+  return scene
+}
+
+function validateRemoteQualificationBaseUrl(raw) {
+  if (typeof raw !== 'string' || raw === '') {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must be a non-empty canonical URL')
+  }
+  if (/[\u0000-\u0020\u007f]/u.test(raw) || raw.includes('?') || raw.includes('#')) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must not carry whitespace, query or fragment')
+  }
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl is malformed')
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:')
+    || url.username !== '' || url.password !== ''
+    || url.search !== '' || url.hash !== '') {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must be a canonical http(s) URL')
+  }
+  if (!url.pathname.endsWith('/')) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must end in /')
+  }
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must target the isolated loopback proxy')
+  }
+  if (url.href !== raw) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION baseUrl must be canonical')
+  }
+  return url.href
+}
+
+function validateRemoteQualificationCa(raw) {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || raw === '' || !isAbsolute(raw)) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION caCertPath must be an absolute path when set')
+  }
+  const real = realpathSync(raw)
+  const root = realpathSync(scene.workDir)
+  const rel = relative(root, real)
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION caCertPath must live inside this Scene root')
+  }
+  if (!statSync(real).isFile()) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION caCertPath must name a regular file')
+  }
+  return real
+}
+
+function resolveRemoteQualificationInstallation(label) {
+  if (scene?.kind === 'process') {
+    const facts = assertProcessInstalledFacts(label)
+    const root = facts.packageRoot
+    const nativeEntry = realpathSync(join(root, 'dist', 'native-client.mjs'))
+    const clientEntry = realpathSync(join(root, 'dist', 'local-client.mjs'))
+    if (!statSync(nativeEntry).isFile() || !statSync(clientEntry).isFile()) {
+      throw new Error(`${label}: the installed package lacks a regular Remote entry`)
+    }
+    return {
+      packageRoot: root,
+      version: facts.version,
+      buildId: facts.buildId,
+      nativeEntry,
+      clientEntry,
+      anchor: scene.installation.anchor,
+    }
+  }
+  if (scene?.kind === 'upgrade') {
+    if (scene.profileInstall === undefined) throw new Error(`${label}: the active profile install facts are missing`)
+    const root = realpathSync(scene.installation.profilePackage)
+    const facts = installedPackageFacts(root, scene.profileInstall.version, scene.pair.targetDshVersion, label)
+    if (facts.payloadHash !== scene.profileInstall.payloadHash) {
+      throw codedInputError('INPUT_CANDIDATE_CHANGED', `${label}: the active profile payload changed after its installation`)
+    }
+    const nativeEntry = realpathSync(join(root, 'dist', 'native-client.mjs'))
+    const clientEntry = realpathSync(join(root, 'dist', 'local-client.mjs'))
+    if (!statSync(nativeEntry).isFile() || !statSync(clientEntry).isFile()) {
+      throw new Error(`${label}: the active profile lacks a regular Remote entry`)
+    }
+    return {
+      packageRoot: root,
+      version: facts.version,
+      buildId: facts.buildId,
+      nativeEntry,
+      clientEntry,
+      anchor: scene.installation.anchor,
+    }
+  }
+  throw new Error(`${label}: no Scene`)
+}
+
+function remoteQualificationHostAccess(label) {
+  const handle = activeHost
+  if (handle === undefined || handle.exited) throw new Error(`${label}: no live Host`)
+  const scopeId = handle.ready?.localHost?.scopeId
+  const origin = handle.ready?.localHost?.origin
+  if (typeof scopeId !== 'string' || scopeId === '' || typeof origin !== 'string' || origin === '') {
+    throw new Error(`${label}: the Host is not ready`)
+  }
+  const files = readScopeFiles(scene.installation.dshHome, scopeId)
+  const launch = files.launch
+  if (typeof launch?.connectUrl !== 'string') throw new Error(`${label}: the Host launch material is missing`)
+  let connect
+  try {
+    connect = new URL(launch.connectUrl)
+  } catch {
+    throw new Error(`${label}: the Host launch material is unreadable`)
+  }
+  if (connect.origin !== origin) throw new Error(`${label}: the launch material does not match the authenticated Host`)
+  const token = connect.searchParams.get('token')
+  if (typeof token !== 'string' || token === '' || /[\s\u0000-\u001f\u007f]/u.test(token)) {
+    throw new Error(`${label}: the Host launch material carries no usable token`)
+  }
+  return { token, scopeId, instanceId: handle.ready?.localHost?.instanceId ?? null }
+}
+
+function remoteQualificationEnv(mode, baseUrl, installation, caCertPath, resultFile, relogin) {
+  const base = scene.installation.base.env
+  const env = {}
+  for (const [key, value] of Object.entries(base)) {
+    if (key === 'NODE_EXTRA_CA_CERTS' || key === 'SPLIT_PROCESS_EXTRA_PATCH'
+      || key === 'SPLIT_PROCESS_PROMPT_EVIDENCE' || key === 'DSH_PI_TUI_ENTRY_RECORDS'
+      || key === 'SPLIT_PROCESS_CLIENT_RECORD_FILE' || key.startsWith('SPLIT_PROCESS_REMOTE_LAUNCH_V1')) continue
+    env[key] = value
+  }
+  env.HOME = scene.installation.home ?? base.HOME
+  env.DSH_HOME = scene.installation.dshHome
+  env.TERM = base.TERM ?? 'xterm-256color'
+  env.SPLIT_PROCESS_DSH_ANCHOR = installation.anchor
+  env.SPLIT_PROCESS_PROFILE = 'pi-tui'
+  if (mode === 'remote-tui') {
+    env.SPLIT_PROCESS_CLIENT_MODE = 'surface'
+    env.SPLIT_PROCESS_REMOTE_LAUNCH_V1 = JSON.stringify({ version: 1, baseUrl })
+  } else {
+    env.REMOTE_QUALIFICATION_BASE_URL = baseUrl
+    env.REMOTE_QUALIFICATION_ENTRY = installation.nativeEntry
+    env.REMOTE_QUALIFICATION_RESULT = resultFile
+    if (relogin === true) env.REMOTE_QUALIFICATION_RELOGIN = '1'
+  }
+  if (caCertPath !== undefined) env.NODE_EXTRA_CA_CERTS = caCertPath
+  return env
+}
+
+async function remoteQualificationFrame(handle) {
+  return await handle.terminal.text({ full: false }).catch(() => '')
+}
+
+async function remoteQualificationState(handle) {
+  return await handle.terminal.state().catch(() => undefined)
+}
+
+function sanitizedRemoteQualificationIdentity(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('REMOTE_QUALIFICATION native-login result carried no identity')
+  }
+  const identity = value
+  const fields = ['kind', 'scopeId', 'instanceId', 'protocol', 'dshVersion', 'bundleVersion', 'buildId', 'hostPlatform']
+  const picked = {}
+  for (const field of fields) {
+    if (typeof identity[field] !== 'string' || identity[field] === '') {
+      throw new Error(`REMOTE_QUALIFICATION native-login identity field ${field} is missing or invalid`)
+    }
+    picked[field] = identity[field]
+  }
+  if (picked.kind !== 'remote') throw new Error('REMOTE_QUALIFICATION native-login identity kind is not remote')
+  if (!/^[0-9a-f]{64}$/u.test(picked.scopeId)) throw new Error('REMOTE_QUALIFICATION native-login identity scopeId is malformed')
+  return {
+    kind: 'remote',
+    scopeId: picked.scopeId,
+    instanceId: picked.instanceId,
+    protocol: picked.protocol,
+    dshVersion: picked.dshVersion,
+    bundleVersion: picked.bundleVersion,
+    buildId: picked.buildId,
+    hostPlatform: picked.hostPlatform,
+  }
+}
+
+async function closeRemoteQualificationNative(handle, reason) {
+  try {
+    await handle.terminal.close()
+  } catch (error) {
+    const stillOpen = new Set(await openTuiSessions()).has(handle.sessionId)
+    if (stillOpen) throw error
+  }
+  const stillOpen = new Set(await openTuiSessions()).has(handle.sessionId)
+  if (stillOpen) throw new Error(`${reason}: ${handle.label} left its native TUI session open`)
+  if (handle.shellIdentity !== undefined) {
+    await waitForProcessIdentityTerminal(handle.shellIdentity.identity, `${reason}: ${handle.label} shell`)
+  }
+}
+
+async function completeRemoteQualificationNativeLogin(handle, reason) {
+  const resultFile = handle.resultFile
+  let result
+  try {
+    if (!existsSync(resultFile)) throw new Error(`${reason}: the installed Native login produced no result`)
+    const raw = readFileSync(resultFile, 'utf8')
+    result = JSON.parse(raw)
+    if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error(`${reason}: the installed Native login result is malformed`)
+    }
+  } finally {
+    rmSync(resultFile, { force: true })
+  }
+  if (result.ok !== true) {
+    const code = typeof result.code === 'string' && result.code !== '' ? result.code : 'REMOTE_LOGIN_FAILED'
+    const message = redactText(String(result.message ?? result.name ?? 'installed Native login failed')).replace(/[\r\n]+/gu, ' ').slice(0, 400)
+    throw new Error(`${reason}: native-login failed code=${code}: ${message}`)
+  }
+  if (handle.exitResult?.code !== 0 || handle.exitResult?.signal !== null) {
+    throw new Error(`${reason}: native-login exited abnormally: ${JSON.stringify(handle.exitResult ?? null)}`)
+  }
+  if (result.kind !== 'persisted' && result.kind !== 'already-authenticated') {
+    throw new Error(`${reason}: native-login returned an unknown outcome`)
+  }
+  const identity = sanitizedRemoteQualificationIdentity(result.identity)
+  await closeRemoteQualificationNative(handle, reason)
+  handle.verifiedTerminal = { kind: 'native', code: 0, signal: null }
+  handle.closed = true
+  handle.closedAt = now()
+  handle.closedBy = reason
+  handle.loginResult = { kind: result.kind, identity }
+  syncRemoteQualificationsReceipt({ phase: 'REMOTE_QUALIFICATION_CLOSED' })
+  return handle.loginResult
+}
+
+async function startRemoteQualification(message) {
+  const label = 'REMOTE_QUALIFICATION'
+  requireRemoteQualificationScene(label)
+  assertLifecycleOpen(label)
+  const mode = message.mode
+  if (!REMOTE_QUALIFICATION_MODES.has(mode)) {
+    throw new Error(`INPUT_UNQUALIFIED: REMOTE_QUALIFICATION unknown mode ${JSON.stringify(mode)}`)
+  }
+  if (message.relogin !== undefined && message.relogin !== true) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION relogin may only be true when set')
+  }
+  if (message.relogin === true && mode !== 'native-login') {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION relogin only applies to native-login')
+  }
+  const qualifierLabel = message.label === undefined ? mode : message.label
+  if (typeof qualifierLabel !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u.test(qualifierLabel)) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION label must be a path-safe lowercase component')
+  }
+  const cols = message.cols === undefined ? 100 : message.cols
+  const rows = message.rows === undefined ? 30 : message.rows
+  if (!Number.isInteger(cols) || cols < 40 || cols > 400 || !Number.isInteger(rows) || rows < 10 || rows > 200) {
+    throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION dimensions are out of range')
+  }
+  const baseUrl = validateRemoteQualificationBaseUrl(message.baseUrl)
+  const caCertPath = validateRemoteQualificationCa(message.caCertPath)
+  const access = remoteQualificationHostAccess(`${label} ${mode}`)
+  const installation = resolveRemoteQualificationInstallation(`${label} ${mode}`)
+  const sequence = ++remoteQualificationSequence
+  const qualificationId = `remote-qualification-${String(sequence)}-${randomUUID().slice(0, 8)}`
+  const directory = join(scene.workDir, 'remote-qualifications', `${qualifierLabel}-${String(sequence)}`)
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const resultFile = mode === 'native-login' ? join(directory, 'result.json') : undefined
+  const splitTerminal = createSplitTerminal({
+    prefix: 'remote-qualification',
+    traceDirectory: join(scene.workDir, 'trace'),
+    artifactsDirectory: join(scene.workDir, 'artifacts'),
+    credential: true,
+  })
+  const handle = {
+    qualificationId,
+    mode,
+    label: qualifierLabel,
+    directory,
+    resultFile,
+    buildId: installation.buildId,
+    expectedVersion: installation.version,
+    entryPath: mode === 'native-login' ? installation.nativeEntry : installation.clientEntry,
+    terminal: splitTerminal.terminal,
+    sessionId: splitTerminal.sessionId,
+    reservedAt: now(),
+    openedAt: undefined,
+    readyAt: undefined,
+    shellPid: null,
+    shellIdentity: undefined,
+    promptObserved: false,
+    exited: false,
+    exitResult: undefined,
+    verifiedTerminal: undefined,
+    closed: false,
+    closedAt: undefined,
+    closedBy: undefined,
+    loginResult: undefined,
+    failure: undefined,
+    closeFailure: undefined,
+    reclaimPromise: undefined,
+    closeSettlement: undefined,
+    startSettlement: Promise.withResolvers(),
+  }
+  remoteQualifications.push(handle)
+  syncRemoteQualificationsReceipt({ phase: 'REMOTE_QUALIFICATION_RESERVED' })
+  try {
+    await withProcessNativeOperation(`remote-qualification-${mode}`, qualificationId, async () => {
+      const env = remoteQualificationEnv(mode, baseUrl, installation, caCertPath, resultFile, message.relogin === true)
+      const scriptArgs = mode === 'native-login'
+        ? ['--input-type=module', '--eval', NATIVE_REMOTE_LOGIN_EVAL]
+        : [installation.clientEntry]
+      assertLifecycleOpen(`${label} ${mode} before spawn`)
+      const opened = await handle.terminal.run(process.execPath, scriptArgs, {
+        cwd: scene.installation.profileDir,
+        cols,
+        rows,
+        waitReady: false,
+        env,
+      })
+      if (opened.session !== handle.sessionId) {
+        throw new Error(`CLIENT_IDENTITY_UNVERIFIED: ${qualifierLabel}: the native session identity changed at run()`)
+      }
+      handle.openedAt = now()
+      handle.shellPid = Number.isInteger(opened.shell_pid) ? opened.shell_pid : null
+      handle.shellIdentity = captureShellIdentity(handle.shellPid, `${qualifierLabel} shell`)
+      syncRemoteQualificationsReceipt({ phase: 'REMOTE_QUALIFICATION_OPENED' })
+      if (lifecycleClosed || disconnected) {
+        throw new Error(`${label}: the Supervisor lifecycle closed while the native run was in flight`)
+      }
+      const timeoutMs = mode === 'native-login' ? 180_000 : 240_000
+      const started = Date.now()
+      let submitted = false
+      let ready = false
+      for (;;) {
+        if (lifecycleClosed || disconnected) {
+          throw new Error(`${label}: the Supervisor lifecycle closed while the qualification terminal was active`)
+        }
+        const state = await remoteQualificationState(handle)
+        if (state !== undefined && state.exited !== null) {
+          handle.exited = true
+          handle.exitResult = { code: state.exited, signal: state.exit_signal ?? null }
+          break
+        }
+        const frame = await remoteQualificationFrame(handle)
+        if (!submitted && frame.includes(REMOTE_LOGIN_PROMPT)) {
+          handle.promptObserved = true
+          await handle.terminal.write(`${access.token}\r`)
+          submitted = true
+          syncRemoteQualificationsReceipt()
+          continue
+        }
+        if (mode === 'remote-tui' && publicComposerVisible(frame) && (submitted || !frame.includes(REMOTE_LOGIN_PROMPT))) {
+          ready = true
+          break
+        }
+        if (Date.now() - started >= timeoutMs) {
+          throw new Error(`${label} ${mode}: the qualification terminal did not reach its expected state within ${String(timeoutMs)}ms`)
+        }
+        await sleep(50)
+      }
+      if (mode === 'native-login') {
+        if (!handle.exited) throw new Error(`${label} native-login: the terminal did not exit`)
+        await completeRemoteQualificationNativeLogin(handle, `${label} native-login`)
+      } else {
+        if (!ready) {
+          throw new Error(`${label} remote-tui: the installed Client exited before painting a ready surface: ${JSON.stringify(handle.exitResult ?? null)}`)
+        }
+        handle.readyAt = now()
+        syncRemoteQualificationsReceipt({ phase: 'REMOTE_QUALIFICATION_READY' })
+      }
+    })
+  } catch (error) {
+    handle.failure = error
+    let reclaimError
+    try {
+      await reclaimRemoteQualification(handle, `${label} ${mode} failure`)
+    } catch (failure) {
+      reclaimError = failure
+    }
+    if (reclaimError !== undefined) {
+      throw new AggregateError([error, reclaimError], `${label} ${mode}: the qualification failed and its terminal cleanup also failed`)
+    }
+    throw error
+  } finally {
+    handle.startSettlement.resolve()
+  }
+  if (mode === 'native-login') {
+    return {
+      action: 'login',
+      result: handle.loginResult,
+      record: publicRemoteQualificationFacts(handle),
+    }
+  }
+  return { action: 'ready', record: publicRemoteQualificationFacts(handle) }
+}
+
+async function closeRemoteQualification(handle, reason) {
+  if (handle.closed) return
+  if (handle.closeSettlement !== undefined) return await handle.closeSettlement.promise
+  handle.closeSettlement = Promise.withResolvers()
+  try {
+    await withProcessNativeOperation('remote-qualification-close', handle.qualificationId, async () => {
+      if (handle.mode !== 'remote-tui') throw new Error(`${reason}: only a remote-tui qualification can be closed by action`)
+      if (handle.readyAt === undefined || handle.shellIdentity === undefined) {
+        throw new Error(`${reason}: ${handle.label} has no ready remote-tui terminal to close`)
+      }
+      if (!handle.exited) {
+        await handle.terminal.submit('/exit')
+        let choiceTaken = false
+        const deadline = Date.now() + 60_000
+        for (;;) {
+          const state = await remoteQualificationState(handle)
+          if (state !== undefined && state.exited !== null) {
+            handle.exited = true
+            handle.exitResult = { code: state.exited, signal: state.exit_signal ?? null }
+            break
+          }
+          if (!choiceTaken) {
+            const frame = await remoteQualificationFrame(handle)
+            if (frame.includes('Disconnect from dsh-pi-tui') && frame.includes('> Keep working and disconnect')) {
+              await handle.terminal.press('Enter')
+              choiceTaken = true
+            }
+          }
+          if (Date.now() >= deadline) throw new Error(`${reason}: ${handle.label} did not exit after the normal /exit action`)
+          await sleep(50)
+        }
+      }
+      if (handle.exitResult?.code !== 0 || handle.exitResult?.signal !== null) {
+        throw new Error(`${reason}: ${handle.label} terminal was not a normal exit: ${JSON.stringify(handle.exitResult ?? null)}`)
+      }
+      await closeRemoteQualificationNative(handle, reason)
+      handle.verifiedTerminal = { kind: 'native', code: 0, signal: null }
+      handle.closed = true
+      handle.closedAt = now()
+      handle.closedBy = reason
+      handle.closeFailure = undefined
+      syncRemoteQualificationsReceipt({ phase: 'REMOTE_QUALIFICATION_CLOSED' })
+    })
+  } catch (error) {
+    handle.closeFailure = error
+    syncRemoteQualificationsReceipt()
+    throw error
+  } finally {
+    handle.closeSettlement.resolve()
+  }
+}
+
+async function reclaimRemoteQualification(handle, reason) {
+  if (handle.closed) return
+  if (handle.reclaimPromise !== undefined) return await handle.reclaimPromise
+  handle.reclaimPromise = (async () => {
+    let failure
+    if (!handle.exited) {
+      try {
+        await withProcessNativeOperation('remote-qualification-reclaim', handle.qualificationId, () => handle.terminal.closeQuiet())
+      } catch (error) {
+        const stillOpen = new Set(await openTuiSessions()).has(handle.sessionId)
+        if (stillOpen) failure = error
+      }
+    }
+    try {
+      const stillOpen = new Set(await openTuiSessions()).has(handle.sessionId)
+      if (stillOpen) {
+        const error = new Error(`${reason}: ${handle.label} left its native TUI session open`)
+        failure = failure === undefined ? error : new AggregateError([failure, error], `${reason}: ${handle.label} reclaim failed`)
+      }
+    } catch (error) {
+      failure = failure === undefined ? error : new AggregateError([failure, error], `${reason}: ${handle.label} session audit failed`)
+    }
+    if (handle.shellIdentity !== undefined) {
+      try {
+        await waitForProcessIdentityTerminal(handle.shellIdentity.identity, `${reason}: ${handle.label} shell`)
+      } catch (error) {
+        failure = failure === undefined ? error : new AggregateError([failure, error], `${reason}: ${handle.label} shell terminal failed`)
+      }
+    } else if (handle.openedAt !== undefined) {
+      const error = new Error(`${reason}: ${handle.label} has no captured shell identity`)
+      failure = failure === undefined ? error : new AggregateError([failure, error], `${reason}: ${handle.label} identity rejected`)
+    }
+    handle.exited = true
+    handle.exitResult = handle.exitResult ?? { code: null, signal: null }
+    if (failure !== undefined) {
+      handle.closeFailure = failure
+      handle.verifiedTerminal = undefined
+      syncRemoteQualificationsReceipt()
+      throw failure
+    }
+    handle.verifiedTerminal = handle.verifiedTerminal ?? {
+      kind: 'reclaimed',
+      code: handle.exitResult.code,
+      signal: handle.exitResult.signal,
+    }
+    handle.closed = true
+    handle.closedAt = now()
+    handle.closedBy = reason
+    handle.closeFailure = undefined
+    syncRemoteQualificationsReceipt()
+  })()
+  return await handle.reclaimPromise
+}
+
+async function settleRemoteQualificationSettlements(handle, reason, timeoutMs = 120_000) {
+  if (handle.startSettlement !== undefined) {
+    const settled = await Promise.race([
+      handle.startSettlement.promise.then(() => true),
+      sleep(timeoutMs).then(() => false),
+    ])
+    if (!settled) throw new Error(`${reason}: the ${handle.label} qualification start handler did not settle within ${String(timeoutMs)}ms`)
+  }
+  if (handle.closeSettlement !== undefined) {
+    const settled = await Promise.race([
+      handle.closeSettlement.promise.then(() => true),
+      sleep(timeoutMs).then(() => false),
+    ])
+    if (!settled) throw new Error(`${reason}: the ${handle.label} qualification close handler did not settle within ${String(timeoutMs)}ms`)
+  }
+}
+
+async function auditRemoteQualifications(reason) {
+  const problems = []
+  const openSessions = new Set(await openTuiSessions())
+  for (const handle of remoteQualifications) {
+    if (!handle.closed) problems.push(`${handle.label}: the Remote qualification terminal is not closed`)
+    if (handle.verifiedTerminal === undefined) {
+      problems.push(`${handle.label}: the Remote qualification has no verified terminal fact`)
+    } else if (handle.verifiedTerminal.kind === 'native'
+      && (handle.verifiedTerminal.code !== 0 || handle.verifiedTerminal.signal !== null)) {
+      problems.push(`${handle.label}: the Remote qualification native exit was abnormal`)
+    }
+    if (openSessions.has(handle.sessionId)) {
+      problems.push(`${handle.label}: its Remote qualification TUI session is still open`)
+    }
+    if (handle.shellIdentity !== undefined) {
+      const state = processIdentityState(handle.shellIdentity.identity)
+      if (state === 'alive' || state === 'unknown') problems.push(`${handle.label}: its shell PID ${String(handle.shellIdentity.identity.pid)} is ${state}`)
+    } else {
+      problems.push(`${handle.label}: it captured no real shell identity`)
+    }
+  }
+  if (problems.length > 0) throw new Error(`${reason}: Remote qualification audit failed: ${problems.join('; ')}`)
+}
+
+async function handleRemoteQualification(message) {
+  requireRemoteQualificationScene('REMOTE_QUALIFICATION')
+  assertLifecycleOpen('REMOTE_QUALIFICATION')
+  if (message.action === 'start') return await startRemoteQualification(message)
+  if (message.action === 'close') {
+    const handle = remoteQualifications.find(item => item.qualificationId === message.qualificationId)
+    if (handle === undefined) throw new Error('REMOTE_QUALIFICATION: unknown qualificationId')
+    if (handle.mode !== 'remote-tui') throw new Error('REMOTE_QUALIFICATION: only remote-tui qualifications accept close')
+    await closeRemoteQualification(handle, 'REMOTE_QUALIFICATION close')
+    return { action: 'closed', record: publicRemoteQualificationFacts(handle) }
+  }
+  throw new Error('INPUT_UNQUALIFIED: REMOTE_QUALIFICATION unknown action')
 }
 
 async function handleStartProcessClient(message) {
@@ -16496,6 +17178,27 @@ async function handleFinalize(message) {
     }
     if (processBootstrapCliPatch !== undefined) preconditions.push('the inherited profile patch is not restored')
     if (message.clientsClosed !== true) preconditions.push('the Worker did not confirm its Clients closed')
+    for (const handle of remoteQualifications) {
+      if (!handle.closed) preconditions.push(`the Remote qualification ${String(handle.label)} is not closed`)
+      if (handle.verifiedTerminal === undefined) {
+        preconditions.push(`the Remote qualification ${String(handle.label)} has no verified terminal fact`)
+      }
+      if (handle.shellIdentity === undefined) {
+        preconditions.push(`the Remote qualification ${String(handle.label)} captured no real shell identity`)
+      } else {
+        const state = processIdentityState(handle.shellIdentity.identity)
+        if (state === 'alive' || state === 'unknown') {
+          preconditions.push(`the Remote qualification ${String(handle.label)} shell PID is ${state}`)
+        }
+      }
+    }
+    if (remoteQualifications.length > 0) {
+      try {
+        await auditRemoteQualifications('FINALIZE: pre-stop')
+      } catch (error) {
+        preconditions.push(boundedError(error))
+      }
+    }
     for (const carrier of acpCarriers.values()) {
       if (!carrier.closed && !carrier.terminalSettled) {
         preconditions.push(`the ACP carrier ${carrier.label} is not terminal`)
@@ -16536,6 +17239,27 @@ async function handleFinalize(message) {
     if (preconditions.length > 0) {
       throw new Error(`FINALIZE: Process terminal preconditions failed before Host stop: ${preconditions.join('; ')}`)
     }
+  }
+  if (scene?.kind === 'upgrade' && remoteQualifications.length > 0) {
+    const problems = []
+    for (const handle of remoteQualifications) {
+      if (!handle.closed) problems.push(`the Remote qualification ${String(handle.label)} is not closed`)
+      if (handle.verifiedTerminal === undefined) {
+        problems.push(`the Remote qualification ${String(handle.label)} has no verified terminal fact`)
+      }
+      if (handle.shellIdentity === undefined) {
+        problems.push(`the Remote qualification ${String(handle.label)} captured no real shell identity`)
+      } else {
+        const state = processIdentityState(handle.shellIdentity.identity)
+        if (state === 'alive' || state === 'unknown') {
+          problems.push(`the Remote qualification ${String(handle.label)} shell PID is ${state}`)
+        }
+      }
+    }
+    if (problems.length > 0) {
+      throw new Error(`FINALIZE: Upgrade terminal preconditions failed before Host stop: ${problems.join('; ')}`)
+    }
+    await auditRemoteQualifications('FINALIZE: pre-stop')
   }
   let hostStopError
   // The one-shot qualification Client must already be gone on the normal path;
@@ -16657,6 +17381,13 @@ async function handleFinalize(message) {
   if (scene?.kind === 'process') {
     try {
       await assertClientSeatFree(scene.installation, processScope.scopeId, 'FINALIZE')
+    } catch (error) {
+      hostStopError = hostStopError ?? error
+    }
+  }
+  if (remoteQualifications.length > 0) {
+    try {
+      await auditRemoteQualifications('FINALIZE: post-stop')
     } catch (error) {
       hostStopError = hostStopError ?? error
     }
@@ -19755,6 +20486,11 @@ async function dispatch(message) {
       }
       case 'START_HOST': {
         const payload = await handleStartHost(message)
+        if (requestId !== undefined) reply(requestId, payload)
+        break
+      }
+      case 'REMOTE_QUALIFICATION': {
+        const payload = await handleRemoteQualification(message)
         if (requestId !== undefined) reply(requestId, payload)
         break
       }

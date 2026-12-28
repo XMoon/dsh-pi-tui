@@ -116,3 +116,44 @@ test('remote Client status projects remote-only Host facts with no fake PID, sco
     await handle.dispose()
   }
 })
+
+test('schema-2 remote identity projects only common Host facts and never leaks scopeId', async () => {
+  const identityV2 = {
+    ...IDENTITY,
+    schema: 2 as const,
+    scopeId: 'c'.repeat(64),
+  }
+  const context = new Context()
+  const transport = {
+    status: () => ({ transport: 'not-connected', activeWrappers: 0, liveSockets: 0 }),
+    dispose: async () => {},
+  }
+  const host: ClientHostTarget = {
+    kind: 'remote',
+    identity: identityV2,
+    baseUrl: 'https://proxy.example/ui/',
+  }
+  const handle = await startLocalClient(context, { sessionLaunch: { kind: 'lookup', query: 'mysql' } }, undefined, {
+    transport: transport as never,
+    host,
+  })
+  try {
+    const facts = handle.status.host as RemoteClientHostFacts
+    assert.deepEqual(handle.status.host, {
+      kind: 'remote',
+      baseUrl: 'https://proxy.example/ui/',
+      instanceId: identityV2.instanceId,
+      protocol: LOCAL_PROTOCOL,
+      bundleVersion: identityV2.bundleVersion,
+      dshVersion: identityV2.dshVersion,
+      buildId: identityV2.buildId,
+      hostPlatform: 'win32',
+    })
+    assert.equal(Object.hasOwn(facts, 'scopeId'), false)
+    assert.equal(Object.hasOwn(facts, 'advertisedBaseUrl'), false)
+    assert.equal(JSON.stringify(handle.status).includes(identityV2.scopeId), false)
+    assert.equal(hostShellPathLiteralDialectOf(host), 'powershell')
+  } finally {
+    await handle.dispose()
+  }
+})

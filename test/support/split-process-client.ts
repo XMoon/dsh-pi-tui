@@ -34,6 +34,8 @@ export interface SplitTerminalOptions {
   readonly traceDirectory: string
   /** Existing Scene-owned directory for on-failure `text` artifacts. */
   readonly artifactsDirectory: string
+  /** Secret-bearing credential terminals disable trace/artifacts/recording. */
+  readonly credential?: boolean
 }
 
 /**
@@ -44,11 +46,17 @@ export interface SplitTerminalOptions {
  * and Split-process scenes each do for their own lifecycle.
  */
 export function createSplitTerminal(options: SplitTerminalOptions): SplitTerminal {
-  const terminal = TuiTest.ephemeral(options.prefix, {
-    backend: 'xtermjs',
-    trace: { mode: 'on-failure', directory: options.traceDirectory },
-    artifacts: { dir: options.artifactsDirectory, onFailure: 'text' },
-  })
+  const terminal = TuiTest.ephemeral(options.prefix, options.credential === true
+    ? {
+        backend: 'xtermjs',
+        trace: { mode: 'off', directory: options.traceDirectory },
+        artifacts: { dir: options.artifactsDirectory, onFailure: 'none', includeRecording: false },
+      }
+    : {
+        backend: 'xtermjs',
+        trace: { mode: 'on-failure', directory: options.traceDirectory },
+        artifacts: { dir: options.artifactsDirectory, onFailure: 'text' },
+      })
   return { terminal, sessionId: terminal.session }
 }
 

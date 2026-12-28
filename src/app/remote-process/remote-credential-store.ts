@@ -614,18 +614,18 @@ export class RemoteCredentialStore {
     return await this.readMap()
   }
 
-  private async withLock<T>(operation: () => Promise<T>): Promise<T> {
+  private async withLock<T>(operation: () => Promise<T>, signal: AbortSignal | undefined = this.signal): Promise<T> {
     const { file } = await this.resolve()
     const atomic = await loadOfficialAtomicWrite(this.dshAnchor)
     try {
       return await atomic.withFileLock(
         file,
         operation,
-        this.signal === undefined ? undefined : { signal: this.signal },
+        signal === undefined ? undefined : { signal },
       )
     } catch (error) {
       if (error instanceof RemoteCredentialStoreError) throw error
-      if (this.signal?.aborted === true) throw error
+      if (signal?.aborted === true) throw error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_LOCK', 'remote credential store: the writer lock could not be acquired', error)
     }
   }
@@ -639,6 +639,7 @@ export class RemoteCredentialStore {
     readonly baseUrl: string
     readonly expected: RemoteCredentialExpectation
     readonly fields: RemoteCredentialFields
+    readonly signal?: AbortSignal
   }): Promise<RemoteCredentialCommitResult> {
     const key = canonicalRemoteBaseUrl(request.baseUrl)
     if (request.expected.kind !== 'absent' && (request.expected.kind !== 'revision' || !isRevision(request.expected.revision))) {
@@ -650,6 +651,7 @@ export class RemoteCredentialStore {
       if (request.expected.kind === 'revision') return { saved: false, reason: 'removed' } as const
     }
     ensureStoreDirectory(dshHome, directory, this.dshAnchor)
+    const signal = request.signal ?? this.signal
     return await this.withLock(async () => {
       const text = readStoreTextIfPresent(file, this.dshAnchor)
       const map = text === undefined ? new Map<string, RemoteCredentialRecord>() : parseStoreText(text)
@@ -668,9 +670,9 @@ export class RemoteCredentialStore {
         revision: randomUUID(),
       })
       map.set(key, entry)
-      await writeStoreAtomically(file, serializeStore(map), this.dshAnchor, this.signal)
+      await writeStoreAtomically(file, serializeStore(map), this.dshAnchor, signal)
       return { saved: true, entry } as const
-    })
+    }, signal)
   }
 
   /**

@@ -29,6 +29,7 @@ import {
   createLocalRemoteHostHandler,
   LOCAL_REMOTE_HOST_ROUTE,
   type LocalRemoteHostIdentity,
+  type LocalRemoteHostIdentityV2,
 } from '../../src/app/remote-process/local-remote-host-route.ts'
 import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
 import {
@@ -44,6 +45,7 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const DSH_VERSION = '0.3.0-rc.5'
 const INSTANCE = '33333333-3333-4333-8333-333333333333'
+const SCOPE_ID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
 const QUIET_DIAG = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never
 
@@ -78,9 +80,10 @@ function waitUntil(label: string, predicate: () => boolean, timeoutMs = 20_000):
 interface SubpathHost {
   readonly ctx: Context
   readonly origin: string
-  readonly identity: LocalRemoteHostIdentity
+  readonly identity: LocalRemoteHostIdentityV2
   readonly remoteAccess: PiTuiRemoteAccessHostService
   readonly leaseService: PiTuiRemoteClientHostService
+  replaceIdentity(next: LocalRemoteHostIdentityV2): Promise<void>
 }
 
 async function mountSubpathHost(life: TestLifecycle): Promise<SubpathHost> {
@@ -130,15 +133,32 @@ async function mountSubpathHost(life: TestLifecycle): Promise<SubpathHost> {
     hostPlatform: 'linux',
     advertisedBaseUrl: `${origin}/`,
   }
-  const unregister = (ctx.get('connection') as unknown as {
+  const identityV2: LocalRemoteHostIdentityV2 = { ...identity, schema: 2, scopeId: SCOPE_ID }
+  const connection = ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
-  }).fetch.register({
-    path: LOCAL_REMOTE_HOST_ROUTE,
-    methods: ['GET'],
-    requestBody: 'buffered',
-    fetch: createLocalRemoteHostHandler(identity),
-  })
-  life.defer(async () => { await unregister() })
+  }
+  const registerIdentity = (current: LocalRemoteHostIdentityV2): () => void | Promise<void> =>
+    connection.fetch.register({
+      path: LOCAL_REMOTE_HOST_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: createLocalRemoteHostHandler({
+        schema: 1,
+        protocol: current.protocol,
+        instanceId: current.instanceId,
+        bundleVersion: current.bundleVersion,
+        dshVersion: current.dshVersion,
+        buildId: current.buildId,
+        hostPlatform: current.hostPlatform,
+        advertisedBaseUrl: current.advertisedBaseUrl,
+      }, current.scopeId),
+    })
+  let unregisterIdentity = registerIdentity(identityV2)
+  life.defer(async () => { await unregisterIdentity() })
+  const replaceIdentity = async (next: LocalRemoteHostIdentityV2): Promise<void> => {
+    await unregisterIdentity()
+    unregisterIdentity = registerIdentity(next)
+  }
 
   const priorInvocation = Object.getOwnPropertyDescriptor(ctx, 'invocation')
   Object.defineProperty(ctx, 'invocation', { configurable: true, value: ownerInvocation() })
@@ -146,7 +166,7 @@ async function mountSubpathHost(life: TestLifecycle): Promise<SubpathHost> {
     if (priorInvocation === undefined) delete (ctx as unknown as { invocation?: unknown }).invocation
     else Object.defineProperty(ctx, 'invocation', priorInvocation)
   })
-  return { ctx, origin, identity, remoteAccess, leaseService }
+  return { ctx, origin, identity: identityV2, remoteAccess, leaseService, replaceIdentity }
 }
 
 interface SubpathProxy {
@@ -244,6 +264,7 @@ async function mountSubpathClient(
     readonly baseUrl: string
     readonly cookie: string
     readonly dshVersion?: string
+    readonly identity: LocalRemoteHostIdentityV2
   },
 ): Promise<RemoteClientHandle> {
   const context = new Context()
@@ -259,6 +280,7 @@ async function mountSubpathClient(
     baseUrl: options.baseUrl,
     cookieSource,
     dshVersion: options.dshVersion ?? DSH_VERSION,
+    expectedIdentity: options.identity,
     dshAnchor: '/nonexistent-anchor',
     modulesOverride: modules as never,
     diag: QUIET_DIAG,
@@ -288,10 +310,10 @@ test('a reverse-proxy /ui/ subpath carries RPC, WS mux, file upload, export ZIP 
   assert.match(login.url, /^http:\/\/127\.0\.0\.1:\d+\/ui\/\?token=/u)
   const cookie = await exchangeLoginUrl(login.url)
 
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   assert.equal(host.leaseService.activeLeaseCount(), 1)
   assert.ok(proxy.upgrades.includes('/ui/api/remote.mux'), 'the official mux upgrade stays under /ui/')
-  assert.ok(proxy.requests.includes('/ui/api/pi-tui.remote-host'), 'the identity probe stays under /ui/')
+  assert.ok(proxy.requests.includes('/ui/api/pi-tui.remote-host?schema=2'), 'the identity probe stays under /ui/ and selects schema 2')
 
   // A real unary RPC through the Gateway over the subpath.
   const statusResult = await (client.remote.piTuiRemoteAccess as unknown as {
@@ -346,7 +368,7 @@ test('a CURRENT HTTP 401 is a synchronous fatal: all handles close and no reques
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
@@ -387,7 +409,7 @@ test('a CURRENT HTTP 403 is distinguished as access-denied (not an expired login
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
@@ -415,7 +437,7 @@ test('a STALE-revision 401 does not kill a newer cookie revision', { timeout: 60
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
@@ -463,7 +485,7 @@ test('a STALE-generation 401 does not kill the newer generation', { timeout: 60_
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }
@@ -506,16 +528,16 @@ test('a reconnect whose Host instanceId changes fails closed', { timeout: 60_000
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   assert.equal(client.fatalErrors.length, 0)
 
-  ;(host.identity as unknown as { instanceId: string }).instanceId = '44444444-4444-4444-8444-444444444444'
+  await host.replaceIdentity({ ...host.identity, instanceId: '44444444-4444-4444-8444-444444444444' })
   client.transport.connection.reconnect()
   await waitUntil('the identity drift fatal fires', () => client.fatalErrors.length === 1, 10_000)
   const fatal = client.fatalErrors[0]
   assert.ok(fatal instanceof Error)
   assert.equal((fatal as { code?: string }).code, 'HOST_IDENTITY_MISMATCH')
-  await assert.rejects(client.transport.authenticatedFetch('/api/session.markdown'), /instanceId changed|has failed|disposed/u)
+  await assert.rejects(client.transport.authenticatedFetch('/api/session.markdown'), /identity does not match|has failed|disposed/u)
 })
 
 test('WS upgrade 401/403 is a synchronous fatal with zero further upgrade attempts', { timeout: 60_000 }, async t => {
@@ -523,7 +545,9 @@ test('WS upgrade 401/403 is a synchronous fatal with zero further upgrade attemp
     const life = testLifecycle({ after: t.onTestFinished })
     let attempts = 0
     const server = createHttpServer((req, res) => {
-      if (req.url === '/api/pi-tui.remote-host') {
+      const url = new URL(req.url ?? '/', 'http://dsh.internal')
+      if (url.pathname === '/api/pi-tui.remote-host' && url.searchParams.getAll('schema').length === 1
+        && url.searchParams.get('schema') === '2') {
         const identity: LocalRemoteHostIdentity = {
           schema: 1,
           protocol: LOCAL_PROTOCOL,
@@ -565,6 +589,16 @@ test('WS upgrade 401/403 is a synchronous fatal with zero further upgrade attemp
       baseUrl: origin,
       cookieSource: { current: () => ({ cookie: 'a=b', revision: 1 }) },
       dshVersion: DSH_VERSION,
+      expectedIdentity: {
+        schema: 1,
+        protocol: LOCAL_PROTOCOL,
+        instanceId: INSTANCE,
+        bundleVersion: '0.0.0-test',
+        dshVersion: DSH_VERSION,
+        buildId: 'a'.repeat(64),
+        hostPlatform: 'linux',
+        advertisedBaseUrl: 'http://127.0.0.1/',
+      },
       dshAnchor: '/nonexistent-anchor',
       modulesOverride: modules as never,
       diag: QUIET_DIAG,
@@ -591,7 +625,7 @@ test('a CURRENT 401 arriving after the same-generation WS drops to undefined sti
   const proxy = await startSubpathProxy(life, host.origin)
   const login = await host.remoteAccess.getLoginUrl({ baseUrl: proxy.baseUrl })
   const cookie = await exchangeLoginUrl(login.url)
-  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie })
+  const client = await mountSubpathClient(life, { baseUrl: proxy.baseUrl, cookie, identity: host.identity })
   const connection = host.ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }

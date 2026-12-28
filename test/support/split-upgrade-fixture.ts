@@ -25,6 +25,11 @@ import {
   waitForTerminalExit,
 } from './split-process-client.ts'
 import { SupervisorClient, type SupervisorExitResult } from './split-supervisor-client.ts'
+import type {
+  RemoteQualificationCloseResult,
+  RemoteQualificationStartOptions,
+  RemoteQualificationStartResult,
+} from './split-process-fixture.ts'
 
 const SUPPORT_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(SUPPORT_DIR, '..', '..'))
@@ -278,6 +283,21 @@ export interface UpgradeScene {
   probeSideNewClientHostFoundation(host: OpaqueHostHandle): Promise<SideNewClientHostFoundationProof>
   /** Read the live official Host identity from the Supervisor-owned generation. */
   hostStatus(host: OpaqueHostHandle): Promise<Record<string, any>>
+  /** Run the two bounded upgrade-only installed Web CLI verbs against the live Host. */
+  webCli(verb: 'enable' | 'url'): Promise<{
+    readonly verb: 'enable' | 'url'
+    readonly exit: { readonly code: number | null; readonly signal: string | null }
+    readonly stdout: string
+    readonly stderr: string
+    readonly stderrEmpty: boolean
+    readonly stderrCode: string | null
+    readonly facts: Record<string, unknown>
+    readonly helperEntryId: string
+  }>
+  /** Run one fixed Supervisor-owned installed Remote qualification terminal. */
+  remoteQualificationStart(options: RemoteQualificationStartOptions): Promise<RemoteQualificationStartResult>
+  /** Exit one ready installed Remote TUI qualification through the normal action. */
+  remoteQualificationClose(qualificationId: string): Promise<RemoteQualificationCloseResult>
   /** Ask the Supervisor that owns this Host generation to release its C1 barrier. */
   releaseHeldTurn(host: OpaqueHostHandle): Promise<void>
   /** Invalidate the active profile's `dist/local-client.mjs` entry for the target-invalid refusal without triggering DSH HMR bundle teardown on the live Host. */
@@ -904,6 +924,30 @@ class Scene implements UpgradeScene {
   async hostStatus(host: OpaqueHostHandle): Promise<Record<string, any>> {
     this.#assertHost(host)
     return await this.#supervisor.request('HOST_STATUS', { hostId: host.hostId }, { timeoutMs: 30_000 })
+  }
+
+  async webCli(verb: 'enable' | 'url') {
+    return await this.#supervisor.request('WEB_CLI', { verb }, { timeoutMs: 300_000 }) as Awaited<ReturnType<UpgradeScene['webCli']>>
+  }
+
+  async remoteQualificationStart(options: RemoteQualificationStartOptions): Promise<RemoteQualificationStartResult> {
+    return await this.#supervisor.request('REMOTE_QUALIFICATION', {
+      action: 'start',
+      mode: options.mode,
+      baseUrl: options.baseUrl,
+      ...(options.label === undefined ? {} : { label: options.label }),
+      ...(options.cols === undefined ? {} : { cols: options.cols }),
+      ...(options.rows === undefined ? {} : { rows: options.rows }),
+      ...(options.caCertPath === undefined ? {} : { caCertPath: options.caCertPath }),
+      ...(options.relogin === undefined ? {} : { relogin: options.relogin }),
+    }, { timeoutMs: 600_000 }) as RemoteQualificationStartResult
+  }
+
+  async remoteQualificationClose(qualificationId: string): Promise<RemoteQualificationCloseResult> {
+    return await this.#supervisor.request('REMOTE_QUALIFICATION', {
+      action: 'close',
+      qualificationId,
+    }, { timeoutMs: 180_000 }) as RemoteQualificationCloseResult
   }
 
   async releaseHeldTurn(host: OpaqueHostHandle): Promise<void> {

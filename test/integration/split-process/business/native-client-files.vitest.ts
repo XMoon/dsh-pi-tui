@@ -1,54 +1,20 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
-  type SplitProcessHostHandle,
-  type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
+import {
+  createInstalledAttacher,
+  preserveNativeEnvironment,
+} from '../../../support/native-remote-fixture.ts'
 import type {
-  NativeAttachOptions,
   NativeClient,
+  NativeRemoteClient,
   NativeSessionSummary,
 } from '../../../../src/app/remote-process/native-client.ts'
-
-function preserveNativeEnvironment(): () => void {
-  const saved = {
-    HOME: process.env.HOME,
-    DSH_HOME: process.env.DSH_HOME,
-    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  return () => {
-    if (saved.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = saved.HOME
-    if (saved.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = saved.DSH_HOME
-    if (saved.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = saved.SPLIT_PROCESS_DSH_ANCHOR
-  }
-}
-
-function installEnv(scene: SplitProcessScene): void {
-  process.env.HOME = scene.installation.base.env.HOME
-  process.env.DSH_HOME = scene.installation.dshHome
-  process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-}
-
-async function loadInstalledNative(scene: SplitProcessScene): Promise<{
-  readonly attach: (options: NativeAttachOptions) => Promise<NativeClient>
-  readonly entry: string
-}> {
-  installEnv(scene)
-  const entry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
-  expect(existsSync(entry), `installed Native entry is absent: ${entry}`).toBe(true)
-  const module = await import(pathToFileURL(entry).href) as {
-    attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-  }
-  return { attach: module.attachNativeClient, entry }
-}
 
 function summarize(result: { readonly kind: string; readonly code?: string }): string {
   return JSON.stringify({ kind: result.kind, ...(result.code === undefined ? {} : { code: result.code }) })
@@ -72,19 +38,6 @@ function rejected(result: { readonly kind: string; readonly code?: string }, lab
   return result.code ?? ''
 }
 
-async function attach(
-  scene: SplitProcessScene,
-  host: SplitProcessHostHandle,
-  attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>,
-): Promise<NativeClient> {
-  return await attachNativeClient({
-    dshAnchor: scene.installation.anchor,
-    profile: 'pi-tui',
-    expectedScopeId: scene.scope.scopeId,
-    expectedInstanceId: host.ready.localHost.instanceId,
-  })
-}
-
 function rosterRow(rows: readonly NativeSessionSummary[], sessionId: string, label: string): NativeSessionSummary {
   const row = rows.find(candidate => candidate.sessionId === sessionId)
   expect(row, `${label}: Session roster row`).toBeDefined()
@@ -92,15 +45,15 @@ function rosterRow(rows: readonly NativeSessionSummary[], sessionId: string, lab
   return row
 }
 
-test('installed Native Client listFiles lists the Host workspace and chains readFile', { timeout: 900_000 }, async () => {
+test.each(['local', 'remote'] as const)('installed Native Client listFiles lists the Host workspace and chains readFile (%s)', { timeout: 900_000 }, async (mode) => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
-  let client: NativeClient | undefined
+  const attacher = await createInstalledAttacher(scene, mode, { label: 'files' })
+  let client: NativeClient | NativeRemoteClient | undefined
   try {
-    const { attach: attachNativeClient } = await loadInstalledNative(scene)
     const firstHost = await scene.startHost()
-    installEnv(scene)
-    client = await attach(scene, firstHost, attachNativeClient)
+    await attacher.login(firstHost)
+    client = await attacher.attach(firstHost)
 
     const workspacePath = join(scene.workDir, `x7-files-workspace-${randomUUID()}`)
     mkdirSync(join(workspacePath, 'docs'), { recursive: true, mode: 0o700 })
@@ -125,8 +78,8 @@ test('installed Native Client listFiles lists the Host workspace and chains read
     client = undefined
     await scene.stopHost(firstHost)
     const host = await scene.startHost()
-    installEnv(scene)
-    client = await attach(scene, host, attachNativeClient)
+    if (mode === 'remote') await attacher.relogin(host)
+    client = await attacher.attach(host)
 
     const preAborted = new AbortController()
     preAborted.abort(new Error('x7 pre-aborted listing'))
@@ -200,6 +153,7 @@ test('installed Native Client listFiles lists the Host workspace and chains read
     } catch {
       // Primary failure keeps priority over an already-closed cleanup.
     }
+    await attacher.close().catch(() => undefined)
     restoreEnv()
     await scene.dispose()
   }

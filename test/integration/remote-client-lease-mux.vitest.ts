@@ -30,6 +30,7 @@ import {
   createLocalRemoteHostHandler,
   LOCAL_REMOTE_HOST_ROUTE,
   type LocalRemoteHostIdentity,
+  type LocalRemoteHostIdentityV2,
 } from '../../src/app/remote-process/local-remote-host-route.ts'
 import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
 import { installLocalTransport } from '../../src/app/remote-process/local-transport.ts'
@@ -44,6 +45,7 @@ import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
 
 const DSH_VERSION = '0.3.0-rc.5'
 const INSTANCE = '22222222-2222-4222-8222-222222222222'
+const SCOPE_ID = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
 
 const QUIET_DIAG = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never
 
@@ -66,6 +68,7 @@ function ownerInvocation(): unknown {
 export interface LeaseHostStack {
   readonly ctx: Context
   readonly origin: string
+  readonly identity: LocalRemoteHostIdentityV2
   readonly loginUrl: string
   readonly sessions: Map<string, { id: string; header: { origin?: string } }>
   readonly agents: Map<string, { session: { id: string; header: { origin?: string } } }>
@@ -150,13 +153,14 @@ export async function mountLeaseHost(life: TestLifecycle): Promise<LeaseHostStac
     hostPlatform: 'linux',
     advertisedBaseUrl: `${origin}/`,
   }
+  const identityV2: LocalRemoteHostIdentityV2 = { ...identity, schema: 2, scopeId: SCOPE_ID }
   const unregister = (ctx.get('connection') as unknown as {
     fetch: { register(route: unknown): () => void | Promise<void> }
   }).fetch.register({
     path: LOCAL_REMOTE_HOST_ROUTE,
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: createLocalRemoteHostHandler(identity),
+    fetch: createLocalRemoteHostHandler(identity, SCOPE_ID),
   })
   life.defer(async () => { await unregister() })
 
@@ -178,6 +182,7 @@ export async function mountLeaseHost(life: TestLifecycle): Promise<LeaseHostStac
   return {
     ctx,
     origin,
+    identity: identityV2,
     loginUrl: login.url,
     sessions,
     agents,
@@ -227,6 +232,7 @@ export async function mountLeaseClient(
     baseUrl: `${host.origin}/`,
     cookieSource: { current: () => ({ cookie, revision: 1 }) },
     dshVersion: DSH_VERSION,
+    expectedIdentity: host.identity,
     dshAnchor: '/nonexistent-anchor',
     modulesOverride: modules as never,
     diag: QUIET_DIAG,

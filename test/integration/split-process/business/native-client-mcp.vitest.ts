@@ -9,15 +9,12 @@
  */
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
   createSplitProcessScene,
   type SplitProcessHostHandle,
   type SplitProcessMcpFixtureFacts,
-  type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import {
   MCP_DISABLED,
@@ -26,10 +23,14 @@ import {
   MCP_PLUGIN,
   MCP_STDIO,
 } from '../../../support/split-process-mcp-ui.ts'
+import {
+  createInstalledAttacher,
+  preserveNativeEnvironment,
+} from '../../../support/native-remote-fixture.ts'
 import type {
-  NativeAttachOptions,
   NativeClient,
   NativeMcpServerView,
+  NativeRemoteClient,
 } from '../../../../src/app/remote-process/native-client.ts'
 
 interface FixtureRecord {
@@ -70,40 +71,6 @@ async function waitForSliceRecord(
   }
 }
 
-function preserveNativeEnvironment(): () => void {
-  const saved = {
-    HOME: process.env.HOME,
-    DSH_HOME: process.env.DSH_HOME,
-    SPLIT_PROCESS_DSH_ANCHOR: process.env.SPLIT_PROCESS_DSH_ANCHOR,
-  }
-  return () => {
-    if (saved.HOME === undefined) delete process.env.HOME
-    else process.env.HOME = saved.HOME
-    if (saved.DSH_HOME === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = saved.DSH_HOME
-    if (saved.SPLIT_PROCESS_DSH_ANCHOR === undefined) delete process.env.SPLIT_PROCESS_DSH_ANCHOR
-    else process.env.SPLIT_PROCESS_DSH_ANCHOR = saved.SPLIT_PROCESS_DSH_ANCHOR
-  }
-}
-
-function installEnv(scene: SplitProcessScene): void {
-  process.env.HOME = scene.installation.base.env.HOME
-  process.env.DSH_HOME = scene.installation.dshHome
-  process.env.SPLIT_PROCESS_DSH_ANCHOR = scene.installation.anchor
-}
-
-async function loadInstalledNative(scene: SplitProcessScene): Promise<
-  (options: NativeAttachOptions) => Promise<NativeClient>
-> {
-  installEnv(scene)
-  const entry = join(scene.installation.profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui', 'dist', 'native-client.mjs')
-  expect(existsSync(entry), `installed Native entry is absent: ${entry}`).toBe(true)
-  const module = await import(pathToFileURL(entry).href) as {
-    attachNativeClient: (options: NativeAttachOptions) => Promise<NativeClient>
-  }
-  return module.attachNativeClient
-}
-
 function rowOf(roster: readonly NativeMcpServerView[], name: string): NativeMcpServerView | undefined {
   return roster.find(row => row.name === name)
 }
@@ -113,7 +80,7 @@ function summarize(value: unknown): string {
 }
 
 async function waitForRoster(
-  client: NativeClient,
+  client: NativeClient | NativeRemoteClient,
   predicate: (roster: readonly NativeMcpServerView[]) => boolean,
   label: string,
   timeoutMs = 180_000,
@@ -129,22 +96,17 @@ async function waitForRoster(
   }
 }
 
-test('installed Native Client manages the real Host MCP manager roster, probe and restart', { timeout: 1_200_000 }, async () => {
+test.each(['local', 'remote'] as const)('installed Native Client manages the real Host MCP manager roster, probe and restart (%s)', { timeout: 1_200_000 }, async (mode) => {
   const restoreEnv = preserveNativeEnvironment()
   const scene = await createSplitProcessScene()
+  const attacher = await createInstalledAttacher(scene, mode, { label: 'mcp' })
   let host: SplitProcessHostHandle | undefined
-  let client: NativeClient | undefined
+  let client: NativeClient | NativeRemoteClient | undefined
   try {
     const fixtures: SplitProcessMcpFixtureFacts = await scene.prepareMcpFixtures('lifecycle')
-    const attachNativeClient = await loadInstalledNative(scene)
     host = await scene.startHost({ scenario: 'mcp-server-lifecycle' })
-    installEnv(scene)
-    client = await attachNativeClient({
-      dshAnchor: scene.installation.anchor,
-      profile: 'pi-tui',
-      expectedScopeId: scene.scope.scopeId,
-      expectedInstanceId: host.ready.localHost.instanceId,
-    })
+    await attacher.login(host)
+    client = await attacher.attach(host)
 
     const initialRoster = await waitForRoster(client, roster =>
       rowOf(roster, MCP_STDIO)?.status.state === 'connected'
@@ -247,6 +209,7 @@ test('installed Native Client manages the real Host MCP manager roster, probe an
     } catch {
       // Primary failure keeps priority over an already-closed cleanup.
     }
+    await attacher.close().catch(() => undefined)
     restoreEnv()
     await scene.dispose()
   }
