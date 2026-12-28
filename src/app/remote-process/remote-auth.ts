@@ -29,12 +29,8 @@ import {
   type LocalRemoteHostIdentityV2,
   type RemoteHostIdentity,
 } from './local-remote-host-route.ts'
-import { readInstalledDshVersion } from './local-scope.ts'
-import {
-  RemoteAuthFailureError,
-  type RemoteCookieSnapshot,
-  type RemoteCookieSource,
-} from './local-transport.ts'
+import { readInstalledDshVersion, RemoteAuthFailureError } from './local-scope.ts'
+import type { RemoteCookieSnapshot, RemoteCookieSource } from './local-transport.ts'
 import {
   canonicalRemoteBaseUrl,
   createRemoteCredentialStore,
@@ -48,7 +44,7 @@ import type {
 } from '../../runtime/remote/session-reader-remote.ts'
 import type { RemoteResultLike } from '../../runtime/remote/session-writer-remote.ts'
 
-export { RemoteAuthFailureError } from './local-transport.ts'
+export { RemoteAuthFailureError } from './local-scope.ts'
 export type { RemoteCookieSnapshot, RemoteCookieSource } from './local-transport.ts'
 export type { LocalRemoteHostIdentity, LocalRemoteHostIdentityV2, RemoteHostIdentity } from './local-remote-host-route.ts'
 

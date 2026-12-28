@@ -22,7 +22,9 @@ import { mergeCause } from '../remote/dispose-cause.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { observeSettled, runDetached } from '../../runtime/process/tasks.ts'
 import { readKernelProcess } from '../../runtime/native-process/identity.ts'
-import { LocalScopeError } from './local-scope.ts'
+import { LocalScopeError, RemoteAuthFailureError } from './local-scope.ts'
+export { RemoteAuthFailureError } from './local-scope.ts'
+export type { RemoteAuthFailureKind } from './local-scope.ts'
 import {
   assertRecordedHostKernelIdentityCurrent,
   connectForCookie,
@@ -212,26 +214,6 @@ export interface StartLocalTransportOptionsRemote extends StartLocalTransportOpt
 export type StartLocalTransportOptions =
   | StartLocalTransportOptionsLocal
   | StartLocalTransportOptionsRemote
-
-/** Why a remote authentication failure was reported (401 vs 403 copy). */
-export type RemoteAuthFailureKind = 'expired' | 'access-denied'
-
-/**
- * A CURRENT remote authentication failure (401 expired Cookie or 403 access
- * denied). It carries the stable `HOST_AUTH_FAILED` code and never any Cookie
- * or token value.
- */
-export class RemoteAuthFailureError extends LocalScopeError {
-  readonly kind: RemoteAuthFailureKind
-  readonly status: 401 | 403
-
-  constructor(kind: RemoteAuthFailureKind, status: 401 | 403, message: string) {
-    super('HOST_AUTH_FAILED', message)
-    this.name = 'RemoteAuthFailureError'
-    this.kind = kind
-    this.status = status
-  }
-}
 
 /** A valid legacy schema-1 Host cannot serve the Native schema-2 contract. */
 export class RemoteNativeUnsupportedError extends Error {
