@@ -39,6 +39,7 @@ import {
   type UpgradeClientHandle,
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
+import { splitComposerRegion } from '../../support/split-process-fixture.ts'
 import {
   assistantMessageText,
   assertReexecRecordOrder,
@@ -311,17 +312,8 @@ async function waitForComposerDraft(
 ): Promise<void> {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
-    const viewport = (await client.text()).split('\n')
-    const separators: number[] = []
-    for (let index = 0; index < viewport.length; index += 1) {
-      if (/^─+$/u.test(viewport[index].trim())) separators.push(index)
-    }
-    if (separators.length > 0) {
-      const top = separators.length >= 2 ? separators[separators.length - 2] : separators[separators.length - 1]
-      const bottom = separators.length >= 2 ? separators[separators.length - 1] : viewport.length
-      const composer = viewport.slice(top + 1, bottom).join('\n')
-      if (composer.includes('❯') && composer.includes(needle)) return
-    }
+    const composer = splitComposerRegion(await client.text())?.composer
+    if (composer !== undefined && composer.includes('❯') && composer.includes(needle)) return
     await sleep(50)
   }
   throw new Error(`${label}: the editor composer never contained the test probe`)

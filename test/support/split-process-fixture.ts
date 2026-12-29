@@ -1568,17 +1568,47 @@ function stripRuleChrome(line: string): string {
 /** Observe the exact composer seat between the painted rules. The draft is
  *  RAW user text: never a log/placeholder whitelist decision. An ambiguous
  *  seat is refused; no synthetic key is sent by the observer. */
-export function observeComposer(frame: string): ComposerObservation {
+function isEditorTopBorder(line: string): boolean {
+  const stripped = stripRuleChrome(line)
+  return /^─+$/u.test(stripped.trim()) || (stripped.startsWith('── ') && stripped.includes('─'))
+}
+
+function isEditorBottomBorder(line: string): boolean {
+  return /^─+$/u.test(stripRuleChrome(line).trim())
+}
+
+/** Split the painted frame into the composer region between the editor's
+ *  top and bottom rules. The top rule may carry the embedded working status
+ *  (`── 🐋 Working... ───`), and shell modes use `!` / `!!` prompts, so the
+ *  border lines anchor the region instead of a prompt glyph. */
+export function splitComposerRegion(frame: string): { composer: string; below: string } | undefined {
   const lines = frame.split('\n')
-  const ruleLines = lines.map(line => /^─+/u.test(line.trim()) ? stripRuleChrome(line) : line)
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return { kind: 'ambiguous' }
-  const rules: number[] = []
-  ruleLines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
-  const top = rules.filter(index => index < marker).at(-1)
-  const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return { kind: 'ambiguous' }
-  const composer = lines.slice(top + 1, bottom)
+  let bottom = -1
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (isEditorBottomBorder(lines[index]!)) {
+      bottom = index
+      break
+    }
+  }
+  if (bottom <= 0) return undefined
+  let top = -1
+  for (let index = bottom - 1; index >= 0; index -= 1) {
+    if (isEditorTopBorder(lines[index]!)) {
+      top = index
+      break
+    }
+  }
+  if (top < 0) return undefined
+  return {
+    composer: lines.slice(top + 1, bottom).join('\n'),
+    below: lines.slice(bottom + 1).join('\n'),
+  }
+}
+
+export function observeComposer(frame: string): ComposerObservation {
+  const region = splitComposerRegion(frame)
+  if (region === undefined) return { kind: 'ambiguous' }
+  const composer = region.composer.split('\n')
   const seat = composer.findIndex(line => line.includes('❯'))
   if (seat < 0 || composer.some((line, index) => index !== seat && line.trim() !== '')) {
     return { kind: 'ambiguous' }

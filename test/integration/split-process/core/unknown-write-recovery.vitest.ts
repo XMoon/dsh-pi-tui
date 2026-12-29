@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  splitComposerRegion,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
@@ -49,15 +50,7 @@ async function waitFrame(client: SplitProcessClient, text: string, label: string
 }
 
 function composerOf(frame: string): string | undefined {
-  const lines = frame.split('\n')
-  const marker = lines.findLastIndex(line => line.includes('❯'))
-  if (marker < 0) return undefined
-  const rules: number[] = []
-  lines.forEach((line, index) => { if (/^─+$/u.test(line.trim())) rules.push(index) })
-  const top = rules.filter(index => index < marker).at(-1)
-  const bottom = rules.find(index => index > marker)
-  if (top === undefined || bottom === undefined) return undefined
-  return lines.slice(top + 1, bottom).join('\n')
+  return splitComposerRegion(frame)?.composer
 }
 
 async function exitChat(client: SplitProcessClient, label: string): Promise<void> {

@@ -33,6 +33,7 @@ import {
   type UpgradeClientHandle,
   type UpgradeScene,
 } from '../../support/split-upgrade-fixture.ts'
+import { splitComposerRegion } from '../../support/split-process-fixture.ts'
 import {
   assistantMessageText,
   assertReexecRecordOrder,
@@ -407,15 +408,7 @@ function assertCredentialStorePreserved(
 }
 
 async function paintedComposer(client: UpgradeClientHandle): Promise<string | undefined> {
-  const viewport = (await client.text()).split('\n')
-  const separators: number[] = []
-  for (let index = 0; index < viewport.length; index += 1) {
-    if (/^─+$/u.test(viewport[index]!.trim())) separators.push(index)
-  }
-  if (separators.length === 0) return undefined
-  const top = separators.length >= 2 ? separators[separators.length - 2]! : separators[separators.length - 1]!
-  const bottom = separators.length >= 2 ? separators[separators.length - 1]! : viewport.length
-  return viewport.slice(top + 1, bottom).join('\n')
+  return splitComposerRegion(await client.text())?.composer
 }
 
 async function waitForComposerDraft(

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
-import { composerDraft, matchesKnownDraft, observeComposer } from '../support/split-process-fixture.ts'
+import { composerDraft, matchesKnownDraft, observeComposer, splitComposerRegion } from '../support/split-process-fixture.ts'
 
 const RULE = '─'.repeat(40)
 
@@ -48,4 +48,17 @@ test('matches a bare command with its own command-menu filter, never with argume
   assert.equal(matchesKnownDraft('logi', '/login'), false)
   assert.equal(matchesKnownDraft('/login key', '/login key'), true)
   assert.equal(matchesKnownDraft('login key', '/login key'), false)
+})
+
+test('accepts the embedded working status in the editor top border', () => {
+  const busyRule = `── 🐋 Working... ${'─'.repeat(30)}`
+  assert.deepEqual(observeComposer([busyRule, '❯ draft', RULE].join('\n')), { kind: 'draft', text: 'draft' })
+  assert.deepEqual(observeComposer([busyRule, '❯', RULE].join('\n')), { kind: 'empty' })
+})
+
+test('reads shell-mode composer regions between plain or busy borders', () => {
+  const busyRule = `── 🐋 Working... ${'─'.repeat(30)}`
+  assert.equal(splitComposerRegion([RULE, '!', RULE].join('\n'))?.composer, '!')
+  assert.equal(splitComposerRegion([busyRule, '!!', RULE].join('\n'))?.composer, '!!')
+  assert.equal(splitComposerRegion([busyRule, '! ls', RULE, 'footer'].join('\n'))?.below, 'footer')
 })
