@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -11,6 +11,8 @@ import {
 	deleteKittyImage,
 	deleteKittyImagePlacement,
 	encodeKitty,
+	getMaxKittyImageRows,
+	registerKittyImageMetadata,
 	resetCapabilitiesCache,
 	setCapabilities,
 	setCellDimensions,
@@ -153,7 +155,98 @@ describe("TUI render scheduling", () => {
 		assert.deepStrictEqual(component.lines, ["typed"]);
 		tui.stop();
 	});
+
+	it("spaces out content frames by twice their median cost", async () => {
+		const { tui, component, lastFrameStart } = startSlowTui();
+
+		component.lines = ["next"];
+		tui.requestRender();
+		const frameAt = await waitForRenderOf(component);
+
+		// Five 40 ms frames make the interval 80 ms, measured from the start of the last frame.
+		assert.ok(frameAt - lastFrameStart >= 75, `content frame after ${frameAt - lastFrameStart} ms`);
+		tui.stop();
+	});
+
+	it("does not space out frames after a single slow frame", async () => {
+		// The median of the last five costs is 2 ms; their average would make the interval about 70 ms.
+		const { tui, component, lastFrameStart } = startSlowTui([160, 2, 2, 2, 2]);
+
+		component.lines = ["next"];
+		tui.requestRender();
+		const frameAt = await waitForRenderOf(component);
+
+		assert.ok(frameAt - lastFrameStart < 50, `content frame after ${frameAt - lastFrameStart} ms`);
+		tui.stop();
+	});
+
+	it("renders a view change at the minimum interval after expensive frames", async () => {
+		const { tui, component, lastFrameStart } = startSlowTui();
+
+		tui.requestViewChange();
+		const frameAt = await waitForRenderOf(component);
+
+		assert.ok(frameAt - lastFrameStart < 75, `view frame after ${frameAt - lastFrameStart} ms`);
+		tui.stop();
+	});
+
+	it("lets a view change preempt a content frame waiting for its longer interval", async () => {
+		const { tui, component, lastFrameStart } = startSlowTui();
+
+		component.lines = ["next"];
+		tui.requestRender();
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		tui.requestViewChange();
+		const frameAt = await waitForRenderOf(component);
+
+		assert.ok(frameAt - lastFrameStart < 75, `frame after ${frameAt - lastFrameStart} ms`);
+		tui.stop();
+	});
 });
+
+/** A component whose render takes `costMs` of wall time and records when each render started. */
+class SlowComponent extends TestComponent {
+	costMs = 40;
+	renderStarts: number[] = [];
+
+	override render(width: number): string[] {
+		this.renderStarts.push(performance.now());
+		const end = performance.now() + this.costMs;
+		while (performance.now() < end) {}
+		return super.render(width);
+	}
+}
+
+class ViewChangeTui extends TuiMainScreen {
+	requestViewChange(): void {
+		this.requestViewRender();
+	}
+}
+
+/** Start a TUI whose last frames took `costs` ms each, by default five frames of 40 ms. */
+function startSlowTui(costs = [40, 40, 40, 40, 40]): {
+	tui: ViewChangeTui;
+	component: SlowComponent;
+	lastFrameStart: number;
+} {
+	const tui = new ViewChangeTui(new VirtualTerminal(40, 10));
+	const component = new SlowComponent();
+	component.lines = ["initial"];
+	tui.addChild(component);
+	tui.start();
+	for (const cost of costs) {
+		component.costMs = cost;
+		tui.renderNow();
+	}
+	component.costMs = 0;
+	return { tui, component, lastFrameStart: component.renderStarts.at(-1)! };
+}
+
+async function waitForRenderOf(component: SlowComponent): Promise<number> {
+	const count = component.renderStarts.length;
+	while (component.renderStarts.length === count) await new Promise((resolve) => setTimeout(resolve, 1));
+	return component.renderStarts.at(-1)!;
+}
 
 describe("TUI debug logging", () => {
 	it("writes redraw logs to the provided directory", async () => {
@@ -178,6 +271,40 @@ describe("TUI debug logging", () => {
 });
 
 describe("TUI bounded render output", () => {
+	it("does not write duplicate cursor markers to the terminal", () => {
+		const terminal = new BoundedWriteTerminal();
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		// Regression for #9257: terminals may render the payload of a leaked APC marker.
+		component.lines = [`\x1b[31m界🙂\x1b[0m${CURSOR_MARKER} world${CURSOR_MARKER}`];
+		tui.addChild(component);
+
+		tui.renderNow();
+
+		const output = terminal.writes.join("");
+		assert.ok(output.includes("\x1b[31m界🙂\x1b[0m world"), "visible styled text should be preserved");
+		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
+		assert.ok(output.includes("\x1b[5G"), "the first marker should keep the cursor at visible column 4");
+	});
+
+	it("does not write cursor markers from other visible or scrollback lines", () => {
+		const terminal = new BoundedWriteTerminal();
+		terminal.rows = 2;
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		// Regression for #9257: cursor extraction must not leave markers on other rendered lines.
+		component.lines = [`offscreen${CURSOR_MARKER}`, `a${CURSOR_MARKER}`, `visible-b${CURSOR_MARKER}`];
+		tui.addChild(component);
+
+		tui.renderNow();
+
+		const output = terminal.writes.join("");
+		assert.ok(output.includes("offscreen"), "full renders should preserve scrollback content");
+		assert.ok(output.includes("a"), "full renders should preserve other visible lines");
+		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
+		assert.ok(output.includes("\x1b[10G"), "the bottom visible marker should determine the cursor column");
+	});
+
 	it("splits a large full render without changing its output", () => {
 		const terminal = new BoundedWriteTerminal();
 		const tui = new TuiMainScreen(terminal);
@@ -290,6 +417,7 @@ describe("TUI overwide line handling without configured log directory", () => {
 			rmSync(crashDir, { recursive: true, force: true });
 		}
 	});
+
 });
 
 describe("TUI Kitty image cleanup", () => {
@@ -337,7 +465,7 @@ describe("TUI Kitty image cleanup", () => {
 		}
 	});
 
-	it("falls back to full redraw when Kitty image pre-clear would scroll", async () => {
+	it("falls back to full redraw when a Kitty image is taller than the screen", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
@@ -363,7 +491,7 @@ describe("TUI Kitty image cleanup", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			assert.ok(tui.fullRedraws > redrawsBeforeImage, "unsafe image pre-clear should force a full redraw");
+			assert.ok(tui.fullRedraws > redrawsBeforeImage, "an image taller than the screen should force a full redraw");
 			assert.ok(terminal.getWrites().includes("\x1b[2J"), "fallback should clear and fully redraw");
 
 			tui.stop();
@@ -373,7 +501,8 @@ describe("TUI Kitty image cleanup", () => {
 		}
 	});
 
-	it("reserves Kitty image rows before drawing during full redraw fallbacks", async () => {
+	// #12548
+	it("appends Kitty images that scroll the screen without a full redraw", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
@@ -402,7 +531,61 @@ describe("TUI Kitty image cleanup", () => {
 			await terminal.waitForRender();
 
 			const writes = terminal.getWrites();
-			assert.ok(tui.fullRedraws > redrawsBeforeImage, "scrolling image append should force a full redraw");
+			assert.strictEqual(tui.fullRedraws, redrawsBeforeImage, "appended image should stay differential");
+			assert.ok(!writes.includes("\x1b[2J"), "appended image must not clear the screen");
+			assert.ok(!writes.includes("\x1b[3J"), "appended image must not clear the scrollback");
+			assert.ok(
+				writes.includes(`\x1b[2K\r\n\x1b[2K\r\n\x1b[2K\x1b[2A${imageSequence}\x1b[2B`),
+				"reserved rows should scroll into view before the image placement is drawn",
+			);
+
+			const viewport = terminal.getViewport();
+			assert.strictEqual(viewport[0]?.trim(), "l4");
+			assert.strictEqual(viewport[4]?.trim(), "after");
+
+			component.lines = [...component.lines, "more"];
+			tui.requestRender();
+			await terminal.waitForRender();
+			assert.strictEqual(tui.fullRedraws, redrawsBeforeImage, "later output should stay differential");
+			assert.strictEqual(terminal.getViewport()[4]?.trim(), "more");
+
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("reserves Kitty image rows before drawing during full redraws", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 5);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+
+			component.lines = ["l0", "l1", "l2", "l3", "l4"];
+			tui.start();
+			await terminal.waitForRender();
+			const redrawsBeforeImage = tui.fullRedraws;
+			terminal.clearWrites();
+
+			const image = new Image(
+				"AAAA",
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 3 },
+				{ widthPx: 30, heightPx: 30 },
+			);
+			const imageLines = image.render(40);
+			const imageSequence = imageLines[0];
+			component.lines = ["l0", "l1", "l2", "l3", "l4", ...imageLines, "after"];
+			tui.requestRender(true);
+			await terminal.waitForRender();
+
+			const writes = terminal.getWrites();
+			assert.ok(tui.fullRedraws > redrawsBeforeImage, "forced render should be a full redraw");
 			assert.ok(
 				writes.includes(`\r\n\r\n\x1b[2A${imageSequence}\x1b[2B`),
 				"full redraw should reserve visible image rows before drawing the placement",
@@ -674,6 +857,49 @@ describe("TUI Native Kitty overlay preemption (X077)", () => {
 		}
 	});
 
+	it("restores an above-viewport placement anchored beyond the registered image height", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 5);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const gap = getMaxKittyImageRows() + 1;
+			const rows = gap + 1;
+			const image = encodeKitty("AAAA", { columns: 2, rows, imageId: 96, moveCursor: false });
+			component.lines = [
+				image,
+				...Array.from({ length: gap - 1 }, () => ""),
+				"",
+				"viewport 1",
+				"viewport 2",
+				"viewport 3",
+				"viewport 4",
+			];
+			tui.start();
+			await terminal.waitForRender();
+
+			const overlay = new TestComponent();
+			overlay.lines = ["MODAL"];
+			terminal.clearWrites();
+			const handle = tui.showOverlay(overlay, { row: 0, col: 0, width: 10 });
+			tui.renderNow();
+			await terminal.waitForRender();
+			assert.ok(!terminal.getWrites().includes(image), "the overlay hides the image that reaches its row");
+
+			handle.hide();
+			terminal.clearWrites();
+			tui.renderNow();
+			await terminal.waitForRender();
+			assert.ok(terminal.getWrites().includes(image), "the image is drawn again once the overlay closes");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("a preempted native `a=p` placement is removed by placement only", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
@@ -897,7 +1123,7 @@ describe("TUI Native Kitty overlay preemption (X077)", () => {
 		}
 	});
 
-	it("never classifies upload-only, virtual, iTerm2 or plain lines as native placements", async () => {
+	it("never classifies upload-only or virtual lines as native Kitty placements", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
 		try {
@@ -926,10 +1152,12 @@ describe("TUI Native Kitty overlay preemption (X077)", () => {
 			// lines keep their exact bytes instead of yielding the frame.
 			assert.ok(covered.includes(uploadOnly), "the upload-only line keeps its exact bytes");
 			assert.ok(covered.includes(virtual), "the virtual placement keeps its exact bytes");
-			assert.ok(covered.includes(iterm), "the iTerm2 anchor keeps its exact bytes");
+			// iTerm2 overlay preemption is delegated to U1 #12109 (row+column strip).
+			assert.ok(!covered.includes(iterm), "the covered iTerm2 anchor yields its row");
+			assert.ok(terminal.getViewport()[3]?.includes("MODAL"), "the overlay wins the iTerm2 anchor row");
 			assert.ok(
-				[1, 2, 3].every((row) => !terminal.getViewport()[row]?.includes("MODAL")),
-				"upload-only, virtual and iTerm2 rows keep their existing character-driven behaviour",
+				[1, 2].every((row) => !terminal.getViewport()[row]?.includes("MODAL")),
+				"upload-only and virtual rows keep their existing character-driven behaviour",
 			);
 			assert.ok(!covered.includes("\x1b[3J"), "no scrollback clear");
 
@@ -1803,6 +2031,205 @@ describe("TUI differential rendering", () => {
 	});
 });
 
+/** Counts the lines made ready for the terminal per frame. */
+class CountingTuiMainScreen extends TuiMainScreen {
+	preparedLines = 0;
+
+	protected override prepareTextLine(line: string): string {
+		this.preparedLines += 1;
+		return super.prepareTextLine(line);
+	}
+}
+
+// #6665: a frame must not process every transcript line again.
+describe("TUI line reuse", () => {
+	it("reuses unchanged viewport rows and prepares only changed rows", async () => {
+		const terminal = new LoggingVirtualTerminal(20, 5);
+		const tui = new CountingTuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		component.lines = Array.from({ length: 30 }, (_, i) => `Line ${i}`);
+		tui.start();
+		await terminal.waitForRender();
+
+		tui.preparedLines = 0;
+		component.lines = [...component.lines.slice(0, 29), "Status"];
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.strictEqual(tui.preparedLines, 1);
+		assert.deepStrictEqual(terminal.getViewport(), ["Line 25", "Line 26", "Line 27", "Line 28", "Status"]);
+
+		// A changed line above the screen is prepared again; X078 keeps the
+		// committed scrollback untouched instead of forcing a full redraw.
+		tui.preparedLines = 0;
+		terminal.clearWrites();
+		component.lines = ["Changed 0", ...component.lines.slice(1)];
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.strictEqual(tui.preparedLines, 1);
+		assert.ok(!terminal.getWrites().includes("\x1b[2J"), "an above-viewport change must not clear the screen");
+		assert.ok(!terminal.getWrites().includes("\x1b[3J"), "an above-viewport change must not clear scrollback");
+
+		tui.stop();
+	});
+
+	it("clears a removed trailing empty line and appends after it", async () => {
+		const terminal = new LoggingVirtualTerminal(20, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		component.lines = ["top", "a", ""];
+		tui.start();
+		await terminal.waitForRender();
+
+		// The removed row stores "" (lines are kept without their reset), so it must still count as changed.
+		terminal.clearWrites();
+		component.lines = ["top", "a"];
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes("\x1b[2K"), "the removed row is cleared");
+		component.lines = ["top", "a", "b"];
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.deepStrictEqual(terminal.getViewport(), ["top", "a", "b", "", ""]);
+
+		tui.stop();
+	});
+
+	it("resolves fake cursors on screen again when the hardware cursor setting changes", async () => {
+		const terminal = new LoggingVirtualTerminal(20, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const input = new Input();
+		input.setValue("abc");
+		input.handleInput("\x01"); // Ctrl+A: the cursor on "a"
+		const filler = new TestComponent();
+		filler.lines = Array.from({ length: 10 }, (_, i) => `Line ${i}`);
+		tui.addChild(filler);
+		tui.addChild(input);
+		tui.setFocus(input);
+		tui.start();
+		await terminal.waitForRender();
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		terminal.clearWrites();
+		tui.setShowHardwareCursor(true);
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes("> abc"), "the input row is drawn again without its fake cursor");
+		assert.ok(!terminal.getWrites().includes("\x1b[7m"));
+
+		tui.stop();
+	});
+
+	it("restores the rows an overlay covered once it closes", async () => {
+		const terminal = new VirtualTerminal(20, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		component.lines = Array.from({ length: 30 }, (_, i) => `Line ${i}`);
+		tui.start();
+		await terminal.waitForRender();
+
+		const overlay = new TestComponent();
+		overlay.lines = ["OVERLAY"];
+		const handle = tui.showOverlay(overlay, { width: 10, anchor: "top-left" });
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport()[0]?.startsWith("OVERLAY"));
+
+		handle.hide();
+		await terminal.waitForRender();
+		assert.deepStrictEqual(terminal.getViewport(), ["Line 25", "Line 26", "Line 27", "Line 28", "Line 29"]);
+
+		tui.stop();
+	});
+
+	it("draws an image again after an overlay hid it", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		const reach = getMaxKittyImageRows() + 3;
+		const image = encodeKitty("AAAA", { columns: 2, rows: reach, imageId: 93, moveCursor: false });
+		component.lines = [image, "Line 1", "Line 2", "Line 3", "Line 4"];
+		tui.start();
+		await terminal.waitForRender();
+
+		const overlay: Component = { render: () => ["OVERLAY"], invalidate: () => {} };
+		const handle = tui.showOverlay(overlay, { width: 10, anchor: "top-left" });
+		await terminal.waitForRender();
+		assert.ok(!terminal.getViewport()[0]?.includes(image), "the overlay hides the covered image row");
+
+		terminal.clearWrites();
+		handle.hide();
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes(image), "the image line is drawn again once the overlay closes");
+
+		tui.stop();
+	});
+
+	it("redraws former image rows after restoring render state, also when they became empty", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const first = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		first.addChild(component);
+		component.lines = ["top", encodeKitty("AAAA", { columns: 2, rows: 1, imageId: 95, moveCursor: false })];
+		first.start();
+		await terminal.waitForRender();
+		const state = first.captureRenderState();
+		first.stop({ preserveScreen: true });
+
+		const second = new TuiMainScreen(terminal);
+		second.addChild(component);
+		second.restoreRenderState(state);
+		component.lines = ["top", ""];
+		terminal.clearWrites();
+		second.start();
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes("\x1b[2K"), "the former image row is cleared");
+
+		second.stop();
+	});
+
+	it("redraws restored image rows instead of reusing stale viewport inputs", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		const image = encodeKitty("AAAA", { columns: 2, rows: 1, imageId: 97, moveCursor: false });
+		component.lines = ["top", image];
+		tui.start();
+		await terminal.waitForRender();
+		tui.restoreRenderState(tui.captureRenderState());
+		terminal.clearWrites();
+		tui.renderNow();
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes(image), "the restored image row is prepared and redrawn");
+		tui.stop();
+	});
+
+	it("deletes images of reused rows above the screen during full redraws", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		const image = encodeKitty("AAAA", { columns: 2, rows: 1, imageId: 91, moveCursor: false });
+		const lines = [image, ...Array.from({ length: 10 }, (_, i) => `Line ${i}`)];
+		component.lines = lines;
+		tui.start();
+		await terminal.waitForRender();
+		component.lines = [...lines.slice(0, 10), "Status"];
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		terminal.clearWrites();
+		terminal.resize(50, 5);
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes(deleteKittyImage(91)));
+
+		tui.stop();
+	});
+});
+
 describe("Container width clamp (dsh-pi-tui divergence X032)", () => {
 	it("clamps non-positive widths to 1 before rendering children", () => {
 		const container = new Container();
@@ -1969,9 +2396,8 @@ describe("TUI fake cursor", () => {
 		const terminal = new LoggingVirtualTerminal(20, 5);
 		const tui: TUI = new TuiMainScreen(terminal);
 		const input = new Input();
-		// Fork X040: setValue places the cursor at the end, so ask for the
-		// historical clamped cursor to paint the FIRST cell.
-		input.setValue("abc", { cursor: "preserve" });
+		input.setValue("abc");
+		input.handleInput("\x01"); // Ctrl+A: the cursor on "a"
 		tui.addChild(input);
 		tui.setFocus(input);
 		tui.start();
@@ -1991,7 +2417,8 @@ describe("TUI fake cursor", () => {
 		const terminal = new LoggingVirtualTerminal(20, 5);
 		const tui: TUI = new TuiMainScreen(terminal, true);
 		const input = new Input();
-		input.setValue("abc", { cursor: "preserve" });
+		input.setValue("abc");
+		input.handleInput("\x01"); // Ctrl+A: the cursor on "a"
 		tui.addChild(input);
 		tui.start();
 		await terminal.waitForRender();

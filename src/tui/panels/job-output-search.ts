@@ -44,7 +44,7 @@ import { color } from '../theme/runtime.ts'
  * beyond this read-only renderer surface.
  */
 export interface JobSearchTextSource {
-  render(width: number): string[]
+  render(width: number): readonly string[]
 }
 
 /** The ONE search state machine of the Job Output. */
@@ -496,7 +496,7 @@ export class JobOutputSearch {
   /** The decorated Output rows: the original rendered lines, with every visible
    *  occurrence weak-highlighted and the current one strongly highlighted. Row
    *  count and visible width are never changed. */
-  bodyLines(width: number): string[] {
+  bodyLines(width: number): readonly string[] {
     const lines = this.text.render(width)
     if (this.modeValue === 'inactive' || !this.searchableValue) return lines
     const epoch = this.ensureEpoch(width)

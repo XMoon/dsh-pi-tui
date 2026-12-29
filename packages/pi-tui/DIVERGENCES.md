@@ -8,15 +8,15 @@
 
 - Upstream repository: `earendil-works/pi`
 - Package: `packages/tui`
-- Tag: `v1.5.0`
-- Pinned commit: `f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Tag: `v1.12.0`
+- Pinned commit: `145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 ## Audit snapshot
 
-- Audited local source commit: `488a633374014646d16dee197017ad3283c7c3eb`
-- Branch audited: `chore/pi-tui-retire-dead-divs`
+- Audited local source commit: `e55bb2e0acefbf3b11e8473a19a1e93d404e1e0a`
+- Branch audited: `chore/pi-tui-v1.12.0-revendor`
 - Audit date: `2026-12-29`
-- Upstream reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Upstream reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Kimi reference snapshot: `MoonshotAI/kimi-code@9e881528a89945a373002b0b229f91735e8f2c4f`
 - Snapshot policy: Reference snapshots and auditedSourceCommit are audit evidence, not continuous views of repository HEAD. Refresh them only during an explicit re-vendor, divergence re-audit, retirement evaluation, or upstream-equivalence review.
 
@@ -33,6 +33,11 @@
 - X031 was superseded by an explicit Owner product decision: the fork CjkBoundaryUrlTokenizer and its balanced-full-width-parenthesis rule were deleted, the official v1.5.0 MarkdownTokenizer bare-URL punctuation boundary is the sole policy, and the intentionally changed visible behavior is recorded instead of claiming semantic equivalence.
 - Host compatibility was migrated with the minimum edits: synchronous Terminal.restoreOnExit forwarding in the two graphics facades, the derived Frame viewport-capture getter, the Host SearchablePicker page-key ownership flag, and marked-cjk-friendly as a root runtime dependency of the bundled fork.
 - PR 1 pre-revendor DIV retirement audit on pinned v1.5.0: retired X014 (layout maxWidthCache), X024 (line-head 1-3 space strip), X042/X061/X062 and the SettingsList portion of X007; deleted zero-caller TuiApp.openSettings, SettingsListRowHandle, SettingsListOpenOptions and settingsListTheme; moved RowBudgetAware to Host src/tui/components/frame.ts; restored packages/pi-tui/src/components/settings-list.ts byte-identical to f9a26365; migrated generic overlay tests to app.openPicker; and regenerated DIVERGENCES.md.
+- v1.12.0 diff-first re-vendor PR 2: extracted the exact U0 (v1.5.0, f9a26365568127461c47a07a37dcb42c140a3ac5) and U1 (v1.12.0, 145f6b3a1f9239e82e587ad60a17290227ae1b55) trees from the upstream Git checkout, ran a per-file `git merge-file -p --diff3 U1 U0 L` for every bilateral source/test file, and reconciled each conflict by hand against the upstream implementation, the fork contracts and their real callers (ChildLines/X081/X051/X018/X032, hideImagesUnderOverlay/X077/X080, TuiMainScreen 6-step prepareFrame with X009/X033/X035/X073/X078/#12597, Editor X004B/X050/X063/X064, Markdown X076/#12045, and the Host readonly string[] consumers).
+- X035 Entry Gate executed before freezing main-screen source: 9 Latin-square paired rounds across all 11 X035_WORKLOADS via scripts/bench/div-cache-ab.mts with isolated Candidate A (U1 #12991 prepareFrame only) and Candidate B (+ thin viewport-row reuse in Step 6) dist/index.mjs snapshots. All 11 workloads produced identical 32-bit FNV terminal write-stream hashes; the 100%-dirty control median ratio was 1.0006x inside [0.95x, 1.05x]; x035-corpus-wide U1_ONLY/U1_PLUS_VIEWPORT ratio was 1.1408x with sign test 9/9 (>1.10x), so Path B was taken. The temporary temp/x035-ab/ snapshots and raw results were deleted after recording the medians/sign tests/hashes here and in the PR.
+- v1.12.0 ledger refresh: re-pinned all 82 records to 145f6b3a, retired X030 and X039 as ABSORBED_UPSTREAM and X040 as SUPERSEDED to U1 Input.setValue, kept X035 ACTIVE with the Entry Gate Path B evidence and dropped its asciiVisibleWidthEarlyExit helper, shrank X080.files to src/tui-alt-screen.ts after delegating main-screen iTerm2 overlay preemption to U1 #12109 hideImagesUnderOverlay, and refreshed the X077/X050/X004B/X064/X052/X076 audit notes plus drifted Host/test paths.
+- Host compatibility under U1 #11968 view-only scroll reuse: JobInspectorPanel now requests a content render from its effective-viewport-move callbacks so the Job follow/pressed chrome stays synchronized with wheel/manual scrolling; no fork divergence was added, and all existing Host Job Output and Job Inspector tests pass on the final candidate.
+- External final-review fixes at e55bb2e0acefbf3b11e8473a19a1e93d404e1e0a: moved X051 liveFocusedChild invalidation into Container[RENDER_CHILD_LINES] so nested plain containers observe direct children mutation; fixed #12045 image hard-break split metadata so only image split rows become layout and trailing text keeps copyable content spans; aligned Markdown proof hidden-link detection with resolveLink/defaultLinkUrl and showLinkUrls; preserved X078 previousKittyRows prefix symmetry in commitMergedFrame; added three regression tests.
 
 ## Audit rules
 
@@ -66,12 +71,11 @@
 ## Host relocation audit
 
 - `DROPPED`: `X013` — No known in-repo vendor, host, public, or behavioral consumer remains; external use of this private package behavior is unverified. The host busy indicator is WorkingIndicator.
-- `DELIBERATELY_KEPT`: `X030` — A host copy of decodePrintableKey would duplicate the implementation; the package exports map exposes only the root entry.
-- `MOVED_TO_HOST`: `X001`, `X002`, `X041` — The DSH searchable picker behavior moved to the Host-owned src/tui/pickers/searchable-picker.ts SearchablePicker (guarded by test/searchable-picker.test.ts); the vendored SelectList is restored to the pinned upstream baseline.
-- `NOT_MOVABLE`: `X004A`, `X004B`, `X005`, `X006`, `X007`, `X008`, `X009`, `X010`, `X016`, `X018`, `X020`, `X021`, `X022`, `X023`, `X025`, `X027`, `X028`, `X029`, `X031`, `X032`, `X033`, `X034`, `X035`, `X036`, `X037`, `X038`, `X039`, `X040`, `X043`, `X044`, `X045`, `X046`, `X047` — The behavior is vendor-internal, terminal-owned, protocol-owned, performance-owned, or requires metadata unavailable at a host wrapper boundary.
+- `MOVED_TO_HOST`: `X001`, `X002`, `X041` — The DSH searchable picker behavior moved to the Host-owned src/tui/pickers/searchable-picker.ts SearchablePicker (guarded by test/tui/searchable-picker.vitest.ts); the vendored SelectList is restored to the pinned upstream baseline.
+- `NOT_MOVABLE`: `X004A`, `X004B`, `X005`, `X006`, `X007`, `X008`, `X009`, `X010`, `X016`, `X018`, `X020`, `X021`, `X022`, `X023`, `X025`, `X027`, `X028`, `X029`, `X031`, `X032`, `X033`, `X034`, `X035`, `X036`, `X037`, `X038`, `X043`, `X044`, `X045`, `X046`, `X047` — The behavior is vendor-internal, terminal-owned, protocol-owned, performance-owned, or requires metadata unavailable at a host wrapper boundary.
 - `UPSTREAM_LEVER`: `X005`, `X006`, `X007`, `X008`, `X016`, `X021`, `X033`, `X035`, `X048`, `X049`, `X050`, `X051` — Generic improvements may be proposed upstream; an upstream issue or similar implementation is not absorption evidence.
-- `SUPERSEDED`: `X012`, `X019` — X012's explicit fuzzy tie-break is redundant under the supported stable-sort runtime contract; X019's Text no-op dispose shim is replaced by Loader-owned X007 cleanup without a base super call.
-- `ABSORBED_UPSTREAM`: `X011` — The pinned v1.1.0 Earendil input.ts clips Input prompts at extremely narrow widths; direct width-0/1 regressions guard the absorbed behavior.
+- `SUPERSEDED`: `X012`, `X019`, `X040` — X012's explicit fuzzy tie-break is redundant under the supported stable-sort runtime contract; X019's Text no-op dispose shim is replaced by Loader-owned X007 cleanup without a base super call. X040 is superseded by U1 Input.setValue end-placement + undo-step semantics (the unexported preserve option was removed).
+- `ABSORBED_UPSTREAM`: `X011`, `X030`, `X039` — Upstream absorbed X011 (Input prompt clipping), X030 (decodePrintableKey root export) and X039 (WIDTH_CACHE_SIZE 4096) by v1.12.0; direct fork regressions guard the absorbed behavior and no fork hunk remains.
 - `NOT_MOVABLE`: `X048` — Input prompt mouse click geometry is a public component contract inside the vendored fork; a host wrapper cannot equivalently fix the Input's own coordinate mapping, and the fix depends on visibleWidth(this.prompt) which is vendor-internal.
 - `NOT_MOVABLE`: `X049` — AltScreenSearchComponent owns its PRIVATE query Input; the host cannot reach or rewire that Input, so the mouse-forwarding seam must live inside the vendored fork's alt-screen search component.
 - `NOT_MOVABLE`: `X050` — Editor visual-line/wrapped-segment cursor mapping and slash-autocomplete click-submit are internal Editor semantics (two distinct bugs confirmed against the pinned v1.1.0 baseline); they cannot be reproduced through the public Editor surface from a host wrapper.
@@ -91,12 +95,12 @@
 - `AutocompleteProvider additionalBasePaths` — `NO_HOST_CONSUMER`: MentionProvider owns multi-root fan-out through HostFilePort rather than the old provider option.
 - `inlineSkill Enter carve-out` — `PRODUCT_DECISION`: DSH has no mid-prompt inline-skill token; slash commands submit on Enter.
 - `getLayoutRoot` — `NO_CONSUMER`: No vendor or host call path was found.
-- `WIDTH_CACHE_SIZE 512` — `RESTORED_AS_X039`: Retained as active X039 pending an isolated reproducible 4096-versus-512 CJK burst benchmark; the current X035 benchmark's incidental CJK lines do not establish a benefit.
+- `WIDTH_CACHE_SIZE 512` — `ABSORBED_UPSTREAM`: Upstream v1.12.0 raised WIDTH_CACHE_SIZE to 4096 identically; local X039 is ABSORBED_UPSTREAM and the stale 512 restore entry is retired.
 
 ## Summary
 
 - Records: 82
-- Statuses: `ABSORBED_UPSTREAM`: 4, `ACTIVE`: 60, `MOVED_TO_HOST`: 4, `REMOVED_UNUSED`: 9, `SUPERSEDED`: 5
+- Statuses: `ABSORBED_UPSTREAM`: 6, `ACTIVE`: 57, `MOVED_TO_HOST`: 4, `REMOVED_UNUSED`: 9, `SUPERSEDED`: 6
 
 | ID | Status | Risk | Categories | Upstream equivalence |
 | --- | --- | --- | --- | --- |
@@ -130,7 +134,7 @@
 | X027 | REMOVED_UNUSED | MEDIUM | BUGFIX_MISSING_UPSTREAM | YES |
 | X028 | ACTIVE | CRITICAL | HARD_HOST_API | NO |
 | X029 | ACTIVE | HIGH | HARD_HOST_API | NO |
-| X030 | ACTIVE | HIGH | HARD_HOST_API | NO |
+| X030 | ABSORBED_UPSTREAM | HIGH | HARD_HOST_API | YES |
 | X031 | SUPERSEDED | MEDIUM | BUGFIX_MISSING_UPSTREAM | NO |
 | X032 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
 | X033 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
@@ -139,8 +143,8 @@
 | X036 | ACTIVE | HIGH | HARD_HOST_API | NO |
 | X037 | ACTIVE | CRITICAL | HARD_HOST_API, PUBLIC_COMPONENT_CONTRACT | NO |
 | X038 | REMOVED_UNUSED | HIGH | BUGFIX_MISSING_UPSTREAM | YES |
-| X039 | ACTIVE | MEDIUM | PERF_HOST_DEPENDENT | NO |
-| X040 | ACTIVE | HIGH | PUBLIC_COMPONENT_CONTRACT | NO |
+| X039 | ABSORBED_UPSTREAM | MEDIUM | PERF_HOST_DEPENDENT | YES |
+| X040 | SUPERSEDED | HIGH | PUBLIC_COMPONENT_CONTRACT | YES |
 | X041 | MOVED_TO_HOST | HIGH | HARD_HOST_API, PUBLIC_COMPONENT_CONTRACT | NO |
 | X042 | MOVED_TO_HOST | HIGH | PUBLIC_COMPONENT_CONTRACT | NO |
 | X043 | ACTIVE | CRITICAL | HARD_HOST_API | NO |
@@ -191,8 +195,8 @@
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/select-list.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -234,18 +238,18 @@ The host needs searchable, grouped, pageable, and responsively bounded pickers w
 
 #### Guarding tests
 
-- test/searchable-picker.test.ts: search, groups, paging, setFilter, and zero-match navigation
+- test/tui/searchable-picker.vitest.ts: search, groups, paging, setFilter, and zero-match navigation
 - test/tui/model-picker.vitest.ts: /model model list exercises SearchablePicker search, grouping, identity selection, row budget, and the immediate loading/in-place hydration lifecycle
-- test/session-picker-loading.test.ts and picker integration coverage
+- test/app/session-picker-loading.vitest.ts and picker integration coverage
 - test/session-categories.test.ts: categorized picker query carry
 - test/sessions.test.ts: PickerHandle.setItems and initialQuery
 - test/integration/advanced-broker.vitest.ts: mounted ui.select selection, cancellation, abort and owner unload; test/extension/advanced-cordis-lifecycle.vitest.ts: imperative UI without a mounted surface settles immediately
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - Relevant issues/PRs:
@@ -259,15 +263,15 @@ The host needs searchable, grouped, pageable, and responsively bounded pickers w
 
 #### Replacement mapping
 
-- SelectList search/group/page/row-budget behavior -> Host owner src/tui/pickers/searchable-picker.ts SearchablePicker -> guarded by test/searchable-picker.test.ts
+- SelectList search/group/page/row-budget behavior -> Host owner src/tui/pickers/searchable-picker.ts SearchablePicker -> guarded by test/tui/searchable-picker.vitest.ts
 - TuiApp openPicker/categorized picker -> Host SearchablePicker API -> existing PickerHandle remains the Host-facing adapter
 - advanced ui.select -> TuiApp.openPicker -> SearchablePicker -> advanced broker/lifecycle tests
 
 #### Retirement evidence
 
 - packages/pi-tui/src/components/select-list.ts restored byte-identical to pinned upstream b79e4cc (diff empty)
-- test/searchable-picker.test.ts green: search, groups, page keys, zero-match navigation, row budget
-- test/session-picker-loading.test.ts, test/session-categories.test.ts, test/sessions.test.ts, test/advanced-broker.test.ts, test/advanced-cordis-lifecycle.test.ts green
+- test/tui/searchable-picker.vitest.ts green: search, groups, page keys, zero-match navigation, row budget
+- test/app/session-picker-loading.vitest.ts, test/session-categories.test.ts, test/sessions.test.ts, test/integration/advanced-broker.vitest.ts, test/extension/advanced-cordis-lifecycle.vitest.ts green
 - fork typecheck/test/build, surface compat, divergence ledger, strict vendor diff, root build/typecheck/test:bundle green
 
 #### Audit record
@@ -281,8 +285,8 @@ The host needs searchable, grouped, pageable, and responsively bounded pickers w
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/components/select-list.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -320,16 +324,16 @@ Open host pickers receive asynchronously enriched rows and must refresh without 
 
 #### Guarding tests
 
-- test/searchable-picker.test.ts: setItems and selected-by-value/search preservation
-- test/session-picker-loading.test.ts: asynchronous title refresh/query preservation
+- test/tui/searchable-picker.vitest.ts: setItems and selected-by-value/search preservation
+- test/app/session-picker-loading.vitest.ts: asynchronous title refresh/query preservation
 - test/sessions.test.ts: setItems with default selection
-- test/searchable-picker.test.ts covers the moved-selection refresh regression (non-default selected row during enrichment)
+- test/tui/searchable-picker.vitest.ts covers the moved-selection refresh regression (non-default selected row during enrichment)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - Relevant issues/PRs:
@@ -342,20 +346,20 @@ Open host pickers receive asynchronously enriched rows and must refresh without 
 
 #### Replacement mapping
 
-- SelectList.setItems query/selection preservation -> SearchablePicker.setItems -> test/searchable-picker.test.ts
-- session picker enrichment refresh -> TuiApp PickerHandle.setItems -> SearchablePicker.setItems -> test/session-picker-loading.test.ts and test/sessions.test.ts
+- SelectList.setItems query/selection preservation -> SearchablePicker.setItems -> test/tui/searchable-picker.vitest.ts
+- session picker enrichment refresh -> TuiApp PickerHandle.setItems -> SearchablePicker.setItems -> test/app/session-picker-loading.vitest.ts and test/sessions.test.ts
 
 #### Retirement evidence
 
 - packages/pi-tui/src/components/select-list.ts restored byte-identical to pinned upstream b79e4cc (diff empty)
-- test/searchable-picker.test.ts green: setItems re-applies the canonical query and preserves a surviving selected value; removed-value fallback covered
+- test/tui/searchable-picker.vitest.ts green: setItems re-applies the canonical query and preserves a surviving selected value; removed-value fallback covered
 - dynamic session enrichment integration tests green
 - fork typecheck/test/build, surface compat, divergence ledger, strict vendor diff, root build/typecheck/test:bundle green
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Relocated to the Host-owned SearchablePicker.setItems; the moved-selection regression is now covered by test/searchable-picker.test.ts.
+- Notes: Relocated to the Host-owned SearchablePicker.setItems; the moved-selection regression is now covered by test/tui/searchable-picker.vitest.ts.
 
 ### X003 — Editor multi-line insert cursor
 
@@ -363,8 +367,8 @@ Open host pickers receive asynchronously enriched rows and must refresh without 
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -402,9 +406,9 @@ The former patch wrote a grapheme count into a code-unit cursor field. That coul
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -436,8 +440,8 @@ The former patch wrote a grapheme count into a code-unit cursor field. That coul
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -475,13 +479,13 @@ Large bracketed pastes must not retain an unbounded duplicate registry in memory
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: oversize 300 KiB paste inline expansion and undo behavior
-- test/editor-registry.test.ts: host replacement and marker ownership
+- test/extension/editor-registry.vitest.ts: host replacement and marker ownership
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -512,8 +516,8 @@ Large bracketed pastes must not retain an unbounded duplicate registry in memory
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`, `src/undo-stack.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -522,7 +526,7 @@ Editor snapshots already detach their mutable containers. UndoStack must retain 
 #### Changed surface
 
 - pushUndoSnapshot shallow-copies lines and paste entries
-- UndoStack.push stores the already-detached snapshot without a second whole-document clone
+- UndoStack.push stores the already-detached snapshot without structuredClone and enforces UNDO_STACK_LIMIT=1000 FIFO eviction, returning the evicted snapshot for Editor image-ref cleanup
 
 #### Dependency map
 
@@ -549,20 +553,20 @@ Editor snapshots already detach their mutable containers. UndoStack must retain 
 
 #### Guarding tests
 
-- packages/pi-tui/test/editor.test.ts: undo isolation and large-paste snapshot behavior
-- packages/pi-tui/src/undo-stack.ts: source-level ownership audited; no standalone undo-stack test file
+- packages/pi-tui/test/undo-stack.test.ts: X004B caller-detached storage and FIFO eviction return value plus UNDO_STACK_LIMIT=1000
+- packages/pi-tui/test/editor.test.ts: undo isolation, large-paste snapshot behavior and X064 eviction cleanup
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - packages/tui/src/undo-stack.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Upstream UndoStack.push performs structuredClone on the snapshot; it does not share the local detached-snapshot ownership contract.
+- Remaining semantic delta: Upstream v1.12.0 UndoStack.push adds the 1000-step limit but still structuredClones every snapshot. The fork keeps caller-detached storage (no re-clone) and adopts the same UNDO_STACK_LIMIT=1000 FIFO limit, returning the evicted oldest snapshot so the Editor can release X064 image references.
 
 #### Retirement conditions
 
@@ -579,7 +583,7 @@ Editor snapshots already detach their mutable containers. UndoStack must retain 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Corrected the old ledger claim: the local shallow producer alone was insufficient; UndoStack.push is part of the same patch and was audited as one ownership boundary.
+- Notes: Re-audited at v1.12.0: upstream #13059 added UNDO_STACK_LIMIT=1000 and FIFO drop with structuredClone. The fork keeps X004B caller-detached ownership, adopts the same 1000-entry bound, and returns the evicted snapshot from push so Editor.pushUndoSnapshot can remove its draft-image references (X064). Guarded by the standalone undo-stack.test.ts.
 
 ### X005 — Editor autocomplete latest-wins
 
@@ -587,8 +591,8 @@ Editor snapshots already detach their mutable containers. UndoStack must retain 
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -610,7 +614,7 @@ A provider that ignores AbortSignal must not block a newer completion request be
 - Audit note: The request state is private but its lifecycle is observed by the host subclass.
 
 **Host**
-- src/tui-editor.ts explicit and context-gated completion providers
+- src/tui/interaction/tui-editor.ts explicit and context-gated completion providers
 - host active-screen repaint route for asynchronous completion commits
 - Audit note: The host supplies providers that may ignore abort.
 
@@ -627,13 +631,13 @@ A provider that ignores AbortSignal must not block a newer completion request be
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: never-settling provider latest-wins regression
-- test/autocomplete-active-screen-repaint.test.ts: current-screen repaint
+- test/integration/autocomplete-active-screen-repaint.vitest.ts: current-screen repaint
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `PARTIAL`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -664,8 +668,8 @@ A provider that ignores AbortSignal must not block a newer completion request be
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/word-navigation.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -705,9 +709,9 @@ Forward word navigation should cross leading punctuation at the next word-like s
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/word-navigation.ts
 - Relevant issues/PRs:
@@ -738,7 +742,7 @@ Forward word navigation should cross leading punctuation at the next word-like s
 - Risk: `CRITICAL`
 - Files: `src/tui.ts`, `src/components/scroll-view.ts`, `src/components/loader.ts`, `src/components/box.ts`, `src/components/stack.ts`, `src/components/mouse-region.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -765,7 +769,7 @@ The host owns timers, callbacks, child components, submenu slots, and overlay le
 **Host**
 - src/tui-app.ts OverlayBroker.disposeAll and overlay leases
 - editor seat, panels, timers, and fullscreen surface teardown
-- test/pi-component-compat.test.ts public component compatibility
+- test/extension/pi-component-compat.vitest.ts public component compatibility
 - src/tui/pickers/model-picker.ts ModelPicker ownership-safe external dispose (idempotent disposed latch; teardown never closes/applies/navigates, and a late write settlement cannot act on a dead surface)
 - Audit note: Host final teardown relies on exactly-once release. The /model ModelPicker implements ownership-safe external dispose so a late async settle cannot repaint or apply after teardown (regressions in test/tui/model-picker.vitest.ts).
 
@@ -783,20 +787,20 @@ The host owns timers, callbacks, child components, submenu slots, and overlay le
 
 #### Guarding tests
 
-- test/pi-component-compat.test.ts: close idempotency, exactly-once disposal, lease invalidation, fullscreen migration
+- test/extension/pi-component-compat.vitest.ts: close idempotency, exactly-once disposal, lease invalidation, fullscreen migration
 - packages/pi-tui/test/dispose-lifecycle.test.ts: Container and ScrollView ownership
 - packages/pi-tui/test/layout.test.ts: Stack entries and disposed layout behavior
 - packages/pi-tui/test/overlay-options.test.ts: disposeOnHide ownership
 - packages/pi-tui/test/dispose-lifecycle.test.ts: MouseRegion dispose forwarding — owned child disposed exactly once, wrapped Loader timer cleared
 - test/tui/model-picker.vitest.ts: ModelPicker ownership-safe external dispose — dispose latches without close/apply/navigation, and a late write settlement after teardown makes no close/open decision
-- test/advanced-interactive.test.ts: an approval-preserving fullscreen swap re-projects the SAME approval seat frame; settling releases/disposes the sheet once and leaves no frame behind
+- test/extension/advanced-interactive.vitest.ts: an approval-preserving fullscreen swap re-projects the SAME approval seat frame; settling releases/disposes the sheet once and leaves no frame behind
 - test/runner-viewer-task-integration.test.ts: switching sessions tears down the Job status viewer with its Task Browser (the tracked child closer)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - packages/tui/src/components/scroll-view.ts
@@ -833,8 +837,8 @@ The host owns timers, callbacks, child components, submenu slots, and overlay le
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -879,9 +883,9 @@ The fork serialized the upstream full color query so a late reply could never be
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - packages/tui/src/terminal.ts
@@ -919,8 +923,8 @@ The fork serialized the upstream full color query so a late reply could never be
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/tui-main-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -960,9 +964,9 @@ Exit cleanup must not write a spacer when the cursor is already on the terminal'
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-main-screen.ts
 - Relevant issues/PRs:
@@ -992,8 +996,8 @@ Exit cleanup must not write a spacer when the cursor is already on the terminal'
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/stdin-buffer.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1034,9 +1038,9 @@ An unbounded or corrupt ESC prefix must not trigger repeated large reslices. The
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/stdin-buffer.ts
 - Relevant issues/PRs:
@@ -1066,8 +1070,8 @@ An unbounded or corrupt ESC prefix must not trigger repeated large reslices. The
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/input.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1107,9 +1111,9 @@ Input must render a clipped prompt at tiny widths instead of emitting an overwid
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/input.ts
 - Relevant issues/PRs:
@@ -1141,8 +1145,8 @@ Input must render a clipped prompt at tiny widths instead of emitting an overwid
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `LOW`
 - Files: `src/fuzzy.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1181,9 +1185,9 @@ The local comparator explicitly preserved input order for equal fuzzy scores. Su
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/fuzzy.ts
 - packages/tui/package.json
@@ -1218,8 +1222,8 @@ The local comparator explicitly preserved input order for equal fuzzy scores. Su
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/loader.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1257,9 +1261,9 @@ The former patch changed setIndicator after stop, but the host uses its own Work
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/loader.ts
 - Relevant issues/PRs:
@@ -1292,7 +1296,7 @@ The former patch changed setIndicator after stop, but the host uses its own Work
 - Risk: `MEDIUM`
 - Files: `src/layout.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1332,9 +1336,9 @@ Repeated measureWidth calls should reuse the maximum visible line width for a co
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/layout.ts
 - Relevant issues/PRs:
@@ -1367,8 +1371,8 @@ Repeated measureWidth calls should reuse the maximum visible line width for a co
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `LOW`
 - Files: `src/keys.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1407,9 +1411,9 @@ The former local cleanup targeted _lastEventType. The field is still written by 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/keys.ts
 - Relevant issues/PRs:
@@ -1441,8 +1445,8 @@ The former local cleanup targeted _lastEventType. The field is still written by 
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `CRITICAL`
 - Files: `src/terminal.ts`
-- Last audited: `2026-11-08`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1488,14 +1492,14 @@ Restarting ProcessTerminal during fullscreen transitions must replace every owne
 #### Guarding tests
 
 - packages/pi-tui/test/terminal.test.ts: repeated resize listener, stdin listener, raw state, and Kitty protocol tests
-- test/process-tui-slot.test.ts and fullscreen restart coverage
-- packages/pi-tui/test/exit-restore.test.ts: active supported Program Status clears once on direct process exit; unsupported and inactive negative controls; normal stop clears once without process-exit duplication
+- test/tui/process-tui-slot.vitest.ts and fullscreen restart coverage
+- packages/pi-tui/packages/pi-tui/test/exit-restore.test.ts: active supported Program Status clears once on direct process exit; unsupported and inactive negative controls; normal stop clears once without process-exit duplication
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/terminal.ts
 - Relevant issues/PRs:
@@ -1518,7 +1522,7 @@ Restarting ProcessTerminal during fullscreen transitions must replace every owne
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Rechecked the ProcessTerminal lifecycle at PR #584 follow-up: repeated-start ownership remains unchanged, and direct process.exit() now clears OSC 7501 only when supported and active. Guarded by test/exit-restore.test.ts positive/negative cases; normal stop remains exactly once.
+- Notes: Rechecked the ProcessTerminal lifecycle at PR #584 follow-up: repeated-start ownership remains unchanged, and direct process.exit() now clears OSC 7501 only when supported and active. Guarded by packages/pi-tui/test/exit-restore.test.ts positive/negative cases; normal stop remains exactly once.
 
 ### X017 — Regular mode owns no mouse
 
@@ -1526,8 +1530,8 @@ Restarting ProcessTerminal during fullscreen transitions must replace every owne
 - Category: `LOCAL_UX`
 - Risk: `LOW`
 - Files: `src/tui-main-screen.ts`, `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1567,9 +1571,9 @@ Mouse handling belongs to the alternate fullscreen screen; regular mode remains 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-main-screen.ts
 - packages/tui/src/tui-alt-screen.ts
@@ -1602,8 +1606,8 @@ Mouse handling belongs to the alternate fullscreen screen; regular mode remains 
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`, `src/tui.ts`, `src/components/box.ts`, `src/components/mouse-region.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1641,7 +1645,7 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 
 **Host**
 - src/tui-app.ts handleFullscreenClick expands the question/transcript surface, and resolves the long-user disclosure bubble (issue #192 / PR #197) as a whole-bubble local disclosure surface in both states — its text rows are click-owned, so the first plain single click on them runs the Host expand/collapse action instead of selection.
-- test/long-user-disclosure.vitest.ts pins the ownership change: the first complete click on a long-user bubble (collapsed or expanded) acts immediately, so no deferred double-click window exists on that surface.
+- test/extension/long-user-disclosure.vitest.ts pins the ownership change: the first complete click on a long-user bubble (collapsed or expanded) acts immediately, so no deferred double-click window exists on that surface.
 - Audit note: The callback is a direct host seam. The long-user bubble is intentionally different from ordinary selection-owned transcript text: its text rows themselves are now Host disclosure targets, so their first plain click is consumed by local expand/collapse. Recorded here so a revendor audit separates the two contracts: the fork owns single/double/drag gesture classification; the Host owns which painted rows are click-owned controls and which stay selection-owned text.
 
 **Public / extension**
@@ -1669,8 +1673,8 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 - packages/pi-tui/test/mouse-components.test.ts: wheel event isolation — a top-level wheel leaves no residual components in the reached set, and a nested wheel is not filtered by the outer allow-set
 - packages/pi-tui/test/mouse-components.test.ts: nested gesture targets — SelectList inside an overlay-root Container and inside a MouseRegion still fire onSelect
 - packages/pi-tui/test/mouse-components.test.ts: MouseRegion transparent keyboard forwarding, wrapper focus ownership, and Focusable flag propagation (CURSOR_MARKER)
-- test/busy-enter.test.ts: fullscreen /settings SettingsList row responds to a mouse click through the Host Frame wrapper; frame borders/padding do not activate rows
-- test/editor-seat-non-owning.test.ts: ghost click and selection-fallback cross-repaint regressions on the production EditorSeatMount path
+- test/app/busy-enter.vitest.ts: fullscreen /settings SettingsList row responds to a mouse click through the Host Frame wrapper; frame borders/padding do not activate rows
+- test/extension/editor-seat-non-owning.vitest.ts: ghost click and selection-fallback cross-repaint regressions on the production EditorSeatMount path
 - packages/pi-tui/test/tui-alt-screen.test.ts: selection press-time component snapshot lifecycle — the press snapshots the reached set and the release clears it
 - packages/pi-tui/test/tui-alt-screen.test.ts: hidden auto scrollbar track jumps on a stationary first press; in-flight selection gesture and scrollbar drag are cancelled when the pointer lands on a capturing overlay
 - test/tui/question-flow.vitest.ts: a QuestionFlow option press followed by keyboard navigation and repaint cannot activate a different option on release
@@ -1682,13 +1686,13 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 - packages/pi-tui/test/tui-alt-screen.test.ts: an implicit-document child (legacy single-document mode, no setLayoutRoot) that reflowed after a sibling shrank does not receive a ghost synthetic click at the original cell — the click fence compares the target's CURRENT painted origin (implicit document box origin + TuiBase last-painted child offset), not mounted liveness; a fresh press at the new row works
 - packages/pi-tui/test/mouse-components.test.ts: keeps a settings list focused when a click in its submenu closes the submenu (the delegated press target is the forwarding component and re-routes the release click)
 - packages/pi-tui/test/tui-alt-screen.test.ts: resetTextSelection drops an active selection and the multi-click history a real click recorded
-- test/compact-window-hardening.vitest.ts: a window replacement resets the fullscreen selection while a same-window rebuild and an expand rebuild keep it (mutation-checked)
+- test/tui/compact-window-hardening.vitest.ts: a window replacement resets the fullscreen selection while a same-window rebuild and an expand rebuild keep it (mutation-checked)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -1718,8 +1722,8 @@ The host needs single-cell fullscreen clicks for click-to-expand. Double-click s
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/text.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1756,13 +1760,13 @@ Text.dispose was a no-op solely so Loader's dispose override and super.dispose c
 #### Guarding tests
 
 - packages/pi-tui/test/dispose-lifecycle.test.ts: Loader cleanup and idempotency
-- packages/pi-tui/test/layout.test.ts and test/pi-component-compat.test.ts: component lifecycle contract
+- packages/pi-tui/test/layout.test.ts and test/extension/pi-component-compat.vitest.ts: component lifecycle contract
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `PARTIAL`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/text.ts
 - packages/tui/src/components/loader.ts
@@ -1798,8 +1802,8 @@ Text.dispose was a no-op solely so Loader's dispose override and super.dispose c
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1820,8 +1824,8 @@ When a session or workspace changes, the host must replace the prompt-history co
 - Audit note: No subclass override of clearHistory was found.
 
 **Host**
-- src/editor-seat-holder.ts session/workspace switch
-- src/tui-editor.ts host editor adapter
+- src/tui/interaction/editor-seat-holder.ts session/workspace switch
+- src/tui/interaction/tui-editor.ts host editor adapter
 - Audit note: This is a direct replacement-editor/session seam.
 
 **Public / extension**
@@ -1838,13 +1842,13 @@ When a session or workspace changes, the host must replace the prompt-history co
 
 - packages/pi-tui/test/editor.test.ts:375-393 clearHistory entries and browsing-state reset
 - packages/pi-tui/test/editor-history-keybindings.test.ts: history keybinding behavior
-- test/editor-seat-non-owning.test.ts and session/editor switch coverage
+- test/extension/editor-seat-non-owning.vitest.ts and session/editor switch coverage
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -1874,8 +1878,8 @@ When a session or workspace changes, the host must replace the prompt-history co
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/utils.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1918,9 +1922,9 @@ Every wrapped physical line must close non-background ANSI attributes so styles 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `PARTIAL`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/utils.ts
 - packages/tui/src/components/markdown.ts
@@ -1952,8 +1956,8 @@ Every wrapped physical line must close non-background ANSI attributes so styles 
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -1975,7 +1979,7 @@ The host's replacement editor needs to restore a clamped line/column cursor with
 - Audit note: No override edge found.
 
 **Host**
-- src/editor-seat-holder.ts replacement-editor fallback and cursor restore
+- src/tui/interaction/editor-seat-holder.ts replacement-editor fallback and cursor restore
 - Audit note: The host cannot restore the cursor through a public upstream equivalent.
 
 **Public / extension**
@@ -1991,13 +1995,13 @@ The host's replacement editor needs to restore a clamped line/column cursor with
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: setCursor clamping and no onChange
-- test/editor-seat-non-owning.test.ts: replacement cursor handoff
+- test/extension/editor-seat-non-owning.vitest.ts: replacement cursor handoff
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -2027,8 +2031,8 @@ The host's replacement editor needs to restore a clamped line/column cursor with
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `CRITICAL`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2052,7 +2056,7 @@ Declined editor replacement and seat handoffs need to install normalized text an
 - Audit note: The public method avoids private casts.
 
 **Host**
-- src/editor-seat-holder.ts declined-key replacement fallback and wire handoff
+- src/tui/interaction/editor-seat-holder.ts declined-key replacement fallback and wire handoff
 - host.cancelAutocomplete is conditionally called after staging when the dropdown/request is stale
 - Audit note: The host transfers drafts between editor seats; Editor.setTextAndCursor itself does not cancel autocomplete.
 
@@ -2072,14 +2076,14 @@ Declined editor replacement and seat handoffs need to install normalized text an
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: public staging and normalization
-- test/editor-registry.test.ts: declined fallback preserves autocomplete state and paste-registry pruning
-- test/editor-seat-non-owning.test.ts: seat handoff and host stale-autocomplete cancellation
+- test/extension/editor-registry.vitest.ts: declined fallback preserves autocomplete state and paste-registry pruning
+- test/extension/editor-seat-non-owning.vitest.ts: seat handoff and host stale-autocomplete cancellation
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -2111,7 +2115,7 @@ Declined editor replacement and seat handoffs need to install normalized text an
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2155,9 +2159,9 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. The hist
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -2192,8 +2196,8 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. The hist
 - Category: `PACKAGING`
 - Risk: `HIGH`
 - Files: `tsdown.config.ts`, `src/native-module-path.ts`, `native/darwin/prebuilds/darwin-arm64/darwin-platform.node`, `native/darwin/prebuilds/darwin-x64/darwin-platform.node`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2239,9 +2243,9 @@ The vendored package has an XMoon package shell and must build from its own CWD 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/native-module-path.ts
 - packages/tui/package.json
@@ -2273,8 +2277,8 @@ The vendored package has an XMoon package shell and must build from its own CWD 
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2311,13 +2315,13 @@ The former local clipboard seam is now provided by Earendil 0.84.4 through copyS
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: selection/copy behavior
 - test/client/transcript-reading.vitest.ts: fullscreen drag selection reaches the real clipboard policy and reports Copied!
-- test/pi-component-compat.test.ts: public surface
+- test/extension/pi-component-compat.vitest.ts: public surface
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -2349,8 +2353,8 @@ The former local clipboard seam is now provided by Earendil 0.84.4 through copyS
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/autocomplete.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2387,13 +2391,13 @@ Retired by product decision (post-PR272 DIV retirement plan, PR A). The former p
 
 - retired: packages/pi-tui/test/autocomplete.test.ts is upstream v1.1.0 verbatim again (the typeDirectoryOutputLines describe block and its import were deleted rather than left asserting a removed mechanism)
 - fd coverage in both states: the upstream fd @ file suggestions cases skip when no `fd` binary is on PATH (the local binary is `fdfind`, an upstream-owned environment gate that predates this PR) and pass 23/23 when an `fd` shim exposes fd 10.2.0 — including the empty-@ directory typing, directory-before-file ordering, symlink-directory and .git-exclusion cases
-- surviving coverage (host routing): test/file-completion-convergence.test.ts, test/autocomplete-provider.test.ts, test/directory-completion.test.ts, test/image-arg-completion.test.ts, test/client-file-completion.test.ts, test/shell-completion.test.ts
+- surviving coverage (host routing): test/domain/file-completion-convergence.vitest.ts, test/domain/autocomplete-provider.vitest.ts, test/client/directory-completion.vitest.ts, test/app/image-arg-completion.vitest.ts, test/client/client-file-completion.vitest.ts, test/tui/shell-completion.vitest.ts
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/autocomplete.ts
 - Relevant issues/PRs:
@@ -2427,7 +2431,7 @@ Retired by product decision (post-PR272 DIV retirement plan, PR A). The former p
 - Risk: `CRITICAL`
 - Files: `src/tui-alt-screen.ts`, `src/components/scroll-view.ts`, `src/index.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2455,7 +2459,7 @@ The host virtual transcript owns paging, search, and the jump-to-latest semantic
 
 **Host**
 - src/tui-app.ts wires onBeforeViewportInput and onScrollBoundary, owns virtual transcript paging/Home/End, calls clearSearch for jumpLatest and prompt navigation, and wires scrollToEndIndicator/shouldShowScrollToEndIndicator/onScrollToEndIndicator to the semantic TranscriptWindowController state
-- src/search-presentation.ts consumes the root matcher export to decorate the host full-history search occurrences (weak/current styles, image lines untouched, visible width and stripped text preserved)
+- src/tui/components/transcript/search-presentation.ts consumes the root matcher export to decorate the host full-history search occurrences (weak/current styles, image lines untouched, visible width and stripped text preserved)
 - src/tui-app.ts attaches the exported AltScreenSearchIndex to each live MessageComponentEntry so unchanged rendered lines reuse the native corpus/results cache
 - Audit note: Host wires the callbacks and clearSearch; ScrollView.canScroll is consumed internally by TuiAltScreen as fallback state, not called by the host.
 
@@ -2479,15 +2483,15 @@ The host virtual transcript owns paging, search, and the jump-to-latest semantic
 - packages/pi-tui/test/tui-alt-screen.test.ts: boundary, overscroll, page, scrollbar, search reset, and host-forced/host-consumed jump-to-end indicator
 - packages/pi-tui/test/tui-shrink.test.ts and ScrollView canScroll coverage
 - test/app/home-end-keys.vitest.ts: bundle Home/End ownership and the fullscreen jump-to-latest indicator
-- test/transcript-search-presentation.vitest.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)
+- test/domain/transcript-search-presentation.vitest.ts: host consumes the root matcher (ANSI/CJK/wrap, current vs weak style, width/text preserved)
 - packages/pi-tui/test/tui-alt-screen.test.ts: root export constructs AltScreenSearchIndex
-- test/transcript-search-performance.vitest.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation
+- test/app/transcript-search-performance.vitest.ts: Host per-message index lookup/result-cache reuse and rendered-line invalidation
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - packages/tui/src/components/scroll-view.ts
@@ -2519,8 +2523,8 @@ The host virtual transcript owns paging, search, and the jump-to-latest semantic
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2543,8 +2547,8 @@ The host must preserve !/!! input mode across prompt recall and history-draft br
 - Audit note: No private cast is used for these callbacks.
 
 **Host**
-- src/tui-editor.ts mode-aware history adapter
-- src/editor-seat-holder.ts draft handoff
+- src/tui/interaction/tui-editor.ts mode-aware history adapter
+- src/tui/interaction/editor-seat-holder.ts draft handoff
 - Audit note: The host stores and restores mode metadata outside the vendor document.
 
 **Public / extension**
@@ -2560,13 +2564,13 @@ The host must preserve !/!! input mode across prompt recall and history-draft br
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: editor history callbacks and keybindings
-- test/editor-input-mode.test.ts: !/!! mode round-trip
+- test/tui/editor-input-mode.vitest.ts: !/!! mode round-trip
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -2592,12 +2596,12 @@ The host must preserve !/!! input mode across prompt recall and history-draft br
 
 ### X030 — decodePrintableKey root re-export
 
-- Status: `ACTIVE`
+- Status: `ABSORBED_UPSTREAM`
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/index.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2618,9 +2622,9 @@ The host imports decodePrintableKey from the package root for editor mode parsin
 - Audit note: No inheritance edge; the contract is package entry export shape.
 
 **Host**
-- src/tui-editor.ts !/!! printable parsing
-- src/footer/configurator.ts
-- src/keybinding-ui/list.ts
+- src/tui/interaction/tui-editor.ts !/!! printable parsing
+- src/tui/footer/configurator.ts
+- src/tui/keybindings/ui/list.ts
 - Audit note: The TuiEditor consumer was explicitly included in this audit.
 
 **Public / extension**
@@ -2634,21 +2638,21 @@ The host imports decodePrintableKey from the package root for editor mode parsin
 
 #### Guarding tests
 
-- packages/pi-tui/test/keys.test.ts: direct src/index root export smoke and decoder behavior
-- test/editor-input-mode.test.ts: !/!! mode codec behavior
-- test/keybinding-integration.test.ts and footer configurator tests
+- packages/pi-tui/test/keys.test.ts: root decodePrintableKey export and decoder behavior
+- test/tui/editor-input-mode.vitest.ts: !/!! mode codec behavior
+- test/extension/keybinding-integration.vitest.ts and footer configurator tests
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
-- Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
+- Semantic equivalence: `YES`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/index.ts
 - packages/tui/src/keys.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Both the pinned baseline and the audited upstream reference define decodePrintableKey in keys.ts but do not export it from the package root; the root public entry remains a real host dependency.
+- Remaining semantic delta: Upstream v1.12.0 commit 84eddd7bb8 exports decodePrintableKey from the package root with the same declaration/implementation as the fork re-export; the local root-export divergence no longer exists.
 
 #### Retirement conditions
 
@@ -2661,12 +2665,13 @@ The host imports decodePrintableKey from the package root for editor mode parsin
 
 #### Retirement evidence
 
-- None recorded.
+- U1 145f6b3a1f9239e82e587ad60a17290227ae1b55 src/index.ts:100 exports decodePrintableKey identically; the fork-local X030 hunk was removed.
+- Deletion/build/test evidence: the v1.12.0 candidate passed pnpm --dir packages/pi-tui typecheck, pnpm --dir packages/pi-tui test (1681 tests, 0 failures) and pnpm --dir packages/pi-tui build.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Corrected the incomplete old consumer inventory: TuiEditor, footer configurator, and keybinding UI all use the root export.
+- Notes: ABSORBED_UPSTREAM at v1.12.0: upstream commit 84eddd7bb8 added the root export decodePrintableKey exactly at the local hunk location; host consumers (editor mode parsing, footer configurator, keybinding UI) keep importing the package root unchanged. Verified by fork typecheck/test/build on the candidate.
 
 ### X031 — CJK URL boundary tokenizer
 
@@ -2674,8 +2679,8 @@ The host imports decodePrintableKey from the package root for editor mode parsin
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/markdown.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2718,9 +2723,9 @@ Marked GFM autolinks can absorb CJK or full-width punctuation after a bare URL. 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/markdown.ts
 - Relevant issues/PRs:
@@ -2752,8 +2757,8 @@ Marked GFM autolinks can absorb CJK or full-width punctuation after a bare URL. 
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2794,9 +2799,9 @@ A non-positive width must be clamped before it reaches component repeat/padding 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - Relevant issues/PRs:
@@ -2826,8 +2831,8 @@ A non-positive width must be clamped before it reaches component repeat/padding 
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui-main-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2869,9 +2874,9 @@ Host components can produce a line one or more columns wider than a transient te
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-main-screen.ts
 - Relevant issues/PRs:
@@ -2902,8 +2907,8 @@ Host components can produce a line one or more columns wider than a transient te
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2944,9 +2949,9 @@ An atomic grapheme wider than the available width cannot be split. The guard pre
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -2975,9 +2980,9 @@ An atomic grapheme wider than the available width cannot be split. The guard pre
 - Status: `ACTIVE`
 - Category: `PERF_HOST_DEPENDENT`
 - Risk: `HIGH`
-- Files: `src/tui-main-screen.ts`, `src/utils.ts`, `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Files: `src/tui-main-screen.ts`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -2985,10 +2990,8 @@ Steady transcript frames should process only changed rendered line values. The h
 
 #### Changed surface
 
-- previousRawLines and previousLineImageIds caches
-- value-equality processing fast path
-- asciiVisibleWidthEarlyExit (renamed from asciiVisibleWidth after upstream v1.1.0 introduced its own private asciiVisibleWidth fast path) and exported SEGMENT_RESET support
-- cache invalidation on width/state restore
+- prepareFrame Step 6 thin viewport-row processed-line reuse: previousPreparedInputs compares the exact prepared input row and previousLineImageRows/SixelRows keep image rows out of reuse; width changes and overlay frames invalidate it
+- cache invalidation on width/state restore and previousPreparedInputs cleared when a skipped prefix cannot be represented
 
 #### Dependency map
 
@@ -3019,27 +3022,25 @@ Steady transcript frames should process only changed rendered line values. The h
 
 #### Guarding tests
 
-- packages/pi-tui/test/tui-render.test.ts: equal primitive-line frame and steady-frame performance regression
+- packages/pi-tui/test/tui-render.test.ts: TUI line reuse (CountingTuiMainScreen above-viewport/partial-prepare suite) and X035 per-frame processed-line reuse tests
 - packages/pi-tui/test/render-preprocess-bench.ts: 1k-10k line benchmark
-- docs/perf-baseline.md: DIV cache A/B evidence (2026-10-11) — scripts/bench/div-cache-ab.mts, BASE vs NO_RAW_REUSE, 9 rounds x 11 workloads driven through the Regular screen class TuiMainScreen with a synthetic streaming component (the full TuiApp composition is not exercised): every real workload is slower without the fast path in 9/9 rounds (paired median 1.78x-176.8x; steady 10k 153.7x, over-wide rows 176.8x); corrected fixtures give 1% injected dirty 7.06x, 10% injected 2.79x, ASCII-only-visible corpus 4.35x, width cycle 80/120/160 1.60x (8/9 rounds), 100%-dirty control 1.00x — injection is per frame, so the adjacent-frame delta is about 2N%; the terminal write stream hashes identically across variants for all 11 workloads incl. kitty moves, append/shrink and width changes (32-bit FNV over every written byte, not a byte-for-byte comparison); instrumented probe: 10k steady = 10,014 lines processed and 130,000 reused over 14 frames, 0 reused at 100% dirty; asciiVisibleWidthEarlyExit 1-2% of preprocessing time; nearest-rank p95 with 9 rounds equals the maximum round
+- X035 Entry Gate Path B evidence in retirement.evidence (9 rounds x 11 workloads, 100% hash equality, dirty-100pct control 1.0006x)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-main-screen.ts
-- packages/tui/src/utils.ts
-- packages/tui/src/tui.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Both the pinned baseline and the audited upstream reference reprocess every line each frame. Its bounded writer prevents huge output formation but does not replace value-based per-frame line reuse or the host render-cost contract. Upstream v1.1.0 adds its own private asciiVisibleWidth fast path inside visibleWidth plus a flattenLines call; the fork's earlier exported early-exit helper was renamed asciiVisibleWidthEarlyExit so both coexist, and neither upstream addition replaces the processed-line value reuse.
+- Remaining semantic delta: Upstream v1.12.0 #12991 prepareFrame reuses unchanged rows above the screen by raw-line equality and writes SEGMENT_RESET at write time. The fork keeps that upstream base and adds a thin viewport-row reuse in Step 6 keyed by previousPreparedInputs (plus width/overlay/image-row guards); upstream still prepares every bottom-screen row each frame.
 
 #### Retirement conditions
 
-- Provide a benchmarked replacement with equal steady-frame CPU and allocation cost at representative transcript sizes.
-- Run cold/cached render, image-id, width-invalidation, and host reference-stability tests before removal.
+- Retire only if upstream prepareFrame also reuses unchanged plain viewport rows with equivalent overlay/image/width guards and the same steady-frame performance across the X035 workloads.
+- Run the X035 Entry Gate (scripts/bench/div-cache-ab.mts, 9 paired rounds x 11 workloads) and the TUI line reuse/X035 tests before removal.
 
 #### Replacement mapping
 
@@ -3047,12 +3048,12 @@ Steady transcript frames should process only changed rendered line values. The h
 
 #### Retirement evidence
 
-- None recorded.
+- X035 v1.12.0 Entry Gate (2026-12-29) — scripts/bench/div-cache-ab.mts, 9 Latin-square paired rounds x all 11 X035_WORKLOADS, U1_ONLY (Candidate A, U1 #12991 prepareFrame only) vs U1_PLUS_VIEWPORT (Candidate B, + thin viewport-row reuse in Step 6). 32-bit FNV terminal write-stream hashes identical across variants and rounds for all 11 workloads. Per-workload medians U1_ONLY / U1_PLUS_VIEWPORT: steady-1k 4.760/4.379ms = 1.0871x paired 1.0863x sign 9/9 hash 1423375896; steady-5k 14.293/13.882ms = 1.0296x paired 1.0272x sign 9/9 hash 256865656; steady-10k 28.303/28.334ms = 0.9989x paired 0.9993x sign 4/9 hash 3149348564; dirty-1pct 23.150/22.550ms = 1.0266x paired 1.0183x sign 6/9 hash 929068850; dirty-10pct 108.663/108.435ms = 1.0021x paired 1.0045x sign 6/9 hash 533143616; dirty-100pct control 818.158/817.672ms = 1.0006x paired 0.9995x sign 4/9 hash 1417586711; corpus-ascii 14.636/14.300ms = 1.0235x paired 1.0249x sign 8/9 hash 2166680352; corpus-wide 15.802/13.851ms = 1.1408x paired 1.1487x sign 9/9 hash 1280582725; append-shrink 52.642/54.193ms = 0.9714x paired 1.0052x sign 5/9 hash 3358576851; kitty-move 17.933/17.464ms = 1.0268x paired 1.0286x sign 7/9 hash 1123694711; width-resize 19.108/18.867ms = 1.0127x paired 1.0212x sign 6/9 hash 535942541. Control within [0.95x,1.05x]; Path B predicate met on x035-corpus-wide (1.1408x > 1.10x, sign 9/9 >= 8/9). asciiVisibleWidthEarlyExit was dropped because corpus-ascii was 1.0235x <= 1.05x. Temporary temp/x035-ab/ snapshots and raw output were deleted after recording.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: KEEP PERF CONTRACT. The audit corrected the old reference-identity wording: the implementation compares primitive string values, so fresh equal strings also reuse processed output. Performance behavior still requires benchmark evidence rather than host imports alone. Re-verified at v1.1.0 (abe508e1): the upstream fast path is complementary (visibleWidth measures the whole line; the fork's helper early-exits at the viewport width), so the divergence stays ACTIVE.
+- Notes: KEEP PERF CONTRACT (Entry Gate Path B at v1.12.0). Upstream #12991 reuses above-viewport rows; the fork adds only the thin viewport-row reuse in prepareFrame Step 6 with previousPreparedInputs and overlay/image/width guards. Entry Gate proved a 1.1408x median (paired 1.1487x, 9/9 sign) advantage on x035-corpus-wide with identical output hashes and a clean 100%-dirty control; asciiVisibleWidthEarlyExit was removed (corpus-ascii 1.0235x). Re-verified the X078 skip-prefix merge ordering and X073 SIXEL guards on the new prepareFrame base.
 
 ### X036 — FOCUS_IN and FOCUS_OUT reach app listeners
 
@@ -3060,8 +3061,8 @@ Steady transcript frames should process only changed rendered line values. The h
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3099,13 +3100,13 @@ Fullscreen focus reports must clean up native selection on FOCUS_OUT while still
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: app listener observes both focus reports and selection cleanup remains
-- test/focus-ui.vitest.ts and notification focus behavior
+- test/app/focus-ui.vitest.ts and notification focus behavior
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -3135,8 +3136,8 @@ Fullscreen focus reports must clean up native selection on FOCUS_OUT while still
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `CRITICAL`
 - Files: `src/keybindings.ts`, `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3159,9 +3160,9 @@ Editor submission must be remappable without changing plain Input submission. Th
 - Audit note: A host interception cannot reproduce all internal branches safely.
 
 **Host**
-- src/keybindings/manager.ts onEditorSubmitSync
+- src/tui/keybindings/manager.ts onEditorSubmitSync
 - src/tui-app.ts editorAccepts inventory and dispose-time default restore
-- src/keybindings/definitions.ts
+- src/tui/keybindings/definitions.ts
 - Audit note: The host remaps editor submission while keeping tui.input.submit at enter.
 
 **Public / extension**
@@ -3178,16 +3179,16 @@ Editor submission must be remappable without changing plain Input submission. Th
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: editor submit binding split
-- test/keybinding-integration.test.ts: anti-pollution and default restore
+- test/extension/keybinding-integration.vitest.ts: anti-pollution and default restore
 - packages/pi-tui/test/keybindings.test.ts: binding registry
 - packages/pi-tui/test/keybindings.test.ts: tui.editor.cursorLineStart keeps ctrl+home while tui.altScreen.top moves to ctrl+home (the host Home/End preset contract)
 - test/app/home-end-keys.vitest.ts: live editor/viewport behavior and persistence of both Home/End presets
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/keybindings.ts
 - packages/tui/src/components/editor.ts
@@ -3219,8 +3220,8 @@ Editor submission must be remappable without changing plain Input submission. Th
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/paste-burst.ts`, `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3259,14 +3260,14 @@ Retired by product decision (post-PR272 DIV retirement plan, PR B). The former f
 
 - retired: the describe("paste-burst fallback (X038)") suite in packages/pi-tui/test/editor.test.ts is deleted together with its opt-out, runtime-toggle and X037-cross cases
 - replacement regression: packages/pi-tui/test/editor.test.ts pins the retired behavior as a negative control — eight or more rapidly injected printable characters followed by a physical Enter submit exactly once with the original text and never substitute a newline, and a remapped submit chord still submits once (X037)
-- surviving coverage: the independent describe("editor submit binding split (X037)") suite plus the host submit/keybinding suites (test/keybinding-integration.test.ts, test/editor-input-mode.test.ts, test/shell-editor-mode.test.ts)
-- surviving coverage (real paste): the bracketed-paste and paste-marker/undo suites (X004A/X004B) plus test/shell-editor-mode.test.ts and test/editor-input-mode.test.ts host normalization cases
+- surviving coverage: the independent describe("editor submit binding split (X037)") suite plus the host submit/keybinding suites (test/extension/keybinding-integration.vitest.ts, test/tui/editor-input-mode.vitest.ts, test/client/shell-editor-mode.vitest.ts)
+- surviving coverage (real paste): the bracketed-paste and paste-marker/undo suites (X004A/X004B) plus test/client/shell-editor-mode.vitest.ts and test/tui/editor-input-mode.vitest.ts host normalization cases
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -3296,12 +3297,12 @@ Retired by product decision (post-PR272 DIV retirement plan, PR B). The former f
 
 ### X039 — WIDTH_CACHE_SIZE 4096
 
-- Status: `ACTIVE`
+- Status: `ABSORBED_UPSTREAM`
 - Category: `PERF_HOST_DEPENDENT`
 - Risk: `MEDIUM`
 - Files: `src/utils.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3338,19 +3339,18 @@ CJK-heavy host transcripts and width/theme invalidation bursts are intended to b
 #### Guarding tests
 
 - packages/pi-tui/test/layout.test.ts and wrap-ansi.test.ts: width correctness
-- packages/pi-tui/test/render-preprocess-bench.ts: X035 render benchmark with incidental CJK workload
-- docs/perf-baseline.md: DIV cache A/B evidence (2026-10-11) — scripts/bench/div-cache-ab.mts, BASE(4096) vs W512, 7 interleaved rounds; the timed interval covers two corpus walks (cold fill + repeat): the CJK working sets are 1.89x (1024 strings) and 1.96x (4096 strings) slower at 512, plain long CJK 1.78x, and the post-wrap width re-measure workload (wrapTextWithAnsi runs before the timer) 59.6x, which is workload-specific and not a full render pass; insensitive controls: ASCII fast path 0.99x, 8192-string superset 0.97x; instrumented cache counters show 100% second-pass hits at 4096 vs 0% at 512 for the 1024/4096 working sets
+- packages/pi-tui/test/visible-width.test.ts: width cache behavior
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
-- Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
+- Semantic equivalence: `YES`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/utils.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Both the pinned baseline and the audited upstream reference use a 512-entry cache; local uses 4096 intending to reduce CJK burst thrashing, but an isolated 4096-versus-512 measurement remains pending.
+- Remaining semantic delta: Upstream v1.12.0 commit 8577533cf1 sets WIDTH_CACHE_SIZE = 4096 and documents the long-transcript eviction rationale; the local 4096 value is identical and the local comment/hunk was replaced by the upstream text.
 
 #### Retirement conditions
 
@@ -3363,21 +3363,23 @@ CJK-heavy host transcripts and width/theme invalidation bursts are intended to b
 
 #### Retirement evidence
 
-- None recorded.
+- U1 145f6b3a1f9239e82e587ad60a17290227ae1b55 src/utils.ts:52 sets const WIDTH_CACHE_SIZE = 4096; the local X039 hunk was removed.
+- Stale scripts/bench/div-cache-ab.mts X039_WORKLOADS and X039 probe family were deleted with the retirement.
+- Deletion/build/test evidence: pnpm --dir packages/pi-tui typecheck, pnpm --dir packages/pi-tui test (1681 tests, 0 failures) and pnpm --dir packages/pi-tui build passed on the v1.12.0 candidate.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: KEEP unless benchmark disproves the workload benefit; no behavior change was made.
+- Notes: ABSORBED_UPSTREAM at v1.12.0: upstream 8577533cf1 raised WIDTH_CACHE_SIZE to 4096 with the same long-transcript rationale previously carried by X039; the fork now keeps upstream utils.ts verbatim for this constant.
 
 ### X040 — Input.setValue cursor placement
 
-- Status: `ACTIVE`
+- Status: `SUPERSEDED`
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/input.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3385,8 +3387,7 @@ Prefilled query and draft inputs should place the cursor at the end by default, 
 
 #### Changed surface
 
-- Input.setValue(value, { cursor }) option
-- default end placement and preserve mode
+- historical: Input.setValue(value, { cursor }) option and preserve mode; retired to upstream setValue (end placement + undo step)
 
 #### Dependency map
 
@@ -3402,7 +3403,7 @@ Prefilled query and draft inputs should place the cursor at the end by default, 
 - SearchablePicker initialQuery/setFilter
 - src/tui/panels/history-panel.ts history query
 - src/tui/panels/task-panel.ts task query
-- src/question.ts question draft/prefill paths
+- src/tui/interaction/question.ts question draft/prefill paths
 - Audit note: These callers append or continue typing after prefill; the cited host paths are concrete setValue consumers rather than a generic editor-adjacent bucket.
 
 **Public / extension**
@@ -3417,21 +3418,20 @@ Prefilled query and draft inputs should place the cursor at the end by default, 
 
 #### Guarding tests
 
-- packages/pi-tui/test/input.test.ts: X040 cursor semantics
-- test/searchable-picker.test.ts: initial query/filter continuation
-- Host setValue callsites in history-panel.ts, task-panel.ts, and question.ts were audited; no direct host cursor assertion exists
+- packages/pi-tui/test/input.test.ts: setValue default-end cursor behavior; #12727 shifted modifyOtherKeys/Kitty input and Shift+Backspace/Shift+Delete cases
+- packages/pi-tui/test/tui-render.test.ts: focused/unfocused fake-cursor cases use Ctrl+A after upstream end-placement setValue
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
-- Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
+- Semantic equivalence: `YES`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/input.ts
 - packages/tui/src/components/select-list.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Both the pinned baseline and the audited upstream reference setValue preserves/clamps the existing cursor at zero for a fresh Input; they do not provide the local end-by-default plus explicit preserve option.
+- Remaining semantic delta: Upstream v1.12.0 commits 35b9817da6 and 1baa42441c make Input.setValue place the cursor at the end, clear lastAction and push an undo step when the value changes. The fork adopts upstream setValue verbatim and deletes its unexported { cursor: "preserve" } option; no local setValue behavior remains.
 
 #### Retirement conditions
 
@@ -3439,16 +3439,17 @@ Prefilled query and draft inputs should place the cursor at the end by default, 
 
 #### Replacement mapping
 
-- None recorded.
+- Input.setValue default end cursor and { cursor: "preserve" } option -> U1 v1.12.0 Input.setValue API (owner/api: packages/pi-tui/src/components/input.ts setValue end placement + undo step; state: lastAction reset; test: packages/pi-tui/test/input.test.ts default-end cursor test and packages/pi-tui/test/tui-render.test.ts Ctrl+A fake-cursor cases)
 
 #### Retirement evidence
 
-- None recorded.
+- U1 src/components/input.ts:70-76,240-243 supplies the complete setValue(value) contract; the local InputSetValueOptions interface and { cursor: "preserve" } branch were deleted as zero-production-caller code.
+- Deletion/build/test evidence: pnpm --dir packages/pi-tui typecheck, pnpm --dir packages/pi-tui test (1681 tests, 0 failures) and pnpm --dir packages/pi-tui build passed after the retirement.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Kept with X041 because canonical filter synchronization relies on the end-placement behavior.
+- Notes: SUPERSEDED at v1.12.0: upstream absorbed end-of-value cursor placement and added undo-step/lastAction semantics; the local preserve option had no production or public-export caller and was removed. X053 getRenderedStartColumn/setCursor and X048 click mapping remain separate records.
 
 ### X041 — SelectList canonical filter query
 
@@ -3456,8 +3457,8 @@ Prefilled query and draft inputs should place the cursor at the end by default, 
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/select-list.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3499,15 +3500,15 @@ filterQuery is the single source of truth for the rendered search box, getFilter
 
 #### Guarding tests
 
-- test/searchable-picker.test.ts: canonical filter state
-- test/session-picker-loading.test.ts and picker category/filter integration
+- test/tui/searchable-picker.vitest.ts: canonical filter state
+- test/app/session-picker-loading.vitest.ts and picker category/filter integration
 - test/session-categories.test.ts: initialQuery consumed-once, programmatic cross-category carry, and typed/cleared lifecycle regressions
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - packages/tui/src/components/input.ts
@@ -3521,14 +3522,14 @@ filterQuery is the single source of truth for the rendered search box, getFilter
 
 #### Replacement mapping
 
-- SelectList canonical filterQuery/getFilter/setFilter -> SearchablePicker canonical query state -> test/searchable-picker.test.ts
+- SelectList canonical filterQuery/getFilter/setFilter -> SearchablePicker canonical query state -> test/tui/searchable-picker.vitest.ts
 - categorized picker query lifecycle -> TuiApp live `query` -> initialQuery consumed once at lifecycle creation -> test/session-categories.test.ts regressions
-- categorized/session-search query carry -> TuiApp categorized picker initialQuery handoff -> SearchablePicker canonical query -> test/session-categories.test.ts and test/session-picker-content-search.test.ts
+- categorized/session-search query carry -> TuiApp categorized picker initialQuery handoff -> SearchablePicker canonical query -> test/session-categories.test.ts and test/app/session-picker-content-search.vitest.ts
 
 #### Retirement evidence
 
 - packages/pi-tui/src/components/select-list.ts restored byte-identical to pinned upstream b79e4cc (diff empty)
-- test/searchable-picker.test.ts green: programmatic/typed/setItems/initialQuery query paths share one canonical state; search-disabled programmatic filter covered
+- test/tui/searchable-picker.vitest.ts green: programmatic/typed/setItems/initialQuery query paths share one canonical state; search-disabled programmatic filter covered
 - test/session-categories.test.ts green: initialQuery clears once and never resurrects on Tab; programmatic and typed queries survive category switches; cleared-empty survives
 - categorized/session-search integration tests green
 - fork typecheck/test/build, surface compat, divergence ledger, strict vendor diff, root build/typecheck/test:bundle green
@@ -3545,7 +3546,7 @@ filterQuery is the single source of truth for the rendered search box, getFilter
 - Risk: `HIGH`
 - Files: `src/components/settings-list.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3594,9 +3595,9 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - packages/tui/src/components/settings-list.ts
@@ -3632,8 +3633,8 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 - Category: `HARD_HOST_API`
 - Risk: `CRITICAL`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3674,15 +3675,15 @@ Fullscreen host routing must register before the viewport listener so raw captur
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: default/deferred listener registration and idempotent install
-- test/unstable-interactive.test.ts and test/unstable-input.test.ts: host raw capture behavior
+- test/extension/unstable-interactive.vitest.ts and test/extension/unstable-input.vitest.ts: host raw capture behavior
 - test/extension/input-router.vitest.ts and test/app/home-end-keys.vitest.ts: host routing
 - Missing exhaustive raw rewrite, wheel/mouse, and semantic-scroll ordering matrix
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -3713,8 +3714,8 @@ Fullscreen host routing must register before the viewport listener so raw captur
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3733,11 +3734,11 @@ The host TuiEditor subclass needs to drive explicit/context-gated completion, st
 - Audit note: Visibility and the layout decision hook are the only local code changes; behavior remains vendor-owned.
 
 **Inheritance / structural**
-- src/tui-editor.ts subclass calls requestAutocomplete/cancelAutocomplete/getAutocompleteSelectListLayout through protected access.
+- src/tui/interaction/tui-editor.ts subclass calls requestAutocomplete/cancelAutocomplete/getAutocompleteSelectListLayout through protected access.
 - Audit note: This is the explicit structural audit target.
 
 **Host**
-- src/tui-editor.ts explicit/context-gated completion and file-completion layout selection
+- src/tui/interaction/tui-editor.ts explicit/context-gated completion and file-completion layout selection
 - host active-screen repaint route for SelectedMarquee timer callbacks
 - Audit note: The host no longer depends on private implementation casts or private autocomplete state.
 
@@ -3757,14 +3758,14 @@ The host TuiEditor subclass needs to drive explicit/context-gated completion, st
 
 - packages/pi-tui/test/protected-autocomplete-compile.ts: compile-only host subclass contract
 - packages/pi-tui/test/editor.test.ts: no-provider protected seam
-- test/advanced-editor.test.ts and editor autocomplete integration
-- test/autocomplete-marquee-active-screen.test.ts: file marquee context and active-screen timer routing
+- test/integration/advanced-editor.vitest.ts and editor autocomplete integration
+- test/tui/autocomplete-marquee-active-screen.vitest.ts: file marquee context and active-screen timer routing
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -3795,8 +3796,8 @@ The host TuiEditor subclass needs to drive explicit/context-gated completion, st
 - Category: `HARD_HOST_API`
 - Risk: `CRITICAL`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3819,7 +3820,7 @@ Expanded draft handoffs need the cursor in getExpandedText coordinates. Every pa
 - Audit note: No private cast path is used.
 
 **Host**
-- src/editor-seat-holder.ts wireCursorOf and editor seat handoffs
+- src/tui/interaction/editor-seat-holder.ts wireCursorOf and editor seat handoffs
 - steer/submit/viewer expanded draft paths
 - Audit note: Host transfers text and cursor together across seats.
 
@@ -3837,13 +3838,13 @@ Expanded draft handoffs need the cursor in getExpandedText coordinates. Every pa
 #### Guarding tests
 
 - packages/pi-tui/test/editor.test.ts: every raw cursor position, marker collision, and bounded snap
-- test/editor-seat-non-owning.test.ts: expanded draft/cursor handoff
+- test/extension/editor-seat-non-owning.vitest.ts: expanded draft/cursor handoff
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -3874,8 +3875,8 @@ Expanded draft handoffs need the cursor in getExpandedText coordinates. Every pa
 - Category: `HARD_HOST_API`
 - Risk: `CRITICAL`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3913,14 +3914,14 @@ Terminal cell-size replies must update image geometry even when a modal or raw c
 #### Guarding tests
 
 - packages/pi-tui/test/tui-cell-size-input.test.ts: reply before consume-everything listener
-- test/unstable-input.test.ts and test/unstable-interactive.test.ts: host raw-capture integration
+- test/extension/unstable-input.vitest.ts and test/extension/unstable-interactive.vitest.ts: host raw-capture integration
 - Missing dedicated modal-plus-raw-capture cell-size regression; fullscreen image rendering is covered separately but does not assert protocol ordering
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - Relevant issues/PRs:
@@ -3951,8 +3952,8 @@ Terminal cell-size replies must update image geometry even when a modal or raw c
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/keys.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -3975,7 +3976,7 @@ Generic Terminal.start input callbacks may deliver arbitrary multi-character chu
 - Audit note: A root-only replay cannot safely replace the inherited filter without duplicating or reordering input ownership.
 
 **Host**
-- src/input-router.ts and src/tui-app.ts depend on repeat/release artifacts being inert
+- src/tui/interaction/input-router.ts and src/tui-app.ts depend on repeat/release artifacts being inert
 - VirtualTerminal and generic Terminal injections can forward arbitrary data chunks
 - Audit note: Production StdinBuffer splits ordinary stdin text, but the public Terminal callback contract and injected terminals do not promise one logical event per callback.
 
@@ -3993,13 +3994,13 @@ Generic Terminal.start input callbacks may deliver arbitrary multi-character chu
 #### Guarding tests
 
 - packages/pi-tui/test/keys.test.ts: complete Kitty forms, lookalike text, bracketed paste, and partial sequences
-- test/terminal-focus.test.ts: injected batched text with Kitty-like suffixes reaches the editor and user-activity seam
+- test/domain/terminal-focus.vitest.ts: injected batched text with Kitty-like suffixes reaches the editor and user-activity seam
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/keys.ts
 - packages/tui/src/tui.ts
@@ -4032,8 +4033,8 @@ Generic Terminal.start input callbacks may deliver arbitrary multi-character chu
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/input.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4073,9 +4074,9 @@ Input supports arbitrary prompts (new Input({ prompt: ... })) and renders them w
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/input.ts
 - Relevant issues/PRs:
@@ -4105,8 +4106,8 @@ Input supports arbitrary prompts (new Input({ prompt: ... })) and renders them w
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/alt-screen-search.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4142,14 +4143,14 @@ Retired by product decision (post-PR272 DIV retirement plan, PR A). The former p
 #### Guarding tests
 
 - retired: the three X049 cases in packages/pi-tui/test/tui-alt-screen.test.ts were deleted (query-cursor press, inert result-count/borders, fullscreen click-to-position); the remaining native search cases stay upstream-owned
-- surviving coverage (host search routing): test/transcript-search-interaction.vitest.ts asserts that the Host shortcut opens the Host box, that the fork native search is never painted, and that a remapped Host action keeps the old defaults suppressed
-- surviving coverage (host query-row mouse parity): test/transcript-search.vitest.ts plus the in-box click cases in test/transcript-search-interaction.vitest.ts
+- surviving coverage (host search routing): test/tui/transcript-search-interaction.vitest.ts asserts that the Host shortcut opens the Host box, that the fork native search is never painted, and that a remapped Host action keeps the old defaults suppressed
+- surviving coverage (host query-row mouse parity): test/tui/transcript-search.vitest.ts plus the in-box click cases in test/tui/transcript-search-interaction.vitest.ts
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/alt-screen-search.ts
 - Relevant issues/PRs:
@@ -4182,8 +4183,8 @@ Retired by product decision (post-PR272 DIV retirement plan, PR A). The former p
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4192,8 +4193,8 @@ Two upstream Editor mouse-path bugs: (1) handleMouse forces targetIndex = lastGr
 #### Changed surface
 
 - Editor.handleMouse click-to-cursor on a wrapped non-last visual segment: clicking at/after the segment text places the cursor at the segment end, not one grapheme before it
-- Editor autocomplete onSelect (mouse click): a slash-prefix completion applies, cancels the autocomplete, and submits (submitValue), exactly like the keyboard Enter path
-- the slash-completion mouse click cancels the autocomplete and honors disableSubmit before submitting (exactly like the keyboard Enter path)
+- Editor autocomplete onSelect (mouse click): a slash command-name completion applies, cancels the autocomplete and submits (submitValue), narrowed to U1 #12312 isInSlashCommandNameContext(completionTextBeforeCursor()) so /path and argument menus insert without submitting
+- the slash-command-name mouse click honors disableSubmit before submitting and preserves the renderedAutocompleteList painted-list fence
 - the autocomplete mouse dispatch is fenced to the PAINTED list instance (renderedAutocompleteList) and the press-time list instance — an async suggestion swap that has not repainted cannot receive a click aimed at the old screen (no unpainted slash submit)
 
 #### Dependency map
@@ -4223,25 +4224,26 @@ Two upstream Editor mouse-path bugs: (1) handleMouse forces targetIndex = lastGr
 
 #### Guarding tests
 
-- packages/pi-tui/test/editor.test.ts: X050 — clicking past the text of a wrapped non-last segment lands at the segment end, clicking past the last segment clamps to the line end, and clicking a slash-prefix autocomplete suggestion submits the completed command (like keyboard Enter)
+- packages/pi-tui/test/editor.test.ts: X050 — clicking past the text of a wrapped non-last segment lands at the segment end, clicking past the last segment clamps to the line end, and clicking a slash command-name autocomplete suggestion submits the completed command (like keyboard Enter)
 - packages/pi-tui/test/editor.test.ts: disableSubmit=true blocks the mouse slash-completion submit and cancels the autocomplete
+- packages/pi-tui/test/editor.test.ts: clicking a non-command-name /path completion inserts without submitting (#12312 × X050)
 - packages/pi-tui/test/editor.test.ts: unpainted list replacement cannot receive a click; press A → repaint B → release must not activate B
 - packages/pi-tui/test/editor.test.ts: a keyboard document mutation cancels the pending autocomplete press — a stale /help release must not submit the newly changed draft (/he → /hex)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: The pinned v1.1.0 baseline (abe508e1) forces targetIndex = lastGraphemeIndex for clicks at/after the end of a non-last wrapped segment, and applies slash-prefix autocomplete completions on click without submitting; the fork keeps the natural end-of-segment position and submits slash completions like the keyboard path.
+- Remaining semantic delta: Upstream v1.12.0 fixes wrapped non-last segment click placement but its mouse onSelect only inserts without submitting; upstream #12312 narrows keyboard submit to isInSlashCommandNameContext. The fork keeps mouse submit parity for slash command-name completions only (never /path or argument menus), honors disableSubmit, and keeps the wrapped-segment cursor fix.
 
 #### Retirement conditions
 
-- Retire only when upstream Editor.handleMouse places the cursor at the end of a wrapped non-last segment AND upstream autocomplete onSelect submits slash-prefix completions like the keyboard Enter path, then run the wrapped-segment, last-segment, and slash-completion click tests.
+- Retire only when upstream Editor.handleMouse places the wrapped non-last segment cursor at the segment end AND upstream mouse autocomplete onSelect submits slash command-name completions like keyboard Enter, then run the wrapped-segment, last-segment, slash-completion and /path-negative click tests.
 
 #### Replacement mapping
 
@@ -4254,7 +4256,7 @@ Two upstream Editor mouse-path bugs: (1) handleMouse forces targetIndex = lastGr
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Confirmed the pinned v1.1.0 baseline keeps the decrement and the non-submitting slash onSelect; the fork fixes both editor mouse paths.
+- Notes: Re-audited at v1.12.0: adopted upstream #12312 isInSlashCommandNameContext narrowing on mouse onSelect so only slash command-name completions submit; /path and argument menus insert without submitting under disableSubmit and painted-list fences. Existing wrapped-segment cursor fix remains active.
 
 ### X051 — Container/Box overlay-root focus and input forwarding
 
@@ -4262,8 +4264,8 @@ Two upstream Editor mouse-path bugs: (1) handleMouse forces targetIndex = lastGr
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/components/box.ts`
-- Last audited: `2026-12-25`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4317,9 +4319,9 @@ showOverlay accepts any Component as the overlay root, and the overlay focus sta
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - packages/tui/src/components/box.ts
@@ -4350,8 +4352,8 @@ showOverlay accepts any Component as the overlay root, and the overlay focus sta
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/components/select-list.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4398,9 +4400,9 @@ SelectList mouse hit-testing derived the pressed row from the LIVE selectedIndex
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - Relevant issues/PRs:
@@ -4422,7 +4424,7 @@ SelectList mouse hit-testing derived the pressed row from the LIVE selectedIndex
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Confirmed the pinned v1.1.0 SelectList still derives the pressed row from the live visible range and latches an array index; the fork fences mouse dispatch to the last-painted rows with item-identity gesture tracking.
+- Notes: Re-audited at v1.12.0: upstream SelectList still derives hit rows from the live visible range and latches array indices; the fork last-painted mouseRows/item-identity contract is unchanged. Consumers remain packages/pi-tui/test/select-list.test.ts and mouse-components.test.ts; the real picker host lives in src/tui/pickers/searchable-picker.ts.
 
 ### X053 — Input cursor seam for host-painted value displays
 
@@ -4430,8 +4432,8 @@ SelectList mouse hit-testing derived the pressed row from the LIVE selectedIndex
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `LOW`
 - Files: `src/components/input.ts`, `src/index.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4469,14 +4471,14 @@ A host that paints its own display of an Input's value (e.g. QuestionFlow's mask
 
 #### Guarding tests
 
-- test/question-flow.test.ts: masked CJK click places the cursor between graphemes (界a → 界Xa)
-- test/question-flow.test.ts: masked ZWJ emoji click never splits the grapheme (👨‍💻a → 👨‍💻Xa)
+- test/tui/question-flow.vitest.ts: masked CJK click places the cursor between graphemes (界a → 界Xa)
+- test/tui/question-flow.vitest.ts: masked ZWJ emoji click never splits the grapheme (👨‍💻a → 👨‍💻Xa)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/input.ts
 - Relevant issues/PRs:
@@ -4506,8 +4508,8 @@ A host that paints its own display of an Input's value (e.g. QuestionFlow's mask
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `LOW`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4545,7 +4547,7 @@ A host that resolves a same-cell click against the frame the user actually SAW n
 #### Guarding tests
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: fires onFramePainted after each painted frame and exposes the painted box of mounted components (X054)
-- test/editor-seat-non-owning.test.ts: a click before the seat repaint reaches neither the removed editor nor the not-yet-painted occupant (ghost click)
+- test/extension/editor-seat-non-owning.vitest.ts: a click before the seat repaint reaches neither the removed editor nor the not-yet-painted occupant (ghost click)
 - test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press cannot transfer to a repainted message (mouse parity)
 - test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a press on a local card cannot transfer to a repainted local card (per-message identity token; kind+turn is not unique for local shell cards)
 - test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a resize between press and release cannot act against the stale frame (release-time geometry guard)
@@ -4555,21 +4557,21 @@ A host that resolves a same-cell click against the frame the user actually SAW n
 - test/tui/todo-surface.vitest.ts: a dock press cannot toggle the panel across a session switch (the session-boundary gesture clear in clearSessionOverrides; the generic todo identities have no object to tokenize)
 - test/client/transcript-tool-cards.vitest.ts: fullscreen transcript click: a click that resolves to no cell consumes the stale latch (the identity-fence invariant is literal before every early return)
 - test/tui/todo-surface.vitest.ts: a session switch resets the click-coalescing window (a fresh click in the new session inside the old window opens the previously closed panel)
-- test/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)
+- test/app/workflow-ui.vitest.ts: a workflow member press cannot transfer to the aggregate View row after a 5→6 switch (per-row semantic hit identity)
 - test/domain/transcript-rendering.vitest.ts: a PTC sub-call press cannot transfer after a sibling settle reflow (per-row semantic hit identity)
 - test/client/image-collapse.vitest.ts: an attachment press cannot transfer to a sibling after an async image growth (per-row semantic hit identity)
 - test/client/image-collapse.vitest.ts: an async image load that settles between frames repaints automatically (the thumbnail's loader-notify clears the cache AND schedules the next frame)
 - test/client/image-collapse.vitest.ts: a live out-of-order image close cannot transfer collapse state to the earlier occurrence (stable occurrence rank: open opaque image blocks reserve a rank)
 - test/client/image-collapse.vitest.ts: a live out-of-order image close cannot transfer a press to the earlier occurrence (the press fence shares the stable occurrence rank)
-- test/transcript.vitest.ts: live projection follows first-seen stream order, not numeric index order (canonical BlockAssembler parity)
+- test/client/transcript.vitest.ts: live projection follows first-seen stream order, not numeric index order (canonical BlockAssembler parity)
 - test/client/image-collapse.vitest.ts: a later first-seen lower-index image cannot inherit an earlier occurrence's collapse (first-seen occurrence rank)
 - test/client/image-collapse.vitest.ts: a later first-seen lower-index image cannot receive a stale press (first-seen occurrence rank)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -4599,8 +4601,8 @@ A host that resolves a same-cell click against the frame the user actually SAW n
 - Category: `BUGFIX_MISSING_UPSTREAM`, `LOCAL_UX`
 - Risk: `MEDIUM`
 - Files: `src/components/scroll-view.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4641,16 +4643,16 @@ ScrollView re-arms follow-end whenever a layout clamp lands the scroll on the ne
 - packages/pi-tui/test/layout.test.ts: (X055) a viewport growth does not re-arm follow-end after the user left the tail
 - packages/pi-tui/test/layout.test.ts: (X055) a content shrink still re-arms follow-end
 - packages/pi-tui/test/layout.test.ts: (X055) a simultaneous content shrink and viewport growth preserves the historical intent
-- test/focus-streaming-jitter.vitest.ts: semantic queue pane removal preserves historical wheel intent across fullscreen viewport growth
-- test/focus-streaming-jitter.vitest.ts: queue pane removal keeps a same-frame wheel-up off the tail
-- test/focus-streaming-jitter.vitest.ts: queue pane removal does not undo an explicit same-frame follow-end request
-- test/focus-streaming-jitter.vitest.ts: a wheel-up on a non-scrolling transcript does not arm the clamp correction
+- test/app/focus-streaming-jitter.vitest.ts: semantic queue pane removal preserves historical wheel intent across fullscreen viewport growth
+- test/app/focus-streaming-jitter.vitest.ts: queue pane removal keeps a same-frame wheel-up off the tail
+- test/app/focus-streaming-jitter.vitest.ts: queue pane removal does not undo an explicit same-frame follow-end request
+- test/app/focus-streaming-jitter.vitest.ts: a wheel-up on a non-scrolling transcript does not arm the clamp correction
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/scroll-view.ts
 - Relevant issues/PRs:
@@ -4680,8 +4682,8 @@ ScrollView re-arms follow-end whenever a layout clamp lands the scroll on the ne
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4713,10 +4715,10 @@ The host temporarily suppresses a set of managed overlays (a Question / Save Loc
 
 **Host**
 - src/tui-app.ts showOverlayOnHost() mounts EVERY managed overlay with initialFocus: false; the broker commits the logical graph first and performs the single physical focus transition afterwards, so a plugin onFocus that mounts another overlay cannot observe a partial graph.
-- src/overlay-broker.ts showPhysical()/focusPhysical() pass preserveOrder (and preserveFocus on show) for INTERNAL restores: close-released children, a Question / Save Location settle, an Approval suspension resume, and the fullscreen rebind owner restore.
+- src/tui/interaction/overlay-broker.ts showPhysical()/focusPhysical() pass preserveOrder (and preserveFocus on show) for INTERNAL restores: close-released children, a Question / Save Location settle, an Approval suspension resume, and the fullscreen rebind owner restore.
 - src/tui-app.ts rebindOverlayRaw() mounts every fullscreen rebind with initialFocus: false so a capturing entry does not auto-focus during the swap.
 - src/tui/panels/approval-dialog.ts creates a non-owning ApprovalSheetFrame in the shared editor seat; ApprovalRuntime projects/releases it through TuiApp's seat arbitration (no managed overlay node, remount or rebind).
-- src/overlay-broker.ts focus() skips its post-focus re-derivation when the node forwarded a caller-supplied unfocus target, so the explicit target is never overridden by the seat fallback.
+- src/tui/interaction/overlay-broker.ts focus() skips its post-focus re-derivation when the node forwarded a caller-supplied unfocus target, so the explicit target is never overridden by the seat fallback.
 - Audit note: Explicit user show()/focus() keep the upstream promoting behavior; the host passes the preserve options only from its internal restore / rebind paths.
 
 **Public / extension**
@@ -4734,57 +4736,57 @@ The host temporarily suppresses a set of managed overlays (a Question / Save Loc
 #### Guarding tests
 
 - packages/pi-tui/test/overlay-non-capturing.test.ts: preserveOrder restores a suppressed pair without changing the visual order (X056)
-- test/overlay-broker.test.ts: reveal is an internal restore that preserves the current order (P2-3)
-- test/advanced-interactive.test.ts: a question round-trip keeps a nonCapturing HUD visually above the focused overlay
-- test/extension-focus-seat.test.ts: a Save Location round-trip keeps a nonCapturing HUD visually above the focused overlay
-- test/advanced-interactive.test.ts: a fullscreen swap restores a retained overlay when the old front owner was not remountable
-- test/advanced-interactive.test.ts: a fullscreen swap keeps a nonCapturing HUD above an explicitly focused nonCapturing owner
-- test/overlay-broker.test.ts: a rebind restore focuses the surviving owner without promoting it
-- test/advanced-interactive.test.ts: closing the focused overlay does not re-activate a blurred sibling
-- test/advanced-interactive.test.ts: an internal restore never fabricates focus transitions (child close)
-- test/advanced-interactive.test.ts: an internal restore never fabricates focus transitions (question / save / fullscreen)
+- test/tui/overlay-broker.vitest.ts: reveal is an internal restore that preserves the current order (P2-3)
+- test/extension/advanced-interactive.vitest.ts: a question round-trip keeps a nonCapturing HUD visually above the focused overlay
+- test/extension/extension-focus-seat.vitest.ts: a Save Location round-trip keeps a nonCapturing HUD visually above the focused overlay
+- test/extension/advanced-interactive.vitest.ts: a fullscreen swap restores a retained overlay when the old front owner was not remountable
+- test/extension/advanced-interactive.vitest.ts: a fullscreen swap keeps a nonCapturing HUD above an explicitly focused nonCapturing owner
+- test/tui/overlay-broker.vitest.ts: a rebind restore focuses the surviving owner without promoting it
+- test/extension/advanced-interactive.vitest.ts: closing the focused overlay does not re-activate a blurred sibling
+- test/extension/advanced-interactive.vitest.ts: an internal restore never fabricates focus transitions (child close)
+- test/extension/advanced-interactive.vitest.ts: an internal restore never fabricates focus transitions (question / save / fullscreen)
 - packages/pi-tui/test/overlay-non-capturing.test.ts: initialFocus and preserveFocus suppress the implicit keyboard transitions (X056)
-- test/advanced-interactive.test.ts: an approval-preserving fullscreen swap re-projects the SAME seat frame and never fabricates focus transitions on the overlay beneath it (focus/blur counts + frame identity)
-- test/advanced-interactive.test.ts: a plugin onFocus that mounts another overlay cannot double-adopt a child (forest invariant)
-- test/overlay-broker.test.ts: a nested mount during the mount focus keeps the logical front order
-- test/advanced-interactive.test.ts: a nested nonCapturing HUD mounted from onFocus keeps the logical front order
+- test/extension/advanced-interactive.vitest.ts: an approval-preserving fullscreen swap re-projects the SAME seat frame and never fabricates focus transitions on the overlay beneath it (focus/blur counts + frame identity)
+- test/extension/advanced-interactive.vitest.ts: a plugin onFocus that mounts another overlay cannot double-adopt a child (forest invariant)
+- test/tui/overlay-broker.vitest.ts: a nested mount during the mount focus keeps the logical front order
+- test/extension/advanced-interactive.vitest.ts: a nested nonCapturing HUD mounted from onFocus keeps the logical front order
 - test/integration/advanced-broker.vitest.ts: a component that settles from onFocus never leaks the mounted overlay
-- test/advanced-interactive.test.ts: an explicit show whose onFocus mounts a nested overlay keeps its focus intent
-- test/overlay-broker.test.ts: an explicit focus whose show callback mounts a nested capture keeps the front order
-- test/overlay-broker.test.ts: a blur inside the focus callback keeps the released intent
-- test/advanced-interactive.test.ts: a blur inside the focus callback keeps the overlay released
-- test/overlay-broker.test.ts: a hidden capturing focus whose show mounts a nonCapturing HUD keeps the HUD in front
-- test/advanced-interactive.test.ts: a hidden capturing focus whose onFocus mounts a nonCapturing HUD keeps the HUD in front
-- test/overlay-broker.test.ts: a newer focus from the release callback survives a stale blur
-- test/overlay-broker.test.ts: a newer focus from the release callback survives a stale hide
-- test/advanced-interactive.test.ts: a newer focus from the release callback survives a stale blur
-- test/advanced-interactive.test.ts: a newer focus from the release callback survives a stale hide
-- test/overlay-broker.test.ts: a re-show during the suspend release wins over the suspension
+- test/extension/advanced-interactive.vitest.ts: an explicit show whose onFocus mounts a nested overlay keeps its focus intent
+- test/tui/overlay-broker.vitest.ts: an explicit focus whose show callback mounts a nested capture keeps the front order
+- test/tui/overlay-broker.vitest.ts: a blur inside the focus callback keeps the released intent
+- test/extension/advanced-interactive.vitest.ts: a blur inside the focus callback keeps the overlay released
+- test/tui/overlay-broker.vitest.ts: a hidden capturing focus whose show mounts a nonCapturing HUD keeps the HUD in front
+- test/extension/advanced-interactive.vitest.ts: a hidden capturing focus whose onFocus mounts a nonCapturing HUD keeps the HUD in front
+- test/tui/overlay-broker.vitest.ts: a newer focus from the release callback survives a stale blur
+- test/tui/overlay-broker.vitest.ts: a newer focus from the release callback survives a stale hide
+- test/extension/advanced-interactive.vitest.ts: a newer focus from the release callback survives a stale blur
+- test/extension/advanced-interactive.vitest.ts: a newer focus from the release callback survives a stale hide
+- test/tui/overlay-broker.vitest.ts: a re-show during the suspend release wins over the suspension
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a focus() issued from onBlur is not overwritten by the outer transition
-- test/advanced-interactive.test.ts: an onBlur re-focus is not overwritten by a capturing mount
-- test/advanced-interactive.test.ts: an onBlur re-focus is not overwritten by a blur release
-- test/advanced-interactive.test.ts: a newer focus from the detach seat release is restored after a fullscreen swap
-- test/advanced-interactive.test.ts: a newer focus from the modal suspension release wins on settle
-- test/overlay-broker.test.ts: a newer focus from the detach seat release is restored after the swap
-- test/overlay-broker.test.ts: a newer focus during the modal release wins on settle
+- test/extension/advanced-interactive.vitest.ts: an onBlur re-focus is not overwritten by a capturing mount
+- test/extension/advanced-interactive.vitest.ts: an onBlur re-focus is not overwritten by a blur release
+- test/extension/advanced-interactive.vitest.ts: a newer focus from the detach seat release is restored after a fullscreen swap
+- test/extension/advanced-interactive.vitest.ts: a newer focus from the modal suspension release wins on settle
+- test/tui/overlay-broker.vitest.ts: a newer focus from the detach seat release is restored after the swap
+- test/tui/overlay-broker.vitest.ts: a newer focus during the modal release wins on settle
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a transition to a target unfocused from onBlur is not installed
-- test/advanced-interactive.test.ts: a pending focus target blurred from the previous onBlur is not installed
-- test/advanced-interactive.test.ts: a pending focus target hidden from the previous onBlur is not installed
-- test/advanced-interactive.test.ts: a pending focus target closed from the previous onBlur is not installed
-- test/advanced-interactive.test.ts: a pending focus target blurred from its own onFocus is not installed
-- test/advanced-interactive.test.ts: a pending focus target hidden from its own onFocus is not installed
-- test/advanced-interactive.test.ts: a pending focus target closed from its own onFocus is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target blurred from the previous onBlur is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target hidden from the previous onBlur is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target closed from the previous onBlur is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target blurred from its own onFocus is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target hidden from its own onFocus is not installed
+- test/extension/advanced-interactive.vitest.ts: a pending focus target closed from its own onFocus is not installed
 - test/integration/advanced-broker.vitest.ts: custom: a component that settles from onBlur closes its lease exactly once
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a pending target hidden via hideOverlay from onBlur is not installed
 - packages/pi-tui/test/overlay-non-capturing.test.ts: an idempotently hidden pending target is not installed
 - packages/pi-tui/test/overlay-non-capturing.test.ts: a later release of another target does not lose an earlier pending-target release
-- test/overlay-broker.test.ts: an explicit unfocus target set from onFocus is not overridden
+- test/tui/overlay-broker.vitest.ts: an explicit unfocus target set from onFocus is not overridden
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - Relevant issues/PRs:
@@ -4815,8 +4817,8 @@ The host temporarily suppresses a set of managed overlays (a Question / Save Loc
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `LOW`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4853,14 +4855,14 @@ Retired by product decision (post-PR272 DIV retirement plan, PR C). The seam exi
 #### Guarding tests
 
 - retired: the five X057 cases in packages/pi-tui/test/tui-alt-screen.test.ts were deleted (copy-source filter, undefined-override passthrough, word range on the rendered line, non-empty-override range, filtered OSC 52 path); the independent copy/selection/word/double-click cases and the plain copySelection handler content assertions stay
-- replacement coverage (host copy contract): test/long-user-disclosure.vitest.ts pins that a copy across the expanded message carries no presentation label, that the last user row keeps its own line before the answer, and that selecting the complete expanded message copies its real text verbatim
+- replacement coverage (host copy contract): test/extension/long-user-disclosure.vitest.ts pins that a copy across the expanded message carries no presentation label, that the last user row keeps its own line before the answer, and that selecting the complete expanded message copies its real text verbatim
 - replacement coverage (disclosure): the rewritten long-user and pending disclosure suites pin the whole-bubble BODY click in fullscreen/Focus/compact plus the resize and stale-press fences, and assert that no `▴ Collapse` chrome is painted in any state (including the separator case that pins exactly one ordinary separator row between two expanded long users)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `YES`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -4894,8 +4896,8 @@ Retired by product decision (post-PR272 DIV retirement plan, PR C). The seam exi
 - Category: `LOCAL_UX`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -4907,7 +4909,7 @@ The host transcript-search box is a capturing overlay: it must keep KEYBOARD foc
 - TuiBase.hasBlockingOverlay(): visible overlay that did NOT opt in (nonCapturing still blocks, exactly like hasOverlay()).
 - TuiBase.overlayViewportPassthrough(): the FOCUSED visible overlay opted in AND no other visible overlay blocks the viewport.
 - TuiAltScreen wheel guard, a PageUp/PageDown-only key allow-list, the scrollbar target guard and the selection-anchor guard consult those predicates.
-- Host: src/overlay-broker.ts isOnlyVisibleModal(handle) — the exemption is granted only when the search handle ITSELF is visible and no other visible modal exists (a modal that SUPPRESSES the search box hides it, so it cannot keep the exemption).
+- Host: src/tui/interaction/overlay-broker.ts isOnlyVisibleModal(handle) — the exemption is granted only when the search handle ITSELF is visible and no other visible modal exists (a modal that SUPPRESSES the search box hides it, so it cannot keep the exemption).
 
 #### Dependency map
 
@@ -4947,14 +4949,14 @@ The host transcript-search box is a capturing overlay: it must keep KEYBOARD foc
 - packages/pi-tui/test/tui-alt-screen.test.ts: keeps the viewport interactive for a focused viewportPassthrough overlay (X058)
 - packages/pi-tui/test/tui-alt-screen.test.ts: keeps the scrollbar and background selection live for a focused viewportPassthrough overlay (X058)
 - packages/pi-tui/test/tui-alt-screen.test.ts: gives wheel and viewport keys to a focused overlay (default block, unchanged)
-- test/transcript-search-interaction.vitest.ts: fullscreen search keeps the viewport interactive without losing the search input focus
-- test/focus-ui.vitest.ts: a modal that suppressed the search box blocks an outside-rectangle transcript disclosure, and closing it restores the passthrough (X058)
+- test/tui/transcript-search-interaction.vitest.ts: fullscreen search keeps the viewport interactive without losing the search input focus
+- test/app/focus-ui.vitest.ts: a modal that suppressed the search box blocks an outside-rectangle transcript disclosure, and closing it restores the passthrough (X058)
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - packages/tui/src/tui-alt-screen.ts
@@ -4985,8 +4987,8 @@ The host transcript-search box is a capturing overlay: it must keep KEYBOARD foc
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/index.ts`, `src/terminal.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5065,9 +5067,9 @@ Tern derives an Agent 'waiting_input' state from OSC 9;4 'paused' (9;4;4), which
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/terminal.ts
 - Relevant issues/PRs:
@@ -5097,8 +5099,8 @@ Tern derives an Agent 'waiting_input' state from OSC 9;4 'paused' (9;4;4), which
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5149,9 +5151,9 @@ The host decides Dark/Light from the terminal's default BACKGROUND only. Upstrea
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui.ts
 - packages/tui/src/terminal-colors.ts
@@ -5184,7 +5186,7 @@ The host decides Dark/Light from the terminal's default BACKGROUND only. Upstrea
 - Risk: `MEDIUM`
 - Files: `src/components/settings-list.ts`, `src/index.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5226,9 +5228,9 @@ The original first-party state chips (`[current]`/`[default]`) used the vendored
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/settings-list.ts
 - Relevant issues/PRs:
@@ -5263,7 +5265,7 @@ The original first-party state chips (`[current]`/`[default]`) used the vendored
 - Risk: `MEDIUM`
 - Files: `src/components/settings-list.ts`
 - Last audited: `2026-12-29`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5302,9 +5304,9 @@ A SettingsList caller can abbreviate a long row label for its column, but search
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/settings-list.ts
 - Relevant issues/PRs:
@@ -5338,8 +5340,8 @@ A SettingsList caller can abbreviate a long row label for its column, but search
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5390,9 +5392,9 @@ The host's Task Quick on-demand entry (Phase 3B/B4-B) must fire on a Down press 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - Relevant issues/PRs:
@@ -5423,8 +5425,8 @@ The host's Task Quick on-demand entry (Phase 3B/B4-B) must fire on a Down press 
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/components/editor.ts`, `src/undo-stack.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5440,6 +5442,7 @@ The composer preview must keep a draft image's bytes alive exactly as long as th
 - `public clearDraftAfterSubmit(): void` — clears the draft, paste registry and undoStack exactly like submitValue() (without firing onSubmit), resets the undo image-reference observation and its paste cache, fires onUndoHistoryRetired(), then onChange('').
 - `public retireDraftImageFromUndo(placeholder: string): void` — trims the placeholder occurrence from every undo snapshot whose raw text or stored paste body contains it, preserving the rest of the snapshot (including newer still-retained images) and clamping the snapshot cursor; the observation drops the placeholder.
 - `public transformSnapshots(transform)` on the internal UndoStack — narrow primitive used only by the Editor method above; UndoStack is not exported from the package entry.
+- UndoStack eviction integration: pushUndoSnapshot() consumes UndoStack.push() return value and removeUndoImageRefs() for the evicted oldest snapshot, keeping undoImagePlaceholders() exact after more than UNDO_STACK_LIMIT edits.
 
 #### Dependency map
 
@@ -5480,18 +5483,19 @@ The composer preview must keep a draft image's bytes alive exactly as long as th
 - packages/pi-tui/test/editor.test.ts: submitValue reserves before the clear and releases after the synchronous dispatch; a throwing hook aborts before any clear; a throwing onSubmit still releases exactly once; onUndoHistoryRetired fires after the undo clear and before onChange (Enter + the host clear seam) and never for clearHistory/setText; replaceTextUndoable records one real edit (Undo restores the removed text, surviving paste entries keep their content, unchanged text records nothing); undoImagePlaceholders reports canonical raw-text and paste-body references, ignores hand-edited tokens, drops popped/retired placeholders, and its paste cache is bounded, image-only and recomputed on a miss.
 - test/client/draft-image-preview-tui.vitest.ts: the app/store lifecycle (synchronous throwing submit releases the bridge, x→Undo→x lease idempotency, x immediately after insertion is undoable, successful Ctrl+S steer retires the history and cannot resurrect a consumed image, failed steer restores real bytes, bounded retention eviction through the owner, live-vs-retention classification, seat handoff, session switch, dispose).
 - test/client/draft-image-submit-lifecycle.vitest.ts: the Editor→TuiApp→SubmissionController→bindSubmissionRuntime→preparePrompt→writer path for reserved images, Enter and accelerated submit, async writer rejection and deferred session-create failure (restore before release).
+- packages/pi-tui/test/editor.test.ts: X064 1000-step eviction regression — evicting the oldest snapshot containing a draft image placeholder decrements undoImagePlaceholders() to empty.
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/editor.ts
 - packages/tui/src/undo-stack.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Upstream's Editor keeps submitValue()/undoStack private, has no pre-clear scoped reservation seam, no undo-history-retired notification, and no way to observe or trim image-referencing undo snapshots. The fork adds exactly those narrow seams without changing ordinary input, submit, paste or undo behavior.
+- Remaining semantic delta: Upstream Editor keeps submitValue()/undoStack private, has no pre-clear scoped reservation seam, no undo-history-retired notification, and no way to observe or trim image-referencing undo snapshots; upstream v1.12.0 #13059 evicts old undo snapshots without notifying Editor image-ref counts. The fork keeps its narrow seams and consumes the new push() eviction return value to release evicted draft-image references.
 
 #### Retirement conditions
 
@@ -5509,7 +5513,7 @@ The composer preview must keep a draft image's bytes alive exactly as long as th
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Introduced under the Owner's explicit A authorization (2026-10-24) to unify Enter/Ctrl+Enter/submitDraft/Ctrl+S submission clearing and to tie image retention to the editor's REAL undo history. The host registers the editor owner and bridges actual mutations; the store owns bytes, budget and leases. The fork seam itself only exposes the submit/undo-edit facts.
+- Notes: Re-audited at v1.12.0: adopted upstream UNDO_STACK_LIMIT=1000 eviction return value into Editor.pushUndoSnapshot so X064 undoImagePlaceholders refs are decremented when the oldest snapshot is evicted; added the 1000-step eviction regression test. Existing submit-bridge/undo-history/visualLayout seams remain active.
 
 ### X065 — Public export of the Kitty placement metadata registrar
 
@@ -5517,8 +5521,8 @@ The composer preview must keep a draft image's bytes alive exactly as long as th
 - Category: `HARD_HOST_API`
 - Risk: `LOW`
 - Files: `src/index.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5563,9 +5567,9 @@ The host Kitty Graphics Core owns image ids, placements and retirement, and pain
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/terminal-image.ts
 - src/components/image.ts
@@ -5597,8 +5601,8 @@ The host Kitty Graphics Core owns image ids, placements and retirement, and pain
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5638,9 +5642,9 @@ TuiBase.stop() ran its four teardown steps linearly: the screen hook (beforeTerm
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui.ts
 - src/tui-alt-screen.ts
@@ -5671,8 +5675,8 @@ TuiBase.stop() ran its four teardown steps linearly: the screen hook (beforeTerm
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/layout.ts`, `src/terminal-image.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5726,9 +5730,9 @@ The host's tmux virtual image backend creates ONE Kitty virtual placement anchor
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/layout.ts
 - src/terminal-image.ts
@@ -5759,8 +5763,8 @@ The host's tmux virtual image backend creates ONE Kitty virtual placement anchor
 - Category: `LOCAL_UX`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/tui-alt-screen.ts`
-- Last audited: `2026-12-25`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5822,9 +5826,9 @@ Upstream owns text selection only in the alternate screen's BACKGROUND viewport:
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui.ts
 - src/tui-alt-screen.ts
@@ -5855,8 +5859,8 @@ Upstream owns text selection only in the alternate screen's BACKGROUND viewport:
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `LOW`
 - Files: `src/terminal-image.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5902,9 +5906,9 @@ The Tern terminal pane speaks the Kitty graphics protocol, but upstream v1.1.0 h
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/terminal-image.ts
 - Relevant issues/PRs:
@@ -5934,8 +5938,8 @@ The Tern terminal pane speaks the Kitty graphics protocol, but upstream v1.1.0 h
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -5984,9 +5988,9 @@ Image-7C admits a managed Native Kitty handle for a Zellij pane when its live a=
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui-alt-screen.ts
 - Relevant issues/PRs:
@@ -6016,8 +6020,8 @@ Image-7C admits a managed Native Kitty handle for a Zellij pane when its live a=
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/terminal.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6067,9 +6071,9 @@ Windows Terminal advertises SIXEL only through the SIXEL attribute (4) of its pr
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/terminal.ts
 - Relevant issues/PRs:
@@ -6100,8 +6104,8 @@ Windows Terminal advertises SIXEL only through the SIXEL attribute (4) of its pr
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/terminal-image.ts`, `src/tui.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6157,9 +6161,9 @@ A SIXEL DCS is a device command, not cell content: a Screen that normalizes, tru
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/terminal-image.ts
 - src/tui.ts
@@ -6191,8 +6195,8 @@ A SIXEL DCS is a device command, not cell content: a Screen that normalizes, tru
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/tui-main-screen.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6249,9 +6253,9 @@ A SIXEL block is ONE command whose pixels cover every row of its footprint. TuiM
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui-main-screen.ts
 - Relevant issues/PRs:
@@ -6282,8 +6286,8 @@ A SIXEL block is ONE command whose pixels cover every row of its footprint. TuiM
 - Category: `HARD_HOST_API`
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`, `src/layout.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6342,9 +6346,9 @@ The alternate screen's layout engine paints into a clipped viewport and its own 
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui-alt-screen.ts
 - src/layout.ts
@@ -6376,8 +6380,8 @@ The alternate screen's layout engine paints into a clipped viewport and its own 
 - Category: `HARD_HOST_API`
 - Risk: `MEDIUM`
 - Files: `src/components/editor.ts`
-- Last audited: `2026-11-07`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6424,9 +6428,9 @@ A terminal bracketed paste can carry a local image file path whose attachment re
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/components/editor.ts
 - Relevant issues/PRs:
@@ -6457,8 +6461,8 @@ A terminal bracketed paste can carry a local image file path whose attachment re
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/markdown.ts`
-- Last audited: `2026-11-10`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6469,6 +6473,7 @@ Transcript search must map a semantic source range to the exact terminal cells a
 - `public proveSourceSpan(range: { start: number; end: number }, width: number): MarkdownSourceCellProof` — component-local UTF-16, half-open range over the component's own sanitized source. It runs the SAME parser and renderer with zero-width sentinels around the single emitted piece of the target leaf, accepts the render only when the sentinel-stripped rows are byte-identical to the normal `render(width)`, and recovers one or more `{ row, startCol, endCol }` painted runs, including a range that wraps across painted rows.
 - `export type MarkdownSourceCellProof` — `PROVEN` (segments), `NOT_PAINTED` (`HIDDEN_LINK_TARGET` when hyperlinks are on, `MARKUP_ONLY` for parser-proven delimiters) or `UNPROVEN` with one of `SOURCE_PROJECTION`, `TOKEN_ORIGIN`, `REFLOW`, `RENDER_EQUIVALENCE`, `STALE_RENDER`, `COMPOSITE_OWNER`.
 - `render(width)` is split into cache read/write plus `renderLines(width, proofMode)`; the normal path stays byte- and lifecycle-identical, while a proof render may reuse cached normal blocks for non-intersecting top-level tokens and never writes `cachedLines`, `blocks` or the highlighted-code cache.
+- v1.12.0: proof-mode renderLines keeps U1 streaming inline-lex caches isolated via if (!proofMode) guards on lexedBlocks and cachedTokens, runs removeHtmlCommentBlocks in both normal and proof renders for byte-aligned token trees, and expands #12045 image hard-break sublines with layout RowSelectionMeta in lockstep (X081).
 
 #### Dependency map
 
@@ -6524,17 +6529,18 @@ Transcript search must map a semantic source range to the exact terminal cells a
 - packages/pi-tui/test/markdown.test.ts: 'keeps the normal render byte-identical and cached across a proof'
 - packages/pi-tui/test/markdown.test.ts: 'drops stale proofs after setText and invalidate without stale ranges'
 - packages/pi-tui/test/markdown.test.ts: 'returns STALE_RENDER across a capability change until invalidate()'
+- packages/pi-tui/test/markdown.test.ts: X076 proofMode isolation — a warm proof render does not populate lexedBlocks/cachedTokens or replace blocks; X081 #12045 image hard-break metadata alignment test.
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/components/markdown.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Upstream Markdown renders source to styled terminal rows with no source-to-cell proof surface and no one-shot tracing state. The fork adds only a private proof-mode branch plus the public `proveSourceSpan` method and its result type; the normal render path, caches, tokenizer and hyperlink output are semantically equivalent.
+- Remaining semantic delta: Upstream v1.12.0 adds HTML comment hiding, streaming inline-lex caches (lexedBlocks), image hard-break row splitting (#12045), block text style contexts (#12697) and openable-link filtering; it has no source-cell proof seam, no proof-mode cache isolation and no X081 row selection metadata. The fork composes the proof wrapper/metadata provenance with every upstream feature, guards lexedBlocks with proofMode, and keeps proof output sentinel-equivalent to the normal render.
 
 #### Retirement conditions
 
@@ -6552,7 +6558,7 @@ Transcript search must map a semantic source range to the exact terminal cells a
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: First audit at introduction. Normal-render equivalence is guarded by the proof tests' cached-array/byte assertions; the ledger gate, fork typecheck, fork suite, pi-surface-compat and pi-vendor-diff gates are run in the same state.
+- Notes: Re-audited at v1.12.0: integrated upstream #11755 HTML comments, #12045 image hard-break split, #12697 applyBlockTextStyle and 119d5c9e15 link eligibility with X076 proofMode/printedHref and X081 pushSelectionRow/metadata; added proofMode lexedBlocks isolation and #12045 metadata alignment regressions. Consumers test/domain/transcript-rendering.vitest.ts and test/tui/visual-assistant-body.vitest.ts remain green.
 
 ### X077 — Native Kitty image-block preemption by visible overlays
 
@@ -6560,8 +6566,8 @@ Transcript search must map a semantic source range to the exact terminal cells a
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/tui.ts`, `src/terminal-image.ts`, `src/tui-main-screen.ts`
-- Last audited: `2026-12-25`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6569,7 +6575,7 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 
 #### Changed surface
 
-- TuiBase.compositeOverlays() scans the visible viewport of the frame it is about to composite plus a bounded window above it (a multi-row anchor scrolled above the viewport whose block still reaches a visible row yields to the overlay too), and reads each Kitty anchor's FIRST APC header: `a=p` (managed placement) and `a=T` (vendored Image inline transmit-and-display) are candidates, while `U=1` virtual placements and every other action (upload, query, delete) are not.
+- TuiBase.hideImagesUnderOverlay (upstream #12109 back-to-front per-overlay row+column intersection loop) is integrated with X077 nativeKittyBlock admission: only a=p/a=T with positive ids are considered (a=t upload-only, U=1 virtual, p=0/absent placement-less anchors are never stripped), intersecting a=p placements are recorded in preemptedKittyImageIds for placement-only delete, and a=T stays hard-delete; iTerm2 rows use upstream #12109 strip semantics; SIXEL stays on X072/X073.
 - A candidate block whose row span intersects a visible overlay that renders at least one row is removed from THIS frame's projection by blanking its anchor line; the overlay then composites normally on that empty base, so the whole placement yields instead of only the touched row.
 - Nothing persistent is added: the input lines, components, overlay stack, renderedOverlayLayouts and image owners are untouched, each visible overlay is still rendered exactly once, and a frame without a visible overlay or without a candidate anchor emits the same bytes as before.
 - A preempted `a=p` placement is removed by PLACEMENT ONLY and by its OWN placement id (`a=d,d=i,i=<image>,p=<placement>`): its id is recorded per frame, the Screen reads the placement id of the line the previous frame really showed, and the image data stays resident. A sibling placement of the same image id is therefore never LEFT removed (when the frame rewrite range includes it, it is re-placed within the same frame), and an occurrence this Core does not own can be shown again after the overlay closes. The same rule also keeps an `a=p` block whose placement is unchanged and is re-written by this frame from freeing its data. An `a=p` anchor without a POSITIVE placement id is not preempted at all: the protocol treats an absent `p` and `p=0` identically as no explicit placement id, and the admission predicate accepts only the same positive 1..4294967295 ids the Screen's header parser accepts, and an `a=T` line keeps the existing hard delete because its payload is inline and is re-transmitted on restore.
@@ -6617,29 +6623,21 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 
 #### Guarding tests
 
-- packages/pi-tui/test/tui-render.test.ts: X077 - a native placement covered on its anchor row yields the overlay and restores after close; a body-row hit yields the whole placement; an uncovered block above the changed range is neither deleted nor repainted; a legacy `a=T` Image line follows the same preemption; upload-only, virtual, iTerm2 and plain lines keep their exact bytes and their existing compositing; a visible overlay renders once per frame and opening/closing emits no `CSI 2J`/`CSI 3J`; a frame with no visible overlay, only hidden overlays or a zero-height overlay emits no extra Kitty APC and no destructive clear.
-- packages/pi-tui/test/tui-alt-screen.test.ts: X077 - a displayed native placement covered on a body row is cleared with `deleteAllKittyPlacements()`, is not placed in that frame and returns with the same image id after the overlay closes; no `d=I` and no overlay text survives.
-- test/tui/kitty-graphics-owner.vitest.ts: X077 - the real NativeKittyImage -> TuiMainScreen -> KittyTerminalFacade -> terminal chain transmits once, turns the writer delete into a scoped `a=d,d=i`, paints the overlay text, restores the same id and placement without re-transmission, and never claims a foreign id.
-- packages/pi-tui/test/tui-render.test.ts: X077 - a preempted `a=p` placement is removed by placement only and never frees its data; a changed `a=p` line keeps its data only while the same placement is still shown and is re-placed in the same frame, and a genuinely removed placement keeps the upstream hard delete.
-- test/tui/kitty-graphics-owner.vitest.ts: X077 - a preempted FOREIGN `a=p` placement (uploaded outside the Core) is removed by placement only, no data-free or global delete reaches the wire, and the same placement is written again after close.
-- packages/pi-tui/test/tui-render.test.ts: X077 - one image id with two placements: covering one removes only the covered placement (addressed by placement id), never the image-wide form and never the data, and never leaves the sibling removed (it is re-placed within the same frame when the rewrite range includes it); an `a=p` anchor without a positive placement id (absent or `p=0`) keeps its pre-existing behaviour; a same-identity changed placement keeps its data, a removed placement keeps the hard delete.
-- test/tui/kitty-graphics-owner.vitest.ts: X077 - one foreign image id with two placements: covering p=1 emits only `a=d,d=i,i=<id>,p=1`, never the image-wide form or `d=I`, and both placements are present after close.
-- test/tui/kitty-graphics-owner.vitest.ts: X077 - NEGATIVE control through the real TuiMainScreen -> KittyTerminalFacade -> terminal chain: a foreign `p=0` placement covered on its anchor row is never preempted, emits no image command and never frees its data (no `d=I`, no delete at all, no global delete).
-- packages/pi-tui/test/tui-render.test.ts: X077 — a width-change fullRender(true) removes a re-placed a=p placement by placement id without freeing its data and re-emits the same placement; an anchor above viewportStart whose r= block reaches the viewport is preempted by a visible overlay and returns after close
-- packages/pi-tui/test/tui-render.test.ts: X077 — a forced requestRender(true) redraw after the previousLines reset and a width-change redraw of a p-less a=p anchor both keep the re-placed placement's data (placement-only delete, no d=I)
-- packages/pi-tui/test/tui-render.test.ts: X077 — same image id with p=1 retained and p=2 removed in the changed range deletes both placements by exact id (differential and full redraw) without d=I or payload loss
-- packages/pi-tui/test/tui-render.test.ts: X077 — showOverlay plus renderNow(true) in the same frame (previousLines reset kept the previous image ids) removes the preempted a=p placement by placement only and never issues d=I
+- packages/pi-tui/test/tui-render.test.ts: X077 - native placements yield on anchor/body rows and restore; a=p placement-only deletes; a=T hard deletes; upload-only and virtual lines keep exact bytes; iTerm2 rows follow U1 #12109 row+column strip; overlay frames emit no destructive clear.
+- packages/pi-tui/test/overlay-terminal-image.test.ts: upstream #12109 cases (column-disjoint side-by-side, overlay-over-overlay, iTerm2) pass with X077 integrated in hideImagesUnderOverlay.
+- packages/pi-tui/test/tui-alt-screen.test.ts: X077 displayed native placement preemption and restoration.
+- test/tui/kitty-graphics-owner.vitest.ts: real NativeKittyImage -> TuiMainScreen -> KittyTerminalFacade -> terminal chain preserves foreign ids and placement-only deletes.
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - src/tui.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Upstream's compositeTuiLine() returns the base line unchanged for any image line, so an overlay that lands on a Native Kitty placement drops its own text and the picture keeps painting over the overlay's other rows. The fork additionally preempts a covered `a=p`/`a=T` block from the frame's projection before compositing; SIXEL, iTerm2, `U=1`, upload-only and text-only behaviour is unchanged.
+- Remaining semantic delta: Upstream #12109 hideImagesUnderOverlay strips any intersecting Kitty/iTerm2 image line by row+column extent, without action/U=1/placement-id filtering and without preemptedKittyImageIds placement-only tracking. The fork integrates X077 nativeKittyBlock admission and preemptedKittyImageIds into that upstream loop, preserving data-resident a=p deletes, hard a=T deletes, and X072/X073 SIXEL separation.
 
 #### Retirement conditions
 
@@ -6657,7 +6655,7 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Source-verified against the pinned v1.5.0 tree: the pinned compositeTuiLine() has no native-placement/overlay contract and the main screen never suppresses a covered Kitty placement. Evidence level is fork presentation plus Client-local composition; the real GUI verification belongs to the PR record, not this ledger. 2026-12-25 batch 09: aligned the fullRender(true) Kitty cleanup with the X077 placement-only contract and extended the overlay preemption scan above the viewport. The full-render cleanup also protects an uncovered image id that the new frame still re-places via a=p (forced-redraw reset / p-less anchor). Closed the final external review: protected sibling placements get an exact placement delete, and the forced-redraw reset branch checks preemptedKittyImageIds before d=I.
+- Notes: Re-audited at v1.12.0: U1 #12109 moved main-screen hiding into hideImagesUnderOverlay (back-to-front overlay loop, row+column extent, stripImageSequences, iTerm2 coverage). X077 now integrates nativeKittyBlock admission + preemptedKittyImageIds + placement-only/hard-delete bookkeeping inside that function; upload-only a=t, virtual U=1 and placement-less p anchors are never stripped. All X077/overlay-terminal-image tests passed on the candidate. The overlay pullback scan bound now matches hideImagesUnderOverlay so a far above-viewport placement hidden by an overlay is re-prepared and restored on close.
 
 ### X078 — Changes above the viewport never clear the screen or scrollback
 
@@ -6665,8 +6663,8 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui-main-screen.ts`
-- Last audited: `2026-11-13`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6721,9 +6719,9 @@ The differential renderer compared every document row from 0, so any change ABOV
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-main-screen.ts
 - Relevant issues/PRs:
@@ -6754,8 +6752,8 @@ The differential renderer compared every document row from 0, so any change ABOV
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/select-list.ts`
-- Last audited: `2026-11-17`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6805,9 +6803,9 @@ The select list records the row identity a mouse press started on, and a synthes
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/components/select-list.ts
 - Relevant issues/PRs:
@@ -6836,9 +6834,9 @@ The select list records the row identity a mouse press started on, and a synthes
 - Status: `ACTIVE`
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
-- Files: `src/tui-alt-screen.ts`, `src/tui.ts`
-- Last audited: `2026-11-18`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Files: `src/tui-alt-screen.ts`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6851,7 +6849,7 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 - The root ImageViewer, SvgViewer and SvgThumbnail admit effective protocol="iterm2" through the existing fork Image OSC 1337 renderer.
 - SVG thumbnail iTerm2 pixel rows remain non-clickable because the component has no committed physical geometry authority; View/Copy actions remain available.
 - PI_IMAGE_PROTOCOL=none still creates no graphics owner and paints truthful text fallback with no OSC 1337 bytes.
-- TuiBase.compositeOverlays preempts a Direct iTerm2 OSC 1337 image block whose painted rows are intersected by a visible overlay: the anchor is dropped and every covered row becomes an empty base so the overlay text is readable; the owning component re-emits the same image on the next frame after the overlay closes.
+- Main-screen iTerm2 overlay preemption is delegated verbatim to upstream v1.12.0 #12109 hideImagesUnderOverlay (row+column extent + stripImageSequences); the local iterm2ImageBlockRows/tui.ts hunk was deleted.
 
 #### Dependency map
 
@@ -6884,27 +6882,27 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 
 - packages/pi-tui/test/tui-alt-screen.test.ts: X080 — iTerm2 emits OSC 1337 and does not emit Kitty/OSC133 zone commands.
 - packages/pi-tui/test/tui-alt-screen.test.ts: X080 — AltScreen leaves the process capability unchanged across an instance Kitty override.
-- packages/pi-tui/test/tui-render.test.ts: X080 — a visible overlay preempts a covered Direct iTerm2 image block and the image returns after close.
+- packages/pi-tui/test/tui-alt-screen.test.ts: X080 — an AltScreen overlay preempts a covered Direct iTerm2 image block and the image is re-emitted after close.
+- packages/pi-tui/test/tui-render.test.ts: overlay-terminal-image suite covers U1 #12109 hideImagesUnderOverlay iTerm2 row+column hiding and restoration with the fork X077/X080 guards.
 - test/client/svg-viewer.vitest.ts: live capability revocation hides Retry and starts no new raster.
 - test/client/transcript-image-viewer.vitest.ts: Direct iTerm2 preserves original JPEG MIME and exact OSC 1337 payload bytes.
-- packages/pi-tui/test/tui-alt-screen.test.ts: X080 — an AltScreen overlay preempts a covered Direct iTerm2 image block and the image is re-emitted after close.
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - packages/tui/src/tui.ts
 - Relevant issues/PRs:
 - None recorded; issue/PR state was not used as semantic proof.
-- Remaining semantic delta: Pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5 suppresses the process-wide iTerm2 capability while AltScreen is active (savedCapabilities + setCapabilities({...images: null}) in beforeTerminalStart, restore in afterTerminalStop). The fork had inherited and relied on that suppression for an older workspace restriction; X080 removes it, keeps the process capability stable and guards the real Direct iTerm2 OSC 1337 contract in the vendored source plus root consumers. The fork additionally preempts a Direct iTerm2 image block whose painted rows a visible overlay intersects: the anchor yields the frame and the image returns on close, so upstream has no equivalent overlay-vs-image compositing rule.
+- Remaining semantic delta: Pinned upstream v1.12.0 still suppresses the process-wide iTerm2 capability while AltScreen is active (savedCapabilities + setCapabilities({...images: null}) in beforeTerminalStart, restore in afterTerminalStop); the fork removes that suppression and keeps the capability stable. Upstream #12109 hideImagesUnderOverlay now provides main-screen iTerm2 overlay row+column hiding, so that hunk is upstream and only the AltScreen capability divergence remains in X080.
 
 #### Retirement conditions
 
-- Retire only if upstream introduces BOTH an equivalent iTerm2 capability-lifetime contract AND an equivalent overlay-block preemption for inline iTerm2 images, or the product deliberately removes Direct iTerm2 workspace support with an explicit Owner decision.
-- Retirement must rerun the X080 fork wire tests (capability lifetime + overlay preemption) and the real iTerm2 qualification matrix.
+- Retire only if upstream introduces an equivalent AltScreen iTerm2 capability-lifetime contract, or the product deliberately removes Direct iTerm2 workspace support with an explicit Owner decision.
+- Retirement must rerun the X080 AltScreen fork wire tests and the real iTerm2 qualification matrix.
 
 #### Replacement mapping
 
@@ -6917,7 +6915,7 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Audited against pinned upstream f9a26365568127461c47a07a37dcb42c140a3ac5, which contains the old iTerm2 suppression/save/restore behavior; X080 is therefore a real fork divergence. Root/fork tests pass, and the installed-tarball real-iTerm2 matrix passes for the Regular SVG thumbnail, the fullscreen OSC 1337 Preview at 100x30/44x20/30x10, Tab to Source, and CSI-u Escape back to the transcript. Physical qualification evidence is recorded outside repository docs.
+- Notes: Audited against pinned upstream 145f6b3a (v1.12.0), which still contains the old iTerm2 AltScreen suppression/save/restore behavior; X080 is therefore a real fork divergence limited to src/tui-alt-screen.ts. Upstream #12109 hideImagesUnderOverlay now owns main-screen iTerm2 overlay hiding (row+column strip + restore), replacing the deleted local iterm2ImageBlockRows loop. Root/fork tests pass; physical iTerm2 qualification evidence remains outside repository docs.
 
 ### X081 — Fullscreen transcript copy uses logical displayed text
 
@@ -6925,8 +6923,8 @@ The fork suppressed the process-wide iTerm2 image capability whenever AltScreen 
 - Category: `LOCAL_UX`
 - Risk: `HIGH`
 - Files: `src/selection-row-metadata.ts`, `src/utils.ts`, `src/components/text.ts`, `src/components/markdown.ts`, `src/components/scroll-view.ts`, `src/tui.ts`, `src/tui-alt-screen.ts`, `src/index.ts`
-- Last audited: `2026-12-25`
-- Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Last audited: `2026-12-29`
+- Baseline compared: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 
 #### Why it exists
 
@@ -6988,9 +6986,9 @@ A fullscreen transcript drag must copy the logical displayed text: layout paddin
 
 #### Upstream comparison
 
-- Baseline: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Baseline: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Semantic equivalence: `NO`
-- Reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
+- Reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
 - Relevant upstream files:
 - packages/tui/src/tui-alt-screen.ts
 - packages/tui/src/utils.ts

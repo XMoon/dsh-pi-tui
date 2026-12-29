@@ -20,13 +20,24 @@ import {
 } from "./terminal-colors.ts";
 import {
 	getCapabilities,
+	getImageLineExtent,
 	getKittyImagePlacementRows,
+	getMaxKittyImageRows,
+	type ImageLineExtent,
 	isImageLine,
 	setCellDimensions,
 	type SixelScreenFootprint,
 	type SixelScreenPort,
+	stripImageSequences,
 } from "./terminal-image.ts";
-import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import {
+	extractAnsiCode,
+	extractSegments,
+	normalizeTerminalOutput,
+	sliceByColumn,
+	sliceWithWidth,
+	visibleWidth,
+} from "./utils.ts";
 
 /**
  * Component interface - all components must implement this
@@ -183,9 +194,9 @@ export interface Component {
 	/**
 	 * Render the component to lines for the given viewport width
 	 * @param width - Current viewport width
-	 * @returns Array of strings, each representing a line
+	 * @returns Lines to draw. Components may return a cached array: callers must not modify it.
 	 */
-	render(width: number): string[];
+	render(width: number): readonly string[];
 
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
@@ -559,12 +570,398 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
+/** Container's method that renders its children without joining their lines, see Container[RENDER_CHILD_LINES]. */
+const RENDER_CHILD_LINES = Symbol("renderChildLines");
+
+/** Container's method that returns the child lines of its last render, see getRenderedChildLines. */
+const RENDERED_CHILD_LINES = Symbol("renderedChildLines");
+
+/**
+ * One child's output in a container's {@link ChildLines}: the lines a component rendered, or the child lines of a
+ * nested plain container, which are not joined on their own.
+ */
+type ChildEntry = { kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: ChildLines };
+
+/**
+ * Child output of a container, kept across frames. The lines are joined only when asked for (joinLines()): a plain
+ * container nested in another is read through its parent, so only the outermost one joins, once, instead of every
+ * level copying all lines.
+ */
+export class ChildLines {
+	readonly width: number;
+	readonly children: readonly Component[];
+	/** The container this output belongs to, used to re-own repeated child rows (X081). */
+	readonly owner?: Component;
+	/** Each child's output. An unchanged child's entry takes the array it returned last, see renderChildLines. */
+	readonly entries: ChildEntry[];
+	/** Number of lines. */
+	readonly height: number;
+	private joined: readonly string[] | undefined;
+
+	constructor(width: number, children: readonly Component[], entries: ChildEntry[], owner?: Component) {
+		this.width = width;
+		this.children = children;
+		this.entries = entries;
+		this.owner = owner;
+		let height = 0;
+		for (const entry of entries) height += entryHeight(entry);
+		this.height = height;
+	}
+
+	/** The children's lines as one array. The first call copies every line, through nested containers; later calls return the same array. */
+	joinLines(): readonly string[] {
+		if (!this.joined) {
+			let lines: string[];
+			if (hasSelectionMetadata(this.entries)) {
+				lines = [];
+				const metadata: RowSelectionMeta[] = [];
+				appendEntriesWithSelection(this, lines, metadata, new Set<Component>());
+				bindSelectionRowMetadata(lines, metadata);
+			} else {
+				lines = new Array(this.height);
+				appendEntries(this.entries, lines, 0);
+			}
+			this.joined = lines;
+		}
+		return this.joined;
+	}
+
+	/** The place `row` shows, kept in a form that finds it again in these children's lines at another width. */
+	anchorAt(row: number): ChildLinesAnchor | undefined {
+		const path: number[] = [];
+		let current: ChildLines = this;
+		let offset = row;
+		while (true) {
+			let index = 0;
+			while (index < current.entries.length && offset >= entryHeight(current.entries[index]!)) {
+				offset -= entryHeight(current.entries[index]!);
+				index++;
+			}
+			const entry = current.entries[index];
+			if (!entry) return undefined;
+			path.push(index);
+			if (entry.kind === "nested") {
+				current = entry.childLines;
+				continue;
+			}
+			let textBefore = 0;
+			for (let line = 0; line < offset; line++) textBefore += countText(entry.lines[line]!);
+			let place: ChildLinesAnchor["place"] = { kind: "text" };
+			if (countText(entry.lines[offset]!) === 0) {
+				let blankRowsAbove = 0;
+				while (blankRowsAbove < offset && countText(entry.lines[offset - blankRowsAbove - 1]!) === 0)
+					blankRowsAbove++;
+				place = { kind: "blank", blankRowsAbove };
+			}
+			return { path, component: current.children[index]!, textBefore, place };
+		}
+	}
+
+	/** The row that shows `anchor` in these lines. Undefined when another component is at the anchor's path. */
+	rowOf(anchor: ChildLinesAnchor): number | undefined {
+		const found = followPath(this, anchor.path, anchor.component);
+		if (!found) return undefined;
+		const { lines } = found;
+		let index = 0;
+		let count = 0;
+		if (anchor.place.kind === "text") {
+			// The row holding the first character after the text above.
+			while (index < lines.length && count + countText(lines[index]!) <= anchor.textBefore) {
+				count += countText(lines[index]!);
+				index++;
+			}
+		} else {
+			// The first row after the text above, then as many blank rows on as were above the anchor.
+			while (index < lines.length && count < anchor.textBefore) count += countText(lines[index++]!);
+			for (let blank = 0; blank < anchor.place.blankRowsAbove && index + 1 < lines.length; blank++) {
+				if (countText(lines[index + 1]!) > 0) break;
+				index++;
+			}
+		}
+		// Text cut off at this width (code blocks, tool output) can leave less text than was above the anchor.
+		return found.row + Math.min(index, Math.max(0, lines.length - 1));
+	}
+}
+
+/**
+ * A place in a container's output that survives rewrapping. The leaf child is found by its index path, so repeated
+ * instances of one component stay apart. Inside it the place is the visible text above it, which rewrapping does
+ * not change.
+ */
+export interface ChildLinesAnchor {
+	readonly path: readonly number[];
+	readonly component: Component;
+	/** Visible characters of the leaf child above the place, see countText. */
+	readonly textBefore: number;
+	/**
+	 * A row with text is found as the row holding the next character. A row without text, such as a blank line between
+	 * paragraphs, is found as the first row after the text above it, plus the blank rows that were above it.
+	 */
+	readonly place: { readonly kind: "text" } | { readonly kind: "blank"; readonly blankRowsAbove: number };
+}
+
+/** The first row and lines of the leaf child at `path`, when it is `component`. */
+function followPath(
+	childLines: ChildLines,
+	path: readonly number[],
+	component: Component,
+): { row: number; lines: readonly string[] } | undefined {
+	let current = childLines;
+	let row = 0;
+	for (let depth = 0; depth < path.length; depth++) {
+		const index = path[depth]!;
+		const entry = current.entries[index];
+		if (!entry) return undefined;
+		for (let previous = 0; previous < index; previous++) row += entryHeight(current.entries[previous]!);
+		if (depth === path.length - 1) {
+			return entry.kind === "lines" && current.children[index] === component
+				? { row, lines: entry.lines }
+				: undefined;
+		}
+		if (entry.kind !== "nested") return undefined;
+		current = entry.childLines;
+	}
+	return undefined;
+}
+
+/**
+ * Number of visible characters in a rendered line that keep their count at any width: escape sequences, spaces and
+ * box-drawing and block characters (rules, borders, quote bars, whose length or number follows the width) are skipped.
+ */
+function countText(line: string): number {
+	let count = 0;
+	for (let index = 0; index < line.length; index++) {
+		const code = line.charCodeAt(index);
+		if (code === 0x1b) {
+			const ansi = extractAnsiCode(line, index);
+			if (ansi) index += ansi.length - 1;
+		} else if (code > 0x20 && code !== 0xa0 && (code < 0x2500 || code > 0x259f)) {
+			count++;
+		}
+	}
+	return count;
+}
+
+function entryHeight(entry: ChildEntry): number {
+	return entry.kind === "lines" ? entry.lines.length : entry.childLines.height;
+}
+
+/** Copy the lines of `entries` into `into` from `at` on, through nested containers; returns the next index. */
+function appendEntries(entries: readonly ChildEntry[], into: string[], at: number): number {
+	for (const entry of entries) {
+		if (entry.kind === "nested") {
+			at = appendEntries(entry.childLines.entries, into, at);
+			continue;
+		}
+		const part = entry.lines;
+		for (let index = 0; index < part.length; index++) into[at++] = part[index]!;
+	}
+	return at;
+}
+
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+	if (a === b) return true;
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) {
+		if (a[index] !== b[index]) return false;
+	}
+	return true;
+}
+
+function sameSelectionMetadata(a: readonly string[], b: readonly string[]): boolean {
+	const ma = getSelectionRowMetadata(a);
+	const mb = getSelectionRowMetadata(b);
+	if (ma === mb) return true;
+	if (ma === undefined || mb === undefined || ma.length !== mb.length) return false;
+	for (let index = 0; index < ma.length; index++) {
+		const x = ma[index]!;
+		const y = mb[index]!;
+		if (
+			x.kind !== y.kind ||
+			x.owner !== y.owner ||
+			x.row !== y.row ||
+			x.joinBefore !== y.joinBefore ||
+			x.spans.length !== y.spans.length
+		) {
+			return false;
+		}
+		for (let span = 0; span < x.spans.length; span++) {
+			if (x.spans[span]!.startCol !== y.spans[span]!.startCol || x.spans[span]!.endCol !== y.spans[span]!.endCol) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+function hasSelectionMetadata(entries: readonly ChildEntry[]): boolean {
+	for (const entry of entries) {
+		if (entry.kind === "nested") {
+			if (hasSelectionMetadata(entry.childLines.entries)) return true;
+		} else if (getSelectionRowMetadata(entry.lines) !== undefined) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Join nested child output while preserving X081 selection metadata. Every
+ * child boundary is a hard copy boundary, and a repeated child instance inside
+ * one container re-owns its rows to that container and output row.
+ */
+function appendEntriesWithSelection(
+	current: ChildLines,
+	lines: string[],
+	metadata: RowSelectionMeta[],
+	seenChildren: Set<Component>,
+): void {
+	for (let index = 0; index < current.entries.length; index++) {
+		const entry = current.entries[index]!;
+		const child = current.children[index]!;
+		const duplicate = seenChildren.has(child);
+		seenChildren.add(child);
+		const start = metadata.length;
+		if (entry.kind === "nested") {
+			appendEntriesWithSelection(entry.childLines, lines, metadata, new Set<Component>());
+			if (duplicate) {
+				const owner = current.owner ?? child;
+				for (let row = start; row < metadata.length; row++) {
+					metadata[row] = { ...metadata[row]!, owner, row };
+				}
+			}
+		} else {
+			const childMetadata = getSelectionRowMetadata(entry.lines);
+			for (let row = 0; row < entry.lines.length; row++) {
+				const outputRow = lines.length;
+				let meta = childMetadata?.[row] ?? legacySelectionRow(child, row);
+				if (duplicate) meta = { ...meta, owner: current.owner ?? child, row: outputRow };
+				metadata.push(meta);
+				lines.push(entry.lines[row]!);
+			}
+		}
+		if (metadata.length > start && metadata[start]!.joinBefore !== undefined) {
+			metadata[start] = { ...metadata[start]!, joinBefore: undefined };
+		}
+	}
+}
+
+/**
+ * A container whose render() is Container's own. Its output is exactly its children's lines, so a parent can take
+ * them without joining them at this level. A subclass or instance with its own render(), or a render() patched onto
+ * Container.prototype later (instrumentation), is read through render().
+ */
+function isPlainContainer(component: Component): component is Container {
+	return component instanceof Container && component.render === containerRender;
+}
+
+/**
+ * The child lines a container kept from its last render, undefined for any other component. They describe what
+ * render() returned only when nothing changed its output; callers check that the height matches what they laid out.
+ */
+export function getRenderedChildLines(component: Component): ChildLines | undefined {
+	return component instanceof Container ? component[RENDERED_CHILD_LINES]() : undefined;
+}
+
+/**
+ * Render children and keep their output.
+ *
+ * Returns `previous` unchanged when the children and their lines are unchanged. Unchanged subtrees
+ * then keep array identity, so every ancestor container skips its copy too. Without this, each
+ * frame of a long fullscreen transcript copied every rendered line once per nesting level.
+ * Callers must treat the returned lines as read-only, like any component's cached render output.
+ *
+ * Every child is rendered once per call, in order. An unchanged container allocates nothing: most
+ * containers of a long transcript are unchanged in a frame. A child that returns a new array with
+ * the same lines replaces its entry in `previous.entries`, so the next frame compares it by identity
+ * instead of line by line. A nested plain container is kept as its own child lines, unchanged while
+ * it returns the same ones.
+ */
+export function renderChildLines(
+	children: readonly Component[],
+	width: number,
+	previous: ChildLines | undefined,
+	owner?: Component,
+): ChildLines {
+	const count = children.length;
+	const reusable =
+		previous?.width === width && previous.children.length === count && previous.owner === owner ? previous : undefined;
+	// Collected from the first changed child on; before it, reusable.entries holds this frame's output.
+	let entries: ChildEntry[] | undefined = reusable ? undefined : [];
+	for (let index = 0; index < count; index++) {
+		const child = children[index]!;
+		const entry = renderEntry(
+			child,
+			width,
+			reusable?.children[index] === child ? reusable.entries[index] : undefined,
+		);
+		if (entries) {
+			entries.push(entry);
+			continue;
+		}
+		const previousEntry = reusable!.entries[index]!;
+		if (entry === previousEntry) continue;
+		if (
+			child === reusable!.children[index] &&
+			entry.kind === "lines" &&
+			previousEntry.kind === "lines" &&
+			sameLines(entry.lines, previousEntry.lines) &&
+			sameSelectionMetadata(entry.lines, previousEntry.lines)
+		) {
+			reusable!.entries[index] = entry;
+			continue;
+		}
+		entries = reusable!.entries.slice(0, index);
+		entries.push(entry);
+	}
+	if (!entries) return reusable!;
+	return new ChildLines(width, children.slice(), entries, owner);
+}
+
+/** Render one child into an entry, returning `previous` when its output is the same object as then. */
+function renderEntry(child: Component, width: number, previous: ChildEntry | undefined): ChildEntry {
+	if (isPlainContainer(child)) {
+		const childLines = child[RENDER_CHILD_LINES](width);
+		return previous?.kind === "nested" && previous.childLines === childLines
+			? previous
+			: { kind: "nested", childLines };
+	}
+	const lines = child.render(width);
+	return previous?.kind === "lines" && previous.lines === lines ? previous : { kind: "lines", lines };
+}
+
+/** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
+export function dispatchMouseToChildLinesWithTarget(
+	layout: ChildLines,
+	event: TuiMouseEvent,
+): { result: TuiMouseDispatchResult; child: Component } | undefined {
+	let childY = 0;
+	for (let index = 0; index < layout.children.length; index++) {
+		const childHeight = entryHeight(layout.entries[index]!);
+		if (event.y >= childY && event.y < childY + childHeight) {
+			const child = layout.children[index]!;
+			const result = dispatchMouseEvent(child, { ...event, y: event.y - childY, height: childHeight });
+			return result === undefined ? undefined : { result, child };
+		}
+		childY += childHeight;
+	}
+	return undefined;
+}
+
+/** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
+export function dispatchMouseToChildLines(
+	layout: ChildLines,
+	event: TuiMouseEvent,
+): TuiMouseDispatchResult | undefined {
+	return dispatchMouseToChildLinesWithTarget(layout, event)?.result;
+}
+
 /**
  * Container - a component that contains other components
  */
 export class Container implements Component, Focusable {
 	children: Component[] = [];
-	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private childLines?: ChildLines;
 	/** The child the last mouse press focused (dsh-pi-tui divergence
 	 * X051): focus/input forward to THIS child only — never broadcast to
 	 * all children (a multi-Input Container must not show every cursor
@@ -644,6 +1041,7 @@ export class Container implements Component, Focusable {
 		if (index !== -1) {
 			this.children.splice(index, 1);
 			if (this.focusedChild === component) this.clearFocusedChild();
+			this.childLines = undefined;
 			// Removal ends ownership: release the child's resources.
 			// (dsh-pi-tui divergence X007.)
 			component.dispose?.();
@@ -657,6 +1055,7 @@ export class Container implements Component, Focusable {
 		const children = this.children;
 		this.children = [];
 		this.clearFocusedChild();
+		this.childLines = undefined;
 		for (const child of children) child.dispose?.();
 	}
 
@@ -672,6 +1071,7 @@ export class Container implements Component, Focusable {
 		const children = this.children;
 		this.children = [];
 		this.clearFocusedChild();
+		this.childLines = undefined;
 		for (const child of children) child.dispose?.();
 	}
 
@@ -692,106 +1092,70 @@ export class Container implements Component, Focusable {
 		// click to a component the user cannot see yet (a ghost click).
 		// The next real render refreshes the cache. (dsh-pi-tui divergence
 		// X018 hardening.)
-		const cached = this.mouseLayout;
+		const cached = this.childLines;
 		const cacheValid =
 			cached !== undefined &&
 			cached.width === event.width &&
 			cached.children.length === this.children.length &&
-			cached.children.every((entry, index) => entry.component === this.children[index]);
+			cached.children.every((child, index) => child === this.children[index]);
 		if (!cacheValid) return undefined;
-		const mouseChildren = cached!.children;
-		let childY = 0;
-		for (const { component: child, height: childHeight } of mouseChildren) {
-			if (event.y >= childY && event.y < childY + childHeight) {
-				const result = dispatchMouseEvent(child, {
-					...event,
-					y: event.y - childY,
-					height: childHeight,
-				});
-				// The press that requests focus names the child the
-				// overlay root must forward focus/input to (X051). Blur the
-				// previous child FIRST: TuiBase blurs the container root after
-				// this, and its focused setter now forwards to the NEW child —
-				// the old one would stay focused with a second cursor/marker.
-				if (result?.focus) {
-					if (this.focusedChild !== child) this.clearFocusedChild();
-					this.focusedChild = child;
-				}
-				// Focus promotion to the container root applies to plain
-				// Container/Box overlay roots only — NEVER to the TUI root
-				// itself (TuiBase extends Container, so without this guard
-				// a TUI-root mouse dispatch would steal the focus target
-				// from the clicked child).
-				if (result?.focus && !(this instanceof TuiBase) && (this as Component).handleInput) {
-					return { ...result, focusTarget: this };
-				}
-				return result;
-			}
-			childY += childHeight;
+		const dispatched = dispatchMouseToChildLinesWithTarget(cached!, event);
+		if (dispatched === undefined) return undefined;
+		const { result, child } = dispatched;
+		// The press that requests focus names the child the overlay root
+		// must forward focus/input to (X051). Blur the previous child
+		// FIRST: TuiBase blurs the container root after this, and its
+		// focused setter now forwards to the NEW child — the old one would
+		// stay focused with a second cursor/marker.
+		if (result.focus) {
+			if (this.focusedChild !== child) this.clearFocusedChild();
+			this.focusedChild = child;
 		}
-		return undefined;
+		// Focus promotion to the container root applies to plain
+		// Container/Box overlay roots only — NEVER to the TUI root itself
+		// (TuiBase extends Container, so without this guard a TUI-root mouse
+		// dispatch would steal the focus target from the clicked child).
+		if (result.focus && !(this instanceof TuiBase) && (this as Component).handleInput) {
+			return { ...result, focusTarget: this };
+		}
+		return result;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
+		// Extremely narrow terminals can report tiny or even non-positive
+		// column counts; never propagate a width below 1 into components.
+		// (dsh-pi-tui divergence X032.)
+		width = Math.max(1, width);
+		return this[RENDER_CHILD_LINES](width).joinLines();
+	}
+
+	/**
+	 * Render the children and keep their output without joining it. A parent container calls this instead of render()
+	 * on a nested plain container, so the lines are joined once, by the outermost container. Keyed by a module symbol, so
+	 * it is not public and no subclass method can take its place by name.
+	 */
+	[RENDER_CHILD_LINES](width: number): ChildLines {
 		// A paint is a focus-liveness observation point: a child that was
 		// replaced via direct `children` mutation is invalidated HERE (not
 		// lazily on the next keyboard event), so re-mounting it later can
 		// never resurrect the stale forwarding identity. (dsh-pi-tui
 		// divergence X051 hardening.)
 		this.liveFocusedChild();
-		// Extremely narrow terminals can report tiny or even non-positive
-		// column counts; never propagate a width below 1 into components.
-		// (dsh-pi-tui divergence X032.)
-		width = Math.max(1, width);
-		const lines: string[] = [];
-		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		const segments: Array<{ component: Component; lines: string[]; metadata: readonly RowSelectionMeta[] | undefined }> = [];
-		let hasMetadata = false;
-		for (const child of this.children) {
-			const childLines = child.render(width);
-			const childMetadata = getSelectionRowMetadata(childLines);
-			if (childMetadata !== undefined) hasMetadata = true;
-			segments.push({ component: child, lines: childLines, metadata: childMetadata });
-			mouseChildren.push({ component: child, height: childLines.length });
-		}
-		this.mouseLayout = { width, children: mouseChildren };
-		if (!hasMetadata) {
-			for (const segment of segments) {
-				for (const line of segment.lines) lines.push(line);
-			}
-			return lines;
-		}
-		// Plain concatenation keeps each child's own occurrence identity. Only a
-		// repeated child instance, or an independently appended first row, needs
-		// re-owning: a duplicate occurrence is identified by the containing
-		// component and its output row, and every non-proven child boundary is a
-		// hard copy boundary. (dsh-pi-tui divergence X081.)
-		const metadata: RowSelectionMeta[] = [];
-		const seenChildren = new Set<Component>();
-		for (const segment of segments) {
-			const duplicate = seenChildren.has(segment.component);
-			seenChildren.add(segment.component);
-			for (let index = 0; index < segment.lines.length; index++) {
-				const outputRow = lines.length;
-				let meta = segment.metadata?.[index] ?? legacySelectionRow(segment.component, index);
-				if (duplicate) meta = { ...meta, owner: this, row: outputRow };
-				if (index === 0 && meta.joinBefore !== undefined) {
-					// A child boundary is an independent occurrence: never inherit a
-					// soft join from the previous child's last row.
-					meta = { ...meta, joinBefore: undefined };
-				}
-				metadata.push(meta);
-				lines.push(segment.lines[index]!);
-			}
-		}
-		bindSelectionRowMetadata(lines, metadata);
-		return lines;
+		this.childLines = renderChildLines(this.children, width, this.childLines, this);
+		return this.childLines;
+	}
+
+	/** The child lines of the last render, read by getRenderedChildLines. */
+	[RENDERED_CHILD_LINES](): ChildLines | undefined {
+		return this.childLines;
 	}
 }
 
-/**
- * TUI - Main class for managing terminal UI with differential rendering
- */
+// The render() plain containers have; compared by identity, so a later patch of Container.prototype.render counts as
+// a render() of their own.
+const containerRender = Container.prototype.render;
+
+/** Ends every text line written to the terminal, so styles and hyperlinks never carry into the next line. */
 export const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
 
 /** Composite overlay content into a terminal line at a fixed column. */
@@ -827,6 +1191,73 @@ export function compositeTuiLine(
 }
 
 /**
+ * Drop image placements that intersect an overlay rectangle (`row` is viewport-relative).
+ * Terminals draw images above text, so an overlay cannot paint over them. The renderers delete a
+ * placement once its line changes and draw it again when the overlay no longer covers it.
+ * Images beside the overlay stay.
+ *
+ * Native Kitty placements are filtered through X077's `nativeKittyBlock` (never
+ * stripping upload-only `a=t`, virtual `U=1`, non-positive ids, or placement-less
+ * `p`), and an intersecting `a=p` placement is recorded in `preempted` so the
+ * Main Screen removes only that placement and keeps the data resident. iTerm2
+ * rows use U1 #12109's row+column extent and sequence stripping; SIXEL stays on
+ * the separate X072/X073 path.
+ */
+function hideImagesUnderOverlay(
+	lines: string[],
+	overlay: OverlayBounds,
+	viewportStart: number,
+	preempted: Set<number>,
+): void {
+	if (overlay.height === 0) return;
+	// Kitty images extend downward, so an image line above the viewport can still reach into it.
+	const scanStart = Math.max(0, viewportStart - Math.max(getMaxKittyImageRows(), NATIVE_KITTY_UPWARD_SCAN_ROWS));
+	for (let index = scanStart; index < lines.length; index++) {
+		const line = lines[index]!;
+		if (line.includes("\x1b_G")) {
+			const block = nativeKittyBlock(line);
+			if (block === undefined) continue;
+			if (block.action === "p" && (block.imageId === undefined || block.placementId === undefined)) continue;
+			const extent = getImageLineExtent(line);
+			if (!extent) continue;
+			if (extentIntersectsOverlay(index, extent, overlay, viewportStart)) {
+				if (block.action === "p") preempted.add(block.imageId!);
+				lines[index] = stripImageSequences(line);
+			}
+			continue;
+		}
+		if (!line.includes("\x1b]1337;File=")) continue;
+		const extent = getImageLineExtent(line);
+		if (!extent) continue;
+		if (extentIntersectsOverlay(index, extent, overlay, viewportStart)) {
+			lines[index] = stripImageSequences(line);
+		}
+	}
+}
+
+function extentIntersectsOverlay(
+	index: number,
+	extent: ImageLineExtent,
+	overlay: OverlayBounds,
+	viewportStart: number,
+): boolean {
+	const firstRow = index + extent.firstRow - viewportStart;
+	const lastRow = index + extent.lastRow - viewportStart;
+	return (
+		firstRow < overlay.row + overlay.height &&
+		lastRow >= overlay.row &&
+		extent.startCol < overlay.col + overlay.width &&
+		extent.endCol > overlay.col
+	);
+}
+
+/** How far above the viewport an off-screen Native Kitty anchor may sit and
+ *  still reach the visible rows with its `r=` block. The protocol puts no
+ *  bound on `r=`; this matches the iTerm2 block parser's bounded offset so an
+ *  overlay frame never scans a long scrollback. (dsh-pi-tui divergence X077.) */
+export const NATIVE_KITTY_UPWARD_SCAN_ROWS = 4096;
+
+/**
  * The rows and image id one line's FIRST Kitty APC paints as a device layer,
  * or undefined when the line is not a Native Kitty placement anchor (X077).
  *
@@ -835,25 +1266,6 @@ export function compositeTuiLine(
  * not a placement. `U=1` is excluded: its pixels belong to the visible
  * placeholder cells, so a writer-side placement delete cannot remove it.
  */
-/** The cell rows one Direct iTerm2 (OSC 1337) inline image paints above and
- *  including its anchor line. The fork `Image` renders `rows - 1` blank lines
- *  followed by `<cursorUp><OSC 1337 payload>`, so the anchor's own prefix is
- *  the only height authority. Returns undefined for every other line.
- *  (dsh-pi-tui divergence X080.) */
-function iterm2ImageBlockRows(line: string): number | undefined {
-	if (!line.includes("\x1b]1337;File=")) return undefined;
-	const up = /^\x1b\[(\d{1,4})A/.exec(line)?.[1];
-	const offset = up === undefined ? 0 : Number.parseInt(up, 10);
-	if (!Number.isInteger(offset) || offset < 0 || offset > 4096) return undefined;
-	return offset + 1;
-}
-
-/** How far above the viewport an off-screen Native Kitty anchor may sit and
- *  still reach the visible rows with its `r=` block. The protocol puts no
- *  bound on `r=`; this matches the iTerm2 block parser's bounded offset so an
- *  overlay frame never scans a long scrollback. (dsh-pi-tui divergence X077.) */
-const NATIVE_KITTY_UPWARD_SCAN_ROWS = 4096;
-
 function nativeKittyBlock(
 	line: string,
 ): { rows: number; action: "p" | "T"; imageId: number | undefined; placementId: number | undefined } | undefined {
@@ -880,7 +1292,6 @@ function nativeKittyBlock(
 		placementId: positive(placementText),
 	};
 }
-
 export type TuiMode = "regular" | "fullscreen";
 
 export interface TuiStopOptions {
@@ -913,6 +1324,12 @@ export interface TUI extends Component {
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
 	setTerminalColorSchemeNotifications(enabled: boolean): void;
+	/**
+	 * Sets the handler called on SIGTSTP while this TUI owns the terminal (from start() until stop()),
+	 * or clears it with undefined.
+	 * The listener is removed on stop(), so a child that owns the terminal afterwards is suspended normally.
+	 */
+	setSuspendSignalHandler(handler: (() => void) | undefined): void;
 	queryTerminalColors(options: {
 		timeoutMs: number;
 		onLateReply?: (colors: TerminalColors) => void;
@@ -945,11 +1362,30 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	public onDebug?: () => void;
+	private suspendSignalHandler: (() => void) | undefined;
+	private readonly suspendSignalListener = (): void => this.suspendSignalHandler?.();
+	// From start() until stop(). Unlike `stopped`, false before the first start().
+	private ownsTerminal = false;
+	private suspendSignalListening = false;
 	private renderRequested = false;
+	/**
+	 * Whether a render request since the last frame may have changed component output. Only
+	 * `requestViewRender()` leaves it false, so a renderer may reuse the previous frame's output.
+	 */
+	protected contentChanged = true;
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	// Frames that change content wait twice the median cost of the last five, so rendering a long transcript takes at
+	// most about half a core; the median ignores a single slow frame (a GC pause, a resize). The cap keeps a slow frame
+	// rate from lagging behind streamed text.
+	private static readonly MAX_RENDER_INTERVAL_MS = 100;
+	private static readonly FRAME_COST_SAMPLES = 5;
+	private frameCosts: number[] = [];
+	private frameCostIndex = 0;
+	/** A scroll, selection or other view change is waiting for a frame; it renders at the minimum interval. */
+	private viewChangeRequested = false;
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
@@ -1112,8 +1548,15 @@ export abstract class TuiBase extends Container implements TUI {
 	protected getContainerMouseLayout(
 		component: Component,
 	): { width: number; children: Array<{ component: Component; height: number }> } | undefined {
-		return (component as { mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> } })
-			.mouseLayout;
+		const childLines = (component as { childLines?: ChildLines }).childLines;
+		if (childLines === undefined) return undefined;
+		return {
+			width: childLines.width,
+			children: childLines.children.map((child, index) => ({
+				component: child,
+				height: entryHeight(childLines.entries[index]!),
+			})),
+		};
 	}
 	private overlayFocusRestore: OverlayFocusRestoreState = { status: "inactive" };
 	/**
@@ -1268,6 +1711,8 @@ export abstract class TuiBase extends Container implements TUI {
 		component: Component | null;
 		overlayFocusRestore: OverlayFocusRestorePolicy;
 	}): void {
+		// Focused components draw a cursor, so a focus change must not reuse earlier output.
+		this.contentChanged = true;
 		// X056: a focus callback runs synchronously and may start a NEWER focus
 		// transition (an onBlur that re-requests focus, an onFocus that mounts
 		// another overlay). The outer transition must not overwrite whatever the
@@ -1702,6 +2147,8 @@ export abstract class TuiBase extends Container implements TUI {
 		this.stopped = false;
 		process.off("exit", this.exitRestoreHandler);
 		process.on("exit", this.exitRestoreHandler);
+		this.ownsTerminal = true;
+		this.updateSuspendSignalListener();
 		this.beforeTerminalStart();
 		this.terminal.start(
 			(data) => this.handleTerminalInput(data),
@@ -1743,6 +2190,23 @@ export abstract class TuiBase extends Container implements TUI {
 		if (!this.stopped) {
 			this.terminal.write(enabled ? "\x1b[?2031h" : "\x1b[?2031l");
 		}
+	}
+
+	setSuspendSignalHandler(handler: (() => void) | undefined): void {
+		this.suspendSignalHandler = handler;
+		this.updateSuspendSignalListener();
+	}
+
+	// Listen only while the TUI owns the terminal. After stop(), a child (external editor,
+	// interactive command) owns it, and a listener would keep SIGTSTP from stopping the process.
+	// Only real changes touch the listener: removing the last one restores the default action,
+	// so an off/on pair would let a SIGTSTP in between stop the process with the TUI running.
+	private updateSuspendSignalListener(): void {
+		const listen = this.ownsTerminal && this.suspendSignalHandler !== undefined;
+		if (listen === this.suspendSignalListening) return;
+		this.suspendSignalListening = listen;
+		if (listen) process.on("SIGTSTP", this.suspendSignalListener);
+		else process.off("SIGTSTP", this.suspendSignalListener);
 	}
 
 	private queryCellSize(): void {
@@ -1787,15 +2251,22 @@ export abstract class TuiBase extends Container implements TUI {
 		attempt(() => this.terminal.showCursor());
 		attempt(() => this.terminal.stop());
 		attempt(() => this.afterTerminalStop(options));
+		// Last, so a SIGTSTP during the restore above is caught (and dropped when the listener
+		// goes) instead of stopping the process with the terminal half restored. Always run,
+		// even when an earlier cleanup step threw.
+		attempt(() => {
+			this.ownsTerminal = false;
+			this.updateSuspendSignalListener();
+		});
 		if (failures.length > 0) throw failures[0];
 	}
 
 	renderNow(force = false): void {
 		if (force) this.resetRenderState();
+		this.contentChanged = true;
 		this.renderRequested = false;
 		this.cancelRenderTimer();
-		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.renderFrame();
 	}
 
 	requestRender(force = false): void {
@@ -1804,12 +2275,51 @@ export abstract class TuiBase extends Container implements TUI {
 			this.requestImmediateRender();
 			return;
 		}
+		this.contentChanged = true;
+		this.requestFrame();
+	}
+
+	/**
+	 * Request a frame for a change that leaves component output unchanged, such as a scroll position. It renders at
+	 * the minimum interval, also when expensive content frames are spaced out.
+	 */
+	protected requestViewRender(): void {
+		this.viewChangeRequested = true;
+		if (this.renderTimer) {
+			// The pending timer may wait for a content frame's longer interval.
+			this.cancelRenderTimer();
+			this.scheduleRender();
+			return;
+		}
+		this.requestFrame();
+	}
+
+	private requestFrame(): void {
 		if (this.renderRequested) return;
 		this.renderRequested = true;
 		process.nextTick(() => this.scheduleRender());
 	}
 
+	/** Render a frame and record its cost when it may have changed content. */
+	private renderFrame(): void {
+		const measured = this.contentChanged;
+		this.viewChangeRequested = false;
+		this.lastRenderAt = performance.now();
+		this.doRender();
+		if (!measured) return;
+		this.frameCosts[this.frameCostIndex] = performance.now() - this.lastRenderAt;
+		this.frameCostIndex = (this.frameCostIndex + 1) % TuiBase.FRAME_COST_SAMPLES;
+	}
+
+	private getRenderInterval(): number {
+		if (this.viewChangeRequested || this.frameCosts.length === 0) return TuiBase.MIN_RENDER_INTERVAL_MS;
+		const sorted = [...this.frameCosts].sort((a, b) => a - b);
+		const interval = 2 * sorted[Math.floor(sorted.length / 2)]!;
+		return Math.min(TuiBase.MAX_RENDER_INTERVAL_MS, Math.max(TuiBase.MIN_RENDER_INTERVAL_MS, interval));
+	}
+
 	private requestImmediateRender(): void {
+		this.contentChanged = true;
 		this.cancelRenderTimer();
 		this.renderRequested = true;
 		if (this.immediateRenderScheduled) return;
@@ -1821,8 +2331,7 @@ export abstract class TuiBase extends Container implements TUI {
 			// callback runs. User input must preempt that throttled frame.
 			this.cancelRenderTimer();
 			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.renderFrame();
 		});
 	}
 
@@ -1837,15 +2346,14 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
+		const delay = Math.max(0, this.getRenderInterval() - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
 			if (this.stopped || !this.renderRequested) {
 				return;
 			}
 			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.renderFrame();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
@@ -2250,82 +2758,10 @@ export abstract class TuiBase extends Container implements TUI {
 
 		const viewportStart = Math.max(0, workingHeight - termHeight);
 
-		// A Native Kitty placement paints its pixels OVER the cells this frame
-		// writes, and `compositeTuiLine` keeps an image anchor instead of the
-		// overlay text on its row. A visible overlay whose rows intersect the
-		// block therefore makes the WHOLE block yield this frame's projection: one
-		// placement covers every row, so a per-row decision would leave the rest of
-		// the picture over the overlay. The anchor line becomes an empty base, the
-		// overlay then composites normally, and the Screen's existing image
-		// bookkeeping deletes the old placement and re-places the same managed
-		// image once the overlay is gone. An `a=p` placement carries no payload,
-		// so its id is recorded as preempted: the Main Screen MUST remove only
-		// its placement and keep the data resident, or a foreign occurrence (not
-		// owned by this Core) could never be shown again. An `a=T` line carries
-		// its own payload and re-transmits on restore, so it keeps the existing
-		// hard delete. Only this frame's projection changes: the input lines, the
-		// components, the overlay stack and the context are untouched.
-		// (dsh-pi-tui divergence X077.)
 		const preempted = new Set<number>();
-		if (rendered.length > 0) {
-			// A multi-row anchor may already be scrolled above the viewport while
-			// its lower rows still paint into the visible range; scan a bounded
-			// window above the viewport so such a block yields too. (X077.)
-			const scanStart = Math.max(0, viewportStart - NATIVE_KITTY_UPWARD_SCAN_ROWS);
-			for (let row = scanStart; row < result.length; row++) {
-				const block = nativeKittyBlock(result[row] ?? "");
-				if (block === undefined) continue;
-				const first = row - viewportStart;
-				const last = first + block.rows - 1;
-				const covered = rendered.some(
-					({ overlayLines, row: overlayRow }) =>
-						overlayLines.length > 0 && overlayRow <= last && overlayRow + overlayLines.length - 1 >= first,
-				);
-				if (!covered) continue;
-				// An inline `a=T` line carries its own payload and re-transmits on
-				// restore, so it keeps the existing hard-delete path. An `a=p` block is
-				// recorded only when it names its placement: the Screen can then remove
-				// exactly that placement and never widens the deletion to a sibling
-				// placement of the same image. A placement without an id keeps the
-				// pre-existing behaviour instead of guessing an identity.
-				if (block.action === "T") {
-					result[row] = "";
-					continue;
-				}
-				if (block.imageId === undefined || block.placementId === undefined) continue;
-				preempted.add(block.imageId);
-				result[row] = "";
-			}
-		}
-		this.preemptedKittyImageIds = preempted;
-		// Direct iTerm2 (OSC 1337) inline images paint their raster over the
-		// cells from the anchor upward, and `compositeTuiLine` keeps an image
-		// anchor instead of the overlay text on its row. A visible overlay that
-		// intersects the painted block therefore makes the WHOLE block yield this
-		// frame: the anchor is dropped (so no pixels are re-emitted) and every
-		// covered row becomes an empty base, letting the overlay composite
-		// normally. The owning component re-renders the same image on the next
-		// frame, so hiding the overlay restores it. (dsh-pi-tui divergence X080.)
-		if (rendered.length > 0 && getCapabilities().images === "iterm2") {
-			for (let row = viewportStart; row < result.length; row++) {
-				const rows = iterm2ImageBlockRows(result[row] ?? "");
-				if (rows === undefined) continue;
-				const first = row - viewportStart - (rows - 1);
-				const last = row - viewportStart;
-				const covered = rendered.some(
-					({ overlayLines, row: overlayRow }) =>
-						overlayLines.length > 0 && overlayRow <= last && overlayRow + overlayLines.length - 1 >= first,
-				);
-				if (!covered) continue;
-				for (let target = row - (rows - 1); target <= row; target++) {
-					if (target >= 0) result[target] = "";
-				}
-			}
-		}
-
-
-		// Composite each overlay
+		// Composite each overlay, back to front. Hiding images per overlay also hides images drawn by overlays below it.
 		for (const { overlayLines, row, col, w } of rendered) {
+			hideImagesUnderOverlay(result, { row, col, width: w, height: overlayLines.length }, viewportStart, preempted);
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = viewportStart + row + i;
 				if (idx >= 0 && idx < result.length) {
@@ -2337,19 +2773,26 @@ export abstract class TuiBase extends Container implements TUI {
 				}
 			}
 		}
+		this.preemptedKittyImageIds = preempted;
 
 		return result;
 	}
 
 	protected applyLineResets(lines: string[]): string[] {
-		const reset = SEGMENT_RESET;
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
-			if (!this.isRenderableImageLine(line)) {
-				lines[i] = normalizeTerminalOutput(line) + reset;
-			}
+			const line = lines[i]!;
+			if (!this.isRenderableImageLine(line)) lines[i] = this.prepareTextLine(line) + SEGMENT_RESET;
 		}
 		return lines;
+	}
+
+	/**
+	 * Make a text line ready for the terminal, except for the SEGMENT_RESET that ends it: drop cursor
+	 * markers and normalize it. Returns the same string when there is nothing to change.
+	 */
+	protected prepareTextLine(line: string): string {
+		// Cursor markers are internal render metadata and must never reach terminal output.
+		return normalizeTerminalOutput(line.includes(CURSOR_MARKER) ? line.replaceAll(CURSOR_MARKER, "") : line);
 	}
 
 	private compositeLineAt(
@@ -2415,8 +2858,9 @@ export abstract class TuiBase extends Container implements TUI {
 				const beforeMarker = line.slice(0, markerIndex);
 				const col = visibleWidth(beforeMarker);
 
-				// Strip marker from the line
-				lines[row] = line.slice(0, markerIndex) + line.slice(markerIndex + CURSOR_MARKER.length);
+				// Strip all markers from the selected line. The first marker determines the
+				// hardware cursor position; any others are stale internal sentinels.
+				lines[row] = line.replaceAll(CURSOR_MARKER, "");
 
 				return { row, col };
 			}
@@ -2429,12 +2873,15 @@ export abstract class TuiBase extends Container implements TUI {
 	 * directly after CURSOR_MARKER is dropped because the terminal cursor is drawn there. Fake cursors
 	 * of components without focus have no CURSOR_MARKER and stay visible.
 	 */
-	protected resolveFakeCursors(lines: string[]): string[] {
-		return lines.map((line) => {
-			if (!line.includes(FAKE_CURSOR_START)) return line;
-			const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
-			return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
-		});
+	protected resolveFakeCursors(lines: readonly string[]): string[] {
+		return lines.map((line) => this.resolveFakeCursor(line));
+	}
+
+	/** Resolve the fake cursor markers of one line; see resolveFakeCursors(). */
+	protected resolveFakeCursor(line: string): string {
+		if (!line.includes(FAKE_CURSOR_START)) return line;
+		const resolved = this.showHardwareCursor ? line.replace(FOCUSED_FAKE_CURSOR, "$1$2") : line;
+		return resolved.replaceAll(FAKE_CURSOR_START, "\x1b[7m").replaceAll(FAKE_CURSOR_END, "\x1b[27m");
 	}
 
 	/**

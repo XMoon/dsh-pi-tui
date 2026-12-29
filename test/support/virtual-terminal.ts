@@ -1,9 +1,26 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
-import type { Terminal, TerminalProgressState } from "@xmoon76/pi-tui";
+import { performance } from "node:perf_hooks";
+import { TuiMainScreen, type Terminal, type TerminalProgressState } from "@xmoon76/pi-tui";
 
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;
+const OBSERVER_INSTALLED = Symbol.for("dsh-pi-tui.virtual-terminal.screen-observer");
+const activeScreens = new Set<TuiBaseRenderState>();
+
+interface TuiBaseRenderState {
+	stopped: boolean;
+	renderRequested: boolean;
+	renderTimer: NodeJS.Timeout | undefined;
+	immediateRenderScheduled: boolean;
+	terminal?: unknown;
+}
+
+interface TuiBaseProto {
+	start(this: TuiBaseRenderState): void;
+	stop(this: TuiBaseRenderState, options?: unknown): void;
+	[OBSERVER_INSTALLED]?: boolean;
+}
 
 /**
  * Virtual terminal for testing using xterm.js for accurate terminal emulation
@@ -20,6 +37,8 @@ export class VirtualTerminal implements Terminal {
 	/** Test hook: every raw chunk written to the terminal, in order — the
 	 * FINAL terminal-bound bytes (framing, colors and payload alike). */
 	readonly writes: string[] = [];
+	private readonly writeWaiters = new Set<() => void>();
+	private readonly screens = new Set<TuiBaseRenderState>();
 	/** U1 synchronous process-exit restoration; tests install a spy, while an
 	 * unset member keeps the runtime-capability semantics of the real sink. */
 	restoreOnExit?: (before: string, after: string) => void;
@@ -59,6 +78,32 @@ export class VirtualTerminal implements Terminal {
 	write(data: string): void {
 		this.writes.push(data);
 		this.xterm.write(data);
+		for (const waiter of [...this.writeWaiters]) waiter();
+	}
+
+	/** Attach a started TuiBase screen so waitForRender can observe pending frames. */
+	attachScreen(screen: TuiBaseRenderState): void {
+		this.screens.add(screen);
+	}
+
+	/** Detach a stopped TuiBase screen from pending-frame observation. */
+	detachScreen(screen: TuiBaseRenderState): void {
+		this.screens.delete(screen);
+	}
+
+	private hasPendingScreenRender(): boolean {
+		const observed = this.screens.size > 0 ? this.screens : activeScreens;
+		for (const screen of observed) {
+			if (
+				!screen.stopped &&
+				(Boolean(screen.renderRequested) ||
+					screen.renderTimer !== undefined ||
+					Boolean(screen.immediateRenderScheduled))
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	get columns(): number {
@@ -346,6 +391,19 @@ export class VirtualTerminal implements Terminal {
 	async waitForRender(): Promise<void> {
 		await new Promise<void>((resolve) => process.nextTick(resolve));
 		await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		const deadline = performance.now() + 250;
+		while (this.hasPendingScreenRender() && performance.now() < deadline) {
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					clearTimeout(timer);
+					this.writeWaiters.delete(done);
+					resolve();
+				};
+				const timer = setTimeout(done, 5);
+				this.writeWaiters.add(done);
+			});
+			await new Promise<void>((resolve) => process.nextTick(resolve));
+		}
 		await this.flush();
 	}
 
@@ -371,4 +429,24 @@ export class VirtualTerminal implements Terminal {
 		}
 		return viewport;
 	}
+}
+
+const tuiBaseProto = Object.getPrototypeOf(TuiMainScreen.prototype) as TuiBaseProto;
+if (tuiBaseProto[OBSERVER_INSTALLED] !== true) {
+	const originalStart = tuiBaseProto.start;
+	const originalStop = tuiBaseProto.stop;
+	tuiBaseProto.start = function (this: TuiBaseRenderState): void {
+		originalStart.call(this);
+		activeScreens.add(this);
+		if (this.terminal instanceof VirtualTerminal) this.terminal.attachScreen(this);
+	};
+	tuiBaseProto.stop = function (this: TuiBaseRenderState, options?: unknown): void {
+		try {
+			originalStop.call(this, options);
+		} finally {
+			activeScreens.delete(this);
+			if (this.terminal instanceof VirtualTerminal) this.terminal.detachScreen(this);
+		}
+	};
+	Object.defineProperty(tuiBaseProto, OBSERVER_INSTALLED, { value: true });
 }

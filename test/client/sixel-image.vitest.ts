@@ -188,7 +188,7 @@ async function readyHarness(t: TestContext, options: { rows?: number; background
  * `materialize` → `framePainted`); a test that instead read `render()` as if it
  * returned pixels would bypass the visibility contract under test.
  */
-function paint(harness: Harness, image: PixelBody, width: number, window?: { top: number; rows: number }): string[] {
+function paint(harness: Harness, image: PixelBody, width: number, window?: { top: number; rows: number }): readonly string[] {
   const lines = image.render(width)
   const port = harness.graphics.screen
   const token = lines[0] ?? ''

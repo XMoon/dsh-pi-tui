@@ -650,7 +650,7 @@ function plainTextProof(
   needle: string,
   occurrence = 0,
   width = 40,
-): { lines: string[]; probe: string[]; expected: string; segments: ReturnType<typeof provePlainTextPaintedSegments> } | undefined {
+): { lines: readonly string[]; probe: readonly string[]; expected: string; segments: ReturnType<typeof provePlainTextPaintedSegments> } | undefined {
   const normalized = sourceText.toLowerCase()
   let start = 0
   let found = 0

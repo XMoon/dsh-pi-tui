@@ -180,7 +180,7 @@ export class PresetPickerPanel implements Component, RowBudgetAware, Focusable {
   private detailsScroll = 0
   /** First wrapped error line painted by the Catalog error viewport. */
   private errorScroll = 0
-  private readerLines: string[] = []
+  private readerLines: readonly string[] = []
   private detailsDocument: Markdown | undefined
   private rowGrant = Number.POSITIVE_INFINITY
   private _focused = false

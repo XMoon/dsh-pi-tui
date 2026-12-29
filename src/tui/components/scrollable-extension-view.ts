@@ -152,7 +152,7 @@ export class ScrollableExtensionViewShell implements Component, Focusable {
     return this.compiled
   }
 
-  private linesFor(width: number): string[] {
+  private linesFor(width: number): readonly string[] {
     const compiled = this.ensureCompiled()
     if (compiled.isEmpty) return []
     return compiled.component.render(Math.max(1, width))

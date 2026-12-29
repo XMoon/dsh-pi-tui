@@ -6393,7 +6393,7 @@ export class SessionWorkspacePanel implements Component {
       this.lastPaintedListRows = 1
       return { lines: this.readerStatusLines(reader.state, width, budget), regions: [] }
     }
-    let all: string[]
+    let all: readonly string[]
     try {
       all = reader.state.document.render(width)
     } catch (error) {

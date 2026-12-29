@@ -40,7 +40,7 @@ export function getSelectionRowMetadata(rows: readonly string[]): readonly RowSe
  * Bind an immutable sidecar to the exact array that is published to the render
  * consumer. Returns the same array so a producer can use it inline.
  */
-export function bindSelectionRowMetadata<T extends string[]>(
+export function bindSelectionRowMetadata<T extends readonly string[]>(
 	rows: T,
 	metadata: readonly RowSelectionMeta[],
 ): T {

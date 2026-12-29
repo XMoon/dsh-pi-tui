@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
  * @xmoon76/dsh-pi-tui/scripts/bench/div-cache-ab — isolated A/B benchmark for
- * the two PERF_HOST_DEPENDENT divergences: X039 (`WIDTH_CACHE_SIZE`)
- * and X035 (main-screen per-frame processed-line reuse). Measurement only:
+ * X035 (main-screen per-frame processed-line reuse). Measurement only:
  * it never changes production source, and no divergence status is implied
  * by its numbers.
  *
@@ -15,9 +14,7 @@
  * the entry it is given (`--entry`, default: this worktree's dist) so a variant
  * can never silently measure another variant's build.
  *
- * The two families:
- *   X039 — does `WIDTH_CACHE_SIZE = 4096` (fork) beat upstream's `512` for
- *          non-ASCII (`visibleWidth` cache) workloads?
+ * The workload family:
  *   X035 — how much does `TuiMainScreen`'s same-raw-line preprocessing fast
  *          path save on the real Regular screen, per line count and dirty
  *          fraction? (`NO_RAW_REUSE` disables ONLY that fast path.)
@@ -180,42 +177,6 @@ class NullTerminal implements TerminalLike {
 
 // ── deterministic corpora ───────────────────────────────────────────────────
 
-/** Small deterministic PRNG so every variant sees byte-identical datasets. */
-function makeRandom(seed: number): () => number {
-	let state = seed >>> 0
-	return () => {
-		state = (state * 1664525 + 1013904223) >>> 0
-		return state / 0x1_0000_0000
-	}
-}
-
-const CJK_POOL = ['宽', '字', '符', '中', '文', '消', '息', '排', '版', '合', '成', '终', '端']
-const EMOJI_POOL = ['🙂', '🚀', '✅', '📦', '🧪', '🧭']
-
-/** `count` DISTINCT non-ASCII strings (each with a unique index marker). */
-function makeNonAsciiCorpus(count: number, seed: number, withAnsi: boolean): string[] {
-	const random = makeRandom(seed)
-	const out: string[] = new Array(count)
-	for (let i = 0; i < count; i += 1) {
-		const chars: string[] = []
-		const length = 12 + Math.floor(random() * 20)
-		for (let c = 0; c < length; c += 1) {
-			chars.push(random() < 0.12 ? EMOJI_POOL[Math.floor(random() * EMOJI_POOL.length)]! : CJK_POOL[Math.floor(random() * CJK_POOL.length)]!)
-		}
-		const text = `${chars.join('')}#${i}`
-		out[i] = withAnsi ? `\x1b[2m${text}\x1b[22m` : text
-	}
-	return out
-}
-
-function makeAsciiCorpus(count: number): string[] {
-	const out: string[] = new Array(count)
-	for (let i = 0; i < count; i += 1) {
-		out[i] = `\x1b[36mchunk ${i}\x1b[39m plain ascii scaffolding line with padding ${'.'.repeat(i % 24)}`
-	}
-	return out
-}
-
 /** `value` when it is a positive integer, else `fallback` (never `x || n`,
  * which silently accepts a negative value or a precedence mistake). */
 function positiveOr(value: number, fallback: number): number {
@@ -259,7 +220,7 @@ function fnv1a(text: string, seed = 0x811c9dc5): number {
 
 interface Workload {
 	readonly id: string
-	readonly family: 'X039' | 'X035'
+	readonly family: 'X035'
 	/** Human-readable description for the report. */
 	readonly description: string
 	/** Runs one measured trial and returns the measured milliseconds + result hash. */
@@ -277,92 +238,6 @@ interface Args {
 	frames: number
 	json?: string
 }
-
-/** X039: measure a corpus through `visibleWidth`, hashing every result. */
-function widthWorkload(
-	id: string,
-	description: string,
-	corpus: (args: Args) => string[],
-	passes: (args: Args) => number,
-): Workload {
-	return {
-		id,
-		family: 'X039',
-		description,
-		run(entry, args) {
-			const warmup = makeNonAsciiCorpus(64, 99, true)
-			for (const line of warmup) entry.visibleWidth(line)
-			const data = corpus(args)
-			const passCount = passes(args)
-			let hash = 0x811c9dc5
-			let ops = 0
-			const start = performance.now()
-			for (let pass = 0; pass < passCount; pass += 1) {
-				for (let i = 0; i < data.length; i += 1) {
-					const width = entry.visibleWidth(data[i]!)
-					hash = fnv1a(`${width}:`, hash)
-					ops += 1
-				}
-			}
-			const ms = performance.now() - start
-			return { ms, hash, ops }
-		},
-	}
-}
-
-const X039_WORKLOADS: Workload[] = [
-	widthWorkload(
-		'width-ascii-control',
-		'4000 styled ASCII lines — visibleWidth fast path (cache bypassed): control workload',
-		args => makeAsciiCorpus(bounded(args.lines, 4000, MAX_LINES, 'lines')),
-		() => 1,
-	),
-	widthWorkload(
-		'width-cjk-warm-1024',
-		'1024 distinct styled CJK/emoji lines, warm repeated pass (above the 512-entry cache, below 4096)',
-		args => makeNonAsciiCorpus(bounded(args.lines, 1024, MAX_LINES, 'lines'), 7, true),
-		args => (args.trial === 'warm' ? 2 : 1),
-	),
-	widthWorkload(
-		'width-cjk-warm-4096',
-		'4096 distinct styled CJK/emoji lines, warm repeated pass (exactly the fork cache size)',
-		args => makeNonAsciiCorpus(bounded(args.lines, 4096, MAX_LINES, 'lines'), 11, true),
-		args => (args.trial === 'warm' ? 2 : 1),
-	),
-	widthWorkload(
-		'width-cjk-distinct-8192',
-		'8192 distinct styled CJK/emoji lines (above BOTH cache sizes): eviction stress, cold single pass',
-		args => makeNonAsciiCorpus(bounded(args.lines, 8192, MAX_LINES, 'lines'), 13, true),
-		() => 1,
-	),
-	widthWorkload(
-		'width-cjk-plain-long',
-		'1000 distinct plain (unstyled) long CJK lines, warm repeated pass — the transcript text path',
-		args => makeNonAsciiCorpus(bounded(args.lines, 1000, MAX_LINES, 'lines'), 17, false),
-		args => (args.trial === 'warm' ? 2 : 1),
-	),
-	{
-		id: 'width-wrapped-transcript-pass',
-		family: 'X039',
-		description: 'wrapTextWithAnsi + per-row visibleWidth over a 600-line CJK transcript: one representative render pass',
-		run(entry, args) {
-			const corpus = makeNonAsciiCorpus(bounded(args.lines, 600, MAX_LINES, 'lines'), 23, true)
-			const wrapped: string[][] = corpus.map(line => entry.wrapTextWithAnsi(line, args.cols))
-			const warmup = entry.wrapTextWithAnsi(makeNonAsciiCorpus(1, 99, true)[0]!, args.cols)
-			for (const line of warmup) entry.visibleWidth(line)
-			let hash = 0x811c9dc5
-			let ops = 0
-			const start = performance.now()
-			for (const rows of wrapped) {
-				for (const row of rows) {
-					hash = fnv1a(`${entry.visibleWidth(row)}:`, hash)
-					ops += 1
-				}
-			}
-			return { ms: performance.now() - start, hash, ops }
-		},
-	},
-]
 
 // ── X035: main-screen per-frame processed-line reuse ────────────────────────
 
@@ -513,7 +388,7 @@ const X035_WORKLOADS: Workload[] = [
 	x035Workload('x035-width-resize', '5k lines, terminal width cycles 80/120/160 every five frames', 5000, { corpus: 'mixed', dirty: 0, tail: 'spinner', resizeWidths: [80, 120, 160] }),
 ]
 
-const WORKLOADS = [...X039_WORKLOADS, ...X035_WORKLOADS]
+const WORKLOADS = X035_WORKLOADS
 const WORKLOAD_BY_ID = new Map(WORKLOADS.map(workload => [workload.id, workload]))
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -609,7 +484,6 @@ async function runOrchestrator(raw: Record<string, string>): Promise<void> {
 	const outDir = resolve(raw.out ?? join(REPO_ROOT, 'temp', 'perf', 'div-cache-ab'))
 	mkdirSync(outDir, { recursive: true })
 	const selected = (raw.workloads ?? WORKLOADS.map(w => w.id).join(',')).split(',').filter(Boolean)
-	const trials: Array<'cold' | 'warm'> = (raw.trials ?? 'cold,warm').split(',').filter(Boolean) as Array<'cold' | 'warm'>
 	const cols = String(ranged(Number(raw.cols ?? '120'), 20, MAX_COLS, 'cols'))
 	const rows = String(ranged(Number(raw.rows ?? '40'), 5, MAX_ROWS, 'rows'))
 	const lines = raw.lines ?? '0'
@@ -622,8 +496,7 @@ async function runOrchestrator(raw: Record<string, string>): Promise<void> {
 		for (const workloadId of selected) {
 			const workload = WORKLOAD_BY_ID.get(workloadId)
 			if (workload === undefined) throw new Error(`unknown workload ${workloadId}`)
-			const roundTrials = workload.family === 'X039' ? trials : (['warm'] as Array<'cold' | 'warm'>)
-			for (const trial of roundTrials) {
+			for (const trial of ['warm'] as const) {
 				for (const variant of order) {
 					const jsonPath = join(outDir, `.worker-${variant.label}-${workloadId}-${trial}.json`)
 					const result = spawnSync(
@@ -749,7 +622,7 @@ async function runOrchestrator(raw: Record<string, string>): Promise<void> {
 		lines,
 		frames,
 		workloads: selected,
-		trials,
+		trials: ['warm'],
 		variants: variants.map(variant => ({ label: variant.label, entry: variant.entry })),
 		hashMismatches,
 	}

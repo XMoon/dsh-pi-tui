@@ -88,7 +88,7 @@ class JobCommandBody implements Component {
     this.reader = reader
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.reader.bodyLines(width)
   }
 
@@ -268,7 +268,7 @@ export class JobCommandReader {
   /** The rendered Command rows of one frame: the document, search-highlighted,
    *  then the selection presentation. Never changes row count or visible
    *  width. */
-  bodyLines(width: number): string[] {
+  bodyLines(width: number): readonly string[] {
     const safeWidth = Math.max(1, Math.floor(width))
     // A width change re-wraps every row: no old column/offset mapping survives, so
     // the selection is dropped BEFORE this frame's rows are built — the frame that

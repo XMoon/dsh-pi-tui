@@ -44,7 +44,7 @@ export class SharedDefinitionsMarkdown implements Component {
   private readonly prefixMarkdown: Markdown | undefined
   private readonly hasPrefix: boolean
   private cachedWidth = -1
-  private cachedLines: string[] | undefined
+  private cachedLines: readonly string[] | undefined
 
   constructor(options: {
     readonly body: string
@@ -70,7 +70,7 @@ export class SharedDefinitionsMarkdown implements Component {
     this.prefixMarkdown?.invalidate()
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     if (this.cachedLines !== undefined && this.cachedWidth === width) return this.cachedLines
     const combined = this.combinedMarkdown.render(width)
     const combinedMetadata = getSelectionRowMetadata(combined)

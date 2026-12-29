@@ -523,7 +523,7 @@ class ZellijNegotiatedImage implements Component {
     this.options = options
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const protocol = this.coordinator.selectedProtocol()
     if (protocol === null) {
       this.releaseDelegate()

@@ -18,6 +18,7 @@ import { SelectList } from "../src/components/select-list.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings.ts";
+import { getSelectionRowMetadata } from "../src/selection-row-metadata.ts";
 import {
 	encodeKitty,
 	getCapabilities,
@@ -73,6 +74,34 @@ class RecordingTerminal extends VirtualTerminal {
 }
 
 describe("TuiAltScreen", () => {
+	it("does not leak cursor markers while selecting after the caret", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { copyOnSelect: false });
+		// Regression for #9257 and #9332: selection slicing must not duplicate cursor markers.
+		tui.addChild({
+			render: () => [`ab${CURSOR_MARKER}cdefghij`],
+			invalidate() {},
+		});
+
+		tui.start();
+		await terminal.waitForRender();
+		const eventCount = terminal.events.length;
+
+		terminal.sendInput("\x1b[<0;5;1M");
+		terminal.sendInput("\x1b[<32;7;1M");
+		await terminal.waitForRender();
+
+		const output = terminal.events
+			.slice(eventCount)
+			.filter((event) => event.type === "write")
+			.map((event) => event.data)
+			.join("");
+		assert.ok(output.includes("\x1b[7m"), "dragged text should be highlighted");
+		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
+		terminal.sendInput("\x1b[<0;7;1m");
+		tui.stop();
+	});
+
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -505,6 +534,42 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	// #9549: re-rendering a long transcript on every wheel event saturated a core.
+	it("scrolls without re-rendering components until content changes", async () => {
+		const terminal = new VirtualTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		const text = new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0);
+		let renders = 0;
+		const counted = {
+			render: (width: number) => {
+				renders += 1;
+				return text.render(width);
+			},
+			invalidate: () => text.invalidate(),
+		};
+		tui.setLayoutRoot(new ScrollView(counted, { follow: "end", primary: true }));
+		tui.start();
+		await terminal.waitForRender();
+		const initialRenders = renders;
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		tui.scrollBy(-1);
+		await terminal.waitForRender();
+		assert.strictEqual(renders, initialRenders);
+		assert.deepStrictEqual(
+			terminal.getViewport().map((line) => line.trimEnd()),
+			["line 5", "line 6", "line 7", "line 8"],
+		);
+
+		text.setText("changed");
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.ok(renders > initialRenders);
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "changed");
+		tui.stop();
+	});
+
 	it("scrolls faster while Alt is held during wheel input", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -605,7 +670,7 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
-	it("invokes the right-click paste handler only on Windows outside VS Code", () => {
+	it("invokes the right-click paste handler only on Windows outside terminals that paste on right-click", () => {
 		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
 		const termProgram = process.env.TERM_PROGRAM;
 		assert.ok(platformDescriptor);
@@ -625,6 +690,10 @@ describe("TuiAltScreen", () => {
 			assert.strictEqual(pasteCount, 1);
 
 			process.env.TERM_PROGRAM = "vscode";
+			terminal.sendInput("\x1b[<2;1;1M");
+			assert.strictEqual(pasteCount, 1);
+
+			process.env.TERM_PROGRAM = "Tabby";
 			terminal.sendInput("\x1b[<2;1;1M");
 			assert.strictEqual(pasteCount, 1);
 
@@ -967,6 +1036,40 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	// #9549: scroll frames reuse earlier output; search must still see content that changed in between.
+	it("keeps search matches current across view-only scroll frames and content changes", async () => {
+		const terminal = new RecordingTerminal(60, 8);
+		const tui = new TuiAltScreen(terminal);
+		const lines = Array.from({ length: 12 }, (_, index) => (index === 4 ? "line 5 needle one" : `line ${index + 1}`));
+		const transcriptText = new Text(lines.join("\n"), 0, 0);
+		const transcript = new ScrollView(transcriptText, { follow: "end", primary: true });
+		tui.setLayoutRoot(transcript);
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[102;6u");
+		terminal.sendInput("needle");
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().some((line) => line.includes("1/1")));
+
+		for (let index = 0; index < 3; index++) terminal.sendInput("\x1b[<65;1;4M");
+		await terminal.waitForRender();
+		const scrolledTop = transcript.scrollTop;
+		assert.ok(scrolledTop > 0);
+
+		lines[10] = "line 11 needle two";
+		transcriptText.setText(lines.join("\n"));
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().some((line) => line.includes("1/2")));
+
+		terminal.sendInput("\x1b[103;6u");
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().some((line) => line.includes("2/2")));
+		assert.ok(terminal.getViewport().some((line) => line.includes("line 11 needle two")));
+		tui.stop();
+	});
+
 	it("searches the transcript with Ctrl+Shift+F and restores editor focus on close", async () => {
 		const terminal = new RecordingTerminal(60, 8);
 		const tui = new TuiAltScreen(terminal);
@@ -1271,11 +1374,55 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("redraws WezTerm Kitty images after writes to covered rows", async () => {
-		// Regression test for #10319: a scrollbar update below an unchanged image anchor erased its cells.
-		const weztermPane = process.env.WEZTERM_PANE;
+	it("crops a Kitty image in a padded, colored box whose first line is above the viewport", async () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const imageId = 11271;
+		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
+		const box = new Box(1, 0, (text: string) => `\x1b[44m${text}\x1b[49m`);
+		box.addChild({ render: () => [imageLine, "", ""], invalidate: () => {} });
+		tui.addChild({ render: () => ["before"], invalidate: () => {} });
+		tui.addChild(box);
+		tui.addChild({ render: () => ["after", "end"], invalidate: () => {} });
+		tui.start();
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.viewportTop, 3);
+		assert.ok(
+			terminal.events.some(
+				(event) => event.type === "write" && event.data.includes("i=11271") && event.data.includes("y=66,h=34,r=1"),
+			),
+		);
+
+		tui.stop();
+	});
+
+	it("crops a Kitty image whose placeholder rows contain text when its first line is above the viewport", async () => {
+		// Regression test for #11271: borders or side-by-side text on placeholder rows stopped the search.
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		const imageId = 11272;
+		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
+		tui.addChild({ render: () => ["before", imageLine, "   | side", "   | side"], invalidate: () => {} });
+		tui.addChild({ render: () => ["after", "end"], invalidate: () => {} });
+		tui.start();
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.viewportTop, 3);
+		assert.ok(
+			terminal.events.some(
+				(event) => event.type === "write" && event.data.includes("i=11272") && event.data.includes("y=66,h=34,r=1"),
+			),
+		);
+
+		tui.stop();
+	});
+
+	it("redraws Kitty images after writes to covered rows", async () => {
+		// Regression test for #10319: in WezTerm, a scrollbar update below an unchanged image anchor erased its cells.
 		let tui: TuiAltScreen | undefined;
-		process.env.WEZTERM_PANE = "1";
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		try {
 			const terminal = new RecordingTerminal(20, 4);
@@ -1307,8 +1454,67 @@ describe("TuiAltScreen", () => {
 		} finally {
 			tui?.stop();
 			resetCapabilitiesCache();
-			if (weztermPane === undefined) delete process.env.WEZTERM_PANE;
-			else process.env.WEZTERM_PANE = weztermPane;
+		}
+	});
+
+	it("keeps uploaded Kitty images across a full redraw", async () => {
+		// Regression test for #12010: Kitty frees image data without placements on ED 2, so a full redraw
+		// that deleted placements and then cleared the screen left placement-only reuse pointing at nothing.
+		let tui: TuiAltScreen | undefined;
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 6);
+			const imageId = 12010;
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
+			tui = new TuiAltScreen(terminal);
+			tui.setLayoutRoot({ render: () => ["before", imageLine, "", "", "after"], invalidate: () => {} });
+			tui.start();
+			await terminal.waitForRender();
+			const eventCount = terminal.events.length;
+
+			terminal.resize(20, 8);
+			await terminal.waitForRender();
+			const redrawWrites = terminal.events
+				.slice(eventCount)
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			assert.ok(redrawWrites.includes("\x1b_Ga=p,q=2"));
+			assert.ok(!redrawWrites.includes("\x1b_Ga=T"));
+			assert.ok(!redrawWrites.includes("\x1b[2J"));
+			assert.ok(terminal.getViewport().some((line) => line.trimEnd() === "after"));
+		} finally {
+			tui?.stop();
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("draws Kitty images after clearing the rows they cover", async () => {
+		// Regression test for #11835: Orca's xterm.js image addon stores images in cells, so clearing
+		// the covered rows after the placement erased all but the first image row.
+		let tui: TuiAltScreen | undefined;
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const terminal = new RecordingTerminal(20, 5);
+			const imageId = 11835;
+			const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+			registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
+			tui = new TuiAltScreen(terminal);
+			tui.setLayoutRoot({ render: () => ["before", imageLine, "", "", "after"], invalidate: () => {} });
+			tui.start();
+			await terminal.waitForRender();
+
+			const writes = terminal.events
+				.filter((event): event is { type: "write"; data: string } => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+			const transmitIndex = writes.indexOf("\x1b_Ga=T");
+			assert.ok(transmitIndex > writes.lastIndexOf("\x1b[4;1H\x1b[2K"));
+			assert.ok(transmitIndex > writes.indexOf("after"));
+		} finally {
+			tui?.stop();
+			resetCapabilitiesCache();
 		}
 	});
 
@@ -5930,5 +6136,58 @@ describe("TuiAltScreen logical selection ranges and composition (X081)", () => {
 		} finally {
 			tui.stop();
 		}
+	});
+
+	it("copies logical text through nested plain containers after view-only scroll reuse, and re-owns repeated children", async () => {
+		const terminal = new VirtualTerminal(12, 6);
+		const copied: string[] = [];
+		const paragraph = new Text("abcdefghijk  xyz", 0, 0);
+		const inner = new Container();
+		inner.addChild(paragraph);
+		const outer = new Container();
+		outer.addChild(new Text(Array.from({ length: 8 }, (_, index) => `header ${index}`).join("\n"), 0, 0));
+		outer.addChild(inner);
+		const view = new ScrollView(outer, { primary: true, selectionCopy: "logical" });
+		const tui = new TuiAltScreen(terminal, false, undefined, {
+			copySelection: async value => {
+				copied.push(value);
+				return true;
+			},
+		});
+		try {
+			tui.setLayoutRoot(view);
+			tui.start();
+			await terminal.waitForRender();
+			view.scrollToEnd();
+			await terminal.waitForRender();
+			const rows = terminal.getViewport();
+			const startRow = rows.findIndex(line => line.includes("abcdefghijk")) + 1;
+			const endRow = rows.findIndex(line => line.includes("xyz")) + 1;
+			assert.ok(startRow > 0 && endRow >= startRow, rows.join("\n"));
+			terminal.sendInput(`\x1b[<0;1;${startRow}M`);
+			terminal.sendInput(`\x1b[<32;4;${endRow}M`);
+			terminal.sendInput(`\x1b[<0;4;${endRow}m`);
+			await terminal.waitForRender();
+			assert.deepEqual(copied, ["abcdefghijk  xyz"]);
+		} finally {
+			tui.stop();
+		}
+
+		const repeated = new Text("dup", 0, 0);
+		const innerOwner = new Container();
+		innerOwner.addChild(repeated);
+		innerOwner.addChild(repeated);
+		const root = new Container();
+		root.addChild(innerOwner);
+		const lines = root.render(20);
+		const metadata = getSelectionRowMetadata(lines);
+		assert.ok(metadata !== undefined);
+		assert.strictEqual(metadata.length, 2);
+		assert.strictEqual(metadata[0]!.owner, repeated);
+		assert.strictEqual(metadata[0]!.row, 0);
+		assert.strictEqual(metadata[1]!.owner, innerOwner);
+		assert.strictEqual(metadata[1]!.row, 1);
+		assert.strictEqual(metadata[0]!.joinBefore, undefined);
+		assert.strictEqual(metadata[1]!.joinBefore, undefined);
 	});
 });

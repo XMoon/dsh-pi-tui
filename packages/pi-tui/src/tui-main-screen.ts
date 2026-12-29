@@ -4,12 +4,13 @@ import * as path from "node:path";
 import {
 	deleteKittyImage,
 	deleteKittyImagePlacement,
+	getMaxKittyImageRows,
 	isImageLine,
 	type SixelScreenPort,
 } from "./terminal-image.ts";
 import type { Terminal } from "./terminal.ts";
-import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
-import { asciiVisibleWidthEarlyExit, normalizeTerminalOutput, sliceByColumn, visibleWidth } from "./utils.ts";
+import { NATIVE_KITTY_UPWARD_SCAN_ROWS, SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { normalizeTerminalOutput, sliceByColumn, visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
@@ -141,6 +142,32 @@ function isTermuxSession(): boolean {
 	return Boolean(process.env.TERMUX_VERSION);
 }
 
+// Stands for a row whose terminal content is unknown: no rendered line equals it, so the next frame redraws the row.
+const REDRAW_LINE = "\x1b_pi:redraw\x07";
+
+/** The lines of a frame, ready for the terminal except for the SEGMENT_RESET written after each text line. */
+interface PreparedFrame {
+	/** Component output the lines were made from. */
+	rawLines: readonly string[];
+	lines: string[];
+	/** Rows below this index were made from their component line alone; prepareFrame() may reuse them. */
+	pureRows: number;
+	/** Rows whose line may hold a Kitty image. */
+	kittyRows: Set<number>;
+	/** Per-line Kitty image ids, declared image rows, and trusted SIXEL footprint rows. */
+	lineImageIds: ReadonlyArray<number>[];
+	lineImageRows: number[];
+	lineSixelRows: number[];
+	cursorPos: { row: number; col: number } | null;
+	/** The viewport top of the frame the overlays/projection were prepared for. */
+	frameViewportTop: number;
+	/** Whether this frame composited overlays. */
+	hadOverlays: boolean;
+	/** Viewport input lines (before prepareLine) aligned with preparedInputStart. */
+	preparedInputStart: number;
+	preparedInputs: string[];
+}
+
 export interface TuiMainScreenRenderState {
 	previousLines: string[];
 	previousWidth: number;
@@ -156,14 +183,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	readonly mode = "regular" as const;
 	private previousLines: string[] = [];
 	/**
-	 * Raw (pre-processing) lines of the previous frame, aligned with
-	 * {@link previousLines}. Equal primitive rendered-line values let each frame
-	 * reuse processed output for every untouched line, even when a component
-	 * returns a fresh array. Host render-array reference stability is an
-	 * incidental component-level optimization, not a prerequisite for this
-	 * cache. (dsh-pi-tui divergence X035.)
+	 * Raw component output of the previous frame, aligned with {@link previousLines}.
+	 * `prepareFrame()` reuses rows above the screen when their raw line is unchanged.
 	 */
-	private previousRawLines: string[] = [];
+	private previousRawLines: readonly string[] = [];
+	/** Rows above this index were made from their component line alone; prepareFrame() may reuse them. */
+	private previousPureRows = 0;
+	/** Rows whose previous line may hold a Kitty image. */
+	private previousKittyRows: ReadonlySet<number> = new Set();
+	/** Whether the previous frame composited overlays. */
+	private previousHadOverlayEntries = false;
+	/** Previous viewport input lines used by the thin X035 viewport-row reuse. */
+	private previousPreparedInputStart = 0;
+	private previousPreparedInputs: readonly string[] = [];
 	/** Per-line kitty image ids of the previous frame, aligned with previousRawLines. */
 	private previousLineImageIds: ReadonlyArray<number>[] = [];
 	private previousKittyImageIds = new Set<number>();
@@ -212,12 +244,16 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	restoreRenderState(state: TuiMainScreenRenderState): void {
-		this.previousLines = state.previousLines.map((line) => (this.isRenderableImageLine(line) ? "" : line));
+		this.previousLines = state.previousLines.map((line) => (this.isRenderableImageLine(line) ? REDRAW_LINE : line));
 		this.previousRawLines = [];
+		this.previousPureRows = 0;
+		this.previousKittyRows = new Set();
 		this.previousLineImageIds = [];
 		this.previousLineImageRows = [];
 		this.previousLineSixelRows = [];
 		this.previousKittyImageIds = new Set();
+		this.previousPreparedInputStart = 0;
+		this.previousPreparedInputs = [];
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
 		this.cursorRow = state.cursorRow;
@@ -229,9 +265,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	protected override resetRenderState(): void {
 		this.previousLines = [];
 		this.previousRawLines = [];
+		this.previousPureRows = 0;
+		this.previousKittyRows = new Set();
 		this.previousLineImageIds = [];
 		this.previousLineImageRows = [];
 		this.previousLineSixelRows = [];
+		this.previousPreparedInputStart = 0;
+		this.previousPreparedInputs = [];
 		this.previousWidth = -1;
 		this.previousHeight = -1;
 		this.cursorRow = 0;
@@ -251,6 +291,237 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		if (lineDiff > 0) this.terminal.write(`\x1b[${lineDiff}B`);
 		else if (lineDiff < 0) this.terminal.write(`\x1b[${-lineDiff}A`);
 		this.terminal.write("\r\n");
+	}
+
+	/**
+	 * Render the components and make their lines ready for the terminal.
+	 *
+	 * Rows above the bottom screen depend only on their component line: overlays and the hardware
+	 * cursor work on the bottom screen. The exceptions, images an overlay hides, SIXEL candidates,
+	 * and a change of the hardware cursor setting, are handled below and in setShowHardwareCursor().
+	 * Components return the same string objects while their output is unchanged, so a row above the
+	 * screen whose line is the same object as last frame takes last frame's result. A frame of a long
+	 * transcript then does real work only for changed lines and the bottom screen, and the diff
+	 * compares the reused rows by identity.
+	 *
+	 * The SEGMENT_RESET ending each text line is written with it, not stored: most lines then need
+	 * no change and are kept as the components' own strings instead of a second copy.
+	 */
+	private prepareFrame(width: number, height: number, widthChanged: boolean): PreparedFrame {
+		const rawLines = this.render(width);
+		const pureRowsInitial = Math.max(0, rawLines.length - height);
+		const frameViewportTop = pureRowsInitial;
+		let pureRows = pureRowsInitial;
+		const reuseEnd = widthChanged ? 0 : Math.min(this.previousPureRows, pureRowsInitial);
+		let lines = new Array<string>(rawLines.length);
+		const lineImageIds: ReadonlyArray<number>[] = new Array(rawLines.length);
+		const lineImageRows: number[] = new Array(rawLines.length);
+		const lineSixelRows: number[] = new Array(rawLines.length);
+		const kittyRows = new Set<number>();
+		const deferredPureCandidateRows: number[] = [];
+		for (let i = 0; i < rawLines.length; i++) {
+			const raw = rawLines[i]!;
+			if (i < reuseEnd && this.sixelScreen?.candidate(raw) === undefined && raw === this.previousRawLines[i]) {
+				lines[i] = this.previousLines[i]!;
+				lineImageIds[i] = this.previousLineImageIds[i]!;
+				lineImageRows[i] = this.previousLineImageRows[i]!;
+				lineSixelRows[i] = this.previousLineSixelRows[i]!;
+				if (this.previousKittyRows.has(i)) kittyRows.add(i);
+				continue;
+			}
+			// Resolve fake cursors before compositing so overlays and line slicing see plain SGR codes.
+			// Drop OSC 133 markers: the terminal reads 133;A as a new shell prompt, which ends program status (OSC 7501).
+			const resolved = this.resolveFakeCursor(raw.replace(OSC133_ZONE_PREFIX, ""));
+			lines[i] = resolved;
+			if (i < pureRowsInitial) {
+				if (this.sixelScreen?.candidate(raw) !== undefined) {
+					deferredPureCandidateRows.push(i);
+					lineImageIds[i] = EMPTY_IMAGE_IDS;
+					lineImageRows[i] = 0;
+					lineSixelRows[i] = 0;
+				} else {
+					lines[i] = this.prepareLine(resolved, i, width, kittyRows, lineImageIds, lineImageRows, lineSixelRows);
+				}
+			} else {
+				lineImageIds[i] = EMPTY_IMAGE_IDS;
+				lineImageRows[i] = 0;
+				lineSixelRows[i] = 0;
+			}
+		}
+
+		// Only a visible-overlay frame can preempt a Native Kitty/iTerm2 block (X077/X080).
+		const hadOverlays = this.hasOverlayEntries;
+		this.preemptedKittyImageIds = new Set<number>();
+		if (hadOverlays) {
+			const composited = this.compositeOverlays(lines, width, height);
+			this.suppressOverlayCoveredSixelBlocks(composited);
+			// An overlay hides the images that reach into it, also those whose line is above the screen. Such a
+			// row is not pure this frame: prepare it again below, so it is not reused.
+			for (
+				let i = Math.max(0, pureRowsInitial - Math.max(getMaxKittyImageRows(), NATIVE_KITTY_UPWARD_SCAN_ROWS));
+				i < pureRowsInitial;
+				i++
+			) {
+				if (composited[i] !== lines[i]) {
+					pureRows = i;
+					break;
+				}
+			}
+			lines = composited;
+		}
+
+		// In SIXEL mode these lines carry inert candidate markers, not device commands: the final
+		// viewport below decides which occurrences are granted pixels. (X073.)
+		let projection = this.projectSixelCandidates(lines, height, frameViewportTop, width, true);
+		if (projection.recompose) {
+			projection = this.projectSixelCandidates(lines, height, frameViewportTop, width, false);
+		}
+		this.sixelFrameRasters = projection.rasters;
+		const preservedRows = projection.preserved;
+		lines = projection.lines;
+		while (lineImageIds.length < lines.length) {
+			lineImageIds.push(EMPTY_IMAGE_IDS);
+			lineImageRows.push(0);
+			lineSixelRows.push(0);
+		}
+
+		// Extract cursor position before preparing the lines, which drops the markers.
+		const cursorPos = this.extractCursorPosition(lines, height);
+		const preparedInputStart = pureRows;
+
+		const processRow = (i: number, allowViewportReuse: boolean): void => {
+			if (preservedRows.has(i)) {
+				lines[i] = this.previousLines[i]!;
+				lineImageIds[i] = this.previousLineImageIds[i]!;
+				lineImageRows[i] = this.previousLineImageRows[i]!;
+				lineSixelRows[i] = this.previousLineSixelRows[i]!;
+				if (this.previousKittyRows.has(i)) kittyRows.add(i);
+				return;
+			}
+			const input = lines[i]!;
+			const previousInputIndex = i - this.previousPreparedInputStart;
+			if (
+				allowViewportReuse &&
+				!widthChanged &&
+				!hadOverlays &&
+				!this.previousHadOverlayEntries &&
+				previousInputIndex >= 0 &&
+				previousInputIndex < this.previousPreparedInputs.length &&
+				this.previousPreparedInputs[previousInputIndex] === input &&
+				(this.previousLineImageRows[i] ?? 0) === 0 &&
+				(this.previousLineSixelRows[i] ?? 0) === 0 &&
+				!this.previousKittyRows.has(i) &&
+				i < this.previousLines.length
+			) {
+				lines[i] = this.previousLines[i]!;
+				lineImageIds[i] = EMPTY_IMAGE_IDS;
+				lineImageRows[i] = 0;
+				lineSixelRows[i] = 0;
+				return;
+			}
+			lines[i] = this.prepareLine(input, i, width, kittyRows, lineImageIds, lineImageRows, lineSixelRows);
+		};
+		for (const i of deferredPureCandidateRows) {
+			if (i < pureRows) processRow(i, false);
+		}
+		const preparedInputs = new Array<string>(Math.max(0, lines.length - pureRows));
+		for (let i = pureRows; i < lines.length; i++) {
+			preparedInputs[i - pureRows] = lines[i]!;
+			processRow(i, true);
+		}
+		return {
+			rawLines,
+			lines,
+			pureRows,
+			kittyRows,
+			lineImageIds,
+			lineImageRows,
+			lineSixelRows,
+			cursorPos,
+			frameViewportTop,
+			hadOverlays,
+			preparedInputStart,
+			preparedInputs,
+		};
+	}
+
+	/** Prepare one line and record its image metadata without appending SEGMENT_RESET. */
+	private prepareLine(
+		line: string,
+		row: number,
+		width: number,
+		kittyRows: Set<number>,
+		lineImageIds: ReadonlyArray<number>[],
+		lineImageRows: number[],
+		lineSixelRows: number[],
+	): string {
+		const sixelRows = this.sixelBlockRows(line);
+		const declaredImageRows = this.declaredImageRows(line);
+		if (declaredImageRows > 0) {
+			lineImageIds[row] = extractKittyImageIds(line);
+			lineImageRows[row] = declaredImageRows;
+			lineSixelRows[row] = sixelRows;
+			if (line.includes(KITTY_SEQUENCE_PREFIX)) kittyRows.add(row);
+			return line;
+		}
+		lineImageIds[row] = EMPTY_IMAGE_IDS;
+		lineImageRows[row] = 0;
+		lineSixelRows[row] = 0;
+		let prepared = this.prepareTextLine(line);
+		if (visibleWidth(prepared) > width) {
+			prepared = sliceByColumn(prepared, 0, width, true);
+		}
+		return prepared;
+	}
+
+	/** The hardware cursor setting changes how fake cursors resolve, so no row's last result stays valid. */
+	override setShowHardwareCursor(enabled: boolean): void {
+		if (enabled !== this.getShowHardwareCursor()) this.previousPureRows = 0;
+		super.setShowHardwareCursor(enabled);
+	}
+
+	/** Keep a frame's lines as the terminal's content, for the next frame's diff and reuse. */
+	private commitFrame(frame: PreparedFrame): void {
+		this.previousLines = frame.lines;
+		this.previousRawLines = frame.rawLines;
+		this.previousPureRows = frame.pureRows;
+		this.previousKittyRows = frame.kittyRows;
+		this.previousLineImageIds = frame.lineImageIds;
+		this.previousLineImageRows = frame.lineImageRows;
+		this.previousLineSixelRows = frame.lineSixelRows;
+		this.previousKittyImageIds = this.unionKittyImageIds(frame.lineImageIds);
+		this.previousHadOverlayEntries = frame.hadOverlays;
+		this.previousPreparedInputStart = frame.preparedInputStart;
+		this.previousPreparedInputs = frame.preparedInputs;
+	}
+
+	/**
+	 * Commit an incremental frame: rows the clamped diff skipped (above the viewport)
+	 * were not painted, so keep their PREVIOUS caches and rebuild the Kitty cleanup record
+	 * from the prefix-merged image-id rows. (dsh-pi-tui divergence X078.)
+	 */
+	private commitMergedFrame(frame: PreparedFrame, diffScanStart: number): void {
+		this.previousLines = this.mergeSkippedPrefix(this.previousLines, frame.lines, diffScanStart);
+		this.previousRawLines = this.mergeSkippedPrefix([...this.previousRawLines], [...frame.rawLines], diffScanStart);
+		this.previousLineImageIds = this.mergeSkippedPrefix(this.previousLineImageIds, frame.lineImageIds, diffScanStart);
+		this.previousLineImageRows = this.mergeSkippedPrefix(this.previousLineImageRows, frame.lineImageRows, diffScanStart);
+		this.previousLineSixelRows = this.mergeSkippedPrefix(this.previousLineSixelRows, frame.lineSixelRows, diffScanStart);
+		this.previousPureRows = frame.pureRows;
+		this.previousKittyRows =
+			diffScanStart > 0
+				? new Set<number>([
+						...[...this.previousKittyRows].filter((row) => row < diffScanStart),
+						...[...frame.kittyRows].filter((row) => row >= diffScanStart),
+					])
+				: frame.kittyRows;
+		this.previousKittyImageIds = this.unionKittyImageIds(this.previousLineImageIds);
+		this.previousHadOverlayEntries = frame.hadOverlays;
+		if (frame.preparedInputStart >= diffScanStart) {
+			this.previousPreparedInputStart = frame.preparedInputStart;
+			this.previousPreparedInputs = frame.preparedInputs;
+		} else {
+			this.previousPreparedInputs = [];
+		}
 	}
 
 	private unionKittyImageIds(lineImageIds: ReadonlyArray<number>[]): Set<number> {
@@ -371,7 +642,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				// later full render would write an over-wide fallback and wrap history.
 				let fallback = info.fallback;
 				if (visibleWidth(fallback) > width) fallback = sliceByColumn(fallback, 0, width, true);
-				fallback = normalizeTerminalOutput(fallback) + SEGMENT_RESET;
+				fallback = normalizeTerminalOutput(fallback);
 				this.previousLines[row] = fallback;
 				// Drop the cached image/sixel metadata together with the payload, or the
 				// next frame re-records a plain fallback as an image block.
@@ -701,101 +972,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return targetScreenRow - currentScreenRow;
 		};
 
-		// Render all components to get new lines. Resolve fake cursors and drop
-		// OSC 133 prompt zones before compositing and line slicing so overlays and
-		// the raw-line cache see only plain SGR text. The terminal reads 133;A as
-		// a new shell prompt, which ends program status (OSC 7501).
-		// In SIXEL mode these lines carry inert candidate markers, not device
-		// commands: the final viewport below decides which occurrences are
-		// granted pixels. (X073.)
-		let rawLines = this.resolveFakeCursors(this.render(width).map((line) => line.replace(OSC133_ZONE_PREFIX, "")));
-
-		// Only a visible-overlay frame can preempt a Native Kitty block (X077).
-		// Reset before the compositor may record this frame's set.
-		this.preemptedKittyImageIds = new Set<number>();
-
-		// Composite overlays into the rendered lines (before differential compare)
-		if (this.hasOverlayEntries) {
-			rawLines = this.compositeOverlays(rawLines, width, height);
-			// An overlay that paints ANY row of a SIXEL block must win the whole
-			// block: the raster is one command whose pixels cover every row, so a
-			// per-row decision would paint over the overlay's own text. This frame
-			// paints no pixels there; the image's identity row above stays visible
-			// and the block returns as soon as the overlay is gone. (X073.)
-			// `compositeLineAt` already treats a candidate marker as an empty base,
-			// so a covered block yields its marker instead of compositing it as text.
-			this.suppressOverlayCoveredSixelBlocks(rawLines);
-		}
-
-		// The main screen follows the tail: the physical viewport is always the last
-		// `height` rows of the document it is about to write, for the first frame,
-		// an append, and a resize alike. The projection and every commit use this
-		// one value so a granted row is always a committed row.
-		const frameViewportTop = Math.max(0, rawLines.length - height);
-		let projection = this.projectSixelCandidates(rawLines, height, frameViewportTop, width, true);
-		if (projection.recompose) {
-			// The grant set changed with this frame's demands: the component lines
-			// are unchanged (they are markers), so one more projection is the whole
-			// recomposition. More than one would be a repaint storm.
-			projection = this.projectSixelCandidates(rawLines, height, frameViewportTop, width, false);
-		}
-		this.sixelFrameRasters = projection.rasters;
-		const preservedRows = projection.preserved;
-		let newLines = projection.lines;
-
-		// Extract cursor position before applying line resets (marker must be found first)
-		const cursorPos = this.extractCursorPosition(newLines, height);
-
-		// Process raw lines for output. Never write a line wider than the
-		// terminal: truncate defensively instead of crashing. Extremely narrow
-		// terminals can make components overflow by a column (e.g. wide
-		// graphemes at width 1). Image lines are exempt (their payload is not
-		// cell content). The truncation runs BEFORE the segment reset is
-		// appended — sliceByColumn drops trailing zero-width codes at the cut
-		// column, so the reset must land AFTER the slice or a truncated styled
-		// line leaks its open style into subsequent rows. (dsh-pi-tui
-		// divergence X033.)
-		//
-		// Lines whose raw string value equals the previous frame's reuse their
-		// processed output verbatim. JavaScript string equality is value-based,
-		// so a rebuilt array containing equal primitive lines also hits the cache;
-		// a steady frame only pays for lines whose values changed instead of
-		// re-normalizing and re-measuring the whole transcript. (dsh-pi-tui
-		// divergence X035.) A width change invalidates every cached truncation.
-		const reuseProcessed = !widthChanged && this.previousRawLines.length > 0;
-		const processedLines: string[] = new Array(newLines.length);
-		const lineImageIds: ReadonlyArray<number>[] = new Array(newLines.length);
-		const lineImageRows: number[] = new Array(newLines.length);
-		const lineSixelRows: number[] = new Array(newLines.length);
-		for (let i = 0; i < newLines.length; i++) {
-			const marker = rawLines[i] ?? "";
-			const isCandidate = this.sixelScreen?.candidate(marker) !== undefined;
-			if (preservedRows.has(i) || (!isCandidate && reuseProcessed && marker === this.previousRawLines[i])) {
-				processedLines[i] = this.previousLines[i]!;
-				lineImageIds[i] = this.previousLineImageIds[i]!;
-				lineImageRows[i] = this.previousLineImageRows[i]!;
-				lineSixelRows[i] = this.previousLineSixelRows[i]!;
-				continue;
-			}
-			let line = newLines[i]!;
-			let imageIds: readonly number[] = EMPTY_IMAGE_IDS;
-			const sixelRows = this.sixelBlockRows(line);
-			const declaredImageRows = this.declaredImageRows(line);
-			if (declaredImageRows > 0) {
-				imageIds = extractKittyImageIds(line);
-			} else {
-				const lineWidth = asciiVisibleWidthEarlyExit(line, width) ?? visibleWidth(line);
-				if (lineWidth > width) {
-					line = sliceByColumn(line, 0, width, true);
-				}
-				line = normalizeTerminalOutput(line) + SEGMENT_RESET;
-			}
-			processedLines[i] = line;
-			lineImageIds[i] = imageIds;
-			lineImageRows[i] = declaredImageRows;
-			lineSixelRows[i] = sixelRows;
-		}
-		newLines = processedLines;
+		const frame = this.prepareFrame(width, height, widthChanged);
+		const { lines: newLines, cursorPos, lineImageRows, lineSixelRows, frameViewportTop } = frame;
 
 		// Helper to clear scrollback and viewport and render all new lines
 		const fullRender = (clear: boolean): void => {
@@ -808,7 +986,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			}
 			for (let i = 0; i < newLines.length; i++) {
 				if (i > 0) output.append("\r\n");
-				const line = newLines[i];
+				const line = newLines[i]!;
 				const isSixel = (lineSixelRows[i] ?? 0) > 0;
 				const isImage = isSixel || isImageLine(line);
 				const imageReservedRows = isImage ? this.getImageReservedRows(newLines, lineImageRows, lineSixelRows, i) : 1;
@@ -823,6 +1001,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					continue;
 				}
 				this.appendImageCommand(output, line, isSixel);
+				if (!isImage) output.append(SEGMENT_RESET);
 			}
 			output.append("\x1b[?2026l"); // End synchronized output
 			output.flush();
@@ -838,12 +1017,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			const bufferLength = Math.max(height, newLines.length);
 			this.previousViewportTop = Math.max(0, bufferLength - height);
 			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = newLines;
-			this.previousRawLines = rawLines;
-			this.previousLineImageIds = lineImageIds;
-			this.previousLineImageRows = lineImageRows;
-			this.previousLineSixelRows = lineSixelRows;
-			this.previousKittyImageIds = this.unionKittyImageIds(lineImageIds);
+			this.commitFrame(frame);
 			this.previousWidth = width;
 			this.previousHeight = height;
 		};
@@ -895,16 +1069,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// a spinner pushed above the viewport keeps animating and would
 		// otherwise clear and repaint the whole screen on every tick
 		// (dsh-pi-tui divergence X078). Height changes recompute the viewport
-		// top, so they keep the whole-buffer scan (Termux relies on it; other
-		// terminals full-rendered above already).
+		// top, so they keep the whole-buffer scan.
 		let firstChanged = -1;
 		let lastChanged = -1;
 		const maxLines = Math.max(newLines.length, this.previousLines.length);
 		const diffScanStart = heightChanged ? 0 : prevViewportTop;
 		for (let i = diffScanStart; i < maxLines; i++) {
-			const oldLine = i < this.previousLines.length ? this.previousLines[i] : "";
-			const newLine = i < newLines.length ? newLines[i] : "";
-
+			// A missing row differs from every line, also from an empty one, so added and removed rows count as changed.
+			const oldLine = i < this.previousLines.length ? this.previousLines[i] : undefined;
+			const newLine = i < newLines.length ? newLines[i] : undefined;
 			if (oldLine !== newLine) {
 				if (firstChanged === -1) {
 					firstChanged = i;
@@ -913,12 +1086,6 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			}
 		}
 		const appendedLines = newLines.length > this.previousLines.length;
-		if (appendedLines) {
-			if (firstChanged === -1) {
-				firstChanged = this.previousLines.length;
-			}
-			lastChanged = newLines.length - 1;
-		}
 		if (firstChanged !== -1) {
 			const expandedRange = this.expandChangedRangeForImages(
 				firstChanged,
@@ -935,20 +1102,10 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// No changes - but still need to update hardware cursor position if it moved
 		if (firstChanged === -1) {
 			this.positionHardwareCursor(cursorPos, newLines.length);
+			// Same content, but rows made again this frame are new string objects: keep them for the next frame's reuse.
+			this.commitMergedFrame(frame, diffScanStart);
 			this.previousViewportTop = prevViewportTop;
 			this.previousHeight = height;
-			// Processed output is unchanged, but keep the raw/image-id caches in
-			// sync so future frames keep hitting the reuse fast path (e.g. the
-			// cursor-marker line gets a fresh string every frame).
-			// Rows skipped above the viewport keep their COMMITTED caches (raw,
-			// processed and image metadata alike): the terminal still holds the
-			// old text and the old image state, so the cleanup record built from
-			// those caches must not claim the skipped frame's new values were
-			// rendered (dsh-pi-tui divergence X078).
-			this.previousRawLines = this.mergeSkippedPrefix(this.previousRawLines, rawLines, diffScanStart);
-			this.previousLineImageIds = this.mergeSkippedPrefix(this.previousLineImageIds, lineImageIds, diffScanStart);
-			this.previousLineImageRows = this.mergeSkippedPrefix(this.previousLineImageRows, lineImageRows, diffScanStart);
-			this.previousLineSixelRows = this.mergeSkippedPrefix(this.previousLineSixelRows, lineSixelRows, diffScanStart);
 			return;
 		}
 
@@ -962,10 +1119,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				const targetRow = Math.max(0, newLines.length - 1);
 				// The viewport cannot move UP differentially: whenever the new
 				// document no longer fills the previous viewport, the tail view must
-				// be restored with a full redraw. `targetRow < prevViewportTop` is
-				// subsumed by this check; the difference is a pure tail deletion that
-				// stays below the old viewport top (previously differential, leaving
-				// blank rows at the bottom). (dsh-pi-tui divergence X078.)
+				// be restored with a full redraw. (dsh-pi-tui divergence X078.)
 				if (frameViewportTop < prevViewportTop) {
 					logRedraw(`deleted lines moved viewport up (${frameViewportTop} < ${prevViewportTop})`);
 					fullRender(true);
@@ -1001,12 +1155,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				this.hardwareCursorRow = targetRow;
 			}
 			this.positionHardwareCursor(cursorPos, newLines.length);
-			this.previousLines = this.mergeSkippedPrefix(this.previousLines, newLines, diffScanStart);
-			this.previousRawLines = this.mergeSkippedPrefix(this.previousRawLines, rawLines, diffScanStart);
-			this.previousLineImageIds = this.mergeSkippedPrefix(this.previousLineImageIds, lineImageIds, diffScanStart);
-			this.previousLineImageRows = this.mergeSkippedPrefix(this.previousLineImageRows, lineImageRows, diffScanStart);
-			this.previousLineSixelRows = this.mergeSkippedPrefix(this.previousLineSixelRows, lineSixelRows, diffScanStart);
-			this.previousKittyImageIds = this.unionKittyImageIds(this.previousLineImageIds);
+			this.commitMergedFrame(frame, diffScanStart);
 			this.previousWidth = width;
 			this.previousHeight = height;
 			this.previousViewportTop = prevViewportTop;
@@ -1015,12 +1164,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		// Differential rendering can only touch what was actually visible. If the
 		// first changed line is above the previous viewport (only reachable via
-		// image-range expansion now that the diff starts at the viewport), we
-		// need a full redraw. The same applies when the new content no longer
-		// fills the previous viewport: the viewport cannot move UP
-		// differentially, so the tail view must be restored with a full redraw
-		// instead of leaving blank rows at the bottom. (dsh-pi-tui divergence
-		// X078)
+		// image-range expansion now that the diff starts at the viewport), or the
+		// new content no longer fills the previous viewport, we need a full redraw.
+		// (dsh-pi-tui divergence X078.)
 		if (firstChanged < prevViewportTop || frameViewportTop < prevViewportTop) {
 			logRedraw(
 				firstChanged < prevViewportTop
@@ -1071,16 +1217,25 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const deferredSixelAnchors: number[] = [];
 		for (let i = firstChanged; i <= renderEnd; i++) {
 			if (i > firstChanged) output.append("\r\n");
-			const line = newLines[i];
+			const line = newLines[i]!;
 			const isSixel = (lineSixelRows[i] ?? 0) > 0;
 			const isImage = isSixel || isImageLine(line);
 			const imageReservedRows = isImage ? this.getImageReservedRows(newLines, lineImageRows, lineSixelRows, i, renderEnd) : 1;
 			if (imageReservedRows > 1) {
-				const imageStartScreenRow = i - viewportTop;
-				if (imageStartScreenRow < 0 || imageStartScreenRow + imageReservedRows > height) {
-					logRedraw(
-						`image pre-clear would scroll (${imageStartScreenRow} + ${imageReservedRows} > ${height})`,
-					);
+				// Protocol-split pre-clear fallback: SIXEL keeps the X073 viewport
+				// geometry check; Kitty/iTerm2 use U1 #12597's height check so a
+				// bottom-appended image ≤ screen height scrolls without wiping scrollback.
+				if (isSixel) {
+					const imageStartScreenRow = i - viewportTop;
+					if (imageStartScreenRow < 0 || imageStartScreenRow + imageReservedRows > height) {
+						logRedraw(
+							`image pre-clear would scroll (${imageStartScreenRow} + ${imageReservedRows} > ${height})`,
+						);
+						fullRender(true);
+						return;
+					}
+				} else if (imageReservedRows > height) {
+					logRedraw(`kitty image taller than screen (${imageReservedRows} > ${height})`);
 					fullRender(true);
 					return;
 				}
@@ -1098,11 +1253,6 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			}
 
 			output.append("\x1b[2K"); // Clear current line
-			// Note: the X033 truncation pass above already guarantees every
-			// non-image line fits the terminal, so this upstream crash path
-			// is unreachable for non-image lines; it is kept verbatim as the
-			// upstream baseline (and would still fire for image lines if the
-			// image payload were ever mis-classified).
 			if (!isImage && visibleWidth(line) > width) {
 				// Log all lines to crash file for debugging
 				const crashLogPath = path.join(this.logDirectory ?? os.tmpdir(), "pi-tui-crash.log");
@@ -1115,8 +1265,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
 					"",
 				].join("\n");
-				fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
-				fs.writeFileSync(crashLogPath, crashData);
+				// A failed write (full or unwritable temp dir) must not hide the width error or skip `stop()`.
+				let crashLogStatus = `Debug log written to: ${crashLogPath}`;
+				try {
+					fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
+					fs.writeFileSync(crashLogPath, crashData);
+				} catch (error) {
+					crashLogStatus = `Could not write debug log to ${crashLogPath}: ${error instanceof Error ? error.message : String(error)}`;
+				}
 
 				// Clean up terminal state before throwing
 				this.stop();
@@ -1127,12 +1283,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					"This is likely caused by a custom TUI component not truncating its output.",
 					"Use visibleWidth() to measure and truncateToWidth() to truncate lines.",
 					"",
-					`Debug log written to: ${crashLogPath}`,
+					crashLogStatus,
 				].join("\n");
 				throw new Error(errorMsg);
 			}
 			if (isSixel) deferredSixelAnchors.push(i);
-			else output.append(line);
+			else {
+				output.append(line);
+				if (!isImage) output.append(SEGMENT_RESET);
+			}
 		}
 
 		// Track where cursor ended up after rendering
@@ -1208,16 +1367,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// Position hardware cursor for IME
 		this.positionHardwareCursor(cursorPos, newLines.length);
 
-		// Rows the clamped diff skipped (above the viewport) were not painted:
-		// commit their PREVIOUS caches so the model keeps matching the terminal's
-		// committed scrollback and the kitty cleanup record keeps every image
-		// that is still physically placed. (dsh-pi-tui divergence X078.)
-		this.previousLines = this.mergeSkippedPrefix(this.previousLines, newLines, diffScanStart);
-		this.previousRawLines = this.mergeSkippedPrefix(this.previousRawLines, rawLines, diffScanStart);
-		this.previousLineImageIds = this.mergeSkippedPrefix(this.previousLineImageIds, lineImageIds, diffScanStart);
-		this.previousLineImageRows = this.mergeSkippedPrefix(this.previousLineImageRows, lineImageRows, diffScanStart);
-		this.previousLineSixelRows = this.mergeSkippedPrefix(this.previousLineSixelRows, lineSixelRows, diffScanStart);
-		this.previousKittyImageIds = this.unionKittyImageIds(this.previousLineImageIds);
+		this.commitMergedFrame(frame, diffScanStart);
 		this.previousWidth = width;
 		this.previousHeight = height;
 	}

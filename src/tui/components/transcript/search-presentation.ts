@@ -633,7 +633,7 @@ export class SearchHighlightComponent implements Component {
     this.disabled = true
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const lines = this.child.render(width)
     if (this.disabled) return lines
     if (width !== this.selectionWidth || !sameSourceLines(lines, this.sourceLines)) {

@@ -1,5 +1,5 @@
 import { getKeybindings } from "../keybindings.ts";
-import { decodeKittyPrintable } from "../keys.ts";
+import { decodePrintableKey } from "../keys.ts";
 import { KillRing } from "../kill-ring.ts";
 import {
 	type Component,
@@ -18,16 +18,6 @@ const segmenter = getGraphemeSegmenter();
 interface InputState {
 	value: string;
 	cursor: number;
-}
-
-/** Cursor placement options for {@link Input.setValue}. */
-export interface InputSetValueOptions {
-	/**
-	 * Where the cursor lands after the value is replaced. Defaults to
-	 * `"end"` (prefill semantics — the next keystroke appends); `"preserve"`
-	 * keeps the historical clamped-cursor behavior.
-	 */
-	cursor?: "end" | "preserve";
 }
 
 export interface InputOptions {
@@ -91,18 +81,15 @@ export class Input implements Component, Focusable {
 		this.lastAction = null;
 	}
 
-	setValue(value: string, options?: InputSetValueOptions): void {
+	/**
+	 * Replace the value and put the cursor after it, as `Editor.setText` does, so typing continues a prefilled value.
+	 * The change is one undo step, and typing, kills and yank-pop after it do not continue edits from before it.
+	 */
+	setValue(value: string): void {
+		this.lastAction = null;
+		if (value !== this.value) this.pushUndo();
 		this.value = value;
-		// Prefill cursor semantics (dsh-pi-tui divergence X040; upstream and
-		// the kimi snapshot only clamp): the cursor lands at the END of the new
-		// value so the next typed character APPENDS. Every existing caller
-		// pre-fills a query/draft the user continues typing; a fresh Input's
-		// cursor 0 made `setValue("foo")` + "x" produce "xfoo". Pass
-		// { cursor: "preserve" } for the historical clamped-cursor behavior
-		// (mid-edit value replacement).
-		this.cursor = options?.cursor === "preserve"
-			? Math.min(this.cursor, value.length)
-			: value.length;
+		this.cursor = value.length;
 	}
 
 	handleInput(data: string): void {
@@ -249,13 +236,11 @@ export class Input implements Component, Focusable {
 			return;
 		}
 
-		// Kitty CSI-u printable character (e.g. \x1b[97u for 'a').
-		// Terminals with Kitty protocol flag 1 (disambiguate) send CSI-u for all keys,
-		// including plain printable characters. Decode before the control-char check
-		// since CSI-u sequences contain \x1b which would be rejected.
-		const kittyPrintable = decodeKittyPrintable(data);
-		if (kittyPrintable !== undefined) {
-			this.insertCharacter(kittyPrintable);
+		// Kitty CSI-u and xterm modifyOtherKeys printable character (e.g. \x1b[97u or \x1b[27;2;69~).
+		// Decode before the control-char check since escape sequences contain \x1b which would be rejected.
+		const printable = decodePrintableKey(data);
+		if (printable !== undefined) {
+			this.insertCharacter(printable);
 			return;
 		}
 
