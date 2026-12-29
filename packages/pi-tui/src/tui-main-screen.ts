@@ -9,7 +9,7 @@ import {
 	type SixelScreenPort,
 } from "./terminal-image.ts";
 import type { Terminal } from "./terminal.ts";
-import { SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { NATIVE_KITTY_UPWARD_SCAN_ROWS, SEGMENT_RESET, type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { normalizeTerminalOutput, sliceByColumn, visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
@@ -252,6 +252,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousLineImageRows = [];
 		this.previousLineSixelRows = [];
 		this.previousKittyImageIds = new Set();
+		this.previousPreparedInputStart = 0;
+		this.previousPreparedInputs = [];
 		this.previousWidth = state.previousWidth;
 		this.previousHeight = state.previousHeight;
 		this.cursorRow = state.cursorRow;
@@ -268,6 +270,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousLineImageIds = [];
 		this.previousLineImageRows = [];
 		this.previousLineSixelRows = [];
+		this.previousPreparedInputStart = 0;
+		this.previousPreparedInputs = [];
 		this.previousWidth = -1;
 		this.previousHeight = -1;
 		this.cursorRow = 0;
@@ -353,7 +357,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			this.suppressOverlayCoveredSixelBlocks(composited);
 			// An overlay hides the images that reach into it, also those whose line is above the screen. Such a
 			// row is not pure this frame: prepare it again below, so it is not reused.
-			for (let i = Math.max(0, pureRowsInitial - getMaxKittyImageRows()); i < pureRowsInitial; i++) {
+			for (
+				let i = Math.max(0, pureRowsInitial - Math.max(getMaxKittyImageRows(), NATIVE_KITTY_UPWARD_SCAN_ROWS));
+				i < pureRowsInitial;
+				i++
+			) {
 				if (composited[i] !== lines[i]) {
 					pureRows = i;
 					break;

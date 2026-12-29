@@ -857,6 +857,49 @@ describe("TUI Native Kitty overlay preemption (X077)", () => {
 		}
 	});
 
+	it("restores an above-viewport placement anchored beyond the registered image height", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 10, heightPx: 10 });
+		try {
+			const terminal = new LoggingVirtualTerminal(40, 5);
+			const tui: TUI = new TuiMainScreen(terminal);
+			const component = new TestComponent();
+			tui.addChild(component);
+			const gap = getMaxKittyImageRows() + 1;
+			const rows = gap + 1;
+			const image = encodeKitty("AAAA", { columns: 2, rows, imageId: 96, moveCursor: false });
+			component.lines = [
+				image,
+				...Array.from({ length: gap - 1 }, () => ""),
+				"",
+				"viewport 1",
+				"viewport 2",
+				"viewport 3",
+				"viewport 4",
+			];
+			tui.start();
+			await terminal.waitForRender();
+
+			const overlay = new TestComponent();
+			overlay.lines = ["MODAL"];
+			terminal.clearWrites();
+			const handle = tui.showOverlay(overlay, { row: 0, col: 0, width: 10 });
+			tui.renderNow();
+			await terminal.waitForRender();
+			assert.ok(!terminal.getWrites().includes(image), "the overlay hides the image that reaches its row");
+
+			handle.hide();
+			terminal.clearWrites();
+			tui.renderNow();
+			await terminal.waitForRender();
+			assert.ok(terminal.getWrites().includes(image), "the image is drawn again once the overlay closes");
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
 	it("a preempted native `a=p` placement is removed by placement only", async () => {
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		setCellDimensions({ widthPx: 10, heightPx: 10 });
@@ -2145,6 +2188,23 @@ describe("TUI line reuse", () => {
 		assert.ok(terminal.getWrites().includes("\x1b[2K"), "the former image row is cleared");
 
 		second.stop();
+	});
+
+	it("redraws restored image rows instead of reusing stale viewport inputs", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 5);
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		tui.addChild(component);
+		const image = encodeKitty("AAAA", { columns: 2, rows: 1, imageId: 97, moveCursor: false });
+		component.lines = ["top", image];
+		tui.start();
+		await terminal.waitForRender();
+		tui.restoreRenderState(tui.captureRenderState());
+		terminal.clearWrites();
+		tui.renderNow();
+		await terminal.waitForRender();
+		assert.ok(terminal.getWrites().includes(image), "the restored image row is prepared and redrawn");
+		tui.stop();
 	});
 
 	it("deletes images of reused rows above the screen during full redraws", async () => {

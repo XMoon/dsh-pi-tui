@@ -1255,7 +1255,7 @@ function extentIntersectsOverlay(
  *  still reach the visible rows with its `r=` block. The protocol puts no
  *  bound on `r=`; this matches the iTerm2 block parser's bounded offset so an
  *  overlay frame never scans a long scrollback. (dsh-pi-tui divergence X077.) */
-const NATIVE_KITTY_UPWARD_SCAN_ROWS = 4096;
+export const NATIVE_KITTY_UPWARD_SCAN_ROWS = 4096;
 
 /**
  * The rows and image id one line's FIRST Kitty APC paints as a device layer,
