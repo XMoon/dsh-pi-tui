@@ -9,7 +9,7 @@
  "verification": {
   "auditedAt": "2026-12-29",
   "branch": "chore/pi-tui-v1.12.0-revendor",
-  "auditedSourceCommit": "4825a64a38db7c3adde628ab8f75d8f1c31bb15f",
+  "auditedSourceCommit": "0eae7ac8933c951a6aac2a9549d5c9c336a516f5",
   "referenceSnapshots": {
    "upstream": {
     "repository": "earendil-works/pi",
@@ -50,7 +50,8 @@
    "X031 is SUPERSEDED (semantic equivalence NO) by the 2026-11-07 Owner decision: a bare URL now terminates at the first CJK punctuation character, including full-width parentheses; explicit Markdown links and angle autolinks still carry punctuation, and raw Session/copy text is never rewritten.",
    "PR 1 closure: X014, X061 and X062 are REMOVED_UNUSED; X024 is SUPERSEDED by X081 logical transcript copy plus upstream verbatim physical copy; X042 is MOVED_TO_HOST with RowBudgetAware owned by src/tui/components/frame.ts. settings-list.ts matches the pinned v1.5.0 blob, X007 no longer lists it, and X028 drops the stale src/alt-screen-search.ts path.",
    "PR 2 v1.12.0 closure: X030 (decodePrintableKey root re-export) and X039 (WIDTH_CACHE_SIZE 4096) are ABSORBED_UPSTREAM with semantic equivalence YES; X040 (Input.setValue preserve cursor option) is SUPERSEDED by U1 setValue end-placement + undo-step semantics. X035 remains ACTIVE under Entry Gate Path B (thin viewport-row reuse in prepareFrame Step 6) with the full v1.12.0 A/B table in its retirement evidence. X080 now covers only the AltScreen iTerm2 capability contract; main-screen iTerm2 overlay hiding is handled by U1 #12109. All 82 EXPECTED_IDS remain preserved.",
-   "Final candidate Host compatibility: JobInspectorPanel viewport-move callbacks call intents.requestRender() so U1 #11968 reused scroll frames cannot leave Follow on/Follow paused or pressed chrome stale; audited source snapshot updated to 4825a64a38db7c3adde628ab8f75d8f1c31bb15f."
+   "Final candidate Host compatibility: JobInspectorPanel viewport-move callbacks call intents.requestRender() so U1 #11968 reused scroll frames cannot leave Follow on/Follow paused or pressed chrome stale; audited source snapshot updated to 4825a64a38db7c3adde628ab8f75d8f1c31bb15f.",
+   "Internal review fixes at 0eae7ac8933c951a6aac2a9549d5c9c336a516f5: TuiMainScreen restoreRenderState/resetRenderState clear the X035 prepared-input cache, and the overlay pullback scan shares the X077 NATIVE_KITTY_UPWARD_SCAN_ROWS bound with hideImagesUnderOverlay; both are guarded by new fork regression tests in packages/pi-tui/test/tui-render.test.ts."
   ]
  },
  "categoryDefinitions": {
@@ -7974,7 +7975,7 @@
      "behavioral",
      "tests"
     ],
-    "notes": "Re-audited at v1.12.0: U1 #12109 moved main-screen hiding into hideImagesUnderOverlay (back-to-front overlay loop, row+column extent, stripImageSequences, iTerm2 coverage). X077 now integrates nativeKittyBlock admission + preemptedKittyImageIds + placement-only/hard-delete bookkeeping inside that function; upload-only a=t, virtual U=1 and placement-less p anchors are never stripped. All X077/overlay-terminal-image tests passed on the candidate."
+    "notes": "Re-audited at v1.12.0: U1 #12109 moved main-screen hiding into hideImagesUnderOverlay (back-to-front overlay loop, row+column extent, stripImageSequences, iTerm2 coverage). X077 now integrates nativeKittyBlock admission + preemptedKittyImageIds + placement-only/hard-delete bookkeeping inside that function; upload-only a=t, virtual U=1 and placement-less p anchors are never stripped. All X077/overlay-terminal-image tests passed on the candidate. The overlay pullback scan bound now matches hideImagesUnderOverlay so a far above-viewport placement hidden by an overlay is re-prepared and restored on close."
    }
   },
   "X078": {

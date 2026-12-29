@@ -13,7 +13,7 @@
 
 ## Audit snapshot
 
-- Audited local source commit: `4825a64a38db7c3adde628ab8f75d8f1c31bb15f`
+- Audited local source commit: `0eae7ac8933c951a6aac2a9549d5c9c336a516f5`
 - Branch audited: `chore/pi-tui-v1.12.0-revendor`
 - Audit date: `2026-12-29`
 - Upstream reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
@@ -6654,7 +6654,7 @@ compositeTuiLine() protects a Kitty/iTerm2 APC from being sliced as text, but wh
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Re-audited at v1.12.0: U1 #12109 moved main-screen hiding into hideImagesUnderOverlay (back-to-front overlay loop, row+column extent, stripImageSequences, iTerm2 coverage). X077 now integrates nativeKittyBlock admission + preemptedKittyImageIds + placement-only/hard-delete bookkeeping inside that function; upload-only a=t, virtual U=1 and placement-less p anchors are never stripped. All X077/overlay-terminal-image tests passed on the candidate.
+- Notes: Re-audited at v1.12.0: U1 #12109 moved main-screen hiding into hideImagesUnderOverlay (back-to-front overlay loop, row+column extent, stripImageSequences, iTerm2 coverage). X077 now integrates nativeKittyBlock admission + preemptedKittyImageIds + placement-only/hard-delete bookkeeping inside that function; upload-only a=t, virtual U=1 and placement-less p anchors are never stripped. All X077/overlay-terminal-image tests passed on the candidate. The overlay pullback scan bound now matches hideImagesUnderOverlay so a far above-viewport placement hidden by an overlay is re-prepared and restored on close.
 
 ### X078 — Changes above the viewport never clear the screen or scrollback
 
