@@ -6,6 +6,7 @@ import { TuiMainScreen, type Terminal, type TerminalProgressState } from "@xmoon
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;
 const OBSERVER_INSTALLED = Symbol.for("dsh-pi-tui.virtual-terminal.screen-observer");
+const activeScreens = new Set<TuiBaseRenderState>();
 
 interface TuiBaseRenderState {
 	stopped: boolean;
@@ -91,7 +92,8 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	private hasPendingScreenRender(): boolean {
-		for (const screen of this.screens) {
+		const observed = this.screens.size > 0 ? this.screens : activeScreens;
+		for (const screen of observed) {
 			if (
 				!screen.stopped &&
 				(Boolean(screen.renderRequested) ||
@@ -435,12 +437,14 @@ if (tuiBaseProto[OBSERVER_INSTALLED] !== true) {
 	const originalStop = tuiBaseProto.stop;
 	tuiBaseProto.start = function (this: TuiBaseRenderState): void {
 		originalStart.call(this);
+		activeScreens.add(this);
 		if (this.terminal instanceof VirtualTerminal) this.terminal.attachScreen(this);
 	};
 	tuiBaseProto.stop = function (this: TuiBaseRenderState, options?: unknown): void {
 		try {
 			originalStop.call(this, options);
 		} finally {
+			activeScreens.delete(this);
 			if (this.terminal instanceof VirtualTerminal) this.terminal.detachScreen(this);
 		}
 	};
