@@ -80,6 +80,10 @@ const SCENARIOS = new Set([
   'host-default-environment',
   // Root-owned Host Runtime active-profile live-upgrade qualification.
   'active-profile-upgrade',
+  // P4-B real Worktree qualification: the real worktreeUi/worktree rows are
+  // composed by the Host overlay; this row only keeps the offline model route
+  // available for the prompt that waits for the worktree.
+  'worktree',
 ])
 
 /**
@@ -904,6 +908,11 @@ class C1Model extends LlmAdapter {
       yield { type: 'text-delta', index: 0, text: `host-default-environment answer ${token}` }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: `host-default-environment answer ${token}` } }
       yield { type: 'finish', reason: { kind: 'stop' } }
+      return
+    }
+
+    if (this.scenario === 'worktree') {
+      yield* this.textAnswer(`worktree scenario answer ${token}`)
       return
     }
 

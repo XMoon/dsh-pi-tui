@@ -85,6 +85,9 @@ export const SESSIONLESS_COMMANDS = new Set([
   // with its own live-session guards: it must answer sessionlessly instead of
   // creating an empty Session just to report there is none.
   'side',
+  // `/worktree` is a PiTui local entry over the live Main Session binding: it
+  // must answer sessionlessly instead of creating a Session just to refuse.
+  'worktree',
 ])
 
 /**
@@ -188,6 +191,10 @@ export const LOCAL_COMMANDS = new Set([
   // `/terminals` is a Client-local PiTui overlay entry over the shared Host
   // terminal controller port; never a Host/model line.
   'terminals', 'term',
+  // `/worktree` is a Client-local PiTui overlay entry over the optional Host
+  // worktreeUi capability; it creates no Session and writes only through the
+  // Worktree controller's explicit actions.
+  'worktree',
 ])
 
 /**
@@ -518,6 +525,9 @@ export const READ_ONLY_LOCAL_COMMANDS: ReadonlySet<string> = new Set([
   'copy', 'attach', 'image', 'export', 'transcript', 'deliverables', 'view-image',
   // Read-only pickers and the task center.
   'sessions', 'resume', 'search', 'tasks',
+  // Opening the Worktree overlay itself performs no Host write; explicit
+  // panel actions own their writes.
+  'worktree',
 ])
 
 /**

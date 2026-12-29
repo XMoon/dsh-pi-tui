@@ -102,7 +102,7 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
   },
   '@deepseek-ai/dsh-experimental-tool-worktree': {
     surface: 'enter_worktree and exit_worktree are Host tools; the effective Session directory appears through the existing status/path views.',
-    limit: 'No dedicated worktree panel; use Host cwd, not original Session header.',
+    limit: 'Tool-only package; native Worktree controls require the separate worktreeUi Host service. Use Host cwd, not original Session header.',
   },
   '@deepseek-ai/dsh-experimental-cot-translation-bundle': {
     surface: 'Host translation service; PiTui shows original reasoning, not translated reasoning.',
@@ -145,7 +145,7 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     risk: true,
   },
   '@deepseek-ai/dsh-experimental-forge-bundle': {
-    surface: 'Web-only Host Git/worktree/change-request capability with a Forge panel; PiTui has no native Forge panel.',
+    surface: 'Host Git/worktree/change-request bundle: native PiTui Worktree controls appear when worktreeUi is active, while Forge issue/PR/GitHub views remain Web-only with no native Forge panel.',
     limit: 'Requires a Git repository; GitHub authorization/writes and worktree/Session ownership are external. Only provable state is shown; no TUI approval flow is promised.',
     risk: true,
   },

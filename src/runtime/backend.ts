@@ -43,6 +43,7 @@ import type { McpServerPort } from './mcp-server-port.ts'
 import type { CuaAccessPort } from './cua-access-port.ts'
 import type { TerminalPort } from './terminal-port.ts'
 import type { SidechatPort } from './sidechat-port.ts'
+import type { WorktreePort } from './worktree-port.ts'
 
 /** The sole supported production transport backend. */
 export type BackendKind = 'remote'
@@ -155,4 +156,7 @@ export interface Backend {
    *  parent Session's used-Side projection over the generated `sidechat`
    *  namespace. */
   readonly sidechat: SidechatPort
+  /** The optional Host Worktree UI port: Session worktree state, request,
+   *  recovery and archive cleanup over the generated `worktreeUi` namespace. */
+  readonly worktree?: WorktreePort
 }

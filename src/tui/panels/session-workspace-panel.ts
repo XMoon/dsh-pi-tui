@@ -5682,6 +5682,10 @@ export class SessionWorkspacePanel implements Component {
       row,
       fact: this.frameView().rowsById.get(sessionId),
       inspector: this.snapshot.inspector?.sessionId === sessionId ? this.snapshot.inspector : undefined,
+      showWorktree: true,
+      ...(this.snapshot.worktreeCleanup?.sessionId === sessionId
+        ? { worktreeCleanup: this.snapshot.worktreeCleanup }
+        : {}),
       workspaces: this.workspaceFacts(),
       workspaceBaselineProven: this.workspaces.proven,
       currentSessionId: this.options.currentSessionId,

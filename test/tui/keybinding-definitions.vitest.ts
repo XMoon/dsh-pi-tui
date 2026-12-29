@@ -76,6 +76,7 @@ test('documented default Host gestures and fixed component keys remain stable', 
   assert.deepEqual(defaults('app.tasks.open'), [])
   assert.deepEqual(defaults('app.history.search'), ['ctrl+r'])
   assert.deepEqual(defaults('app.shell.dismissSettled'), ['alt+k'])
+  assert.deepEqual(defaults('app.worktree.open'), ['alt+g'])
 })
 
 test('no accidental duplicate overlapping defaults within the host keymap', () => {
@@ -126,6 +127,7 @@ test('viewer-blocked parent actions keep only the true parent-owned actions', ()
     'app.input.submitAccelerated',
     'app.permission.cycle',
     'app.tasks.open',
+    'app.worktree.open',
   ])
 })
 

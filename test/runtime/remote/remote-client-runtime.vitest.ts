@@ -1481,17 +1481,22 @@ test('optional /remote contributions skip only an absent package and fail fast o
   const invalid = join(dir, 'invalid.mjs')
   writeFileSync(valid, 'export default { descriptors: [{ id: "fixture#watch" }] }\n')
   writeFileSync(invalid, 'export default { descriptors: "not-an-array" }\n')
-  const specifier = '@deepseek-ai/dsh-session-auto-resume/remote'
-  assert.deepEqual([...OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS], [specifier])
-  assert.equal(
-    (REMOTE_CONTRIBUTION_SPECIFIERS as readonly string[]).includes(specifier),
-    false,
-    'the optional contribution stays separate from the frozen required table',
-  )
+  const specifiers = [
+    '@deepseek-ai/dsh-session-auto-resume/remote',
+    '@deepseek-ai/dsh-client-ui-worktree/remote',
+  ] as const
+  assert.deepEqual([...OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS], specifiers)
+  for (const specifier of specifiers) {
+    assert.equal(
+      (REMOTE_CONTRIBUTION_SPECIFIERS as readonly string[]).includes(specifier),
+      false,
+      'the optional contribution stays separate from the frozen required table',
+    )
+  }
   const fakeRequire = (resolve: (specifier: string) => string): NodeJS.Require =>
     ({ resolve }) as unknown as NodeJS.Require
 
-  const missing = Object.assign(new Error(`Cannot find module '${specifier}'`), { code: 'MODULE_NOT_FOUND' })
+  const missing = Object.assign(new Error('Cannot find module'), { code: 'MODULE_NOT_FOUND' })
   assert.deepEqual(
     await resolveOptionalRemoteContributions(fakeRequire(() => { throw missing })),
     [],
@@ -1512,14 +1517,20 @@ test('optional /remote contributions skip only an absent package and fail fast o
     'any other resolution failure must propagate',
   )
 
-  const validContribution = await resolveOptionalRemoteContributions(fakeRequire(() => valid))
-  assert.equal(validContribution.length, 1, 'a resolvable generated contribution is appended once')
-  assert.deepEqual(validContribution[0]?.descriptors, [{ id: 'fixture#watch' }])
-  await assert.rejects(
-    resolveOptionalRemoteContributions(fakeRequire(() => invalid)),
-    /installed @deepseek-ai\/dsh-session-auto-resume\/remote is not a generated Remote contribution/u,
-    'a package whose export lacks a valid descriptors array is never swallowed',
-  )
+  for (const specifier of specifiers) {
+    const fakeRequireFor = (resolveTarget: () => string): NodeJS.Require => fakeRequire((requested) => {
+      if (requested === specifier) return resolveTarget()
+      throw missing
+    })
+    const validContribution = await resolveOptionalRemoteContributions(fakeRequireFor(() => valid))
+    assert.equal(validContribution.length, 1, 'a resolvable generated contribution is appended once')
+    assert.deepEqual(validContribution[0]?.descriptors, [{ id: 'fixture#watch' }])
+    await assert.rejects(
+      resolveOptionalRemoteContributions(fakeRequireFor(() => invalid)),
+      new RegExp(`installed ${specifier.replaceAll('/', String.raw`\/`)} is not a generated Remote contribution`, 'u'),
+      'a package whose export lacks a valid descriptors array is never swallowed',
+    )
+  }
 })
 
 function createProfileOptionalRemoteFixture(profileDir: string, remoteSource?: string): void {

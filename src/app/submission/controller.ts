@@ -408,6 +408,12 @@ export interface SubmissionController {
   /** Exact SessionScope-bound writer admission used by Host `!` result submission. */
   withShellWriterSection<T>(scope: LiveSessionScope, task: () => Promise<T>): Promise<T>
   withWriterSection<T>(task: () => Promise<T>): Promise<T>
+  /**
+   * Reserve the submit FIFO turn synchronously for one external owner, wait
+   * for earlier submissions, then run the task inside the scope-bound writer
+   * admission. Used only for Worktree request/cancel/rename-retry ordering.
+   */
+  withOrderedSessionWrite<T>(scope: LiveSessionScope, task: () => Promise<T>): Promise<T>
   /** Settle the local submit-ack row (token-scoped when given). */
   settleLocalSubmitAck(reason: string, options?: { token?: number; terminal?: boolean }): void
   /** Reset the submission latency timeline (a dead submission's baseline). */
@@ -469,6 +475,24 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     const scope = deps.scope.captureLive()
     if (scope === undefined) return Promise.reject(new SessionScopeSupersededError())
     return deps.submissionRuntime.withWriter(scope, task)
+  }
+  const withOrderedSessionWrite = async <T>(
+    scope: LiveSessionScope,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    if (deps.isCleanedUp() || !deps.scope.isCurrent(scope)) {
+      throw new SessionScopeSupersededError()
+    }
+    const turn = takeSubmitTurn(true)
+    try {
+      await turn.wait
+      if (deps.isCleanedUp() || !deps.scope.isCurrent(scope)) {
+        throw new SessionScopeSupersededError()
+      }
+      return await deps.submissionRuntime.withWriter(scope, task)
+    } finally {
+      turn.release()
+    }
   }
 
   /**
@@ -2705,6 +2729,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     if (parsed !== undefined && isSessionless) {
       // The sessionless TUI command family runs its own local surface.
       settleHoldForLegacyRoute()
+      if (parsed.name === 'worktree') {
+        runLocalCommand(parsed, text, delivery)
+        return
+      }
       const firstActivationPending = deps.session.isFirstActivationPending?.() === true
       // RBS-2: immediate controls (/exit, /quit, /reload-client) and explicit
       // session navigation (/new, /sessions, /resume, /search) bypass
@@ -3068,6 +3096,7 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
     cancelLocalShellIfRunning,
     withShellWriterSection,
     withWriterSection,
+    withOrderedSessionWrite,
     settleLocalSubmitAck: (reason, options) => settleLocalSubmitAck(reason, options),
     resetSubmitLatency: () => submitLatencyTracker.reset(),
     clearPending: () => {

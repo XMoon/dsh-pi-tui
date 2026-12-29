@@ -148,6 +148,7 @@ export type ProcessHostScenario =
   | 'acp-content-output'
   | 'acp-scoped-mcp-b1'
   | 'macos-cua'
+  | 'worktree'
 
 export type QualificationAcpControl =
   | {
@@ -172,6 +173,23 @@ export type ProcessReadAuthorityRequest =
     }
   | { readonly op: 'answer-continued'; readonly sessionId: string; readonly callId: string }
   | { readonly op: 'settings-negative-writes' }
+
+/** One Supervisor-owned pass-through Git hold barrier. */
+export interface SplitProcessWorktreeBarrier {
+  readonly hold: string
+  readonly entered: string
+  readonly release: string
+}
+
+/** Supervisor-owned Worktree fixture paths (never supplied by the Worker). */
+export interface SplitProcessWorktreeBarriers {
+  readonly controlDir: string
+  readonly invocations: string
+  readonly remoteRepo: string
+  readonly checkRefFormatOrder: SplitProcessWorktreeBarrier
+  readonly worktreeAdd: SplitProcessWorktreeBarrier
+  readonly worktreeRemove: SplitProcessWorktreeBarrier
+}
 
 export interface StartProcessHostOptions {
   scenario?: ProcessHostScenario
@@ -211,6 +229,8 @@ export interface StartProcessHostOptions {
   acpCrash?: true
   /** Opt-in only: launch this isolated Host with a loopback read-only inspector. */
   inspectWait?: true
+  /** Opt-in only: the real worktree/worktreeUi rows over one Supervisor-owned Git checkout. */
+  enableWorktree?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -241,6 +261,9 @@ export interface SplitProcessHostHandle {
   readonly imageProbePath?: string | null
   /** Present only for a Host started with the ACP mutation barrier. */
   readonly acpMutationBarrierPath?: string | null
+  /** Present only for a Host started with the real Worktree fixture. */
+  readonly worktreeRepo?: string | null
+  readonly worktreeBarriers?: SplitProcessWorktreeBarriers | null
   readonly webUi?: 'acknowledged' | 'fresh' | null
   readonly webFault?: 'duplicate-modules' | null
   readonly webChangesNonce?: string | null
@@ -2330,6 +2353,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.acpMutationBarrier === undefined ? {} : { acpMutationBarrier: options.acpMutationBarrier }),
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
       ...(options.inspectWait === undefined ? {} : { inspectWait: options.inspectWait }),
+      ...(options.enableWorktree === undefined ? {} : { enableWorktree: options.enableWorktree }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -2356,6 +2380,8 @@ class ProcessScene implements SplitProcessScene {
       cancelAgentBarrierPath: payload.cancelAgentBarrierPath ?? null,
       imageProbePath: payload.imageProbePath ?? null,
       acpMutationBarrierPath: payload.acpMutationBarrierPath ?? null,
+      worktreeRepo: payload.worktreeRepo ?? null,
+      worktreeBarriers: payload.worktreeBarriers ?? null,
       webUi: payload.webUi ?? null,
       webFault: payload.webFault ?? null,
       webChangesNonce: payload.webChangesNonce ?? null,

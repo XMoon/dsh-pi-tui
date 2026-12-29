@@ -149,6 +149,8 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
   readonly acpPresentation?: () => AcpAccessPresentation | undefined
   /** Native Session Browser presenter, read live; absent on unsupported renderers. */
   readonly sessionBrowserPresentation?: () => SessionBrowserPresentation | undefined
+  /** PiTUI only: archived worktree cleanup observation port. */
+  readonly worktreeCleanup?: import('./session-browser-read.ts').SessionBrowserWorktreeCleanupPort
   /** The Client-root status view, read live; absent in fixtures/compositions
    *  that never installed one. Never disposed or written by this surface. */
   readonly sessionBrowserStatus?: () => import('../../runtime/session-browser-status.ts').SessionBrowserStatusView | undefined
@@ -272,6 +274,11 @@ export interface CommandSurfaceDeps<Selection extends ModelSelectionValue, Exact
     /** PR-Q: open the ONE per-occurrence queued-message manager. Optional for
      *  legacy/headless assemblies with no mounted surface. */
     openQueueManager?(): import('@deepseek-ai/dsh-commands').CommandResult
+    /** Open the Main Session Worktree controls. Optional for legacy/headless
+     *  assemblies with no mounted surface. */
+    openWorktree?(): import('@deepseek-ai/dsh-commands').CommandResult
+    /** Whether the Main Session Worktree entry is currently advertised. */
+    worktreeAvailable?(): boolean
     /**
      * Image UX PR3-B: the LIVE mounted composer of the current renderer (the
      * draft seat the `/attach` `/image` intake commits into). Read at call
@@ -1475,6 +1482,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
       ...(deps.lastSideAssistantText === undefined ? {} : { lastSideAssistantText: deps.lastSideAssistantText }),
       ...(deps.sidechatControl === undefined ? {} : { sidechatControl: deps.sidechatControl }),
       ...(deps.sidechatAvailable === undefined ? {} : { sidechatAvailable: deps.sidechatAvailable }),
+      ...(deps.worktreeCleanup === undefined ? {} : { worktreeCleanup: deps.worktreeCleanup }),
       ...(deps.openTerminalsHub === undefined ? {} : { openTerminalsHub: deps.openTerminalsHub }),
       ...(deps.selectSubagentModel === undefined ? {} : { selectSubagentModel: deps.selectSubagentModel }),
       get sessionBrowserView() { return deps.sessionBrowserView?.() },
@@ -1776,6 +1784,16 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
         kind: 'error',
         text: 'Queue management is unavailable',
       },
+      ...(deps.surface.openWorktree === undefined
+        ? {}
+        : {
+            openWorktree: () => deps.surface.openWorktree!(),
+          }),
+      ...(deps.surface.worktreeAvailable === undefined
+        ? {}
+        : {
+            worktreeAvailable: () => deps.surface.worktreeAvailable?.() === true,
+          }),
       // Delivered files (PR1 / M2): the functional read capability the
       // `/deliverables` handler forwards to the mounted surface; no Folder or
       // runtime object crosses this seam.

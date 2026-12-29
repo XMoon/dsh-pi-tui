@@ -175,6 +175,23 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
       '    maxMessageImageBytes: 8388608',
       '',
     ] : []),
+    ...(options.enableWorktree === true ? [
+      '- insert:',
+      '    - id: worktree',
+      "      name: '@deepseek-ai/dsh-experimental-worktree'",
+      ...(typeof options.worktreeGitCommand === 'string' && options.worktreeGitCommand !== '' ? [
+        '      config:',
+        `        gitCommand: ${JSON.stringify(options.worktreeGitCommand)}`,
+        `        queryTimeoutMs: ${Number.isFinite(options.worktreeQueryTimeoutMs) ? options.worktreeQueryTimeoutMs : 60000}`,
+      ] : []),
+      '    - id: worktree-ui',
+      "      name: '@deepseek-ai/dsh-client-ui-worktree'",
+      '',
+      '- id: pi-tui-preferences',
+      '  config:',
+      '    fullscreen: on',
+      '',
+    ] : []),
   ]
   const patchPath = join(workDir, 'm4-c1-work.patch.yml')
   writeFileSync(patchPath, rows.join('\n'), { mode: 0o600 })

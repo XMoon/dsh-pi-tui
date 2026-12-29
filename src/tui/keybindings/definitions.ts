@@ -273,6 +273,14 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     scope: 'global',
     configurable: true,
   },
+  'app.worktree.open': {
+    id: 'app.worktree.open',
+    defaultKeys: ['alt+g'],
+    description: 'Open Worktree controls',
+    category: 'Panels',
+    scope: 'global',
+    configurable: true,
+  },
   'app.history.search': {
     id: 'app.history.search',
     defaultKeys: ['ctrl+r'],
@@ -648,6 +656,7 @@ export const VIEWER_BLOCKED_PARENT_ACTIONS: ReadonlySet<AppKeybindingId> = new S
   'app.permission.cycle',
   'app.exit.request',
   'app.tasks.open',
+  'app.worktree.open',
   // Interrupting the PARENT agent from inside a subagent viewer would
   // cancel the very session the child is part of — meaningless and
   // destructive. The viewer's OWN exit is the fixed Esc lifecycle key,

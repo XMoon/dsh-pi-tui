@@ -68,6 +68,8 @@ export interface AppActionHost {
   openTasks(): boolean
   /** Open the per-occurrence queued-message manager. */
   openQueueManager(): boolean
+  /** Open the Main Session Worktree controls. */
+  openWorktree(): boolean
   /** Open the input-history search panel. */
   openHistorySearch(): boolean
   /** Dismiss settled user-shell cards. */
@@ -149,6 +151,8 @@ export class AppActionDispatcher {
         return this.host.openTasks()
       case 'app.queue.open':
         return this.host.openQueueManager()
+      case 'app.worktree.open':
+        return this.host.openWorktree()
       case 'app.history.search':
         return this.host.openHistorySearch()
       case 'app.shell.dismissSettled':

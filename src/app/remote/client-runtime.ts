@@ -265,6 +265,7 @@ export const REMOTE_CONTRIBUTION_SPECIFIERS = [
  */
 export const OPTIONAL_REMOTE_CONTRIBUTION_SPECIFIERS = [
   '@deepseek-ai/dsh-session-auto-resume/remote',
+  '@deepseek-ai/dsh-client-ui-worktree/remote',
 ] as const
 
 /**

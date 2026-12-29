@@ -73,6 +73,7 @@ type SessionCommandRunner = Pick<
   | 'sessionMarkdown'
   | 'sessionWorkspaceFacts'
   | 'sessionBrowserStatus'
+  | 'worktreeCleanup'
   | 'workspaceArchive'
   | 'sessionBrowserView'
   | 'hostDirectoryBrowse'
@@ -551,6 +552,9 @@ export function createSessionCommands(deps: SessionCommandDeps): SessionCommandR
       sessionWorkspaceFacts: runner.sessionWorkspaceFacts,
       ...(runner.workspaceArchive === undefined ? {} : { workspaceArchive: runner.workspaceArchive }),
       ...(runner.sessionBrowserView === undefined ? {} : { sessionBrowserView: runner.sessionBrowserView }),
+      ...(presentation === piTuiPresentation && runner.worktreeCleanup !== undefined
+        ? { worktreeCleanup: runner.worktreeCleanup }
+        : {}),
       // SB-3: the ONE archive action owner and the ONE shared clipboard policy
       // cross ONLY when this composition really installed them. The TSP native
       // presenter paints no action whose owner could not settle it.

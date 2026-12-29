@@ -34,6 +34,7 @@ export const INSPECTOR_PROJECTION_KEYS = [
   'workingDirectory',
   'goal',
   'todos',
+  'sessionWorktree',
 ] as const
 
 /** The whole-log activity counters of the official `sessionStats` fold. */
@@ -76,6 +77,13 @@ export interface SessionInspectorTodoSummary {
   readonly completed: number
 }
 
+/** The detached official `sessionWorktree` projection: the created worktree
+ *  the Session works in, or `null` when it has none. */
+export interface SessionInspectorWorktree {
+  readonly branch: string
+  readonly from: string | null
+}
+
 /**
  * One detached, identity-bound Session Inspector payload.
  *
@@ -102,6 +110,9 @@ export interface SessionInspectorData {
   readonly effectiveCwd?: string
   readonly goal?: SessionStatusProjection['goal']
   readonly todos?: SessionInspectorTodoSummary | null
+  /** The official `sessionWorktree` projection: `null` is a known "no
+   *  worktree"; absent means the projection was missing or malformed. */
+  readonly worktree?: SessionInspectorWorktree | null
 }
 
 /** One finite non-negative projection number, or `undefined` (never coerced). */
@@ -221,6 +232,14 @@ function todosOf(todos: readonly SessionStatusTodoItem[] | null | undefined): Se
   return { pending, inProgress, completed }
 }
 
+function worktreeOf(value: unknown): SessionInspectorWorktree | null | undefined {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  if (typeof value.branch !== 'string' || value.branch === '') return undefined
+  if (value.from !== null && typeof value.from !== 'string') return undefined
+  return { branch: value.branch, from: value.from }
+}
+
 /**
  * Map one exact Session's official projection values to the detached Inspector
  * DTO. The caller guarantees `sessionId` is the authorized target and
@@ -247,6 +266,7 @@ export function detachSessionInspector(
   const usage = usageOf(values.tokenUsage)
   const context = contextOf(values.contextPressure)
   const todos = todosOf(status.todos)
+  const worktree = worktreeOf(values.sessionWorktree)
   const effectiveCwd = typeof values.workingDirectory === 'string' && values.workingDirectory !== ''
     ? values.workingDirectory
     : undefined
@@ -263,5 +283,6 @@ export function detachSessionInspector(
     ...(effectiveCwd === undefined ? {} : { effectiveCwd }),
     ...(status.goal === undefined ? {} : { goal: status.goal }),
     ...(todos === undefined ? {} : { todos }),
+    ...(worktree === undefined ? {} : { worktree }),
   }
 }

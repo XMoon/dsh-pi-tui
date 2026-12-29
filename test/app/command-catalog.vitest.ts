@@ -94,6 +94,8 @@ function stubRunner(
     requestClientReload?: () => ClientReloadCommandResult
     sidechatAvailable?: () => boolean
     sessionAutoResume?: import('../../src/runtime/session-auto-resume-port.ts').SessionAutoResumePort
+    worktreeAvailable?: () => boolean
+    openWorktree?: TuiCommandRunner['openWorktree']
   } = {},
 ): TuiCommandRunner {
   let displayPreset: 'focus' | 'compact' | 'full' = 'full'
@@ -126,6 +128,8 @@ function stubRunner(
     ...sessionScopeFacts(() => state.agent, () => options.generation?.() ?? 1, catalog.skills),
     ...(options.sessionAutoResume === undefined ? {} : { sessionAutoResume: options.sessionAutoResume }),
     ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
+    ...(options.worktreeAvailable === undefined ? {} : { worktreeAvailable: options.worktreeAvailable }),
+    ...(options.openWorktree === undefined ? {} : { openWorktree: options.openWorktree }),
     backendKind: 'remote',
     sessionPolicy: unconfiguredSessionPolicyPort(),
     sessionMarkdown: { read: async () => ({ kind: 'unavailable' }) },
@@ -525,14 +529,28 @@ test('a Host command or Client built-in blocks a same-name skill wrapper', () =>
       { name: 'glab', description: 'GitLab CLI' },
       { name: 'host-cmd', description: 'a skill that collides with the Host' },
       { name: 'settings', description: 'a skill that collides with a Client built-in' },
+      { name: 'worktree', description: 'a skill that collides with the Worktree built-in' },
     ],
   })
-  const runner = stubRunner(ctx, app, { agent: undefined })
+  let worktreeOpened = 0
+  const runner = stubRunner(ctx, app, { agent: undefined }, undefined, {
+    worktreeAvailable: () => true,
+    openWorktree: () => {
+      worktreeOpened += 1
+      return { kind: 'success' }
+    },
+  })
   const { wasAdvertised } = registerTuiCommands(runner, { snapshot })
   assert.equal(runner.clientCommands.get('glab')?.description, '[skill] GitLab CLI')
   assert.equal(runner.clientCommands.get('host-cmd'), undefined)
   assert.notEqual(runner.clientCommands.get('settings')?.description, '[skill] a skill that collides with a Client built-in')
+  assert.equal(runner.clientCommands.get('worktree')?.description, 'Manage Main Session worktree')
+  assert.equal(runner.clientCommands.get('worktree')?.description?.startsWith('[skill]'), false)
   assert.equal(wasAdvertised('host-cmd'), true, 'the Host command stays advertised')
+  assert.equal(wasAdvertised('worktree'), true, 'the available Worktree built-in stays advertised')
+  assert.deepEqual(runner.clientCommands.get('worktree')!.handler({ name: 'worktree', rawInput: '' } as never),
+    { kind: 'success' })
+  assert.equal(worktreeOpened, 1, 'the real Worktree handler reaches the runner opener')
   app.stop()
 })
 
@@ -954,6 +972,7 @@ test('the built-in command decomposition preserves the exact primary command set
     'side', 'back', 'main',
     'tasks', 'subagents',
     'queue',
+    'worktree',
     'schedule',
     'plugins',
     'yolo', 'preset',
@@ -1074,6 +1093,8 @@ test('PiTui completions hide unavailable side and auto-resume without changing c
   const runner = stubRunner(ctx, app, { agent: undefined }, undefined, {
     sidechatAvailable: () => false,
     sessionAutoResume: autoResume.port,
+    worktreeAvailable: () => false,
+    openWorktree: () => ({ kind: 'success' }),
   })
   registerTuiCommands(runner)
   const names = app.commandCompletionsForTest().map(command => command.name)
@@ -1081,8 +1102,11 @@ test('PiTui completions hide unavailable side and auto-resume without changing c
   assert.equal(runner.clientCommands.claimsLine({ name: 'side', rawInput: '' }), true)
   assert.equal(runner.clientCommands.get('auto-resume') !== undefined, true)
   assert.equal(runner.clientCommands.claimsLine({ name: 'auto-resume', rawInput: '' }), true)
+  assert.equal(runner.clientCommands.get('worktree') !== undefined, true)
+  assert.equal(runner.clientCommands.claimsLine({ name: 'worktree', rawInput: '' }), true)
   assert.equal(names.includes('side'), false)
   assert.equal(names.includes('auto-resume'), false)
+  assert.equal(names.includes('worktree'), false)
   for (const name of ['back', 'main', 'terminals', 'term']) {
     assert.equal(names.includes(name), true, `/${name} stays visible`)
   }
@@ -1098,11 +1122,14 @@ test('PiTui completions keep available optional commands', () => {
   const available = stubRunner(ctx, app, { agent: undefined }, undefined, {
     sidechatAvailable: () => true,
     sessionAutoResume: autoResumePort('available').port,
+    worktreeAvailable: () => true,
+    openWorktree: () => ({ kind: 'success' }),
   })
   registerTuiCommands(available)
   const availableNames = app.commandCompletionsForTest().map(command => command.name)
   assert.equal(availableNames.includes('side'), true)
   assert.equal(availableNames.includes('auto-resume'), true)
+  assert.equal(availableNames.includes('worktree'), true)
   app.stop()
 })
 
@@ -1113,13 +1140,24 @@ test('PiTui completions keep a same-name genuine Host command', () => {
   const hostRunner = stubRunner(new Context(), hostApp, { agent: undefined }, undefined, {
     sidechatAvailable: () => false,
     sessionAutoResume: autoResumePort('unavailable').port,
+    worktreeAvailable: () => false,
   })
   registerTuiCommands(hostRunner, {
-    snapshot: snapshotOf({ commands: [{ name: 'side', description: 'Host side command' }] }),
+    snapshot: snapshotOf({
+      commands: [
+        { name: 'side', description: 'Host side command' },
+        { name: 'worktree', description: 'Host worktree command' },
+      ],
+      skills: [{ name: 'worktree', description: 'a skill that collides with the Host Worktree command' }],
+    }),
   })
   const side = hostApp.commandCompletionsForTest().find(command => command.name === 'side')
   assert.ok(side, 'the genuine Host /side row must survive the optional-command filter')
   assert.equal(side.description, 'Host side command')
+  const worktree = hostApp.commandCompletionsForTest().find(command => command.name === 'worktree')
+  assert.ok(worktree, 'the genuine Host /worktree row must survive the optional-command filter')
+  assert.equal(worktree.description, 'Host worktree command')
+  assert.equal(hostRunner.clientCommands.get('worktree')?.description?.startsWith('[skill]'), false)
   hostApp.stop()
 })
 

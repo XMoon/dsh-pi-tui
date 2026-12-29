@@ -323,6 +323,14 @@ export type SessionInspectorSnapshot =
   | { readonly sessionId: string; readonly state: 'ready'; readonly data: SessionInspectorData; readonly refreshing: boolean }
   | { readonly sessionId: string; readonly state: 'unavailable' | 'denied' | 'migration-required' | 'error'; readonly message: string }
 
+/** The PiTUI-only archived worktree cleanup observation of one selected Session. */
+export interface SessionInspectorWorktreeCleanup {
+  readonly sessionId: string
+  readonly state: 'loading' | 'ready' | 'unavailable' | 'error'
+  readonly status?: 'scheduled' | 'retained' | 'removed' | 'failed'
+  readonly message?: string
+}
+
 /** Detached state produced only by SessionReader.list/projectionBatch/searchStream. */
 export interface SessionBrowserReadSnapshot {
   readonly listState: SessionBrowserListState
@@ -351,6 +359,9 @@ export interface SessionBrowserReadSnapshot {
   /** The ONE selected-Session Inspector cut, absent when no Session target is
    *  selected (never a stats map for the whole roster). */
   readonly inspector?: SessionInspectorSnapshot
+  /** PiTUI-only archived worktree cleanup observation for the selected
+   *  archived Session. Absent when not observed (never fabricated). */
+  readonly worktreeCleanup?: SessionInspectorWorktreeCleanup
   readonly workspace?: SessionBrowserWorkspaceSnapshot
   /** SB-3: the active Client-local archive filter of this view (presentation
    *  state only; never a Host fact). Absent means the presentation has no

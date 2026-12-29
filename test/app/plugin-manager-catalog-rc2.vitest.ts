@@ -304,6 +304,10 @@ test('the current experimental support copy names the real tools and Web-only bo
   const worktree = surfaceOf('@deepseek-ai/dsh-experimental-tool-worktree')
   assert.match(worktree, /enter_worktree and exit_worktree/u)
   assert.doesNotMatch(worktree, /create_worktree/u)
+  const worktreeFacts = buildPluginDetailView(model.cards.find(candidate => candidate.name === '@deepseek-ai/dsh-experimental-tool-worktree')!)
+    .groups.flatMap(group => group.facts)
+  assert.match(worktreeFacts.find(entry => entry.label === 'Limit')?.value ?? '',
+    /Tool-only package; native Worktree controls require the separate worktreeUi Host service/u)
 
   const terminal = surfaceOf('@deepseek-ai/dsh-experimental-terminal-bundle')
   assert.match(terminal, /terminal_\*/u)
@@ -317,6 +321,12 @@ test('the current experimental support copy names the real tools and Web-only bo
   const forge = surfaceOf('@deepseek-ai/dsh-experimental-forge-bundle')
   assert.match(forge, /Web-only/u)
   assert.match(forge, /no native Forge panel/u)
+  assert.match(forge, /native PiTui Worktree controls appear when worktreeUi is active/u)
+  assert.doesNotMatch(worktree, /native PiTui Worktree controls appear/u,
+    'the tool-only package never claims native Worktree controls')
+  const forgeFacts = buildPluginDetailView(model.cards.find(candidate => candidate.name === '@deepseek-ai/dsh-experimental-forge-bundle')!)
+    .groups.flatMap(group => group.facts)
+  assert.match(forgeFacts.find(entry => entry.label === 'Risk')?.value ?? '', /^Requires a Git repository/u)
 
   const autoResume = model.cards.find(candidate => candidate.name === '@deepseek-ai/dsh-session-auto-resume')
   assert.ok(autoResume !== undefined, 'session auto-resume has a card')
