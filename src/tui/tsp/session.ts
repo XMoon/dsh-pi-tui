@@ -2424,9 +2424,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
   const currentVisibleMembers = (
     messages: readonly TranscriptMessage[],
     keys: TranscriptNodeKeys,
+    structure?: readonly TranscriptStructureBlock[],
   ): ReadonlySet<TranscriptMessage> => {
     const displayState = options.displayState
-    if (displayState === undefined) return visibleTranscriptMembers(messages, { preset: 'full' }, keys)
+    const structureOption = structure === undefined ? {} : { structure }
+    if (displayState === undefined) {
+      return visibleTranscriptMembers(messages, { preset: 'full', ...structureOption }, keys)
+    }
     const effective = effectiveDisclosure()
     return visibleTranscriptMembers(messages, {
       preset: displayState.preset,
@@ -2441,6 +2445,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
       },
       turnActivities: lastTurnActivities,
       ...(lastWindowState === undefined ? {} : { window: lastWindowState }),
+      ...structureOption,
     }, keys)
   }
 
@@ -3541,7 +3546,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
    *  explicit Loading state — an answered-Question lookup that resolves
    *  during that window would otherwise resurrect the old rows (and their old
    *  Preparing rows) under the new subject's scope. */
-  const rebuildLastMain = (): boolean => {
+  const rebuildLastMain = (precomputedStructure?: readonly TranscriptStructureBlock[]): boolean => {
     if (disposed || hydrating) return true
     // PR-C: an aborted projection STAYS aborted. The fatal already took the
     // renderer down, so no further read or blob may even be ATTEMPTED.
@@ -3550,7 +3555,9 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // DisplayState preset change and a Work disclosure toggle can change which
     // members exist in the current frame without a new setTranscript call.
     for (const message of lastMessages) scopeKeys.keyFor(message)
-    visibleMembers = currentVisibleMembers(lastMessages, scopeKeys)
+    const displayState = options.displayState
+    const structure = precomputedStructure ?? projectTranscriptStructure(lastMessages)
+    visibleMembers = currentVisibleMembers(lastMessages, scopeKeys, structure)
     syncImageSubscriptions()
     const imageStates = prepareImageStates()
     // PR-C: a fatal blob failure ABORTED this projection: the last committed
@@ -3560,14 +3567,13 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // PR-D: the same fatal fence for the native SVG blob sender.
     if (visualProjectionAborted) return false
     const figureSources = visualFigureSources()
-    const displayState = options.displayState
     // ONE lookup table for this frame's Activity roots: the canonical Work
     // spans keyed by their section node key. The previous per-section linear
     // scan was O(W²) for W Work spans; this map is built once per projection
     // and is a disposable frame index, never a second authority.
     const workOwnersBySectionKey = new Map<string, TranscriptMessage>()
     if (displayState !== undefined && displayState.preset === 'compact') {
-      for (const block of projectTranscriptStructure(lastMessages)) {
+      for (const block of structure) {
         if (block.kind !== 'work') continue
         workOwnersBySectionKey.set(`${scopePrefix}work-${scopeKeys.keyFor(block.span.owner)}`, block.span.owner)
       }
@@ -3724,10 +3730,11 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // semantic stamps. Node materialization belongs to the journal, which only
     // builds the blocks whose stamp changed.
     lastMainBlocks = displayState === undefined
-      ? describeTranscriptMainBlocks(lastMessages, scopeKeys, viewOptions)
+      ? describeTranscriptMainBlocks(lastMessages, scopeKeys, { ...viewOptions, structure })
       // Read the LIVE authority at the commit point; never a mount-time copy.
       : describeTranscriptMainBlocksForPreset(lastMessages, scopeKeys, {
           ...viewOptions,
+          structure,
           preset: displayState.preset,
           expandedWorkOwners: effective.workOwners,
           expandedFocusTurns: effective.focusTurns,
@@ -3762,7 +3769,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
           addInnerKey(`${scopePrefix}${key}`, target)
         }
       }
-      for (const block of projectTranscriptStructure(lastMessages)) {
+      for (const block of structure) {
         if (block.kind === 'context-cluster') {
           addInnerKey(`${scopePrefix}ctx-${scopeKeys.keyFor(block.cluster.owner)}`, {
             kind: 'context-cluster', owner: block.cluster.owner as Extract<TranscriptMessage, { kind: 'system' }>,
@@ -4239,7 +4246,7 @@ export function mountTspRenderer(session: Session, options: TspRendererOptions):
     // PR-C: rebuildLastMain recomputes the CURRENT projection's visible member
     // set and reconciles image subscriptions before it prepares image states.
     // A collapsed Compact Work member therefore starts no read or blob demand.
-    if (!rebuildLastMain()) return
+    if (!rebuildLastMain(structure)) return
     // T3-B1 (B1-11): a same-source commit with a real Folder revision change
     // re-queries the open card's current query (the seat's refresh probes the
     // revision first, so an unchanged revision never re-scans history). The

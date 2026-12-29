@@ -1520,10 +1520,7 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
   schedulePaint(): void
   /** A4-8: cancel the flush timer and repaint the ACTIVE target now. */
   paintNow(): void
-  /**
-   * A4-8: repaint the ACTIVE target without touching the flush timer (the
-   * original direct-`repaint` call sites on session/viewer transitions).
-   */
+  /** A4-8: cancel the flush timer and repaint the ACTIVE target now. */
   repaint(): void
   /** A4-8: clear the search presentation at a session-generation bump. */
   resetSearchPresentation(): void
@@ -2742,6 +2739,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     if (repaintTimer !== undefined) return
     repaintTimer = setTimeout(() => {
       repaintTimer = undefined
+      if (disposed || isCleanedUp()) return
       repaintActive()
     }, REPAINT_FLUSH_MS)
   }
@@ -3947,7 +3945,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     resetPendingPresentation,
     schedulePaint,
     paintNow,
-    repaint: () => repaintActive(),
+    repaint: () => paintNow(),
     resetSearchPresentation() {
       if (activeSearchScope !== undefined && app?.isSearching() === true) {
         app.closeTranscriptSearch('surface-change')
@@ -4258,6 +4256,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
     dispose() {
       if (disposed) return
       disposed = true
+      if (repaintTimer !== undefined) {
+        clearTimeout(repaintTimer)
+        repaintTimer = undefined
+      }
       // PR3-A: retire the non-PiTui renderer's disposer slot (it is STARTED
       // below, after the interaction owner's logical cancellation); the seam
       // object itself stays readable so a late scheduled repaint after dispose

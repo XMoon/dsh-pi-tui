@@ -285,6 +285,7 @@ test('child re-folds are serialized, and a refused commit never overwrites the n
   const surface = {
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     display: displaySeamStub(),
     app: {
@@ -374,6 +375,7 @@ test('a pending refold from child A cannot retarget a same-id child B or reopene
   const surface = {
     routeSessionEvent: () => {},
     repaint: () => { repaints += 1 },
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     display: displaySeamStub(),
     app: {
@@ -471,6 +473,7 @@ test('a throwing ingress disposer cannot strand the retained child binding', asy
   const surface = {
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     // The viewer's admission reads the renderer-neutral capability seam.
     display: displaySeamStub(),
@@ -506,6 +509,7 @@ test('a throwing ingress disposer cannot strand the retained child binding', asy
 test('a viewed child\'s inbox projection re-joins the CHILD pending pane, and a retired viewer callback cannot', async () => {
   let capturedSinks: ViewerChildLiveSinks<SessionPresentationEvent> | undefined
   const refreshedSubjects: Array<string | undefined> = []
+  const statusRefreshes = { count: 0 }
   const view: ViewerChildView<SessionPresentationEvent> = {
     childSessionId: 'child-1',
     parentSessionId: 'parent-1',
@@ -530,6 +534,7 @@ test('a viewed child\'s inbox projection re-joins the CHILD pending pane, and a 
   const surface = {
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => { refreshedSubjects.push(holder.viewer?.pendingSubjectId()) },
     display: displaySeamStub(),
     app: {
@@ -548,7 +553,7 @@ test('a viewed child\'s inbox projection re-joins the CHILD pending pane, and a 
     currentSessionId: () => 'parent-1',
     liveParentSessionId: () => 'parent-1',
     childView,
-    refreshStatus: () => {},
+    refreshStatus: () => { statusRefreshes.count += 1 },
     restoreMainTranscriptAnchor: () => {},
     runDetached: () => {},
   } satisfies ViewerRuntimeDeps<SessionPresentationEvent>)
@@ -562,14 +567,24 @@ test('a viewed child\'s inbox projection re-joins the CHILD pending pane, and a 
   // The entry refresh is not the fact under test: count only the projection
   // notification that follows.
   refreshedSubjects.length = 0
-  capturedSinks!.onProjectionsChanged()
+  statusRefreshes.count = 0
+  capturedSinks!.onProjectionsChanged(['tokenUsage'])
+  assert.deepEqual(refreshedSubjects, [],
+    'an unrelated tokenUsage projection never re-joins the pending pane')
+  assert.equal(statusRefreshes.count, 1, 'an unrelated projection still refreshes status')
+  capturedSinks!.onProjectionsChanged(['piTuiPerformance'])
+  assert.deepEqual(refreshedSubjects, [],
+    'a high-frequency performance projection never re-joins the pending pane')
+  assert.equal(statusRefreshes.count, 2)
+  capturedSinks!.onProjectionsChanged(['tokenUsage', 'inbox'])
   assert.deepEqual(refreshedSubjects, ['child-1'],
     'the child inbox projection change re-joins the pending pane for the CHILD subject')
+  assert.equal(statusRefreshes.count, 3, 'the inbox projection also refreshes status')
   // A retired viewer's callback must not refresh the parent's queue after the
   // editor seat returns to the main surface.
   viewer.exitView()
   refreshedSubjects.length = 0
-  capturedSinks!.onProjectionsChanged()
+  capturedSinks!.onProjectionsChanged(['inbox'])
   assert.deepEqual(refreshedSubjects, [],
     'a retired child callback cannot refresh the current pending pane')
   viewer.dispose()
@@ -614,6 +629,7 @@ test('rehydrateViewedChild replaces stale Preparing previews on committed refold
   const surface = {
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     display: displaySeamStub(),
     app: {

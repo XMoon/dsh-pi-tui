@@ -1278,3 +1278,60 @@ test('a PTC screenshot child paints the TSP image identity rows on the legacy su
   assert.match(rows, /\[IMAGE\] cua-blank\.txt\.png · 673×439/u)
   assert.ok(rows.includes('Native image display unavailable'), 'the unbound legacy mapper reports unavailable native media')
 })
+
+test('a precomputed canonical structure produces identical Full, Compact and Focus views and is consumed', () => {
+  const source = workFolder()
+  const messages = source.messages()
+  const structure = projectTranscriptStructure(messages)
+  const work = structure.find(block => block.kind === 'work')
+  assert.ok(work?.kind === 'work')
+  const cluster = structure.flatMap(block => block.kind === 'work'
+    ? block.span.parts.flatMap(part => part.kind === 'context-cluster' ? [part.cluster] : [])
+    : block.kind === 'context-cluster' ? [block.cluster] : [])[0]
+  assert.ok(cluster !== undefined)
+  const summarize = (nodes: Tree[]): Array<Record<string, unknown>> => nodes.map(node => ({
+    id: node.id,
+    kind: node.kind,
+    props: node.props,
+  }))
+  for (const preset of ['full', 'compact', 'focus'] as const) {
+    const options = {
+      turnActivities: source.turnActivities(),
+      expandedWorkOwners: new Set([work.span.owner]),
+      expandedClusterOwners: new Set([cluster.owner]),
+      expandedFocusTurns: new Set([1]),
+      expandedToolKeys: new Set<string>(),
+    }
+    const withoutStructure = flatten(messages, preset, new TranscriptNodeKeys(), options)
+    const withStructure = flatten(messages, preset, new TranscriptNodeKeys(), { ...options, structure })
+    assert.deepEqual(summarize(withStructure), summarize(withoutStructure),
+      `${preset}: the precomputed structure keeps the native projection byte-equivalent`)
+  }
+
+  let iterations = 0
+  const tracked = new Proxy(structure, {
+    get(target, property, receiver) {
+      if (property === Symbol.iterator) iterations += 1
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  flatten(messages, 'compact', new TranscriptNodeKeys(), {
+    turnActivities: source.turnActivities(),
+    expandedWorkOwners: new Set([work.span.owner]),
+    expandedClusterOwners: new Set([cluster.owner]),
+    structure: tracked,
+  })
+  assert.ok(iterations > 0, 'the descriptor entry consumes the supplied structure')
+
+  iterations = 0
+  const visibleOptions = {
+    preset: 'compact' as const,
+    expandedWorkOwners: new Set([work.span.owner]),
+    expandedClusterOwners: new Set([cluster.owner]),
+  }
+  const visibleWithStructure = visibleTranscriptMembers(messages, { ...visibleOptions, structure: tracked }, new TranscriptNodeKeys())
+  assert.ok(iterations > 0, 'visibleTranscriptMembers consumes the supplied structure')
+  const visibleWithoutStructure = visibleTranscriptMembers(messages, visibleOptions, new TranscriptNodeKeys())
+  assert.deepEqual([...visibleWithStructure], [...visibleWithoutStructure],
+    'the precomputed structure keeps the visible member set identical')
+})

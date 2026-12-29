@@ -409,12 +409,13 @@ test('child ingress forwards live inputs and releases its subscription and refer
   assert.ok(view !== undefined)
 
   const live: AssistantLiveInput[] = []
+  const projections: Array<readonly string[]> = []
   const sinks: ViewerChildLiveSinks<WireEvent> = {
     onDurableEvent: () => {},
     onLiveInput: input => { live.push(input) },
     onWindowRefoldRequired: () => {},
     onSessionSnapshotChanged: () => {},
-    onProjectionsChanged: () => {},
+    onProjectionsChanged: keys => { projections.push(keys) },
   }
   const handle = view.subscribe(sinks)
   assert.ok(handle !== undefined)
@@ -427,6 +428,8 @@ test('child ingress forwards live inputs and releases its subscription and refer
   capture.sinks.onLiveInput(input)
   assert.equal(live.length, 1)
   assert.equal(live[0], input, 'the live input is forwarded by identity')
+  capture.sinks.onProjectionsChanged('child-1', ['tokenUsage', 'inbox'])
+  assert.deepEqual(projections, [['tokenUsage', 'inbox']], 'the projection key batch is forwarded by identity')
 
   view.release()
   view.release()

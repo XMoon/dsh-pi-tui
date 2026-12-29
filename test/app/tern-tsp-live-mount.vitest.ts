@@ -81,6 +81,7 @@ import {
   mountedNodes,
   mountedSections,
   firstActivityId,
+  contextEvent,
 } from '../support/tern-tsp-live-mount-fixture.ts'
 
 test('dispose closes the SDK surface (x keep:false) and the session exactly once', async () => {
@@ -1467,6 +1468,190 @@ test('a Compact Tool toggle is isolated by the Question Modal and expands when i
       'the same Compact Tool node expands after the Modal releases its seat')
     await awaitWireFact(() => harness.tern.blobs.length === modalBlobs + 1,
       'the admitted Compact Tool requests its SVG Blob')
+  } finally {
+    await harness.dispose()
+    await harness.session.close()
+  }
+})
+
+const streamChunk = (turn: number, text: string) => ({
+  kind: 'chunk' as const,
+  sessionId: SESSION_ID,
+  attemptId: `attempt-stream-${turn}`,
+  turn,
+  step: 0,
+  time: T0 + 100,
+  chunk: { type: 'text-delta' as const, index: 0, text },
+})
+
+test('streaming setTranscript keeps Compact Work, Cluster and Tool disclosures open across frames', async () => {
+  const harness = await mountTspHarness({ displayState: { preset: 'compact' } })
+  try {
+    harness.surface.bindRendererInput()
+    harness.route(ev('turn/start', { turn: 1 }, 0))
+    harness.route(userMessage(1, 'inspect the repository', 'stream-user-1'))
+    harness.route(ev('assistant/message', {
+      turn: 1,
+      step: 0,
+      message: {
+        id: MessageId('stream-think-a'),
+        role: 'assistant',
+        content: [{ type: 'reasoning', text: 'checking the file' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        stream: [
+          { type: 'chunk', time: T0 + 2000, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+          { type: 'chunk', time: T0 + 2010, chunk: { type: 'reasoning-delta', index: 0, text: 'checking the file' } },
+          { type: 'chunk', time: T0 + 2020, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'checking the file' } } },
+        ],
+      },
+    }, 2))
+    harness.route(ev('tool/call', {
+      turn: 1, step: 0, callId: ToolCallId('stream-read'), name: 'read',
+      arguments: JSON.stringify({ file_path: 'src/a.ts' }),
+    }, 3))
+    harness.route(ev('tool/result', {
+      turn: 1, step: 0,
+      message: {
+        id: MessageId('stream-read-result'), role: 'tool', toolCallId: ToolCallId('stream-read'),
+        content: [{ type: 'text', text: 'stream file body' }],
+        source: { kind: 'tool', callId: ToolCallId('stream-read') },
+      },
+    }, 4))
+    harness.route(contextEvent(5, 'stream-ctx-a', 'first injected payload', 'repo'))
+    harness.route(contextEvent(6, 'stream-ctx-b', 'second injected payload', 'build'))
+    harness.route(ev('assistant/message', {
+      turn: 1, step: 1,
+      message: {
+        id: MessageId('stream-final-1'), role: 'assistant', content: [{ type: 'text', text: 'final answer' }],
+        source: { kind: 'model', provider: 'p', model: 'm' }, stream: [],
+      },
+    }, 7))
+    harness.route(ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 8))
+    harness.surface.paintNow()
+
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id.includes('work-')), 'the Compact Work section')
+    const workSection = mountedSections(harness).find(node => node.id.includes('work-'))!
+    assert.equal(workSection.p['collapsed'], true)
+    let sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: workSection.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id === workSection.id && node.p['collapsed'] === false), 'the expanded Work')
+
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id.includes('ctx-')), 'the nested Context cluster')
+    const clusterSection = mountedSections(harness).find(node => node.id.includes('ctx-'))!
+    assert.equal(clusterSection.p['collapsed'], true)
+    sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: clusterSection.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id === clusterSection.id && node.p['collapsed'] === false), 'the expanded Context cluster')
+
+    const toolNode = mountedNodes(harness).find(node => node.k === 'tool' && node.p['name'] === 'read')
+    assert.ok(toolNode !== undefined, 'the expanded Work materializes its Tool card')
+    assert.equal(toolNode.p['collapsed'], true)
+    sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: toolNode.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.id === toolNode.id && node.p['collapsed'] === false), 'the expanded Tool')
+
+    harness.route(ev('turn/start', { turn: 2 }, 20))
+    harness.route(userMessage(21, 'stream a reply', 'stream-user-2'))
+    for (const piece of ['first token', 'second token', 'third token']) {
+      harness.surface.applyAssistantInput(streamChunk(2, piece))
+      harness.surface.paintNow()
+      await awaitWireFact(
+        () => mountedNodes(harness).some(node => typeof node.p['text'] === 'string' && node.p['text'].includes(piece)),
+        `the streamed text "${piece}"`,
+      )
+      assert.equal(mountedSections(harness).find(node => node.id === workSection.id)?.p['collapsed'], false,
+        `Work stays expanded after the "${piece}" frame`)
+      assert.equal(mountedSections(harness).find(node => node.id === clusterSection.id)?.p['collapsed'], false,
+        `Cluster stays expanded after the "${piece}" frame`)
+      assert.equal(mountedNodes(harness).find(node => node.id === toolNode.id)?.p['collapsed'], false,
+        `Tool stays expanded after the "${piece}" frame`)
+    }
+  } finally {
+    await harness.dispose()
+    await harness.session.close()
+  }
+})
+
+test('streaming setTranscript keeps Focus root, nested Work and Tool disclosures open across frames', async () => {
+  const harness = await mountTspHarness({ displayState: { preset: 'focus' } })
+  try {
+    harness.surface.bindRendererInput()
+    harness.route(ev('turn/start', { turn: 1 }, 0))
+    harness.route(userMessage(1, 'inspect the repository', 'focus-user-1'))
+    harness.route(ev('assistant/message', {
+      turn: 1,
+      step: 0,
+      message: {
+        id: MessageId('focus-think-a'),
+        role: 'assistant',
+        content: [{ type: 'reasoning', text: 'checking the file' }],
+        source: { kind: 'model', provider: 'p', model: 'm' },
+        stream: [
+          { type: 'chunk', time: T0 + 2000, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+          { type: 'chunk', time: T0 + 2010, chunk: { type: 'reasoning-delta', index: 0, text: 'checking the file' } },
+          { type: 'chunk', time: T0 + 2020, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'checking the file' } } },
+        ],
+      },
+    }, 2))
+    harness.route(ev('tool/call', {
+      turn: 1, step: 0, callId: ToolCallId('focus-read'), name: 'read',
+      arguments: JSON.stringify({ file_path: 'src/a.ts' }),
+    }, 3))
+    harness.route(ev('tool/result', {
+      turn: 1, step: 0,
+      message: {
+        id: MessageId('focus-read-result'), role: 'tool', toolCallId: ToolCallId('focus-read'),
+        content: [{ type: 'text', text: 'focus file body' }],
+        source: { kind: 'tool', callId: ToolCallId('focus-read') },
+      },
+    }, 4))
+    harness.route(ev('assistant/message', {
+      turn: 1, step: 1,
+      message: {
+        id: MessageId('focus-final-1'), role: 'assistant', content: [{ type: 'text', text: 'final answer' }],
+        source: { kind: 'model', provider: 'p', model: 'm' }, stream: [],
+      },
+    }, 5))
+    harness.route(ev('turn/end', { turn: 1, reason: { kind: 'completed' } }, 6))
+    harness.surface.paintNow()
+
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id.includes('focus-')), 'the Focus root')
+    const focusRoot = mountedSections(harness).find(node => node.id.includes('focus-'))!
+    assert.equal(focusRoot.p['collapsed'], true)
+    let sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: focusRoot.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id === focusRoot.id && node.p['collapsed'] === false), 'the expanded Focus root')
+
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id.startsWith(`${focusRoot.id}.`) && node.id.includes('work-')), 'the nested Work')
+    const workSection = mountedSections(harness).find(node => node.id.startsWith(`${focusRoot.id}.`) && node.id.includes('work-'))!
+    assert.equal(workSection.p['collapsed'], true)
+    sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: workSection.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedSections(harness).some(node => node.id === workSection.id && node.p['collapsed'] === false), 'the expanded nested Work')
+
+    const toolNode = mountedNodes(harness).find(node => node.k === 'tool' && node.p['name'] === 'read')
+    assert.ok(toolNode !== undefined, 'the expanded Focus Work materializes its Tool')
+    assert.equal(toolNode.p['collapsed'], true)
+    sf = harness.tern.frames.at(-1)!.sf
+    harnessFreeInput(harness.tern, { ev: 'toggle', sf, id: toolNode.id, collapsed: false, raw: {} })
+    await awaitWireFact(() => mountedNodes(harness).some(node => node.id === toolNode.id && node.p['collapsed'] === false), 'the expanded Focus Tool')
+
+    harness.route(ev('turn/start', { turn: 2 }, 20))
+    harness.route(userMessage(21, 'stream a reply', 'focus-user-2'))
+    for (const piece of ['first token', 'second token', 'third token']) {
+      harness.surface.applyAssistantInput(streamChunk(2, piece))
+      harness.surface.paintNow()
+      await awaitWireFact(
+        () => mountedNodes(harness).some(node => typeof node.p['text'] === 'string' && node.p['text'].includes(piece)),
+        `the streamed text "${piece}"`,
+      )
+      assert.equal(mountedSections(harness).find(node => node.id === focusRoot.id)?.p['collapsed'], false,
+        `Focus root stays expanded after the "${piece}" frame`)
+      assert.equal(mountedSections(harness).find(node => node.id === workSection.id)?.p['collapsed'], false,
+        `nested Work stays expanded after the "${piece}" frame`)
+      assert.equal(mountedNodes(harness).find(node => node.id === toolNode.id)?.p['collapsed'], false,
+        `Tool stays expanded after the "${piece}" frame`)
+    }
   } finally {
     await harness.dispose()
     await harness.session.close()

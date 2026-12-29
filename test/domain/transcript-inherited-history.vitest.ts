@@ -133,3 +133,70 @@ test('the last tagged boundary wins and the inherited set keeps its reference ac
   assert.equal(folder.isInheritedSearchMatch(folder.search('parent')[0]!), true)
   assert.equal(folder.isInheritedSearchMatch(folder.search('later own')[0]!), false)
 })
+
+test('own streaming hits the inherited cache while an inherited mutation and a new boundary invalidate it', () => {
+  const log = makeLog()
+  log.push('tool/call', {
+    turn: 0,
+    step: 0,
+    callId: ToolCallId('read-inherited'),
+    name: 'read',
+    arguments: '{}',
+  })
+  log.push('session/end-seed', { inherited: true })
+  log.push('turn/start', { turn: 1 })
+  log.push('user/message', {
+    id: MessageId('own-user'),
+    role: 'user',
+    content: [{ type: 'text', text: 'own prompt' }],
+    source: { kind: 'user' },
+  })
+  const folder = new TranscriptFolder()
+  folder.hydrate(log.events)
+
+  const inherited = folder.inheritedMessages()
+  assert.equal(inherited.size, 1)
+  const scansBefore = folder.searchDiagnosticsForTest().inheritedScans
+  const chunk = (text: string): void => {
+    folder.applyLiveInput({
+      kind: 'chunk',
+      sessionId: 'side',
+      attemptId: 'attempt-1',
+      turn: 1,
+      step: 0,
+      time: 1_700_000_100_000,
+      chunk: { type: 'text-delta', index: 0, text },
+    })
+  }
+  chunk('partial')
+  chunk(' answer')
+  assert.equal(folder.inheritedMessages(), inherited, 'own streaming keeps the inherited set reference')
+  assert.equal(folder.searchDiagnosticsForTest().inheritedScans, scansBefore,
+    'own streaming hits the inherited cache without recomputing')
+
+  log.push('tool/result', {
+    turn: 0,
+    step: 0,
+    message: {
+      id: MessageId('result-inherited'),
+      role: 'tool',
+      toolCallId: ToolCallId('read-inherited'),
+      content: [{ type: 'text', text: 'late inherited result' }],
+      source: { kind: 'tool', callId: ToolCallId('read-inherited') },
+    },
+  })
+  folder.apply([log.events.at(-1)!])
+  const afterMutation = folder.inheritedMessages()
+  assert.equal(folder.searchDiagnosticsForTest().inheritedScans, scansBefore + 1,
+    'an inherited item mutation invalidates the cache')
+  assert.equal(afterMutation.size, 1)
+  const [card] = afterMutation
+  assert.ok(card !== undefined && card.kind === 'tool')
+  assert.match(card.result, /late inherited result/)
+
+  log.push('session/end-seed', { inherited: true })
+  folder.apply([log.events.at(-1)!])
+  const afterBoundary = folder.inheritedMessages()
+  assert.notEqual(afterBoundary, afterMutation, 'a new inherited boundary replaces the cached set')
+  assert.ok(afterBoundary.size > afterMutation.size, 'the moved boundary includes the own rows')
+})
