@@ -750,14 +750,12 @@ test('a returned outcome never covers an authoritative watching state that arriv
   resolveHandBack('returned')
   await vi.waitFor(() => {
     const bar = statusBars(fixture).at(-1)!
+    assert.equal(bar.includes('Handing back…'), false,
+      'the race predicate only becomes true after the RPC settles')
     assert.equal(bar.includes('Returned to Agent'), false,
       'the earlier watching state is not covered by a transient notice')
     assert.ok(bar.includes('DSH Terminal · Build · agent (watching)'))
   })
-  await Promise.resolve()
-  await Promise.resolve()
-  await Promise.resolve()
-  assert.equal(statusBars(fixture).at(-1)!.includes('Returned to Agent'), false)
   fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
   assertTerminalRestored(fixture)
@@ -862,7 +860,11 @@ test('handback-inflight ignores duplicate requests, survives prefix cancel, and 
   })
   assert.ok(capturedSignal !== undefined && !capturedSignal.aborted)
   fixture.stdin.emitData('\x1d')
-  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('h hand back')))
+  await vi.waitFor(() => {
+    const bar = statusBars(fixture).at(-1)!
+    assert.ok(bar.includes('detach · Esc'), `prefix bar during in-flight:\n${bar}`)
+    assert.equal(bar.includes('h hand back'), false, 'in-flight prefix does not advertise the ignored hand-back command')
+  })
   fixture.stdin.emitData('\x1b')
   await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
   assert.equal(calls, 1)

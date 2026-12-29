@@ -188,7 +188,7 @@ function makeOverlay(options: Omit<Partial<SessionHubOverlayOptions>, 'work' | '
   return { overlay, selected, stopped, cancels }
 }
 
-test('wide layout paints the 104x28 ladder with 2-cell gutter, no vertical bar and an inert preview', () => {
+test('wide layout paints the 100x26 two-column frame with a 2-cell gutter, no vertical bar and an inert preview', () => {
   const { overlay } = makeOverlay()
   overlay.setLayout(100, 26, 120)
   const lines = overlay.render(100).map(strip)

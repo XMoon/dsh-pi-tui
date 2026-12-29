@@ -253,10 +253,15 @@ function statusBarText(info: WebTerminalInfo | undefined, fallbackId: string, tr
   return `DSH Terminal · ${title} · ${state}`
 }
 
-function statusBarRight(mode: AttachInputMode, info: WebTerminalInfo | undefined, rawCols: number): string {
+function statusBarRight(
+  mode: AttachInputMode,
+  info: WebTerminalInfo | undefined,
+  rawCols: number,
+  handBackInFlight: boolean,
+): string {
   switch (mode) {
     case 'prefix':
-      if (canHandBackInfo(info)) {
+      if (!handBackInFlight && canHandBackInfo(info)) {
         return rawCols >= 64
           ? `${TERMINAL_ATTACH_DETACH_LABEL}: h hand back · d/${TERMINAL_ATTACH_DETACH_LABEL} detach · Esc`
           : 'h hand back · d detach · Esc'
@@ -298,12 +303,13 @@ function statusBarSequence(
   info: WebTerminalInfo | undefined,
   fallbackId: string,
   mode: AttachInputMode,
+  handBackInFlight: boolean,
   transientNotice: string | undefined,
 ): string {
   const row = statusBarRow(
     rawCols,
     statusBarText(info, fallbackId, transientNotice),
-    statusBarRight(mode, info, rawCols),
+    statusBarRight(mode, info, rawCols, handBackInFlight),
   )
   return `\x1b7\x1b[1;${rawRows - 1}r\x1b[${rawRows};1H\x1b[0;7m${row}\x1b[K\x1b[0m\x1b8`
 }
@@ -533,6 +539,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
       lastInfo,
       options.terminalId,
       inputMode,
+      handBackInFlight,
       transientNotice,
     ))
   }
