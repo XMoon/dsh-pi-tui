@@ -692,27 +692,41 @@ test('Team tab is read-only, renders single-line rows, previews when stacked and
   view = overlay.render(60).map(strip).join('\n')
   assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
     'Enter cannot paint inline details while the preview is visible')
-  const taskLineIndex = overlay.render(60).map(strip).findIndex(line => line.includes('> Ship it'))
-  assert.ok(taskLineIndex >= 0, `selected task row is painted:\n${view}`)
-  const clickFrame = overlay.render(60).map(strip)
-  const clickRow = clickFrame.findIndex(line => line.includes('> Ship it'))
-  assert.equal(overlay.handleMouse(hubMouse('press', 4, clickRow, 60, clickFrame.length))?.handled, true)
-  assert.equal(overlay.handleMouse(hubMouse('click', 4, clickRow, 60, clickFrame.length))?.handled, true)
-  view = overlay.render(60).map(strip).join('\n')
-  assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
-    'clicking a task cannot paint inline details while the preview is visible')
 
   // List-only at contentBudget 6: no preview and no ghost disclosure from preview-layout input.
   overlay.setLayout(60, 10, 64)
   view = overlay.render(60).map(strip).join('\n')
   assert.equal(view.includes('Preview ·'), false)
   assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
-    'switching to list-only does not reveal a ghost disclosure toggled under preview')
+    'switching to list-only does not reveal a ghost disclosure toggled by Enter under preview')
   assert.ok(view.includes('Enter details'), `list-only Team advertises Enter details:\n${view}`)
   overlay.handleInput('\r')
   view = overlay.render(60).map(strip).join('\n')
   assert.ok(view.includes('desc: detail line') || view.includes('blocked by: t0'),
     `Enter expands inline details in the list-only layout:\n${view}`)
+})
+
+test('a task-row click under the stacked preview leaves no ghost disclosure in list-only', () => {
+  const { overlay } = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  overlay.setLayout(60, 22, 64)
+  overlay.handleInput('\x1b[B')
+  overlay.handleInput('\x1b[B') // lead -> reviewer -> Ship it
+  const frame = overlay.render(60).map(strip)
+  let view = frame.join('\n')
+  assert.ok(view.includes('Preview · Ship it'), `stacked Team previews the selected task:\n${view}`)
+  const row = frame.findIndex(line => line.includes('> Ship it'))
+  assert.ok(row >= 0, `selected task row is painted:\n${view}`)
+  assert.equal(overlay.handleMouse(hubMouse('press', 4, row, 60, frame.length))?.handled, true)
+  assert.equal(overlay.handleMouse(hubMouse('click', 4, row, 60, frame.length))?.handled, true)
+  view = overlay.render(60).map(strip).join('\n')
+  assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
+    'clicking a task cannot paint inline details while the preview is visible')
+  overlay.setLayout(60, 10, 64)
+  view = overlay.render(60).map(strip).join('\n')
+  assert.equal(view.includes('Preview ·'), false)
+  assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
+    'a click under preview must not leave a ghost disclosure in list-only')
+  assert.ok(view.includes('Enter details'), `list-only Team advertises Enter details:\n${view}`)
 })
 
 test('44-column Side and Team rows yield metadata before labels and keep the status at the exact edge', () => {
