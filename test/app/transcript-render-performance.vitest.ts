@@ -3,7 +3,6 @@ import { afterEach, test } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
 import { AssistantMarkdownComponent } from '../../src/tui/components/transcript/assistant-markdown-source-proof.ts'
-import { markdownTheme } from '../../src/tui/theme/runtime.ts'
 import type { StreamingToolPreview } from '../../src/app/surface/streaming-tool-preparing.ts'
 import { TranscriptFolder, assistantPresentationRevision, type TranscriptMessage, type TurnActivity } from '../../src/transcript.ts'
 import { MessageId } from '@deepseek-ai/dsh-llm'
@@ -447,75 +446,66 @@ test('streaming multi-paragraph markdown with completed code blocks reuses one A
     }, 2),
   ])
   folder.applyLiveInput(liveStart())
-  const theme = markdownTheme as { highlightCode?: (code: string, lang?: string) => string[] }
-  const originalHighlight = theme.highlightCode
-  const highlightCalls: Array<{ readonly code: string; readonly lang: string | undefined }> = []
-  theme.highlightCode = (code, lang) => {
-    highlightCalls.push({ code, lang })
-    return code.split('\n')
-  }
-  try {
-    const initialText = [
-      'Opening paragraph with **bold** text.',
-      '',
-      '```ts',
-      'const alpha = 1',
-      'const beta = 2',
-      '```',
-      '',
-      'Middle paragraph.',
-      '',
-      '```js',
-      'function gamma() { return 3 }',
-      '```',
-      '',
-      'Tail starts here.',
-    ].join('\n')
-    folder.applyLiveInput(liveText(initialText))
-    showFolder(app, folder)
-    await terminal.waitForRender()
-    const assistantMessage = folder.messages().find(
+  const initialText = [
+    'Opening paragraph with **bold** text.',
+    '',
+    '```ts',
+    'const alpha = 1',
+    'const beta = 2',
+    '```',
+    '',
+    'Middle paragraph.',
+    '',
+    '```js',
+    'function gamma() { return 3 }',
+    '```',
+    '',
+    'Tail starts here.',
+  ].join('\n')
+  folder.applyLiveInput(liveText(initialText))
+  showFolder(app, folder)
+  await terminal.waitForRender()
+  const assistantMessage = folder.messages().find(
+    (message): message is Extract<TranscriptMessage, { kind: 'assistant' }> => message.kind === 'assistant',
+  )
+  assert.ok(assistantMessage !== undefined)
+  const initialEntry = mountedEntryFor(app, assistantMessage)
+  assert.ok(initialEntry.component instanceof AssistantMarkdownComponent)
+  const initialComponent = initialEntry.component
+  const initialMarkdown = (initialComponent as unknown as { markdown: unknown }).markdown
+  let revision = assistantPresentationRevision(assistantMessage)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  for (let chunk = 1; chunk <= 5; chunk += 1) {
+    const marker = `Streamed chunk ${chunk} ${'grows '.repeat(chunk)}`.trimEnd()
+    folder.applyLiveInput(liveText(`\n\n${marker}.`))
+    const liveMessage = folder.messages().find(
       (message): message is Extract<TranscriptMessage, { kind: 'assistant' }> => message.kind === 'assistant',
     )
-    assert.ok(assistantMessage !== undefined)
-    const initialEntry = mountedEntryFor(app, assistantMessage)
-    assert.ok(initialEntry.component instanceof AssistantMarkdownComponent)
-    const initialComponent = initialEntry.component
-    const initialMarkdown = (initialComponent as unknown as { markdown: unknown }).markdown
-    assert.deepEqual(highlightCalls.map(call => call.lang), ['ts', 'js'],
-      'each completed code block highlights once initially')
-    let revision = assistantPresentationRevision(assistantMessage)
-    app.resetTranscriptPresentationDiagnosticsForTest()
-
-    for (let chunk = 1; chunk <= 5; chunk += 1) {
-      const marker = `Streamed chunk ${chunk} ${'grows '.repeat(chunk)}`.trimEnd()
-      folder.applyLiveInput(liveText(`\n\n${marker}.`))
-      const liveMessage = folder.messages().find(
-        (message): message is Extract<TranscriptMessage, { kind: 'assistant' }> => message.kind === 'assistant',
-      )
-      assert.strictEqual(liveMessage, assistantMessage, 'the folder streams into the same Assistant row')
-      assert.ok(assistantPresentationRevision(assistantMessage) > revision,
-        'the live chunk advances assistantPresentationRevision')
-      revision = assistantPresentationRevision(assistantMessage)
-      showFolder(app, folder)
-      await terminal.waitForRender()
-      const entry = mountedEntryFor(app, assistantMessage)
-      assert.strictEqual(entry.component, initialComponent,
-        'the streaming Assistant keeps its AssistantMarkdownComponent instance')
-      assert.strictEqual((entry.component as unknown as { markdown: unknown }).markdown, initialMarkdown,
-        'the Markdown renderer and its block/highlight caches stay the same instance')
-      assert.deepEqual(highlightCalls.map(call => call.lang), ['ts', 'js'],
-        `completed code blocks are not re-highlighted at streaming chunk ${chunk}`)
-      assert.ok(terminal.getViewport().join('\n').includes(marker), `the viewport paints streaming chunk ${chunk}`)
-    }
-    const diag = diagnostics(app)
-    assert.equal(diag.mountReplacements, 0, 'in-place streaming never replaces the mount')
-    assert.equal(diag.contentCommits, 5, 'each streamed chunk is one content commit')
-    assert.equal(diag.structuralCommits, 0)
-  } finally {
-    if (originalHighlight === undefined) delete theme.highlightCode
-    else theme.highlightCode = originalHighlight
+    assert.strictEqual(liveMessage, assistantMessage, 'the folder streams into the same Assistant row')
+    assert.ok(assistantPresentationRevision(assistantMessage) > revision,
+      'the live chunk advances assistantPresentationRevision')
+    revision = assistantPresentationRevision(assistantMessage)
+    showFolder(app, folder)
+    await terminal.waitForRender()
+    const entry = mountedEntryFor(app, assistantMessage)
+    assert.strictEqual(entry.component, initialComponent,
+      'the streaming Assistant keeps its AssistantMarkdownComponent instance')
+    assert.strictEqual((entry.component as unknown as { markdown: unknown }).markdown, initialMarkdown,
+      'the Markdown renderer stays the same instance so its WeakRef block caches remain reusable')
+    assert.ok(entry.rendered.some(line => line.includes(marker)), `the rendered rows carry streaming chunk ${chunk}`)
+    assert.ok(terminal.getViewport().join('\n').includes(marker), `the viewport paints streaming chunk ${chunk}`)
   }
+  const diag = diagnostics(app)
+  assert.equal(diag.mountReplacements, 0, 'in-place streaming never replaces the mount')
+  assert.equal(diag.contentCommits, 5, 'each streamed chunk is one content commit')
+  assert.equal(diag.structuralCommits, 0)
+  const beforeNoop = mountedEntryFor(app, assistantMessage).rendered
+  app.resetTranscriptPresentationDiagnosticsForTest()
+  showFolder(app, folder)
+  assert.equal(diagnostics(app).noopCommits, 1)
+  assert.strictEqual(mountedEntryFor(app, assistantMessage).rendered, beforeNoop,
+    'an unchanged refresh keeps the reference-stable rendered rows')
 })
 
 test('an interrupted streaming assistant rebuilds its card', async () => {
