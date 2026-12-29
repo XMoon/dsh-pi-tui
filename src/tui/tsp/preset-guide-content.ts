@@ -2,8 +2,8 @@
  *
  * The copy is a verbatim transcription of the official Web surface's curated
  * help, pinned to
- * `deepseek-ai/deepseek-harness@a27af8b2726eccfcbdbffc1c79b5100248bb81bc` (tag
- * `dsh-v0.4.0-rc.1`) `packages/client/ui-agent-preset/src/client/guide-locales.ts`
+ * `deepseek-ai/deepseek-harness@29eacede0b60be1d4943f53ab40854d55a207ffd` (tag
+ * `dsh-v0.4.0-rc.2`) `packages/client/ui-agent-preset/src/client/guide-locales.ts`
  * (the `guideEn` seat): the intro, the mode explanation and the usage examples,
  * unchanged.
  * Refreshing the official wording means refreshing that pin — this module never
