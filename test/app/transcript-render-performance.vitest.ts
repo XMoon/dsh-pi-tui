@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { TuiApp } from '../../src/tui-app.ts'
+import { AssistantMarkdownComponent } from '../../src/tui/components/transcript/assistant-markdown-source-proof.ts'
 import type { StreamingToolPreview } from '../../src/app/surface/streaming-tool-preparing.ts'
-import { TranscriptFolder, type TranscriptMessage, type TurnActivity } from '../../src/transcript.ts'
+import { TranscriptFolder, assistantPresentationRevision, type TranscriptMessage, type TurnActivity } from '../../src/transcript.ts'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { CommandId } from '@deepseek-ai/dsh-commands'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
@@ -105,6 +106,51 @@ function mountedTranscriptBatch(app: TuiApp): Array<{ rendered: readonly string[
   }).mountedTranscriptBlocks
 }
 
+function mountedEntryFor(app: TuiApp, message: TranscriptMessage): {
+  readonly component: unknown
+  readonly rendered: readonly string[]
+} {
+  const entries = (app as unknown as {
+    mountedTranscriptBlocks: Array<{
+      block: { kind: string; message?: TranscriptMessage }
+      component: unknown
+      rendered: readonly string[]
+    }>
+  }).mountedTranscriptBlocks
+  const entry = entries.find(candidate => candidate.block.kind === 'message' && candidate.block.message === message)
+  assert.ok(entry !== undefined, 'the message must be present in the mounted transcript batch')
+  return entry
+}
+
+function searchSelectionOf(app: TuiApp, message: TranscriptMessage): {
+  readonly exact: boolean
+  readonly matches: readonly unknown[]
+  readonly exactPaintedSegments?: ReadonlyArray<{ readonly row: number; readonly startCol: number; readonly endCol: number }>
+} | undefined {
+  const entries = (app as unknown as {
+    mountedTranscriptBlocks: Array<{
+      block: { kind: string; message?: TranscriptMessage }
+      searchSelection?: {
+        readonly exact: boolean
+        readonly matches: readonly unknown[]
+        readonly exactPaintedSegments?: ReadonlyArray<{ readonly row: number; readonly startCol: number; readonly endCol: number }>
+      }
+    }>
+  }).mountedTranscriptBlocks
+  return entries.find(candidate => candidate.block.kind === 'message' && candidate.block.message === message)?.searchSelection
+}
+
+function startPlainAssistant(text: string): {
+  app: TuiApp
+  terminal: VirtualTerminal
+  message: Extract<TranscriptMessage, { kind: 'assistant' }>
+} {
+  const { app, terminal } = startApp()
+  const message = assistant(1, text)
+  app.setTranscript([message])
+  return { app, terminal, message }
+}
+
 test('identical indexed projections are no-op and equivalent summaries reuse the mount', () => {
   const { app } = startApp()
   const firstSummary = { kind: 'summary' as const, text: '… 4 earlier turns — window 20 turns' }
@@ -146,7 +192,7 @@ test('streaming preview turn movement is structural in regular mode', () => {
   assert.equal(diag.mountReplacements, 0)
 })
 
-test('ordinary assistant streaming replaces only the dirty mounted block', async () => {
+test('ordinary assistant streaming reuses only the dirty mounted block in place', async () => {
   const { app, terminal } = startApp()
   const folder = startLiveFolder()
   showFolder(app, folder)
@@ -164,10 +210,15 @@ test('ordinary assistant streaming replaces only the dirty mounted block', async
   assert.equal(diag.structuralCommits, 0)
   assert.equal(diag.contentCommits, 1)
   assert.equal(diag.dirtyBlocks, 1)
-  assert.equal(diag.mountReplacements, 1)
+  assert.equal(diag.mountReplacements, 0)
   assert.equal(diag.rowMapRefreshes, 1)
   assert.equal(after.length, before.length)
-  assert.notEqual(after[after.length - 1], before[before.length - 1])
+  assert.ok(after[after.length - 1] instanceof AssistantMarkdownComponent)
+  assert.strictEqual(after[after.length - 1], before[before.length - 1],
+    'the dirty Assistant Markdown component is reused in place')
+  assert.ok(!beforeBatch[beforeBatch.length - 1]?.rendered.some(line => line.includes('changed content')))
+  assert.ok(afterBatch[afterBatch.length - 1]?.rendered.some(line => line.includes('changed content')),
+    'the rendered rows carry the appended text')
   for (let index = 0; index < beforeBatch.length - 1; index += 1) {
     assert.strictEqual(
       afterBatch[index]?.rendered,
@@ -366,7 +417,7 @@ test('zero-height mount transitions fall back structurally', () => {
 
 test('structural fallback diagnostics retain partial dirty work', () => {
   const { app } = startApp()
-  const first = assistant(1, 'a')
+  const first: TranscriptMessage = { kind: 'user', turn: 1, text: 'a' }
   const second = assistant(1, '')
   app.setTranscript([first, second])
   app.resetTranscriptPresentationDiagnosticsForTest()
@@ -380,6 +431,228 @@ test('structural fallback diagnostics retain partial dirty work', () => {
   assert.equal(diag.dirtyBlocks, 1)
   assert.equal(diag.mountReplacements, 1)
   assert.equal(diag.contentCommits, 0)
+})
+
+test('streaming multi-paragraph markdown with completed code blocks reuses one AssistantMarkdownComponent', async () => {
+  const { app, terminal } = startApp(100, 60)
+  const folder = new TranscriptFolder()
+  folder.apply([
+    eventAt('turn/start', { turn: 1 }, 1),
+    eventAt('user/message', {
+      id: 'streaming-markdown-user',
+      role: 'user',
+      content: [{ type: 'text', text: 'stream a long markdown answer' }],
+      source: { kind: 'user' },
+    }, 2),
+  ])
+  folder.applyLiveInput(liveStart())
+  const initialText = [
+    'Opening paragraph with **bold** text.',
+    '',
+    '```ts',
+    'const alpha = 1',
+    'const beta = 2',
+    '```',
+    '',
+    'Middle paragraph.',
+    '',
+    '```js',
+    'function gamma() { return 3 }',
+    '```',
+    '',
+    'Tail starts here.',
+  ].join('\n')
+  folder.applyLiveInput(liveText(initialText))
+  showFolder(app, folder)
+  await terminal.waitForRender()
+  const assistantMessage = folder.messages().find(
+    (message): message is Extract<TranscriptMessage, { kind: 'assistant' }> => message.kind === 'assistant',
+  )
+  assert.ok(assistantMessage !== undefined)
+  const initialEntry = mountedEntryFor(app, assistantMessage)
+  assert.ok(initialEntry.component instanceof AssistantMarkdownComponent)
+  const initialComponent = initialEntry.component
+  const initialMarkdown = (initialComponent as unknown as { markdown: unknown }).markdown
+  let revision = assistantPresentationRevision(assistantMessage)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  for (let chunk = 1; chunk <= 5; chunk += 1) {
+    const marker = `Streamed chunk ${chunk} ${'grows '.repeat(chunk)}`.trimEnd()
+    folder.applyLiveInput(liveText(`\n\n${marker}.`))
+    const liveMessage = folder.messages().find(
+      (message): message is Extract<TranscriptMessage, { kind: 'assistant' }> => message.kind === 'assistant',
+    )
+    assert.strictEqual(liveMessage, assistantMessage, 'the folder streams into the same Assistant row')
+    assert.ok(assistantPresentationRevision(assistantMessage) > revision,
+      'the live chunk advances assistantPresentationRevision')
+    revision = assistantPresentationRevision(assistantMessage)
+    showFolder(app, folder)
+    await terminal.waitForRender()
+    const entry = mountedEntryFor(app, assistantMessage)
+    assert.strictEqual(entry.component, initialComponent,
+      'the streaming Assistant keeps its AssistantMarkdownComponent instance')
+    assert.strictEqual((entry.component as unknown as { markdown: unknown }).markdown, initialMarkdown,
+      'the Markdown renderer stays the same instance so its WeakRef block caches remain reusable')
+    assert.ok(entry.rendered.some(line => line.includes(marker)), `the rendered rows carry streaming chunk ${chunk}`)
+    assert.ok(terminal.getViewport().join('\n').includes(marker), `the viewport paints streaming chunk ${chunk}`)
+  }
+  const diag = diagnostics(app)
+  assert.equal(diag.mountReplacements, 0, 'in-place streaming never replaces the mount')
+  assert.equal(diag.contentCommits, 5, 'each streamed chunk is one content commit')
+  assert.equal(diag.structuralCommits, 0)
+  const beforeNoop = mountedEntryFor(app, assistantMessage).rendered
+  app.resetTranscriptPresentationDiagnosticsForTest()
+  showFolder(app, folder)
+  assert.equal(diagnostics(app).noopCommits, 1)
+  assert.strictEqual(mountedEntryFor(app, assistantMessage).rendered, beforeNoop,
+    'an unchanged refresh keeps the reference-stable rendered rows')
+})
+
+test('an interrupted streaming assistant rebuilds its card', async () => {
+  const { app, terminal, message } = startPlainAssistant('initial answer')
+  const original = mountedEntryFor(app, message).component
+  assert.ok(original instanceof AssistantMarkdownComponent)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  message.interrupted = true
+  message.text = 'interrupted body'
+  app.setTranscript([message])
+  const rebuilt = mountedEntryFor(app, message).component
+  const diag = diagnostics(app)
+  assert.notStrictEqual(rebuilt, original, 'the interrupted wrapper is a new component')
+  assert.ok(!(rebuilt instanceof AssistantMarkdownComponent))
+  assert.equal(diag.contentCommits, 1)
+  assert.equal(diag.mountReplacements, 1)
+  assert.equal(diag.structuralCommits, 0)
+  await terminal.waitForRender()
+  const view = terminal.getViewport().join('\n')
+  assert.ok(view.includes('interrupted body'))
+  assert.ok(view.includes('(interrupted)'))
+  assert.ok(!view.includes('initial answer'))
+})
+
+test('a pure action-card fence transition rebuilds to the empty body card', async () => {
+  const { app, terminal, message } = startPlainAssistant('initial answer')
+  const original = mountedEntryFor(app, message).component
+  assert.ok(original instanceof AssistantMarkdownComponent)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  message.text = ['```action-card', '{"action":"enable_official_plugin","title":"Plugin"}', '```'].join('\n')
+  app.setTranscript([message])
+  const rebuilt = mountedEntryFor(app, message).component
+  const diag = diagnostics(app)
+  assert.notStrictEqual(rebuilt, original)
+  assert.ok(!(rebuilt instanceof AssistantMarkdownComponent))
+  assert.equal(diag.structuralFallbacks, 1)
+  assert.equal(diag.structuralCommits, 1)
+  assert.equal(diag.contentCommits, 0)
+  await terminal.waitForRender()
+  assert.ok(!terminal.getViewport().join('\n').includes('initial answer'))
+})
+
+test('deliverables arriving on a streaming assistant rebuild the wrapped card', async () => {
+  const { app, terminal, message } = startPlainAssistant('initial answer')
+  const original = mountedEntryFor(app, message).component
+  assert.ok(original instanceof AssistantMarkdownComponent)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  message.deliverables = [{ path: '/ws/report.md' }]
+  message.text = 'final answer'
+  app.setTranscript([message])
+  const rebuilt = mountedEntryFor(app, message).component
+  const diag = diagnostics(app)
+  assert.notStrictEqual(rebuilt, original)
+  assert.ok(!(rebuilt instanceof AssistantMarkdownComponent))
+  assert.equal(diag.contentCommits, 1)
+  assert.equal(diag.mountReplacements, 1)
+  assert.equal(diag.structuralCommits, 0)
+  await terminal.waitForRender()
+  const view = terminal.getViewport().join('\n')
+  assert.ok(view.includes('final answer'))
+  assert.ok(view.includes('report.md'))
+})
+
+test('a theme change rebuilds the streaming Assistant Markdown card', async () => {
+  const { app, terminal, message } = startPlainAssistant('initial answer')
+  const original = mountedEntryFor(app, message).component
+  assert.ok(original instanceof AssistantMarkdownComponent)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  app.applyTheme('light')
+  await terminal.waitForRender()
+  const rebuilt = mountedEntryFor(app, message).component
+  assert.notStrictEqual(rebuilt, original)
+  assert.ok(rebuilt instanceof AssistantMarkdownComponent)
+  assert.ok(terminal.getViewport().join('\n').includes('initial answer'))
+  app.applyTheme('dark')
+  await terminal.waitForRender()
+})
+
+test('a fold change rebuilds the streaming Assistant Markdown card', () => {
+  const { app, message } = startPlainAssistant('initial answer')
+  const original = mountedEntryFor(app, message).component
+  assert.ok(original instanceof AssistantMarkdownComponent)
+  app.resetTranscriptPresentationDiagnosticsForTest()
+
+  app.setTranscriptDetailExpanded(true)
+  const rebuilt = mountedEntryFor(app, message).component
+  assert.notStrictEqual(rebuilt, original)
+  assert.ok(rebuilt instanceof AssistantMarkdownComponent)
+  assert.equal(mountedEntryFor(app, message).component, rebuilt)
+})
+
+test('active search falls back structurally on streamed text and proves the latest source range', async () => {
+  const { app, terminal } = startApp(100, 30)
+  const message = assistant(1, 'needle before')
+  app.setFullscreen(true)
+  app.setTranscript([message])
+  await terminal.waitForRender()
+  const setTarget = (range: { readonly start: number; readonly end: number }): void => {
+    app.setTranscriptSearchTarget({
+      query: 'needle',
+      match: {
+        id: 1,
+        turn: 1,
+        occurrence: 0,
+        source: { kind: 'message' },
+        sourceOccurrence: 0,
+        normalizedSourceRange: range,
+      },
+      message,
+    })
+  }
+  setTarget({ start: 0, end: 6 })
+  assert.equal(searchSelectionOf(app, message)?.exact, true)
+  assert.deepEqual(searchSelectionOf(app, message)?.exactPaintedSegments, [{ row: 0, startCol: 4, endCol: 10 }])
+
+  app.resetTranscriptPresentationDiagnosticsForTest()
+  message.text = 'prefix needle after'
+  app.setTranscript([message])
+  const diag = diagnostics(app)
+  assert.equal(diag.structuralFallbacks, 1)
+  assert.equal(diag.structuralCommits, 1)
+  assert.equal(diag.contentCommits, 0)
+  assert.equal(searchSelectionOf(app, message)?.exact, false, 'the stale source range is not proven')
+  assert.equal(searchSelectionOf(app, message)?.exactPaintedSegments, undefined)
+  await terminal.waitForRender()
+  const view = terminal.getViewport().join('\n')
+  assert.ok(view.includes('prefix needle after'))
+  assert.ok(!view.includes('needle before'))
+
+  app.resetSearchPresentationDiagnosticsForTest()
+  setTarget({ start: 7, end: 13 })
+  assert.ok(app.searchPresentationDiagnosticsForTest().markdownProofs >= 1)
+  assert.equal(searchSelectionOf(app, message)?.exact, true)
+  assert.deepEqual(searchSelectionOf(app, message)?.exactPaintedSegments, [{ row: 0, startCol: 11, endCol: 17 }])
+  const liveEntry = mountedEntryFor(app, message)
+  assert.ok(liveEntry.component instanceof AssistantMarkdownComponent)
+  const renderWidth = (app as unknown as { transcriptRenderWidth(): number }).transcriptRenderWidth()
+  const proof = liveEntry.component.proveSourceSpan({ start: 7, end: 13 }, renderWidth)
+  assert.equal(proof.kind, 'PROVEN')
+  assert.deepEqual(proof.kind === 'PROVEN' ? proof.segments : [], [{ row: 0, startCol: 11, endCol: 17 }],
+    'setText() proves the latest streamed source text')
+  await terminal.waitForRender()
+  assert.ok(terminal.getViewport().join('\n').includes('prefix needle after'))
 })
 
 test('active search content change falls back to one structural rebuild', () => {

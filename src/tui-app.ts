@@ -3254,6 +3254,10 @@ function sameSenderLabels(left: SenderLabelLookup, right: SenderLabelLookup): bo
 /** One cached component for a transcript message (stage J render cache). */
 interface MessageComponentEntry {
   component: Component
+  /** Monotonic presentation version of the live component: an in-place
+   * setText update and a full rebuild both bump it so a content refresh can
+   * distinguish a changed same-instance component from an unchanged one. */
+  contentVersion?: number
   /** Lazily-owned rendered-search corpus/results cache. It follows this
    * message's live component entry and is pruned with it. */
   renderedSearchIndex?: AltScreenSearchIndex
@@ -3817,6 +3821,8 @@ type SearchOcclusionCorrection = {
 type RenderedTranscriptBlock = {
   block: TranscriptRenderBlock
   component: Component
+  /** The MessageComponentEntry.contentVersion rendered for this block. */
+  componentVersion?: number
   /** The component mounted into `messagesView`: the raw component, or the
    * search-decorated wrapper while this block owns the current search target.
    * Geometry/hit maps always use `component` (the raw render). */
@@ -14188,9 +14194,13 @@ export class TuiApp {
         searchSelector = presentation.selector
         mountedComponent = new SearchHighlightComponent(component, presentation.selector, presentation.selection, width, rendered)
       }
+      const componentVersion = block.kind === 'message'
+        ? this.messageComponents.get(block.message)?.contentVersion
+        : undefined
       return {
         block,
         component,
+        ...(componentVersion === undefined ? {} : { componentVersion }),
         ...(mountedComponent === undefined ? {} : { mountedComponent }),
         rendered,
         ...(searchSelection === undefined ? {} : { searchSelection }),
@@ -15642,7 +15652,10 @@ export class TuiApp {
         component = this.componentForTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width)
       }
 
-      if (component === previous.component) {
+      const componentVersion = block.kind === 'message'
+        ? this.messageComponents.get(block.message)?.contentVersion
+        : undefined
+      if (component === previous.component && componentVersion === previous.componentVersion) {
         refreshed.push({ ...previous, block })
         continue
       }
@@ -15665,9 +15678,13 @@ export class TuiApp {
       } else {
         const mount = previous.mount
         if (mount === undefined) return { kind: 'structural', dirtyBlocks, mountReplacements }
-        mount.replace(next.mountedComponent ?? next.component)
+        const nextMounted = next.mountedComponent ?? next.component
+        const previousMounted = previous.mountedComponent ?? previous.component
+        if (nextMounted !== previousMounted) {
+          mount.replace(nextMounted)
+          mountReplacements += 1
+        }
         refreshed.push({ ...next, mount })
-        mountReplacements += 1
       }
       dirtyBlocks += 1
     }
@@ -22940,7 +22957,7 @@ export class TuiApp {
           || entry.expanded !== state.expanded
           || entry.fullReveal !== state.fullReveal
           || entry.expandHint !== state.expandHint
-    if (foldStateChanged
+    const cacheIdentityChanged = foldStateChanged
       || entry.deliverableSurface !== state.deliverableSurface
       || (entry.actionCardSurface ?? '') !== state.actionCardSurface
       || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardRevision
@@ -22957,7 +22974,38 @@ export class TuiApp {
       // expansion/full-reveal), and the highlight lives in the mount wrapper.
       || (entry.searchPresentationRev !== this.searchPresentationRevision && this.searchPresentationSensitive(message))
       || rendererRevisionChanged
-      || this.componentStale(entry, message)) {
+    if (cacheIdentityChanged || this.componentStale(entry, message)) {
+      // Streaming reuse: a pure single-text Host Assistant card keeps its
+      // Markdown instance (and pi-tui's lexed-block, rendered-block and
+      // highlighted-code caches) while every cache identity other than the
+      // message text is unchanged. Any shape, wrapper, theme, fold or content
+      // transition falls through to the full dispose + rebuild below.
+      const currentComponent = entry.component
+      const canReuseAssistantMarkdown = !cacheIdentityChanged
+        && message.kind === 'assistant'
+        && currentComponent instanceof AssistantMarkdownComponent
+        && entry.rendererId === undefined
+        && entry.text !== message.text
+        && entry.content === message.content
+        && entry.displayBlocks === message.displayBlocks
+        && entry.visualPresentationRevision === assistantVisualPresentationRevision(message)
+        && entry.interrupted === (message.interrupted === true)
+        && (assistantVisualPresentation(message)?.publications?.length ?? 0) === 0
+        && !this.pureActionCardFenceMessage(message)
+        && message.displayBlocks === undefined
+        && !(message.content !== undefined && message.content.some(block => block.type !== 'text'))
+        && message.interrupted !== true
+        && (message.deliverables?.length ?? 0) === 0
+        && !hasActionCardTailNow
+        && entry.actionCardTail !== true
+      if (canReuseAssistantMarkdown && currentComponent instanceof AssistantMarkdownComponent) {
+        const nextText = sanitizeDisplayText(stripActionCardFences(message.text))
+        if (currentComponent.setText(nextText)) {
+          entry.contentVersion = (entry.contentVersion ?? 0) + 1
+        }
+        this.captureComponentState(entry, message)
+        return currentComponent
+      }
       // Dispose the OLD component (a thumbnail's loader subscription) so a
       // rebuild never leaks listeners (round-1 finding 7).
       const previous = entry.component as { dispose?: () => void } | undefined
@@ -22986,6 +23034,7 @@ export class TuiApp {
       entry.searchPresentationRev = rebuilt.searchPresentationRev
       entry.rendererId = rebuilt.rendererId
       entry.rendererRevision = rebuilt.rendererRevision
+      entry.contentVersion = (entry.contentVersion ?? 0) + 1
       this.captureComponentState(entry, message)
     }
     return entry.component
@@ -24365,8 +24414,14 @@ export class TuiApp {
       // that Markdown's own source-cell proof reachable for the search
       // presentation (F2). Every other build (plugin, composite, visual,
       // delivered/interrupted wrapper) is unchanged.
-      const makeAssistantText = (text: string): Component =>
-        new AssistantMarkdownComponent(new Markdown(sanitizeDisplayText(stripActionCardFences(text)), 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS), bullet)
+      const makeAssistantText = (text: string): Component => {
+        const displayText = sanitizeDisplayText(stripActionCardFences(text))
+        return new AssistantMarkdownComponent(
+          new Markdown(displayText, 0, 0, markdownTheme, undefined, HOST_MARKDOWN_OPTIONS),
+          bullet,
+          displayText,
+        )
+      }
       // ONLY the exact final Assistant row carries a sidecar (the runtime
       // derives it from the complete Direct Session log). Every other answer
       // keeps the original path byte for byte.
