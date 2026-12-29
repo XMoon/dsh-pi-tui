@@ -2,8 +2,8 @@
  * Unit tests for the split theme owners (TS8-E): background detection and the
  * neutral palette vocabulary (`domain/display/theme.ts`), custom theme
  * resolution/schema validation (`client/theme/files.ts`), environment
- * detection (`client/theme/environment.ts`) and live palette tracking of the
- * settings-list theme (`tui/theme/runtime.ts`).
+ * detection (`client/theme/environment.ts`) and live theme application
+ * (`tui/theme/runtime.ts`).
  * @module @xmoon76/dsh-pi-tui/theme.vitest
  */
 
@@ -24,7 +24,6 @@ import { detectThemeFromColorFgBg, themeOptOut } from '../../src/client/theme/en
 import {
   color,
   setTheme,
-  settingsListTheme,
 } from '../../src/tui/theme/runtime.ts'
 
 test('detectThemeFromBackground picks light for bright backgrounds', () => {
@@ -207,19 +206,4 @@ test('validateCustomTheme accepts a well-formed file and rejects malformed ones'
   assert.equal(validateCustomTheme('nord'), undefined)
   assert.equal(validateCustomTheme(null), undefined)
   assert.equal(validateCustomTheme({ name: 'x', colors: [] }), undefined)
-})
-
-test('settingsListTheme is constructed per open and follows the live palette', () => {
-  setTheme('dark')
-  const darkCursor = settingsListTheme().cursor
-  assert.ok(darkCursor.includes('38;2;79;168;255'), `dark cursor must use the dark primary (#4FA8FF): ${darkCursor}`)
-  // §4.6/D3: the glyph is `>` (EAW narrow), not the ambiguous `›`, and the slot is
-  // TWO cells because the vendored list paints two spaces on an unselected row
-  // (`settings-list.ts:339`) — a one-cell cursor would shift the selected label left.
-  assert.equal(darkCursor.replace(/\x1b\[[0-9;]*m/gu, ''), '> ', `the cursor glyph must be \`> \`: ${JSON.stringify(darkCursor)}`)
-  setTheme('light')
-  const lightCursor = settingsListTheme().cursor
-  assert.ok(lightCursor.includes('38;2;21;101;192'), `light cursor must use the light primary (#1565C0): ${lightCursor}`)
-  assert.notEqual(darkCursor, lightCursor, 'the cursor colour must not be frozen at module load')
-  setTheme('dark')
 })

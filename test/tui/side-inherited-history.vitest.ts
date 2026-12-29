@@ -469,7 +469,7 @@ test('a fold press is dropped when resize, modal, overlay, or Side exit interven
 
   harness = await startFolded()
   harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}M`)
-  harness.app.openSettings([{ id: 'a', label: 'alpha', currentValue: '', values: ['✓'] }], () => {}, () => {})
+  harness.app.openPicker([{ value: 'a', label: 'alpha' }], () => {}, () => {})
   await harness.vt.waitForRender()
   harness.vt.sendInput(`\x1b[<0;4;${harness.bannerRow + 1}m`)
   await expectFolded(harness.vt, 'overlay')

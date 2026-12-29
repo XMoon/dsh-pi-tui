@@ -12053,7 +12053,7 @@ async function railToCategory(h: Harness, category: string): Promise<void> {
 }
 
 // Regression: C2-R7 acceptance R7-APP1 / R7-03 / R7-13.
-test('the real /settings route edits rows, choices and pages without ever calling app.openSettings', async () => {
+test('the real /settings route edits rows, choices, embedded pages and extension rows without a legacy openSettings method', async () => {
   // ONE live extension registration: its row is the newest Settings content and
   // its confirm goes through the real Registry, so the negative control covers
   // the newest owner as well as the original document rows.
@@ -12069,17 +12069,7 @@ test('the real /settings route edits rows, choices and pages without ever callin
     onChange: (value) => { registryCalls.push(value); return true },
   }, 'acme-r7')
   const h = setup({ columns: 140, rows: 40, settingsRegistry: registry })
-
-  // The counted call is the REAL public method, wrapped only on this instance:
-  // the unbound original is saved and invoked through `.call` so the recorder
-  // cannot silently divert to a prototype-bound copy. It is restored verbatim.
-  const originalOpenSettings = h.app.openSettings
-  let openSettingsCalls = 0
-  const instance = h.app as unknown as { openSettings: typeof originalOpenSettings }
-  instance.openSettings = function (this: TuiApp, ...args: Parameters<typeof originalOpenSettings>) {
-    openSettingsCalls += 1
-    return originalOpenSettings.apply(this, args)
-  }
+  assert.equal('openSettings' in h.app, false)
 
   // 1. A migrated document row: the REAL choice confirms and verifies.
   await h.open('Appearance')
@@ -12135,23 +12125,11 @@ test('the real /settings route edits rows, choices and pages without ever callin
   assert.equal(registry.rows()[0]?.currentValue, '1', 'the Registry really changed')
   assert.match(h.view(), /Verified/u)
 
-  // 5. Leaving the workspace is the ordinary close, and the whole session never
-  //    called the independent `SettingsList` entry point.
+  // 5. Leaving the workspace is the ordinary close and the legacy
+  //    openSettings method is absent from the real app instance.
   await backToRail(h)
   await key(h, '\x1b') // rail -> close
   assert.ok(!h.view().includes('Settings ·'), `the workspace closed normally:\n${h.view()}`)
-  assert.equal(openSettingsCalls, 0, 'no /settings gesture opened the independent SettingsList editor')
-
-  // Positive control: the recorder is NOT inert. A direct call on the SAME
-  // instance is counted, so the zero above is a real observation and not a
-  // wrapper that silently diverted to the prototype.
-  const closer = h.app.openSettings([], () => {}, () => {})
-  assert.equal(openSettingsCalls, 1, 'the instance recorder sees a real openSettings call')
-  closer()
-  await h.vt.waitForRender()
-
-  instance.openSettings = originalOpenSettings
-  assert.equal(Object.is(instance.openSettings, originalOpenSettings), true, 'the wrapper is restored verbatim')
   handle.dispose()
   h.dispose()
 })

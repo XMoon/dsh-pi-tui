@@ -177,6 +177,11 @@ export interface ResponsiveOverlayGeometry {
   key: string
 }
 
+/** Structural row-budget contract for overlays driven by ResponsiveOverlayFrame. */
+export interface RowBudgetAware {
+  setMaxRows?(rows: number): void
+}
+
 /**
  * A root-owned responsive overlay shell. The fork re-resolves percentage
  * overlay options each frame, while this shell keeps a first-party frame's

@@ -61,7 +61,7 @@ function attach(host: SurfaceHost): void {
   })
 }
 
-test('search, picker and Settings publish the actual focus seat through their real open/close paths', async () => {
+test('search and picker publish the actual focus seat through their real open/close paths', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
@@ -71,7 +71,6 @@ test('search, picker and Settings publish the actual focus seat through their re
   const journeys = [
     () => { app.startTranscriptSearch(); return () => app.closeTranscriptSearch() },
     () => { const picker = app.openPicker([{ value: 'a', label: 'option a' }], () => {}, () => {}); return () => picker.close() },
-    () => app.openSettings([{ id: 'a', label: 'theme', currentValue: 'dark' }], () => {}, () => {}),
   ]
   for (const open of journeys) {
     const close = open()
@@ -260,18 +259,14 @@ function openQuick(app: TuiApp): void {
   )
 }
 
-test('an approval over Settings restores Settings focus so Esc closes it', async () => {
+test('an approval over a picker restores picker focus so Esc closes it', async () => {
   const ledger = new ExtensionLedger(() => {})
   const { vt, app, host } = makeApp(ledger)
   await vt.waitForRender()
   attach(host)
-  app.openSettings(
-    [{ id: 'a', label: 'Plugin setting', currentValue: 'on', values: ['on', 'off'] }],
-    () => {},
-    () => {},
-  )
+  app.openPicker([{ value: 'a', label: 'Picker item' }], () => {}, () => {})
   await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Plugin setting'), `settings must be visible:\n${viewOf(vt)}`)
+  assert.ok(viewOf(vt).includes('Picker item'), `picker must be visible:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'overlay')
 
   void app.showApprovalPrompt({ toolName: 'bash', reason: 'run a command' })
@@ -281,14 +276,14 @@ test('an approval over Settings restores Settings focus so Esc closes it', async
 
   vt.sendInput('y')
   await vt.waitForRender()
-  assert.ok(viewOf(vt).includes('Plugin setting'), `settings must be restored:\n${viewOf(vt)}`)
-  assert.equal(seatOf(host), 'overlay', 'the restored Settings must own the overlay seat')
+  assert.ok(viewOf(vt).includes('Picker item'), `picker must be restored:\n${viewOf(vt)}`)
+  assert.equal(seatOf(host), 'overlay', 'the restored picker must own the overlay seat')
   assert.notEqual(app.focusedComponentForTest(), app.seatEditorForTest().component,
-    'the restored Settings must hold PHYSICAL focus, not the editor')
+    'the restored picker must hold PHYSICAL focus, not the editor')
 
   vt.sendInput('\x1b')
   await vt.waitForRender()
-  assert.ok(!viewOf(vt).includes('Plugin setting'), `one Esc must close settings:\n${viewOf(vt)}`)
+  assert.ok(!viewOf(vt).includes('Picker item'), `one Esc must close the picker:\n${viewOf(vt)}`)
   assert.equal(seatOf(host), 'editor')
   app.stop()
 })

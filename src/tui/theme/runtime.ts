@@ -1,7 +1,7 @@
 /**
  * The live terminal palette + ANSI/TUI theme objects (TS8-E): the ONE owner
  * of the mutable current palette and of the chalk-backed style helpers,
- * searchable-picker/settings-list/editor/markdown themes and the host
+ * searchable-picker/editor/markdown themes and the host
  * markdown options. Every TUI renderer and every terminal-rendering
  * extension adapter (`extension/internal/component-compiler.ts`,
  * `slot-outlet.ts`) consumes this owner; the neutral palette vocabulary and
@@ -13,7 +13,6 @@ import { Chalk } from 'chalk'
 import type {
   EditorTheme,
   MarkdownTheme,
-  SettingsListTheme,
 } from '@xmoon76/pi-tui'
 import { darkColors, lightColors, withSearchCurrentTokens, type ColorPalette, type ThemeMode } from '../../domain/display/theme.ts'
 import type { SearchablePickerTheme } from '../pickers/searchable-picker.ts'
@@ -172,22 +171,6 @@ export function taskStatusColor(status: string): (text: string) => string {
     case 'lost':
       return color.error
     default: return color.textMuted
-  }
-}
-
-/**
- * SettingsList palette from the semantic tokens. A FUNCTION, not a
- * module-level constant: `cursor` is a pre-rendered ANSI string, so a
- * constant would freeze the cursor colour at module load and never follow
- * a live theme switch. Call it fresh for every overlay/settings open.
- */
-export function settingsListTheme(): SettingsListTheme {
-  return {
-    label: (text: string, selected: boolean) => selected ? chalk.bold.hex(currentPalette.textStrong)(text) : color.text(text),
-    value: (text: string, selected: boolean) => selected ? color.primary(text) : color.textDim(text),
-    description: (text: string) => color.textDim(text),
-    cursor: color.primary('> '),
-    hint: (text: string) => color.textMuted(text),
   }
 }
 

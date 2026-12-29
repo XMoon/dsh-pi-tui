@@ -2416,7 +2416,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				const sliced = stripTerminalSequences(
 					sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
 				).trimEnd();
-				const legacyText = columns.start === 0 ? sliced.replace(/^ {1,3}/, "") : sliced;
+				const legacyText = sliced;
 				if (legacyText.length === 0) {
 					const physicalBlank = stripTerminalSequences(line).trim().length === 0;
 					if (physicalBlank) {
@@ -2541,13 +2541,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const sliced = stripTerminalSequences(
 				sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
 			).trimEnd();
-			// dsh-pi-tui extension: when the selection starts at the line
-			// head, drop the emoji-column indent (1-3 cells) so copied
-			// transcript lines do not carry the bullet column's padding.
-			// Content indentation of 4+ cells (code blocks) survives;
-			// 1-2 cell content indents are rare and dropped. (dsh-pi-tui
-			// divergence X024.)
-			lines.push(columns.start === 0 ? sliced.replace(/^ {1,3}/, "") : sliced);
+			lines.push(sliced);
 		}
 		const text = lines.join("\n");
 		return text.length === 0 ? undefined : text;
@@ -2557,9 +2551,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	 * The visible text of one overlay-owned selection (dsh-pi-tui divergence
 	 * X068): each row is sliced to the capture's column range inside the overlay
 	 * content rectangle, terminal sequences are stripped and real spaces and
-	 * indentation are PRESERVED. The transcript branch's `trimEnd` and its 1-3
-	 * cell bullet-strip (X024) are deliberately not applied: file content and
-	 * paths must copy exactly as painted.
+	 * indentation are PRESERVED. The transcript branch's `trimEnd` is
+	 * deliberately not applied: file content and paths must copy exactly as
+	 * painted.
 	 */
 	private getOverlaySelectionText(
 		selection: { start: SelectionPoint; end: SelectionPoint },

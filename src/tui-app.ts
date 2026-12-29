@@ -25,7 +25,6 @@ import {
   Container,
   Markdown,
   ScrollView,
-  SettingsList,
   Text,
   TuiAltScreen,
   TuiMainScreen,
@@ -46,8 +45,6 @@ import {
   isFocusable,
   type OverlayHandle,
   type OverlayOptions,
-  type RowBudgetAware,
-  type SettingItem,
   type SlashCommand,
   type Terminal,
   type TerminalProgressState,
@@ -89,7 +86,7 @@ import {
   type TerminalProgressOutcome,
 } from './domain/terminal-progress/settings.ts'
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from './runtime/process/disposal.ts'
-import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry } from './tui/components/frame.ts'
+import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry, type RowBudgetAware } from './tui/components/frame.ts'
 import { ExitChoicePanel } from './tui/interaction/exit-choice.ts'
 import type { DaemonSetupCapability, DaemonSetupConfirm, DaemonSetupReadStatus } from './tui/presentation/daemon-setup.ts'
 import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
@@ -169,7 +166,6 @@ import {
   HOST_MARKDOWN_OPTIONS,
   markdownTheme,
   selectListTheme,
-  settingsListTheme,
   setTheme,
 } from './tui/theme/runtime.ts'
 import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette } from './domain/display/theme.ts'
@@ -2282,25 +2278,6 @@ export interface SettingsWorkspaceOpenOptions {
     done: () => void,
     onAuthoritativeChange: () => void,
   ) => import('./tui/panels/settings-workspace-panel.ts').EmbeddedSpecialistPage | undefined
-}
-
-/** The live row handle of an OPEN `SettingsList` overlay: a section whose
- *  facts arrive asynchronously updates the already mounted rows through these
- *  TWO public fork seams, or focuses the row a deeplink targets. It holds no
- *  write authority and is valid only while the overlay is mounted. */
-export interface SettingsListRowHandle {
-  /** Move the list cursor to one row id (a search filter may hide it). */
-  focus(itemId: string): void
-  /** Replace one row's DISPLAYED value with an authoritative read-back. */
-  setValue(itemId: string, value: string): void
-}
-
-/** The presentation options of ONE `openSettings` overlay. */
-export interface SettingsListOpenOptions {
-  /** The row the cursor starts on (a section deeplink). */
-  readonly initialItemId?: string
-  /** Fired once the list is mounted and rendered, with its row handle. */
-  readonly onMounted?: (rows: SettingsListRowHandle) => void
 }
 
 /** The returned control of an open Settings workspace, fenced by THIS instance:
@@ -30890,90 +30867,9 @@ export class TuiApp {
     component?.dispose?.()
   }
 
-  /**
-   * Open the settings overlay as a SettingsList. The runner supplies the
-   * items and reacts to changes/cancellation. Returns a CLOSER so an
-   * action-style list (e.g. /subagents' View transcript / Interrupt) can
-   * dismiss itself after the action — without it the list stays mounted as
-   * a ghost overlay that eats every later key (the /subagents trap).
-   * @param items - setting rows.
-   * @param onChange - called with (id, newValue) on confirm. The third
-   *   argument `revert` restores a row's DISPLAYED value (used by the M5
-   *   plugin-settings path when the row's onChange rejects — the fork
-   *   optimistically mutates the row before the callback runs). The
-   *   optional fourth argument `navigate` moves the list cursor to another
-   *   row (the fork's public `selectItem` seam — used to guide the user to
-   *   a prerequisite row instead of failing a write).
-   * @param onCancel - called when the user closes without applying.
-   * @returns a function that closes the overlay.
-   */
-  openSettings(
-    items: SettingItem[],
-    onChange: (
-      id: string,
-      value: string,
-      revert: (previousValue: string) => void,
-      navigate?: (targetId: string) => void,
-    ) => void,
-    onCancel: () => void,
-    /** Fired once when the overlay is torn down by ANY hide path (Esc, the
-     *  returned closer, a fullscreen screen swap) — the teardown-aware hook
-     *  a caller needs to stop touching a surface that no longer exists. */
-    onHidden?: () => void,
-    /**
-     * Presentation seams of the opened list (plan S2/PR-B §3.3): the row the
-     * cursor starts on (a section deeplink) and the mounted-list handle a
-     * section whose facts settle ASYNCHRONOUSLY uses to update a row's
-     * displayed value. Both ride the fork's public `selectItem`/`updateValue`
-     * seams; neither carries any write authority.
-     */
-    options?: SettingsListOpenOptions,
-  ): () => void {
-    // SettingsList fires onCancel on Esc/ctrl+c; the overlay must close too,
-    // so the cancel callback closes the handle captured after mounting.
-    let handle: OverlayHandle | undefined
-    // The settings theme is constructed PER OPEN: its cursor is a rendered
-    // ANSI string, so a module-level constant would freeze the cursor
-    // colour at import time and never follow a live theme switch.
-    const settings = new SettingsList(items, 6, settingsListTheme(), (id, value) => {
-      // The fork has ALREADY mutated the row's currentValue before calling
-      // onChange. The revert callback restores a row's DISPLAYED value
-      // through the SettingsList's own updateValue (used by the M5
-      // plugin-settings path when the row's onChange rejects — the open
-      // panel must not keep the rejected value). The CALLER supplies the
-      // previous value (the registry still holds it before apply commits).
-      const revert = (previousValue: string): void => settings.updateValue(id, previousValue)
-      // The navigate callback rides the fork's PUBLIC selectItem seam (no
-      // private cursor access): a no-op when the target row is filtered out
-      // by an active search — the caller's notice still guides the user.
-      const navigate = (targetId: string): void => settings.selectItem(targetId)
-      onChange(id, value, revert, navigate)
-    }, () => {
-      handle?.hide()
-      onCancel()
-    }, { enableSearch: true })
-    const configuredWidth = 72
-    const configuredMaxHeight = 28
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    const frame = new ResponsiveOverlayFrame(settings, geometryOf, geometry => {
-      settings.setMaxRows(Math.max(1, geometry.maxHeight - 2))
-    }, onHidden)
-    if (options?.initialItemId !== undefined) settings.selectItem(options.initialItemId)
-    handle = this.showOverlayOnHost(frame, { width: configuredWidth, maxHeight: configuredMaxHeight })
-    options?.onMounted?.({
-      focus: (itemId: string) => settings.selectItem(itemId),
-      setValue: (itemId: string, value: string) => settings.updateValue(itemId, value),
-    })
-    return () => handle?.hide()
-  }
-
-  /** Track an action-first editor even when it is nested inside the
-   * SettingsList submenu rather than mounted as a standalone overlay. The
-   * returned unregister callback is idempotent. */
+  /** Track an action-first editor even when it is mounted inside the Settings
+   * workspace rather than as a standalone overlay. The returned unregister
+   * callback is idempotent. */
   trackKeybindingEditor(panel: Component): () => void {
     this.keybindingEditorPanels.add(panel)
     let active = true
@@ -30987,8 +30883,8 @@ export class TuiApp {
   private disposeTrackedKeybindingEditors(): void {
     // The owning FocusForwardingFrame + disposeOnHide dispose a MOUNTED
     // panel on overlay hide (X007), but a tracked panel may have NO owning
-    // overlay (trackKeybindingEditor also covers panels nested inside the
-    // SettingsList submenu) — so the tracking set disposes here, and the
+    // overlay (trackKeybindingEditor also covers panels hosted inside the
+    // Settings workspace) — so the tracking set disposes here, and the
     // panel's own disposed guard makes the later frame-dispose a no-op.
     // M3-6 PR3: each panel is an INDEPENDENT step — one panel's throwing
     // dispose cannot strand its siblings.

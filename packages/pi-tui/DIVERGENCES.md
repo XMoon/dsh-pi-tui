@@ -13,9 +13,9 @@
 
 ## Audit snapshot
 
-- Audited local source commit: `9d6079af46deb29a92a85b589679b28e9984d09b`
-- Branch audited: `chore/pi-tui-v1.5.0-revendor`
-- Audit date: `2026-11-07`
+- Audited local source commit: `488a633374014646d16dee197017ad3283c7c3eb`
+- Branch audited: `chore/pi-tui-retire-dead-divs`
+- Audit date: `2026-12-29`
 - Upstream reference snapshot: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 - Kimi reference snapshot: `MoonshotAI/kimi-code@9e881528a89945a373002b0b229f91735e8f2c4f`
 - Snapshot policy: Reference snapshots and auditedSourceCommit are audit evidence, not continuous views of repository HEAD. Refresh them only during an explicit re-vendor, divergence re-audit, retirement evaluation, or upstream-equivalence review.
@@ -32,6 +32,7 @@
 - Every source-active record was re-verified at v1.5.0 against the extracted U1 tree: its local hunk is present in the candidate source, its upstream comparison was re-run against v1.5.0, and its listed guarding tests pass on the candidate (fork package lane and the Host product lane).
 - X031 was superseded by an explicit Owner product decision: the fork CjkBoundaryUrlTokenizer and its balanced-full-width-parenthesis rule were deleted, the official v1.5.0 MarkdownTokenizer bare-URL punctuation boundary is the sole policy, and the intentionally changed visible behavior is recorded instead of claiming semantic equivalence.
 - Host compatibility was migrated with the minimum edits: synchronous Terminal.restoreOnExit forwarding in the two graphics facades, the derived Frame viewport-capture getter, the Host SearchablePicker page-key ownership flag, and marked-cjk-friendly as a root runtime dependency of the bundled fork.
+- PR 1 pre-revendor DIV retirement audit on pinned v1.5.0: retired X014 (layout maxWidthCache), X024 (line-head 1-3 space strip), X042/X061/X062 and the SettingsList portion of X007; deleted zero-caller TuiApp.openSettings, SettingsListRowHandle, SettingsListOpenOptions and settingsListTheme; moved RowBudgetAware to Host src/tui/components/frame.ts; restored packages/pi-tui/src/components/settings-list.ts byte-identical to f9a26365; migrated generic overlay tests to app.openPicker; and regenerated DIVERGENCES.md.
 
 ## Audit rules
 
@@ -67,9 +68,8 @@
 - `DROPPED`: `X013` — No known in-repo vendor, host, public, or behavioral consumer remains; external use of this private package behavior is unverified. The host busy indicator is WorkingIndicator.
 - `DELIBERATELY_KEPT`: `X030` — A host copy of decodePrintableKey would duplicate the implementation; the package exports map exposes only the root entry.
 - `MOVED_TO_HOST`: `X001`, `X002`, `X041` — The DSH searchable picker behavior moved to the Host-owned src/tui/pickers/searchable-picker.ts SearchablePicker (guarded by test/searchable-picker.test.ts); the vendored SelectList is restored to the pinned upstream baseline.
-- `NOT_MOVABLE`: `X042` — The remaining X042 seam is SettingsList focus/row-budget propagation inside the vendored fork; the SelectList-side Input focus ownership moved to the Host SearchablePicker.
-- `NOT_MOVABLE`: `X004A`, `X004B`, `X005`, `X006`, `X007`, `X008`, `X009`, `X010`, `X014`, `X016`, `X018`, `X020`, `X021`, `X022`, `X023`, `X024`, `X025`, `X027`, `X028`, `X029`, `X031`, `X032`, `X033`, `X034`, `X035`, `X036`, `X037`, `X038`, `X039`, `X040`, `X043`, `X044`, `X045`, `X046`, `X047` — The behavior is vendor-internal, terminal-owned, protocol-owned, performance-owned, or requires metadata unavailable at a host wrapper boundary.
-- `UPSTREAM_LEVER`: `X005`, `X006`, `X007`, `X008`, `X014`, `X016`, `X021`, `X033`, `X035`, `X048`, `X049`, `X050`, `X051` — Generic improvements may be proposed upstream; an upstream issue or similar implementation is not absorption evidence.
+- `NOT_MOVABLE`: `X004A`, `X004B`, `X005`, `X006`, `X007`, `X008`, `X009`, `X010`, `X016`, `X018`, `X020`, `X021`, `X022`, `X023`, `X025`, `X027`, `X028`, `X029`, `X031`, `X032`, `X033`, `X034`, `X035`, `X036`, `X037`, `X038`, `X039`, `X040`, `X043`, `X044`, `X045`, `X046`, `X047` — The behavior is vendor-internal, terminal-owned, protocol-owned, performance-owned, or requires metadata unavailable at a host wrapper boundary.
+- `UPSTREAM_LEVER`: `X005`, `X006`, `X007`, `X008`, `X016`, `X021`, `X033`, `X035`, `X048`, `X049`, `X050`, `X051` — Generic improvements may be proposed upstream; an upstream issue or similar implementation is not absorption evidence.
 - `SUPERSEDED`: `X012`, `X019` — X012's explicit fuzzy tie-break is redundant under the supported stable-sort runtime contract; X019's Text no-op dispose shim is replaced by Loader-owned X007 cleanup without a base super call.
 - `ABSORBED_UPSTREAM`: `X011` — The pinned v1.1.0 Earendil input.ts clips Input prompts at extremely narrow widths; direct width-0/1 regressions guard the absorbed behavior.
 - `NOT_MOVABLE`: `X048` — Input prompt mouse click geometry is a public component contract inside the vendored fork; a host wrapper cannot equivalently fix the Input's own coordinate mapping, and the fix depends on visibleWidth(this.prompt) which is vendor-internal.
@@ -78,6 +78,10 @@
 - `NOT_MOVABLE`: `X051`, `X052` — Container/Box focus-ownership and input/key-release forwarding is a public component/framework contract inside the vendored fork (the TUI routes keyboard to the focused component and filters key releases by wantsKeyRelease); a host wrapper cannot change how the fork's own focus model resolves overlay roots. X052: SelectList mouse hit-testing is a public built-in component contract inside the vendored fork (setFilter/setSelectedIndex + mouse click are documented capabilities); a host wrapper cannot change how the fork's own component resolves a press/click against its rows, and the fix depends on render-time row identity which is vendor-internal.
 - `NOT_MOVABLE`: `X053` — Input cursor placement and viewport origin are internal Input state; a host wrapper cannot set the cursor or read the render-time viewport without a fork seam, and the masked display must align with the SAME viewport the Input renders.
 - `NOT_MOVABLE`: `X054` — The host has no public entry point after the layout pass (a render probe runs during the measurement pass and would commit a cross-frame mix); the frame-completion boundary and the painted-box query must live in the fork.
+- `MOVED_TO_HOST`: `X042` — RowBudgetAware moved to Host owner src/tui/components/frame.ts; SettingsList focus/submenu propagation had zero Host consumers and the upstream component is restored.
+- `DROPPED`: `X014` — The per-frame maxWidthCache was removed after measured 0 cache-serviceable calls per frame; measureWidth matches pinned upstream.
+- `DROPPED`: `X061`, `X062` — Structured value parts and searchText had zero production callers; settings-list.ts is restored byte-identical to pinned upstream.
+- `SUPERSEDED`: `X024` — X081 selectionCopy:'logical' owns transcript logical copy; non-logical AltScreen selection copies upstream verbatim without the 1-3 space strip.
 
 ## Removed or superseded legacy surfaces
 
@@ -92,7 +96,7 @@
 ## Summary
 
 - Records: 82
-- Statuses: `ABSORBED_UPSTREAM`: 4, `ACTIVE`: 65, `MOVED_TO_HOST`: 3, `REMOVED_UNUSED`: 6, `SUPERSEDED`: 4
+- Statuses: `ABSORBED_UPSTREAM`: 4, `ACTIVE`: 60, `MOVED_TO_HOST`: 4, `REMOVED_UNUSED`: 9, `SUPERSEDED`: 5
 
 | ID | Status | Risk | Categories | Upstream equivalence |
 | --- | --- | --- | --- | --- |
@@ -110,7 +114,7 @@
 | X011 | ABSORBED_UPSTREAM | MEDIUM | BUGFIX_MISSING_UPSTREAM | YES |
 | X012 | SUPERSEDED | LOW | BUGFIX_MISSING_UPSTREAM | YES |
 | X013 | REMOVED_UNUSED | MEDIUM | BUGFIX_MISSING_UPSTREAM | YES |
-| X014 | ACTIVE | MEDIUM | PERF_HOST_DEPENDENT | NO |
+| X014 | REMOVED_UNUSED | MEDIUM | PERF_HOST_DEPENDENT | NO |
 | X015 | ABSORBED_UPSTREAM | LOW | BUGFIX_MISSING_UPSTREAM | YES |
 | X016 | ACTIVE | CRITICAL | BUGFIX_MISSING_UPSTREAM | NO |
 | X017 | ABSORBED_UPSTREAM | LOW | LOCAL_UX | YES |
@@ -120,7 +124,7 @@
 | X021 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | PARTIAL |
 | X022 | ACTIVE | HIGH | HARD_HOST_API | NO |
 | X023 | ACTIVE | CRITICAL | HARD_HOST_API, PUBLIC_COMPONENT_CONTRACT | NO |
-| X024 | ACTIVE | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
+| X024 | SUPERSEDED | HIGH | BUGFIX_MISSING_UPSTREAM | NO |
 | X025 | ACTIVE | HIGH | PACKAGING | NO |
 | X026 | ABSORBED_UPSTREAM | MEDIUM | HARD_HOST_API | YES |
 | X027 | REMOVED_UNUSED | MEDIUM | BUGFIX_MISSING_UPSTREAM | YES |
@@ -138,7 +142,7 @@
 | X039 | ACTIVE | MEDIUM | PERF_HOST_DEPENDENT | NO |
 | X040 | ACTIVE | HIGH | PUBLIC_COMPONENT_CONTRACT | NO |
 | X041 | MOVED_TO_HOST | HIGH | HARD_HOST_API, PUBLIC_COMPONENT_CONTRACT | NO |
-| X042 | ACTIVE | HIGH | PUBLIC_COMPONENT_CONTRACT | NO |
+| X042 | MOVED_TO_HOST | HIGH | PUBLIC_COMPONENT_CONTRACT | NO |
 | X043 | ACTIVE | CRITICAL | HARD_HOST_API | NO |
 | X044 | ACTIVE | HIGH | HARD_HOST_API | NO |
 | X045 | ACTIVE | CRITICAL | HARD_HOST_API | NO |
@@ -157,8 +161,8 @@
 | X058 | ACTIVE | MEDIUM | LOCAL_UX | NO |
 | X059 | ACTIVE | MEDIUM | HARD_HOST_API | NO |
 | X060 | ACTIVE | MEDIUM | HARD_HOST_API | NO |
-| X061 | ACTIVE | MEDIUM | PUBLIC_COMPONENT_CONTRACT, BUGFIX_MISSING_UPSTREAM | NO |
-| X062 | ACTIVE | MEDIUM | PUBLIC_COMPONENT_CONTRACT, BUGFIX_MISSING_UPSTREAM | NO |
+| X061 | REMOVED_UNUSED | MEDIUM | PUBLIC_COMPONENT_CONTRACT, BUGFIX_MISSING_UPSTREAM | NO |
+| X062 | REMOVED_UNUSED | MEDIUM | PUBLIC_COMPONENT_CONTRACT, BUGFIX_MISSING_UPSTREAM | NO |
 | X063 | ACTIVE | MEDIUM | HARD_HOST_API | NO |
 | X064 | ACTIVE | MEDIUM | HARD_HOST_API | NO |
 | X065 | ACTIVE | LOW | HARD_HOST_API | NO |
@@ -732,8 +736,8 @@ Forward word navigation should cross leading punctuation at the next word-like s
 - Status: `ACTIVE`
 - Category: `HARD_HOST_API`, `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `CRITICAL`
-- Files: `src/tui.ts`, `src/components/scroll-view.ts`, `src/components/loader.ts`, `src/components/box.ts`, `src/components/settings-list.ts`, `src/components/stack.ts`, `src/components/mouse-region.ts`
-- Last audited: `2026-11-07`
+- Files: `src/tui.ts`, `src/components/scroll-view.ts`, `src/components/loader.ts`, `src/components/box.ts`, `src/components/stack.ts`, `src/components/mouse-region.ts`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -745,12 +749,12 @@ The host owns timers, callbacks, child components, submenu slots, and overlay le
 - optional Component.dispose and idempotent Container disposal
 - Container/Box/Stack child ownership and removal
 - ScrollView timer/callback cleanup
-- Loader, SettingsList submenu, and opt-in overlay disposal
+- Loader and opt-in overlay disposal
 
 #### Dependency map
 
 **Vendor internal**
-- Container, Box, Stack, ScrollView, SettingsList, Text, and Loader each participate in the release graph.
+- Container, Box, Stack, ScrollView, Text, and Loader each participate in the release graph.
 - Audit note: The patch is an ownership graph, not one helper.
 
 **Inheritance / structural**
@@ -821,7 +825,7 @@ The host owns timers, callbacks, child components, submenu slots, and overlay le
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Known ownership graph was re-read in the audited checkout. X007 remains KEEP HARD; no source deletion or upstream absorption experiment was attempted. Re-audited after the v0.85.1 mouse-parity pass: the Model/Effort async submenu ownership chain is closed by external disposal. Re-verified for the v1.1.0 re-vendor (abe508e1): the Box/Container/SettingsList disposal seams are untouched upstream and the transplant kept every dispose exactly-once guard.
+- Notes: Known ownership graph was re-read in the audited checkout. X007 remains KEEP HARD; no source deletion or upstream absorption experiment was attempted. Re-audited after the v0.85.1 mouse-parity pass: the Model/Effort async submenu ownership chain is closed by external disposal. Re-verified for the v1.1.0 re-vendor (abe508e1): the Box/Container/SettingsList disposal seams are untouched upstream and the transplant kept every dispose exactly-once guard. PR 1: SettingsList submenu disposal coverage was retired when src/components/settings-list.ts was restored byte-identical to the pinned upstream component; Container/Box/Stack/ScrollView/Loader/MouseRegion/overlay disposal remains active and tested.
 
 ### X008 — Serialized terminal color queries with a late-reply tombstone (retired)
 
@@ -1283,11 +1287,11 @@ The former patch changed setIndicator after stop, but the host uses its own Work
 
 ### X014 — Measured line widths cached
 
-- Status: `ACTIVE`
+- Status: `REMOVED_UNUSED`
 - Category: `PERF_HOST_DEPENDENT`
 - Risk: `MEDIUM`
 - Files: `src/layout.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -1302,31 +1306,29 @@ Repeated measureWidth calls should reuse the maximum visible line width for a co
 #### Dependency map
 
 **Vendor internal**
-- Layout context creation, measureWidth callers, and per-frame invalidation share the cache lifetime.
-- Audit note: The cache is scoped to layout work, not a global stale width store.
+- None found (audited).
+- Audit note: Audited layout call sites: maxWidthCache was only initialized in renderLayoutFrame and read/written by measureWidth; no vendor-internal consumer remains.
 
 **Inheritance / structural**
-- Container and layout-node implementations call the shared measureWidth helper.
-- Audit note: No subclass overrides the cache contract.
+- None found (audited).
+- Audit note: No subclass or layout node overrides or exposes the cache; LayoutContext stays private to layout.ts.
 
 **Host**
-- Host transcript and fullscreen render trees exercise package layout measurement repeatedly within a frame.
-- Audit note: The performance consumer is indirect call frequency through package layout components, not a named host import.
+- None found (audited).
+- Audit note: Audited Host src/** and tests: zero references to maxWidthCache; layout measurement is reached only through package-internal measureWidth.
 
 **Public / extension**
-- Extension-rendered components participate in the same layout measurement pass.
-- Audit note: No extension API exposes the cache directly.
+- None found (audited).
+- Audit note: No public or extension API exposes LayoutContext or maxWidthCache.
 
 **Behavioral coupling**
-- same-frame repeated measurement returns the same width
-- cache does not survive a new layout context or width change
-- Audit note: Dropping the cache is a measurable frame-cost regression, not a type failure; current tests and render-churn benchmark provide indirect evidence rather than isolated cache-hit instrumentation.
+- None found (audited).
+- Audit note: The cache was unobservable except through frame cost; the 2026-10-11 A/B benchmark measured 0 cache-serviceable calls per frame with noisy 0.92x-1.05x medians, and measureWidth now matches pinned upstream.
 
 #### Guarding tests
 
-- packages/pi-tui/test/layout.test.ts: indirect measure and scrollbar layout correctness
-- packages/pi-tui/test/render-churn-bench.ts: total layout/render churn with representative workload
-- docs/perf-baseline.md: DIV cache A/B evidence (2026-10-11) — scripts/bench/div-cache-ab.mts, BASE vs NO_LAYOUT_CACHE, 21 paired rounds per width 80/120/160 including the corrected churn fixture (real auto-basis HStack rows; the earlier VStack-of-Texts shape never called measureWidth at all): paired medians 0.92x-1.05x with sign tests 4/21-14/21 (no robust direction), so the fixed 5%/10% retirement thresholds are NOT_PROVEN and the verdict is INCONCLUSIVE; per-frame instrumented counts — auto stack 96 calls / 96 pairs, churn 60/60, host tree 0, aliased 5/2 — i.e. 0 cache-serviceable calls per frame in every reachable shape; equivalence is checked on the painted frame (every byte the alt screen wrote) and is discriminating (measured width x4 fails with HASH MISMATCH, while a +-1 column error is absorbed by allocateStackSizes)
+- packages/pi-tui/test/layout.test.ts: measure and scrollbar layout correctness on the restored upstream measureWidth
+- scripts/bench/div-cache-ab.mts: X039 and X035 workloads remain runnable without the removed X014 family
 
 #### Upstream comparison
 
@@ -1341,8 +1343,8 @@ Repeated measureWidth calls should reuse the maximum visible line width for a co
 
 #### Retirement conditions
 
-- Run a reproducible host transcript/fullscreen benchmark at representative line counts and widths.
-- Retire only if upstream or a replacement has equal or better measured steady-frame cost without stale-width behavior.
+- Product decision: no per-frame maxWidthCache; measureWidth keeps the pinned upstream single-pass renderCached reduce.
+- Recheck only if a future measured workload demonstrates a cache-serviceable repeated width measurement that justifies a new divergence.
 
 #### Replacement mapping
 
@@ -1350,12 +1352,14 @@ Repeated measureWidth calls should reuse the maximum visible line width for a co
 
 #### Retirement evidence
 
-- None recorded.
+- Deletion evidence: LayoutContext.maxWidthCache, its per-frame initialization, and the measureWidth cache lookup/population were removed from packages/pi-tui/src/layout.ts; measureWidth is restored to the pinned upstream single-line implementation.
+- Benchmark evidence: the 2026-10-11 A/B benchmark recorded 0 cache-serviceable measureWidth calls per frame across auto-stack, aliased, churn, and host-tree shapes with paired medians 0.92x-1.05x noise; scripts/bench/div-cache-ab.mts has no X014 workload or reference left.
+- Gate evidence: fork typecheck, full fork tests, fork build, targeted Host tests, gate:pi-surface-compat, gate:pi-divergence-ledger, gate:pi-vendor-diff --strict, root build/typecheck/test:bundle and mise run check pass after deletion.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Confirmed the cache is used through layout call frequency; no import-only unused conclusion was made. The upstream thumb clamp was excluded from ownership.
+- Notes: PR 1 pre-revendor retirement audit: maxWidthCache was deleted after the 2026-10-11 benchmark showed 0 cache-serviceable calls per frame; all dependency classes were re-audited empty and measureWidth matches the pinned upstream baseline.
 
 ### X015 — Dead _lastEventType state
 
@@ -2102,11 +2106,11 @@ Declined editor replacement and seat handoffs need to install normalized text an
 
 ### X024 — Line-head selections copy without emoji-column indent
 
-- Status: `ACTIVE`
+- Status: `SUPERSEDED`
 - Category: `BUGFIX_MISSING_UPSTREAM`
 - Risk: `HIGH`
 - Files: `src/tui-alt-screen.ts`
-- Last audited: `2026-12-02`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -2146,9 +2150,8 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. The hist
 
 #### Guarding tests
 
-- packages/pi-tui/test/tui-alt-screen.test.ts: X024 line-head and mid-line selection copy cases (non-opt-in default view)
-- packages/pi-tui/test/tui-alt-screen.test.ts: X081 logical transcript selection cases (opt-in view bypasses X024)
-- test/tui/fullscreen-transcript-selection.vitest.ts: real product selection journey
+- packages/pi-tui/test/tui-alt-screen.test.ts: line-head and mid-line selection copy preserve painted leading spaces without stripping
+- test/tui/fullscreen-transcript-selection.vitest.ts: X081 ScrollView selectionCopy:'logical' logical transcript copy
 
 #### Upstream comparison
 
@@ -2163,21 +2166,25 @@ Fullscreen transcript lines reserve leading columns for a bullet/emoji. The hist
 
 #### Retirement conditions
 
-- Retire only when every remaining non-opt-in ScrollView consumer no longer needs the synthetic-padding rule (or the rule moves upstream), then remove the 1-3 cell strip and rerun the default-view selection cases.
-- X081 does not retire X024 by itself: the transcript path is only one consumer, and legacy/unmarked rows still execute this rule.
+- Product decision: no 1-3 cell line-head strip anywhere; non-logical and overlay selections copy painted characters verbatim.
+- Fullscreen transcript copy remains owned by X081 ScrollView selectionCopy:'logical'.
+- Recheck only if a future non-logical surface requires synthetic padding stripping and upstream exposes no exact copy hook.
 
 #### Replacement mapping
 
-- None recorded.
+- Fullscreen transcript logical copy -> X081 ScrollView selectionCopy:'logical' owner (guarded by test/tui/fullscreen-transcript-selection.vitest.ts)
+- Non-logical ScrollView line-head copy -> upstream TuiAltScreen verbatim sliceByColumn API without 1-3 space stripping (guarded by packages/pi-tui/test/tui-alt-screen.test.ts)
 
 #### Retirement evidence
 
-- None recorded.
+- Deletion evidence: both X024 branches in packages/pi-tui/src/tui-alt-screen.ts were removed — the legacy fallback in getLogicalSelectionText now assigns sliced verbatim and getActiveSelectionText pushes sliced without the 1-3 space strip.
+- Test evidence: the packages/pi-tui/test/tui-alt-screen.test.ts line-head selection case now asserts leading spaces are preserved, the mid-line control stays intact, and test/tui/fullscreen-transcript-selection.vitest.ts remains green.
+- Gate evidence: fork typecheck, full fork tests, fork build, targeted Host tests, gate:pi-surface-compat, gate:pi-divergence-ledger, gate:pi-vendor-diff --strict, root build/typecheck/test:bundle and mise run check pass after deletion.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Re-audited with X081: X024 is ACTIVE only as the non-opt-in/unmarked-legacy fallback; the transcript fullscreen ScrollView bypasses it. The X024 line-head strip tests still guard the default view, and the X081 tests guard the opt-in bypass.
+- Notes: PR 1 pre-revendor retirement audit: the two legacy line-head 1-3 space stripping branches were deleted and the default-view selection test now guards verbatim copy; X081 keeps logical transcript copy.
 
 ### X025 — Explicit tsdown build config and package rename
 
@@ -2418,8 +2425,8 @@ Retired by product decision (post-PR272 DIV retirement plan, PR A). The former p
 - Status: `ACTIVE`
 - Category: `HARD_HOST_API`
 - Risk: `CRITICAL`
-- Files: `src/tui-alt-screen.ts`, `src/components/scroll-view.ts`, `src/alt-screen-search.ts`, `src/index.ts`
-- Last audited: `2026-11-07`
+- Files: `src/tui-alt-screen.ts`, `src/components/scroll-view.ts`, `src/index.ts`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -2504,7 +2511,7 @@ The host virtual transcript owns paging, search, and the jump-to-latest semantic
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Rechecked the viewport seams, the short-transcript fallthrough, and the added pure-matcher/index root export consumed by the host search highlight/cache; KEEP HARD.
+- Notes: Rechecked the viewport seams, the short-transcript fallthrough, and the added pure-matcher/index root export consumed by the host search highlight/cache; KEEP HARD. PR 1: removed the stale src/alt-screen-search.ts file entry; that file matches the pinned v1.5.0 upstream blob and carries no X028 divergence.
 
 ### X029 — Editor history callbacks
 
@@ -3533,11 +3540,11 @@ filterQuery is the single source of truth for the rendered search box, getFilter
 
 ### X042 — Focusable propagation on Input-owning lists
 
-- Status: `ACTIVE`
+- Status: `MOVED_TO_HOST`
 - Category: `PUBLIC_COMPONENT_CONTRACT`
 - Risk: `HIGH`
 - Files: `src/components/settings-list.ts`
-- Last audited: `2026-12-25`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -3581,14 +3588,9 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 
 #### Guarding tests
 
-- packages/pi-tui/test/settings-list.test.ts: focus/row-budget behavior
-- test/extension/extension-focus-seat.vitest.ts: SurfaceSnapshot.focusedSeat state only (not SettingsList or IME)
-- test/tui/model-picker.vitest.ts: ModelPicker keeps the active search Input focused (CURSOR_MARKER present) and restores physical focus after an approval covers it
-- packages/pi-tui/test/settings-list.test.ts: description-shrink click identity (Case A), search+shrink row offset (Case B), inert chrome (Case C)
-- packages/pi-tui/test/settings-list.test.ts: a main-list press cannot transfer into a newly-created submenu — the press-time submenu generation fences the release/click (a submenu opened by keyboard after the press never receives a fresh-looking activation)
-- packages/pi-tui/test/settings-list.test.ts: a fresh press+click on a live-but-unpainted submenu is rejected; after the submenu is painted, a fresh press+click activates
-- packages/pi-tui/test/settings-list.test.ts: after a submenu CLOSE without a repaint, a main-list click is rejected while the submenu is still painted (stale main hit map fenced); after the repaint the main row is clickable again, and a pre-close press is consumed so it cannot activate after the close repaint
-- packages/pi-tui/test/settings-list.test.ts: X042 — wheel and hover reach a keyboard-opened submenu without a prior left press and do not force focus; wheel reaches a submenu opened by a main-list click
+- test/tui/preset-picker.vitest.ts: RowBudgetAware type consumed from Host src/tui/components/frame.ts
+- test/tui/model-picker.vitest.ts: ModelPicker keeps the active search Input focused and restores physical focus after an approval covers it
+- packages/pi-tui/test/settings-list.test.ts: restored upstream SettingsList search and page-key behavior
 
 #### Upstream comparison
 
@@ -3604,24 +3606,25 @@ List wrappers own the Input or submenu the user actually types into. Focus state
 
 #### Retirement conditions
 
-- Provide equivalent upstream Focusable propagation and nested row-budget semantics, then run IME, cursor marker, submenu, and extension focus lifecycle tests.
+- RowBudgetAware and every Host consumer use the Host-owned interface in src/tui/components/frame.ts.
+- SettingsList is restored to the pinned upstream component; no Host call site depends on the retired focus/submenu propagation.
+- Recheck only if the upstream component gains a Host-consumed focus or submenu contract.
 
 #### Replacement mapping
 
-- SelectList-side Input focus ownership -> moved to Host SearchablePicker (src/tui/pickers/searchable-picker.ts) -> test/searchable-picker.test.ts focus tests
-- remaining vendor-owned seam -> SettingsList focus/row-budget propagation -> packages/pi-tui/test/settings-list.test.ts
+- RowBudgetAware interface -> Host owner src/tui/components/frame.ts RowBudgetAware API (guarded by test/tui/preset-picker.vitest.ts)
+- SettingsList focus/submenu propagation -> retired with zero Host consumers; ModelPicker and PresetPickerPanel own Focusable state directly (guarded by test/tui/model-picker.vitest.ts)
 
 #### Retirement evidence
 
-- SelectList-side focus forwarding removed from the fork; the restored select-list.ts matches the pinned upstream baseline (diff empty)
-- test/searchable-picker.test.ts focus tests green (focused flag reaches the search Input cursor marker)
-- packages/pi-tui/test/settings-list.test.ts focus/row-budget behavior green
-- fork typecheck/test/build, surface compat, divergence ledger, strict vendor diff, root build/typecheck/test:bundle green
+- Move evidence: RowBudgetAware lives in src/tui/components/frame.ts and Host imports in src/tui-app.ts, src/tui/pickers/model-picker.ts, src/tui/pickers/preset-picker.ts and test/tui/preset-picker.vitest.ts point to the Host owner.
+- Restoration evidence: packages/pi-tui/src/components/settings-list.ts matches the pinned v1.5.0 blob f9a26365568127461c47a07a37dcb42c140a3ac5 byte-for-byte (blob b5e4d1b8ce6d4e105c6b52f5e8c4d61779a10c5b), and src/index.ts exports only SettingItem, SettingsList and SettingsListTheme from it.
+- Gate evidence: Host model-picker and preset-picker tests, fork typecheck, full fork tests, fork build, gate:pi-surface-compat, gate:pi-divergence-ledger, gate:pi-vendor-diff --strict, root build/typecheck/test:bundle and mise run check pass.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: The SelectList side moved to Host SearchablePicker; the record covers the SettingsList vendor seam. Re-verified for the v1.1.0 re-vendor (abe508e1, where upstream #10067 was adopted while focus forwarding stayed). The old theme submenu is retired. Fork SettingsList tests guard nested focus and row-budget behavior; host ModelPicker tests guard its own SearchablePicker focus path. 2026-12-25 batch 09: narrowed the submenu pressed-generation gate to drag/release/click and stopped wheel/hover from forcing focus.
+- Notes: PR 1 pre-revendor retirement audit: the SettingsList fork hunk was removed, RowBudgetAware moved to the Host frame owner, and the upstream SettingsList blob was restored byte-identically. The old SettingsList tests and Host openSettings wrapper were retired.
 
 ### X043 — Deferred viewport input listener registration
 
@@ -5176,11 +5179,11 @@ The host decides Dark/Light from the terminal's default BACKGROUND only. Upstrea
 
 ### X061 — Structured value parts and a reserved label column for the SettingsList value slot
 
-- Status: `ACTIVE`
+- Status: `REMOVED_UNUSED`
 - Category: `PUBLIC_COMPONENT_CONTRACT`, `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/settings-list.ts`, `src/index.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -5198,32 +5201,28 @@ The original first-party state chips (`[current]`/`[default]`) used the vendored
 #### Dependency map
 
 **Vendor internal**
-- `fitValueParts` and `SettingsList.stateReserveWidth` are private to `settings-list.ts`; no other vendored component reads `valueParts`.
-- `SettingsListTheme.value` still wraps the joined parts, so the existing `selected ? primary : textDim` paint contract is unchanged.
-- Audit note: No vendor-internal consumer changes; the renderer is the single owner of the layout math.
+- None found (audited).
+- Audit note: No vendor-internal consumer read valueParts or fitValueParts; both were removed with the restored upstream SettingsList.
 
 **Inheritance / structural**
 - None found (audited).
-- Audit note: No inheritance edge is introduced or relied on.
+- Audit note: No inheritance edge depended on structured value parts or label clamping.
 
 **Host**
-- src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList.
-- Audit note: The former first-party theme and preset chip renderers no longer consume this vendor slot. The public component contract and fork behavior remain unchanged.
+- None found (audited).
+- Audit note: Audited Host src/** and tests: zero production callers; the only wrapper, TuiApp.openSettings, had zero production callers and was deleted, and no Host component passes valueParts.
 
 **Public / extension**
-- The additive `SettingValuePart` type and `valueParts` field are structural members of the public component contract; the bundled declaration rolls up through `src/index.ts` and stays inside the allowlisted entry regions.
-- Audit note: Additive only: no existing member is repurposed or removed.
+- None found (audited).
+- Audit note: SettingValuePart and valueParts were removed from the package entry; no public extension consumer referenced them.
 
 **Behavioral coupling**
-- whole-part keep/drop with trailing-`text` trimming
-- label clamp with `…` (no row overflow)
-- chip reservation down to the 44-column floor; no cached width (per-render, so a resize reflows)
-- the value field's plain-string path is unchanged; the label-column clamp applies to every row
-- Audit note: The reservation is a budget, not an exception: the chip outranks the label's tail (spec §6.4/§8, Owner decision 2026-10-14).
+- None found (audited).
+- Audit note: The label clamp and whole-part rendering no longer exist; settings-list.ts matches the pinned upstream renderer.
 
 #### Guarding tests
 
-- packages/pi-tui/test/settings-list.test.ts: `keeps a state chip whole and drops the rest whole, never leaving a dangling separator` (no `[curre` and no dangling separator at 60/45/15/14 cells); `reserves one whole chip by clipping a label wider than its column (no row overflow)` (the chip survives at 40 and 120 cells); `clamps a label wider than its column even without value parts`; `leaves currentValue and the values cycle untouched (the parts are a display fact)`; `reflows both chips back after a wide → narrow → wide resize (no cached width)`
+- packages/pi-tui/test/settings-list.test.ts: restored upstream search and page-key cases remain; the fork-only valueParts cases were retired
 
 #### Upstream comparison
 
@@ -5238,8 +5237,9 @@ The original first-party state chips (`[current]`/`[default]`) used the vendored
 
 #### Retirement conditions
 
-- Upstream gains a structured value slot with whole-unit drops plus a label clamp (or a per-width value provider a call site can shape correctly).
-- Or the host stops placing state chips in a vendored fixed-width value slot.
+- Product decision: no structured valueParts slot and no label-clamp divergence; SettingsList renders from the pinned upstream implementation.
+- Keep packages/pi-tui/src/components/settings-list.ts byte-identical to upstream and keep SettingValuePart out of the package entry.
+- Recheck only if a future product surface needs whole-unit value chips and cannot shape the value string through the public theme API.
 
 #### Replacement mapping
 
@@ -5247,20 +5247,22 @@ The original first-party state chips (`[current]`/`[default]`) used the vendored
 
 #### Retirement evidence
 
-- None recorded.
+- Deletion evidence: SettingValuePart, fitValueParts, the label-clamp logic and the fork-only valueParts tests were removed; packages/pi-tui/src/components/settings-list.ts is byte-identical to pinned v1.5.0 blob b5e4d1b8ce6d4e105c6b52f5e8c4d61779a10c5b, and src/index.ts no longer exports SettingValuePart.
+- Audit evidence: zero Host production callers of valueParts or SettingValuePart; the zero-caller TuiApp.openSettings wrapper and settingsListTheme were deleted and the /settings workspace keeps all five real legs green.
+- Gate evidence: fork typecheck, full fork tests, fork build, targeted Host tests, gate:pi-surface-compat, gate:pi-divergence-ledger, gate:pi-vendor-diff --strict, root build/typecheck/test:bundle and mise run check pass.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Introduced in PR #309 (rollout PR5b) after the external review P2 (a chip cut or pushed out of the row on supported narrow frames). Scope checked against every SettingsList caller, the fork's own value-paint theme, the real-overlay frames at 120/67/66/59/58/57/56/52/48/44 columns, the over-wide-label case at 120 and 44 columns, and the mouse hit map after a resize.
+- Notes: PR 1 pre-revendor retirement audit: zero production consumers; the fork-only structured value slot was removed and settings-list.ts restored byte-identical to pinned v1.5.0. The deleted TuiApp.openSettings had no production callers.
 
 ### X062 — A row's search basis kept separate from its painted label
 
-- Status: `ACTIVE`
+- Status: `REMOVED_UNUSED`
 - Category: `PUBLIC_COMPONENT_CONTRACT`, `BUGFIX_MISSING_UPSTREAM`
 - Risk: `MEDIUM`
 - Files: `src/components/settings-list.ts`
-- Last audited: `2026-11-07`
+- Last audited: `2026-12-29`
 - Baseline compared: `earendil-works/pi@f9a26365568127461c47a07a37dcb42c140a3ac5`
 
 #### Why it exists
@@ -5275,31 +5277,28 @@ A SettingsList caller can abbreviate a long row label for its column, but search
 #### Dependency map
 
 **Vendor internal**
-- `applyFilter` is the only search entry in the fork; no other vendored component reads `searchText` or filters on a label.
-- The rendered label is untouched: `renderItemWindow` still truncates `item.label` to the label column with `…` (X061), so `searchText` is a filter-only field and changes no paint.
-- Audit note: No vendor-internal consumer changes; the search predicate is the single owner of the field.
+- None found (audited).
+- Audit note: No vendor-internal consumer read searchText; applyFilter was restored to the upstream label-only search.
 
 **Inheritance / structural**
 - None found (audited).
-- Audit note: No inheritance edge is introduced or relied on.
+- Audit note: No inheritance edge depended on searchText.
 
 **Host**
-- src/tui-app.ts openSettings accepts the SettingItem shape and mounts SettingsList.
-- Audit note: The former first-party abbreviated SettingsList rows have moved to other presentation owners. SearchablePicker searchText is a separate host contract. The vendor field is optional and preserves label-only search when absent.
+- None found (audited).
+- Audit note: Audited Host src/** and tests: zero callers of searchText; TuiApp.openSettings was deleted and Host pickers keep their own SearchablePicker search contract.
 
 **Public / extension**
-- `searchText` is an optional structural member of the public `SettingItem`; it rolls up through the existing `SettingItem` export in `src/index.ts` inside the allowlisted entry regions — no new export and no entry-graph change.
-- Audit note: Additive only: no existing member is repurposed or removed.
+- None found (audited).
+- Audit note: searchText was removed from SettingItem; no public extension consumer referenced it.
 
 **Behavioral coupling**
-- a row that declares `searchText` is found by a keyword from the middle of its complete text while painting the abbreviation
-- a row that declares none is found exactly as before (label-only), so the change is inert for every existing caller
-- the filter result set, the selected index reset and `recomputeVisibleBudget()` are unchanged
-- Audit note: The split answers one question — what text may the user type to find this row — and never touches identity, ordering or the write path.
+- None found (audited).
+- Audit note: Absent searchText, upstream search on item.label is the sole SettingsList search behavior.
 
 #### Guarding tests
 
-- packages/pi-tui/test/settings-list.test.ts: `filters on searchText when the painted label is an abbreviation` (a row painting `Classic Dark…l Edition v9` is still found by the middle keyword `quasar` declared in `searchText`); `keeps the label as the search basis when no searchText is declared` (the same query answers `No matching settings`), which is also the mutation witness for the split
+- packages/pi-tui/test/settings-list.test.ts: restored upstream search and page-key cases remain; the fork-only searchText cases were retired
 
 #### Upstream comparison
 
@@ -5314,8 +5313,9 @@ A SettingsList caller can abbreviate a long row label for its column, but search
 
 #### Retirement conditions
 
-- Upstream gains a per-row search basis distinct from the painted label (or a structured row model where the search text is a separate field).
-- Or the host stops abbreviating a row label, so the painted label is again the complete name.
+- Product decision: no searchText split on the vendored SettingsList; Host pickers own their search fields.
+- Keep settings-list.ts byte-identical to upstream and keep the label as the only SettingsList search basis.
+- Recheck only if a Host surface returns to the vendored SettingsList with an abbreviated painted label.
 
 #### Replacement mapping
 
@@ -5323,12 +5323,14 @@ A SettingsList caller can abbreviate a long row label for its column, but search
 
 #### Retirement evidence
 
-- None recorded.
+- Deletion evidence: SettingItem.searchText and the fork searchText filter branch were removed; packages/pi-tui/src/components/settings-list.ts is byte-identical to pinned v1.5.0 blob b5e4d1b8ce6d4e105c6b52f5e8c4d61779a10c5b, and the X062 fork tests were retired.
+- Audit evidence: zero Host production callers of searchText; Host SearchablePicker retains its own search contract and the /settings workspace keeps all five real legs green.
+- Gate evidence: fork typecheck, full fork tests, fork build, targeted Host tests, gate:pi-surface-compat, gate:pi-divergence-ledger, gate:pi-vendor-diff --strict, root build/typecheck/test:bundle and mise run check pass.
 
 #### Audit record
 
 - Scope: `vendor-internal`, `inheritance-structural`, `host`, `public-extension`, `behavioral`, `tests`
-- Notes: Introduced in PR #309 after the abbreviated label broke search in first-party pickers. Those first-party SettingsList rows are retired. The retained SettingsList field and label-only fallback are guarded by fork component tests, not the newer host pickers.
+- Notes: PR 1 pre-revendor retirement audit: zero production consumers; the fork-only searchText field and filter were removed and settings-list.ts restored byte-identical to pinned v1.5.0.
 
 ### X063 — A read-only Down-boundary seam on the Editor's own visual-line classifier
 

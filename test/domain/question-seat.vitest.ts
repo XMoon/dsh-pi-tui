@@ -383,39 +383,31 @@ test('aborting a question restores the editor without any key input', async () =
   assert.ok(!view.includes('Proceed?'), `stale question frame after abort:\n${view}`)
 })
 
-test('a question flow suspends the settings panel and restores it on settle', async () => {
+test('a question flow suspends a picker overlay and restores it on settle', async () => {
   const { vt, app } = startApp()
-  app.openSettings(
-    [{ id: 'a', label: 'Settings row A', description: 'desc', currentValue: '' }],
-    () => {},
-    () => {},
-  )
+  app.openPicker([{ value: 'a', label: 'Picker row A' }], () => {}, () => {})
   await vt.waitForRender()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
   let view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Settings row A'), `settings missing before question:\n${view}`)
+  assert.ok(view.includes('Picker row A'), `picker missing before question:\n${view}`)
   const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
   assert.ok(view.includes('Proceed?'), `question missing:\n${view}`)
-  assert.ok(!view.includes('Settings row A'), `settings must be suspended while the question is up:\n${view}`)
-  // The question is answerable while the settings panel is hidden.
+  assert.ok(!view.includes('Picker row A'), `picker must be suspended while the question is up:\n${view}`)
+  // The question is answerable while the picker overlay is hidden.
   vt.sendInput('1')
   await vt.waitForRender()
   vt.sendInput('\r')
   assert.deepEqual(await promise, [{ id: 'q1', selected: ['Yes'] }])
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Settings row A'), `settings must return after the question:\n${view}`)
+  assert.ok(view.includes('Picker row A'), `picker must return after the question:\n${view}`)
 })
 
 test('an approval arriving during a question is suspended and revealed in order', async () => {
   const { vt, app } = startApp()
-  app.openSettings(
-    [{ id: 'a', label: 'Settings row A', description: 'desc', currentValue: '' }],
-    () => {},
-    () => {},
-  )
+  app.openPicker([{ value: 'a', label: 'Picker row A' }], () => {}, () => {})
   await vt.waitForRender()
   const question = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
@@ -425,7 +417,7 @@ test('an approval arriving during a question is suspended and revealed in order'
   let view = vt.getViewport().map(strip).join('\n')
   assert.ok(!view.includes('Approve bash?'), `approval must stay hidden under the question:\n${view}`)
   // Settle the question: the approval appears (it was created while the
-  // question owned the modal front), the settings stay hidden beneath it.
+  // question owned the modal front), the picker stays hidden beneath it.
   vt.sendInput('1')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -433,31 +425,27 @@ test('an approval arriving during a question is suspended and revealed in order'
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
   assert.ok(view.includes('Approve bash?'), `approval must appear after the question:\n${view}`)
-  assert.ok(!view.includes('Settings row A'), `settings must stay hidden under the approval:\n${view}`)
-  // Rejecting the approval restores the settings beneath it.
+  assert.ok(!view.includes('Picker row A'), `picker must stay hidden under the approval:\n${view}`)
+  // Rejecting the approval restores the picker beneath it.
   vt.sendInput('n')
   assert.equal(await approval, 'rejected')
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
-  assert.ok(view.includes('Settings row A'), `settings must return after the approval:\n${view}`)
+  assert.ok(view.includes('Picker row A'), `picker must return after the approval:\n${view}`)
 })
 
 test('closing a suspended overlay during a question must not revive it', async () => {
   const { vt, app } = startApp()
-  const close = app.openSettings(
-    [{ id: 'a', label: 'Settings row A', description: 'desc', currentValue: '' }],
-    () => {},
-    () => {},
-  )
+  const picker = app.openPicker([{ value: 'a', label: 'Picker row A' }], () => {}, () => {})
   await vt.waitForRender()
   const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
-  // Close the suspended settings programmatically while the question is up.
-  close()
+  // Close the suspended picker programmatically while the question is up.
+  picker.close()
   await vt.waitForRender()
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '')
   let view = vt.getViewport().map(strip).join('\n')
-  assert.ok(!view.includes('Settings row A'), `settings must stay hidden:\n${view}`)
+  assert.ok(!view.includes('Picker row A'), `picker must stay hidden:\n${view}`)
   // Settling the question must NOT revive the closed overlay.
   vt.sendInput('1')
   await vt.waitForRender()
@@ -465,7 +453,7 @@ test('closing a suspended overlay during a question must not revive it', async (
   await promise
   await vt.waitForRender()
   view = vt.getViewport().map(strip).join('\n')
-  assert.ok(!view.includes('Settings row A'), `a closed overlay must not revive after the question:\n${view}`)
+  assert.ok(!view.includes('Picker row A'), `a closed overlay must not revive after the question:\n${view}`)
 })
 
 test('the embedded keybindings page keeps its query/detail and its ONE last-row bar', async () => {
@@ -557,15 +545,11 @@ test('fullscreen toggle clears the overlay tracking graph (no stale handles)', a
   // a screen-output test cannot distinguish the leak from the fix — only the
   // graph sizes can.
   const { vt, app } = startApp()
-  app.openSettings(
-    [{ id: 'a', label: 'Settings row A', description: 'desc', currentValue: '' }],
-    () => {},
-    () => {},
-  )
+  app.openPicker([{ value: 'a', label: 'Picker row A' }], () => {}, () => {})
   await vt.waitForRender()
   const promise = app.askQuestions([{ id: 'q1', question: 'Proceed?', options: [{ label: 'Yes' }] }])
   await vt.waitForRender()
-  // Before the toggle: the settings overlay is suspended under the question.
+  // Before the toggle: the picker overlay is suspended under the question.
   assert.deepEqual(app.overlayGraphState(), { handles: 1, dependents: 0, suspended: 1 })
   app.setFullscreen(true)
   let view = await viewport(vt)
@@ -574,7 +558,7 @@ test('fullscreen toggle clears the overlay tracking graph (no stale handles)', a
   // (this assertion fails on the pre-fix code, which kept stale
   // overlayDependents / suspendedOverlays entries across the toggle).
   assert.deepEqual(app.overlayGraphState(), { handles: 0, dependents: 0, suspended: 0 })
-  // Settle the question: the destroyed settings must not revive.
+  // Settle the question: the destroyed picker must not revive.
   vt.sendInput('1')
   await vt.waitForRender()
   vt.sendInput('\r')
@@ -582,7 +566,7 @@ test('fullscreen toggle clears the overlay tracking graph (no stale handles)', a
   await vt.waitForRender()
   assert.deepEqual(app.overlayGraphState(), { handles: 0, dependents: 0, suspended: 0 })
   view = await viewport(vt)
-  assert.ok(!view.includes('Settings row A'), `destroyed settings must not revive:\n${view}`)
+  assert.ok(!view.includes('Picker row A'), `destroyed picker must not revive:\n${view}`)
 })
 
 /** Long detail: distinct lines that fit one row at width 100 (the app-level
