@@ -698,6 +698,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
             if (outcomeReason !== undefined) break
             enqueueWrite(segment.text, segment.typed)
           }
+          if (outcomeReason !== undefined) return
         }
         pendingReply = ''
         clearNotice()

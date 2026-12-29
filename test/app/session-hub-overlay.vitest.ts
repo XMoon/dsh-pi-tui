@@ -759,6 +759,54 @@ test('44-column Side and Team rows yield metadata before labels and keep the sta
   assert.ok(lines.every(line => visibleWidth(line) <= 16))
 })
 
+test('truncated CJK Side and Team rows keep the status column right-aligned', () => {
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, { displayTitle: '中文标题', status: 'idle' })]),
+  })
+  side.overlay.setLayout(13, 24, 100)
+  let lines = side.overlay.render(13).map(strip)
+  const sideLine = lines.find(line => line.startsWith('>'))
+  assert.ok(sideLine !== undefined, `Side row is painted:\n${lines.join('\n')}`)
+  assert.ok(sideLine.includes('中…  ‣ Idle'), `Side CJK truncation pads to the edge:\n${sideLine}`)
+  assert.equal(visibleWidth(sideLine), 13)
+
+  const memberTeam: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [] },
+    members: [{ value: 'member:root', id: 'root', name: '中文成员', activity: 'running', kind: 'root', depth: 0 }],
+  }
+  const memberOverlay = makeOverlay({ initialTab: 'team', work: { items: [job()], team: memberTeam } })
+  memberOverlay.overlay.setLayout(16, 24, 100)
+  lines = memberOverlay.overlay.render(16).map(strip)
+  const memberLine = lines.find(line => line.startsWith('>'))
+  assert.ok(memberLine !== undefined, `Team member row is painted:\n${lines.join('\n')}`)
+  assert.ok(memberLine.includes('中…  ‣ Running'), `Team member CJK truncation pads to the edge:\n${memberLine}`)
+  assert.equal(visibleWidth(memberLine), 16)
+
+  const taskTeam: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [{
+      id: 't1',
+      revision: 1,
+      subject: '中文任务标题',
+      description: '',
+      status: 'pending',
+      ready: true,
+      blockedBy: [],
+      writeScopes: [],
+      writeScopeWarnings: [],
+    }] },
+    members: [],
+  }
+  const taskOverlay = makeOverlay({ initialTab: 'team', work: { items: [job()], team: taskTeam } })
+  taskOverlay.overlay.setLayout(14, 24, 100)
+  lines = taskOverlay.overlay.render(14).map(strip)
+  const taskLine = lines.find(line => line.startsWith('>'))
+  assert.ok(taskLine !== undefined, `Team task row is painted:\n${lines.join('\n')}`)
+  assert.ok(taskLine.includes('中…  ‣ Ready'), `Team task CJK truncation pads to the edge:\n${taskLine}`)
+  assert.equal(visibleWidth(taskLine), 14)
+})
+
 test('Side and Team previews use Role 5 fact ink and short session ids while copy keeps the full id', () => {
   const sideSession = 'session-12345678-aaaa-bbbb-cccc-1234567890ab'
   const parentSession = 'session-parent99-1111-2222-3333-444455556666'

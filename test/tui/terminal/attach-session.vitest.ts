@@ -669,6 +669,21 @@ test('Ctrl+] prefix detaches across split chunks for both d and a second Ctrl+]'
   }
 })
 
+test('an input overflow while flushing bytes before a merged prefix stops without painting a prefix bar', async () => {
+  const fixture = await started({ env: { maxInputBytes: 2 } })
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  const barsBefore = statusBars(fixture).length
+  fixture.stdin.emitData('abc\x1dd')
+  const result = await fixture.result
+  assert.equal(result.reason, 'input-overflow')
+  assert.equal(statusBars(fixture).length, barsBefore,
+    'no prefix status bar is painted after the overflow has already stopped the attach')
+  assert.equal(fixture.closeCalls(), 0)
+  assertTerminalRestored(fixture)
+})
+
 test('Ctrl+] Esc and unknown prefix keys cancel without leaking bytes to the PTY', async () => {
   for (const cancel of ['\x1b', 'x'] as const) {
     const { fixture, stream } = await startWithInfo({}, terminalInfo({ origin: 'agent', control: 'user' }))

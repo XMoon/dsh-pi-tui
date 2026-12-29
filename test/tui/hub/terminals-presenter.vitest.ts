@@ -661,6 +661,17 @@ test('44-column agent rows drop chips before squeezing the title and exact-edge 
   assert.deepEqual(calls.attach, [])
 })
 
+test('truncated CJK terminal titles keep the right status column aligned to the width edge', () => {
+  const cjk = terminalInfo({ title: '中文标题', origin: 'user', control: 'user' })
+  const { overlay } = makeHub({ state: termState([cjk]) })
+  overlay.setLayout(16, 24, 100)
+  const lines = plain(overlay.render(16))
+  const row = lines.find(line => line.startsWith('>'))
+  assert.ok(row !== undefined, `selected terminal row is painted:\n${lines.join('\n')}`)
+  assert.ok(row.includes('中…  ‣ Running'), `CJK truncation recomputes right padding:\n${row}`)
+  assert.equal(visibleWidth(row), 16)
+})
+
 test('stacked preview sits below the list divider and both regions reject pointer input', () => {
   const build = terminalInfo({ title: 'Build', cwd: '/work/a' })
   const beta = terminalInfo({ id: BETA_ID, title: 'Beta', cwd: '/work/b' })

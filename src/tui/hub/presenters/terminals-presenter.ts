@@ -187,7 +187,9 @@ export class TerminalsPresenter implements HubTabPresenter {
     const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
     if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${tail}`, width, '…')
     const label = truncateToWidth(rawLabel, labelBudget, '…')
-    return truncateToWidth(`${pointerStyled}${tone(label)} ${tail}`, width, '…')
+    const labelWidth = visibleWidth(label)
+    const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+    return truncateToWidth(`${pointerStyled}${tone(label)}${pad}${tail}`, width, '…')
   }
 
   private failureRow(width: number): HubPriorityRow {

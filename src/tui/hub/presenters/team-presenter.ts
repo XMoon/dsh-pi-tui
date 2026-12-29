@@ -203,7 +203,9 @@ export class TeamPresenter implements HubTabPresenter {
       const labelBudget = Math.max(0, width - 2 - visibleWidth(indent) - tailWidth - 1)
       if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${indent}${statusStyled}`, width, '…')
       const label = truncateToWidth(rawName, labelBudget, '…')
-      return truncateToWidth(`${pointerStyled}${indent}${tone(label)} ${statusStyled}`, width, '…')
+      const labelWidth = visibleWidth(indent) + visibleWidth(label)
+      const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+      return truncateToWidth(`${pointerStyled}${indent}${tone(label)}${pad}${statusStyled}`, width, '…')
     }
     const task = row.task
     const rawLabel = sanitizedPhysicalLine(task.subject)
@@ -228,7 +230,9 @@ export class TeamPresenter implements HubTabPresenter {
     const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
     if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${tail}`, width, '…')
     const label = truncateToWidth(rawLabel, labelBudget, '…')
-    return truncateToWidth(`${pointerStyled}${tone(label)} ${tail}`, width, '…')
+    const labelWidth = visibleWidth(label)
+    const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+    return truncateToWidth(`${pointerStyled}${tone(label)}${pad}${tail}`, width, '…')
   }
 
   private renderSearchRow(width: number): string {
