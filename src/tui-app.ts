@@ -6357,7 +6357,7 @@ export class TuiApp {
     // first frame. app.requestRender routes to the ACTIVE screen.
     this.working = new WorkingIndicator(() => this.requestRender(), {
       ...(options.workingIntervalMs === undefined ? {} : { intervalMs: options.workingIntervalMs }),
-      isEmbedded: () => this.editorSeat?.occupant === this.editor,
+      isEmbedded: () => this.editorSeatHolder.currentEditor().id === 'host',
     })
     // The startup icon style decides the default animation frames (the
     // guard keeps any explicit custom frames untouched).

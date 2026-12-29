@@ -52,9 +52,9 @@ export interface WorkingIndicatorOptions {
   /**
    * When true, the working indicator is currently painted inside another
    * component (the host TuiEditor's top border) and its own standalone row
-   * renders zero lines. Evaluated live on every render so seat swaps
-   * (plugin editor, Question/Approval/SaveLocation, Ctrl+R History) fall back
-   * to the standalone row automatically without extra state sync.
+   * renders zero lines. Evaluated live on every render so a plugin editor
+   * handoff falls back to the standalone row automatically (matching pi's
+   * isEmbeddedStatus semantics) without extra state sync.
    */
   isEmbedded?: () => boolean
 }

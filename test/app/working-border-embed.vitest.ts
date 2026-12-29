@@ -12,8 +12,10 @@ import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { EditorRegistry } from '../../src/extension/internal/editor-registry.ts'
 import type { ExtensionEditor } from '../../src/extension/public-types.ts'
+import { createRemoteHistorySeat, type RemoteHistorySeatOptions } from '../../src/runtime/history-search-seat.ts'
 import { WorkingIndicator } from '../../src/tui/components/working-indicator.ts'
-import { TuiApp } from '../../src/tui-app.ts'
+import { TuiApp, type HistoryOpenScope } from '../../src/tui-app.ts'
+import type { HistorySearchReadPort } from '../../src/runtime/history-search-read-port.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
@@ -23,12 +25,44 @@ afterEach(() => {
 
 const strip = (line: string): string => stripTerminalSequences(line)
 
-function startApp(width = 100, height = 24, options: { editorRegistry?: EditorRegistry } = {}): { vt: VirtualTerminal; app: TuiApp } {
+function startApp(width = 100, height = 24, options: NonNullable<ConstructorParameters<typeof TuiApp>[2]> = {}): { vt: VirtualTerminal; app: TuiApp } {
   const vt = new VirtualTerminal(width, height)
   const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, options)
   app.start()
   startedApps.add(app)
   return { vt, app }
+}
+
+const fakeDiag = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, dispose: () => {} }
+
+const historyRead: HistorySearchReadPort = {
+  async search() {
+    return { kind: 'ready', generation: 'gen-1', items: [], nextCursor: null }
+  },
+  async readText() {
+    return { kind: 'unavailable', reason: 'not-found' }
+  },
+  async readSessionRecall() {
+    return { kind: 'ready', sessionId: 'session-history', items: [] }
+  },
+}
+
+function createHistoryScope(isCurrent: () => boolean): NonNullable<HistoryOpenScope['remote']> {
+  let disposed = false
+  const listeners = new Set<() => void>()
+  return {
+    initialScope: 'all',
+    directory: () => ({ available: false, reason: 'directory-unavailable' }),
+    isCurrent: () => !disposed && isCurrent(),
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    dispose: () => {
+      disposed = true
+      listeners.clear()
+    },
+  }
 }
 
 function viewLines(vt: VirtualTerminal): string[] {
@@ -220,4 +254,50 @@ test('a plugin editor takeover moves the working status to its standalone row an
   assert.ok(rows[workingRow]!.includes('── '), `working status must return to the top border:\n${rows[workingRow]}`)
   assert.ok(rows[workingRow + 1]?.includes('❯'), `host prompt must return below the border:\n${rows.join('\n')}`)
   assert.equal(rows.filter(row => row.includes('Working...')).length, 1)
+})
+
+test('a temporary History seat keeps the working status quiet and restores the top border on close', async () => {
+  const { vt, app } = startApp(80, 24, {
+    historySearchRead: historyRead,
+    historySearchDiag: fakeDiag,
+    historySeatFactory: (options: unknown) => createRemoteHistorySeat({
+      ...(options as RemoteHistorySeatOptions),
+      debounceMs: 5,
+    }),
+    captureHistoryScope: () => {
+      const isCurrent = (): boolean => true
+      return {
+        sessionId: undefined,
+        isCurrent,
+        remote: createHistoryScope(isCurrent),
+      }
+    },
+  })
+  app.setWorking(true)
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  let rows = viewLines(vt)
+  let workingRow = rows.findIndex(row => row.includes('Working...'))
+  assert.ok(workingRow >= 0, `embedded working status missing:\n${rows.join('\n')}`)
+  assert.ok(rows[workingRow]!.includes('── '), 'host editor must embed the working status')
+  assert.equal(fullscreenWorkingHeight(app), 0)
+
+  vt.sendInput('\x12') // Ctrl+R opens History in the editor seat.
+  await vt.waitForRender()
+  rows = viewLines(vt)
+  assert.ok(rows.some(row => row.includes('Input History')), `History tenant missing:\n${rows.join('\n')}`)
+  assert.equal(app.focusSeatForTest(), 'editor-panel')
+  assert.equal(rows.filter(row => row.includes('Working...')).length, 0,
+    `a temporary seat occupant must not spawn a standalone working row:\n${rows.join('\n')}`)
+  assert.equal(fullscreenWorkingHeight(app), 0, 'History keeps the working chrome at zero rows')
+
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  rows = viewLines(vt)
+  workingRow = rows.findIndex(row => row.includes('Working...'))
+  assert.ok(workingRow >= 0, `closing History must restore the embedded status:\n${rows.join('\n')}`)
+  assert.ok(rows[workingRow]!.includes('── '), `working status must return to the top border:\n${rows[workingRow]}`)
+  assert.ok(rows[workingRow + 1]?.includes('❯'), `host prompt must return below the border:\n${rows.join('\n')}`)
+  assert.equal(rows.filter(row => row.includes('Working...')).length, 1)
+  assert.equal(fullscreenWorkingHeight(app), 0, 'closing History keeps the working chrome embedded at zero rows')
 })
