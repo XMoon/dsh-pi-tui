@@ -1,5 +1,6 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
+import { performance } from "node:perf_hooks";
 import type { Terminal, TerminalProgressState } from "@xmoon76/pi-tui";
 
 // Extract Terminal class from the module
@@ -20,6 +21,8 @@ export class VirtualTerminal implements Terminal {
 	/** Test hook: every raw chunk written to the terminal, in order — the
 	 * FINAL terminal-bound bytes (framing, colors and payload alike). */
 	readonly writes: string[] = [];
+	private lastWriteAt = 0;
+	private readonly writeWaiters = new Set<() => void>();
 	/** U1 synchronous process-exit restoration; tests install a spy, while an
 	 * unset member keeps the runtime-capability semantics of the real sink. */
 	restoreOnExit?: (before: string, after: string) => void;
@@ -58,7 +61,9 @@ export class VirtualTerminal implements Terminal {
 
 	write(data: string): void {
 		this.writes.push(data);
+		this.lastWriteAt = performance.now();
 		this.xterm.write(data);
+		for (const waiter of [...this.writeWaiters]) waiter();
 	}
 
 	get columns(): number {
@@ -344,8 +349,27 @@ export class VirtualTerminal implements Terminal {
 
 	/** Wait for TUI's throttled render pipeline to settle. */
 	async waitForRender(): Promise<void> {
+		const writesBefore = this.writes.length;
 		await new Promise<void>((resolve) => process.nextTick(resolve));
 		await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		if (this.writes.length === writesBefore && this.lastWriteAt > 0) {
+			const remainingMs = Math.ceil(130 - (performance.now() - this.lastWriteAt));
+			if (remainingMs > 0) {
+				await new Promise<void>((resolve) => {
+					let settled = false;
+					let timer: NodeJS.Timeout;
+					const done = (): void => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						this.writeWaiters.delete(done);
+						resolve();
+					};
+					this.writeWaiters.add(done);
+					timer = setTimeout(done, remainingMs);
+				});
+			}
+		}
 		await this.flush();
 	}
 
