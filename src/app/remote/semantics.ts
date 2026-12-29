@@ -321,7 +321,11 @@ export interface RemoteRuntimeSource {
   /** The ONE shared Client jobs service (the Job observation adapter). */
   readonly jobs: RemoteJobObservationSource
   /** The ONE shared Connection generation source. */
-  readonly connection: { readonly generation: RemoteConnectionGenerationSource }
+  readonly connection: {
+    readonly generation: RemoteConnectionGenerationSource
+    /** Optional generic logical RPC seat; the real ConnectionHandle supplies it. */
+    readonly rpc?: RemoteConnectionRpcSource
+  }
   /** The official reconnecting Workspace stream source: the SAME
    *  `ClientRemote.$stream` receiver and the SAME installation's
    *  `RemoteStreamCarrierError` constructor (see
@@ -332,6 +336,19 @@ export interface RemoteRuntimeSource {
    *  `undefined` means the composition never proved an initial generation, so
    *  a `phase=ready` list can never be claimed as a fresh `running` baseline. */
   readonly initialGeneration: RemoteConnectionGeneration | undefined
+}
+
+/** Narrow generic logical RPC face consumed by the optional Timeline adapter. */
+export interface RemoteConnectionRpcSource {
+  call(
+    channel: string,
+    endpoint: string,
+    payload: unknown,
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly value: unknown }
+    | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details?: object } }
+  >
 }
 
 /**

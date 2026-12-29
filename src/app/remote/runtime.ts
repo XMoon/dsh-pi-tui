@@ -37,6 +37,8 @@ import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-compl
 import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 import { RemoteSidechatPort, type RemoteSidechatNamespace } from '../../runtime/remote/sidechat-remote.ts'
 import { RemoteWorktreePort, type RemoteWorktreeUiNamespace } from '../../runtime/remote/worktree-remote.ts'
+import { RemoteTimelinePort, type RemoteTimelinePortOptions } from '../../runtime/timeline/timeline-remote.ts'
+import { loadTimelineHeadless } from '../../runtime/timeline/loader.ts'
 
 /** Compile-time proof that the shared Client runtime source satisfies the
  *  Remote ConfigPort's narrow source face (never called; referenced by the
@@ -230,6 +232,18 @@ export async function createRemoteBackendRuntime(
       generation: options.runtime.connection.generation,
     })
     unwind.push(() => worktree.dispose())
+    const timeline = new RemoteTimelinePort({
+      sessions: options.runtime.sessions as unknown as RemoteTimelinePortOptions['sessions'],
+      remote: { session: options.runtime.remote.session },
+      connection: {
+        generation: options.runtime.connection.generation,
+        ...(options.runtime.connection.rpc === undefined ? {} : { rpc: options.runtime.connection.rpc }),
+      },
+      sessionWriter: semantics.sessionWriter,
+      settings: config.timeline,
+      loadHeadless: loadTimelineHeadless,
+    })
+    unwind.push(() => timeline.dispose())
     let disposed = false
     const dispose = (): void => {
       if (disposed) return
@@ -315,6 +329,7 @@ export async function createRemoteBackendRuntime(
         ),
         sidechat,
         worktree,
+        timeline,
       }),
       semantics,
       dispose,

@@ -1731,6 +1731,8 @@ export interface HostCommandSubmissionDeps {
   readonly shouldConsumeAdvertisedMiss: (execution: HostCommandExecutionLike | undefined, planeAdvertised: boolean) => boolean
   readonly isIndeterminateSkillWrite: (error: unknown) => boolean
   readonly startArtifactSave: (name: 'export' | 'transcript') => void
+  /** Notify the composition after an official Host command settles success. */
+  readonly onHostCommandSucceeded?: (name: string, scope: LiveSessionScope) => void
   readonly submitPrompt: (
     submission: PromptSubmission,
     options?: { readonly releaseReservation?: () => void },
@@ -2042,6 +2044,7 @@ export function executeHostCommandSubmission(
           deps.consumeDraftAttachments(text)
           const commandName = input.parsedName
           if (commandName === 'export' || commandName === 'transcript') deps.startArtifactSave(commandName)
+          if (commandName !== undefined) deps.onHostCommandSucceeded?.(commandName, scope)
         } else {
           if (draftDisposition !== 'restored' && draftDisposition !== 'suppressed') {
             deps.restoreSubmissionDraft(text, submitRequestId, input.staleSubject)

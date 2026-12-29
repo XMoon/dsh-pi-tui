@@ -150,7 +150,7 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
     '- insert:',
     '    - id: split-process-host-work',
     `      name: '${pathToFileURL(fixturePath).href}'`,
-    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.shellPolicyPatches === true ? ', settings' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
+    `      inject: [llm, tools, jobs, subagents, agents, typertGateway, connection, skills${options.shellPolicyPatches === true || options.enableTimeline === true ? ', settings' : ''}${options.enableTimeline === true ? ', pluginManager' : ''}${options.fileProbe === true || options.imageProbe === true ? ', attachments' : ''}${options.imageProbe === true ? ', agentDefaultModel' : ''}${options.markdownProbe === true ? ', workingDirectory' : ''}${options.mcpManagerProbe === true ? ', mcpManager' : ''}]`,
     '- id: agent-default-model',
     '  config:',
     '    provider: c1-qualification',
@@ -192,6 +192,12 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
       '    fullscreen: on',
       '',
     ] : []),
+    ...(options.enableTimeline === true ? [
+      '- id: pi-tui-preferences',
+      '  config:',
+      '    fullscreen: on',
+      '',
+    ] : []),
   ]
   const patchPath = join(workDir, 'm4-c1-work.patch.yml')
   writeFileSync(patchPath, rows.join('\n'), { mode: 0o600 })
@@ -219,6 +225,22 @@ export function writeC1WorkFixture(profileDir, workDir, options = {}) {
   const policyPatches = options.shellPolicyPatches === true
     ? { bypassPatchPath: policyPatchPath('bypass'), sandboxPatchPath: policyPatchPath('sandbox') }
     : {}
+  if (options.enableTimeline === true) {
+    // Timeline is enabled through profile-level bundle selection (the same
+    // public profile manifest layer the Plugin Manager edits), never through
+    // a `--patch` extra overlay, so Host `setBundleEnabled(false|true)` can
+    // genuinely unload and reload it on the live Host.
+    const manifestPath = join(profileDir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    const bundles = manifest.dsh?.profile?.bundles ?? []
+    if (!bundles.includes('@deepseek-ai/dsh-timeline')) {
+      manifest.dsh = {
+        ...manifest.dsh,
+        profile: { ...manifest.dsh?.profile, bundles: [...bundles, '@deepseek-ai/dsh-timeline'] },
+      }
+      writeFileSync(manifestPath, JSON.stringify(manifest, undefined, 2) + '\n', { mode: 0o600 })
+    }
+  }
   // T52: a profile-scoped override of the REAL `standard` preset. The
   // generated preset patch is the canonical plugin list; only the
   // `tool-ask-user` row switches to its official timed mode (1s foreground

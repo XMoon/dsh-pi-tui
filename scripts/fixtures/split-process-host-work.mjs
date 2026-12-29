@@ -31,7 +31,11 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'm4-c1-host-work'
-export const inject = ['llm', 'tools', 'jobs', 'subagents', 'agents', 'sessions', 'sessionQuery', 'workingDirectory', 'typertGateway', 'connection', 'commands', 'attachments']
+export const inject = [
+  'llm', 'tools', 'jobs', 'subagents', 'agents', 'sessions', 'sessionQuery',
+  'workingDirectory', 'typertGateway', 'connection', 'commands', 'attachments',
+  ...(process.env.C1_SCENARIO === 'timeline' ? ['pluginManager', 'settings'] : []),
+]
 
 /**
  * ACP-C selects this fixture through three fixed new scenarios. The flag
@@ -84,6 +88,9 @@ const SCENARIOS = new Set([
   // composed by the Host overlay; this row only keeps the offline model route
   // available for the prompt that waits for the worktree.
   'worktree',
+  // Native Timeline qualification: real timeline_* and todo_write tools,
+  // PTC nested timeline_tasks and live Host Plugin Manager bundle toggles.
+  'timeline',
 ])
 
 /**
@@ -756,6 +763,7 @@ class C1Model extends LlmAdapter {
     this.longTurnCount = new Map()
     this.failflowStep = new Map()
     this.childHeld = false
+    this.timelineSteps = new Map()
   }
 
   /** Emit ONE standard provider tool-call block (the same chunk shape every
@@ -913,6 +921,95 @@ class C1Model extends LlmAdapter {
 
     if (this.scenario === 'worktree') {
       yield* this.textAnswer(`worktree scenario answer ${token}`)
+      return
+    }
+
+    if (this.scenario === 'timeline') {
+      if (phaseText.includes('timeline-todo')) {
+        const key = `todo:${sessionId}`
+        if (!this.toolIssued.has(key)) {
+          this.toolIssued.add(key)
+          yield* this.toolCall('todo_write', `timeline-todo-${sessionId}`, {
+            todos: [
+              { content: 'Preserved todo item', status: 'in_progress' },
+              { content: 'Second saved todo', status: 'pending' },
+            ],
+          })
+          return
+        }
+        yield* this.textAnswer(`timeline todo saved ${token}`)
+        return
+      }
+      if (phaseText.includes('timeline-ptc')) {
+        const key = `ptc:${sessionId}`
+        if (!this.toolIssued.has(key)) {
+          this.toolIssued.add(key)
+          yield* this.toolCall('run_code', `timeline-ptc-${sessionId}`, {
+            code: "await tools.timeline_tree({ action: 'start', title: 'PTC Timeline Plan', description: 'PTC nested timeline' }); inspect(await tools.timeline_tasks({ tasks: [{ id: 'ptc-nested', title: 'Nested PTC task', status: 'active', done: [1, 2], weight: 1, note: 'nested update' }] }))",
+            description: 'Nested Timeline task update',
+          })
+          return
+        }
+        yield* this.textAnswer(`timeline ptc complete ${token}`)
+        return
+      }
+      if (phaseText.includes('timeline-receipt')) {
+        const key = `receipt:${sessionId}`
+        if (!this.toolIssued.has(key)) {
+          this.toolIssued.add(key)
+          yield* this.toolCall('timeline_tasks', `timeline-receipt-${sessionId}`, {
+            tasks: [{ id: 'design', title: 'Design Timeline surface', done: [2, 3], note: 'receipt progress update' }],
+          })
+          return
+        }
+        yield* this.textAnswer(`timeline receipt complete ${token}`)
+        return
+      }
+      if (phaseText.includes('timeline-error')) {
+        const key = `error:${sessionId}`
+        if (!this.toolIssued.has(key)) {
+          this.toolIssued.add(key)
+          yield* this.toolCall('timeline_tasks', `timeline-error-${sessionId}`, {
+            tree: 'missing-tree-id',
+            tasks: [{ id: 'missing-task', title: 'Missing task' }],
+          })
+          return
+        }
+        yield* this.textAnswer(`timeline error complete ${token}`)
+        return
+      }
+      if (phaseText.includes('timeline-create')) {
+        const key = `create:${sessionId}`
+        const step = this.timelineSteps.get(key) ?? 0
+        if (step === 0) {
+          this.timelineSteps.set(key, 1)
+          yield* this.toolCall('timeline_tree', `timeline-tree-${sessionId}`, {
+            action: 'start',
+            title: 'Split Timeline Plan',
+            description: 'Qualified native Timeline plan',
+          })
+          return
+        }
+        if (step === 1) {
+          this.timelineSteps.set(key, 2)
+          yield* this.toolCall('timeline_tasks', `timeline-tasks-${sessionId}`, {
+            tasks: [
+              {
+                id: 'design', title: 'Design Timeline surface',
+                description: 'Build the native dock and overlay',
+                status: 'active', done: [1, 3], weight: 2, note: 'in progress',
+              },
+              { id: 'verify', title: 'Verify split host', status: 'pending', done: [0, 1], weight: 1 },
+              { id: 'retired', title: 'Retired branch', status: 'retired', done: [0, 1], note: 'removed for test' },
+            ],
+          })
+          return
+        }
+        this.timelineSteps.set(key, 3)
+        yield* this.textAnswer(`timeline tree created ${token}`)
+        return
+      }
+      yield* this.textAnswer(`timeline scenario answer ${token}`)
       return
     }
 
@@ -2043,6 +2140,65 @@ export async function apply(ctx) {
   let po4eOriginalResolve
   const record = (kind, fields = {}) => {
     appendFileSync(proof, `${JSON.stringify({ kind, scenario, time: Date.now(), pid: process.pid, ...fields })}\n`, { mode: 0o600 })
+  }
+  if (scenario === 'timeline') {
+    const controlDir = join(root, 'timeline-control')
+    mkdirSync(controlDir, { recursive: true, mode: 0o700 })
+    chmodSync(controlDir, 0o700)
+    const seen = new Set()
+    let queue = Promise.resolve()
+    const timer = setInterval(() => {
+      let names
+      try {
+        names = readdirSync(controlDir)
+      } catch {
+        return
+      }
+      for (const name of names) {
+        if (!name.endsWith('.json') || name.endsWith('.result.json') || seen.has(name)) continue
+        seen.add(name)
+        queue = queue.then(async () => {
+          let request
+          try {
+            request = JSON.parse(readFileSync(join(controlDir, name), 'utf8'))
+          } catch (error) {
+            record('timeline-bundle-toggle-error', { error: String(error) })
+            return
+          }
+          const enabled = request.enabled === true
+          try {
+            // Official Host Plugin Manager profile-bundle selection toggle.
+            const result = await ctx.pluginManager.setBundleEnabled('@deepseek-ai/dsh-timeline', enabled)
+            let timelineNamespace = false
+            try {
+              timelineNamespace = ctx.settings.describe().some(descriptor => descriptor.ns === 'timeline-experimental')
+            } catch {
+              timelineNamespace = false
+            }
+            const facts = {
+              id: request.id ?? name,
+              enabled,
+              changed: result.changed,
+              application: result.application,
+              ...(result.restartReason === undefined ? {} : { restartReason: result.restartReason }),
+              ...(result.error === undefined ? {} : { error: result.error }),
+              timelineNamespace,
+            }
+            record('timeline-bundle-toggle', facts)
+            writeFileSync(join(controlDir, `${name.slice(0, -5)}.result.json`), `${JSON.stringify(facts)}\n`, { mode: 0o600 })
+          } catch (error) {
+            const facts = {
+              id: request.id ?? name,
+              enabled,
+              error: error instanceof Error ? error.message : String(error),
+            }
+            record('timeline-bundle-toggle-error', facts)
+            writeFileSync(join(controlDir, `${name.slice(0, -5)}.result.json`), `${JSON.stringify(facts)}\n`, { mode: 0o600 })
+          }
+        })
+      }
+    }, 20)
+    ctx.effect(() => () => clearInterval(timer), 'timeline-bundle-control')
   }
   const allocationRecordCount = () => {
     const service = ctx.get('piTuiSessionAllocation')

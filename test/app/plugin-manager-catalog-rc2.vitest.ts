@@ -316,7 +316,9 @@ test('the current experimental support copy names the real tools and Web-only bo
   const timeline = surfaceOf('@deepseek-ai/dsh-timeline')
   assert.match(timeline, /timeline_\*/u)
   assert.match(timeline, /\/timeline/u)
-  assert.match(timeline, /Web task-tracking view/u)
+  assert.match(timeline, /Timeline dock row/u)
+  assert.match(timeline, /Tasks & Reports overlay/u)
+  assert.match(timeline, /historical task update cards/u)
 
   const forge = surfaceOf('@deepseek-ai/dsh-experimental-forge-bundle')
   assert.match(forge, /Web-only/u)

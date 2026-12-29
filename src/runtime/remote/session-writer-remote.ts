@@ -257,6 +257,7 @@ export class RemoteSessionWriter implements SessionWriter {
     mode: 'queue' | 'steer',
     options?: PromptOptions,
   ): Promise<WriteOutcome> {
+    if (options?.signal?.aborted) return remoteNotDispatched()
     const resolved = this.resolve<undefined>(sessionId)
     if (resolved === undefined) return remoteNotDispatched()
     if ('kind' in resolved) return resolved
@@ -301,7 +302,8 @@ export class RemoteSessionWriter implements SessionWriter {
       if (preflight.needsFileUploads) {
         // File bytes are Client-local. Prove the exact pinned Session and live
         // surface immediately before the first Host upload attempt.
-        if (this.lifetimeSignal?.aborted
+        if (options?.signal?.aborted
+          || this.lifetimeSignal?.aborted
           || generationChanged(this.generation, captured)
           || !Object.is(binding, this.sessions.binding(sessionId))
           || this.admission?.isDispatchAllowed() === false) {
@@ -319,7 +321,8 @@ export class RemoteSessionWriter implements SessionWriter {
         if (serialized.kind === 'unsupported') {
           return { kind: 'unsupported', reason: serialized.reason }
         }
-        if (this.lifetimeSignal?.aborted
+        if (options?.signal?.aborted
+          || this.lifetimeSignal?.aborted
           || generationChanged(this.generation, captured)
           || !Object.is(binding, this.sessions.binding(sessionId))
           || this.admission?.isDispatchAllowed() === false) {
@@ -337,6 +340,7 @@ export class RemoteSessionWriter implements SessionWriter {
         }
         officialRequestId = handle.requestId
       } else {
+        if (options?.signal?.aborted) return remoteNotDispatched()
         // Keep the established no-file order: register the official identity
         // before potentially expensive image serialization.
         try {
@@ -362,7 +366,7 @@ export class RemoteSessionWriter implements SessionWriter {
         }
       }
 
-      if (preflight.needsFileUploads && this.lifetimeSignal?.aborted) {
+      if (preflight.needsFileUploads && (options?.signal?.aborted || this.lifetimeSignal?.aborted)) {
         handle.abandon()
         return remoteNotDispatched()
       }
@@ -370,7 +374,8 @@ export class RemoteSessionWriter implements SessionWriter {
       // file upload, so a same-id release/re-retain cannot substitute a new
       // binding. Connection generation and surface admission remain the final
       // authority immediately before prompt dispatch.
-      if (generationChanged(this.generation, captured)
+      if (options?.signal?.aborted
+        || generationChanged(this.generation, captured)
         || !Object.is(binding, this.sessions.binding(sessionId))) {
         handle.abandon()
         return remoteNotDispatched()
@@ -380,7 +385,7 @@ export class RemoteSessionWriter implements SessionWriter {
         return remoteNotDispatched()
       }
 
-      const result = await binding.session.prompt(serialized.content, mode, undefined, handle.requestId)
+      const result = await binding.session.prompt(serialized.content, mode, options?.signal, handle.requestId)
       if (result.ok) return { kind: 'committed', value: undefined }
       return classifyRemoteWriteFailure(result.error)
     } finally {

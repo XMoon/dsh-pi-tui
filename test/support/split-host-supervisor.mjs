@@ -287,6 +287,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'acp-scoped-mcp-b1',
   'macos-cua',
   'worktree',
+  'timeline',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox',
@@ -6335,6 +6336,15 @@ async function handleStartHost(message) {
     if (scenario === 'worktree' && message.enableWorktree !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST scenario worktree requires enableWorktree')
     }
+    if (message.enableTimeline !== undefined && message.enableTimeline !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST enableTimeline may only be true when set')
+    }
+    if (message.enableTimeline === true && scenario !== 'timeline') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST enableTimeline requires scenario timeline')
+    }
+    if (scenario === 'timeline' && message.enableTimeline !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST scenario timeline requires enableTimeline')
+    }
     inspectWait = message.inspectWait === true
     if (scenario === 'mcp-server-lifecycle') requirePreparedMcpFixtures('lifecycle', 'START_HOST')
     if (message.shellCompletionLocality !== undefined && message.shellCompletionLocality !== true) {
@@ -6526,11 +6536,13 @@ async function handleStartHost(message) {
           ? 'file-probe'
           : scenario === 'mcp-server-lifecycle'
             ? 'mcp-manager'
-            : scenario === 'acp-scoped-mcp-b1'
-              ? 'scoped-mcp-b1'
-              : message.enableWorktree === true
-                ? 'worktree'
-                : 'default'
+              : scenario === 'acp-scoped-mcp-b1'
+                ? 'scoped-mcp-b1'
+                : scenario === 'timeline' || message.enableTimeline === true
+                  ? 'timeline'
+                : message.enableWorktree === true
+                  ? 'worktree'
+                  : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
@@ -6550,6 +6562,8 @@ async function handleStartHost(message) {
                     worktreeGitCommand: worktreeFixture.gitCommand,
                     worktreeQueryTimeoutMs: 60000,
                   }
+                  : fixtureKind === 'timeline'
+                    ? { enableTimeline: true }
                   : message.enableSessionSearch === true
                     ? { enableSessionSearch: true }
                     : {}
@@ -6562,6 +6576,7 @@ async function handleStartHost(message) {
         worktreeRepo = worktreeFixture.repo
         worktreeBarriers = worktreeFixture.barriers
       }
+      if (fixtureKind === 'timeline') processC1Work.seedMigratedPreferences()
       const workloadLabel = `${scenario}-${generationLabel}`
       workloadRoot = scenario === 'job'
         ? join(scene.installation.profileDir, `c1-job-${workloadLabel}`)

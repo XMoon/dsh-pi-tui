@@ -184,6 +184,8 @@ import { classifyRemoteWriteFailure, remoteFailureCode, remoteFailureMessage } f
 import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../write-outcome.ts'
 import type { PermissionPresetApplyOutcome } from '../config-port.ts'
 import { SETTINGS_WRITE_NOT_DISPATCHED_CODE } from '../config-port.ts'
+import type { TimelineSettingsConfig } from '../timeline/port.ts'
+import type { TimelineSettingsSnapshot } from '../../domain/timeline/types.ts'
 
 /* ------------------------------------------------------------------------- *
  * Structural official rc.2 wire faces (never a Host package import).
@@ -490,6 +492,8 @@ class RemoteConfigMirror {
   private readonly generation: RemoteConnectionGenerationSource
   /** Every invalidation subscription, owned and released exactly once. */
   private readonly subscriptions: Array<() => void> = []
+  /** Namespace-scoped invalidation listeners (e.g. Timeline settings presence). */
+  private readonly namespaceListeners = new Map<string, Set<() => void>>()
   private snapshot: RemoteConfigSnapshot | undefined
   /** Incremented by every invalidation; a read that raced one is discarded. */
   private invalidation = 0
@@ -517,19 +521,50 @@ class RemoteConfigMirror {
     // first describe(), so an invalidation that lands between construction
     // and the first describe is observed by the fence instead of being
     // silently missed.
-    this.subscriptions.push(on('settings/document-updated', () => { this.invalidate() }))
+    this.subscriptions.push(on('settings/document-updated', (ns) => { this.invalidate(ns) }))
     this.subscriptions.push(on('llm/adapters-updated', () => { this.invalidate() }))
     this.subscriptions.push(on('permission-presets/catalog-changed', () => { this.invalidate() }))
-    this.subscriptions.push(this.generation.subscribe(() => { this.invalidate() }))
+    this.subscriptions.push(this.generation.subscribe(() => {
+      this.invalidate()
+      this.notifyAllNamespaces()
+    }))
     this.constructed = true
   }
 
   /** Mark the committed snapshot non-current and rerun the read (§2.3). A
    *  read must not treat the snapshot as authoritative until a fresh
    *  describe commits. */
-  private invalidate(): void {
+  private invalidate(ns?: string): void {
     this.invalidation += 1
+    if (ns !== undefined) this.notifyNamespace(ns)
     this.scheduleRefresh()
+  }
+
+  /** Subscribe one namespace's invalidation/comparison signal. */
+  subscribeNamespace(ns: string, listener: () => void): () => void {
+    if (this.disposed) return () => {}
+    let listeners = this.namespaceListeners.get(ns)
+    if (listeners === undefined) {
+      listeners = new Set()
+      this.namespaceListeners.set(ns, listeners)
+    }
+    listeners.add(listener)
+    return () => {
+      const current = this.namespaceListeners.get(ns)
+      if (current === undefined) return
+      current.delete(listener)
+      if (current.size === 0) this.namespaceListeners.delete(ns)
+    }
+  }
+
+  private notifyNamespace(ns: string): void {
+    const listeners = this.namespaceListeners.get(ns)
+    if (listeners === undefined) return
+    for (const listener of [...listeners]) listener()
+  }
+
+  private notifyAllNamespaces(): void {
+    for (const ns of [...this.namespaceListeners.keys()]) this.notifyNamespace(ns)
   }
 
   /**
@@ -779,6 +814,7 @@ class RemoteConfigMirror {
         // §9.1: the last-known values stay readable but never "current".
         namespaces = this.snapshot?.namespaces
       }
+      const previousNamespaces = this.snapshot?.namespaces
       this.snapshot = {
         generation,
         invalidation,
@@ -804,6 +840,16 @@ class RemoteConfigMirror {
           : this.snapshot?.presetRosterDefault,
         permissionCatalogFailure,
         presetRosterFailure,
+      }
+      if (settingsUsable && settingsFailure === undefined && namespaces !== undefined) {
+        for (const ns of [...this.namespaceListeners.keys()]) {
+          const before = previousNamespaces?.get(ns)
+          const after = namespaces.get(ns)
+          if ((before === undefined) !== (after === undefined)
+            || stableJson(before?.value) !== stableJson(after?.value)) {
+            this.notifyNamespace(ns)
+          }
+        }
       }
       // Report AFTER the commit: the aux domains are already authoritative
       // for their own consumers, while a settings caller still sees the
@@ -951,6 +997,7 @@ class RemoteConfigMirror {
     this.disposed = true
     for (const unsubscribe of this.subscriptions) unsubscribe()
     this.subscriptions.length = 0
+    this.namespaceListeners.clear()
     this.disposeCache()
   }
 }
@@ -2590,6 +2637,8 @@ class RemoteWebStartupPreferenceConfig implements WebStartupPreferenceConfig {
 /** The official profile entry id of the Host row that owns the ACP startup
  *  preference (its Loader row id is also its Settings namespace). */
 const ACP_STARTUP_PREFERENCE_NS = 'pi-tui-acp-preferences'
+/** The official Timeline settings namespace (the optional bundle's row id). */
+const TIMELINE_SETTINGS_NS = 'timeline-experimental'
 
 /**
  * The Remote ACP startup preference: the mirrored `pi-tui-acp-preferences` form
@@ -2642,6 +2691,47 @@ class RemoteAcpStartupPreferenceConfig implements AcpStartupPreferenceConfig {
   }
 }
 
+/**
+ * The Remote Timeline display settings over the ONE settings mirror. Reads
+ * the effective `timeline-experimental` section and notifies invalidation
+ * only for that namespace; an absent namespace means Timeline is not active.
+ */
+class RemoteTimelineSettingsConfig implements TimelineSettingsConfig {
+  private readonly mirror: RemoteConfigMirror
+  private readonly refreshRead: () => Promise<void>
+
+  constructor(mirror: RemoteConfigMirror, refreshRead: () => Promise<void>) {
+    this.mirror = mirror
+    this.refreshRead = refreshRead
+  }
+
+  read(): TimelineSettingsSnapshot {
+    const view = this.mirror.namespace(TIMELINE_SETTINGS_NS)
+    if (view === undefined) {
+      return { available: false, progressDecimals: 2, segmentedProgress: true, reportsEnabled: true }
+    }
+    const value = plainRecord(view.value)
+    const decimals = value?.progressDecimals
+    const progressDecimals = decimals === 0 || decimals === 1 || decimals === 2 || decimals === 3
+      ? decimals
+      : 2
+    return {
+      available: true,
+      progressDecimals,
+      segmentedProgress: typeof value?.segmentedProgress === 'boolean' ? value.segmentedProgress : true,
+      reportsEnabled: typeof value?.reportsEnabled === 'boolean' ? value.reportsEnabled : true,
+    }
+  }
+
+  refresh(): Promise<void> {
+    return this.refreshRead()
+  }
+
+  subscribe(listener: () => void): () => void {
+    return this.mirror.subscribeNamespace(TIMELINE_SETTINGS_NS, listener)
+  }
+}
+
 const WEB_PROVIDER_NS = 'web'
 const WEB_SEARCH_API_NS = 'web-deepseek-api'
 const WEB_API_KEY_REF = 'DEEPSEEK_API_KEY'
@@ -2658,6 +2748,7 @@ const WEB_API_KEY_REF = 'DEEPSEEK_API_KEY'
  */
 export class RemoteConfigPort implements ConfigPort {
   private readonly mirror: RemoteConfigMirror
+  readonly timeline: TimelineSettingsConfig
   private readonly tuiSettingsWrapper: RemoteTuiSettingsConfig
   private readonly credentialConfig: RemoteCredentialConfig
   private readonly accountConfig: RemoteAccountConfig
@@ -2715,6 +2806,7 @@ export class RemoteConfigPort implements ConfigPort {
       connection: source.connection,
     }
     this.mirror = new RemoteConfigMirror(bound, on, this.writes)
+    this.timeline = new RemoteTimelineSettingsConfig(this.mirror, () => this.describe())
     this.tuiSettingsWrapper = new RemoteTuiSettingsConfig(this.mirror)
     this.footerCommandTrust = new RemoteFooterCommandTrust(this.mirror)
     this.footerCustomItems = new RemoteFooterCustomItems(this.mirror)
