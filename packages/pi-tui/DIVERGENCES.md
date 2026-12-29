@@ -13,7 +13,7 @@
 
 ## Audit snapshot
 
-- Audited local source commit: `629562b4ad27c82cc8f4b5239f94f9ae88636008`
+- Audited local source commit: `4825a64a38db7c3adde628ab8f75d8f1c31bb15f`
 - Branch audited: `chore/pi-tui-v1.12.0-revendor`
 - Audit date: `2026-12-29`
 - Upstream reference snapshot: `earendil-works/pi@145f6b3a1f9239e82e587ad60a17290227ae1b55`
@@ -36,6 +36,7 @@
 - v1.12.0 diff-first re-vendor PR 2: extracted the exact U0 (v1.5.0, f9a26365568127461c47a07a37dcb42c140a3ac5) and U1 (v1.12.0, 145f6b3a1f9239e82e587ad60a17290227ae1b55) trees from the upstream Git checkout, ran a per-file `git merge-file -p --diff3 U1 U0 L` for every bilateral source/test file, and reconciled each conflict by hand against the upstream implementation, the fork contracts and their real callers (ChildLines/X081/X051/X018/X032, hideImagesUnderOverlay/X077/X080, TuiMainScreen 6-step prepareFrame with X009/X033/X035/X073/X078/#12597, Editor X004B/X050/X063/X064, Markdown X076/#12045, and the Host readonly string[] consumers).
 - X035 Entry Gate executed before freezing main-screen source: 9 Latin-square paired rounds across all 11 X035_WORKLOADS via scripts/bench/div-cache-ab.mts with isolated Candidate A (U1 #12991 prepareFrame only) and Candidate B (+ thin viewport-row reuse in Step 6) dist/index.mjs snapshots. All 11 workloads produced identical 32-bit FNV terminal write-stream hashes; the 100%-dirty control median ratio was 1.0006x inside [0.95x, 1.05x]; x035-corpus-wide U1_ONLY/U1_PLUS_VIEWPORT ratio was 1.1408x with sign test 9/9 (>1.10x), so Path B was taken. The temporary temp/x035-ab/ snapshots and raw results were deleted after recording the medians/sign tests/hashes here and in the PR.
 - v1.12.0 ledger refresh: re-pinned all 82 records to 145f6b3a, retired X030 and X039 as ABSORBED_UPSTREAM and X040 as SUPERSEDED to U1 Input.setValue, kept X035 ACTIVE with the Entry Gate Path B evidence and dropped its asciiVisibleWidthEarlyExit helper, shrank X080.files to src/tui-alt-screen.ts after delegating main-screen iTerm2 overlay preemption to U1 #12109 hideImagesUnderOverlay, and refreshed the X077/X050/X004B/X064/X052/X076 audit notes plus drifted Host/test paths.
+- Host compatibility under U1 #11968 view-only scroll reuse: JobInspectorPanel now requests a content render from its effective-viewport-move callbacks so the Job follow/pressed chrome stays synchronized with wheel/manual scrolling; no fork divergence was added, and all existing Host Job Output and Job Inspector tests pass on the final candidate.
 
 ## Audit rules
 
