@@ -25,11 +25,23 @@ import { BulletedComponent } from '../transcript-leaves.ts'
 export class AssistantMarkdownComponent extends BulletedComponent {
   private readonly markdown: Markdown
   private readonly bulletWidth: number
+  private currentText: string | undefined
 
-  constructor(markdown: Markdown, bullet: string) {
+  constructor(markdown: Markdown, bullet: string, initialText?: string) {
     super(markdown, bullet)
     this.markdown = markdown
     this.bulletWidth = visibleWidth(bullet)
+    this.currentText = initialText
+  }
+
+  /** Update the live Markdown source in place. Returns whether the source
+   * actually changed so callers bump their presentation version only then;
+   * an unchanged source keeps the current render untouched. */
+  setText(text: string): boolean {
+    if (text === this.currentText) return false
+    this.currentText = text
+    this.markdown.setText(text)
+    return true
   }
 
   /** F1 component-local source span -> THIS bullet card's rows/cells. No new
