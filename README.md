@@ -29,17 +29,17 @@ dsh --profile pi-tui daemon stop
 
 ### 精确版本配对（0.8.0）
 
-**0.8.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.4.0-rc.1 <0.4.1-0`，推荐使用 DSH 0.4.0-rc.1**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
+**0.8.0 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.4.0-rc.1 <0.4.1-0`，推荐使用 DSH 0.4.0-rc.2**（本版本的精确验证目标）。需要可复现安装时，固定两个包的版本：
 
 ~~~sh
-npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.1
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.2
 dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.0
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | 状态 |
 |---|---|---|
-| `0.8.0` | `>=0.4.0-rc.1 <0.4.1-0`；推荐 `0.4.0-rc.1` | **本发布版本** |
+| `0.8.0` | `>=0.4.0-rc.1 <0.4.1-0`；推荐 `0.4.0-rc.2` | **本发布版本** |
 | `0.7.1` | `>=0.3.0-rc.2 <0.3.1-0`；推荐 `0.3.0-rc.5` | 历史兼容版本 |
 | `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`；推荐 `0.2.2-rc.5` | 历史兼容版本 |
 

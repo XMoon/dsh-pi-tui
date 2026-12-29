@@ -21,7 +21,7 @@ import { LOCAL_PROTOCOL } from '../../src/app/remote-process/local-scope.ts'
 import type { LocalRemoteHostIdentityV2 } from '../../src/app/remote-process/local-remote-host-route.ts'
 
 const QUIET_DIAG = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never
-const DSH_VERSION = '0.4.0-rc.1'
+const DSH_VERSION = '0.4.0-rc.2'
 const SCOPE_ID = 'a'.repeat(64)
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111'
 
