@@ -507,7 +507,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.previousLineImageRows = this.mergeSkippedPrefix(this.previousLineImageRows, frame.lineImageRows, diffScanStart);
 		this.previousLineSixelRows = this.mergeSkippedPrefix(this.previousLineSixelRows, frame.lineSixelRows, diffScanStart);
 		this.previousPureRows = frame.pureRows;
-		this.previousKittyRows = frame.kittyRows;
+		this.previousKittyRows =
+			diffScanStart > 0
+				? new Set<number>([
+						...[...this.previousKittyRows].filter((row) => row < diffScanStart),
+						...[...frame.kittyRows].filter((row) => row >= diffScanStart),
+					])
+				: frame.kittyRows;
 		this.previousKittyImageIds = this.unionKittyImageIds(this.previousLineImageIds);
 		this.previousHadOverlayEntries = frame.hadOverlays;
 		if (frame.preparedInputStart >= diffScanStart) {

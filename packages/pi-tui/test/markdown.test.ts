@@ -2514,6 +2514,24 @@ describe("Source-cell proof (proveSourceSpan)", () => {
 		assert.ok(rows.join("").includes("(https://x/needle)"), "the printed href is unchanged");
 	});
 
+	it("proves printed non-openable and showLinkUrls destinations while hyperlinks are enabled", () => {
+		capabilities(true);
+		const plainSource = "[doc](notes.md)";
+		const plain = new Markdown(plainSource, 0, 0, defaultMarkdownTheme);
+		expectPainted(plain, plainSource, "notes.md", 80);
+
+		const shownSource = "[open](https://x/needle)";
+		const shown = new Markdown(shownSource, 0, 0, { ...defaultMarkdownTheme, showLinkUrls: true });
+		expectPainted(shown, shownSource, "https://x/needle", 80);
+
+		const hiddenSource = "[open](https://x/needle)";
+		const hidden = new Markdown(hiddenSource, 0, 0, defaultMarkdownTheme);
+		assert.deepStrictEqual(hidden.proveSourceSpan(rangeOf(hiddenSource, "https://x/needle"), 80), {
+			kind: "NOT_PAINTED",
+			reason: "HIDDEN_LINK_TARGET",
+		});
+	});
+
 	it("proves a reference definition target printed by its using link", () => {
 		capabilities(false);
 		const source = "[label][id]\n\n[id]: https://x/needle";
@@ -2794,7 +2812,7 @@ describe("Markdown X076 proof and X081 image metadata contracts", () => {
 	it("keeps X081 RowSelectionMeta aligned across #12045 image hard-break rows", () => {
 		setCapabilities({ images: "kitty", trueColor: false, hyperlinks: false });
 		const image = "\x1b_Ga=T,f=100,q=2,c=20,r=3,C=1;AAAA\x1b\\";
-		const markdown = new Markdown(`\`${image}\`  \n\` \`  \n\` \`\n\n- one`, 0, 0, defaultMarkdownTheme);
+		const markdown = new Markdown(`\`${image}\`  \nTrailing text\n\n- one`, 0, 0, defaultMarkdownTheme);
 		const lines = markdown.render(80);
 		const metadata = getSelectionRowMetadata(lines);
 		assert.ok(metadata !== undefined, "rendered lines carry X081 selection metadata");
@@ -2807,9 +2825,12 @@ describe("Markdown X076 proof and X081 image metadata contracts", () => {
 		}
 		const listIndex = lines.findIndex((line) => stripAnsi(line).includes("- one"));
 		assert.ok(listIndex > 0, lines.join("\n"));
-		for (let row = 0; row < 3; row++) {
-			assert.strictEqual(metadata[row]!.kind, "layout", `split image row ${row} must stay layout metadata`);
-		}
+		const imageIndex = lines.findIndex((line) => line.includes(image));
+		assert.ok(imageIndex >= 0, lines.join("\n"));
+		assert.strictEqual(metadata[imageIndex]!.kind, "layout");
+		assert.ok(stripAnsi(lines[imageIndex + 1]!).includes("Trailing text"), lines.join("\n"));
+		assert.strictEqual(metadata[imageIndex + 1]!.kind, "content");
+		assert.ok(metadata[imageIndex + 1]!.spans.length > 0, "hard-break trailing text must carry copyable spans");
 		assert.strictEqual(metadata[listIndex - 1]!.kind, "blank");
 		assert.strictEqual(metadata[listIndex]!.kind, "content");
 	});

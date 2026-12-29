@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { Box } from "../src/components/box.ts";
+import { Input } from "../src/components/input.ts";
 import { Spacer } from "../src/components/spacer.ts";
 import { Text } from "../src/components/text.ts";
 import { ChildLines, Container, type TuiMouseEvent } from "../src/tui.ts";
@@ -252,6 +253,42 @@ describe("container output reuse", () => {
 		outer.handleMouse(wheelAt(2, 20, 3));
 		outer.handleMouse(wheelAt(0, 20, 3));
 		assert.deepStrictEqual(hits, ["b", "top"]);
+	});
+
+	it("invalidates a nested plain container's focused child when the outer container paints", () => {
+		const first = new Input();
+		const second = new Input();
+		const inner = new Container();
+		inner.addChild(first);
+		const outer = new Container();
+		outer.addChild(inner);
+		outer.render(20);
+		const click: TuiMouseEvent = {
+			type: "press",
+			button: "left",
+			x: 0,
+			y: 0,
+			screenX: 0,
+			screenY: 0,
+			width: 20,
+			height: 2,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		outer.handleMouse(click);
+		outer.focused = true;
+		assert.strictEqual(first.focused, true, "the click inside the nested container focuses its Input");
+
+		inner.children = [second];
+		outer.render(20);
+		assert.strictEqual(first.focused, false, "painting the outer container clears the detached nested focus");
+
+		inner.children = [first];
+		outer.render(20);
+		outer.handleInput("x");
+		assert.strictEqual(first.getValue(), "", "reattaching the old child must not resurrect stale focus forwarding");
+		assert.strictEqual(second.getValue(), "");
 	});
 
 	it("dispatches mouse events by the rendered child heights", () => {

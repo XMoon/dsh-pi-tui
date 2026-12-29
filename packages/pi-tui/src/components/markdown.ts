@@ -1255,6 +1255,8 @@ export class Markdown implements Component {
 			if (typeof href !== "string" || href.length === 0) {
 				continue;
 			}
+			const url = this.theme.resolveLink ? this.theme.resolveLink(href) : defaultLinkUrl(href);
+			const targetHidden = url !== undefined && hyperlinks && !this.theme.showLinkUrls;
 			const rawLines = token.raw.split("\n");
 			let index = token.raw.indexOf(href);
 			while (index >= 0) {
@@ -1262,7 +1264,7 @@ export class Markdown implements Component {
 				const absoluteEnd = absoluteFromRawOffset(locatedToken.origin, rawLines, index + href.length);
 				if (absolute !== undefined && absoluteEnd === absolute + href.length) {
 					if (request.start >= absolute && request.end <= absoluteEnd) {
-						if (hyperlinks) {
+						if (targetHidden) {
 							state.hrefCandidates.push({ start: absolute, end: absoluteEnd });
 						} else {
 							const start = request.start - absolute;
@@ -1570,7 +1572,9 @@ export class Markdown implements Component {
 			if (isImageLine(rawLine)) {
 				for (const part of rawLine.split("\n")) {
 					tokenLines.push(part);
-					tokenMetadata.push({ kind: "layout", spans: [], joinBefore: undefined, owner: this, row: 0 });
+					tokenMetadata.push(
+						isImageLine(part) ? { kind: "layout", spans: [], joinBefore: undefined, owner: this, row: 0 } : undefined,
+					);
 				}
 			} else {
 				tokenLines.push(rawLine);

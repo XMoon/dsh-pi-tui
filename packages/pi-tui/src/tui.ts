@@ -1122,12 +1122,6 @@ export class Container implements Component, Focusable {
 	}
 
 	render(width: number): readonly string[] {
-		// A paint is a focus-liveness observation point: a child that was
-		// replaced via direct `children` mutation is invalidated HERE (not
-		// lazily on the next keyboard event), so re-mounting it later can
-		// never resurrect the stale forwarding identity. (dsh-pi-tui
-		// divergence X051 hardening.)
-		this.liveFocusedChild();
 		// Extremely narrow terminals can report tiny or even non-positive
 		// column counts; never propagate a width below 1 into components.
 		// (dsh-pi-tui divergence X032.)
@@ -1141,6 +1135,12 @@ export class Container implements Component, Focusable {
 	 * it is not public and no subclass method can take its place by name.
 	 */
 	[RENDER_CHILD_LINES](width: number): ChildLines {
+		// A paint is a focus-liveness observation point: a child that was
+		// replaced via direct `children` mutation is invalidated HERE (not
+		// lazily on the next keyboard event), so re-mounting it later can
+		// never resurrect the stale forwarding identity. (dsh-pi-tui
+		// divergence X051 hardening.)
+		this.liveFocusedChild();
 		this.childLines = renderChildLines(this.children, width, this.childLines, this);
 		return this.childLines;
 	}
