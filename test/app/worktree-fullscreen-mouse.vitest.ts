@@ -14,6 +14,7 @@ import { afterEach, test } from 'vitest'
 import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { TuiApp } from '../../src/tui-app.ts'
 import { DockWorktree } from '../../src/tui/worktree/dock-worktree.ts'
+import { worktreeOverlayGeometry } from '../../src/tui/worktree/worktree-panel.ts'
 import { WorktreeController, WORKTREE_UI_MODULE } from '../../src/app/worktree/controller.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 import type {
@@ -131,8 +132,8 @@ class FakeWorktreePort implements WorktreePort {
     this.calls.push({ method: 'revisit', args: [] })
     return { kind: 'ok', value: null }
   }
-  async worktreeBases(): Promise<WorktreeReadOutcome<WorktreeBases>> {
-    this.calls.push({ method: 'worktreeBases', args: [] })
+  async worktreeBases(sessionId: string, query: string): Promise<WorktreeReadOutcome<WorktreeBases>> {
+    this.calls.push({ method: 'worktreeBases', args: [sessionId, query] })
     return { kind: 'ok', value: BASES }
   }
   async requestWorktree(sessionId: string, from: string | null, name: string | null): Promise<WorktreeActionOutcome> {
@@ -181,7 +182,9 @@ interface WorktreeHarness {
   readonly port: FakeWorktreePort
   readonly flags: { viewing: boolean; side: boolean; bindingOpen: boolean }
   readonly errors: Array<{ readonly label: string; readonly error: unknown }>
+  readonly notifications: Array<{ readonly message: string; readonly level: string }>
   readonly pushState: (state: WorktreeUiState, options?: { readonly render?: boolean }) => Promise<void>
+  readonly switchSession: (sessionId: string) => void
   readonly waitFor: (predicate: () => boolean, label?: string) => Promise<void>
   readonly rows: () => string[]
   readonly cell: (needle: string) => { readonly row: number; readonly x: number }
@@ -198,14 +201,17 @@ async function startHarness(options: HarnessOptions = {}): Promise<WorktreeHarne
   const port = new FakeWorktreePort(initial)
   const flags = { viewing: false, side: false, bindingOpen: true }
   const errors: Array<{ readonly label: string; readonly error: unknown }> = []
+  const notifications: Array<{ readonly message: string; readonly level: string }> = []
   const pluginListeners = new Set<() => void>()
   const generationListeners = new Set<() => void>()
   const viewerListeners = new Set<() => void>()
   const sideListeners = new Set<() => void>()
   const ownershipListeners = new Set<() => void>()
   const generation = { current: { id: 1 } as object }
-  const token = { session: 'main-1' }
-  const scope = { sessionId: 'main-1' } as unknown as LiveSessionScope
+  let mainSessionId = 'main-1'
+  let token = { session: mainSessionId }
+  let scope = { sessionId: mainSessionId } as unknown as LiveSessionScope
+  const bindingListeners = new Set<() => void>()
   const pluginManager = {
     snapshot: async () => ({
       bundles: [],
@@ -253,10 +259,11 @@ async function startHarness(options: HarnessOptions = {}): Promise<WorktreeHarne
         return () => { generationListeners.delete(listener) }
       },
     },
-    captureMainSessionId: () => 'main-1',
+    captureMainSessionId: () => mainSessionId,
     observeMainBinding: (_sessionId, listener) => {
+      bindingListeners.add(listener)
       listener()
-      return () => {}
+      return () => { bindingListeners.delete(listener) }
     },
     isMainBindingOpen: () => flags.bindingOpen,
     captureScope: () => scope,
@@ -284,7 +291,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<WorktreeHarne
       const pending = task()
       pending.catch((error: unknown) => { errors.push({ label, error }) })
     },
-    notify: () => {},
+    notify: (message, level = 'info') => { notifications.push({ message, level }) },
     refreshCompletions: () => {},
     isCleanedUp: () => false,
   })
@@ -331,12 +338,19 @@ async function startHarness(options: HarnessOptions = {}): Promise<WorktreeHarne
     port,
     flags,
     errors,
+    notifications,
     pushState: async (state, pushOptions = {}) => {
       const follow = port.follows.at(-1)
       assert.ok(follow !== undefined, 'a live follow handle exists')
       follow.push(state)
       await new Promise(resolve => setTimeout(resolve, 0))
       if (pushOptions.render !== false) await vt.waitForRender()
+    },
+    switchSession: (sessionId) => {
+      mainSessionId = sessionId
+      token = { session: sessionId }
+      scope = { sessionId } as unknown as LiveSessionScope
+      notify(ownershipListeners)
     },
     waitFor,
     rows,
@@ -362,7 +376,7 @@ test('a fullscreen Dock click opens the real Worktree overlay and the pointer jo
   assert.equal(debugApp.worktreePanel?.focused, true, 'the mounted Worktree panel owns physical focus')
   assert.equal(debugApp.overlayBroker.hasFocusedOverlay(), true, 'the Worktree overlay owns logical focus')
 
-  const baseRow = h.cell('Base HEAD')
+  const baseRow = h.cell('Base main')
   h.click({ row: baseRow.row, x: baseRow.x + 1 })
   await h.waitFor(() => h.rows().some(line => line.includes('Local branches')), 'the Base subpage')
   const branch = h.cell('work-b')
@@ -464,8 +478,8 @@ test('clicking inside Name and Base search inputs positions their caret at the c
   const baseHarness = await startHarness()
   const dock = baseHarness.cell('New Worktree [Alt+G]')
   baseHarness.click({ row: dock.row, x: dock.x + 2 })
-  await baseHarness.waitFor(() => baseHarness.rows().some(line => line.includes('Base HEAD')), 'Setup overlay')
-  const baseRow = baseHarness.cell('Base HEAD')
+  await baseHarness.waitFor(() => baseHarness.rows().some(line => line.includes('Base main')), 'Setup overlay')
+  const baseRow = baseHarness.cell('Base main')
   baseHarness.click({ row: baseRow.row, x: baseRow.x + 2 })
   await baseHarness.waitFor(() => baseHarness.rows().some(line => line.includes('Search: ')), 'Base search page')
   baseHarness.vt.sendInput('work')
@@ -934,6 +948,456 @@ test('competing modal, workspace lease, viewer and Side refuse Dock and shortcut
   h.vt.sendInput('\x1bg')
   await h.vt.waitForRender()
   assert.equal(h.controller.isOverlayOpen(), false, 'Side refuses the shortcut')
+  assert.deepEqual(h.errors, [])
+})
+
+test('an untouched Setup draft requests the current branch while a detached HEAD stays explicit', async () => {
+  const h = await startHarness()
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Base main'))
+    && h.rows().some(line => line.includes('Enable Worktree')), 'Setup defaults to the current branch')
+  h.vt.sendInput('\r')
+  await h.waitFor(() => h.port.calls.some(call => call.method === 'requestWorktree'), 'untouched draft submits')
+  assert.deepEqual(h.port.calls.find(call => call.method === 'requestWorktree')?.args,
+    ['main-1', 'refs/heads/main', null])
+  await h.pushState(stateOf({ worktree: { request: { from: 'refs/heads/main', name: null } } }))
+  await h.waitFor(() => h.rows().some(line => line.includes('Worktree Requested · main')),
+    'the Requested Dock labels the current branch base')
+  assert.deepEqual(h.errors, [])
+  disposeStartedApps()
+
+  const detached = await startHarness()
+  detached.port.worktreeBases = async () => {
+    detached.port.calls.push({ method: 'worktreeBases', args: [] })
+    return { kind: 'ok', value: { ...BASES, current: null } }
+  }
+  const detachedDock = detached.cell('New Worktree [Alt+G]')
+  detached.click({ row: detachedDock.row, x: detachedDock.x + 2 })
+  await detached.waitFor(() => detached.rows().some(line => line.includes('Base HEAD')),
+    'detached Setup keeps the explicit null base')
+  detached.vt.sendInput('\r')
+  await detached.waitFor(() => detached.port.calls.some(call => call.method === 'requestWorktree'),
+    'detached untouched draft submits')
+  assert.deepEqual(detached.port.calls.find(call => call.method === 'requestWorktree')?.args,
+    ['main-1', null, null])
+  assert.deepEqual(detached.errors, [])
+  disposeStartedApps()
+})
+
+test('a lost follow still reports rejected, unavailable, denied and indeterminate action outcomes', async () => {
+  const outcomes: Array<
+    | { readonly kind: 'rejected'; readonly code: string; readonly message: string }
+    | { readonly kind: 'unavailable'; readonly message: string }
+    | { readonly kind: 'denied'; readonly message: string }
+    | { readonly kind: 'indeterminate'; readonly code: string; readonly message: string }
+  > = [
+    { kind: 'rejected', code: 'worktreeUi/refused', message: 'request was rejected' },
+    { kind: 'unavailable', message: 'request unavailable' },
+    { kind: 'denied', message: 'request denied' },
+    { kind: 'indeterminate', code: 'gateway/internal', message: 'request result unknown' },
+  ]
+  for (const outcome of outcomes) {
+    const h = await startHarness()
+    const dock = h.cell('New Worktree [Alt+G]')
+    h.click({ row: dock.row, x: dock.x + 2 })
+    await h.waitFor(() => h.rows().some(line => line.includes('Enable Worktree')), 'Setup overlay')
+    let resolveAction: ((outcome: WorktreeActionOutcome) => void) | undefined
+    h.port.requestWorktree = async (sessionId, from, name) => {
+      h.port.calls.push({ method: 'requestWorktree', args: [sessionId, from, name] })
+      return await new Promise<WorktreeActionOutcome>(resolve => { resolveAction = resolve })
+    }
+    h.vt.sendInput('\r')
+    await h.waitFor(() => resolveAction !== undefined, 'request action dispatched')
+    h.port.follows.at(-1)!.dispose()
+    await h.waitFor(() => !h.controller.isOverlayOpen(), 'follow loss closes the overlay')
+    resolveAction!(outcome)
+    await h.waitFor(() => h.notifications.some(entry =>
+      entry.message === outcome.message && entry.level === 'error'), `${outcome.kind} outcome notified`)
+    assert.equal(h.port.calls.filter(call => call.method === 'requestWorktree').length, 1)
+    assert.deepEqual(h.errors, [])
+    disposeStartedApps()
+  }
+})
+
+test('rename-retry notifies when the follow is lost before or during its second step', async () => {
+  const waitingFailure = stateOf({
+    worktree: {
+      editable: true,
+      request: { from: 'refs/heads/main', name: 'p4b-collision' },
+      waiting: 'creation',
+      failure: {
+        branch: 'p4b-collision',
+        from: null,
+        fetch: false,
+        phase: 'prepare',
+        message: 'worktree branch already exists: p4b-collision',
+        exists: true,
+      },
+    },
+  })
+  const openRenamePage = async (h: WorktreeHarness): Promise<void> => {
+    await h.pushState(waitingFailure)
+    await h.waitFor(() => h.rows().some(line => line.includes('Worktree · Failed')), 'Failed Dock')
+    const manage = h.cell('Manage')
+    h.click({ row: manage.row, x: manage.x + 1 })
+    await h.waitFor(() => h.rows().some(line => line.includes('Change name & retry')), 'Failed page')
+    const change = h.cell('Change name & retry')
+    h.click({ row: change.row, x: change.x + 2 })
+    await h.waitFor(() => h.rows().some(line => line.includes('Apply [Enter]')), 'rename-retry Name page')
+  }
+
+  const first = await startHarness()
+  await openRenamePage(first)
+  let resolveRequest: ((outcome: WorktreeActionOutcome) => void) | undefined
+  let retryCalls = 0
+  first.port.requestWorktree = async (sessionId, from, name) => {
+    first.port.calls.push({ method: 'requestWorktree', args: [sessionId, from, name] })
+    return await new Promise<WorktreeActionOutcome>(resolve => { resolveRequest = resolve })
+  }
+  first.port.retryWorktree = async (sessionId, fetch) => {
+    retryCalls += 1
+    first.port.calls.push({ method: 'retryWorktree', args: [sessionId, fetch] })
+    return { kind: 'committed' }
+  }
+  first.vt.sendInput('\r')
+  await first.waitFor(() => resolveRequest !== undefined, 'rename request dispatched')
+  first.port.follows.at(-1)!.dispose()
+  await first.waitFor(() => !first.controller.isOverlayOpen(), 'follow loss closes rename Name page')
+  resolveRequest!({ kind: 'committed' })
+  await first.waitFor(() => first.notifications.some(entry =>
+    entry.message === 'The Worktree request was updated, but the retry did not complete because the Session changed.'
+    && entry.level === 'error'), 'partial rename-retry commit notified')
+  assert.equal(retryCalls, 0, 'the second step is fenced after follow loss')
+  assert.deepEqual(first.errors, [])
+  disposeStartedApps()
+
+  const second = await startHarness()
+  await openRenamePage(second)
+  let resolveRetry: ((outcome: WorktreeActionOutcome) => void) | undefined
+  second.port.requestWorktree = async (sessionId, from, name) => {
+    second.port.calls.push({ method: 'requestWorktree', args: [sessionId, from, name] })
+    return { kind: 'committed' }
+  }
+  second.port.retryWorktree = async (sessionId, fetch) => {
+    second.port.calls.push({ method: 'retryWorktree', args: [sessionId, fetch] })
+    return await new Promise<WorktreeActionOutcome>(resolve => { resolveRetry = resolve })
+  }
+  second.vt.sendInput('\r')
+  await second.waitFor(() => resolveRetry !== undefined, 'rename retry dispatched')
+  second.port.follows.at(-1)!.dispose()
+  await second.waitFor(() => !second.controller.isOverlayOpen(), 'follow loss closes rename overlay')
+  resolveRetry!({ kind: 'indeterminate', code: 'gateway/internal', message: 'retry reply lost' })
+  await second.waitFor(() => second.notifications.some(entry =>
+    entry.message === 'The Worktree request was updated, but the retry did not complete: retry reply lost'
+    && entry.level === 'error'), 'indeterminate rename retry notified')
+  assert.deepEqual(second.errors, [])
+  disposeStartedApps()
+})
+
+test('a pending action on Session A does not freeze Session B or settle against B', async () => {
+  const h = await startHarness()
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Enable Worktree')), 'A Setup')
+  const pending = new Map<string, (outcome: WorktreeActionOutcome) => void>()
+  h.port.requestWorktree = async (sessionId, from, name) => {
+    h.port.calls.push({ method: 'requestWorktree', args: [sessionId, from, name] })
+    return await new Promise<WorktreeActionOutcome>(resolve => { pending.set(sessionId, resolve) })
+  }
+  h.vt.sendInput('\r')
+  await h.waitFor(() => pending.has('main-1'), 'A request pending')
+  h.switchSession('main-2')
+  await h.waitFor(() => !h.controller.isOverlayOpen()
+    && h.controller.dockPresentation().title === 'New Worktree', 'B follow replaces A and closes A overlay')
+  await h.vt.waitForRender()
+  h.vt.sendInput('\x1bg')
+  await h.waitFor(() => h.rows().some(line => line.includes('Enable Worktree')), 'B Setup opens while A pending')
+  h.vt.sendInput('\r')
+  await h.waitFor(() => pending.has('main-2'), 'B request is not blocked by A pending')
+  assert.equal(h.controller.panelView()?.pending, true, 'B owns its own pending state')
+  pending.get('main-1')!({ kind: 'indeterminate', code: 'gateway/internal', message: 'A late outcome' })
+  await Promise.resolve()
+  await h.vt.waitForRender()
+  assert.equal(h.controller.panelView()?.pending, true, 'A late settlement does not clear B pending')
+  assert.equal(h.notifications.some(entry => entry.message.includes('A late outcome')), false,
+    'A late outcome on another Session does not notify on B')
+  pending.get('main-2')!({ kind: 'committed' })
+  await h.waitFor(() => !h.controller.isOverlayOpen(), 'B request settles and closes B overlay')
+  assert.deepEqual(h.errors, [])
+})
+
+test('stopped creation survives a creation transition frame and is not inherited by Session B', async () => {
+  const h = await startHarness()
+  const creating = stateOf({
+    worktree: {
+      editable: true,
+      request: { from: 'refs/heads/main', name: null },
+      creation: { phase: 'prepare', branch: 'wt-main', from: 'refs/heads/main', fetch: false, held: true },
+      waiting: 'creation',
+    },
+  })
+  await h.pushState(creating)
+  await h.waitFor(() => h.rows().some(line => line.includes('Worktree · Preparing')), 'Preparing Dock')
+  const manage = h.cell('Manage')
+  h.click({ row: manage.row, x: manage.x + 1 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Stop Creation')), 'Progress page offers Stop Creation')
+  const stop = h.cell('Stop Creation')
+  h.click({ row: stop.row, x: stop.x + 2 })
+  await h.waitFor(() => h.port.calls.some(call => call.method === 'stopCreation'), 'stopCreation dispatched')
+  await h.waitFor(() => h.controller.panelView()?.pending === false, 'stopCreation settled')
+  h.vt.sendInput('\x1b')
+  await h.waitFor(() => !h.controller.isOverlayOpen(), 'Progress overlay closed')
+  await h.pushState(stateOf({
+    worktree: {
+      editable: true,
+      request: { from: 'refs/heads/main', name: null },
+      creation: { phase: 'prepare', branch: 'wt-main', from: 'refs/heads/main', fetch: false, held: false },
+      waiting: 'creation',
+    },
+  }))
+  await h.waitFor(() => h.rows().some(line => line.includes('Worktree · Preparing')),
+    'transition frame still carries creation')
+  const waiting = stateOf({
+    worktree: {
+      editable: true,
+      request: { from: 'refs/heads/main', name: null },
+      waiting: 'creation',
+    },
+  })
+  await h.pushState(waiting)
+  await h.waitFor(() => h.rows().some(line => line.includes('Worktree · Stopped')),
+    'Stopped marker survives the creation transition frame')
+  h.switchSession('main-2')
+  await h.waitFor(() => h.controller.dockPresentation().title === 'New Worktree', 'B follow starts fresh')
+  await h.pushState(waiting)
+  await h.waitFor(() => h.rows().some(line => line.includes('Worktree · Waiting')),
+    'B shows Waiting rather than A Stopped')
+  assert.equal(h.rows().some(line => line.includes('Worktree · Stopped')), false)
+  assert.deepEqual(h.errors, [])
+})
+
+test('a requested Worktree keeps Disable Worktree with a blocker or unavailable bases', async () => {
+  const blocked = await startHarness()
+  await blocked.pushState(stateOf({
+    worktree: { editable: true, request: { from: 'refs/heads/main', name: null }, blocker: 'not-git' },
+  }))
+  await blocked.waitFor(() => blocked.rows().some(line => line.includes('Worktree Requested')), 'blocked Requested Dock')
+  const blockedAction = blocked.cell('[Alt+G]')
+  blocked.click({ row: blockedAction.row, x: blockedAction.x + 1 })
+  await blocked.waitFor(() => blocked.rows().some(line => line.includes('Disable Worktree')), 'blocked Setup offers Disable')
+  assert.equal(blocked.port.calls.some(call => call.method === 'worktreeBases'), false,
+    'blocked Setup skips base reads')
+  const disableBlocked = blocked.cell('Disable Worktree')
+  blocked.click({ row: disableBlocked.row, x: disableBlocked.x + 2 })
+  await blocked.waitFor(() => blocked.port.calls.some(call => call.method === 'cancelWorktree'),
+    'blocked Disable invokes cancel')
+  await blocked.waitFor(() => !blocked.controller.isOverlayOpen(), 'blocked Disable closes overlay')
+  assert.deepEqual(blocked.errors, [])
+  disposeStartedApps()
+
+  const bases = await startHarness()
+  await bases.pushState(stateOf({ worktree: { editable: true, request: { from: 'refs/heads/main', name: null } } }))
+  await bases.waitFor(() => bases.rows().some(line => line.includes('Worktree Requested')), 'Requested Dock')
+  let resolveBases: ((outcome: WorktreeReadOutcome<WorktreeBases>) => void) | undefined
+  bases.port.worktreeBases = async () => {
+    bases.port.calls.push({ method: 'worktreeBases', args: [] })
+    return await new Promise<WorktreeReadOutcome<WorktreeBases>>(resolve => { resolveBases = resolve })
+  }
+  const requested = bases.cell('[Alt+G]')
+  bases.click({ row: requested.row, x: requested.x + 1 })
+  await bases.waitFor(() => bases.rows().some(line => line.includes('Loading base branches'))
+    && bases.rows().some(line => line.includes('Disable Worktree')), 'loading Setup keeps Disable Worktree')
+  resolveBases!({ kind: 'failed', message: 'base listing failed' })
+  await bases.waitFor(() => bases.rows().some(line => line.includes('Base branches unavailable: base listing failed'))
+    && bases.rows().some(line => line.includes('Disable Worktree')), 'failed Setup keeps Disable Worktree')
+  assert.ok(bases.rows().some(line => line.includes('Retry read')), 'failed Setup also offers Retry read')
+  const disableFailed = bases.cell('Disable Worktree')
+  bases.click({ row: disableFailed.row, x: disableFailed.x + 2 })
+  await bases.waitFor(() => bases.port.calls.some(call => call.method === 'cancelWorktree'),
+    'failed-bases Disable invokes cancel')
+  assert.deepEqual(bases.errors, [])
+  disposeStartedApps()
+})
+
+test('an open Worktree overlay closes when the followed Session becomes read-only', async () => {
+  const h = await startHarness()
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Enable Worktree')), 'Setup overlay')
+  await h.pushState(stateOf({
+    worktree: { editable: true, request: null, blocker: 'read-only' },
+  }))
+  await h.waitFor(() => !h.controller.isOverlayOpen()
+    && !h.rows().some(line => line.includes('Enable Worktree')), 'read-only follow closes the overlay')
+  assert.equal(h.controller.dockPresentation().visible, false)
+  assert.deepEqual(h.errors, [])
+})
+
+test('cancelled base reads are retryable and a skipped Setup read reloads after the blocker clears', async () => {
+  const h = await startHarness()
+  let setupReads = 0
+  h.port.worktreeBases = async () => {
+    h.port.calls.push({ method: 'worktreeBases', args: [] })
+    setupReads += 1
+    return setupReads === 1 ? { kind: 'cancelled' } : { kind: 'ok', value: BASES }
+  }
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  await h.waitFor(() => h.rows().some(line =>
+    line.includes('Base branches unavailable: Base branch read was cancelled')), 'cancelled Setup bases failure')
+  assert.ok(h.rows().some(line => line.includes('Retry read')), 'cancelled Setup read offers Retry read')
+  const retry = h.cell('Retry read')
+  h.click({ row: retry.row, x: retry.x + 2 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Base main'))
+    && h.rows().some(line => line.includes('Enable Worktree')), 'Setup retry recovers')
+
+  let baseBehaviour: 'ok' | 'cancel' = 'ok'
+  h.port.worktreeBases = async (sessionId, query) => {
+    h.port.calls.push({ method: 'worktreeBases', args: [sessionId, query] })
+    return baseBehaviour === 'cancel' ? { kind: 'cancelled' } : { kind: 'ok', value: BASES }
+  }
+  const baseRow = h.cell('Base main')
+  h.click({ row: baseRow.row, x: baseRow.x + 2 })
+  await h.waitFor(() => h.controller.panelView()?.page === 'bases'
+    && h.controller.panelView()?.baseLoading === false
+    && h.rows().some(line => line.includes('work-a')), 'Base subpage loaded')
+  baseBehaviour = 'cancel'
+  h.vt.sendInput('work')
+  await h.waitFor(() => h.controller.panelView()?.baseQuery === 'work'
+    && h.controller.panelView()?.baseLoading === false
+    && h.rows().some(line => line.includes('Base branches unavailable: Base branch read was cancelled')),
+    'cancelled Base search failure')
+  assert.ok(h.rows().some(line => line.includes('Retry read')), 'cancelled Base search offers Retry read')
+  baseBehaviour = 'ok'
+  const baseRetry = h.cell('Retry read')
+  h.click({ row: baseRetry.row, x: baseRetry.x + 2 })
+  await h.waitFor(() => h.controller.panelView()?.baseLoading === false
+    && h.controller.panelView()?.baseError === undefined
+    && h.rows().some(line => line.includes('work-a')), 'Base search retry recovers')
+  h.vt.sendInput('\x1b')
+  await h.waitFor(() => h.controller.panelView()?.page === 'setup'
+    && h.rows().some(line => line.includes('Base main'))
+    && h.rows().some(line => line.includes('Enable Worktree')), 'Back to Setup remains usable')
+
+  let resolvePendingBase: ((outcome: WorktreeReadOutcome<WorktreeBases>) => void) | undefined
+  h.port.worktreeBases = async (sessionId, query) => {
+    h.port.calls.push({ method: 'worktreeBases', args: [sessionId, query] })
+    return await new Promise<WorktreeReadOutcome<WorktreeBases>>(resolve => { resolvePendingBase = resolve })
+  }
+  const baseAgain = h.cell('Base main')
+  h.click({ row: baseAgain.row, x: baseAgain.x + 2 })
+  await h.waitFor(() => h.controller.panelView()?.page === 'bases'
+    && resolvePendingBase !== undefined, 'Base page pending read')
+  h.vt.sendInput('\x1b')
+  await h.waitFor(() => h.controller.panelView()?.page === 'setup'
+    && h.rows().some(line => line.includes('Enable Worktree')),
+    'returning from a pending Base read keeps Setup usable')
+  resolvePendingBase!({ kind: 'ok', value: BASES })
+  assert.deepEqual(h.errors, [])
+  disposeStartedApps()
+
+  const auto = await startHarness()
+  await auto.pushState(stateOf({
+    worktree: { editable: true, request: { from: 'refs/heads/main', name: null }, blocker: 'not-git' },
+  }))
+  await auto.waitFor(() => auto.rows().some(line => line.includes('Worktree Requested')), 'blocked Requested Dock')
+  const autoAction = auto.cell('[Alt+G]')
+  auto.click({ row: autoAction.row, x: autoAction.x + 1 })
+  await auto.waitFor(() => auto.rows().some(line => line.includes('Disable Worktree')),
+    'blocked Setup opened without base reads')
+  assert.equal(auto.port.calls.some(call => call.method === 'worktreeBases'), false)
+  await auto.pushState(stateOf({ worktree: { editable: true, request: { from: 'refs/heads/main', name: null } } }))
+  await auto.waitFor(() => auto.controller.panelView()?.basesState === 'ready'
+    && auto.rows().some(line => line.includes('Base main')), 'clearing the blocker reloads Setup bases')
+  assert.equal(auto.port.calls.some(call => call.method === 'worktreeBases'), true)
+  assert.deepEqual(auto.errors, [])
+  disposeStartedApps()
+})
+
+test('resizing the fullscreen terminal rebinds the open Worktree overlay frame', async () => {
+  const h = await startHarness({ columns: 44, rows: 10 })
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  const assertGeometry = async (columns: number, rows: number, label: string): Promise<void> => {
+    const geometry = worktreeOverlayGeometry(columns, rows)
+    await h.waitFor(() => {
+      const lines = h.rows()
+      const bottom = lines.find(line => line.includes('╰'))
+      if (bottom === undefined) return false
+      const start = bottom.indexOf('╰')
+      const end = bottom.indexOf('╯', start)
+      return lines.some(line => line.includes('Enable Worktree'))
+        && lines.some(line => line.includes('Esc close'))
+        && end - start + 1 === geometry.width
+    }, `${label}: overlay frame width ${geometry.width} and Esc action bar`)
+  }
+  await assertGeometry(44, 10, 'initial 44x10')
+  h.vt.resize(100, 30)
+  await assertGeometry(100, 30, 'resize 44x10 to 100x30')
+  h.vt.resize(68, 20)
+  await assertGeometry(68, 20, 'resize 100x30 to 68x20')
+  assert.deepEqual(h.errors, [])
+})
+
+test('disposing an attached WorktreeController requests no presentation render', async () => {
+  const h = await startHarness()
+  const original = h.app.requestRender
+  let renders = 0
+  h.app.requestRender = function patchedRequestRender(this: TuiApp): void {
+    renders += 1
+    original.call(this)
+  }
+  try {
+    h.controller.dispose()
+    assert.equal(renders, 0, 'controller disposal must not retire or repaint the presentation')
+  } finally {
+    h.app.requestRender = original
+  }
+  assert.deepEqual(h.errors, [])
+})
+
+test('a same-size fullscreen re-entry rejects the retired screen Dock paint until repaint', async () => {
+  const h = await startHarness()
+  const stale = h.cell('New Worktree [Alt+G]')
+  h.app.setFullscreen(false)
+  h.app.setFullscreen(true)
+  h.press({ row: stale.row, x: stale.x + 2 })
+  h.release({ row: stale.row, x: stale.x + 2 })
+  await h.vt.waitForRender()
+  assert.equal(h.controller.isOverlayOpen(), false, 'pre-repaint press is rejected after same-size re-entry')
+  const fresh = h.cell('New Worktree [Alt+G]')
+  h.click({ row: fresh.row, x: fresh.x + 2 })
+  await h.waitFor(() => h.controller.isOverlayOpen(), 'fresh fullscreen Dock paint accepts the click')
+  assert.deepEqual(h.errors, [])
+})
+
+test('Base search cursor movement repaints even when the query is unchanged', async () => {
+  const h = await startHarness()
+  const dock = h.cell('New Worktree [Alt+G]')
+  h.click({ row: dock.row, x: dock.x + 2 })
+  await h.waitFor(() => h.rows().some(line => line.includes('Base main')), 'Setup overlay')
+  const baseRow = h.cell('Base main')
+  h.click({ row: baseRow.row, x: baseRow.x + 2 })
+  await h.waitFor(() => h.controller.panelView()?.page === 'bases'
+    && h.controller.panelView()?.baseLoading === false, 'Base subpage loaded')
+  h.vt.sendInput('work')
+  await h.waitFor(() => h.controller.panelView()?.baseQuery === 'work'
+    && h.controller.panelView()?.baseLoading === false
+    && h.rows().some(line => line.includes('Search: work')), 'Base query settled')
+  const original = h.app.requestRender
+  let renders = 0
+  h.app.requestRender = function patchedRequestRender(this: TuiApp): void {
+    renders += 1
+    original.call(this)
+  }
+  try {
+    h.vt.sendInput('\x1b[D')
+    await h.waitFor(() => renders > 0, 'Left cursor movement requests a repaint with unchanged query')
+    assert.ok(h.rows().some(line => line.includes('Search: work')), 'the query value is unchanged')
+  } finally {
+    h.app.requestRender = original
+  }
   assert.deepEqual(h.errors, [])
 })
 

@@ -5015,6 +5015,7 @@ export class TuiApp {
     | {
         readonly version: number
         readonly action: DockWorktreeAction
+        readonly screen: TuiAltScreen
         readonly box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
         readonly row: number
         readonly startCol: number
@@ -5925,6 +5926,7 @@ export class TuiApp {
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
+        this.syncWorktreeOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -9896,6 +9898,8 @@ export class TuiApp {
     // fullscreen swap → HIDDEN".)
     this.leaveTaskQuick()
     this.clearFullscreenPointerGestures()
+    this.worktreeDockPaint = undefined
+    this.lastPaintWorktreeVersion = -1
     this.fullscreenPaintSnapshot = undefined
     // Entering fullscreen from a regular surface with NO effective expand key:
     // that surface never folded, so it cannot hold long-user disclosure state.
@@ -16975,6 +16979,7 @@ export class TuiApp {
     this.worktreeDockPaint = {
       version,
       action,
+      screen,
       box: { x: box.x, y: box.y, width: box.width, height: box.height },
       row: box.y + layout.actionSpan.row,
       startCol: box.x + layout.actionSpan.startCol,
@@ -26844,6 +26849,7 @@ export class TuiApp {
         this.syncActionCardOverlayGeometry()
         this.syncAutoResumeOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
+        this.syncWorktreeOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -30646,6 +30652,31 @@ export class TuiApp {
     )
   }
 
+  private syncWorktreeOverlayGeometry(): void {
+    const panel = this.worktreePanel
+    const handle = this.worktreeOverlay
+    const screen = this.worktreeScreen
+    if (panel === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    if (geometry.key === this.worktreeGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.worktreeGeometryKey = geometry.key
+    const frame = this.createWorktreeFrame(panel)
+    this.worktreeFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
   /** Close the live Worktree overlay (idempotent). The lease identity is
    * dropped BEFORE the broker close can run focus callbacks. */
   closeWorktreeOverlay(): void {
@@ -30664,6 +30695,7 @@ export class TuiApp {
   private worktreeDockPaintAllowsPress(x: number, y: number): boolean {
     const paint = this.worktreeDockPaint
     if (paint === undefined || this.fullscreen === undefined) return false
+    if (paint.screen !== this.fullscreen) return false
     if (this.terminal.columns !== paint.columns || this.terminal.rows !== paint.termRows) return false
     if (paint.geometryRevision !== this.worktreePointerGeometryRevision) return false
     if (paint.version !== this.worktreeDock.modelVersion() || this.lastPaintWorktreeVersion !== paint.version) return false
@@ -30678,10 +30710,12 @@ export class TuiApp {
   private handleWorktreeDockPress(x: number, y: number): boolean {
     const paint = this.worktreeDockPaint
     if (paint === undefined) return false
+    if (paint.screen !== this.fullscreen) return false
     const box = paint.box
     if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
     this.worktreeDockPress = undefined
     this.worktreeDock.clearPointerGesture()
+    this.fullscreenCellGesture = undefined
     if (!this.worktreeDockPaintAllowsPress(x, y)) return true
     this.worktreeDock.press(paint.action, paint.geometryRevision)
     this.worktreeDockPress = {
@@ -30699,6 +30733,7 @@ export class TuiApp {
   private completeWorktreeDockClick(x: number, y: number): boolean {
     const paint = this.worktreeDockPaint
     if (paint === undefined) return false
+    if (paint.screen !== this.fullscreen) return false
     const box = paint.box
     if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
     const pressed = this.worktreeDockPress

@@ -19,6 +19,7 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
   type SplitProcessWorktreeBarrier,
+  type SplitProcessWorktreeBarriers,
 } from '../../../support/split-process-fixture.ts'
 import { composerDraft, matchesKnownDraft } from '../../../support/split-process-fixture.ts'
 import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
@@ -46,6 +47,15 @@ async function waitForText(client: SplitProcessClient, text: string, label: stri
 
 async function waitForTextGone(client: SplitProcessClient, text: string, label: string, timeoutMs = 120_000): Promise<void> {
   await waitForFrame(client, frame => !frame.includes(text), `${label}: no ${JSON.stringify(text)}`, timeoutMs)
+}
+
+async function waitForWorktreeDockGone(client: SplitProcessClient, label: string): Promise<void> {
+  const markers = ['New Worktree', 'Worktree Requested', 'Worktree ·', 'Message waiting for worktree']
+  await waitForFrame(
+    client,
+    frame => markers.every(marker => !frame.includes(marker)),
+    `${label}: Worktree Dock has zero rows`,
+  )
 }
 
 async function waitForCondition(predicate: () => boolean, label: string, timeoutMs = 120_000): Promise<void> {
@@ -182,6 +192,14 @@ function clearBarrier(barrier: SplitProcessWorktreeBarrier): void {
   rmSync(barrier.release, { force: true })
 }
 
+function releaseAllWorktreeBarriers(barriers: SplitProcessWorktreeBarriers | undefined): void {
+  if (barriers === undefined) return
+  for (const barrier of [barriers.checkRefFormatOrder, barriers.worktreeAdd, barriers.worktreeRemove]) {
+    rmSync(barrier.hold, { force: true })
+    writeFileSync(barrier.release, 'release\n', { mode: 0o600 })
+  }
+}
+
 function gitFetchCount(invocations: string): number {
   if (!existsSync(invocations)) return 0
   return readFileSync(invocations, 'utf8').split('\n')
@@ -297,11 +315,13 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown): Promise
 test('a real Worktree request holds the first prompt until creation and enters the created checkout', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
+  let armedBarriers: SplitProcessWorktreeBarriers | undefined
   try {
     const host: SplitProcessHostHandle = await scene.startHost({ scenario: 'worktree', enableWorktree: true })
     expect(host.worktreeRepo, 'Supervisor-owned Worktree repository').toBeTypeOf('string')
     const barriers = host.worktreeBarriers
     expect(barriers, 'Supervisor-owned Worktree Git barriers').toBeTruthy()
+    armedBarriers = barriers!
     const dirs = clientDirectories(scene, 'worktree-main')
     const client = await scene.startClient({
       label: 'worktree-main',
@@ -336,6 +356,21 @@ test('a real Worktree request holds the first prompt until creation and enters t
 
     const prompt = 'p4b order proof prompt'
     await submitDraft(client, prompt, 'first prompt submitted while request validation is held')
+    // PR2 freezes the submitted draft until the write is accepted, so while
+    // the ordered request holds the FIFO the Enter gesture is proven by the
+    // pending acknowledgement with the exact frozen draft (or by the clear
+    // once a broken ordering lets it run). Waiting only for the pre-submit
+    // draft would race the client input; waiting for '' here would deadlock.
+    await waitForFrame(
+      client,
+      frame => {
+        const draft = composerDraft(frame)
+        return draft === ''
+          || (matchesKnownDraft(draft, prompt)
+            && (frame.includes('Submitting…') || frame.includes('Queued…')))
+      },
+      'first prompt Enter admitted into the ordered FIFO',
+    )
     expect(durableEvents(scene, sessionId).some(event => event.type === 'turn/start'),
       'the first prompt must wait behind the ordered worktree request').toBe(false)
 
@@ -346,6 +381,8 @@ test('a real Worktree request holds the first prompt until creation and enters t
       event => event.type === 'plugin:worktree/request' && (event.data as any)?.action === 'request',
       'durable plugin:worktree/request',
     )
+    expect((request.event.data as any)?.from, 'an untouched base submits the current branch ref')
+      .toBe('refs/heads/main')
     const inbox = await waitForEvent(
       scene,
       sessionId,
@@ -397,13 +434,13 @@ test('a real Worktree request holds the first prompt until creation and enters t
     expect(authored, 'exactly one authored prompt').toHaveLength(1)
     expect(JSON.stringify(authored[0]?.data), 'authored prompt text').toContain(prompt)
     expect(await scene.sessionIds(), 'no extra Session was created').toEqual([...sessionsBeforeNew, sessionId])
-    await waitForTextGone(client, 'New Worktree', 'Dock returns to zero rows after healthy creation')
-    await waitForTextGone(client, 'Worktree Requested', 'request Dock row gone after creation')
+    await waitForWorktreeDockGone(client, 'Dock returns to zero rows after healthy creation')
     await client.exitGracefully()
   } catch (error) {
     primary = error
     throw error
   } finally {
+    releaseAllWorktreeBarriers(armedBarriers)
     await disposeScene(scene, primary)
   }
 })
@@ -411,10 +448,12 @@ test('a real Worktree request holds the first prompt until creation and enters t
 test('Stop Creation keeps the waiting prompt for Retry, while Continue without Worktree lets it proceed in the project', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
+  let armedBarriers: SplitProcessWorktreeBarriers | undefined
   try {
     const host = await scene.startHost({ scenario: 'worktree', enableWorktree: true })
     const barriers = host.worktreeBarriers!
     expect(barriers, 'Supervisor-owned Worktree Git barriers').toBeTruthy()
+    armedBarriers = barriers
     const dirs = clientDirectories(scene, 'worktree-recovery')
     const client = await scene.startClient({
       label: 'worktree-recovery',
@@ -468,7 +507,7 @@ test('Stop Creation keeps the waiting prompt for Retry, while Continue without W
       && (event.data as any)?.source?.kind === 'user')
     expect(retryAuthored, 'Stop Creation -> Retry keeps one authored prompt').toHaveLength(1)
     expect(JSON.stringify(retryAuthored[0]?.data)).toContain(retryPrompt)
-    await waitForTextGone(client, 'New Worktree', 'Retry Dock zero rows after creation')
+    await waitForWorktreeDockGone(client, 'Retry Dock zero rows after creation')
 
     // ── Continue without Worktree cancels the request and proceeds in the project.
     const cancelSession = await openEmptySession(scene, client, 'Continue without Worktree session')
@@ -507,6 +546,7 @@ test('Stop Creation keeps the waiting prompt for Retry, while Continue without W
     primary = error
     throw error
   } finally {
+    releaseAllWorktreeBarriers(armedBarriers)
     await disposeScene(scene, primary)
   }
 })
@@ -528,8 +568,8 @@ test('a remote base fetch failure retries with fetch and then succeeds without f
     await waitForConfirmedDirectory(client, host.worktreeRepo!, 'fetch Client confirmed the Git Host directory')
     const sessionId = await openEmptySession(scene, client, 'remote fetch session')
     await openWorktreeOverlay(client, 'remote fetch')
-    const setup = await waitForText(client, 'Base HEAD', 'Setup Base row')
-    const baseRow = cellOf(setup, 'Base HEAD')
+    const setup = await waitForText(client, 'Base main', 'Setup Base row')
+    const baseRow = cellOf(setup, 'Base main')
     await client.mouseClick(baseRow.col + 2, baseRow.row)
     await waitForText(client, 'origin/feature-remote', 'Base subpage lists the remote branch')
     await clickCell(client, 'origin/feature-remote', 'select remote base branch', 2)
@@ -599,7 +639,7 @@ test('a remote base fetch failure retries with fetch and then succeeds without f
       && (event.data as any)?.source?.kind === 'user')
     expect(authored, 'single authored prompt after fetch recovery').toHaveLength(1)
     expect(JSON.stringify(authored[0]?.data)).toContain(prompt)
-    await waitForTextGone(client, 'New Worktree', 'Dock zero rows after fetch recovery')
+    await waitForWorktreeDockGone(client, 'Dock zero rows after fetch recovery')
     await client.exitGracefully()
   } catch (error) {
     primary = error
@@ -632,7 +672,7 @@ test('a branch-exists creation failure offers Change name & retry and commits on
     await clickCell(client, 'Apply [Enter]', 'Apply collision branch name', 2)
     await waitForText(client, 'Name p4b-collision', 'Setup shows collision branch draft')
     await clickCell(client, 'Enable Worktree', 'Enable Worktree with colliding future branch', 2)
-    await waitForText(client, 'Worktree Requested · HEAD', 'Requested Dock row before creating colliding branch')
+    await waitForText(client, 'Worktree Requested · main', 'Requested Dock row before creating colliding branch')
     await waitForEvent(
       scene,
       sessionId,
@@ -682,7 +722,7 @@ test('a branch-exists creation failure offers Change name & retry and commits on
       && (event.data as any)?.source?.kind === 'user')
     expect(authored, 'single authored prompt after rename retry').toHaveLength(1)
     expect(JSON.stringify(authored[0]?.data)).toContain(prompt)
-    await waitForTextGone(client, 'New Worktree', 'Dock zero rows after renamed creation')
+    await waitForWorktreeDockGone(client, 'Dock zero rows after renamed creation')
     await client.exitGracefully()
   } catch (error) {
     primary = error
@@ -715,7 +755,7 @@ test('a removed worktree directory restores at its recorded path and can continu
     await clickCell(client, 'Apply [Enter]', 'Apply missing checkout branch', 2)
     await waitForText(client, 'Name p4b-missing', 'Setup shows missing checkout name')
     await clickCell(client, 'Enable Worktree', 'Enable Worktree for missing checkout', 2)
-    await waitForText(client, 'Worktree Requested · HEAD', 'Requested Dock before seed prompt')
+    await waitForText(client, 'Worktree Requested · main', 'Requested Dock before seed prompt')
     await submitDraft(client, 'p4b missing seed prompt', 'seed prompt creating the worktree')
     const created = await waitForEvent(
       scene,
@@ -726,7 +766,7 @@ test('a removed worktree directory restores at its recorded path and can continu
     const createdPath = String((created.event.data as any)?.path ?? '')
     await waitForEvent(scene, sessionId, event => event.type === 'turn/end', 'seed turn settled in worktree')
     expect(existsSync(createdPath), 'created checkout exists on disk').toBe(true)
-    await waitForTextGone(client, 'New Worktree', 'healthy worktree Dock has zero rows')
+    await waitForWorktreeDockGone(client, 'healthy worktree Dock has zero rows')
 
     // Remove the checkout and its branch; the second prompt waits for
     // restoration and the Missing page reports the removed branch truthfully.
@@ -755,7 +795,7 @@ test('a removed worktree directory restores at its recorded path and can continu
     const checkBranch = execFileSync('git', ['-C', host.worktreeRepo!, 'show-ref', '--verify', '--hash', 'refs/heads/p4b-missing'],
       { encoding: 'utf8' }).trim()
     expect(checkBranch, 'restore recreated the removed branch').not.toBe('')
-    await waitForTextGone(client, 'New Worktree', 'restored healthy worktree Dock has zero rows')
+    await waitForWorktreeDockGone(client, 'restored healthy worktree Dock has zero rows')
 
     // Remove again and choose Continue in Project: the waiting prompt starts
     // in the source checkout without creating or restoring anything.
@@ -789,7 +829,7 @@ test('a removed worktree directory restores at its recorded path and can continu
     const authored = events.filter(event => event.type === 'user/message' && (event.data as any)?.source?.kind === 'user')
     expect(authored).toHaveLength(3)
     expect(JSON.stringify(authored.at(-1)?.data)).toContain(continuePrompt)
-    await waitForTextGone(client, 'New Worktree', 'source-project Dock has zero rows')
+    await waitForWorktreeDockGone(client, 'source-project Dock has zero rows')
     await client.exitGracefully()
   } catch (error) {
     primary = error
@@ -802,9 +842,11 @@ test('a removed worktree directory restores at its recorded path and can continu
 test('archive observes worktree cleanup through the archived Inspector and unarchive retires the observation', async () => {
   const scene = await createSplitProcessScene()
   let primary: unknown
+  let armedBarriers: SplitProcessWorktreeBarriers | undefined
   try {
     const host = await scene.startHost({ scenario: 'worktree', enableWorktree: true })
     const barriers = host.worktreeBarriers!
+    armedBarriers = barriers
     const dirs = clientDirectories(scene, 'worktree-archive')
     const client = await scene.startClient({
       label: 'worktree-archive',
@@ -823,7 +865,7 @@ test('archive observes worktree cleanup through the archived Inspector and unarc
     await clickCell(client, 'Apply [Enter]', 'Apply archive branch name', 2)
     await waitForText(client, 'Name p4b-archive', 'Setup shows archive branch draft')
     await clickCell(client, 'Enable Worktree', 'Enable archive Worktree', 2)
-    await waitForText(client, 'Worktree Requested · HEAD', 'Requested Dock before archive seed')
+    await waitForText(client, 'Worktree Requested · main', 'Requested Dock before archive seed')
     await submitDraft(client, 'p4b archive seed prompt', 'seed prompt creating archived worktree')
     const created = await waitForEvent(
       scene,
@@ -932,6 +974,7 @@ test('archive observes worktree cleanup through the archived Inspector and unarc
     primary = error
     throw error
   } finally {
+    releaseAllWorktreeBarriers(armedBarriers)
     await disposeScene(scene, primary)
   }
 })
@@ -1055,7 +1098,7 @@ test('a normal Git session without a Worktree request runs in the source checkou
     const authored = events.filter(event => event.type === 'user/message' && (event.data as any)?.source?.kind === 'user')
     expect(authored).toHaveLength(1)
     expect(JSON.stringify(authored[0]?.data)).toContain(prompt)
-    await waitForTextGone(client, 'New Worktree', 'normal started Session Dock has zero rows')
+    await waitForWorktreeDockGone(client, 'normal started Session Dock has zero rows')
     await client.exitGracefully()
   } catch (error) {
     primary = error
@@ -1099,7 +1142,7 @@ test('the narrow 44-column fullscreen Worktree pointer journey stays within geom
     await clickCell(client, 'Apply [Enter]', 'narrow Apply click', 2)
     await waitForText(client, 'Name p4b-narrow', 'narrow Setup committed name')
     await clickCell(client, 'Enable Worktree', 'narrow Enable Worktree click', 2)
-    await waitForText(client, 'Worktree Requested · HEAD', 'narrow requested Dock row')
+    await waitForText(client, 'Worktree Requested · main', 'narrow requested Dock row')
     await assertFrameWidth('requested Dock')
     const prompt = 'p4b narrow pointer prompt'
     await submitDraft(client, prompt, 'narrow prompt')
@@ -1111,7 +1154,7 @@ test('the narrow 44-column fullscreen Worktree pointer journey stays within geom
     )
     expect(String((created.event.data as any)?.path ?? '')).toContain('p4b-narrow')
     await waitForEvent(scene, sessionId, event => event.type === 'turn/end', 'narrow turn settled')
-    await waitForTextGone(client, 'New Worktree', 'narrow healthy Dock returns to zero rows')
+    await waitForWorktreeDockGone(client, 'narrow healthy Dock returns to zero rows')
     await assertFrameWidth('created Session')
     await client.exitGracefully()
   } catch (error) {

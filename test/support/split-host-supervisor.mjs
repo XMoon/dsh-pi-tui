@@ -3069,6 +3069,12 @@ async function cleanup(reason, options = {}) {
     let clean = true
     let independentDaemonJoinBlocked = false
     let independentTerminalScopeProven = true
+    try {
+      releaseProcessWorktreeBarriers()
+    } catch (error) {
+      clean = false
+      appendNote('process-worktree-barrier-release-failed', { reason, detail: boundedError(error) })
+    }
     // The ACP carriers are owned by this Supervisor. On abnormal teardown they
     // are closed here so FINALIZE never removes a root with a live socket or
     // public stdio group. P4-I's independent-daemon flags above remain part of
@@ -6131,7 +6137,12 @@ function prepareProcessWorktreeFixture(scene) {
     '  if [ -e "$hold" ]; then',
     '    rm -f "$hold"',
     '    : > "$entered"',
-    '    while [ ! -e "$release" ]; do sleep 0.02; done',
+    '    waited=0',
+    '    while [ ! -e "$release" ]; do',
+    '      if [ "$waited" -ge 6000 ]; then rm -f "$entered"; exit 1; fi',
+    '      sleep 0.02',
+    '      waited=$((waited + 1))',
+    '    done',
     '    rm -f "$release" "$entered"',
     '  fi',
     '}',
@@ -6164,6 +6175,15 @@ function prepareProcessWorktreeFixture(scene) {
     },
   }
   return processWorktreeFixture
+}
+
+function releaseProcessWorktreeBarriers() {
+  const barriers = processWorktreeFixture?.barriers
+  if (barriers === undefined) return
+  for (const barrier of [barriers.checkRefFormatOrder, barriers.worktreeAdd, barriers.worktreeRemove]) {
+    rmSync(barrier.hold, { force: true })
+    writeFileSync(barrier.release, 'release\n', { mode: 0o600 })
+  }
 }
 
 async function handleStartHost(message) {

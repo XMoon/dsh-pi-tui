@@ -275,10 +275,12 @@ export class WorktreePanel implements Component, Focusable {
         if (ref !== undefined) this.controller.selectBase(ref)
         return
       }
+      const previousValue = this.baseSearchInput.getValue()
       this.baseSearchInput.handleInput(data)
       const value = this.baseSearchInput.getValue()
       this.lastInputQuery = value
       this.controller.setBaseQuery(value)
+      if (value === previousValue) this.requestRender()
       return
     }
     if (view.page === 'name') {
@@ -439,21 +441,26 @@ export class WorktreePanel implements Component, Focusable {
     let preferred: PanelActionId[]
     let hint: string | undefined
     const basesReady = view.basesState === 'ready'
-    if (!basesReady) {
+    if (view.state.worktree.request !== null && view.state.worktree.blocker !== null) {
+      const blocker = view.state.worktree.blocker
+      leading.push({ text: blockerNotice(blocker), tone: 'warning' })
+      rows.push({ id: 'disable', text: 'Disable Worktree', emphasis: 'primary' })
+      rows.push({ id: 'close', text: 'Close' })
+      preferred = ['disable', 'close']
+    } else if (!basesReady) {
       const failed = view.basesState === 'failed'
       const placeholder = failed
         ? `Base branches unavailable: ${view.basesError ?? 'Unknown error'}`
         : 'Loading base branches…'
       leading.push({ text: placeholder, tone: failed ? 'error' : 'dim' })
       rows.push({ id: 'retry-read', text: 'Retry read', emphasis: 'primary' })
+      if (view.state.worktree.request !== null) {
+        rows.push({ id: 'disable', text: 'Disable Worktree' })
+      }
       rows.push({ id: 'close', text: 'Close' })
-      preferred = ['retry-read', 'close']
-    } else if (view.state.worktree.request !== null && view.state.worktree.blocker !== null) {
-      const blocker = view.state.worktree.blocker
-      leading.push({ text: blockerNotice(blocker), tone: 'warning' })
-      rows.push({ id: 'disable', text: 'Disable Worktree', emphasis: 'primary' })
-      rows.push({ id: 'close', text: 'Close' })
-      preferred = ['disable', 'close']
+      preferred = view.state.worktree.request !== null
+        ? ['retry-read', 'disable', 'close']
+        : ['retry-read', 'close']
     } else {
       const baseLabel = view.draftFrom === null ? 'HEAD' : worktreeBranchLabel(view.draftFrom)
       const nameLabel = view.draftName === null ? 'Automatic' : view.draftName

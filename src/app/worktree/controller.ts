@@ -124,6 +124,8 @@ interface ActiveFollow {
   readonly handle: WorktreeFollowHandle
   revisitInFlight: boolean
   revisitQueued: boolean
+  pendingActionId: number | undefined
+  stoppedAttemptKey: string | undefined
 }
 
 interface ActionContext {
@@ -227,6 +229,7 @@ export class WorktreeController {
   private hostRequestKey = requestKey(null)
   private draftFrom: string | null = null
   private draftName: string | null = null
+  private draftFromTouched = false
   private notice: WorktreeNotice | undefined
   private setupBases: WorktreeBases | undefined
   private basesState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle'
@@ -241,9 +244,7 @@ export class WorktreeController {
   private baseTimer: ReturnType<typeof setTimeout> | undefined
   private baseReadToken = 0
   private renameRetry = false
-  private pending = false
   private actionToken = 0
-  private stoppedAttemptKey: string | undefined
 
   constructor(deps: WorktreeControllerDeps) {
     this.deps = deps
@@ -314,7 +315,7 @@ export class WorktreeController {
       : derived
     return {
       page,
-      pending: this.pending,
+      pending: this.isPending(),
       notice: this.notice,
       state: this.state,
       draftFrom: this.draftFrom,
@@ -359,9 +360,13 @@ export class WorktreeController {
     this.hostRequestKey = this.hostDraftKey(state.worktree.request)
     this.draftFrom = state.worktree.request?.from ?? null
     this.draftName = state.worktree.request?.name ?? null
+    this.draftFromTouched = false
     this.afterStateChanged()
     this.revisitIfFollowed()
-    if (this.derivedPage(state) === 'setup') this.loadSetupBases()
+    if (this.derivedPage(state) === 'setup'
+      && !(state.worktree.request !== null && state.worktree.blocker !== null)) {
+      this.loadSetupBases()
+    }
     return { kind: 'success' }
   }
 
@@ -428,8 +433,9 @@ export class WorktreeController {
 
   /** Pick one full base ref into the local draft and return to Setup. */
   selectBase(ref: string): void {
-    if (this.page !== 'bases' || this.pending) return
+    if (this.page !== 'bases' || this.isPending()) return
     this.draftFrom = ref
+    this.draftFromTouched = true
     this.page = 'setup'
     this.notice = undefined
     this.cancelBaseWork()
@@ -437,12 +443,13 @@ export class WorktreeController {
     this.baseBases = undefined
     this.baseLoading = false
     this.baseError = undefined
+    this.ensureSetupBasesLoaded()
     this.afterStateChanged()
   }
 
   /** Open the Name subpage (normal draft edit or failed rename-retry). */
   openNamePage(renameRetry = false): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     if (renameRetry) {
       const failure = this.state.worktree.failure
       const request = this.state.worktree.request
@@ -465,7 +472,7 @@ export class WorktreeController {
 
   /** Commit the local Name input (or run the failed rename-and-retry sequence). */
   applyName(rawValue: string): void {
-    if (this.page !== 'name' || this.pending) return
+    if (this.page !== 'name' || this.isPending()) return
     const name = rawValue.trim() === '' ? null : rawValue
     if (!this.renameRetry) {
       this.draftName = name
@@ -502,7 +509,7 @@ export class WorktreeController {
         retryOutcome = errorOutcome(error)
       }
       return { kind: 'rename-completed', request: requestOutcome, retry: retryOutcome }
-    }, (result, stillCurrent, overlayStillCurrent) => {
+    }, (result, stillCurrent, overlayStillCurrent, ctx) => {
       if (!stillCurrent) return
       if (result.kind === 'rename-failed') {
         const message = failureMessageOf(result.outcome)
@@ -512,6 +519,7 @@ export class WorktreeController {
       if (result.kind !== 'rename-completed') return
       this.renameRetry = false
       this.page = 'setup'
+      if (result.retry.kind === 'committed') this.clearStoppedMarker(ctx.follow)
       const failure = failureMessageOf(result.retry)
       if (failure !== undefined) this.reportActionFailure(failure, overlayStillCurrent)
     })
@@ -527,6 +535,7 @@ export class WorktreeController {
       this.baseError = undefined
       this.page = 'setup'
       this.notice = undefined
+      this.ensureSetupBasesLoaded()
       this.afterStateChanged()
       return
     }
@@ -543,9 +552,12 @@ export class WorktreeController {
 
   /** Enable the requested worktree or apply changed Setup draft fields. */
   enableOrApply(): void {
-    if (this.page !== 'setup' || this.pending || this.state === undefined) return
+    if (this.page !== 'setup' || this.isPending() || this.state === undefined) return
     if (this.state.worktree.waiting !== null || this.state.worktree.editable !== true) return
     if (this.basesState !== 'ready') return
+    if (this.state.worktree.blocker !== null
+      || this.state.checkout.state !== 'ready'
+      || this.state.checkout.checkout.commit === null) return
     const request = this.state.worktree.request
     const dirty = draftKey(this.draftFrom, this.draftName) !== this.hostDraftKey(request)
     if (request !== null && !dirty) return
@@ -557,10 +569,10 @@ export class WorktreeController {
       } catch (error) {
         return { kind: 'outcome', outcome: errorOutcome(error) }
       }
-    }, (result, stillCurrent, overlayStillCurrent) => {
+    }, (result, stillCurrent, overlayStillCurrent, ctx) => {
       if (!stillCurrent || result.kind !== 'outcome') return
       if (result.outcome.kind === 'committed') {
-        this.clearStoppedMarker()
+        this.clearStoppedMarker(ctx.follow)
         if (overlayStillCurrent) this.closeOverlayInternal()
         return
       }
@@ -571,24 +583,24 @@ export class WorktreeController {
 
   /** Disable the open request (withdraw it so a waiting message proceeds). */
   disableWorktree(): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     if (this.state.worktree.request === null) return
     this.cancelWorktree()
   }
 
   /** Withdraw the open request through the ordered admission. */
   cancelWorktree(): void {
-    if (this.pending || this.state === undefined || this.state.worktree.request === null) return
+    if (this.isPending() || this.state === undefined || this.state.worktree.request === null) return
     this.runAction('worktree cancel', 'ordered', async (ctx, port) => {
       try {
         return { kind: 'outcome', outcome: await port.cancelWorktree(ctx.sessionId) }
       } catch (error) {
         return { kind: 'outcome', outcome: errorOutcome(error) }
       }
-    }, (result, stillCurrent, overlayStillCurrent) => {
+    }, (result, stillCurrent, overlayStillCurrent, ctx) => {
       if (!stillCurrent || result.kind !== 'outcome') return
       if (result.outcome.kind === 'committed') {
-        this.clearStoppedMarker()
+        this.clearStoppedMarker(ctx.follow)
         if (overlayStillCurrent) this.closeOverlayInternal()
         return
       }
@@ -599,7 +611,7 @@ export class WorktreeController {
 
   /** Stop the creation a message waits for; the request stays open. */
   stopCreation(): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     if (this.state.worktree.creation?.held !== true) return
     this.runAction('worktree stop creation', 'recovery', async (ctx, port) => {
       try {
@@ -607,12 +619,12 @@ export class WorktreeController {
       } catch (error) {
         return { kind: 'outcome', outcome: errorOutcome(error) }
       }
-    }, (result, stillCurrent, overlayStillCurrent) => {
+    }, (result, stillCurrent, overlayStillCurrent, ctx) => {
       if (!stillCurrent || result.kind !== 'outcome') return
       if (result.outcome.kind === 'committed') {
         const state = this.state
         if (state !== undefined && state.worktree.waiting === 'creation' && state.worktree.request !== null) {
-          this.stoppedAttemptKey = requestKey(state.worktree.request)
+          ctx.follow.stoppedAttemptKey = requestKey(state.worktree.request)
         }
         return
       }
@@ -623,7 +635,7 @@ export class WorktreeController {
 
   /** Retry the worktree a waiting message waits for. */
   retryWorktree(fetch: boolean): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     const state = this.state.worktree
     if (state.waiting !== 'creation' || state.creation !== null) return
     if (!fetch) {
@@ -637,10 +649,10 @@ export class WorktreeController {
       } catch (error) {
         return { kind: 'outcome', outcome: errorOutcome(error) }
       }
-    }, (result, stillCurrent, overlayStillCurrent) => {
+    }, (result, stillCurrent, overlayStillCurrent, ctx) => {
       if (!stillCurrent || result.kind !== 'outcome') return
       if (result.outcome.kind === 'committed') {
-        this.clearStoppedMarker()
+        this.clearStoppedMarker(ctx.follow)
         return
       }
       const message = failureMessageOf(result.outcome)
@@ -650,7 +662,7 @@ export class WorktreeController {
 
   /** Restore a missing created worktree at its recorded directory. */
   restoreWorktree(): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     const state = this.state.worktree
     if (state.missing === null || state.created === null || state.restoration !== null) return
     this.runAction('worktree restore', 'recovery', async (ctx, port) => {
@@ -669,7 +681,7 @@ export class WorktreeController {
 
   /** Move the Session from its missing worktree back to the source checkout. */
   continueInProject(): void {
-    if (this.pending || this.state === undefined) return
+    if (this.isPending() || this.state === undefined) return
     const state = this.state.worktree
     if (state.missing === null || state.created === null || state.restoration !== null) return
     this.runAction('worktree continue in project', 'recovery', async (ctx, port) => {
@@ -717,7 +729,6 @@ export class WorktreeController {
     this.capability = false
     this.capabilityProbeToken += 1
     this.actionToken += 1
-    const presentation = this.presentation
     this.presentation = undefined
     this.overlayOpen = false
     this.overlayEpoch += 1
@@ -733,7 +744,6 @@ export class WorktreeController {
       () => { this.retireFollow() },
       () => { this.cancelBaseWork() },
       () => { this.resetOverlayLocalState() },
-      () => { presentation?.retire() },
       () => {
         this.notifyCleanupInvalidation()
         this.cleanupInvalidationListeners.clear()
@@ -778,8 +788,10 @@ export class WorktreeController {
       }
     }
     if (worktree.waiting === 'creation' && worktree.failure === null) {
-      const stopped = this.stoppedAttemptKey !== undefined
-        && requestKey(worktree.request) === this.stoppedAttemptKey
+      const follow = this.activeFollow
+      const stopped = follow !== undefined
+        && follow.stoppedAttemptKey !== undefined
+        && requestKey(worktree.request) === follow.stoppedAttemptKey
       return {
         visible: true,
         title: `Worktree · ${stopped ? 'Stopped' : 'Waiting'}`,
@@ -822,7 +834,11 @@ export class WorktreeController {
       && worktree.created === null
       && worktree.creation === null
       && worktree.restoration === null
-      && worktree.waiting === null) return 'setup'
+      && worktree.waiting === null
+      && (worktree.request !== null
+        || (state.checkout.state === 'ready'
+          && state.checkout.checkout.commit !== null
+          && worktree.blocker === null))) return 'setup'
     return undefined
   }
 
@@ -964,6 +980,8 @@ export class WorktreeController {
       handle,
       revisitInFlight: false,
       revisitQueued: false,
+      pendingActionId: undefined,
+      stoppedAttemptKey: undefined,
     }
     this.activeFollow = follow
     this.followProven = false
@@ -1009,13 +1027,13 @@ export class WorktreeController {
   }
 
   private applyStateUpdate(next: WorktreeUiState): void {
-    if (this.stoppedAttemptKey !== undefined) {
+    const follow = this.activeFollow
+    if (follow !== undefined && follow.stoppedAttemptKey !== undefined) {
       const worktree = next.worktree
       if (worktree.waiting !== 'creation'
-        || worktree.creation !== null
         || worktree.failure !== null
-        || requestKey(worktree.request) !== this.stoppedAttemptKey) {
-        this.stoppedAttemptKey = undefined
+        || requestKey(worktree.request) !== follow.stoppedAttemptKey) {
+        follow.stoppedAttemptKey = undefined
       }
     }
     if (!this.overlayOpen) {
@@ -1039,14 +1057,27 @@ export class WorktreeController {
       if (draftKey(this.draftFrom, this.draftName) === previousHostKey) {
         this.draftFrom = next.worktree.request?.from ?? null
         this.draftName = next.worktree.request?.name ?? null
+        this.draftFromTouched = false
       }
     }
     this.hostRequestKey = this.hostDraftKey(next.worktree.request)
+    if (next.worktree.request === null
+      && this.basesState === 'ready'
+      && !this.draftFromTouched
+      && this.setupBases !== undefined) {
+      this.draftFrom = this.setupBases.current?.ref ?? null
+    }
     if (this.renameRetry) {
       if (!this.renameRetryAllowed(next)) {
         this.renameRetry = false
         this.page = 'setup'
       }
+    }
+    if (derived === 'setup'
+      && this.overlayOpen
+      && this.basesState === 'idle'
+      && !(next.worktree.request !== null && next.worktree.blocker !== null)) {
+      this.loadSetupBases()
     }
   }
 
@@ -1071,6 +1102,7 @@ export class WorktreeController {
     this.notice = undefined
     this.draftFrom = null
     this.draftName = null
+    this.draftFromTouched = false
     this.hostRequestKey = requestKey(null)
   }
 
@@ -1082,13 +1114,31 @@ export class WorktreeController {
     this.baseReadToken += 1
     this.baseAbort?.abort()
     this.baseAbort = undefined
+    const hadBasesRead = this.basesAbort !== undefined
     this.basesReadToken += 1
     this.basesAbort?.abort()
     this.basesAbort = undefined
+    if (hadBasesRead && this.basesState === 'loading') {
+      this.basesState = 'idle'
+      this.basesError = undefined
+    }
   }
 
-  private clearStoppedMarker(): void {
-    this.stoppedAttemptKey = undefined
+  private ensureSetupBasesLoaded(): void {
+    if (!this.overlayOpen
+      || this.page !== 'setup'
+      || this.basesState !== 'idle'
+      || this.state === undefined
+      || (this.state.worktree.request !== null && this.state.worktree.blocker !== null)) return
+    this.loadSetupBases()
+  }
+
+  private isPending(): boolean {
+    return this.activeFollow?.pendingActionId !== undefined
+  }
+
+  private clearStoppedMarker(follow: ActiveFollow | undefined = this.activeFollow): void {
+    if (follow !== undefined) follow.stoppedAttemptKey = undefined
   }
 
   private syncAdvertised(): void {
@@ -1151,9 +1201,9 @@ export class WorktreeController {
     label: string,
     mode: 'ordered' | 'recovery',
     dispatch: (ctx: ActionContext, port: WorktreePort) => Promise<DispatchResult>,
-    settle: (result: DispatchResult, stillCurrent: boolean, overlayStillCurrent: boolean) => void,
+    settle: (result: DispatchResult, stillCurrent: boolean, overlayStillCurrent: boolean, ctx: ActionContext) => void,
   ): void {
-    if (this.pending) return
+    if (this.isPending()) return
     const ctx = this.captureActionContext()
     const port = this.deps.port
     if (ctx === undefined || port === undefined || !port.available()) {
@@ -1167,15 +1217,17 @@ export class WorktreeController {
     }
     const actionId = ++this.actionToken
     const overlayEpoch = this.overlayEpoch
-    this.pending = true
+    ctx.follow.pendingActionId = actionId
     this.notice = undefined
     this.afterStateChanged()
     this.deps.runOwned(label, async () => {
       let result: DispatchResult
+      let dispatched = false
       const releaseWrite = mode === 'recovery' ? this.deps.beginClientWrite() : undefined
       try {
         const task = async (): Promise<DispatchResult> => {
           if (!this.isActionContextCurrent(ctx)) throw new SessionScopeSupersededError()
+          dispatched = true
           return await dispatch(ctx, port)
         }
         if (mode === 'ordered') {
@@ -1192,13 +1244,38 @@ export class WorktreeController {
       } finally {
         releaseWrite?.()
       }
-      if (this.disposed || actionId !== this.actionToken) return
-      this.pending = false
+      if (this.disposed) return
+      if (ctx.follow.pendingActionId === actionId) ctx.follow.pendingActionId = undefined
       const stillCurrent = this.isActionContextCurrent(ctx)
       const overlayStillCurrent = this.overlayOpen && this.overlayEpoch === overlayEpoch
-      if (stillCurrent) settle(result, true, overlayStillCurrent)
+      if (stillCurrent) {
+        settle(result, true, overlayStillCurrent, ctx)
+      } else if (dispatched && this.deps.captureMainSessionId() === ctx.sessionId) {
+        this.notifyDetachedOutcome(result)
+      }
       this.afterStateChanged()
     })
+  }
+
+  private notifyDetachedOutcome(result: DispatchResult): void {
+    if (result.kind === 'rename-completed') {
+      if (result.retry.kind === 'committed') return
+      const reason = failureMessageOf(result.retry)
+      this.deps.notify(
+        reason === undefined
+          ? 'The Worktree request was updated, but the retry did not complete because the Session changed.'
+          : `The Worktree request was updated, but the retry did not complete: ${reason}`,
+        'error',
+      )
+      return
+    }
+    const outcome = result.outcome
+    if (outcome.kind !== 'rejected'
+      && outcome.kind !== 'unavailable'
+      && outcome.kind !== 'denied'
+      && outcome.kind !== 'indeterminate') return
+    const message = failureMessageOf(outcome)
+    if (message !== undefined) this.deps.notify(message, 'error')
   }
 
   private reportActionFailure(message: string, overlayStillCurrent: boolean): void {
@@ -1239,9 +1316,12 @@ export class WorktreeController {
         this.setupBases = outcome.value
         this.basesState = 'ready'
         this.basesError = undefined
+        if (this.state?.worktree.request === null && !this.draftFromTouched) {
+          this.draftFrom = outcome.value.current?.ref ?? null
+        }
       } else if (outcome.kind === 'cancelled') {
-        this.basesState = 'idle'
-        this.basesError = undefined
+        this.basesState = 'failed'
+        this.basesError = 'Base branch read was cancelled'
       } else {
         this.basesState = 'failed'
         this.basesError = readFailureMessageOf(outcome) ?? UNAVAILABLE_TEXT
@@ -1295,7 +1375,7 @@ export class WorktreeController {
           this.baseBases = outcome.value
           this.baseError = undefined
         } else if (outcome.kind === 'cancelled') {
-          this.baseError = undefined
+          this.baseError = 'Base branch read was cancelled'
         } else {
           this.baseError = readFailureMessageOf(outcome) ?? UNAVAILABLE_TEXT
         }

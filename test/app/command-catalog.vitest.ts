@@ -1093,6 +1093,8 @@ test('PiTui completions hide unavailable side and auto-resume without changing c
   const runner = stubRunner(ctx, app, { agent: undefined }, undefined, {
     sidechatAvailable: () => false,
     sessionAutoResume: autoResume.port,
+    worktreeAvailable: () => false,
+    openWorktree: () => ({ kind: 'success' }),
   })
   registerTuiCommands(runner)
   const names = app.commandCompletionsForTest().map(command => command.name)
@@ -1100,8 +1102,11 @@ test('PiTui completions hide unavailable side and auto-resume without changing c
   assert.equal(runner.clientCommands.claimsLine({ name: 'side', rawInput: '' }), true)
   assert.equal(runner.clientCommands.get('auto-resume') !== undefined, true)
   assert.equal(runner.clientCommands.claimsLine({ name: 'auto-resume', rawInput: '' }), true)
+  assert.equal(runner.clientCommands.get('worktree') !== undefined, true)
+  assert.equal(runner.clientCommands.claimsLine({ name: 'worktree', rawInput: '' }), true)
   assert.equal(names.includes('side'), false)
   assert.equal(names.includes('auto-resume'), false)
+  assert.equal(names.includes('worktree'), false)
   for (const name of ['back', 'main', 'terminals', 'term']) {
     assert.equal(names.includes(name), true, `/${name} stays visible`)
   }
@@ -1117,11 +1122,14 @@ test('PiTui completions keep available optional commands', () => {
   const available = stubRunner(ctx, app, { agent: undefined }, undefined, {
     sidechatAvailable: () => true,
     sessionAutoResume: autoResumePort('available').port,
+    worktreeAvailable: () => true,
+    openWorktree: () => ({ kind: 'success' }),
   })
   registerTuiCommands(available)
   const availableNames = app.commandCompletionsForTest().map(command => command.name)
   assert.equal(availableNames.includes('side'), true)
   assert.equal(availableNames.includes('auto-resume'), true)
+  assert.equal(availableNames.includes('worktree'), true)
   app.stop()
 })
 
@@ -1132,7 +1140,7 @@ test('PiTui completions keep a same-name genuine Host command', () => {
   const hostRunner = stubRunner(new Context(), hostApp, { agent: undefined }, undefined, {
     sidechatAvailable: () => false,
     sessionAutoResume: autoResumePort('unavailable').port,
-    worktreeAvailable: () => true,
+    worktreeAvailable: () => false,
   })
   registerTuiCommands(hostRunner, {
     snapshot: snapshotOf({

@@ -99,11 +99,18 @@ export class RemoteWorktreePort implements WorktreePort {
     const namespace = this.namespace
     const captured = this.generation.getSnapshot()
     if (captured === undefined) return emptyFollow()
-    if (signal?.aborted === true) return emptyFollow()
+    const callerAborted = (): boolean => signal?.aborted === true
+    if (callerAborted()) return emptyFollow()
     const control = new AbortController()
     let closed = false
     let unsubscribe: (() => void) | undefined
     let raw: RemoteWorktreeStream
+    try {
+      raw = namespace.follow(sessionId, control.signal)
+    } catch (error) {
+      return failedFollow(remoteFailureMessage(error))
+    }
+    const port = this
     const cleanup = (): void => {
       if (closed) return
       closed = true
@@ -118,27 +125,12 @@ export class RemoteWorktreePort implements WorktreePort {
         // Stream disposal is a transport best-effort; the handle is already closed.
       }
     }
-    const onCallerAbort = (): void => {
-      cleanup()
-    }
-    try {
-      raw = namespace.follow(sessionId, control.signal)
-    } catch (error) {
-      signal?.removeEventListener('abort', onCallerAbort)
-      unsubscribe?.()
-      return failedFollow(remoteFailureMessage(error))
-    }
-    signal?.addEventListener('abort', onCallerAbort, { once: true })
-    unsubscribe = this.generation.subscribe(() => {
-      if (!Object.is(captured, this.generation.getSnapshot())) cleanup()
-    })
-    const port = this
     const handle: WorktreeFollowHandle = {
       dispose: cleanup,
       async *[Symbol.asyncIterator](): AsyncGenerator<WorktreeUiState> {
         try {
           for await (const state of raw) {
-            if (closed || port.disposed || signal?.aborted === true) break
+            if (closed || port.disposed || callerAborted()) break
             if (!Object.is(captured, port.generation.getSnapshot())) break
             yield state
           }
@@ -148,7 +140,16 @@ export class RemoteWorktreePort implements WorktreePort {
       },
     }
     this.handles.add(handle)
-    if (!Object.is(captured, this.generation.getSnapshot())) cleanup()
+    const onCallerAbort = (): void => {
+      cleanup()
+    }
+    signal?.addEventListener('abort', onCallerAbort, { once: true })
+    const offGeneration = this.generation.subscribe(() => {
+      if (!Object.is(captured, this.generation.getSnapshot())) cleanup()
+    })
+    if (closed) offGeneration()
+    else unsubscribe = offGeneration
+    if (callerAborted() || !Object.is(captured, this.generation.getSnapshot())) cleanup()
     return handle
   }
 

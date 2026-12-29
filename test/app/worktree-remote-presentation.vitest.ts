@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'vitest'
 import { parseCommand, type CommandDefinition, type CommandResult } from '@deepseek-ai/dsh-commands'
 import { TuiApp } from '../../src/tui-app.ts'
-import { worktreeBranchLabel } from '../../src/app/worktree/controller.ts'
+import { WorktreeController, WORKTREE_UI_MODULE, worktreeBranchLabel } from '../../src/app/worktree/controller.ts'
 import { createSubmissionController, type SubmissionControllerDeps, type SubmissionAgentLike } from '../../src/app/submission/controller.ts'
 import { createClientCommandRegistry, type ClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { createSessionOwnershipCore } from '../../src/app/session/ownership-core.ts'
@@ -34,8 +34,19 @@ import { SessionBrowserViewOwner } from '../../src/app/command/session-browser-v
 import { WorkspaceArchiveObservation } from '../../src/app/session/workspace-archive-observation.ts'
 import type { SessionWorkspaceFactsPort, WorkspaceFactsFrame, WorkspaceFactsHandle } from '../../src/runtime/session-workspace-facts-port.ts'
 import type { SessionInspectorSource, SessionInspectorReadResult, SessionWorkspaceFact } from '../../src/runtime/session-workspace-facts-port.ts'
+import type { InspectorInvalidation } from '../../src/runtime/session-workspace-facts-port.ts'
 import type { SessionContentSearchFrame, SessionSummary } from '../../src/runtime/session-reader-port.ts'
-import type { WorktreeCleanup, WorktreeReadOutcome } from '../../src/runtime/worktree-port.ts'
+import type {
+  WorktreeActionOutcome,
+  WorktreeBases,
+  WorktreeCleanup,
+  WorktreeFollowHandle,
+  WorktreePort,
+  WorktreeReadOutcome,
+  WorktreeUiState,
+} from '../../src/runtime/worktree-port.ts'
+import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
+import type { LiveSessionScope } from '../../src/app/session/scope.ts'
 import type { SessionInspectorData } from '../../src/runtime/session-inspector-projection.ts'
 import { buildSessionInspectorView } from '../../src/tui/presentation/session-inspector-view.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
@@ -155,31 +166,318 @@ test('worktree command policy, classified facts, handler and TSP admission stay 
   ), { kind: 'unsupported' })
 })
 
-test('an interactive child viewer keeps literal /worktree as the child prompt with zero parent submit', async () => {
+const WORKTREE_UI_STATE: WorktreeUiState = {
+  directory: '/repo',
+  checkout: { state: 'ready', checkout: { branch: 'main', commit: 'abc1234' } },
+  worktree: {
+    editable: true,
+    namePrefix: 'wt-',
+    request: null,
+    created: null,
+    creation: null,
+    failure: null,
+    missing: null,
+    restoration: null,
+    waiting: null,
+    blocker: null,
+  },
+}
+
+const WORKTREE_BASES: WorktreeBases = {
+  current: { ref: 'refs/heads/main', name: 'main' },
+  defaults: [],
+  local: [],
+  remotes: [],
+}
+
+class PresentationFollow implements WorktreeFollowHandle {
+  private disposed = false
+  private wake: (() => void) | undefined
+
+  constructor(
+    private readonly initialState: WorktreeUiState,
+    signal?: AbortSignal,
+  ) {
+    signal?.addEventListener('abort', () => { this.dispose() }, { once: true })
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    const wake = this.wake
+    this.wake = undefined
+    wake?.()
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<WorktreeUiState> {
+    if (this.disposed) return
+    yield this.initialState
+    while (!this.disposed) {
+      await new Promise<void>((resolve) => { this.wake = resolve })
+    }
+  }
+}
+
+class PresentationWorktreePort implements WorktreePort {
+  readonly calls: Array<{ readonly method: string; readonly args: readonly unknown[] }> = []
+  private readonly follows: PresentationFollow[] = []
+  private availableFlag = true
+
+  available(): boolean {
+    return this.availableFlag
+  }
+  follow(_sessionId: string, signal?: AbortSignal): WorktreeFollowHandle {
+    this.calls.push({ method: 'follow', args: [] })
+    const handle = new PresentationFollow(WORKTREE_UI_STATE, signal)
+    this.follows.push(handle)
+    return handle
+  }
+  async revisit(): Promise<WorktreeReadOutcome<WorktreeUiState | null>> {
+    this.calls.push({ method: 'revisit', args: [] })
+    return { kind: 'ok', value: null }
+  }
+  async worktreeBases(_sessionId: string, query: string): Promise<WorktreeReadOutcome<WorktreeBases>> {
+    this.calls.push({ method: 'worktreeBases', args: [query] })
+    return { kind: 'ok', value: WORKTREE_BASES }
+  }
+  async requestWorktree(sessionId: string, from: string | null, name: string | null): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'requestWorktree', args: [sessionId, from, name] })
+    return { kind: 'committed' }
+  }
+  async cancelWorktree(sessionId: string): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'cancelWorktree', args: [sessionId] })
+    return { kind: 'committed' }
+  }
+  async stopCreation(sessionId: string): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'stopCreation', args: [sessionId] })
+    return { kind: 'committed' }
+  }
+  async retryWorktree(sessionId: string, fetch: boolean): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'retryWorktree', args: [sessionId, fetch] })
+    return { kind: 'committed' }
+  }
+  async restoreWorktree(sessionId: string): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'restoreWorktree', args: [sessionId] })
+    return { kind: 'committed' }
+  }
+  async continueInProject(sessionId: string): Promise<WorktreeActionOutcome> {
+    this.calls.push({ method: 'continueInProject', args: [sessionId] })
+    return { kind: 'committed' }
+  }
+  async worktreeCleanup(): Promise<WorktreeReadOutcome<WorktreeCleanup | null>> {
+    this.calls.push({ method: 'worktreeCleanup', args: [] })
+    return { kind: 'ok', value: null }
+  }
+  dispose(): void {
+    for (const follow of this.follows) follow.dispose()
+  }
+}
+
+function mountWorktreePresentation(
+  vt: VirtualTerminal,
+  options: {
+    readonly onSubmit?: (text: string) => void
+    readonly onSubagentSubmit?: (request: { readonly text: string }) => void
+  } = {},
+): {
+  readonly app: TuiApp
+  readonly controller: WorktreeController
+  readonly port: PresentationWorktreePort
+  readonly registry: ClientCommandRegistry
+  readonly notifications: Array<{ readonly message: string; readonly level: string }>
+  readonly errors: Array<{ readonly label: string; readonly error: unknown }>
+  readonly flags: { side: boolean; viewing: boolean }
+  readonly setSide: (active: boolean) => void
+  readonly setViewing: (active: boolean) => void
+  readonly commandOpens: () => number
+} {
+  const port = new PresentationWorktreePort()
+  const flags = { side: false, viewing: false }
+  const notifications: Array<{ readonly message: string; readonly level: string }> = []
+  const errors: Array<{ readonly label: string; readonly error: unknown }> = []
+  const viewerListeners = new Set<() => void>()
+  const sideListeners = new Set<() => void>()
+  const ownershipListeners = new Set<() => void>()
+  const generation = { id: 1 }
+  const pluginManager = {
+    snapshot: async () => ({
+      bundles: [],
+      plugins: [{ entryId: 'worktree-ui', moduleName: WORKTREE_UI_MODULE, enabled: true, fiberPhase: 'active' }],
+      registries: { registry: null, fallbackRegistries: [], resolved: null },
+      exemptions: [],
+      exemptionWarnings: [],
+    }),
+    subscribeInvalidation: () => () => {},
+  } as unknown as PluginManagerPort
+  const controller = new WorktreeController({
+    port,
+    pluginManager,
+    connectionGeneration: {
+      getSnapshot: () => generation,
+      subscribe: () => () => {},
+    },
+    captureMainSessionId: () => 'main-1',
+    observeMainBinding: (_sessionId, listener) => {
+      listener()
+      return () => {}
+    },
+    isMainBindingOpen: () => true,
+    captureScope: () => ({ sessionId: 'main-1' }) as unknown as LiveSessionScope,
+    isScopeCurrent: () => true,
+    captureTransportToken: () => ({ session: 'main-1' }),
+    isTransportTokenCurrent: () => true,
+    isViewing: () => flags.viewing,
+    isSideActive: () => flags.side,
+    subscribeOwnership: (listener) => {
+      ownershipListeners.add(listener)
+      return () => { ownershipListeners.delete(listener) }
+    },
+    subscribeViewer: (listener) => {
+      viewerListeners.add(listener)
+      return () => { viewerListeners.delete(listener) }
+    },
+    subscribeSide: (listener) => {
+      sideListeners.add(listener)
+      return () => { sideListeners.delete(listener) }
+    },
+    withWriter: async (_scope, task) => await task(),
+    withOrderedSessionWrite: async (_scope, task) => await task(),
+    beginClientWrite: () => () => {},
+    runOwned: (label, task) => {
+      const pending = task()
+      pending.catch((error: unknown) => { errors.push({ label, error }) })
+    },
+    notify: (message, level = 'info') => { notifications.push({ message, level }) },
+    refreshCompletions: () => {},
+    isCleanedUp: () => false,
+  })
+  const registry = createClientCommandRegistry(parseCommand)
+  let opened = 0
+  registerWorktreeCommand({
+    registerTuiCommand: (spec) => {
+      registry.register({
+        name: spec.name,
+        description: spec.description,
+        ...(spec.input === undefined ? {} : { input: spec.input }),
+        handler: spec.handler as CommandDefinition['handler'],
+      } as CommandDefinition)
+    },
+    runner: {
+      worktreeAvailable: () => controller.isAdvertisedAvailable(),
+      openWorktree: () => {
+        opened += 1
+        return controller.openEntry()
+      },
+    },
+  })
+  const app = new TuiApp(vt, {
+    onSubmit: (text) => { options.onSubmit?.(text) },
+    onExit: () => {},
+    onOpenWorktree: () => { controller.openEntry() },
+    ...(options.onSubagentSubmit === undefined ? {} : { onSubagentSubmit: options.onSubagentSubmit }),
+  })
+  app.attachWorktreeController(controller)
+  app.start()
+  startedApps.add(app)
+  const notify = (listeners: Set<() => void>): void => {
+    for (const listener of [...listeners]) listener()
+  }
+  return {
+    app,
+    controller,
+    port,
+    registry,
+    notifications,
+    errors,
+    flags,
+    setSide: (active) => {
+      flags.side = active
+      notify(sideListeners)
+    },
+    setViewing: (active) => {
+      flags.viewing = active
+      notify(viewerListeners)
+    },
+    commandOpens: () => opened,
+  }
+}
+
+test('an interactive child viewer keeps literal /worktree as the child prompt with zero Worktree RPC', async () => {
   const vt = new VirtualTerminal(80, 24)
   let parentSubmits = 0
   const childSubmits: string[] = []
-  const app = new TuiApp(vt, {
-    onSubmit: () => { parentSubmits += 1 },
-    onExit: () => {},
+  let harness: ReturnType<typeof mountWorktreePresentation> | undefined
+  harness = mountWorktreePresentation(vt, {
+    onSubmit: (text) => {
+      parentSubmits += 1
+      if (text.trim() === '/worktree') {
+        harness?.registry.get('worktree')?.handler({ name: 'worktree', rawInput: '' } as never)
+      }
+    },
     onSubagentSubmit: (request) => { childSubmits.push(request.text) },
   })
-  app.start()
-  startedApps.add(app)
-  await vt.waitForRender()
-  app.setViewerMode({
+  await waitFor('the real Worktree Dock paints over the real controller', () =>
+    harness!.controller.isAdvertisedAvailable()
+    && strip(vt.getViewport().join('\n')).includes('New Worktree [Alt+G]'), 20_000)
+  assert.equal(harness.registry.get('worktree')?.description, 'Manage Main Session worktree')
+  harness.app.setViewerMode({
     parentSessionId: 'session-main',
     childSessionId: 'child-1',
     label: 'research',
     mode: 'continuable',
     activity: 'inactive',
   })
+  harness.setViewing(true)
   vt.sendInput('/worktree')
   await vt.waitForRender()
   vt.sendInput('\r')
   await vt.waitForRender()
   assert.deepEqual(childSubmits, ['/worktree'], 'the child receives the literal prompt')
   assert.equal(parentSubmits, 0, 'the parent submit path is never touched')
+  assert.equal(harness.commandOpens(), 0, 'the real /worktree command is never invoked')
+  assert.equal(harness.controller.isOverlayOpen(), false, 'no Worktree overlay opens during child input')
+  const actionRpc = harness.port.calls.filter(call =>
+    ['requestWorktree', 'cancelWorktree', 'stopCreation', 'retryWorktree', 'restoreWorktree', 'continueInProject']
+      .includes(call.method))
+  assert.deepEqual(actionRpc, [], 'interactive child input performs zero Worktree RPCs')
+  assert.equal(harness.notifications.some(entry => entry.message.includes('Worktree is unavailable')), false)
+  assert.deepEqual(harness.errors, [])
+})
+
+test('Side and read-only viewer refuse bare /worktree locally without opening the overlay', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const h = mountWorktreePresentation(vt)
+  await waitFor('the real Worktree Dock paints before refusal checks', () =>
+    h.controller.isAdvertisedAvailable()
+    && strip(vt.getViewport().join('\n')).includes('New Worktree [Alt+G]'), 20_000)
+  const command = h.registry.get('worktree')!
+  h.setSide(true)
+  await waitFor('Side withdraws the Worktree Dock', () => !h.controller.isAdvertisedAvailable(), 5_000)
+  assert.deepEqual(command.handler({ name: 'worktree', rawInput: '' } as never), {
+    kind: 'error',
+    text: 'Worktree is unavailable for the current session',
+  }, 'bare /worktree is refused locally while Side is active')
+  assert.equal(h.controller.isOverlayOpen(), false)
+  h.setSide(false)
+  await waitFor('leaving Side restores the Worktree Dock', () => h.controller.isAdvertisedAvailable(), 5_000)
+
+  h.app.setViewerMode({
+    parentSessionId: 'main-1',
+    childSessionId: 'child-readonly',
+    label: 'research',
+    mode: 'one-shot',
+    activity: 'inactive',
+  })
+  h.setViewing(true)
+  await waitFor('read-only viewer withdraws the Worktree Dock', () => !h.controller.isAdvertisedAvailable(), 5_000)
+  assert.deepEqual(command.handler({ name: 'worktree', rawInput: '' } as never), {
+    kind: 'error',
+    text: 'Worktree is unavailable for the current session',
+  }, 'bare /worktree is refused locally in a read-only viewer')
+  assert.equal(h.controller.isOverlayOpen(), false)
+  assert.equal(h.port.calls.some(call => call.method === 'worktreeBases'), false,
+    'refused bare /worktree performs no Worktree RPC')
+  assert.deepEqual(h.errors, [])
 })
 
 interface OrderedHarness {
@@ -339,31 +637,36 @@ test('withOrderedSessionWrite reserves the FIFO turn synchronously, serializes a
     return 'ordered-done'
   })
   await orderedEntered
-  h.composer.text = 'concurrent submit'
-  h.controller.submit('concurrent submit')
-  await Promise.resolve()
-  await new Promise<void>(resolve => { setImmediate(resolve) })
-  assert.equal(h.order.includes('submit-dispatch'), false,
-    'the first submit must wait behind the reserved ordered turn')
-  releaseOrdered()
-  assert.equal(await ordered, 'ordered-done')
-  await waitUntil('the queued submit starts after the ordered turn', () => h.order.includes('submit-dispatch'))
-  assert.ok(h.order.indexOf('ordered-end') < h.order.indexOf('submit-dispatch'),
-    'the ordered write settled before the concurrent submit dispatched')
+  try {
+    h.composer.text = 'concurrent submit'
+    h.controller.submit('concurrent submit')
+    await Promise.resolve()
+    await new Promise<void>(resolve => { setImmediate(resolve) })
+    assert.equal(h.order.includes('submit-dispatch'), false,
+      'the first submit must wait behind the reserved ordered turn')
+    releaseOrdered()
+    assert.equal(await ordered, 'ordered-done')
+    await waitUntil('the queued submit starts after the ordered turn', () => h.order.includes('submit-dispatch'))
+    assert.ok(h.order.indexOf('ordered-end') < h.order.indexOf('submit-dispatch'),
+      'the ordered write settled before the concurrent submit dispatched')
 
-  await assert.rejects(
-    h.controller.withOrderedSessionWrite(scope, async () => { throw new Error('boom') }),
-    /boom/u,
-  )
-  assert.equal(await h.controller.withOrderedSessionWrite(scope, async () => 'after-rejection'), 'after-rejection',
-    'a rejected ordered write releases the FIFO tail cleanly')
+    await assert.rejects(
+      h.controller.withOrderedSessionWrite(scope, async () => { throw new Error('boom') }),
+      /boom/u,
+    )
+    assert.equal(await h.controller.withOrderedSessionWrite(scope, async () => 'after-rejection'), 'after-rejection',
+      'a rejected ordered write releases the FIFO tail cleanly')
 
-  const stale = h.scope()!
-  h.core.bumpGeneration()
-  await assert.rejects(
-    h.controller.withOrderedSessionWrite(stale, async () => 'never'),
-    SessionScopeSupersededError,
-  )
+    const stale = h.scope()!
+    h.core.bumpGeneration()
+    await assert.rejects(
+      h.controller.withOrderedSessionWrite(stale, async () => 'never'),
+      SessionScopeSupersededError,
+    )
+  } finally {
+    releaseOrdered()
+    await ordered.catch(() => {})
+  }
 })
 
 const CURRENT = 'session-current'
@@ -442,14 +745,23 @@ function scriptedWorkspaceFacts(): ScriptedFacts {
 
 class InspectorProbe {
   readonly reads: Array<{ readonly sessionId: string; readonly resolve: (result: SessionInspectorReadResult) => void }> = []
-  open(sessionId: string): SessionInspectorSource {
+  private readonly invalidators = new Map<string, (reason: InspectorInvalidation) => void>()
+  open(sessionId: string, onInvalidated: (reason: InspectorInvalidation) => void): SessionInspectorSource {
+    this.invalidators.set(sessionId, onInvalidated)
     return {
-      read: (signal: AbortSignal) => new Promise<SessionInspectorReadResult>((resolve) => {
-        if (signal.aborted) throw new Error('aborted inspector probe read')
+      read: (signal: AbortSignal) => new Promise<SessionInspectorReadResult>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new Error('aborted inspector probe read'))
+          return
+        }
         this.reads.push({ sessionId, resolve })
+        signal.addEventListener('abort', () => reject(new Error('aborted inspector probe read')), { once: true })
       }),
       dispose: () => {},
     }
+  }
+  invalidate(sessionId: string, reason: InspectorInvalidation = 'source-replaced'): void {
+    this.invalidators.get(sessionId)?.(reason)
   }
 }
 
@@ -504,7 +816,7 @@ test('archived Inspector cleanup observes the selected Session without blocking 
   }
   const factsPort: SessionWorkspaceFactsPort = {
     ...facts.port,
-    openInspector: sessionId => inspector.open(sessionId),
+    openInspector: (sessionId, onInvalidated) => inspector.open(sessionId, onInvalidated),
   }
   const owner = createSessionBrowserReadOwner({
     reader: {
@@ -608,6 +920,37 @@ test('archived Inspector cleanup observes the selected Session without blocking 
   cleanup.availableFlag = false
   cleanup.invalidate()
   await waitUntil('unavailable capability clears cleanup', () => snapshots.at(-1)?.worktreeCleanup === undefined)
+
+  // Restoring the capability restarts the observation; source-replaced revokes
+  // the in-flight cleanup wait and starts a fresh exact observation.
+  cleanup.availableFlag = true
+  cleanup.invalidate()
+  await waitUntil('restoring capability starts a B cleanup read', () => cleanup.reads.length >= 6)
+  cleanup.reads[5]!.resolve({ kind: 'ok', value: { revision: 11, status: 'scheduled' } })
+  await waitUntil('the scheduled cleanup waits on revision 11', () =>
+    cleanup.reads.length >= 7 && cleanup.reads[6]!.sessionId === ARCHIVED_B && cleanup.reads[6]!.revision === 11)
+  inspector.invalidate(ARCHIVED_B, 'source-replaced')
+  await waitUntil('source replacement starts a fresh cleanup observation', () =>
+    cleanup.reads.length >= 8
+    && cleanup.reads[7]!.sessionId === ARCHIVED_B
+    && cleanup.reads[7]!.revision === null)
+  cleanup.reads[6]!.resolve({ kind: 'ok', value: { revision: 11, status: 'removed' } })
+  await new Promise<void>(resolve => { setImmediate(resolve) })
+  assert.notEqual(snapshots.at(-1)?.worktreeCleanup?.status, 'removed',
+    'the superseded revision wait never paints its late Removed result')
+  assert.equal(snapshots.at(-1)?.worktreeCleanup?.state, 'loading')
+  await waitUntil('source replacement restarts the exact Inspector read', () => inspector.reads.length >= 4)
+  inspector.reads[3]!.resolve({
+    kind: 'ready',
+    data: { sessionId: ARCHIVED_B, asOfSeq: 3, worktree: { branch: 'feature/b', from: null } },
+  })
+  cleanup.reads[7]!.resolve({ kind: 'ok', value: { revision: 12, status: 'scheduled' } })
+  await waitUntil('the fresh cleanup observation waits on revision 12', () =>
+    cleanup.reads.length >= 9 && cleanup.reads[8]!.sessionId === ARCHIVED_B && cleanup.reads[8]!.revision === 12)
+  assert.equal(snapshots.at(-1)?.worktreeCleanup?.status, 'scheduled')
+  cleanup.reads[8]!.resolve({ kind: 'ok', value: { revision: 12, status: 'removed' } })
+  await waitUntil('the fresh cleanup wait settles Removed', () =>
+    snapshots.at(-1)?.worktreeCleanup?.status === 'removed')
 
   // PiTUI-only Inspector facts render Worktree/Base and archived cleanup;
   // the TSP/compact default never opts into those facts.
