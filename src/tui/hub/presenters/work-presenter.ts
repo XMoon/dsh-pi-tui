@@ -175,7 +175,7 @@ function subagentAuthorityWords(
   return words
 }
 
-function formatPreviewFact(
+export function formatPreviewFact(
   key: string,
   value: string,
   width: number,
@@ -187,6 +187,16 @@ function formatPreviewFact(
   const prefixWidth = visibleWidth(prefix)
   if (prefixWidth >= width) return color.textDim(truncateToWidth(prefix, width, '…'))
   return `${color.textDim(prefix)}${valueTone(truncateToWidth(safeValue, Math.max(1, width - prefixWidth), '…'))}`
+}
+
+export function formatStatusSummary(statusBadge: string, extras: readonly string[], width: number): string {
+  const safeExtras = extras.filter(extra => extra !== '')
+  if (safeExtras.length === 0) return truncateToWidth(statusBadge, width, '…')
+  return truncateToWidth(
+    `${statusBadge}${color.textMuted(' · ')}${color.textDim(safeExtras.map(sanitizedPhysicalLine).join(' · '))}`,
+    width,
+    '…',
+  )
 }
 
 /** Input row rendered as `' ' + stripped Input render`. */
@@ -1009,15 +1019,7 @@ export class WorkPresenter implements HubTabPresenter {
       const statusBadge = statusColorOf(rawStatus)(
         `${STATUS_MARKER} ${sanitizedPhysicalLine(statusWordOf(rawStatus))}`,
       )
-      if (extras.length === 0) {
-        lines.push(truncateToWidth(statusBadge, safeWidth, '…'))
-      } else {
-        lines.push(truncateToWidth(
-          `${statusBadge}${color.textMuted(' · ')}${color.textDim(extras.map(sanitizedPhysicalLine).join(' · '))}`,
-          safeWidth,
-          '…',
-        ))
-      }
+      lines.push(formatStatusSummary(statusBadge, extras, safeWidth))
     }
     if (item.source === 'job' && item.value.startsWith('job:')) {
       const jobId = item.value.slice('job:'.length)

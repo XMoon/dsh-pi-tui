@@ -176,6 +176,8 @@ export function formatKeyId(key: KeyId): string {
  */
 export const TERMINAL_ATTACH_DETACH_KEY: KeyId = 'ctrl+]'
 export const TERMINAL_ATTACH_DETACH_LABEL = formatKeyId(TERMINAL_ATTACH_DETACH_KEY)
+export const TERMINAL_ATTACH_DETACH_CHORD_LABEL = `${TERMINAL_ATTACH_DETACH_LABEL} d`
+export const TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL = `${TERMINAL_ATTACH_DETACH_LABEL} h`
 
 /**
  * The fixed companion-pane chords owned by focused surfaces (no Host keymap

@@ -11,6 +11,10 @@ import type {
 } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import type { TerminalPort } from '../../../src/runtime/terminal-port.ts'
 import {
+  TERMINAL_ATTACH_DETACH_CHORD_LABEL,
+  TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL,
+} from '../../../src/tui/keybindings/hints.ts'
+import {
   isTerminalProtocolReply,
   runTerminalAttach,
   type TerminalAttachInput,
@@ -255,6 +259,17 @@ async function waitForScreen(fixture: Awaited<ReturnType<typeof started>>, scree
   })
 }
 
+async function startWithInfo(
+  options: Parameters<typeof createFixture>[0],
+  info: WebTerminalInfo,
+): Promise<{ readonly fixture: Awaited<ReturnType<typeof started>>; readonly stream: FakeAttachStream }> {
+  const fixture = await started(options)
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
+  await waitForScreen(fixture, 'READY')
+  return { fixture, stream }
+}
+
 function assertTerminalRestored(fixture: Awaited<ReturnType<typeof started>>): void {
   assert.equal(fixture.stdin.rawMode, false, 'raw mode is restored')
   assert.equal(fixture.stdin.paused, 1, 'stdin is paused again')
@@ -285,7 +300,7 @@ test('the status bar reserves the bottom row, reports rows-1 and redraws for inf
   assert.match(initial, /\x1b\[K\x1b\[0m\x1b8\x1b\[H/u)
   assert.equal(statusBars(fixture).length, 1, 'the connecting bar is painted before the Host attach opens')
   assert.equal(statusBars(fixture)[0]!.includes(`DSH Terminal · ${TERMINAL_ID} · connecting…`), true)
-  assert.equal(statusBars(fixture)[0]!.includes('Ctrl+] detach'), true)
+  assert.equal(statusBars(fixture)[0]!.includes(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`), true)
 
   const info = terminalInfo({ title: 'Agent term', origin: 'agent', control: 'user', rows: 24 })
   stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
@@ -296,7 +311,7 @@ test('the status bar reserves the bottom row, reports rows-1 and redraws for inf
   let bars = statusBars(fixture)
   assert.equal(bars.length, 2, 'snapshot redraws the bar with the live terminal identity')
   assert.ok(bars[1]!.includes('DSH Terminal · Agent term · agent (user control)'))
-  assert.equal(bars[1]!.includes('Ctrl+] detach'), true)
+  assert.equal(bars[1]!.includes(`${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back · d detach`), true)
 
   fixture.stdout.emitResize(40, 10)
   await vi.waitFor(() => {
@@ -306,7 +321,7 @@ test('the status bar reserves the bottom row, reports rows-1 and redraws for inf
   assert.equal(bars.length, 3, 'a raw resize redraws the bar at the new width')
   assert.equal(visibleWidth(bars[2]!), 40)
   assert.ok(bars[2]!.startsWith(' '))
-  assert.ok(bars[2]!.endsWith('Ctrl+] detach '))
+  assert.ok(bars[2]!.endsWith(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach `))
   assert.ok(bars[2]!.includes('…'), 'the left side truncates before the fixed detach label')
   assert.ok(fixture.stdout.text().includes('\x1b[1;9r\x1b[10;1H\x1b[0;7m'))
 
@@ -329,7 +344,7 @@ test('the status bar reserves the bottom row, reports rows-1 and redraws for inf
   assert.equal(bars.length, 5)
   assert.equal(visibleWidth(bars[4]!), 8)
 
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -337,7 +352,7 @@ test('short terminals disable the status bar and report the full row count', asy
   const fixture = await started({ columns: 80, rows: 3 })
   const stream = fixture.getStream()!
   assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false, 'no status bar is painted')
-  assert.equal(fixture.stdout.text().includes('Ctrl+] detach'), false)
+  assert.equal(fixture.stdout.text().includes(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`), false)
   const info = terminalInfo({ cols: 80, rows: 3 })
   stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info, writable: true })
   await waitForScreen(fixture, 'READY')
@@ -350,7 +365,7 @@ test('short terminals disable the status bar and report the full row count', asy
   })
   assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false,
     'reset output never paints a status bar when it is disabled')
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -397,10 +412,10 @@ test('the status bar redraws after reset output and state changes while ordinary
 
   stream.push({ type: 'state', info: { ...info, title: 'Renamed' }, writable: true })
   await vi.waitFor(() => {
-    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Renamed · running'))
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Renamed · agent (watching)'))
   })
   assert.equal(statusBars(fixture).length, 8, 'a running state frame redraws the bar')
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -427,7 +442,7 @@ test('split reset control sequences redraw the bar only after the remote sequenc
   })
   assert.ok(fixture.stdout.text().includes('A\x1b[2JB\x1b7'),
     'the state redraw waits until the split CSI has completed')
-  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Mid · running'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Mid · agent (watching)'))
 
   stream.push({ type: 'output', sequence: 4, data: 'C\x1b' })
   await vi.waitFor(() => {
@@ -462,7 +477,7 @@ test('split reset control sequences redraw the bar only after the remote sequenc
   assert.ok(fixture.stdout.text().includes('E\x1b[2JF\x1b7'))
   assert.equal(visibleWidth(statusBars(fixture).at(-1)!), 40)
 
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -502,7 +517,7 @@ test('redraws stay outside unfinished escape, OSC and control-string sequences',
     assert.equal(statusBars(fixture).length, 4)
   })
   assert.ok(fixture.stdout.text().includes('O\x1b]0;hello\x07TAIL\x1b7'))
-  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc title · running'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc title · agent (watching)'))
 
   stream.push({ type: 'output', sequence: 6, data: 'P\x1b]0;hi\x1b' })
   await vi.waitFor(() => {
@@ -517,9 +532,9 @@ test('redraws stay outside unfinished escape, OSC and control-string sequences',
     assert.equal(statusBars(fixture).length, 5)
   })
   assert.ok(fixture.stdout.text().includes('P\x1b]0;hi\x1b\\Q\x1b7'))
-  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc ST · running'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Osc ST · agent (watching)'))
 
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -549,7 +564,7 @@ test('control strings abort on CAN, SUB or a new escape without stranding the ba
     await vi.waitFor(() => {
       assert.equal(statusBars(fixture).length, bars + 1)
     })
-    assert.ok(statusBars(fixture).at(-1)!.includes(`DSH Terminal · ${title} · running`))
+    assert.ok(statusBars(fixture).at(-1)!.includes(`DSH Terminal · ${title} · agent (watching)`))
     assert.ok(fixture.stdout.text().includes(`${bytes}\x1b7`))
     bars += 1
   }
@@ -586,9 +601,9 @@ test('control strings abort on CAN, SUB or a new escape without stranding the ba
     assert.equal(statusBars(fixture).length, bars + 1)
   })
   assert.ok(fixture.stdout.text().includes('H\x1bPqopen\x1b\\TAIL\x1b7'))
-  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Dcs pending · running'))
+  assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Dcs pending · agent (watching)'))
 
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -604,7 +619,7 @@ test('snapshot renders, output passes through and a clamped resize is sent for a
   assert.deepEqual(stream.sent[0], { type: 'resize', sequence: 1, cols: 120, rows: 40 })
   const output = fixture.stdout.text()
   assert.ok(output.startsWith('\x1b[?1049h\x1b[2J\x1b[H'))
-  assert.match(output, /DSH Terminal: Build \(Ctrl\+\] to detach\)/u)
+  assert.ok(output.includes(`DSH Terminal: Build (${TERMINAL_ATTACH_DETACH_CHORD_LABEL} to detach)`))
 
   stream.push({ type: 'output', sequence: 2, data: 'REMOTE-OUTPUT' })
   await vi.waitFor(() => {
@@ -621,8 +636,8 @@ test('snapshot renders, output passes through and a clamped resize is sent for a
   assertTerminalRestored(fixture)
 })
 
-test('Ctrl+] detaches locally without forwarding and restores raw mode and the main screen', async () => {
-  for (const chunk of ['\x1d', 'abc\x1ddef']) {
+test('Ctrl+] d and Ctrl+] Ctrl+] detach locally, forwarding only bytes before a merged prefix', async () => {
+  for (const [chunk, expected] of [['\x1dd', []], ['\x1d\x1d', []], ['abc\x1dddef', ['abc']], ['abc\x1d\x1ddef', ['abc']]] as const) {
     const fixture = await started()
     const stream = fixture.getStream()!
     stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
@@ -631,9 +646,370 @@ test('Ctrl+] detaches locally without forwarding and restores raw mode and the m
     const result = await fixture.result
     assert.equal(result.reason, 'detached')
     const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
-    assert.equal(writes.length, 0, 'the detach chunk is never forwarded to the Host')
+    assert.deepEqual(writes.map(write => write.data), [...expected],
+      'only bytes before the prefix reach the Host; the command and trailing bytes never forward')
     assert.equal(fixture.closeCalls(), 0, 'detaching never closes the Host terminal process')
     assertTerminalRestored(fixture)
+  }
+})
+
+test('Ctrl+] prefix detaches across split chunks for both d and a second Ctrl+]', async () => {
+  for (const second of ['d', '\x1d'] as const) {
+    const { fixture, stream } = await startWithInfo({}, terminalInfo({ origin: 'agent', control: 'user' }))
+    fixture.stdin.emitData('\x1d')
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('h hand back') && bar.includes('detach · Esc'), `prefix bar:\n${bar}`)
+    })
+    assert.equal(fixture.stdin.rawMode, true, 'the prefix byte does not detach by itself')
+    fixture.stdin.emitData(second)
+    assert.equal((await fixture.result).reason, 'detached')
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
+    assertTerminalRestored(fixture)
+  }
+})
+
+test('an input overflow while flushing bytes before a merged prefix stops without painting a prefix bar', async () => {
+  const fixture = await started({ env: { maxInputBytes: 2 } })
+  const stream = fixture.getStream()!
+  stream.push({ type: 'snapshot', sequence: 1, screen: 'READY', info: terminalInfo(), writable: true })
+  await waitForScreen(fixture, 'READY')
+  const barsBefore = statusBars(fixture).length
+  fixture.stdin.emitData('abc\x1dd')
+  const result = await fixture.result
+  assert.equal(result.reason, 'input-overflow')
+  assert.equal(statusBars(fixture).length, barsBefore,
+    'no prefix status bar is painted after the overflow has already stopped the attach')
+  assert.equal(fixture.closeCalls(), 0)
+  assertTerminalRestored(fixture)
+})
+
+test('Ctrl+] Esc and unknown prefix keys cancel without leaking bytes to the PTY', async () => {
+  for (const cancel of ['\x1b', 'x'] as const) {
+    const { fixture, stream } = await startWithInfo({}, terminalInfo({ origin: 'agent', control: 'user' }))
+    fixture.stdin.emitData('\x1d')
+    await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('detach · Esc')))
+    fixture.stdin.emitData(cancel)
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes(`${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back · d detach`), `normal bar:\n${bar}`)
+    })
+    assert.equal(stream.sent.filter(item => item.type === 'write').length, 0, 'the cancel key is never forwarded')
+    fixture.stdin.emitData('q')
+    await vi.waitFor(() => {
+      const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
+      assert.deepEqual(writes.map(write => write.data), ['q'], 'ordinary input resumes after the prefix cancels')
+    })
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+  }
+})
+
+test('Ctrl+] h hands back with confirmation false, stays attached and watches after the authoritative state', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user' })
+  const { fixture, stream } = await startWithInfo({}, info)
+  const calls: Array<{ readonly confirmed: boolean; readonly signal: AbortSignal | undefined }> = []
+  fixture.port.handBack = async (_sessionId, _id, confirmed, signal) => {
+    calls.push({ confirmed, signal })
+    return 'returned'
+  }
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.equal(calls.length, 1))
+  assert.equal(calls[0]!.confirmed, false)
+  assert.ok(calls[0]!.signal !== undefined && !calls[0]!.signal.aborted)
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Returned to Agent'),
+      `returned notice:\n${statusBars(fixture).at(-1)}`)
+  })
+  assert.equal(fixture.stdin.rawMode, true, 'a successful hand-back leaves the terminal attached')
+  stream.push({ type: 'state', info: { ...info, control: 'agent' }, writable: true })
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · agent (watching)'),
+      `watching state replaces the transient notice:\n${statusBars(fixture).at(-1)}`)
+  })
+  stream.push({ type: 'output', sequence: 2, data: 'AFTER-HANDBACK' })
+  await vi.waitFor(() => assert.ok(fixture.stdout.text().includes('AFTER-HANDBACK')))
+  assert.equal(fixture.stdin.rawMode, true)
+  fixture.stdin.emitData('\x1dd')
+  assert.equal((await fixture.result).reason, 'detached')
+  assertTerminalRestored(fixture)
+})
+
+test('a returned outcome never covers an authoritative watching state that arrived first', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user' })
+  const { fixture, stream } = await startWithInfo({}, info)
+  let resolveHandBack!: (outcome: 'returned') => void
+  fixture.port.handBack = () => new Promise<'returned'>((resolve) => { resolveHandBack = resolve })
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+  stream.push({ type: 'state', info: { ...info, control: 'agent' }, writable: true })
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · agent (watching)'),
+      `the authoritative state arrives first:\n${statusBars(fixture).at(-1)}`)
+  })
+  resolveHandBack('returned')
+  await vi.waitFor(() => {
+    const bar = statusBars(fixture).at(-1)!
+    assert.equal(bar.includes('Handing back…'), false,
+      'the race predicate only becomes true after the RPC settles')
+    assert.equal(bar.includes('Returned to Agent'), false,
+      'the earlier watching state is not covered by a transient notice')
+    assert.ok(bar.includes('DSH Terminal · Build · agent (watching)'))
+  })
+  fixture.stdin.emitData('\x1dd')
+  assert.equal((await fixture.result).reason, 'detached')
+  assertTerminalRestored(fixture)
+})
+
+test('needs-confirmation keeps keys off the PTY, cancels with n/Esc, preserves confirm through prefix Esc and confirms with y', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user' })
+  const { fixture, stream } = await startWithInfo({}, info)
+  const calls: boolean[] = []
+  fixture.port.handBack = async (_sessionId, _id, confirmed) => {
+    calls.push(confirmed)
+    return confirmed ? 'returned' : 'needs-confirmation'
+  }
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.deepEqual(calls, [false]))
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('Hand back to Agent? y confirm · n/Esc cancel'),
+      `confirmation prompt:\n${statusBars(fixture).at(-1)}`)
+  })
+  fixture.stdin.emitData('abc')
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0, 'ordinary keys never leak during confirmation')
+  fixture.stdin.emitData('n')
+  await vi.waitFor(() => {
+    const bar = statusBars(fixture).at(-1)!
+    assert.ok(bar.includes(`${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back · d detach`), `normal bar:\n${bar}`)
+  })
+  assert.deepEqual(calls, [false])
+
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.deepEqual(calls, [false, false]))
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Hand back to Agent?')))
+  fixture.stdin.emitData('\x1d')
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('h hand back') && statusBars(fixture).at(-1)!.includes('Esc')))
+  fixture.stdin.emitData('\x1b')
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('Hand back to Agent? y confirm · n/Esc cancel'),
+      'Esc from the prefix returns to the confirmation instead of normal mode')
+  })
+  assert.deepEqual(calls, [false, false], 'prefix cancel never starts another RPC')
+  fixture.stdin.emitData('y')
+  await vi.waitFor(() => assert.deepEqual(calls, [false, false, true]))
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Returned to Agent')))
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
+  fixture.stdin.emitData('\x1dd')
+  assert.equal((await fixture.result).reason, 'detached')
+  assertTerminalRestored(fixture)
+})
+
+test('Host state invalidates an open confirmation and Ctrl+] d still detaches during confirmation', async () => {
+  {
+    const info = terminalInfo({ origin: 'agent', control: 'user' })
+    const { fixture } = await startWithInfo({}, info)
+    fixture.port.handBack = async () => 'needs-confirmation'
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Hand back to Agent?')))
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+  {
+    const info = terminalInfo({ origin: 'agent', control: 'user' })
+    const { fixture, stream } = await startWithInfo({}, info)
+    let calls = 0
+    fixture.port.handBack = async () => { calls += 1; return 'needs-confirmation' }
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Hand back to Agent?')))
+    stream.push({ type: 'state', info: { ...info, control: 'agent' }, writable: true })
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('DSH Terminal · Build · agent (watching)'))
+      assert.equal(bar.includes('Hand back to Agent?'), false)
+    })
+    assert.equal(calls, 1)
+    fixture.stdin.emitData('y')
+    await vi.waitFor(() => {
+      const writes = stream.sent.filter((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')
+      assert.deepEqual(writes.map(write => write.data), ['y'], 'once the state invalidates confirmation, keys are ordinary input again')
+    })
+    assert.equal(calls, 1)
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+})
+
+test('handback-inflight ignores duplicate requests, survives prefix cancel, and detaches abort the RPC', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user' })
+  const { fixture, stream } = await startWithInfo({}, info)
+  let calls = 0
+  let capturedSignal: AbortSignal | undefined
+  let resolveHandBack!: (outcome: 'returned') => void
+  fixture.port.handBack = (_sessionId, _id, _confirmed, signal) => {
+    calls += 1
+    capturedSignal = signal
+    return new Promise<'returned'>((resolve) => { resolveHandBack = resolve })
+  }
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.equal(calls, 1))
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes(`Handing back… · ${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`),
+      `in-flight bar:\n${statusBars(fixture).at(-1)}`)
+  })
+  assert.ok(capturedSignal !== undefined && !capturedSignal.aborted)
+  fixture.stdin.emitData('\x1d')
+  await vi.waitFor(() => {
+    const bar = statusBars(fixture).at(-1)!
+    assert.ok(bar.includes('detach · Esc'), `prefix bar during in-flight:\n${bar}`)
+    assert.equal(bar.includes('h hand back'), false, 'in-flight prefix does not advertise the ignored hand-back command')
+  })
+  fixture.stdin.emitData('\x1b')
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+  assert.equal(calls, 1)
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+  assert.equal(calls, 1, 'a duplicate Ctrl+] h never starts a concurrent RPC')
+  fixture.stdin.emitData('\x1dd')
+  const result = await fixture.result
+  assert.equal(result.reason, 'detached')
+  assert.equal(capturedSignal?.aborted, true, 'detaching aborts the in-flight hand-back signal')
+  assertTerminalRestored(fixture)
+  const writesAfterRestore = fixture.stdout.writes.length
+  resolveHandBack('returned')
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(fixture.stdout.writes.length, writesAfterRestore, 'a late settlement never writes after detach')
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
+})
+
+test('an in-flight hand-back settling in prefix mode restores the h hand back hint', async () => {
+  for (const outcome of ['needs-confirmation', 'unavailable'] as const) {
+    const info = terminalInfo({ origin: 'agent', control: 'user' })
+    const { fixture } = await startWithInfo({}, info)
+    let resolveHandBack!: (value: typeof outcome) => void
+    fixture.port.handBack = () => new Promise<typeof outcome>((resolve) => { resolveHandBack = resolve })
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+    fixture.stdin.emitData('\x1d')
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('detach · Esc'), `prefix bar during in-flight:\n${bar}`)
+      assert.equal(bar.includes('h hand back'), false, 'in-flight prefix hides the ignored hand-back command')
+    })
+    resolveHandBack(outcome)
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('h hand back'), `settled prefix bar restores hand back:\n${bar}`)
+    })
+    fixture.stdin.emitData('\x1b')
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+})
+
+test('unavailable and rejected hand-back outcomes show a notice and keep the attach alive', async () => {
+  {
+    const { fixture } = await startWithInfo(
+      { columns: 140, rows: 24 },
+      terminalInfo({ origin: 'agent', control: 'user', cols: 120 }),
+    )
+    fixture.port.handBack = async () => 'unavailable'
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => {
+      assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Cannot hand back right now'),
+        `unavailable notice:\n${statusBars(fixture).at(-1)}`)
+    })
+    assert.equal(fixture.stdin.rawMode, true)
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+  {
+    const { fixture } = await startWithInfo(
+      { columns: 140, rows: 24 },
+      terminalInfo({ origin: 'agent', control: 'user', cols: 120 }),
+    )
+    fixture.port.handBack = async () => { throw new Error('boom') }
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => {
+      assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Hand back failed: boom'),
+        `failure notice:\n${statusBars(fixture).at(-1)}`)
+    })
+    assert.equal(fixture.stdin.rawMode, true)
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+})
+
+test('Ctrl+] h on a non-agent or already-handed-back terminal reports unavailable without an RPC', async () => {
+  for (const info of [terminalInfo({ origin: 'agent', control: 'agent' }), terminalInfo({ origin: 'user', control: 'user' })]) {
+    const { fixture } = await startWithInfo({}, info)
+    let calls = 0
+    fixture.port.handBack = async () => { calls += 1; return 'returned' }
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => {
+      assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Hand back unavailable'),
+        `unavailable notice:\n${statusBars(fixture).at(-1)}`)
+    })
+    assert.equal(calls, 0)
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+})
+
+test('short terminals without a status bar run hand-back confirmation without leaking status escapes', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user', rows: 3 })
+  const { fixture, stream } = await startWithInfo({ columns: 80, rows: 3 }, info)
+  const calls: boolean[] = []
+  let resolveFirst!: (outcome: 'needs-confirmation') => void
+  fixture.port.handBack = async (_sessionId, _id, confirmed) => {
+    calls.push(confirmed)
+    if (!confirmed) return new Promise<'needs-confirmation'>((resolve) => { resolveFirst = resolve })
+    return 'returned'
+  }
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.deepEqual(calls, [false]))
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false, 'no status bar is painted')
+  resolveFirst('needs-confirmation')
+  await Promise.resolve()
+  await Promise.resolve()
+  fixture.stdin.emitData('abc')
+  assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false)
+  fixture.stdin.emitData('y')
+  await vi.waitFor(() => assert.deepEqual(calls, [false, true]))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(fixture.stdin.rawMode, true)
+  assert.equal(fixture.stdout.text().includes('Returned to Agent'), false, 'no status bar exists to paint the notice')
+  assert.equal(fixture.stdout.text().includes('\x1b[0;7m'), false, 'inline notices never leak a status bar escape')
+  fixture.stdin.emitData('\x1dd')
+  assert.equal((await fixture.result).reason, 'detached')
+  assertTerminalRestored(fixture)
+})
+
+test('detach clears the transient notice timer so no delayed status bar write escapes after exit', async () => {
+  const { fixture } = await startWithInfo({}, terminalInfo({ origin: 'agent', control: 'agent' }))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    fixture.stdin.emitData('\x1dh')
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · Hand back unavailable'))
+    assert.equal(vi.getTimerCount(), 1)
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assert.equal(vi.getTimerCount(), 0, 'detach clears the pending notice timer')
+    const writesAfterRestore = fixture.stdout.writes.length
+    vi.advanceTimersByTime(5000)
+    await Promise.resolve()
+    assert.equal(fixture.stdout.writes.length, writesAfterRestore)
+  } finally {
+    vi.useRealTimers()
   }
 })
 
@@ -655,7 +1031,7 @@ test('multi-byte UTF-8 split across Buffer chunks reaches the Host intact', asyn
   const write = stream.sent.find((item): item is Extract<TerminalInput, { type: 'write' }> => item.type === 'write')!
   assert.equal(write.data, '你')
   assert.equal(write.typed, true)
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 
@@ -741,7 +1117,7 @@ test('terminal protocol replies send typed=false across split and coalesced chun
   })
   assert.deepEqual(stream.sent[6], { type: 'write', sequence: 7, data: '\x1b', typed: true },
     'a lone Escape key is ordinary user input, never buffered as a reply prefix')
-  fixture.stdin.emitData('\x1d')
+  fixture.stdin.emitData('\x1dd')
   assert.equal((await fixture.result).reason, 'detached')
 })
 

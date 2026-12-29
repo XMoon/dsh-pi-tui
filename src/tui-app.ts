@@ -29894,7 +29894,7 @@ export class TuiApp {
    * @returns a handle to close the browser or replace its rows (e.g. when
    * jobs change while it is open).
    */
-  /** Geometry of one Session Hub projection (D10 four-step ladder unless overridden). */
+  /** Geometry of one Session Hub projection (centered percentage window aligned with Delivered files). */
   private sessionHubGeometry(options: SessionHubOpenOptions): { readonly width: number; readonly maxHeight: number; readonly key: string } {
     const columns = Math.max(1, Math.floor(this.terminal.columns))
     const rows = Math.max(1, Math.floor(this.terminal.rows))
@@ -29911,16 +29911,9 @@ export class TuiApp {
     const widthAvail = options.width === undefined ? columns : Math.max(1, columns - 2)
     const maxHeightAvail = options.maxHeight === undefined ? rows : Math.max(1, rows - 2)
     const width = resolve(options.width, widthAvail, () =>
-      columns >= 108
-        ? Math.min(104, Math.max(1, columns - 4))
-        : columns >= 92 ? 88
-          : columns >= 72 ? 72
-            : columns >= 64 ? 64
-              : columns)
+      columns < 80 ? columns : Math.min(120, Math.max(72, Math.floor(columns * 0.80))))
     const maxHeight = resolve(options.maxHeight, maxHeightAvail, () =>
-      columns >= 108
-        ? Math.min(28, Math.max(1, rows - 2))
-        : Math.min(24, Math.max(1, rows - 2)))
+      rows < 20 ? Math.max(1, rows - 2) : Math.min(38, Math.max(1, Math.floor(rows * 0.75))))
     return { width, maxHeight, key: `${width}:${maxHeight}` }
   }
 

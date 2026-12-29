@@ -17,7 +17,8 @@ import type { TaskPanelItem } from '../../../app/surface/task-presentation.ts'
 import type { SessionHubTerminalsViewState } from '../../../app/surface/session-hub-presentation-port.ts'
 import { componentKeymap } from '../../keybindings/component-keymap.ts'
 import {
-  TERMINAL_ATTACH_DETACH_LABEL,
+  TERMINAL_ATTACH_DETACH_CHORD_LABEL,
+  TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL,
   TERMINAL_OPEN_FULLSCREEN_LABEL,
 } from '../../keybindings/hints.ts'
 import { ACTION_BAR_SEPARATOR } from '../../presentation/action-bar.ts'
@@ -35,7 +36,7 @@ import type {
   HubTabPresenter,
   HubTerminalsHost,
 } from '../types.ts'
-import { selectPrioritized } from './work-presenter.ts'
+import { formatPreviewFact, formatStatusSummary, selectPrioritized } from './work-presenter.ts'
 
 type ConfirmState =
   | { readonly kind: 'close'; readonly terminalId: WebTerminalId }
@@ -43,6 +44,8 @@ type ConfirmState =
 
 const POINTER = '>'
 const STATUS_MARKER = '‣'
+const MIN_LABEL_BUDGET = 24
+const META_STATUS_GAP = '  '
 
 function titleOf(info: WebTerminalInfo): string {
   const title = sanitizeDisplaySegment(info.title).trim()
@@ -159,58 +162,34 @@ export class TerminalsPresenter implements HubTabPresenter {
     return this.host.canSplitRight?.() ?? this.state.canSplitRight
   }
 
-  private mainLine(terminal: WebTerminalInfo, selected: boolean, width: number): string {
-    const title = titleOf(terminal)
-    const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
+  private itemRow(terminal: WebTerminalInfo, selected: boolean, width: number): string {
+    const rawLabel = titleOf(terminal)
     const status = statusOf(terminal)
-    const chips: string[] = []
+    const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
+    const tiers: string[] = []
     if (terminal.origin === 'agent') {
-      chips.push(color.textMuted('[agent]'))
-      if (terminal.control === 'user') chips.push(color.warning('[user control]'))
+      const chips = terminal.control === 'user'
+        ? `${color.textMuted('[agent]')}${ACTION_BAR_SEPARATOR}${color.warning('[user control]')}`
+        : color.textMuted('[agent]')
+      tiers.push(`${chips}${META_STATUS_GAP}${status}`)
     }
-    const fullRight = chips.length === 0
-      ? status
-      : `${chips.join(ACTION_BAR_SEPARATOR)}${ACTION_BAR_SEPARATOR}${status}`
-    const prefixWidth = 2
-    const minGap = 2
-    let right = fullRight
-    if (prefixWidth + minGap + visibleWidth(right) > width) right = status
-    const rightWidth = visibleWidth(right)
-    if (prefixWidth + minGap + rightWidth <= width) {
-      const budget = width - prefixWidth - minGap - rightWidth
-      const titleText = budget > 0 ? truncatePlain(title, budget) : ''
-      const paintedTitle = selected ? color.textStrong(titleText) : color.text(titleText)
-      const gap = Math.max(minGap, width - prefixWidth - visibleWidth(titleText) - rightWidth)
-      return truncateToWidth(`${pointerStyled}${paintedTitle}${' '.repeat(gap)}${right}`, width, '…')
+    tiers.push(status)
+    const minLabelFloor = Math.min(visibleWidth(rawLabel), MIN_LABEL_BUDGET)
+    const tail = tiers.find(candidate => width - 2 - visibleWidth(candidate) - 1 >= minLabelFloor)
+      ?? tiers[tiers.length - 1]!
+    const tailWidth = visibleWidth(tail)
+    const rawLabelWidth = visibleWidth(rawLabel)
+    const tone = selected ? color.textStrong : color.text
+    if (tailWidth + 1 <= width - 2 - rawLabelWidth) {
+      const pad = ' '.repeat(Math.max(0, width - 2 - rawLabelWidth - tailWidth))
+      return truncateToWidth(`${pointerStyled}${tone(rawLabel)}${pad}${tail}`, width, '…')
     }
-    if (prefixWidth + rightWidth <= width) {
-      const gap = Math.max(0, width - prefixWidth - rightWidth)
-      return truncateToWidth(`${pointerStyled}${' '.repeat(gap)}${right}`, width, '…')
-    }
-    return truncateToWidth(`${pointerStyled}${right}`, width, '…')
-  }
-
-  private detailLine(terminal: WebTerminalInfo, width: number): string {
-    const shell = sanitizeDisplaySegment(terminal.shell.name || terminal.shell.path)
-    const cwd = sanitizeDisplaySegment(terminal.cwd)
-    const dims = `${terminal.cols}×${terminal.rows}`
-    const prefix = '  '
-    const separatorWidth = visibleWidth(ACTION_BAR_SEPARATOR)
-    const available = width - visibleWidth(prefix) - visibleWidth(dims) - 2 * separatorWidth
-    const full = `${prefix}${shell}${ACTION_BAR_SEPARATOR}${cwd}${ACTION_BAR_SEPARATOR}${dims}`
-    if (available < 2) return color.textDim(truncatePlain(full, width))
-    const shellBudget = Math.min(visibleWidth(shell), Math.max(1, available - 1))
-    const shellText = truncatePlain(shell, shellBudget)
-    const cwdBudget = Math.max(1, available - visibleWidth(shellText))
-    const cwdText = elideMiddlePath(cwd, cwdBudget)
-    return color.textDim(truncatePlain(
-      `${prefix}${shellText}${ACTION_BAR_SEPARATOR}${cwdText}${ACTION_BAR_SEPARATOR}${dims}`,
-      width,
-    ))
-  }
-
-  private itemRows(terminal: WebTerminalInfo, selected: boolean, width: number): readonly [string, string] {
-    return [this.mainLine(terminal, selected, width), this.detailLine(terminal, width)]
+    const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
+    if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${tail}`, width, '…')
+    const label = truncateToWidth(rawLabel, labelBudget, '…')
+    const labelWidth = visibleWidth(label)
+    const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+    return truncateToWidth(`${pointerStyled}${tone(label)}${pad}${tail}`, width, '…')
   }
 
   private failureRow(width: number): HubPriorityRow {
@@ -241,7 +220,7 @@ export class TerminalsPresenter implements HubTabPresenter {
       },
       {
         line: color.textMuted(truncatePlain(
-          `Press n to create one · ${TERMINAL_ATTACH_DETACH_LABEL} detaches once attached.`,
+          `Press n to create one · ${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detaches once attached.`,
           width,
         )),
         priority: 2.5,
@@ -312,7 +291,7 @@ export class TerminalsPresenter implements HubTabPresenter {
       : this.confirmPromptLine(this.pendingConfirm, width)
     const chrome = (this.state.failure === undefined ? 0 : 1) + (confirmPrompt === undefined ? 0 : 1)
     const available = maxRows - chrome
-    if (available < 2) {
+    if (available < 1) {
       const kept = this.minimalRows(width, maxRows)
       for (const row of kept) {
         lines.push(row.line)
@@ -331,7 +310,7 @@ export class TerminalsPresenter implements HubTabPresenter {
     const selectedIndex = selected === undefined
       ? 0
       : Math.max(0, this.state.items.findIndex(candidate => candidate.id === selected.id))
-    const itemCount = Math.max(1, Math.min(this.state.items.length, Math.floor(available / 2)))
+    const itemCount = Math.max(1, Math.min(this.state.items.length, available))
     if (selectedIndex < this.scroll) this.scroll = selectedIndex
     else if (selectedIndex >= this.scroll + itemCount) this.scroll = selectedIndex - itemCount + 1
     this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, this.state.items.length - itemCount)))
@@ -341,10 +320,7 @@ export class TerminalsPresenter implements HubTabPresenter {
     for (let index = start; index < end; index += 1) {
       const terminal = this.state.items[index]!
       paintedIds.push(terminal.id)
-      const [main, sub] = this.itemRows(terminal, terminal.id === selected?.id, width)
-      lines.push(main)
-      hits.push({ kind: 'item', value: terminal.id })
-      lines.push(sub)
+      lines.push(this.itemRow(terminal, terminal.id === selected?.id, width))
       hits.push({ kind: 'item', value: terminal.id })
     }
     if (confirmPrompt !== undefined) {
@@ -375,9 +351,7 @@ export class TerminalsPresenter implements HubTabPresenter {
     } else {
       const selected = this.selectedTerminal()
       if (selected !== undefined) {
-        const [main, sub] = this.itemRows(selected, true, safeWidth)
-        rows.push({ line: main, priority: 1, hit: { kind: 'item', value: selected.id } })
-        rows.push({ line: sub, priority: 6, hit: { kind: 'item', value: selected.id } })
+        rows.push({ line: this.itemRow(selected, true, safeWidth), priority: 1, hit: { kind: 'item', value: selected.id } })
       }
     }
     if (this.pendingConfirm !== undefined) {
@@ -398,20 +372,21 @@ export class TerminalsPresenter implements HubTabPresenter {
     const lines: string[] = [
       `${color.textDim('Preview · ')}${color.textStrong(truncateToWidth(title, Math.max(1, safeWidth - 10), '…'))}`,
     ]
-    const push = (text: string, tone: (value: string) => string = color.text): void => {
-      lines.push(truncateToWidth(tone(sanitizeDisplayText(text)), safeWidth, '…'))
-    }
-    push(`Title: ${title}`)
-    push(`Shell: ${sanitizeDisplaySegment(terminal.shell.name || terminal.shell.path)}`)
-    push(`Directory: ${sanitizeDisplaySegment(terminal.cwd)}`)
-    push(`Size: ${terminal.cols}×${terminal.rows}`)
-    lines.push(truncateToWidth(`${color.textDim('State: ')}${statusOf(terminal)}`, safeWidth, '…'))
-    push(`Origin / Control: ${terminal.origin} / ${terminal.control}`)
-    push(`ID: ${terminal.id}`)
-    const hint = `${TERMINAL_ATTACH_DETACH_LABEL} detach${this.canSplitRight()
-      ? ` · ${this.fullscreenHint()} fullscreen`
-      : ''}`
-    push(hint, color.textDim)
+    const shell = sanitizeDisplaySegment(terminal.shell.name || terminal.shell.path)
+    lines.push(formatStatusSummary(statusOf(terminal), [shell, `${terminal.cols}×${terminal.rows}`], safeWidth))
+    const cwd = sanitizeDisplaySegment(terminal.cwd)
+    const directory = elideMiddlePath(cwd, Math.max(1, safeWidth - visibleWidth('Directory: ')))
+    lines.push(formatPreviewFact('Directory', directory, safeWidth))
+    lines.push(formatPreviewFact(
+      'Control',
+      terminal.origin === 'agent' ? (terminal.control === 'user' ? 'agent · user control' : 'agent') : 'user',
+      safeWidth,
+    ))
+    lines.push(formatPreviewFact('ID', String(terminal.id), safeWidth))
+    const hint = canHandBack(terminal)
+      ? `${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach · ${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back`
+      : `${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`
+    lines.push(truncateToWidth(color.textMuted(sanitizeDisplayText(hint)), safeWidth, '…'))
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 

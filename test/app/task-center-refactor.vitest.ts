@@ -108,7 +108,7 @@ test('explicit search mode: Esc exits search first, a second Esc closes the pane
   assert.equal(cancelled, 1, 'second Esc (navigation mode) closes the panel')
 })
 
-test('responsive ladder: single-column list without preview, wide two-column preview with pure gutter', () => {
+test('responsive layout: stacked list over preview, list-only short grants and a pure-gutter wide pair', () => {
   const items: TaskPanelItem[] = [
     { ...job('job:1'), label: 'build', detail: 'compile step' },
     agentRow('agent:a'),
@@ -116,10 +116,21 @@ test('responsive ladder: single-column list without preview, wide two-column pre
   for (const [cols, inner] of [[60, 60], [80, 68], [100, 84]] as const) {
     const panel = createPanel(items, 10, { header: 'Tasks' })
     panel.setLayout(inner, 22, cols)
-    const plain = panel.render(inner).map(strip).join('\n')
+    const frame = panel.render(inner).map(strip)
+    const plain = frame.join('\n')
     assert.ok(plain.includes('build'), `cols ${cols}: list renders`)
-    assert.ok(!plain.includes('Preview ·'), `cols ${cols}: no detail pane in single column`)
+    assert.ok(plain.includes('Preview · build'), `cols ${cols}: stacked preview renders:\n${plain}`)
+    assert.ok(!plain.includes('│'), `cols ${cols}: stacked layout uses no vertical bar`)
+    assert.ok(frame.every(line => visibleWidth(line) <= inner), `cols ${cols}: every row fits`)
+    const previewRow = frame.findIndex(line => line.includes('Preview · build'))
+    assert.match(frame[previewRow - 1]!, /^─+$/u, `cols ${cols}: one rule separates list and preview:\n${plain}`)
   }
+  const short = createPanel(items, 10, { header: 'Tasks' })
+  short.setLayout(68, 10, 80)
+  const shortPlain = short.render(68).map(strip).join('\n')
+  assert.ok(shortPlain.includes('build'))
+  assert.equal(shortPlain.includes('Preview ·'), false, 'contentBudget 6 falls back to list-only')
+
   const wide = createPanel(items, 10, { header: 'Tasks' })
   wide.setLayout(100, 26, 120)
   const frame = wide.render(100).map(strip)

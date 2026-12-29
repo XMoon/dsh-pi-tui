@@ -13,6 +13,7 @@ import type { TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { componentKeymap } from '../../keybindings/component-keymap.ts'
 import { color } from '../../theme/runtime.ts'
 import { sanitizedPhysicalLine } from '../../presentation/lines.ts'
+import { shortSessionId } from '../../../domain/session/browser.ts'
 import type {
   TeamBrowserPresentation,
   TeamMemberPresentation,
@@ -32,10 +33,12 @@ import type {
   HubTeamHost,
 } from '../types.ts'
 import { renderHubActionBar } from '../action-bar.ts'
-import { selectPrioritized } from './work-presenter.ts'
+import { formatPreviewFact, formatStatusSummary, selectPrioritized } from './work-presenter.ts'
 
 const POINTER = '>'
 const STATUS_MARKER = '‣'
+const MIN_LABEL_BUDGET = 24
+const META_STATUS_GAP = '  '
 
 type TeamViewRow =
   | { readonly kind: 'member'; readonly value: string; readonly member: TeamMemberPresentation }
@@ -79,7 +82,7 @@ export class TeamPresenter implements HubTabPresenter {
   private searchMode = false
   private readonly searchInput = new Input()
   private expandedTaskId: string | undefined
-  private wide = false
+  private previewVisible = false
   private lastRenderWidth = 0
   private hitMap: HubContentHit[] = []
   private pressed:
@@ -128,8 +131,8 @@ export class TeamPresenter implements HubTabPresenter {
     }
   }
 
-  setWideLayout(wide: boolean): void {
-    this.wide = wide
+  setPreviewVisible(visible: boolean): void {
+    this.previewVisible = visible
   }
 
   private query(): string {
@@ -173,31 +176,6 @@ export class TeamPresenter implements HubTabPresenter {
     return 'Team board unavailable'
   }
 
-  private memberDetailLines(member: TeamMemberPresentation): string[] {
-    return [
-      'Selected',
-      member.name,
-      `Kind: ${member.kind}`,
-      `Activity: ${member.activity}`,
-      ...(member.depth > 0 ? [`Depth: ${member.depth}`] : []),
-      `Session: ${member.id}`,
-    ].map(sanitizedPhysicalLine)
-  }
-
-  private taskDetailLines(task: TeamBoardTask): string[] {
-    const lines = [
-      'Selected',
-      task.subject,
-      `Status: ${taskStatusWord(task)}`,
-      `Owner: ${task.ownerName ?? task.ownerId ?? '—'}`,
-    ]
-    if (task.blockedBy.length > 0) lines.push(`Blocked by: ${task.blockedBy.join(', ')}`)
-    if (task.writeScopes.length > 0) lines.push(`Scopes: ${task.writeScopes.join(', ')}`)
-    for (const warning of task.writeScopeWarnings) lines.push(`Warning: ${warning}`)
-    lines.push(`Description: ${task.description}`)
-    return lines.map(sanitizedPhysicalLine)
-  }
-
   private inlineTaskDetail(task: TeamBoardTask): string[] {
     const lines: string[] = []
     if (task.description !== '') lines.push(`desc: ${task.description}`)
@@ -208,48 +186,53 @@ export class TeamPresenter implements HubTabPresenter {
     return lines.map(sanitizedPhysicalLine)
   }
 
-  private rowLines(row: TeamViewRow, selected: boolean, width: number): readonly [string, string] {
-    const pointerPlain = selected ? `${POINTER} ` : '  '
+  private rowLine(row: TeamViewRow, selected: boolean, width: number): string {
     const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
     if (row.kind === 'member') {
       const indent = '  '.repeat(Math.max(0, row.member.depth))
-      const name = sanitizedPhysicalLine(row.member.name)
+      const rawName = sanitizedPhysicalLine(row.member.name)
       const statusPlain = `${STATUS_MARKER} ${memberActivityWord(row.member.activity)}`
       const statusStyled = memberActivityColor(row.member.activity)(statusPlain)
       const tailWidth = visibleWidth(statusPlain)
-      const prefixWidth = 2 + visibleWidth(indent)
-      const label = truncateToWidth(name, Math.max(0, width - prefixWidth - tailWidth - 1), '…')
-      const leftWidth = prefixWidth + visibleWidth(label)
-      const pad = Math.max(1, width - leftWidth - tailWidth)
       const tone = selected ? color.textStrong : row.member.activity === 'running' ? color.text : color.textDim
-      const main = truncateToWidth(
-        `${pointerStyled}${indent}${tone(label)}${' '.repeat(pad)}${statusStyled}`,
-        width,
-        '…',
-      )
-      const subText = `${row.member.kind}${row.member.depth > 0 ? ` · depth ${row.member.depth}` : ''}`
-      const sub = color.textDim(truncateToWidth(`${'  '.repeat(Math.max(1, row.member.depth + 1))}${subText}`, width, '…'))
-      return [main, sub]
+      const rawLabelWidth = visibleWidth(indent) + visibleWidth(rawName)
+      if (tailWidth + 1 <= width - 2 - rawLabelWidth) {
+        const pad = ' '.repeat(Math.max(0, width - 2 - rawLabelWidth - tailWidth))
+        return truncateToWidth(`${pointerStyled}${indent}${tone(rawName)}${pad}${statusStyled}`, width, '…')
+      }
+      const labelBudget = Math.max(0, width - 2 - visibleWidth(indent) - tailWidth - 1)
+      if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${indent}${statusStyled}`, width, '…')
+      const label = truncateToWidth(rawName, labelBudget, '…')
+      const labelWidth = visibleWidth(indent) + visibleWidth(label)
+      const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+      return truncateToWidth(`${pointerStyled}${indent}${tone(label)}${pad}${statusStyled}`, width, '…')
     }
     const task = row.task
-    const subject = sanitizedPhysicalLine(task.subject)
+    const rawLabel = sanitizedPhysicalLine(task.subject)
     const statusPlain = `${STATUS_MARKER} ${taskStatusWord(task)}`
     const statusStyled = taskStatusColor(task)(statusPlain)
-    const tailWidth = visibleWidth(statusPlain)
-    const label = truncateToWidth(subject, Math.max(0, width - 3 - tailWidth), '…')
-    const tone = selected ? color.textStrong : color.text
-    const leftWidth = 2 + visibleWidth(label)
-    const pad = Math.max(1, width - leftWidth - tailWidth)
-    const main = truncateToWidth(
-      `${pointerStyled}${tone(label)}${' '.repeat(pad)}${statusStyled}`,
-      width,
-      '…',
-    )
     const owner = task.ownerName ?? task.ownerId
-    const subParts = [owner === undefined || owner === '' ? 'unowned' : `owner ${owner}`]
-    if (task.blockedBy.length > 0) subParts.push(`blocked by ${task.blockedBy.join(', ')}`)
-    const sub = color.textDim(truncateToWidth(`  ${sanitizedPhysicalLine(subParts.join(' · '))}`, width, '…'))
-    return [main, sub]
+    const tiers: string[] = []
+    if (owner !== undefined && owner !== '') {
+      tiers.push(`${color.textDim(sanitizedPhysicalLine(owner))}${META_STATUS_GAP}${statusStyled}`)
+    }
+    tiers.push(statusStyled)
+    const minLabelFloor = Math.min(visibleWidth(rawLabel), MIN_LABEL_BUDGET)
+    const tail = tiers.find(candidate => width - 2 - visibleWidth(candidate) - 1 >= minLabelFloor)
+      ?? statusStyled
+    const tailWidth = visibleWidth(tail)
+    const rawLabelWidth = visibleWidth(rawLabel)
+    const tone = selected ? color.textStrong : color.text
+    if (tailWidth + 1 <= width - 2 - rawLabelWidth) {
+      const pad = ' '.repeat(Math.max(0, width - 2 - rawLabelWidth - tailWidth))
+      return truncateToWidth(`${pointerStyled}${tone(rawLabel)}${pad}${tail}`, width, '…')
+    }
+    const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
+    if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${tail}`, width, '…')
+    const label = truncateToWidth(rawLabel, labelBudget, '…')
+    const labelWidth = visibleWidth(label)
+    const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+    return truncateToWidth(`${pointerStyled}${tone(label)}${pad}${tail}`, width, '…')
   }
 
   private renderSearchRow(width: number): string {
@@ -289,7 +272,7 @@ export class TeamPresenter implements HubTabPresenter {
     }
     const chrome = (searchRow === undefined ? 0 : 1) + (errorLine === undefined ? 0 : 1)
     const available = maxRows - chrome
-    if (available < 2) {
+    if (available < 1) {
       const kept = this.minimalRows(width, maxRows)
       for (const row of kept) {
         lines.push(row.line)
@@ -298,7 +281,7 @@ export class TeamPresenter implements HubTabPresenter {
       this.hitMap = hits
       return { lines, hits }
     }
-    const inlineDetail = !this.wide && selectedIndex !== -1
+    const inlineDetail = !this.previewVisible && selectedIndex !== -1
       ? (() => {
           const row = rows[selectedIndex]!
           return row.kind === 'task' && this.expandedTaskId === row.task.id
@@ -306,7 +289,7 @@ export class TeamPresenter implements HubTabPresenter {
             : []
         })()
       : []
-    const itemCount = Math.max(1, Math.min(rows.length, Math.floor(available / 2)))
+    const itemCount = Math.max(1, Math.min(rows.length, available))
     const windowStart = (count: number): number => {
       if (selectedIndex < 0) return 0
       const desired = Math.max(0, selectedIndex - Math.floor(count / 2))
@@ -334,10 +317,7 @@ export class TeamPresenter implements HubTabPresenter {
           lastKind = row.kind
         }
         const selected = index === selectedIndex
-        const [main, sub] = this.rowLines(row, selected, width)
-        out.push(main)
-        outHits.push({ kind: 'item', value: row.value })
-        out.push(sub)
+        out.push(this.rowLine(row, selected, width))
         outHits.push({ kind: 'item', value: row.value })
         if (selected && inlineDetail.length > 0) {
           for (const detail of inlineDetail) {
@@ -402,9 +382,11 @@ export class TeamPresenter implements HubTabPresenter {
     const teamRows = this.viewRows()
     const selected = teamRows.find(row => row.value === this.selectedValue)
     if (selected !== undefined) {
-      const [main, sub] = this.rowLines(selected, true, safeWidth)
-      rows.push({ line: main, priority: 1, hit: { kind: 'item', value: selected.value } })
-      rows.push({ line: sub, priority: 6, hit: { kind: 'item', value: selected.value } })
+      rows.push({
+        line: this.rowLine(selected, true, safeWidth),
+        priority: 1,
+        hit: { kind: 'item', value: selected.value },
+      })
     } else {
       rows.push({ line: color.textDim(truncateToWidth(this.emptyText(), safeWidth, '…')), priority: 2 })
     }
@@ -415,13 +397,32 @@ export class TeamPresenter implements HubTabPresenter {
     const selected = this.viewRows().find(row => row.value === this.selectedValue)
     if (selected === undefined) return undefined
     const safeWidth = Math.max(1, Math.floor(width))
-    const details = selected.kind === 'member'
-      ? this.memberDetailLines(selected.member)
-      : this.taskDetailLines(selected.task)
     const lines: string[] = [
       `${color.textDim('Preview · ')}${color.textStrong(truncateToWidth(sanitizedPhysicalLine(selected.kind === 'member' ? selected.member.name : selected.task.subject), Math.max(1, safeWidth - 10), '…'))}`,
-      ...details.slice(1).map(line => truncateToWidth(line, safeWidth, '…')),
     ]
+    if (selected.kind === 'member') {
+      const member = selected.member
+      const badge = memberActivityColor(member.activity)(`${STATUS_MARKER} ${memberActivityWord(member.activity)}`)
+      const extras = [member.kind, ...(member.depth > 0 ? [`depth ${member.depth}`] : [])]
+      lines.push(formatStatusSummary(badge, extras, safeWidth))
+      lines.push(formatPreviewFact('Session', shortSessionId(member.id), safeWidth))
+    } else {
+      const task = selected.task
+      const badge = taskStatusColor(task)(`${STATUS_MARKER} ${taskStatusWord(task)}`)
+      lines.push(formatStatusSummary(badge, [task.ownerName ?? task.ownerId ?? 'unowned'], safeWidth))
+      if (task.blockedBy.length > 0) {
+        lines.push(formatPreviewFact('Blocked by', task.blockedBy.join(', '), safeWidth))
+      }
+      if (task.writeScopes.length > 0) {
+        lines.push(formatPreviewFact('Scopes', task.writeScopes.join(', '), safeWidth))
+      }
+      for (const warning of task.writeScopeWarnings) {
+        lines.push(formatPreviewFact('Warning', warning, safeWidth, color.warning))
+      }
+      if (task.description !== '') {
+        lines.push(formatPreviewFact('Description', task.description, safeWidth))
+      }
+    }
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 
@@ -440,7 +441,7 @@ export class TeamPresenter implements HubTabPresenter {
       ], width, clickable)
     }
     const segments: HubActionSegment[] = [{ text: '↑↓ select', priority: 80 }]
-    if (!this.wide) segments.push({ text: 'Enter details', priority: 90 })
+    if (!this.previewVisible) segments.push({ text: 'Enter details', priority: 90 })
     if (this.host.tabSwitchAvailable?.() !== false) segments.push({ text: 'Tab switch', priority: 15 })
     segments.push({ text: 'Esc close', priority: 1000, target: { id: 'close', role: 'secondary' } })
     return renderHubActionBar(segments, width, clickable)
@@ -474,6 +475,7 @@ export class TeamPresenter implements HubTabPresenter {
   }
 
   private toggleSelected(): void {
+    if (this.previewVisible) return
     const row = this.viewRows().find(candidate => candidate.value === this.selectedValue)
     if (row === undefined || row.kind !== 'task') return
     this.expandedTaskId = this.expandedTaskId === row.task.id ? undefined : row.task.id

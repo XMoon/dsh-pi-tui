@@ -738,7 +738,7 @@ test('Post-B4-B Full action exits Quick before opening the same TaskRuntime Task
   await h.vt.waitForRender()
   const draftBefore = h.app.getDraft()
   const fullTaskLabels = (): string[] => rawView(h.vt)
-    .map(line => line.match(/bash · (build|test)\b/)?.[0])
+    .map(line => line.includes('‣') ? line.match(/bash · (build|test)\b/)?.[0] : undefined)
     .filter((label): label is string => label !== undefined)
   assert.equal(h.band().identity, -1, 'the action is hidden together with the inactive accessory')
   assert.ok(!view(h.vt).includes('Open Session Hub…'))

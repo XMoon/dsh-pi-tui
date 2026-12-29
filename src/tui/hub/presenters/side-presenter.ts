@@ -13,6 +13,7 @@ import type { TuiMouseEvent, TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { componentKeymap } from '../../keybindings/component-keymap.ts'
 import { color } from '../../theme/runtime.ts'
 import { sanitizedPhysicalLine } from '../../presentation/lines.ts'
+import { shortSessionId } from '../../../domain/session/browser.ts'
 import type { SideConversationSummary } from '../../../runtime/sidechat-port.ts'
 import type {
   SessionHubSideRenameStart,
@@ -32,10 +33,12 @@ import type {
   HubTabPresenter,
 } from '../types.ts'
 import { renderHubActionBar } from '../action-bar.ts'
-import { selectPrioritized } from './work-presenter.ts'
+import { formatPreviewFact, formatStatusSummary, selectPrioritized } from './work-presenter.ts'
 
 const POINTER = '>'
 const STATUS_MARKER = '‣'
+const MIN_LABEL_BUDGET = 24
+const META_STATUS_GAP = '  '
 
 function relativeTime(updatedAt: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - updatedAt) / 1000))
@@ -115,6 +118,7 @@ export class SidePresenter implements HubTabPresenter {
   private disposed = false
   private _focused = false
   private splitActionPainted = false
+  private now = Date.now()
   private readonly host: HubSideHost
 
   constructor(host: HubSideHost, state?: SessionHubSideViewState) {
@@ -181,26 +185,28 @@ export class SidePresenter implements HubTabPresenter {
     return this.host.canSplitSide?.() === true
   }
 
-  private itemRows(row: SideConversationSummary, selected: boolean, width: number, now: number): readonly [string, string] {
-    const pointerPlain = selected ? `${POINTER} ` : '  '
+  private itemRow(row: SideConversationSummary, selected: boolean, width: number, now: number): string {
     const pointerStyled = selected ? `${color.primary(POINTER)} ` : '  '
-    const titlePlain = sanitizedPhysicalLine(row.displayTitle)
+    const rawLabel = sanitizedPhysicalLine(row.displayTitle)
     const statusPlain = `${STATUS_MARKER} ${sideStatusWord(row)}`
     const statusStyled = sideStatusColor(row)(statusPlain)
-    const tailWidth = visibleWidth(statusPlain)
-    const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
-    const title = truncateToWidth(titlePlain, labelBudget, '…')
+    const timeStyled = color.textDim(relativeTime(row.updatedAt, now))
+    const tiers = [`${timeStyled}${META_STATUS_GAP}${statusStyled}`, statusStyled]
+    const minLabelFloor = Math.min(visibleWidth(rawLabel), MIN_LABEL_BUDGET)
+    const tail = tiers.find(candidate => width - 2 - visibleWidth(candidate) - 1 >= minLabelFloor) ?? statusStyled
+    const tailWidth = visibleWidth(tail)
+    const rawLabelWidth = visibleWidth(rawLabel)
     const tone = selected ? color.textStrong : color.text
-    const leftWidth = 2 + visibleWidth(title)
-    const pad = Math.max(1, width - leftWidth - tailWidth)
-    const main = truncateToWidth(
-      `${pointerStyled}${tone(title)}${' '.repeat(pad)}${statusStyled}`,
-      width,
-      '…',
-    )
-    const subText = `${relativeTime(row.updatedAt, now)} · ${sideStatusPhrase(row)}`
-    const sub = color.textDim(truncateToWidth(`  ${subText}`, width, '…'))
-    return [main, sub]
+    if (tailWidth + 1 <= width - 2 - rawLabelWidth) {
+      const pad = ' '.repeat(Math.max(0, width - 2 - rawLabelWidth - tailWidth))
+      return truncateToWidth(`${pointerStyled}${tone(rawLabel)}${pad}${tail}`, width, '…')
+    }
+    const labelBudget = Math.max(0, width - 2 - tailWidth - 1)
+    if (labelBudget === 0) return truncateToWidth(`${pointerStyled}${tail}`, width, '…')
+    const label = truncateToWidth(rawLabel, labelBudget, '…')
+    const labelWidth = visibleWidth(label)
+    const pad = ' '.repeat(Math.max(1, width - 2 - labelWidth - tailWidth))
+    return truncateToWidth(`${pointerStyled}${tone(label)}${pad}${tail}`, width, '…')
   }
 
   private renderSearchRow(width: number): string {
@@ -222,7 +228,7 @@ export class SidePresenter implements HubTabPresenter {
   }
 
   private renderBody(width: number, maxRows: number): HubRenderResult {
-    const now = Date.now()
+    const now = this.now
     this.hitMap = []
     const lines: string[] = []
     const hits: HubContentHit[] = []
@@ -264,7 +270,7 @@ export class SidePresenter implements HubTabPresenter {
       this.hitMap = hits
       return { lines, hits }
     }
-    if (availableRows < 2) {
+    if (availableRows < 1) {
       const minimal = this.minimalRows(width, maxRows)
       for (const row of minimal) {
         lines.push(row.line)
@@ -282,7 +288,7 @@ export class SidePresenter implements HubTabPresenter {
       lines.push(noticeLine)
       hits.push({ kind: 'inert' })
     }
-    const itemCount = Math.max(1, Math.min(this.filtered.length, Math.floor(availableRows / 2)))
+    const itemCount = Math.max(1, Math.min(this.filtered.length, availableRows))
     if (this.selected < this.scroll) this.scroll = this.selected
     else if (this.selected >= this.scroll + itemCount) this.scroll = this.selected - itemCount + 1
     this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, this.filtered.length - itemCount)))
@@ -292,10 +298,7 @@ export class SidePresenter implements HubTabPresenter {
     for (let index = start; index < end; index += 1) {
       const row = this.filtered[index]!
       painted.push(row)
-      const [main, sub] = this.itemRows(row, index === this.selected, width, now)
-      lines.push(main)
-      hits.push({ kind: 'item', value: row.sessionId })
-      lines.push(sub)
+      lines.push(this.itemRow(row, index === this.selected, width, now))
       hits.push({ kind: 'item', value: row.sessionId })
     }
     if (confirmPrompt !== undefined) {
@@ -311,11 +314,13 @@ export class SidePresenter implements HubTabPresenter {
   render(width: number, maxRows: number): HubRenderResult {
     const safeWidth = Math.max(1, Math.floor(width))
     this.lastRenderWidth = safeWidth
+    this.now = Date.now()
     return this.renderBody(safeWidth, Math.max(1, Math.floor(maxRows)))
   }
 
   minimalRows(width: number, maxRows?: number): readonly HubPriorityRow[] {
     const safeWidth = Math.max(1, Math.floor(width))
+    this.now = Date.now()
     if (this.renameMode) {
       return [{ line: this.renderRenameRow(safeWidth), priority: 1, hit: { kind: 'inert' } }]
     }
@@ -342,9 +347,11 @@ export class SidePresenter implements HubTabPresenter {
     }
     const selected = this.selectedRow()
     if (selected !== undefined) {
-      const [main, sub] = this.itemRows(selected, true, safeWidth, Date.now())
-      rows.push({ line: main, priority: 1, hit: { kind: 'item', value: selected.sessionId } })
-      rows.push({ line: sub, priority: 6, hit: { kind: 'item', value: selected.sessionId } })
+      rows.push({
+        line: this.itemRow(selected, true, safeWidth, this.now),
+        priority: 1,
+        hit: { kind: 'item', value: selected.sessionId },
+      })
     } else {
       const message = availabilityMessage(this.state)
         ?? (this.searchQuery() !== '' ? 'No matching side conversations' : 'No side conversations')
@@ -360,14 +367,14 @@ export class SidePresenter implements HubTabPresenter {
     const lines: string[] = [
       `${color.textDim('Preview · ')}${color.textStrong(truncateToWidth(sanitizedPhysicalLine(row.displayTitle), Math.max(1, safeWidth - 10), '…'))}`,
     ]
-    const push = (text: string, tone: (value: string) => string = color.text): void => {
-      lines.push(truncateToWidth(tone(sanitizedPhysicalLine(text)), safeWidth, '…'))
-    }
-    const parent = this.state.parentTitle ?? row.parentSessionId
-    push(`Source: ${parent}`)
-    push(`Status: ${sideStatusPhrase(row)}`, sideStatusColor(row))
-    push(`Updated: ${relativeTime(row.updatedAt, Date.now())}`)
-    push(`Session: ${row.sessionId}`)
+    const statusBadge = sideStatusColor(row)(`${STATUS_MARKER} ${sideStatusPhrase(row)}`)
+    lines.push(formatStatusSummary(statusBadge, [relativeTime(row.updatedAt, this.now)], safeWidth))
+    lines.push(formatPreviewFact(
+      'Source',
+      this.state.parentTitle ?? shortSessionId(row.parentSessionId),
+      safeWidth,
+    ))
+    lines.push(formatPreviewFact('Session', shortSessionId(row.sessionId), safeWidth))
     return { lines: lines.slice(0, Math.max(1, maxRows)) }
   }
 
