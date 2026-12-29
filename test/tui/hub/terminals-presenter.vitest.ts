@@ -11,7 +11,6 @@ import type {
 } from '../../../src/tui/hub/types.ts'
 import {
   TERMINAL_ATTACH_DETACH_CHORD_LABEL,
-  TERMINAL_ATTACH_DETACH_LABEL,
   TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL,
   TERMINAL_OPEN_FULLSCREEN_LABEL,
 } from '../../../src/tui/keybindings/hints.ts'

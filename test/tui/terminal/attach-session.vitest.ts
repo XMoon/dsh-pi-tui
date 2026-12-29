@@ -735,6 +735,34 @@ test('Ctrl+] h hands back with confirmation false, stays attached and watches af
   assertTerminalRestored(fixture)
 })
 
+test('a returned outcome never covers an authoritative watching state that arrived first', async () => {
+  const info = terminalInfo({ origin: 'agent', control: 'user' })
+  const { fixture, stream } = await startWithInfo({}, info)
+  let resolveHandBack!: (outcome: 'returned') => void
+  fixture.port.handBack = () => new Promise<'returned'>((resolve) => { resolveHandBack = resolve })
+  fixture.stdin.emitData('\x1dh')
+  await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+  stream.push({ type: 'state', info: { ...info, control: 'agent' }, writable: true })
+  await vi.waitFor(() => {
+    assert.ok(statusBars(fixture).at(-1)!.includes('DSH Terminal · Build · agent (watching)'),
+      `the authoritative state arrives first:\n${statusBars(fixture).at(-1)}`)
+  })
+  resolveHandBack('returned')
+  await vi.waitFor(() => {
+    const bar = statusBars(fixture).at(-1)!
+    assert.equal(bar.includes('Returned to Agent'), false,
+      'the earlier watching state is not covered by a transient notice')
+    assert.ok(bar.includes('DSH Terminal · Build · agent (watching)'))
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(statusBars(fixture).at(-1)!.includes('Returned to Agent'), false)
+  fixture.stdin.emitData('\x1dd')
+  assert.equal((await fixture.result).reason, 'detached')
+  assertTerminalRestored(fixture)
+})
+
 test('needs-confirmation keeps keys off the PTY, cancels with n/Esc, preserves confirm through prefix Esc and confirms with y', async () => {
   const info = terminalInfo({ origin: 'agent', control: 'user' })
   const { fixture, stream } = await startWithInfo({}, info)

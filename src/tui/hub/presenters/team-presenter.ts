@@ -475,6 +475,7 @@ export class TeamPresenter implements HubTabPresenter {
   }
 
   private toggleSelected(): void {
+    if (this.previewVisible) return
     const row = this.viewRows().find(candidate => candidate.value === this.selectedValue)
     if (row === undefined || row.kind !== 'task') return
     this.expandedTaskId = this.expandedTaskId === row.task.id ? undefined : row.task.id

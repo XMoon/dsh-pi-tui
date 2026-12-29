@@ -601,7 +601,9 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
         }
         if (outcome === 'returned') {
           commitSettledMode('normal')
-          setTransientNotice('Returned to Agent')
+          if (!(lastInfo?.origin === 'agent' && lastInfo.control === 'agent')) {
+            setTransientNotice('Returned to Agent')
+          }
           requestStatusRedraw()
           return
         }
