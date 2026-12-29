@@ -1180,7 +1180,7 @@ class PendingUserComponent implements Component {
     this.container.addChild(new Text(color.textDim(status), 0, 0, undefined, layoutSelectionRowsForText(status)))
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.container.render(width)
   }
 
@@ -3821,7 +3821,7 @@ type RenderedTranscriptBlock = {
    * search-decorated wrapper while this block owns the current search target.
    * Geometry/hit maps always use `component` (the raw render). */
   mountedComponent?: Component
-  rendered: string[]
+  rendered: readonly string[]
   /** The current search selection for this block (block-relative rows). */
   searchSelection?: RenderedSearchSelection
   /** The selector matching {@link searchSelection} for the CURRENT render

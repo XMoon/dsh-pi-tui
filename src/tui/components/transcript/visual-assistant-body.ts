@@ -292,7 +292,7 @@ export class VisualAssistantDisposalFrame implements Component {
     this.owned.dispose?.()
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.content.render(width)
   }
 }

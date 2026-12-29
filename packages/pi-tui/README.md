@@ -1,7 +1,7 @@
 # @earendil-works/pi-tui
 
 > **Vendored fork.** This package is `@xmoon76/pi-tui`, a rescoped copy of
-> `@earendil-works/pi-tui` v1.5.0 (see `UPSTREAM.json` for the pinned
+> `@earendil-works/pi-tui` v1.12.0 (see `UPSTREAM.json` for the pinned
 > baseline; the authoritative schema-v2 divergence ledger with guarding tests
 > lives in `vendor-divergences.json` and generates `DIVERGENCES.md`). It is
 > **not** published to npm; the package name in
@@ -256,7 +256,7 @@ All components implement:
 
 ```typescript
 interface Component {
-  render(width: number): string[];
+  render(width: number): readonly string[];
   handleInput?(data: string): void;
   handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   capturesViewportInput?: boolean;
@@ -266,7 +266,7 @@ interface Component {
 
 | Method | Description |
 |--------|-------------|
-| `render(width)` | Returns an array of strings, one per line. Each line **must not exceed `width`** or the TUI will error. Use `truncateToWidth()` or manual wrapping to ensure this. |
+| `render(width)` | Returns an array of strings, one per line. Each line **must not exceed `width`** or the TUI will error. Use `truncateToWidth()` or manual wrapping to ensure this. The result is read-only: components, including `Container`, `Box`, `Text`, and `Markdown`, return the same cached array while nothing changed. Copy it before modifying it, for example `[...super.render(width)]`. |
 | `handleInput?(data)` | Called when the component has focus and receives keyboard input. The `data` string contains raw terminal input (may include ANSI escape sequences). |
 | `handleMouse?(event)` | Called by `TuiAltScreen` for normalized pointer input targeted at the component. |
 | `capturesViewportInput?` | If true while the component has focus, `TuiAltScreen` passes its viewport scrolling and prompt-jump keys (`tui.altScreen.*` except search) to it instead of scrolling the viewport, as it does for a focused overlay. Set by `SelectList`, `SettingsList`, and `Editor` while autocomplete is open, so PageUp/PageDown move the selection. Only the focused component is checked: a wrapper that forwards input to a list must expose the list's value itself. Use `getSelectPageIndex(keybindings, data, selectedIndex, itemCount, pageSize)` to compute the new selection. |
@@ -394,6 +394,8 @@ const box = new Box(
 box.addChild(new Text("Content"));
 box.setBgFn((text) => chalk.bgBlue(text));  // Change background dynamically
 ```
+
+The box keeps its painted lines until its children, width, padding or background function change. A background function whose output changes on its own (for example one that reads the current theme) is not called again until `setBgFn()` or `invalidate()`.
 
 ### Text
 
@@ -722,7 +724,7 @@ editor.setAutocompleteProvider(provider);
 - Type `/` to see slash commands
 - Press `Tab` for file path completion
 - Works with `~/`, `./`, `../`, and `@` prefix
-- Filters to attachable files for `@` prefix
+- `@` starts a fuzzy file search (needs `fd`). Its items set `trigger: "@"`: `Editor` inserts the plain path without the `@`, and after a directory keeps searching inside it while the cursor stays in that path
 
 ## Key Detection
 

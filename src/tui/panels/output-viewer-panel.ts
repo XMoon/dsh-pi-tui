@@ -274,7 +274,7 @@ export class OutputViewerPanel implements Component {
 
   /** The historical keyboard-only hint (Regular/Main keeps the established
    *  presentation byte for byte). */
-  private renderLegacyBar(width: number): string[] {
+  private renderLegacyBar(width: number): readonly string[] {
     const live = this.bar?.()
     if (live !== undefined) {
       this.hint.setText(sanitizeDisplayText(live.legacy.hint))

@@ -48,11 +48,8 @@ const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
 
-// Cache for non-ASCII strings. 4096 (dsh-pi-tui divergence X039, kimi-era
-// value): the host renders CJK-heavy transcripts where a 512-entry FIFO
-// thrashes on width changes / theme invalidations / cold renders that
-// re-measure many non-ASCII lines; the entry cost is a short string key.
-// (Upstream 0.85.1 uses 512.)
+// Cache for non-ASCII strings. A long transcript has thousands of such lines; at 512 entries a frame that measured
+// them evicted every entry before it came round again. The keys are the measured strings, mostly display lines.
 const WIDTH_CACHE_SIZE = 4096;
 const widthCache = new Map<string, number>();
 
@@ -92,7 +89,7 @@ function truncateFragmentToWidth(text: string, maxWidth: number): { text: string
 	if (!hasAnsi && !hasTabs) {
 		let result = "";
 		let width = 0;
-		for (const { segment } of graphemeSegmenter.segment(text)) {
+		for (const segment of graphemesOf(text)) {
 			const w = graphemeWidth(segment);
 			if (width + w > maxWidth) {
 				break;
@@ -139,7 +136,7 @@ function truncateFragmentToWidth(text: string, maxWidth: number): { text: string
 			end++;
 		}
 
-		for (const { segment } of graphemeSegmenter.segment(text.slice(i, end))) {
+		for (const segment of graphemesOf(text.slice(i, end))) {
 			const w = graphemeWidth(segment);
 			if (width + w > maxWidth) {
 				return { text: result, width };
@@ -180,17 +177,95 @@ function finalizeTruncatedResult(
 }
 
 /**
+ * Whether a UTF-16 unit always forms a grapheme cluster on its own: printable ASCII, Latin, Greek,
+ * Cyrillic, punctuation, arrows, box drawing, symbols, kana, CJK ideographs and fullwidth forms. These ranges
+ * hold no combining marks, joiners, variation selectors, Hangul jamo or surrogates, so no Unicode
+ * grapheme rule can join two of them.
+ */
+function isStandaloneGraphemeUnit(code: number): boolean {
+	if (code >= 0x20 && code <= 0x7e) return true;
+	if (code >= 0xa0 && code <= 0x2ff) return code !== 0xad;
+	// Greek and Cyrillic, without the Cyrillic combining marks U+0483..U+0489.
+	if (code >= 0x370 && code <= 0x52f) return code < 0x483 || code > 0x489;
+	if (code >= 0x2010 && code <= 0x2bff) {
+		// Line and bidi controls, invisible operators and combining marks for symbols.
+		return (
+			!(code >= 0x2028 && code <= 0x202e) &&
+			!(code >= 0x2060 && code <= 0x206f) &&
+			!(code >= 0x20d0 && code <= 0x20ff)
+		);
+	}
+	return (
+		(code >= 0x3040 && code <= 0x3096) ||
+		(code >= 0x30a0 && code <= 0x30ff) ||
+		(code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0xff01 && code <= 0xff60)
+	);
+}
+
+function isStandaloneGraphemeRun(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		if (!isStandaloneGraphemeUnit(text.charCodeAt(i))) return false;
+	}
+	return true;
+}
+
+/**
+ * Segment a run that contains complex units. A standalone unit whose neighbours are standalone too
+ * is its own cluster, since no grapheme rule joins two standalone units. Only the stretches between
+ * such units go through Intl.Segmenter; cutting there is safe because both cut edges are boundaries.
+ */
+function* segmentGraphemes(text: string): Generator<string> {
+	const standalone = (index: number) =>
+		index < 0 || index >= text.length || isStandaloneGraphemeUnit(text.charCodeAt(index));
+	let complexStart = -1;
+	for (let i = 0; i < text.length; i++) {
+		if (standalone(i) && standalone(i - 1) && standalone(i + 1)) {
+			if (complexStart >= 0) {
+				for (const { segment } of graphemeSegmenter.segment(text.slice(complexStart, i))) yield segment;
+				complexStart = -1;
+			}
+			yield text[i]!;
+		} else if (complexStart < 0) {
+			complexStart = i;
+		}
+	}
+	if (complexStart >= 0) {
+		for (const { segment } of graphemeSegmenter.segment(text.slice(complexStart))) yield segment;
+	}
+}
+
+/**
+ * Grapheme clusters of a text run without ANSI codes. Standalone units are split per character:
+ * Intl.Segmenter costs about 15x more than the slicing it serves, which made one non-ASCII
+ * character slow down every row of a fullscreen frame.
+ */
+function graphemesOf(text: string): Iterable<string> {
+	return isStandaloneGraphemeRun(text) ? text : segmentGraphemes(text);
+}
+
+// Widths of single non-ASCII BMP characters; bounded by the 64K code units.
+const singleUnitWidths = new Map<number, number>();
+
+/**
  * Calculate the terminal width of a single grapheme cluster.
  * Based on code from the string-width library, but includes a possible-emoji
  * check to avoid running the RGI_Emoji regex unnecessarily.
  */
 function graphemeWidth(segment: string): number {
-	if (segment.length === 1) {
-		const code = segment.charCodeAt(0);
-		if (code >= 0x20 && code <= 0x7e) return 1;
-		if (code === 0x09) return 3;
+	if (segment.length !== 1) return clusterWidth(segment);
+	const code = segment.charCodeAt(0);
+	if (code >= 0x20 && code <= 0x7e) return 1;
+	if (code === 0x09) return 3;
+	let width = singleUnitWidths.get(code);
+	if (width === undefined) {
+		width = clusterWidth(segment);
+		singleUnitWidths.set(code, width);
 	}
+	return width;
+}
 
+function clusterWidth(segment: string): number {
 	// Some marks occupy cells even without a base character.
 	if (terminalSpacingMarkRegex.test(segment)) {
 		return [...segment].length;
@@ -257,11 +332,11 @@ export function visibleWidth(str: string): number {
 		return 0;
 	}
 
-	// Fast path: printable ASCII, tabs, and ANSI escape sequences. Styled lines take this path, so
-	// re-rendering after a theme change does not run grapheme segmentation on every line.
-	const asciiWidth = asciiVisibleWidth(str);
-	if (asciiWidth !== -1) {
-		return asciiWidth;
+	// Fast path: printable ASCII, box drawing, block elements, tabs, and ANSI escape sequences.
+	// Framed and styled lines avoid grapheme segmentation even when the whole-line cache misses.
+	const simpleWidth = simpleVisibleWidth(str);
+	if (simpleWidth !== -1) {
+		return simpleWidth;
 	}
 
 	// Check cache
@@ -296,9 +371,10 @@ export function visibleWidth(str: string): number {
 		clean = stripped + clean.slice(copyFrom);
 	}
 
-	// Calculate width
+	// Standalone units (Latin, arrows, box drawing, CJK, ...) skip Intl.Segmenter, so lines past the
+	// cache size stay cheap; only stretches around marks, joiners and emoji are segmented.
 	let width = 0;
-	for (const { segment } of graphemeSegmenter.segment(clean)) {
+	for (const segment of graphemesOf(clean)) {
 		width += graphemeWidth(segment);
 	}
 
@@ -398,7 +474,15 @@ export function getGraphemeCellRange(line: string, column: number): GraphemeCell
 		}
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		const text = line.slice(i, textEnd);
+		// Printable ASCII is one cell per character.
+		if (isPrintableAscii(text)) {
+			if (column >= currentCol && column < currentCol + text.length) return { start: column, end: column + 1 };
+			currentCol += text.length;
+			i = textEnd;
+			continue;
+		}
+		for (const segment of graphemesOf(text)) {
 			const width = graphemeWidth(segment);
 			if (width > 0 && column >= currentCol && column < currentCol + width) {
 				return { start: currentCol, end: currentCol + width };
@@ -425,7 +509,7 @@ export function getOsc8LinkAtColumn(line: string, column: number): string | unde
 		}
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		for (const segment of graphemesOf(line.slice(i, textEnd))) {
 			const width = segment === "\t" ? 3 : graphemeWidth(segment);
 			if (column >= currentCol && column < currentCol + width) return activeUrl;
 			currentCol += width;
@@ -433,34 +517,6 @@ export function getOsc8LinkAtColumn(line: string, column: number): string | unde
 		i = textEnd;
 	}
 	return undefined;
-}
-
-/**
- * Fast visible-width scan for lines whose printable content is plain ASCII,
- * skipping over ANSI escape sequences. Returns the visible width, or
- * `undefined` when the line contains control characters or non-ASCII
- * content (caller should fall back to visibleWidth()). Early-exits as soon
- * as the width exceeds `limit`, returning the partial count (> limit).
- * (dsh-pi-tui divergence X035; distinct from the upstream private
- * `asciiVisibleWidth` that backs {@link visibleWidth}'s fast path.)
- */
-export function asciiVisibleWidthEarlyExit(line: string, limit: number): number | undefined {
-	let width = 0;
-	let i = 0;
-	while (i < line.length) {
-		const code = line.charCodeAt(i);
-		if (code === 0x1b) {
-			const ansi = extractAnsiCode(line, i);
-			if (!ansi) return undefined;
-			i += ansi.length;
-			continue;
-		}
-		if (code < 0x20 || code > 0x7e) return undefined;
-		width++;
-		if (width > limit) return width;
-		i++;
-	}
-	return width;
 }
 
 /**
@@ -507,15 +563,15 @@ export function extractAnsiCode(str: string, pos: number): { code: string; lengt
 }
 
 /**
- * Width of a string made of printable ASCII, tabs, and ANSI escape sequences, or -1 if it contains
- * anything else. Matches `visibleWidth` for those strings without allocating.
+ * Width of printable ASCII, box drawing, block elements, tabs, and ANSI escape sequences, or -1
+ * for anything else. Combining marks and joiners fall back to whole-string grapheme segmentation.
  */
-function asciiVisibleWidth(str: string): number {
+function simpleVisibleWidth(str: string): number {
 	let width = 0;
 	let i = 0;
 	while (i < str.length) {
 		const code = str.charCodeAt(i);
-		if (code >= 0x20 && code <= 0x7e) {
+		if ((code >= 0x20 && code <= 0x7e) || (code >= 0x2500 && code <= 0x259f)) {
 			width++;
 			i++;
 		} else if (code === 0x09) {
@@ -897,10 +953,6 @@ export function getActiveBackgroundAnsi(text: string): string {
 	return tracker.getActiveBackgroundCode();
 }
 
-function* graphemeSegments(text: string): Generator<string> {
-	for (const { segment } of graphemeSegmenter.segment(text)) yield segment;
-}
-
 /**
  * Split text into words while keeping ANSI codes attached.
  */
@@ -937,9 +989,9 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 		if (end === -1) end = text.length;
 
 		const chunk = text.slice(i, end);
-		// Printable ASCII characters are single graphemes, so skip the segmenter for them.
+		// Printable ASCII holds no CJK, so skip the CJK test for it.
 		const ascii = isPrintableAscii(chunk);
-		for (const segment of ascii ? chunk : graphemeSegments(chunk)) {
+		for (const segment of graphemesOf(chunk)) {
 			const segmentIsSpace = segment === " ";
 			if (!ascii && !segmentIsSpace && cjkBreakRegex.test(segment)) {
 				flushCurrent();
@@ -1487,8 +1539,8 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 			}
 			// Segment this non-ANSI portion into graphemes
 			const textPortion = word.slice(i, end);
-			for (const seg of graphemeSegmenter.segment(textPortion)) {
-				segments.push({ type: "grapheme", value: seg.segment });
+			for (const segment of graphemesOf(textPortion)) {
+				segments.push({ type: "grapheme", value: segment });
 			}
 			i = end;
 		}
@@ -1609,7 +1661,7 @@ export function truncateToWidth(
 	const hasTabs = text.includes("\t");
 
 	if (!hasAnsi && !hasTabs) {
-		for (const { segment } of graphemeSegmenter.segment(text)) {
+		for (const segment of graphemesOf(text)) {
 			const width = graphemeWidth(segment);
 			if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
 				result += segment;
@@ -1664,7 +1716,7 @@ export function truncateToWidth(
 				end++;
 			}
 
-			for (const { segment } of graphemeSegmenter.segment(text.slice(i, end))) {
+			for (const segment of graphemesOf(text.slice(i, end))) {
 				const width = graphemeWidth(segment);
 				if (keepContiguousPrefix && keptWidth + width <= targetWidth) {
 					if (pendingAnsi) {
@@ -1725,11 +1777,13 @@ export function sliceWithWidth(
 	while (i < line.length) {
 		const ansi = extractAnsiCode(line, i);
 		if (ansi) {
+			// APC sequences (cursor markers) are positional one-shot commands, not persistent style
+			// state, so codes before the range carry over only when they are not APC.
 			if (currentCol >= startCol && currentCol < endCol) {
 				// Keep original order: codes from before the range must precede codes at the boundary
 				result += pendingAnsi + ansi.code;
 				pendingAnsi = "";
-			} else if (currentCol < startCol) pendingAnsi += ansi.code;
+			} else if (currentCol < startCol && !ansi.code.startsWith("\x1b_")) pendingAnsi += ansi.code;
 			i += ansi.length;
 			continue;
 		}
@@ -1737,7 +1791,23 @@ export function sliceWithWidth(
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
 
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		const text = line.slice(i, textEnd);
+		// Printable ASCII is one cell per character.
+		if (isPrintableAscii(text)) {
+			const from = Math.max(0, startCol - currentCol);
+			const to = Math.min(text.length, endCol - currentCol);
+			if (to > from) {
+				result += pendingAnsi + text.slice(from, to);
+				pendingAnsi = "";
+				resultWidth += to - from;
+			}
+			currentCol += text.length;
+			i = textEnd;
+			if (currentCol >= endCol) break;
+			continue;
+		}
+
+		for (const segment of graphemesOf(text)) {
 			const w = graphemeWidth(segment);
 			const inRange = currentCol >= startCol && currentCol < endCol;
 			const fits = !strict || currentCol + w <= endCol;
@@ -1810,7 +1880,7 @@ export function extractSegments(
 		let textEnd = i;
 		while (textEnd < line.length && !extractAnsiCode(line, textEnd)) textEnd++;
 
-		for (const { segment } of graphemeSegmenter.segment(line.slice(i, textEnd))) {
+		for (const segment of graphemesOf(line.slice(i, textEnd))) {
 			const w = graphemeWidth(segment);
 
 			if (currentCol < beforeEnd && currentCol + w <= beforeEnd) {

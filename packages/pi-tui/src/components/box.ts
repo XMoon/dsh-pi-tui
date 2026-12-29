@@ -1,10 +1,18 @@
-import { isFocusable, type Component, type Focusable, dispatchMouseEvent, type TuiMouseDispatchResult, type TuiMouseEvent } from "../tui.ts";
+import {
+	type ChildLines,
+	type Component,
+	dispatchMouseToChildLinesWithTarget,
+	type Focusable,
+	isFocusable,
+	renderChildLines,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+} from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
-	childLines: string[];
+	childLines: readonly string[];
 	width: number;
-	bgSample: string | undefined;
 	lines: string[];
 };
 
@@ -86,7 +94,7 @@ export class Box implements Component, Focusable {
 
 	// Cache for rendered output
 	private cache?: RenderCache;
-	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private childLines?: ChildLines;
 
 	constructor(paddingX = 1, paddingY = 1, bgFn?: (text: string) => string) {
 		this.paddingX = paddingX;
@@ -139,9 +147,13 @@ export class Box implements Component, Focusable {
 		this.clear();
 	}
 
+	/**
+	 * Set the background function and paint the lines again, like Text.setCustomBgFn(). A function whose output changes
+	 * without being set again, such as one reading the theme, needs invalidate().
+	 */
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
-		// Don't invalidate here - we'll detect bgFn changes by sampling output
+		this.cache = undefined;
 	}
 
 	setPaddingX(paddingX: number): void {
@@ -151,17 +163,7 @@ export class Box implements Component, Focusable {
 
 	private invalidateCache(): void {
 		this.cache = undefined;
-	}
-
-	private matchCache(width: number, childLines: string[], bgSample: string | undefined): boolean {
-		const cache = this.cache;
-		return (
-			!!cache &&
-			cache.width === width &&
-			cache.bgSample === bgSample &&
-			cache.childLines.length === childLines.length &&
-			cache.childLines.every((line, i) => line === childLines[i])
-		);
+		this.childLines = undefined;
 	}
 
 	invalidate(): void {
@@ -186,41 +188,34 @@ export class Box implements Component, Focusable {
 		// click to a component the user cannot see yet (a ghost click).
 		// The next real render refreshes the cache. (dsh-pi-tui divergence
 		// X018 hardening.)
-		const cached = this.mouseLayout;
+		const cached = this.childLines;
 		const cacheValid =
 			cached !== undefined &&
 			cached.width === contentWidth &&
 			cached.children.length === this.children.length &&
-			cached.children.every((entry, index) => entry.component === this.children[index]);
+			cached.children.every((child, index) => child === this.children[index]);
 		if (!cacheValid) return undefined;
-		const mouseChildren = cached!.children;
-		let childY = 0;
-		for (const { component: child, height: childHeight } of mouseChildren) {
-			if (contentY >= childY && contentY < childY + childHeight) {
-				const result = dispatchMouseEvent(child, {
-					...event,
-					x: contentX,
-					y: contentY - childY,
-					width: contentWidth,
-					height: childHeight,
-				});
-				// The press that requests focus names the child the
-				// overlay root must forward focus/input to (X051). Blur the
-				// previous child FIRST: TuiBase blurs the container root after
-				// this, and its focused setter now forwards to the NEW child —
-				// the old one would stay focused with a second cursor/marker.
-				if (result?.focus) {
-					if (this.focusedChild !== child) this.clearFocusedChild();
-					this.focusedChild = child;
-				}
-				return result;
-			}
-			childY += childHeight;
+		const dispatched = dispatchMouseToChildLinesWithTarget(cached!, {
+			...event,
+			x: contentX,
+			y: contentY,
+			width: contentWidth,
+		});
+		if (dispatched === undefined) return undefined;
+		const { result, child } = dispatched;
+		// The press that requests focus names the child the overlay root
+		// must forward focus/input to (X051). Blur the previous child FIRST:
+		// TuiBase blurs the container root after this, and its focused setter
+		// now forwards to the NEW child — the old one would stay focused
+		// with a second cursor/marker.
+		if (result.focus) {
+			if (this.focusedChild !== child) this.clearFocusedChild();
+			this.focusedChild = child;
 		}
-		return undefined;
+		return result;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
 		// A paint is a focus-liveness observation point: a child that was
 		// replaced via direct `children` mutation is invalidated HERE (not
 		// lazily on the next keyboard event), so re-mounting it later can
@@ -232,35 +227,25 @@ export class Box implements Component, Focusable {
 		}
 
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
-		const leftPad = " ".repeat(this.paddingX);
 
-		// Render all children. Keep the child lines unpadded: children usually return the same string
-		// objects every frame, so the cache check below is a cheap identity comparison per line.
-		// Padding here would create new strings that must be compared character by character.
-		const childLines: string[] = [];
-		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		for (const child of this.children) {
-			const lines = child.render(contentWidth);
-			mouseChildren.push({ component: child, height: lines.length });
-			for (const line of lines) {
-				childLines.push(line);
-			}
-		}
-		this.mouseLayout = { width: contentWidth, children: mouseChildren };
+		// Keep the child lines unpadded: unchanged children keep their line array, so the cache check
+		// below is one identity comparison. Padding here would create new strings every frame.
+		this.childLines = renderChildLines(this.children, contentWidth, this.childLines);
+		const childLines = this.childLines.joinLines();
 
 		if (childLines.length === 0) {
 			return [];
 		}
 
-		// Check if bgFn output changed by sampling
-		const bgSample = this.bgFn ? this.bgFn("test") : undefined;
-
-		// Check cache validity
-		if (this.matchCache(width, childLines, bgSample)) {
-			return this.cache!.lines;
+		// Calling bgFn here to detect a theme change cost a string per box per frame, which added up over the tool rows of
+		// a long transcript; theme changes invalidate() instead.
+		const cache = this.cache;
+		if (cache?.childLines === childLines && cache.width === width) {
+			return cache.lines;
 		}
 
 		// Apply background and padding
+		const leftPad = " ".repeat(this.paddingX);
 		const result: string[] = [];
 
 		// Top padding
@@ -280,7 +265,7 @@ export class Box implements Component, Focusable {
 
 		// Update cache
 		flattenLines(result);
-		this.cache = { childLines, width, bgSample, lines: result };
+		this.cache = { childLines, width, lines: result };
 
 		return result;
 	}

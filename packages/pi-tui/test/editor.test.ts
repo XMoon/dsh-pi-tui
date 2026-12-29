@@ -9,6 +9,7 @@ import { Editor, wordWrapLine } from "../src/components/editor.ts";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings.ts";
 import { FAKE_CURSOR_START, renderFakeCursor, type TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { UNDO_STACK_LIMIT } from "../src/undo-stack.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { defaultEditorTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -183,12 +184,12 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.getText(), "same");
 		});
 
-		it("allows non-consecutive duplicates in history", () => {
+		it("moves a non-consecutive duplicate to the most recent position", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
 			editor.addToHistory("first");
 			editor.addToHistory("second");
-			editor.addToHistory("first"); // Not consecutive, should be added
+			editor.addToHistory("first");
 
 			editor.handleInput("\x1b[A"); // "first"
 			assert.strictEqual(editor.getText(), "first");
@@ -196,8 +197,24 @@ describe("Editor component", () => {
 			editor.handleInput("\x1b[A"); // "second"
 			assert.strictEqual(editor.getText(), "second");
 
-			editor.handleInput("\x1b[A"); // "first" (older one)
-			assert.strictEqual(editor.getText(), "first");
+			editor.handleInput("\x1b[A"); // stays at "second" (no older entry)
+			assert.strictEqual(editor.getText(), "second");
+		});
+
+		// #12279: re-rendering a session branch re-adds its prompts on every tree navigation.
+		it("does not grow when the same prompts are re-added", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const browse = (count: number) =>
+				Array.from({ length: count }, () => {
+					editor.handleInput("\x1b[A");
+					return editor.getText();
+				});
+
+			for (const prompt of ["p1", "p2", "p3", "p4", "p5"]) editor.addToHistory(prompt);
+			// Navigating back to p4 re-renders the branch p1..p3.
+			for (const prompt of ["p1", "p2", "p3"]) editor.addToHistory(prompt);
+
+			assert.deepStrictEqual(browse(6), ["p3", "p2", "p1", "p5", "p4", "p4"]);
 		});
 
 		it("uses cursor movement instead of history when editor has content", () => {
@@ -1846,6 +1863,19 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.getText(), "");
 		});
 
+		it("deletes with Shift+Backspace and Shift+Delete", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("abcdef");
+
+			editor.handleInput("\x1b[27;2;127~"); // modifyOtherKeys Shift+Backspace
+			editor.handleInput("\x1b[127;2u"); // Kitty CSI-u Shift+Backspace
+			assert.strictEqual(editor.getText(), "abcd");
+
+			editor.handleInput("\x1b[H"); // Home
+			editor.handleInput("\x1b[3;2~"); // Shift+Delete
+			assert.strictEqual(editor.getText(), "bcd");
+		});
+
 		it("undoes backspace", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 
@@ -2841,6 +2871,75 @@ describe("Editor component", () => {
 			}
 		});
 
+		// Regression test for #12309: Enter on a Tab menu for an absolute path submitted the prompt.
+		it("Enter on a Tab path menu with a / prefix completes without submitting", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			editor.setAutocompleteProvider({
+				getSuggestions: async () => ({
+					items: [
+						{ value: "/tmp/x/file-one.md", label: "file-one.md" },
+						{ value: "/tmp/x/file-two.md", label: "file-two.md" },
+					],
+					prefix: "/tmp/x/fi",
+				}),
+				applyCompletion,
+			});
+			editor.setText("look at /tmp/x/fi");
+
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, []);
+			assert.strictEqual(editor.getText(), "look at /tmp/x/file-one.md");
+		});
+
+		it("Enter on an argument menu with a / prefix completes without submitting", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider(
+					[
+						{
+							name: "open",
+							getArgumentCompletions: (prefix) =>
+								prefix.startsWith("/") ? [{ value: "/tmp/alpha", label: "alpha" }] : null,
+						},
+					],
+					process.cwd(),
+				),
+			);
+
+			for (const char of "/open /tm") editor.handleInput(char);
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, []);
+			assert.strictEqual(editor.getText(), "/open /tmp/alpha");
+		});
+
+		it("Enter on a Tab slash command menu submits the command", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([{ name: "model" }, { name: "session" }], process.cwd()),
+			);
+			editor.setText("/mo");
+
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			editor.handleInput("\r");
+
+			assert.deepStrictEqual(submitted, ["/model"]);
+		});
+
 		it("ends unquoted trigger and debounce contexts at whitespace or CJK punctuation", async (t) => {
 			t.mock.timers.enable({ apis: ["setTimeout"] });
 			for (const separator of [" ", "\u3000", "，", "。"]) {
@@ -2922,6 +3021,265 @@ describe("Editor component", () => {
 				assert.strictEqual(editor.getText(), `查看：${fileValue} `);
 				assert.deepStrictEqual(editor.getCursor(), { line: 0, col: editor.getText().length });
 			}
+		});
+
+		// #12758: models copy a leading `@` into tool paths, so the editor keeps an item's trigger out of the text
+		it("removes an item's trigger and continues the completion inside an accepted directory", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			for (const [initial, directory, file] of [
+				["@sr", "src/", "main.ts"],
+				["@ty", "@types/", "global.d.ts"],
+			] as const) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const requests: string[] = [];
+				editor.setAutocompleteProvider({
+					getSuggestions: async (lines, cursorLine, cursorCol) => {
+						const before = lines[cursorLine]!.slice(0, cursorCol);
+						requests.push(before);
+						const prefix = before.slice(before.indexOf("@"));
+						if (prefix === initial) {
+							return { prefix, items: [{ value: `@${directory}`, label: directory, trigger: "@" }] };
+						}
+						if (prefix === `@${directory}${file[0]}`) {
+							return { prefix, items: [{ value: `@${directory}${file}`, label: file, trigger: "@" }] };
+						}
+						return null;
+					},
+					applyCompletion: (...args) => provider.applyCompletion(...args),
+				});
+				editor.setText(`see ${initial}`);
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				assert.strictEqual(editor.getText(), `see ${directory}`);
+
+				editor.handleInput(file[0]!);
+				t.mock.timers.tick(20);
+				await flushAutocomplete();
+				assert.strictEqual(requests.at(-1), `see @${directory}${file[0]}`, "the provider sees the trigger again");
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+				editor.handleInput("\r");
+				assert.strictEqual(editor.getText(), `see ${directory}${file} `);
+
+				// A backspace back into the accepted file continues the completion, as with the trigger in the text.
+				editor.handleInput("\x7f");
+				t.mock.timers.tick(20);
+				await flushAutocomplete();
+				assert.strictEqual(requests.at(-1), `see @${directory}${file}`);
+			}
+		});
+
+		// #12758: a provider replacing less than the whole token must not leave the editor's own `@` in the text
+		it("removes a trigger put back for the provider when the provider replaced only part of the token", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setAutocompleteProvider({
+				getSuggestions: async (lines, cursorLine, cursorCol) => {
+					const before = lines[cursorLine]!.slice(0, cursorCol);
+					if (before === "see @sr")
+						return { prefix: "@sr", items: [{ value: "@src/", label: "src/", trigger: "@" }] };
+					return before.endsWith("=ma") ? { prefix: "ma", items: [{ value: "main.ts", label: "main.ts" }] } : null;
+				},
+				applyCompletion: (...args) => provider.applyCompletion(...args),
+			});
+			editor.setText("see @sr");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "see src/");
+			for (const char of "=ma") editor.handleInput(char);
+			t.mock.timers.tick(20);
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			editor.handleInput("\r");
+			assert.strictEqual(editor.getText(), "see src/=main.ts");
+		});
+
+		// #12758: a key typed before the refreshed list arrives must not apply the item with the old prefix
+		it("applies an item of a stale list to the token as it is now, or not at all", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			const create = () => {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				editor.setAutocompleteProvider({
+					getSuggestions: async (lines, cursorLine, cursorCol) => {
+						const prefix = lines[cursorLine]!.slice(4, cursorCol);
+						if (prefix === "@sr") return { prefix, items: [{ value: "@src/", label: "src/", trigger: "@" }] };
+						return prefix.startsWith("@src/m")
+							? { prefix, items: [{ value: "@src/main.ts", label: "main.ts", trigger: "@" }] }
+							: null;
+					},
+					applyCompletion: (...args) => provider.applyCompletion(...args),
+				});
+				return editor;
+			};
+			const openList = async (editor: Editor) => {
+				editor.setText("see @sr");
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				editor.handleInput("m");
+				t.mock.timers.tick(20);
+				await flushAutocomplete();
+				assert.strictEqual(editor.isShowingAutocomplete(), true);
+			};
+
+			// A key typed, Enter before the refreshed list: the item replaces `@src/ma`, not `@src/m`.
+			let editor = create();
+			await openList(editor);
+			editor.handleInput("a");
+			editor.handleInput("\r");
+			assert.strictEqual(editor.getText(), "see src/main.ts ");
+
+			// The cursor left the token: the list closes without a change and Enter does not submit.
+			editor = create();
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			await openList(editor);
+			editor.handleInput("\x01");
+			editor.handleInput("\r");
+			assert.strictEqual(editor.getText(), "see src/m");
+			assert.deepStrictEqual(submitted, []);
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+		});
+
+		// #12758: every completion decision reads the text as the provider sees it
+		it("decides on triggers and Tab with a removed trigger back in place", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const requests: Array<{ text: string; force: boolean | undefined }> = [];
+			const checked: string[] = [];
+			editor.setAutocompleteProvider({
+				getSuggestions: async (lines, cursorLine, cursorCol, options) => {
+					const text = lines[cursorLine]!.slice(0, cursorCol);
+					requests.push({ text, force: options.force });
+					if (text === "@pack")
+						return { prefix: text, items: [{ value: "@packages/", label: "packages/", trigger: "@" }] };
+					if (text === "@/tm") return { prefix: text, items: [{ value: "@/tmp/", label: "tmp/", trigger: "@" }] };
+					return null;
+				},
+				applyCompletion: (...args) => provider.applyCompletion(...args),
+				shouldTriggerFileCompletion: (lines, cursorLine, cursorCol) => {
+					const text = lines[cursorLine]!.slice(0, cursorCol);
+					checked.push(text);
+					return text.startsWith("@");
+				},
+			});
+
+			// Typing a trigger character inside an accepted directory opens completion as before.
+			editor.setText("@pack");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "packages/");
+			editor.handleInput("@");
+			t.mock.timers.tick(20);
+			await flushAutocomplete();
+			assert.deepStrictEqual(requests.at(-1), { text: "@packages/@", force: false });
+
+			// An accepted absolute directory at the start of the prompt is a path for Tab, not a slash command name.
+			editor.setText("@/tm");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "/tmp/");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.deepStrictEqual(checked.at(-1), "@/tmp/");
+			assert.deepStrictEqual(requests.at(-1), { text: "@/tmp/", force: true });
+		});
+
+		// #12758: text that only matches an earlier completion must not revive its removed trigger
+		it("forgets a removed trigger on submit, replaced text, history and undo", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			const create = () => {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const requests: string[] = [];
+				editor.setAutocompleteProvider({
+					getSuggestions: async (lines, cursorLine, cursorCol) => {
+						const before = lines[cursorLine]!.slice(0, cursorCol);
+						requests.push(before);
+						return before === "@sr"
+							? { prefix: "@sr", items: [{ value: "@src/", label: "src/", trigger: "@" }] }
+							: null;
+					},
+					applyCompletion: (...args) => provider.applyCompletion(...args),
+				});
+				return { editor, requests };
+			};
+			const accept = async (editor: Editor) => {
+				editor.setText("@sr");
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				assert.strictEqual(editor.getText(), "src/");
+			};
+			const typeX = async (editor: Editor) => {
+				editor.handleInput("x");
+				t.mock.timers.tick(20);
+				await flushAutocomplete();
+			};
+
+			for (const leave of [
+				// Submit, then a new prompt starting with the same path.
+				(editor: Editor) => {
+					editor.handleInput("\r");
+					for (const char of "src/") editor.handleInput(char);
+				},
+				// Text replaced from outside (Ctrl+G, a dialog restoring the draft).
+				(editor: Editor) => editor.setText("src/"),
+				// History: the same prompt recalled.
+				(editor: Editor) => {
+					editor.addToHistory("src/");
+					editor.handleInput("\x1b[A");
+				},
+			]) {
+				const { editor, requests } = create();
+				await accept(editor);
+				leave(editor);
+				await typeX(editor);
+				assert.deepStrictEqual(requests, ["@sr"]);
+			}
+
+			// Undo back to the accepted directory: completion inside it stops, the text stays plain.
+			const { editor, requests } = create();
+			await accept(editor);
+			editor.handleInput("a");
+			t.mock.timers.tick(20);
+			await flushAutocomplete();
+			assert.deepStrictEqual(requests, ["@sr", "@src/a"]);
+			editor.handleInput("\x1f");
+			assert.strictEqual(editor.getText(), "src/");
+			await typeX(editor);
+			assert.deepStrictEqual(requests, ["@sr", "@src/a"]);
+		});
+
+		it("forgets a removed trigger once the text before its token changes", async (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const provider = new CombinedAutocompleteProvider([], process.cwd());
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const requests: string[] = [];
+			editor.setAutocompleteProvider({
+				getSuggestions: async (lines, cursorLine, cursorCol) => {
+					const before = lines[cursorLine]!.slice(0, cursorCol);
+					requests.push(before);
+					return before === "see @sr"
+						? { prefix: "@sr", items: [{ value: "@src/", label: "src/", trigger: "@" }] }
+						: null;
+				},
+				applyCompletion: (...args) => provider.applyCompletion(...args),
+			});
+			editor.setText("see @sr");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "see src/");
+
+			editor.handleInput("\x01");
+			editor.handleInput("I");
+			editor.handleInput("\x05");
+			editor.handleInput("m");
+			t.mock.timers.tick(20);
+			await flushAutocomplete();
+			assert.deepStrictEqual(requests, ["see @sr"]);
+			assert.strictEqual(editor.getText(), "Isee src/m");
 		});
 
 		it("auto-applies single force-file suggestion without showing menu", async () => {
@@ -4623,6 +4981,27 @@ describe("Editor component", () => {
 			assert.strictEqual(submitted, pasteC + pasteB);
 		});
 
+		// Regression test for #11923
+		it("renumbers short paste markers without a size suffix", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			let submitted = "";
+			editor.onSubmit = (t) => {
+				submitted = t;
+			};
+
+			const pasteA = bigPaste("alpha");
+			const pasteB = bigPaste("beta");
+			editor.handleInput(`\x1b[200~${pasteA}\x1b[201~`); // #1 = A
+			editor.handleInput(`\x1b[200~${pasteB}\x1b[201~`); // #2 = B
+			editor.handleInput("\x15"); // Ctrl+U clears the line, registry stays
+			for (const ch of "[paste #1][paste #2]") editor.handleInput(ch);
+			editor.handleInput("\x1b[D"); // left over marker #2
+			editor.handleInput("\x7f"); // delete marker #1, renumber #2 -> #1
+			assert.strictEqual(editor.getText(), "[paste #1]");
+			editor.handleInput("\r");
+			assert.strictEqual(submitted, pasteB);
+		});
+
 		it("undo after setText restores paste markers and registry", () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			let submitted = "";
@@ -4994,6 +5373,102 @@ describe("Editor component", () => {
 			editor.handleInput("\r");
 
 			assert.strictEqual(submitted, pastedText);
+		});
+	});
+
+	describe("Layout cache", () => {
+		// Regression test for https://github.com/earendil-works/pi/issues/8029: every key wrapped the whole text
+		// several times, so one Up press in a 7,000-line prompt took over two seconds.
+		it("moves the cursor through a large prompt without wrapping every line again", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const line = "The quick brown fox jumps over the lazy dog and keeps running across the field. ";
+			editor.setText(Array.from({ length: 5000 }, (_, i) => `${i} ${line}${line}`).join("\n"));
+			editor.render(80);
+
+			const start = performance.now();
+			for (let i = 0; i < 200; i++) {
+				editor.handleInput("\x1b[A");
+				editor.render(80);
+			}
+			const elapsed = performance.now() - start;
+
+			// Each line wraps to 3 rows at width 79, so 200 rows up from the end is line 4933.
+			assert.strictEqual(editor.getCursor().line, 4933);
+			assert.ok(elapsed < 1000, `200 Up presses took ${elapsed.toFixed(0)} ms`);
+		});
+
+		it("wraps an edited line again", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("short\nlast");
+			editor.render(20);
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\x05"); // Ctrl+E
+			editor.handleInput(" and now long enough to wrap");
+			editor.render(20);
+
+			// Line 0 now wraps; Down from its first row stays on line 0.
+			editor.handleInput("\x01"); // Ctrl+A
+			editor.handleInput("\x1b[B");
+			assert.strictEqual(editor.getCursor().line, 0);
+			editor.handleInput("\x1b[B");
+			editor.handleInput("\x1b[B");
+			assert.strictEqual(editor.getCursor().line, 1);
+		});
+
+		it("wraps again when paste ids change but the text does not", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.handleInput("A");
+			editor.handleInput(`\x1b[200~${"line\n".repeat(20).trimEnd()}\x1b[201~`);
+			const marker = editor.getText().slice(1);
+			assert.strictEqual(marker, "[paste #1 +20 lines]");
+
+			// Width 21 leaves 20 columns: a valid marker does not fit after "A" and wraps whole.
+			// Strip the fake cursor (an APC sequence) along with styles.
+			const rows = (lines: readonly string[]) =>
+				lines.slice(1, -1).map((line) => stripVTControlCharacters(line.replace(/\x1b_[^\x07]*\x07/g, "")).trim());
+			assert.deepStrictEqual(rows(editor.render(21)).slice(0, 2), ["A", marker]);
+
+			// setText clears the paste registry: the same text is now ordinary words and wraps at its spaces.
+			editor.setText(editor.getText());
+			assert.deepStrictEqual(rows(editor.render(21)).slice(0, 2), ["A[paste #1 +20", "lines]"]);
+		});
+
+		it("draws a cursor past the line end on that line", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("ab\nsecond\nthird");
+			editor.setAutocompleteProvider({
+				getSuggestions: async (lines, cursorLine, cursorCol) =>
+					lines[cursorLine]?.slice(0, cursorCol) === "ab"
+						? { items: [{ value: "abc", label: "abc" }], prefix: "ab" }
+						: null,
+				// A provider may return any column; this one points past the end of "abc".
+				applyCompletion: (lines, cursorLine) => ({ lines: ["abc", ...lines.slice(1)], cursorLine, cursorCol: 9 }),
+			});
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\x05"); // Ctrl+E
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 9 });
+
+			// The fake cursor is drawn at the end of "abc", not on the last line.
+			const lines = editor.render(40).slice(1, 4);
+			assert.ok(lines[0]!.includes(FAKE_CURSOR_START), `cursor not on line 0: ${JSON.stringify(lines)}`);
+			assert.ok(!lines[2]!.includes(FAKE_CURSOR_START), "cursor drawn on the last line");
+		});
+
+		it("wraps again when the width changes", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("aaaa bbbb cccc dddd eeee\nlast");
+			editor.render(40);
+			editor.handleInput("\x1b[A");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 4 });
+
+			editor.handleInput("\x1b[B");
+			editor.render(10);
+			editor.handleInput("\x1b[A");
+			// At width 9 line 0 wraps to four rows; Up from col 4 of line 1 lands on col 4 of the last one, "dddd eeee".
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 19 });
 		});
 	});
 });
@@ -5852,5 +6327,92 @@ describe("Editor autocomplete painted-list identity (mouse parity)", () => {
 		editor.handleMouse(mouse("click", row));
 		assert.strictEqual(submitted, "", "the stale autocomplete press must not submit");
 		assert.strictEqual(editor.getText(), "/hex", "the draft must stay /hex");
+	});
+});
+
+describe("Editor X064 undo eviction and X050 non-command slash click", () => {
+	it("releases draft-image placeholder refs when the oldest undo snapshot is evicted", () => {
+		const editor = new Editor(createTestTUI(), defaultEditorTheme);
+		const placeholder = "[image #1 (10×10)]";
+		editor.setText(placeholder);
+		editor.setText("safe");
+		assert.deepStrictEqual(editor.undoImagePlaceholders(), new Set([placeholder]));
+
+		let toggle = 0;
+		for (let step = 0; step < UNDO_STACK_LIMIT - 1; step++) {
+			editor.setText(toggle++ % 2 === 0 ? "other" : "safe");
+		}
+		assert.ok(
+			editor.undoImagePlaceholders().has(placeholder),
+			"the placeholder snapshot survives until the FIFO eviction reaches it",
+		);
+		editor.setText("final");
+		assert.deepStrictEqual(
+			editor.undoImagePlaceholders(),
+			new Set(),
+			"evicting the oldest snapshot releases its draft-image placeholder reference",
+		);
+	});
+
+	it("inserts a non-command-name /path completion on click without submitting", async () => {
+		const editor = new Editor(createTestTUI(), defaultEditorTheme);
+		let submitted = "";
+		editor.onSubmit = (text) => {
+			submitted = text;
+		};
+		const mockProvider: AutocompleteProvider = {
+			getSuggestions: async (lines, _cursorLine, cursorCol) => {
+				const text = (lines[0] || "").slice(0, cursorCol);
+				if (text === "/open /tm") {
+					return {
+						items: [
+							{ value: "/tmp/file.txt", label: "/tmp/file.txt" },
+							{ value: "/tmp/other.txt", label: "/tmp/other.txt" },
+						],
+						prefix: "/tm",
+					};
+				}
+				return null;
+			},
+			applyCompletion,
+		};
+		editor.setAutocompleteProvider(mockProvider);
+		editor.setText("/open /tm");
+		editor.handleInput("\t");
+		await flushAutocomplete();
+		assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+		const rendered = editor.render(80);
+		const suggestionRow = rendered.findIndex((line) => line.includes("file.txt"));
+		assert.ok(suggestionRow >= 0, `suggestion row missing:\n${rendered.join("\n")}`);
+		editor.handleMouse({
+			type: "press",
+			button: "left",
+			x: 2,
+			y: suggestionRow,
+			screenX: 2,
+			screenY: 2,
+			width: 80,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		const result = editor.handleMouse({
+			type: "click",
+			button: "left",
+			x: 2,
+			y: suggestionRow,
+			screenX: 2,
+			screenY: 2,
+			width: 80,
+			height: 24,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.ok(result?.handled, "clicking a path suggestion must be handled");
+		assert.strictEqual(submitted, "", "a non-command-name /path click must not submit");
+		assert.strictEqual(editor.getText(), "/open /tmp/file.txt");
 	});
 });

@@ -2,14 +2,28 @@ import assert from "node:assert";
 import { beforeEach, describe, it } from "node:test";
 import { HStack } from "../src/components/h-stack.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
+import { Spacer } from "../src/components/spacer.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { encodeKitty, registerKittyImageMetadata, type SixelScreenFootprint, type SixelScreenPort } from "../src/terminal-image.ts";
+import { type Component, Container } from "../src/tui.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 
 function visibleLines(lines: string[]): string[] {
 	return lines.map((line) => stripTerminalSequences(line).trimEnd());
+}
+
+const WORDS = "one two three four five six seven eight nine ten";
+
+/** First visible line of a 4-row frame of `scrollView` at `width`. */
+function topLine(scrollView: ScrollView, width: number): string | undefined {
+	return visibleLines(renderLayoutFrame(scrollView, width, 4, () => {}).lines)[0];
+}
+
+/** First row of `components[index]` when the components are stacked at `width`. */
+function rowOf(components: readonly Component[], width: number, index: number): number {
+	return components.slice(0, index).reduce((rows, component) => rows + component.render(width).length, 0);
 }
 
 describe("viewport layout", () => {
@@ -29,6 +43,28 @@ describe("viewport layout", () => {
 			[1, 3],
 		);
 		assert.deepStrictEqual(visibleLines(frame.lines), ["top", "body", "", ""]);
+	});
+
+	// #9549: scroll frames reuse earlier output, but only the widths the previous frame used.
+	it("reuses earlier frame output without accumulating widths", () => {
+		const widths: number[] = [];
+		const component = {
+			render: (width: number) => {
+				widths.push(width);
+				return ["line"];
+			},
+			invalidate: () => {},
+		};
+		const first = renderLayoutFrame(component, 10, 2, () => {});
+		const reused = renderLayoutFrame(component, 10, 2, () => {}, first.renderCache);
+		assert.deepStrictEqual(widths, [10]);
+
+		const narrower = renderLayoutFrame(component, 8, 2, () => {}, reused.renderCache);
+		assert.deepStrictEqual(widths, [10, 8]);
+		assert.deepStrictEqual([...narrower.renderCache.get(component)!.keys()], [8]);
+
+		renderLayoutFrame(component, 10, 2, () => {}, narrower.renderCache);
+		assert.deepStrictEqual(widths, [10, 8, 10]);
 	});
 
 	it("does not render fixed-basis scroll content during stack measurement", () => {
@@ -188,6 +224,182 @@ describe("viewport layout", () => {
 		assert.strictEqual(scrollView.scrollBy(10), 7);
 		assert.strictEqual(scrollView.scrollTop, 3);
 		assert.strictEqual(scrollView.isFollowingEnd, true);
+	});
+
+	// #13255: a width change rewraps the transcript; the text at the top stays at the top.
+	it("keeps the top message in view when the width changes", () => {
+		const messages = Array.from({ length: 10 }, (_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		const nested = new Container();
+		for (const message of messages.slice(2)) nested.addChild(message);
+		const document = new Container();
+		document.addChild(messages[0]!);
+		document.addChild(messages[1]!);
+		document.addChild(nested);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(rowOf(messages, 30, 3));
+		assert.strictEqual(topLine(scrollView, 30), "message 4 one two three four");
+		assert.strictEqual(topLine(scrollView, 15), "message 4 one");
+		assert.strictEqual(topLine(scrollView, 60), "message 4 one two three four five six seven eight nine ten");
+		assert.strictEqual(scrollView.isFollowingEnd, false);
+
+		topLine(scrollView, 15);
+		scrollView.scrollTo(rowOf(messages, 15, 2) + 2);
+		assert.strictEqual(topLine(scrollView, 15), "five six seven");
+		assert.strictEqual(topLine(scrollView, 30), "five six seven eight nine ten");
+		assert.strictEqual(topLine(scrollView, 15), "five six seven");
+	});
+
+	// #13255: rows of a message rewrap unevenly, so the row is found by the text above it, not by a fraction of rows.
+	it("finds the top row inside a message by the text above it", () => {
+		const long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike";
+		const messages = [
+			new Text(`a\nb\nc\n${long}`, 0, 0),
+			...Array.from({ length: 6 }, (_, index) => new Text(`message ${index + 2} ${WORDS}`, 0, 0)),
+		];
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(4);
+		assert.strictEqual(topLine(scrollView, 30), "foxtrot golf hotel india");
+		// A fraction of the message's rows (row 4 of 6 at width 30, of 9 at width 15) would show row 6: "golf hotel".
+		assert.strictEqual(topLine(scrollView, 15), "echo foxtrot");
+		// Resizing back returns to the same row, not to the row holding "echo".
+		assert.strictEqual(topLine(scrollView, 30), "foxtrot golf hotel india");
+
+		// Scrolling between resizes takes a new anchor, also when it comes back to the same row.
+		assert.strictEqual(topLine(scrollView, 15), "echo foxtrot");
+		scrollView.scrollBy(1);
+		scrollView.scrollBy(-1);
+		assert.strictEqual(topLine(scrollView, 30), "alpha bravo charlie delta echo");
+		assert.strictEqual(topLine(scrollView, 15), "echo foxtrot");
+		scrollView.scrollBy(3);
+		assert.strictEqual(topLine(scrollView, 15), "kilo lima mike");
+		assert.strictEqual(topLine(scrollView, 30), "juliet kilo lima mike");
+	});
+
+	// #13255: a rule's length follows the width, so its characters are not counted as text.
+	it("does not count box-drawing decorations as text", () => {
+		const body = new Text(WORDS, 0, 0);
+		const ruled: Component = { render: (width) => ["─".repeat(width), ...body.render(width)], invalidate: () => {} };
+		const document = new Container();
+		document.addChild(ruled);
+		for (let index = 0; index < 6; index++) document.addChild(new Text(`message ${index + 2} ${WORDS}`, 0, 0));
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 15);
+		scrollView.scrollTo(2);
+		assert.strictEqual(topLine(scrollView, 15), "four five six");
+		assert.strictEqual(topLine(scrollView, 30), "one two three four five six");
+	});
+
+	// #13255: each of several blank rows keeps its place.
+	it("keeps the place among blank rows", () => {
+		const messages: Component[] = Array.from(
+			{ length: 8 },
+			(_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0),
+		);
+		messages.splice(3, 0, new Spacer(3));
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(rowOf(messages, 30, 3) + 1);
+		topLine(scrollView, 30);
+		topLine(scrollView, 15);
+		assert.strictEqual(scrollView.scrollTop, rowOf(messages, 15, 3) + 1);
+	});
+
+	// #13255: a resize that reaches the end does not start following it, and resizing back returns to the anchor.
+	it("does not follow the end after a resize reaches it", () => {
+		const messages = Array.from({ length: 4 }, (_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 15);
+		scrollView.scrollTo(rowOf(messages, 15, 2));
+		assert.strictEqual(topLine(scrollView, 15), "message 3 one");
+		topLine(scrollView, 60);
+		assert.strictEqual(scrollView.isFollowingEnd, false);
+		assert.strictEqual(topLine(scrollView, 15), "message 3 one");
+
+		// New content at the end does not scroll a view that reached the end by resizing.
+		topLine(scrollView, 60);
+		document.addChild(new Text("message 5", 0, 0));
+		assert.strictEqual(topLine(scrollView, 60), "message 1 one two three four five six seven eight nine ten");
+		assert.strictEqual(scrollView.isFollowingEnd, false);
+	});
+
+	// #13255: the same component instance shown more than once is told apart by its place in the tree.
+	it("anchors a repeated component instance at its own place", () => {
+		const separator = new Text("---", 0, 0);
+		const document = new Container();
+		for (let index = 0; index < 8; index++) {
+			document.addChild(separator);
+			document.addChild(new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		}
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(rowOf(document.children, 30, 6));
+		const at = (width: number): string[] =>
+			visibleLines(renderLayoutFrame(scrollView, width, 4, () => {}).lines).slice(0, 2);
+		assert.deepStrictEqual(at(30), ["---", "message 4 one two three four"]);
+		assert.deepStrictEqual(at(15), ["---", "message 4 one"]);
+	});
+
+	// #13255: wrappers around the content's render() and the view's updateLayout() that keep the rows keep the anchoring.
+	it("anchors through wrappers of render() and updateLayout()", () => {
+		const messages = Array.from({ length: 10 }, (_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const render = document.render;
+		document.render = (width) => render.call(document, width).map((line) => `\x1b[1m${line}\x1b[22m`);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+		const updateLayout = scrollView.updateLayout;
+		scrollView.updateLayout = (contentHeight: number, viewportHeight: number, requestRender: () => void) =>
+			updateLayout.call(scrollView, contentHeight, viewportHeight, requestRender);
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(rowOf(messages, 30, 3));
+		assert.strictEqual(topLine(scrollView, 30), "message 4 one two three four");
+		assert.strictEqual(topLine(scrollView, 15), "message 4 one");
+	});
+
+	// #13255: a container whose render() adds or removes rows has no child lines matching them to anchor in.
+	it("keeps the row index when the content's rows differ from its child lines", () => {
+		const messages = Array.from({ length: 10 }, (_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const render = document.render;
+		document.render = (width) => ["header", ...render.call(document, width)];
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		scrollView.scrollTo(5);
+		topLine(scrollView, 30);
+		topLine(scrollView, 15);
+		assert.strictEqual(scrollView.scrollTop, 5);
+	});
+
+	// #13255: when the component at the top was replaced in the same frame, the row index is kept as before.
+	it("keeps the row index when the top component is gone", () => {
+		const messages = Array.from({ length: 8 }, (_, index) => new Text(`message ${index + 1} ${WORDS}`, 0, 0));
+		const document = new Container();
+		for (const message of messages) document.addChild(message);
+		const scrollView = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(scrollView, 30);
+		const row = rowOf(messages, 30, 3);
+		scrollView.scrollTo(row);
+		document.children[3] = new Text(`replaced ${WORDS}`, 0, 0);
+		topLine(scrollView, 15);
+		assert.strictEqual(scrollView.scrollTop, row);
 	});
 
 	it("(X055) a viewport growth does not re-arm follow-end after the user left the tail", () => {
@@ -651,7 +863,7 @@ describe("trusted SIXEL screen port (X074)", () => {
 		const scroll = new ScrollView({ render: () => lines, invalidate: () => {} }, { primary: true, follow: "none" });
 		scroll.updateLayout(lines.length, height, () => {});
 		scroll.scrollTo(scrollTop);
-		return renderLayoutFrame(scroll, width, height, () => {}, port);
+		return renderLayoutFrame(scroll, width, height, () => {}, undefined, port);
 	}
 
 	it("bottom-clips a visible anchor through the port instead of cutting the DCS", () => {
@@ -689,7 +901,7 @@ describe("trusted SIXEL screen port (X074)", () => {
 		const dcs = port.register(raster("D"), { columns: 4, rows: 3 });
 		const inner = { render: () => [dcs, "", ""], invalidate: () => {} };
 		const root = new HStack([{ component: new Text("left", 0, 0), basis: 3 }, { component: inner, basis: 0, grow: 1 }]);
-		const frame = renderLayoutFrame(root, 20, 4, () => {}, port);
+		const frame = renderLayoutFrame(root, 20, 4, () => {}, undefined, port);
 
 		assert.deepStrictEqual(port.requests, [], "no crop is scheduled for an unpaintable box");
 		assert.ok(!frame.lines.join("").includes(dcs), "the DCS is dropped, never sliced into a cell row");
@@ -707,7 +919,7 @@ describe("trusted SIXEL screen port (X074)", () => {
 		scroll.setScrollbarActive(true);
 		assert.strictEqual(scroll.isScrollbarVisible, true, "the auto scrollbar is really visible");
 
-		const frame = renderLayoutFrame(scroll, 20, 4, () => {}, port);
+		const frame = renderLayoutFrame(scroll, 20, 4, () => {}, undefined, port);
 		assert.strictEqual(frame.lines[1], dcs, "the trusted DCS remains intact on its anchor row");
 		assert.ok(frame.lines[1]!.startsWith("\x1bP") && frame.lines[1]!.endsWith("\x1b\\"), "the DCS is never sliced");
 		assert.ok(
@@ -727,7 +939,7 @@ describe("trusted SIXEL screen port (X074)", () => {
 		scroll.scrollTo(0);
 		scroll.setScrollbarActive(true);
 
-		const frame = renderLayoutFrame(scroll, 20, 4, () => {}, port);
+		const frame = renderLayoutFrame(scroll, 20, 4, () => {}, undefined, port);
 		assert.ok(!frame.lines.join("").includes(dcs), "the overlapping DCS is withheld");
 		assert.ok(!frame.lines.join("").includes("\x1bP"), "no truncated SIXEL fragment is emitted");
 		assert.ok(frame.lines.some((line) => stripTerminalSequences(line).trimEnd().endsWith("│")), "the scrollbar is still painted");
@@ -742,7 +954,7 @@ describe("trusted SIXEL screen port (X074)", () => {
 		narrow.updateLayout(4, 2, () => {});
 		narrow.scrollTo(0);
 		narrow.setScrollbarActive(true);
-		const narrowFrame = renderLayoutFrame(narrow, 2, 2, () => {}, narrowPort);
+		const narrowFrame = renderLayoutFrame(narrow, 2, 2, () => {}, undefined, narrowPort);
 		assert.ok(!narrowFrame.lines.join("").includes(narrowDcs), "a narrow raster reaching the track column is withheld");
 	});
 });

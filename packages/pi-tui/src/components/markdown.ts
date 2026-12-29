@@ -1,4 +1,4 @@
-import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
+import { Lexer, Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import type { AltScreenSearchSegment } from "../alt-screen-search.ts";
 import { renderLatex } from "../latex.ts";
@@ -112,7 +112,12 @@ function tokenizeInlineLatex(source: string): LatexToken | undefined {
 
 	if (closingIndex < 0) {
 		const pendingSource = source.slice(opening.length);
-		if (opening.startsWith("\\") || looksLikePendingDollarMath(pendingSource)) {
+		// A closed dollar formula cannot span lines, and "$" before a digit is usually currency: neither can
+		// be a formula still streaming, so leave the rest of the paragraph to Markdown.
+		if (
+			opening.startsWith("\\") ||
+			(!/^\d/.test(pendingSource) && !pendingSource.includes("\n") && looksLikePendingDollarMath(pendingSource))
+		) {
 			return { type: "latex", raw: source, text: pendingSource, pending: true };
 		}
 		return undefined;
@@ -172,7 +177,11 @@ const LATEX_MARKDOWN_EXTENSIONS: readonly TokenizerExtension[] = [
 		name: "latexBlock",
 		level: "block",
 		start(source) {
-			const match = /(?:^|\n) {0,3}(?:\$\$|\\\[)/.exec(source);
+			// marked asks before every paragraph, passing the rest of the text, and cuts the paragraph at the result. A
+			// paragraph ends at a blank line, so a start after it changes nothing; searching only up to it keeps a lex
+			// linear instead of rescanning the rest of the text per paragraph.
+			const blankLine = /\n[ \t]*\n/.exec(source);
+			const match = /(?:^|\n) {0,3}(?:\$\$|\\\[)/.exec(blankLine ? source.slice(0, blankLine.index) : source);
 			return match ? match.index + (match[0].startsWith("\n") ? 1 : 0) : undefined;
 		},
 		tokenizer: tokenizeBlockLatex,
@@ -213,6 +222,36 @@ function trimPartialClosingFences(tokens: readonly Token[]): void {
 	}
 
 	token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
+}
+
+// An unclosed comment runs to the end of an HTML block, as in CommonMark, so streamed comments stay hidden.
+const HTML_COMMENT_REGEX = /<!--[\s\S]*?(?:-->|$)/g;
+
+function stripHtmlComments(html: string): string {
+	return html.replace(HTML_COMMENT_REGEX, "");
+}
+
+/**
+ * Remove block HTML tokens that hold only comments, so they render no line. A removed comment between two blank
+ * lines, or at the start or end, also drops a blank line, so it leaves no extra gap.
+ * See https://github.com/earendil-works/pi/issues/11710.
+ */
+function removeHtmlCommentBlocks(tokens: Token[]): void {
+	for (let i = tokens.length - 1; i >= 0; i--) {
+		const token = tokens[i];
+		if (token.type === "list") {
+			for (const item of token.items) removeHtmlCommentBlocks(item.tokens);
+		} else if (token.type === "blockquote") {
+			removeHtmlCommentBlocks(token.tokens ?? []);
+		} else if (token.type === "html" && stripHtmlComments(token.raw).trim() === "") {
+			tokens.splice(i, 1);
+			if (tokens[i]?.type === "space" && (i === 0 || tokens[i - 1]?.type === "space")) {
+				tokens.splice(i, 1);
+			} else if (i === tokens.length && tokens[i - 1]?.type === "space") {
+				tokens.splice(--i, 1);
+			}
+		}
+	}
 }
 
 /** Proof-mode zero-width boundary sentinels. They exist only in the disposable
@@ -564,6 +603,80 @@ markdownParser.use({
 	extensions: [...LATEX_MARKDOWN_EXTENSIONS],
 });
 
+/** Tokens of a lexed source, and the top-level blocks a later lex may take their inline tokens from. */
+interface LexResult {
+	tokens: TokensList;
+	/** Top-level blocks by source; undefined when the source defines reference links. */
+	reusable: Map<string, Token> | undefined;
+}
+
+/**
+ * Lex `source` as `markdownParser.lexer` does, but take a top-level block from `previous` when its source is unchanged.
+ *
+ * marked lexes in two passes: a block pass over the whole source that finds the blocks and queues their inline text,
+ * then an inline pass over the queue, which takes most of the time. While a message streams, only its last block
+ * changes, so re-running the block pass keeps every boundary exact (a full lex decides each one) and only the inline
+ * pass is skipped for unchanged blocks. A block's inline tokens depend on its source, on reference link
+ * definitions anywhere in the text, and on the inline state an earlier block leaves open (an unclosed `<a>` or `<pre>`
+ * tag); blocks are reused and recorded only when there are no definitions and that state is clear before and after
+ * them. The last block is never reused or recorded: trimPartialClosingFences rewrites it in place. Reused blocks also
+ * pass through removeHtmlCommentBlocks again, which changes nothing in a block it already cleaned.
+ */
+function lexReusingInline(source: string, previous: ReadonlyMap<string, Token> | undefined): LexResult {
+	const lexer = new Lexer(markdownParser.defaults);
+	const tokens = lexer.tokens;
+	// lex() normalizes line endings before its block pass; blockTokens() does not.
+	lexer.blockTokens(source.replace(/\r\n?/g, "\n"), tokens);
+	const reusable = Object.keys(tokens.links).length === 0 ? new Map<string, Token>() : undefined;
+	const queue = lexer.inlineQueue;
+	const inlineStateClear = () => !lexer.state.inLink && !lexer.state.inRawBlock;
+	let next = 0;
+	for (let i = 0; i < tokens.length; i++) {
+		// A block's queue entries are contiguous and fill token arrays inside the block.
+		const arrays = new Set<Token[]>();
+		collectTokenArrays(tokens[i], arrays);
+		let end = next;
+		while (end < queue.length && arrays.has(queue[end].tokens)) end++;
+		const isLast = i === tokens.length - 1;
+		const clearBefore = inlineStateClear();
+		const cached = reusable && clearBefore && !isLast ? previous?.get(tokens[i].raw) : undefined;
+		if (cached) {
+			tokens[i] = cached;
+		} else {
+			for (let q = next; q < end; q++) lexer.inlineTokens(queue[q].src, queue[q].tokens);
+		}
+		next = end;
+		if (reusable && clearBefore && !isLast && inlineStateClear()) reusable.set(tokens[i].raw, tokens[i]);
+	}
+	// Entries in a token shape collectTokenArrays does not know: lex them as lex() would.
+	for (; next < queue.length; next++) lexer.inlineTokens(queue[next].src, queue[next].tokens);
+	return { tokens, reusable };
+}
+
+/** Add every token array inside block `token` (its children, list items', table cells') to `into`. */
+function collectTokenArrays(token: Token, into: Set<Token[]>): void {
+	const add = (tokens: Token[] | undefined) => {
+		if (!tokens) return;
+		into.add(tokens);
+		for (const child of tokens) collectTokenArrays(child, into);
+	};
+	switch (token.type) {
+		case "list":
+			for (const item of token.items) add(item.tokens);
+			break;
+		case "table":
+			for (const cell of token.header) add(cell.tokens);
+			for (const row of token.rows) for (const cell of row) add(cell.tokens);
+			break;
+		case "blockquote":
+		case "heading":
+		case "paragraph":
+		case "text":
+			add(token.tokens);
+			break;
+	}
+}
+
 /**
  * Default text styling for markdown content.
  * Applied to all text unless overridden by markdown formatting.
@@ -606,6 +719,13 @@ export interface MarkdownTheme {
 	highlightCode?: (code: string, lang?: string) => string[];
 	/** Prefix applied to each rendered code block line (default: "  ") */
 	codeBlockIndent?: string;
+	/**
+	 * URL a terminal can open for a link href, or undefined when the link points nowhere and renders as plain text
+	 * (default: keeps http, https, mailto and file URLs).
+	 */
+	resolveLink?: (href: string) => string | undefined;
+	/** Print link targets after the link text also when the terminal makes links clickable (default: false). */
+	showLinkUrls?: boolean;
 }
 
 export interface MarkdownOptions {
@@ -634,6 +754,11 @@ interface RenderedBlock {
 	highlightedCode: Map<string, string[]>;
 }
 
+/** Keeps hrefs a terminal can open; relative paths and placeholders need a resolver that knows the base. */
+function defaultLinkUrl(href: string): string | undefined {
+	return /^(https?|mailto|file):/i.test(href) ? href : undefined;
+}
+
 export class Markdown implements Component {
 	private text: string;
 	private paddingX: number; // Left/right padding
@@ -654,6 +779,9 @@ export class Markdown implements Component {
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
 	private cachedTokens?: WeakRef<{ source: string; tokens: TokensList }>;
+	// The last lex's top-level blocks by source, so the next lex runs the inline pass only for changed blocks (see
+	// lexReusingInline). Held weakly like the tokens, which hold the same blocks.
+	private lexedBlocks?: WeakRef<Map<string, Token>>;
 	// The last render's top-level blocks. While a message streams only its last block changes, so a render styles and
 	// wraps only that block. Each render keeps only the blocks it used, which drops a streamed block's earlier versions.
 	// Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
@@ -702,7 +830,7 @@ export class Markdown implements Component {
 		this.cachedCapabilities = undefined;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
 		// Check cache
 		if (this.cachedLines && this.cachedText === this.text && this.cachedWidth === width) {
 			return this.cachedLines;
@@ -755,7 +883,7 @@ export class Markdown implements Component {
 		const cacheWasWarm =
 			this.cachedLines !== undefined && this.cachedText === this.text && this.cachedWidth === width;
 		this.primingProofBlocks = true;
-		let normalRows: string[];
+		let normalRows: readonly string[];
 		try {
 			normalRows = this.render(width);
 		} finally {
@@ -867,8 +995,11 @@ export class Markdown implements Component {
 		const cached = this.cachedTokens?.deref();
 		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
 		if (!tokens) {
-			tokens = markdownParser.lexer(normalizedText);
+			const lexed = lexReusingInline(normalizedText, this.lexedBlocks?.deref());
+			tokens = lexed.tokens;
+			if (!proofMode) this.lexedBlocks = lexed.reusable && new WeakRef(lexed.reusable);
 			trimPartialClosingFences(tokens);
+			removeHtmlCommentBlocks(tokens);
 			if (!proofMode) this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
 		}
 		if (proofMode) this.prepareProof(normalizedText, tokens);
@@ -1429,12 +1560,27 @@ export class Markdown implements Component {
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const lines: string[] = [];
 		const metadata: RowSelectionMeta[] = [];
-		const tokenLines = this.renderToken(token, contentWidth, nextTokenType);
-		const tokenMetadata = getSelectionRowMetadata(tokenLines);
+		// Image lines skip wrapping, so split them here: hard breaks after an image must stay separate rows.
+		const rawTokenLines = this.renderToken(token, contentWidth, nextTokenType);
+		const rawTokenMetadata = getSelectionRowMetadata(rawTokenLines);
+		const tokenLines: string[] = [];
+		const tokenMetadata: Array<RowSelectionMeta | undefined> = [];
+		for (let index = 0; index < rawTokenLines.length; index++) {
+			const rawLine = rawTokenLines[index]!;
+			if (isImageLine(rawLine)) {
+				for (const part of rawLine.split("\n")) {
+					tokenLines.push(part);
+					tokenMetadata.push({ kind: "layout", spans: [], joinBefore: undefined, owner: this, row: 0 });
+				}
+			} else {
+				tokenLines.push(rawLine);
+				tokenMetadata.push(rawTokenMetadata?.[index]);
+			}
+		}
 		let carryJoin = "";
 		for (let index = 0; index < tokenLines.length; index++) {
 			const line = tokenLines[index]!;
-			const sourceRow = tokenMetadata?.[index];
+			const sourceRow = tokenMetadata[index];
 			if (isImageLine(line)) {
 				lines.push(line);
 				metadata.push({ kind: "layout", spans: [], joinBefore: undefined, owner: this, row: metadata.length });
@@ -1545,6 +1691,11 @@ export class Markdown implements Component {
 		const sentinelIndex = styled.indexOf(sentinel);
 		this.defaultStylePrefix = sentinelIndex >= 0 ? styled.slice(0, sentinelIndex) : "";
 		return this.defaultStylePrefix;
+	}
+
+	/** Style plain block text with the enclosing context (e.g. a blockquote's), else the default text style. */
+	private applyBlockTextStyle(text: string, styleContext?: InlineStyleContext): string {
+		return styleContext ? styleContext.applyText(text) : this.applyDefaultStyle(text);
 	}
 
 	private getStylePrefix(styleFn: (text: string) => string): string {
@@ -1663,7 +1814,7 @@ export class Markdown implements Component {
 				}
 				const tracedRendered = this.proofWrapRendered(token, rendered, latexToken.pending === true);
 				for (const line of tracedRendered.split("\n")) {
-					this.pushSelectionRow(lines, metadata, this.applyDefaultStyle(line));
+					this.pushSelectionRow(lines, metadata, this.applyBlockTextStyle(line, styleContext));
 				}
 				if (nextTokenType && nextTokenType !== "space") {
 					this.pushSelectionRow(lines, metadata, "", { kind: "blank" });
@@ -1840,10 +1991,14 @@ export class Markdown implements Component {
 				break;
 
 			case "html":
-				// Render HTML as plain text (escaped for terminal)
+				// Render HTML as plain text (escaped for terminal), without its comments
 				this.proofUnsupported(token);
 				if ("raw" in token && typeof token.raw === "string") {
-					this.pushSelectionRow(lines, metadata, this.applyDefaultStyle(token.raw.trim()));
+					this.pushSelectionRow(
+						lines,
+						metadata,
+						this.applyBlockTextStyle(stripHtmlComments(token.raw).trim(), styleContext),
+					);
 				}
 				break;
 
@@ -1873,7 +2028,15 @@ export class Markdown implements Component {
 			return segments.map((segment: string) => applyText(segment)).join("\n");
 		};
 
-		for (const token of tokens) {
+		// After a skipped HTML comment, drop the next text's leading space if the text before ended with one,
+		// so "a <!-- c --> b" renders as "a b".
+		let dropLeadingSpace = false;
+		for (let i = 0; i < tokens.length; i++) {
+			let token = tokens[i];
+			if (dropLeadingSpace && token.type === "text" && !token.tokens?.length && /^[ \t]/.test(token.text)) {
+				token = { ...token, text: token.text.replace(/^[ \t]+/, "") };
+			}
+			dropLeadingSpace = false;
 			switch (token.type) {
 				case "latex": {
 					const latexToken = token as LatexToken;
@@ -1927,23 +2090,22 @@ export class Markdown implements Component {
 
 				case "link": {
 					const linkText = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
-					const styledLink = this.theme.link(this.theme.underline(linkText));
-					if (getCapabilities().hyperlinks) {
-						// OSC 8: render as a clickable hyperlink. The URL is not printed inline,
-						// so we always show only the link text regardless of whether it matches href.
-						result += hyperlink(styledLink, token.href) + stylePrefix;
-					} else {
-						// Fallback: print URL in parentheses when text differs from href.
-						// Compare raw token.text (not styled) against href for the equality check.
-						// For mailto: links strip the prefix (autolinked emails use text="foo@bar.com"
-						// but href="mailto:foo@bar.com").
-						const hrefForComparison = token.href.startsWith("mailto:") ? token.href.slice(7) : token.href;
-						if (token.text === token.href || token.text === hrefForComparison) {
-							result += styledLink + stylePrefix;
-						} else {
-							result += styledLink + this.theme.linkUrl(` (${this.printedHref(token as Tokens.Link)})`) + stylePrefix;
-						}
+					const url = this.theme.resolveLink ? this.theme.resolveLink(token.href) : defaultLinkUrl(token.href);
+					const clickable = url !== undefined && getCapabilities().hyperlinks;
+					// Print the target unless the link is clickable or the text already shows it
+					// (autolinked emails use text "foo@bar.com" with href "mailto:foo@bar.com").
+					const showTarget =
+						(!clickable || this.theme.showLinkUrls) &&
+						token.text !== token.href &&
+						`mailto:${token.text}` !== token.href;
+					const target = showTarget ? this.theme.linkUrl(` (${this.printedHref(token as Tokens.Link)})`) : "";
+					if (url === undefined) {
+						// Link styling would promise a click that leads nowhere.
+						result += linkText + target + stylePrefix;
+						break;
 					}
+					const styledLink = this.theme.link(this.theme.underline(linkText));
+					result += (clickable ? hyperlink(styledLink, url) : styledLink) + target + stylePrefix;
 					break;
 				}
 
@@ -1958,8 +2120,10 @@ export class Markdown implements Component {
 				}
 
 				case "html":
-					// Render inline HTML as plain text
-					if ("raw" in token && typeof token.raw === "string") {
+					// Render inline HTML as plain text; comments are hidden
+					if (token.raw.startsWith("<!--")) {
+						dropLeadingSpace = i === 0 || /[ \t]$/.test(tokens[i - 1].raw);
+					} else if ("raw" in token && typeof token.raw === "string") {
 						result += applyTextWithNewlines(this.proofWrap(token, token.raw));
 					}
 					break;
@@ -2011,7 +2175,7 @@ export class Markdown implements Component {
 					: "- ";
 			const taskMarker = item.task ? `[${item.checked ? "x" : " "}] ` : "";
 			const marker = bullet + taskMarker;
-			const firstPrefix = indent + this.theme.listBullet(marker);
+			const firstPrefix = indent + this.theme.listBullet(marker) + (styleContext?.stylePrefix ?? "");
 			const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
 			const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
 			let renderedAnyLine = false;

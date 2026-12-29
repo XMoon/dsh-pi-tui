@@ -116,7 +116,7 @@ export class TranscriptGutterComponent implements Component {
     return this.child.wantsKeyRelease
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.child.render(transcriptContentWidth(width))
   }
 }
@@ -174,9 +174,9 @@ export class BulletedComponent implements Component {
   private readonly prefix: string
   private readonly prefixWidth: number
   private readonly indent: string
-  private lastChild: string[] | undefined
+  private lastChild: readonly string[] | undefined
   private lastWidth = -1
-  private cached: string[] | undefined
+  private cached: readonly string[] | undefined
 
   constructor(child: Component, prefix: string) {
     this.child = child
@@ -193,7 +193,7 @@ export class BulletedComponent implements Component {
     this.child.dispose?.()
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const inner = Math.max(1, width - this.prefixWidth)
     const child = this.child.render(inner)
     if (child === this.lastChild && width === this.lastWidth && this.cached !== undefined) {
@@ -362,9 +362,9 @@ export class UserBubbleComponent implements Component {
   private readonly markerWidth: number
   private readonly bg: (text: string) => string
   private readonly compactOptions: UserBubbleCompactOptions | undefined
-  private lastChild: string[] | undefined
+  private lastChild: readonly string[] | undefined
   private lastWidth = -1
-  private cached: string[] | undefined
+  private cached: readonly string[] | undefined
   private lastCompactMarkerRow: number | undefined
   private lastCollapseEligible = false
 
@@ -418,7 +418,7 @@ export class UserBubbleComponent implements Component {
    * tagged text is the sanitized source with a zero-width OSC 8 marker around
    * the current match. A fresh bubble reuses this instance's marker,
    * background and compact policy and never touches the live render cache. */
-  renderSourceProbe(taggedDisplayText: string, width: number): string[] {
+  renderSourceProbe(taggedDisplayText: string, width: number): readonly string[] {
     return new UserBubbleComponent(
       new Text(taggedDisplayText, 0, 0),
       this.marker,
@@ -427,7 +427,7 @@ export class UserBubbleComponent implements Component {
     ).render(width)
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const inner = Math.max(1, width - this.markerWidth)
     const child = this.child.render(inner)
     if (child === this.lastChild && width === this.lastWidth && this.cached !== undefined) {
@@ -493,12 +493,12 @@ export class UserBubbleComponent implements Component {
    * (no baked compact count/marker position). An EXPANDED bubble keeps the
    * full rows and only records that it is collapse-eligible. */
   private compactWindow(
-    child: string[],
+    child: readonly string[],
     inner: number,
-  ): { rows: string[]; source?: readonly number[] } {
+  ): { rows: readonly string[]; source?: readonly number[] } {
     this.lastCompactMarkerRow = undefined
     this.lastCollapseEligible = false
-    const identity = (): { rows: string[]; source?: readonly number[] } => ({ rows: child })
+    const identity = (): { rows: readonly string[]; source?: readonly number[] } => ({ rows: child })
     const options = this.compactOptions
     if (options === undefined) return identity()
     // The SAME shared window the relay Context row uses: decide and slice on

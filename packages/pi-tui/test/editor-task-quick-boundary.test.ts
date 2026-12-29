@@ -179,11 +179,11 @@ describe("canYieldDownAtLastVisualLine (X063)", () => {
 		const editor = new Editor(createTestTUI(), defaultEditorTheme);
 		paint(editor, 80);
 		const probe = editor as unknown as {
-			buildVisualLineMap(width: number): unknown[];
+			getVisualLayout(width: number): unknown;
 		};
-		const original = probe.buildVisualLineMap;
+		const original = probe.getVisualLayout;
 		let builds = 0;
-		probe.buildVisualLineMap = function (width: number): unknown[] {
+		probe.getVisualLayout = function (width: number): unknown {
 			builds += 1;
 			return original.call(editor, width);
 		};
@@ -194,7 +194,7 @@ describe("canYieldDownAtLastVisualLine (X063)", () => {
 			assert.strictEqual(canYield(editor, 80), true);
 			assert.strictEqual(builds, 1, "without a fact the editor classifies from one live map");
 		} finally {
-			probe.buildVisualLineMap = original;
+			probe.getVisualLayout = original;
 		}
 	});
 
@@ -203,12 +203,12 @@ describe("canYieldDownAtLastVisualLine (X063)", () => {
 		editor.setTextAndCursor("x".repeat(60), { line: 0, col: 10 });
 		paint(editor, 40);
 		const probe = editor as unknown as {
-			buildVisualLineMap(width: number): unknown[];
+			getVisualLayout(width: number): unknown;
 			isOnLastVisualLineRaw(expectedLayoutWidth: number): boolean;
 		};
-		const original = probe.buildVisualLineMap;
+		const original = probe.getVisualLayout;
 		let builds = 0;
-		probe.buildVisualLineMap = function (width: number): unknown[] {
+		probe.getVisualLayout = function (width: number): unknown {
 			builds += 1;
 			return original.call(editor, width);
 		};
@@ -217,10 +217,11 @@ describe("canYieldDownAtLastVisualLine (X063)", () => {
 			assert.strictEqual(builds, 0, "the rendered cursor-line fact is read directly");
 			assert.strictEqual(probe.isOnLastVisualLineRaw(layoutWidthFor(editor, 80)), false, "a stale width fails closed");
 			paint(editor, 80);
+			const buildsAfterPaint = builds;
 			assert.strictEqual(probe.isOnLastVisualLineRaw(layoutWidthFor(editor, 80)), true);
-			assert.strictEqual(builds, 0, "render supplied the fact without a second map build");
+			assert.strictEqual(builds, buildsAfterPaint, "render supplied the fact without a second map build");
 		} finally {
-			probe.buildVisualLineMap = original;
+			probe.getVisualLayout = original;
 		}
 	});
 

@@ -596,7 +596,7 @@ test('the viewer never hands an unsanitized attachment name to the fork fallback
   const hostile = 'evil\u001b]0;pwned\u0007photo.png'
   const seen: (string | undefined)[] = []
   const original = Image.prototype.render
-  Image.prototype.render = function patched(this: Image, width: number): string[] {
+  Image.prototype.render = function patched(this: Image, width: number): readonly string[] {
     const options = (this as unknown as { options?: { filename?: string } }).options
     if (options?.filename !== undefined) seen.push(options.filename)
     return original.call(this, width)

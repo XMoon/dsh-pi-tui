@@ -122,7 +122,7 @@ class CompiledMarkdown implements Component {
    * contribution compiles a new instance). */
   private readonly markdown: string
   private cachedWidth = -1
-  private cached: string[] | undefined
+  private cached: readonly string[] | undefined
 
   constructor(markdown: string) {
     this.markdown = sanitizeSpanText(markdown)
@@ -132,7 +132,7 @@ class CompiledMarkdown implements Component {
     this.cached = undefined
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     width = Math.max(1, width)
     if (this.cachedWidth === width && this.cached !== undefined) return this.cached
     this.cachedWidth = width

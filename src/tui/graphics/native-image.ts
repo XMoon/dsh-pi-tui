@@ -47,7 +47,7 @@ export interface NativeKittyImageOptions {
  * swap the renderer without knowing which protocol implementation it got.
  */
 export interface PixelBody {
-  render(width: number): string[]
+  render(width: number): readonly string[]
   invalidate(): void
   /**
    * The REAL footprint the last render at `width` painted, or `undefined` when

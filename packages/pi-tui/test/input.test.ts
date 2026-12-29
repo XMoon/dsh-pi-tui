@@ -35,6 +35,70 @@ describe("Input component", () => {
 		assert.strictEqual(input.getValue(), "\\x");
 	});
 
+	// #12676
+	describe("setValue", () => {
+		it("puts the cursor after the value, so typing and Backspace continue it", () => {
+			const input = new Input();
+			input.setValue("son");
+
+			input.handleInput("n");
+			input.handleInput("e");
+			input.handleInput("t");
+			assert.strictEqual(input.getValue(), "sonnet");
+
+			input.handleInput("\x7f"); // Backspace
+			assert.strictEqual(input.getValue(), "sonne");
+		});
+
+		it("is one undo step, and typing after it starts a new one", () => {
+			const input = new Input();
+			for (const char of "foo bar") input.handleInput(char);
+
+			input.setValue("");
+			input.handleInput("x");
+
+			input.handleInput("\x1b[45;5u"); // Ctrl+- (undo) removes "x"
+			assert.strictEqual(input.getValue(), "");
+			input.handleInput("\x1b[45;5u"); // Ctrl+- (undo) restores the value before setValue
+			assert.strictEqual(input.getValue(), "foo bar");
+		});
+
+		it("ends a kill, so the next kill is a new kill ring entry", () => {
+			const input = new Input();
+			input.setValue("one two");
+			input.handleInput("\x17"); // Ctrl+W kills "two"
+
+			input.setValue("first");
+			input.handleInput("\x17"); // Ctrl+W kills "first"
+			input.handleInput("\x19"); // Ctrl+Y
+			assert.strictEqual(input.getValue(), "first");
+		});
+
+		it("ends a yank, so yank-pop after it does nothing", () => {
+			const input = new Input();
+			input.setValue("one two");
+			input.handleInput("\x17"); // Ctrl+W kills "two"
+			input.handleInput("\x01"); // Ctrl+A
+			input.handleInput("\x0b"); // Ctrl+K kills "one " as a second entry
+			input.handleInput("\x19"); // Ctrl+Y yanks "one "
+
+			input.setValue("abcdef");
+			input.handleInput("\x1by"); // Alt+Y
+			assert.strictEqual(input.getValue(), "abcdef");
+		});
+
+		it("puts the cursor after a shorter value that replaces a longer one", () => {
+			const input = new Input();
+			input.setValue("hello world");
+			input.handleInput("\x01"); // Ctrl+A
+			input.handleInput("\x1b[C"); // Right arrow
+
+			input.setValue("abc");
+			input.handleInput("d");
+			assert.strictEqual(input.getValue(), "abcd");
+		});
+	});
+
 	describe("render", () => {
 		it("supports a custom prompt and styled placeholder", () => {
 			const input = new Input({
@@ -62,7 +126,7 @@ describe("Input component", () => {
 				"ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺ０１２３４５６７８９ａｂｃｄｅｆｇｈｉｊｋｌｍ",
 			];
 			const cursorPositions = [
-				{ label: "start", move: (_input: Input) => {} },
+				{ label: "start", move: (input: Input) => input.handleInput("\x01") },
 				{
 					label: "middle",
 					move: (input: Input) => {
@@ -662,32 +726,40 @@ describe("Input component", () => {
 			assert.strictEqual(input.getValue(), "");
 		});
 	});
-	describe("setValue cursor semantics (X040)", () => {
+
+	// #12727
+	it("accepts shifted xterm modifyOtherKeys and Kitty CSI-u printable input", () => {
+		const input = new Input();
+
+		input.handleInput("\x1b[27;2;69~"); // modifyOtherKeys Shift+E
+		input.handleInput("\x1b[27;2;34~"); // modifyOtherKeys "
+		input.handleInput("\x1b[27;2;58~"); // modifyOtherKeys :
+		input.handleInput("\x1b[97:65;2u"); // Kitty CSI-u Shift+A
+		input.handleInput("\x1b[98u"); // Kitty CSI-u b
+		input.handleInput("\x1b[27;5;69~"); // Ctrl+E (cursorLineEnd, must not insert)
+
+		assert.strictEqual(input.getValue(), 'E":Ab');
+	});
+
+	it("deletes with Shift+Backspace and Shift+Delete like the editor", () => {
+		const input = new Input();
+		input.setValue("abcdef");
+
+		input.handleInput("\x1b[27;2;127~"); // modifyOtherKeys Shift+Backspace
+		input.handleInput("\x1b[127;2u"); // Kitty CSI-u Shift+Backspace
+		assert.strictEqual(input.getValue(), "abcd");
+
+		input.handleInput("\x1b[H"); // Home
+		input.handleInput("\x1b[3;2~"); // Shift+Delete
+		assert.strictEqual(input.getValue(), "bcd");
+	});
+	describe("setValue cursor semantics", () => {
 		it("places the cursor at the END of the prefilled value by default", () => {
 			const input = new Input();
 			input.setValue("foo");
 			input.handleInput("x");
 
 			assert.strictEqual(input.getValue(), "foox", "typing after a prefill must append");
-		});
-
-		it("keeps the clamped-cursor behavior with cursor: 'preserve'", () => {
-			const input = new Input();
-			input.setValue("foo", { cursor: "preserve" });
-			input.handleInput("x");
-
-			assert.strictEqual(input.getValue(), "xfoo", "preserve keeps the historical cursor-0 semantics");
-		});
-
-		it("preserve clamps a mid-edit cursor to the new length", () => {
-			const input = new Input();
-			input.handleInput("a");
-			input.handleInput("b");
-			input.handleInput("c"); // cursor at 3
-			input.setValue("ab", { cursor: "preserve" });
-
-			input.handleInput("!");
-			assert.strictEqual(input.getValue(), "ab!", "cursor clamps to the shorter value's end");
 		});
 	});
 });

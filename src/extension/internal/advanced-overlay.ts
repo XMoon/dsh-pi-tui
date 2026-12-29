@@ -91,7 +91,7 @@ export class AdvancedOverlayComponent implements Component, Focusable {
     }
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.compiled.component.render(width)
   }
 

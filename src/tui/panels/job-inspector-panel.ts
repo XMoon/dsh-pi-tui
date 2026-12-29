@@ -829,7 +829,7 @@ class JobOutputBody implements Component {
     this.search = search
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.search.bodyLines(width)
   }
 
