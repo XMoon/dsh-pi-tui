@@ -94,6 +94,9 @@ import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
 import { QueuePanel, queueOverlayGeometry } from './tui/queue/queue-panel.ts'
 import type { QueueManagerController, QueueManagerPresentation } from './app/queue/manager.ts'
+import { DockWorktree, type DockWorktreeAction, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
+import { WorktreePanel, worktreeOverlayGeometry } from './tui/worktree/worktree-panel.ts'
+import type { WorktreeController, WorktreePresentation } from './app/worktree/controller.ts'
 // The generic overlay frame now lives in the TUI component layer; the stable
 // facade export stays here for existing consumers (TS4 plan §19).
 export { Frame } from './tui/components/frame.ts'
@@ -1569,6 +1572,8 @@ export interface TuiAppEventsBase {
    * it before any write. Optional.
    */
   onOpenQueue?: (initialItemId?: string) => void
+  /** Open (or toggle) the Main Session Worktree controls. Optional. */
+  onOpenWorktree?: () => void
   /**
    * M6: a plugin keybinding fired (the InputRouter mapped a normalized
    * key to a SEMANTIC action). The host executes the action through its
@@ -4324,6 +4329,8 @@ export class TuiApp {
     this.questionTranscriptGesture = undefined
     this.approvalPressGesture = undefined
     this.approvalTranscriptGesture = undefined
+    this.worktreeDockPress = undefined
+    this.worktreeDock?.clearPointerGesture()
   }
 
   /** Flows waiting behind the active one (FIFO; shown on settle). */
@@ -4412,6 +4419,8 @@ export class TuiApp {
    * the queue is empty.
    */
   private readonly queuePane: DockQueue
+  /** Main-only Worktree Dock directly above the extension/todo Dock. */
+  private readonly worktreeDock: DockWorktree
   /** The semantic queued pending-input occurrences for the active subject. */
   private queueItems: readonly QueueItem[] = []
   /** The ONE ordered ephemeral pending tail lane (authoritative steering +
@@ -4993,6 +5002,37 @@ export class TuiApp {
   private queuePanel: QueuePanel | undefined
   private queueScreen: TuiMainScreen | TuiAltScreen | undefined
   private queueGeometryKey: string | undefined
+  /** Worktree controller + its live overlay projection. */
+  private worktreeController: WorktreeController | undefined
+  private worktreePresentationObject: WorktreePresentation | undefined
+  private worktreeOverlay: OverlayHandle | undefined
+  private worktreeFrame: ResponsiveOverlayFrame | undefined
+  private worktreePanel: WorktreePanel | undefined
+  private worktreeScreen: TuiMainScreen | TuiAltScreen | undefined
+  private worktreeGeometryKey: string | undefined
+  private worktreePointerGeometryRevision = 0
+  private worktreeDockPaint:
+    | {
+        readonly version: number
+        readonly action: DockWorktreeAction
+        readonly box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+        readonly row: number
+        readonly startCol: number
+        readonly endCol: number
+        readonly columns: number
+        readonly termRows: number
+        readonly geometryRevision: number
+      }
+    | undefined
+  private worktreeDockPress:
+    | {
+        readonly version: number
+        readonly geometryRevision: number
+        readonly action: DockWorktreeAction
+        readonly columns: number
+        readonly termRows: number
+      }
+    | undefined
   private readonly openExternalUrl: ((url: string) => void) | undefined
   private readonly readClipboardText: (() => Promise<string | undefined>) | undefined
   /**
@@ -5326,6 +5366,8 @@ export class TuiApp {
    * regardless of rebuilds, which only SCHEDULE the paint. */
   private lastPaintColumns = 0
   private lastPaintRows = 0
+  /** Model version stamped by the fullscreen paint probe for the Worktree Dock. */
+  private lastPaintWorktreeVersion = -1
   /** The zero-row paint probe: mounted in the fullscreen layout root, so
    * every fork frame (all layout children render per frame) re-stamps
    * `lastPaintColumns`/`lastPaintRows` at the geometry the frame is
@@ -5334,6 +5376,7 @@ export class TuiApp {
     render: (width: number): string[] => {
       this.lastPaintColumns = width
       this.lastPaintRows = this.terminal.rows
+      this.lastPaintWorktreeVersion = this.worktreeDock.modelVersion()
       return []
     },
     invalidate: () => {},
@@ -5361,6 +5404,7 @@ export class TuiApp {
         editorHeight: number
         workingHeight: number
         queueHeight: number
+        worktreeDockHeight: number
         goalHeight: number
         todoHeight: number
         dockHeight: number
@@ -5769,6 +5813,9 @@ export class TuiApp {
         // geometry or status change. Guarded: the initial manager build runs
         // before the footer text exists.
         if (this.footer !== undefined) this.renderFooter()
+        if (this.worktreeDock !== undefined) this.renderWorktreePane()
+        this.worktreeDockPress = undefined
+        this.worktreeDock?.clearPointerGesture()
         this.requestRender()
       },
       onLeaderStateChange: () => this.renderFooter(),
@@ -6301,6 +6348,7 @@ export class TuiApp {
     this.todoPanel = new Text('', 0, 0)
     this.goalLine = new Text('', 0, 0)
     this.queuePane = new DockQueue({ open: itemId => { this.openQueueEntry(itemId) } })
+    this.worktreeDock = new DockWorktree({ requestRender: () => this.requestRender() })
     // The busy indicator repaints through a callback, not a captured screen:
     // the MAIN screen stops rendering while the alt screen (fullscreen) is
     // active, so a captured TuiMainScreen would freeze the animation at the
@@ -6401,6 +6449,7 @@ export class TuiApp {
     this.tui.addChild(this.header)
     this.tui.addChild(this.viewerSubjectBar)
     this.tui.addChild(this.messagesView)
+    this.tui.addChild(this.worktreeDock)
     this.tui.addChild(this.dock)
     this.tui.addChild(this.todoPanel)
     this.tui.addChild(this.goalLine)
@@ -7301,6 +7350,8 @@ export class TuiApp {
       // into a dying surface.
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
+      () => this.closeWorktreeOverlay(),
+      () => this.detachWorktreeController(),
       () => this.closeAutoResumeOverlay(),
       () => { this.quickProbeEpoch += 1; this.quickProbePending = false; this.quickTaskLeave?.() },
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
@@ -7633,6 +7684,8 @@ export class TuiApp {
     const mouseChunk = mouseChunkKind(data)
     if (mouseChunk === undefined || retiresPointerGesture(mouseChunk)) {
       this.footerPressGesture = undefined
+      this.worktreeDockPress = undefined
+      this.worktreeDock.clearPointerGesture()
     } else if (mouseChunk.release) {
       // A release at a DIFFERENT cell never synthesizes a click (the fork's
       // same-cell rule): the footer gesture is dead AND its press armed the
@@ -8978,6 +9031,10 @@ export class TuiApp {
         this.openQueueEntry()
         return true
       },
+      openWorktree: () => {
+        this.openWorktreeEntry()
+        return true
+      },
       openHistorySearch: () => {
         // Input-history search: unbound (no Host read and no local source) is a
         // HOST-GUARDED NO-OP — the host owns Ctrl+R and consumes it even
@@ -10024,6 +10081,7 @@ export class TuiApp {
         // intrinsic-height measurement pass (the ScrollView's content
         // height is irrelevant — grow fills whatever remains).
         { component: this.fullscreenScroll, basis: 0, grow: 1 },
+        { component: this.worktreeDock, shrink: 0 },
         { component: this.dock, shrink: 0 },
         { component: this.todoPanel, shrink: 0 },
         { component: this.goalLine, shrink: 0 },
@@ -10629,7 +10687,7 @@ export class TuiApp {
     const safeWidth = Math.max(1, Math.floor(width))
     let used = 0
     for (const chrome of [
-      this.header, this.viewerSubjectBar, this.dock, this.todoPanel,
+      this.header, this.viewerSubjectBar, this.worktreeDock, this.dock, this.todoPanel,
       this.goalLine, this.queuePane, this.working, this.widgetsAbove,
       this.draftImagePreview, this.widgetsBelow, this.footer,
     ]) {
@@ -10862,6 +10920,7 @@ export class TuiApp {
     // panel captured for a previous Session/owner must retire BEFORE the new
     // subject paints beside it.
     this.queueManager?.retireIfStale()
+    this.worktreeController?.retireIfStale()
     const profileStart = this.transcriptRenderProfiler.begin()
     const previousWindow = this.transcriptWindow
     const previousWindowHint = this.transcriptWindowHint
@@ -16776,6 +16835,7 @@ export class TuiApp {
       editorHeight: paintedHeight(this.editorSeat),
       workingHeight: paintedHeight(this.working),
       queueHeight: paintedHeight(this.queuePane),
+      worktreeDockHeight: paintedHeight(this.worktreeDock),
       goalHeight: paintedHeight(this.goalLine),
       todoHeight: paintedHeight(this.todoPanel),
       dockHeight: paintedHeight(this.dock),
@@ -16794,6 +16854,7 @@ export class TuiApp {
     // PR3: commit the footer's painted click geometry with the SAME frame
     // boundary as the transcript snapshot — never a re-measured estimate.
     this.commitFooterPaintProjection()
+    this.commitWorktreeDockPaintProjection()
     if (effectiveImageProtocol(this.graphics, this.imageProtocolPreference) === 'sixel') this.refreshCommittedPixelHitRows()
     // A resize re-wraps the transcript and may move the overlay: the current
     // target gets ONE re-solve against the new real boxes, and only while a
@@ -16884,6 +16945,43 @@ export class TuiApp {
       width: box.width,
       height: box.height,
       hits,
+    }
+  }
+
+  /** Commit the Worktree Dock's painted action hit at the SAME frame boundary
+   * as the transcript snapshot. Any mismatch fails closed (no hit). */
+  private commitWorktreeDockPaintProjection(): void {
+    const screen = this.fullscreen
+    if (screen === undefined) {
+      this.worktreeDockPaint = undefined
+      return
+    }
+    const box = screen.getPaintedBox(this.worktreeDock)
+    const columns = this.terminal.columns
+    if (box === undefined || box.width !== columns || box.width <= 0 || box.height <= 0) {
+      this.worktreeDockPaint = undefined
+      return
+    }
+    const layout = this.worktreeDock.layout(columns)
+    const version = this.worktreeDock.modelVersion()
+    const action = this.worktreeDock.actionKind()
+    if (box.height !== layout.lines.length
+      || this.lastPaintWorktreeVersion !== version
+      || layout.actionSpan === undefined
+      || action === undefined) {
+      this.worktreeDockPaint = undefined
+      return
+    }
+    this.worktreeDockPaint = {
+      version,
+      action,
+      box: { x: box.x, y: box.y, width: box.width, height: box.height },
+      row: box.y + layout.actionSpan.row,
+      startCol: box.x + layout.actionSpan.startCol,
+      endCol: box.x + layout.actionSpan.endCol,
+      columns,
+      termRows: this.terminal.rows,
+      geometryRevision: this.worktreePointerGeometryRevision,
     }
   }
 
@@ -17940,6 +18038,7 @@ export class TuiApp {
       editorHeight: number
       workingHeight: number
       queueHeight: number
+      worktreeDockHeight: number
       goalHeight: number
       todoHeight: number
       dockHeight: number
@@ -18202,6 +18301,7 @@ export class TuiApp {
       this.fullscreenCellGesture = undefined
       return
     }
+    if (this.handleWorktreeDockPress(x, y)) return
     // PR3: the root Footer's whole painted box is a first-party navigation
     // surface. A press inside it either starts the ONE footer gesture or is
     // inert — it never falls through to the transcript/todo ladder.
@@ -18509,6 +18609,7 @@ export class TuiApp {
       this.fullscreenCellGesture = undefined
       return
     }
+    if (this.completeWorktreeDockClick(x, y)) return
     // The `‹ back` release (viewer UX plan §6.2): the press-time owner must
     // still describe the CURRENT viewer — same painted subject, same viewer
     // generation, same committed display subject — and the cell must still be
@@ -19643,6 +19744,7 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
+    if (mode !== undefined) this.worktreeController?.closeOverlay()
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       if (this.viewerMode === undefined) return
@@ -19752,6 +19854,7 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
+    if (mode !== undefined) this.worktreeController?.closeOverlay()
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       const leaving = this.sideMode
@@ -21474,6 +21577,7 @@ export class TuiApp {
         + painted(this.widgetsAbove) + painted(this.draftImagePreview)
         + painted(this.working)
         + painted(this.queuePane) + painted(this.goalLine)
+        + painted(this.worktreeDock)
         + painted(this.todoPanel) + painted(this.dock)
     }
     const ceiling = rows - chrome - (rows >= 12 ? 1 : 0)
@@ -26604,6 +26708,11 @@ export class TuiApp {
         // readiness projection re-asks the active screen at the new geometry.
         this.syncSixelObservation()
       }
+      if (widthChanged || heightChanged) {
+        this.worktreePointerGeometryRevision += 1
+        this.worktreeDockPress = undefined
+        this.worktreeDock.clearPointerGesture()
+      }
       if (widthChanged) {
         this.lastTranscriptWidth = width
         if (this.messageRows.length > 0) this.rebuildMessages()
@@ -26625,6 +26734,12 @@ export class TuiApp {
         // re-project them at the new width on the same geometry pass.
         this.renderDock()
         this.renderGoalLine()
+      }
+      if (widthChanged || heightChanged) {
+        // The Worktree Dock's optional waiting subtitle is height-sensitive:
+        // rebuild its model on either axis so a height-only resize drops or
+        // restores row 2 before chrome measurement and hit commit.
+        this.renderWorktreePane()
       }
       if (widthChanged || heightChanged) {
         // The todo panel is width-baked AND height-sensitive: its compact cap
@@ -28198,7 +28313,7 @@ export class TuiApp {
    * drift. Cheap: every component renders from its own per-width cache. */
   private protectedChromeRows(width: number): number {
     let used = 0
-    for (const chrome of [this.header, this.viewerSubjectBar, this.dock, this.todoPanel, this.goalLine, this.queuePane, this.working, this.editorSeat]) {
+    for (const chrome of [this.header, this.viewerSubjectBar, this.worktreeDock, this.dock, this.todoPanel, this.goalLine, this.queuePane, this.working, this.editorSeat]) {
       used += chrome.render(width).length
     }
     return used
@@ -28811,7 +28926,7 @@ export class TuiApp {
       return { perRow: FOOTER_MAX_PHYSICAL_LINES_PER_ROW, total: FOOTER_MAX_PHYSICAL_LINES }
     }
     let used = 0
-    for (const chrome of [this.header, this.viewerSubjectBar, this.dock, this.todoPanel, this.goalLine, this.queuePane, this.working, this.widgetsAbove, this.draftImagePreview, this.editorSeat, this.widgetsBelow]) {
+    for (const chrome of [this.header, this.viewerSubjectBar, this.worktreeDock, this.dock, this.todoPanel, this.goalLine, this.queuePane, this.working, this.widgetsAbove, this.draftImagePreview, this.editorSeat, this.widgetsBelow]) {
       used += chrome.render(width).length
     }
     return {
@@ -30367,6 +30482,247 @@ export class TuiApp {
     panel?.dispose()
   }
 
+  /**
+   * Install the ONE application-level Worktree controller on this mounted
+   * PiTui surface. Exactly one surface is mounted per process; the controller
+   * attaches once here and its `present()` drives the Dock and overlay below.
+   */
+  attachWorktreeController(controller: WorktreeController): void {
+    const previous = this.worktreeController
+    const previousPresentation = this.worktreePresentationObject
+    if (previous !== undefined && previousPresentation !== undefined && previous !== controller) {
+      previous.detach(previousPresentation)
+    }
+    this.worktreeController = controller
+    const presentation: WorktreePresentation = {
+      present: () => this.presentWorktree(),
+      retire: () => {
+        this.closeWorktreeOverlay()
+        this.rebuildWorktreeDock()
+      },
+      entryAllowed: () => this.worktreeEntryAllowed(),
+    }
+    this.worktreePresentationObject = presentation
+    controller.attach(presentation)
+    this.rebuildWorktreeDock()
+    this.presentWorktreeOverlay()
+  }
+
+  private detachWorktreeController(): void {
+    const controller = this.worktreeController
+    const presentation = this.worktreePresentationObject
+    this.worktreeController = undefined
+    this.worktreePresentationObject = undefined
+    this.closeWorktreeOverlay()
+    if (controller !== undefined && presentation !== undefined) controller.detach(presentation)
+  }
+
+  /** The shared Worktree entry used by the Dock, `app.worktree.open` and `/worktree`. */
+  openWorktreeEntry(): void {
+    if (this.disposed) return
+    if (this.events.onOpenWorktree !== undefined) this.events.onOpenWorktree()
+    else this.worktreeController?.openEntry()
+  }
+
+  /** Whether the Worktree overlay may open over the current surface chrome. */
+  private worktreeEntryAllowed(): boolean {
+    if (this.disposed) return false
+    if (this.worktreeOverlay !== undefined || this.worktreePanel !== undefined) return false
+    if (this.overlayBroker.hasFocusedOverlay()) return false
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
+    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
+    return true
+  }
+
+  /** Rebuild the Worktree Dock model from the controller + live keymap hint. */
+  private rebuildWorktreeDock(): void {
+    const controller = this.worktreeController
+    const presentation = controller?.dockPresentation()
+    if (presentation === undefined || !presentation.visible) {
+      const hidden: DockWorktreeModel = { visible: false, title: '', action: 'none', hint: '' }
+      this.worktreeDock.setModel(hidden)
+      this.worktreeDockPress = undefined
+      return
+    }
+    const hint = this.keybindings.keyHint('app.worktree.open')
+    const subtitle = presentation.subtitle !== undefined && this.terminal.rows >= 12
+      ? presentation.subtitle
+      : undefined
+    const model: DockWorktreeModel = {
+      visible: true,
+      title: presentation.title,
+      ...(subtitle === undefined ? {} : { subtitle }),
+      action: presentation.action,
+      hint,
+      ...(presentation.tone === undefined ? {} : { tone: presentation.tone }),
+    }
+    this.worktreeDockPress = undefined
+    this.worktreeDock.setModel(model)
+  }
+
+  /** Rebuild the Worktree Dock at the current terminal width and repaint. */
+  private renderWorktreePane(): void {
+    this.rebuildWorktreeDock()
+  }
+
+  private presentWorktree(): void {
+    if (this.disposed) return
+    this.rebuildWorktreeDock()
+    this.presentWorktreeOverlay()
+  }
+
+  private presentWorktreeOverlay(): void {
+    if (this.disposed) return
+    const controller = this.worktreeController
+    if (controller === undefined || !controller.isOverlayOpen()) {
+      this.closeWorktreeOverlay()
+      return
+    }
+    if (this.worktreePanel === undefined) {
+      this.mountWorktreePanel(controller)
+      return
+    }
+    if (this.worktreeScreen !== this.activeScreen) return
+    this.requestRender()
+  }
+
+  private mountWorktreePanel(controller: WorktreeController): void {
+    const panel = new WorktreePanel({
+      controller,
+      requestRender: () => this.requestRender(),
+      screen: () => this.activeScreen,
+      close: () => { controller.closeOverlay() },
+    })
+    const frame = this.createWorktreeFrame(panel)
+    const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    this.worktreePanel = panel
+    this.worktreeFrame = frame
+    this.worktreeScreen = this.activeScreen
+    this.worktreeGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.worktreePanel !== panel) return
+            const next = this.createWorktreeFrame(panel)
+            this.worktreeFrame = next
+            this.worktreeScreen = this.activeScreen
+            const live = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
+            this.worktreeGeometryKey = live.key
+            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.worktreePanel === panel) {
+        this.worktreePanel = undefined
+        this.worktreeFrame = undefined
+        this.worktreeScreen = undefined
+        this.worktreeGeometryKey = undefined
+      }
+      panel.dispose()
+      throw error
+    }
+    if (this.worktreePanel !== panel) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
+    this.worktreeOverlay = handle
+  }
+
+  private createWorktreeFrame(panel: WorktreePanel): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      panel,
+      () => {
+        const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  /** Close the live Worktree overlay (idempotent). The lease identity is
+   * dropped BEFORE the broker close can run focus callbacks. */
+  closeWorktreeOverlay(): void {
+    const overlay = this.worktreeOverlay
+    const panel = this.worktreePanel
+    this.worktreeOverlay = undefined
+    this.worktreeFrame = undefined
+    this.worktreePanel = undefined
+    this.worktreeScreen = undefined
+    this.worktreeGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    panel?.dispose()
+  }
+
+  private worktreeDockPaintAllowsPress(x: number, y: number): boolean {
+    const paint = this.worktreeDockPaint
+    if (paint === undefined || this.fullscreen === undefined) return false
+    if (this.terminal.columns !== paint.columns || this.terminal.rows !== paint.termRows) return false
+    if (paint.geometryRevision !== this.worktreePointerGeometryRevision) return false
+    if (paint.version !== this.worktreeDock.modelVersion() || this.lastPaintWorktreeVersion !== paint.version) return false
+    if (y !== paint.row || x < paint.startCol || x >= paint.endCol) return false
+    if (this.worktreeController?.isAdvertisedAvailable() !== true) return false
+    return this.worktreeEntryAllowed()
+  }
+
+  /** Resolve a fullscreen press against the last-painted Worktree Dock box.
+   * Returns true for every cell inside the painted Dock box (action or
+   * inert), false outside it. */
+  private handleWorktreeDockPress(x: number, y: number): boolean {
+    const paint = this.worktreeDockPaint
+    if (paint === undefined) return false
+    const box = paint.box
+    if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
+    this.worktreeDockPress = undefined
+    this.worktreeDock.clearPointerGesture()
+    if (!this.worktreeDockPaintAllowsPress(x, y)) return true
+    this.worktreeDock.press(paint.action, paint.geometryRevision)
+    this.worktreeDockPress = {
+      version: paint.version,
+      geometryRevision: paint.geometryRevision,
+      action: paint.action,
+      columns: paint.columns,
+      termRows: paint.termRows,
+    }
+    return true
+  }
+
+  /** Complete or reject the Worktree Dock click inside its painted box.
+   * Every cell inside the box is consumed (inert when no valid action span). */
+  private completeWorktreeDockClick(x: number, y: number): boolean {
+    const paint = this.worktreeDockPaint
+    if (paint === undefined) return false
+    const box = paint.box
+    if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
+    const pressed = this.worktreeDockPress
+    this.worktreeDockPress = undefined
+    if (pressed === undefined) {
+      this.worktreeDock.clearPointerGesture()
+      return true
+    }
+    const valid = this.worktreeDockPaintAllowsPress(x, y)
+      && pressed.version === paint.version
+      && pressed.geometryRevision === paint.geometryRevision
+      && pressed.action === paint.action
+      && pressed.columns === this.terminal.columns
+      && pressed.termRows === this.terminal.rows
+    if (!valid) {
+      this.worktreeDock.clearPointerGesture()
+      return true
+    }
+    if (this.worktreeDock.consumeClick(pressed.action, pressed.geometryRevision)) {
+      this.openWorktreeEntry()
+    }
+    return true
+  }
+
   /** The live terminal key a delivered-files physical projection was mounted
    *  at. The formula is a pure function of columns/rows, so this is the same
    *  thing as the derived size key without recomputing the size twice. */
@@ -31031,6 +31387,8 @@ export class TuiApp {
         throw new Error('a blocking modal owns the surface')
       }
     }
+    this.worktreeController?.closeOverlay()
+    this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
     const token: object = {}
@@ -31772,6 +32130,8 @@ export class TuiApp {
     onClose?: () => void,
   ): WorkspaceLeaseRecord {
     this.assertWorkspaceLeaseAvailable(kind === 'settings' ? 'Settings' : kind === 'sessions' ? 'Sessions' : kind === 'image' ? 'Image' : 'Schedule')
+    this.worktreeController?.closeOverlay()
+    this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
     // A same-process temporary screen (the Session Workspace) never hands the
@@ -32867,6 +33227,7 @@ export class TuiApp {
     this.renderTodoPanel()
     this.renderGoalLine()
     this.renderQueuePane()
+    this.renderWorktreePane()
     // PR-D: the widget zones are budgeted against the chrome ABOVE them, and
     // the footer's fullscreen physical budget measures the granted widget
     // rows — recompute the zones after that chrome and compose the footer

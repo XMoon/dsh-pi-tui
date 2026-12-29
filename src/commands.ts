@@ -102,6 +102,7 @@ import { registerExitCommand, registerReloadClientCommand } from './tui/commands
 import { registerPluginsCommand, registerTasksCommand } from './tui/commands/tasks.ts'
 import { registerScheduleCommand } from './tui/commands/schedule.ts'
 import { registerQueueCommand } from './tui/commands/queue.ts'
+import { registerWorktreeCommand } from './tui/commands/worktree.ts'
 import { registerAutoResumeCommand } from './tui/commands/auto-resume.ts'
 import { registerTerminalsCommand } from './tui/commands/terminals.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
@@ -113,6 +114,7 @@ import type { WebAccessPresentation } from './app/command/web-access-presentatio
 import type { AcpAccessPresentation } from './app/command/acp-access-presentation.ts'
 import type { PresetPresentation } from './app/command/preset-presentation.ts'
 import type { SessionBrowserPresentation } from './app/command/session-browser-presentation.ts'
+import type { SessionBrowserWorktreeCleanupPort } from './app/command/session-browser-read.ts'
 import { registerReloadCommand, registerSkillCommand, type SkillsCommandDeps } from './tui/commands/skills.ts'
 import { createArtifactsCommands } from './tui/commands/artifacts.ts'
 import { registerActionCardsCommand } from './tui/commands/action-cards.ts'
@@ -317,6 +319,8 @@ export interface TuiCommandRunner {  ctx: Context
   /** The Client-root read-only Session Browser status view, when the composition
    *  installed one. Never a second Session owner or a Host fact store. */
   readonly sessionBrowserStatus?: import('./runtime/session-browser-status.ts').SessionBrowserStatusView
+  /** PiTUI only: archived worktree cleanup observation for the selected Session. */
+  readonly worktreeCleanup?: SessionBrowserWorktreeCleanupPort
   /** The Client-root archive/membership observation (SB-3). The Browser borrows
    *  its snapshot; the writer/answer admission reads it as the ONE local
    *  archive fact. Never a second registry or a Host write. */
@@ -860,6 +864,13 @@ export interface TuiCommandRunner {  ctx: Context
    * edit/remove. A renderer without the manager returns a real error.
    */
   openQueueManager?(): CommandResult
+  /**
+   * Open the Client-local Worktree controls for the current Main Session, or
+   * return the explicit unavailable error when the capability is not proven.
+   */
+  openWorktree?(): CommandResult
+  /** Whether the Worktree controls are currently advertised/available. */
+  worktreeAvailable?(): boolean
   /**
    * Delivered files (PR1 / M2): the on-demand catalog of the CURRENT display
    * subject's delivered Turns, derived from the selected Folder's full grouped
@@ -1645,6 +1656,7 @@ export function registerTuiCommands(
     if (app !== undefined) {
       const sidechatAvailable = runner.sidechatAvailable?.() !== false
       const autoResumeAvailable = runner.sessionAutoResume.getSnapshot().availability === 'available'
+      const worktreeAvailable = runner.worktreeAvailable?.() === true
       const pituiVisible = display.filter(command => {
         // Provenance screen (same precedence as the TSP screen below): never hide
         // a genuine Host command, live Skill wrapper or extension contribution.
@@ -1653,6 +1665,7 @@ export function registerTuiCommands(
         if (clientCommands.get(command.name) === undefined) return true
         if (command.name === 'side') return sidechatAvailable
         if (command.name === 'auto-resume') return autoResumeAvailable
+        if (command.name === 'worktree') return worktreeAvailable
         return true
       })
       app.setCommandCompletions(
@@ -2435,6 +2448,7 @@ export function registerTuiCommands(
   // surface: the panel reads the existing pending-input projection and writes
   // through the existing `SessionWriter.updateQueue` port.
   registerQueueCommand({ runner, registerTuiCommand })
+  registerWorktreeCommand({ runner, registerTuiCommand })
 
   // `/schedule` (S5-PR4): the ONE Host Schedule management entry. It sits
   // beside the other sessionless workspace entries and is NOT an alias of

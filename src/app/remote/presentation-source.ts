@@ -123,6 +123,16 @@ export interface RemoteSessionFacts {
    *  already-retained binding is held by the `tuiMainView` owner). A generic
    *  binding kept alive by another source is NOT a view. */
   mainViewRetained(sessionId: string): boolean
+  /** Whether the live Main binding is retained by `tuiMainView` and its
+   *  official history is open. */
+  isMainBindingOpen(sessionId: string): boolean
+  /**
+   * Observe the official Main binding lifecycle without retaining a Session:
+   * the retain counts, Connection generation and the current
+   * `binding.session` snapshot are tracked, and the listener runs on each
+   * change. Never calls `sessions.retain()`.
+   */
+  observeMainBinding(sessionId: string, listener: () => void): () => void
   /**
    * S3-R0 read→commit proof for one window re-fold. Returns the official
    * identity (Connection generation + exact retained binding) together with the
@@ -172,7 +182,8 @@ interface RemotePlanBindingSource {
           subscribe(listener: () => void): () => void
         }
       }
-      getSnapshot(): { readonly running: boolean }
+      getSnapshot(): { readonly running: boolean; readonly openState?: string }
+      subscribe(listener: () => void): () => void
     }
   } | undefined
 }
@@ -357,6 +368,40 @@ export function createRemotePresentationSource(
         // main-view reference is not a view either.
         if (sessions.binding(sessionId as never) === undefined) return false
         return (sessions.retainInfo(sessionId as never).getSnapshot().retainedBy.tuiMainView ?? 0) > 0
+      },
+      isMainBindingOpen(sessionId: string): boolean {
+        if (generation.getSnapshot() === undefined) return false
+        if ((sessions.retainInfo(sessionId as never).getSnapshot().retainedBy.tuiMainView ?? 0) <= 0) return false
+        return planSource.binding(sessionId)?.session.getSnapshot().openState === 'open'
+      },
+      observeMainBinding(sessionId: string, listener: () => void): () => void {
+        type Binding = NonNullable<ReturnType<RemotePlanBindingSource['binding']>>
+        let tracked: Binding | undefined
+        let offBinding: (() => void) | undefined
+        let disposed = false
+        const sync = (): void => {
+          if (disposed) return
+          const binding = planSource.binding(sessionId)
+          if (binding !== tracked) {
+            offBinding?.()
+            offBinding = undefined
+            tracked = binding
+            if (binding !== undefined) offBinding = binding.session.subscribe(listener)
+          }
+          listener()
+        }
+        const offRetain = sessions.retainInfo(sessionId as never).subscribe(sync)
+        const offGeneration = generation.subscribe(sync)
+        sync()
+        return () => {
+          if (disposed) return
+          disposed = true
+          offRetain()
+          offGeneration()
+          offBinding?.()
+          offBinding = undefined
+          tracked = undefined
+        }
       },
       subscribeWorkingDirectory(sessionId: string, listener: () => void): (() => void) | undefined {
         const binding = planSource.binding(sessionId)

@@ -37,7 +37,9 @@ import {
   type SessionBrowserWorkspaceSnapshot,
   type SessionInspectorSelection,
   type SessionInspectorSnapshot,
+  type SessionInspectorWorktreeCleanup,
 } from './session-browser-presentation.ts'
+import type { WorktreeCleanup, WorktreeReadOutcome } from '../../runtime/worktree-port.ts'
 import type {
   ActivityObservation,
   ActivityObservationSnapshot,
@@ -236,6 +238,12 @@ interface ActiveRead {
   inspectorDue: boolean
   /** At most ONE coalesced deferred publication is queued. */
   inspectorPublishScheduled: boolean
+  /** PiTUI-only archived worktree cleanup observation. */
+  worktreeCleanupToken: number
+  worktreeCleanupKey: string | undefined
+  worktreeCleanupSnapshot: SessionInspectorWorktreeCleanup | undefined
+  worktreeCleanupUnsubscribe: (() => void) | undefined
+  worktreeCleanupCapabilityIncarnation: number
 }
 
 export interface SessionBrowserReadHandle {
@@ -275,6 +283,8 @@ export interface SessionBrowserReadOwnerOptions {
   /** The ONE Client-root status view, borrowed for this open. It outlives the
    *  Browser and is never written or disposed by the read owner. */
   readonly sessionBrowserStatus?: SessionBrowserStatusView
+  /** PiTUI only: the optional archived-worktree cleanup observation port. */
+  readonly worktreeCleanup?: SessionBrowserWorktreeCleanupPort
   readonly forwardedAnswerEligibility?: () => readonly SessionBrowserAnswerEligibility[]
   readonly subscribeForwardedAnswerEligibility?: (listener: () => void) => () => void
   readonly onUseDirectory?: (workspaceId: string, canonicalPath: string) => void
@@ -368,6 +378,13 @@ export interface SessionBrowserReadOwnerOptions {
     settle: (outcome: SessionBrowserResumeSettlement) => void,
     isCurrent: () => boolean,
   ) => void
+}
+
+/** PiTUI-only narrow port for observing an archived Session's worktree cleanup. */
+export interface SessionBrowserWorktreeCleanupPort {
+  readonly available: () => boolean
+  readonly read: (sessionId: string, revision: number | null) => Promise<WorktreeReadOutcome<WorktreeCleanup | null>>
+  readonly subscribeInvalidation?: (listener: () => void) => () => void
 }
 
 interface RenameReadWitness {
@@ -502,6 +519,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     listRevision: panel.listRevision,
     ...(panel.statusSnapshot === undefined ? {} : { status: panel.statusSnapshot }),
     ...(panel.inspectorSnapshot === undefined ? {} : { inspector: panel.inspectorSnapshot }),
+    ...(panel.worktreeCleanupSnapshot === undefined ? {} : { worktreeCleanup: panel.worktreeCleanupSnapshot }),
     ...(workspaceSnapshotOf(panel) === undefined ? {} : { workspace: workspaceSnapshotOf(panel)! }),
     scheduledSessionIds: panel.scheduleSettled
       ? panel.lastScheduledSessionIds
@@ -555,6 +573,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       // carry an Inspector cut for a target it no longer admits. Reconcile BEFORE
       // snapshot construction so the first publication of the new state is clean.
       reconcileInspectorSelection(panel)
+      reconcileWorktreeCleanup(panel)
       const effectiveInspectorOnly = inspectorOnly && !activityChanged && !eligibilityChanged && !statusChanged
       const snapshotOptions = initialQuery === undefined && !effectiveInspectorOnly ? undefined : {
         ...(initialQuery === undefined ? {} : { initialQuery }),
@@ -658,7 +677,170 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       panel.inspectorTimer = undefined
     }
     stopInspectorSource(panel)
+    stopWorktreeCleanup(panel, true)
     if (publishAfter) scheduleInspectorPublish(panel)
+  }
+
+  // ── Archived worktree cleanup observation (PiTUI only) ────────────────────
+  // An independent, on-demand read of the selected archived Session's official
+  // cleanup state. It never loads/resumes the Session and never blocks the
+  // exact RemoteInspectorSource.read; only the selection/source/archive/capability
+  // identity retires a wait.
+
+  const ensureCleanupCapabilitySubscription = (panel: ActiveRead): void => {
+    if (panel.worktreeCleanupUnsubscribe !== undefined) return
+    const port = options.worktreeCleanup
+    if (port?.subscribeInvalidation === undefined) return
+    panel.worktreeCleanupUnsubscribe = port.subscribeInvalidation(() => {
+      panel.worktreeCleanupCapabilityIncarnation += 1
+      if (!isActive(panel)) return
+      reconcileWorktreeCleanup(panel)
+      scheduleInspectorPublish(panel)
+    })
+  }
+
+  const stopWorktreeCleanup = (panel: ActiveRead, dropCapability: boolean): void => {
+    panel.worktreeCleanupToken += 1
+    panel.worktreeCleanupKey = undefined
+    panel.worktreeCleanupSnapshot = undefined
+    if (dropCapability) {
+      const unsubscribe = panel.worktreeCleanupUnsubscribe
+      panel.worktreeCleanupUnsubscribe = undefined
+      unsubscribe?.()
+    }
+  }
+
+  const isCleanupCurrent = (panel: ActiveRead, sessionId: string, token: number, key: string): boolean => {
+    if (panel.disposed || !isActive(panel)) return false
+    if (panel.inspectorId !== sessionId) return false
+    if (panel.worktreeCleanupToken !== token || panel.worktreeCleanupKey !== key) return false
+    if (options.worktreeCleanup?.available() !== true) return false
+    return archiveFactOf(panel, sessionId) === 'archived'
+  }
+
+  const commitCleanupOutcome = (
+    panel: ActiveRead,
+    sessionId: string,
+    token: number,
+    key: string,
+    outcome: WorktreeReadOutcome<WorktreeCleanup | null>,
+  ): void => {
+    if (!isCleanupCurrent(panel, sessionId, token, key)) return
+    let snapshot: SessionInspectorWorktreeCleanup
+    if (outcome.kind === 'ok') {
+      snapshot = outcome.value === null
+        ? { sessionId, state: 'unavailable' }
+        : { sessionId, state: 'ready', status: outcome.value.status }
+    } else if (outcome.kind === 'unavailable') {
+      snapshot = { sessionId, state: 'unavailable', ...(outcome.message === '' ? {} : { message: outcome.message }) }
+    } else if (outcome.kind === 'denied' || outcome.kind === 'failed') {
+      snapshot = { sessionId, state: 'error', message: outcome.message }
+    } else {
+      snapshot = { sessionId, state: 'unavailable' }
+    }
+    panel.worktreeCleanupSnapshot = snapshot
+    scheduleInspectorPublish(panel)
+  }
+
+  const startCleanupWait = (
+    panel: ActiveRead,
+    sessionId: string,
+    token: number,
+    key: string,
+    revision: number,
+  ): void => {
+    queueMicrotask(() => {
+      if (!isCleanupCurrent(panel, sessionId, token, key)) return
+      const port = options.worktreeCleanup
+      if (port === undefined) return
+      runOwned('session worktree cleanup wait', () => port.read(sessionId, revision), {
+        diag: options.diag,
+        sessionId: options.sessionId,
+        isCancellation: () => !isCleanupCurrent(panel, sessionId, token, key),
+        onResult: (outcome) => {
+          commitCleanupOutcome(panel, sessionId, token, key, outcome)
+        },
+        onError: (error) => {
+          if (!isCleanupCurrent(panel, sessionId, token, key)) return
+          panel.worktreeCleanupSnapshot = { sessionId, state: 'error', message: safeErrorMessage(error) }
+          scheduleInspectorPublish(panel)
+        },
+        onCancel: () => {
+          if (!isCleanupCurrent(panel, sessionId, token, key)) return
+          panel.worktreeCleanupSnapshot = { sessionId, state: 'unavailable' }
+          scheduleInspectorPublish(panel)
+        },
+      })
+    })
+  }
+
+  const startCleanupRead = (panel: ActiveRead, sessionId: string, token: number, key: string): void => {
+    const port = options.worktreeCleanup
+    if (port === undefined) return
+    runOwned('session worktree cleanup', () => port.read(sessionId, null), {
+      diag: options.diag,
+      sessionId: options.sessionId,
+      isCancellation: () => !isCleanupCurrent(panel, sessionId, token, key),
+      onResult: (outcome) => {
+        if (!isCleanupCurrent(panel, sessionId, token, key)) return
+        if (outcome.kind === 'ok' && outcome.value !== null && outcome.value.status === 'scheduled') {
+          panel.worktreeCleanupSnapshot = { sessionId, state: 'ready', status: 'scheduled' }
+          scheduleInspectorPublish(panel)
+          startCleanupWait(panel, sessionId, token, key, outcome.value.revision)
+          return
+        }
+        commitCleanupOutcome(panel, sessionId, token, key, outcome)
+      },
+      onError: (error) => {
+        if (!isCleanupCurrent(panel, sessionId, token, key)) return
+        panel.worktreeCleanupSnapshot = { sessionId, state: 'error', message: safeErrorMessage(error) }
+        scheduleInspectorPublish(panel)
+      },
+      onCancel: () => {
+        if (!isCleanupCurrent(panel, sessionId, token, key)) return
+        panel.worktreeCleanupSnapshot = { sessionId, state: 'unavailable' }
+        scheduleInspectorPublish(panel)
+      },
+    })
+  }
+
+  /** Reconcile the selected archived Session's cleanup observation with the
+   *  current selection/source/workspace/capability identity. Returns whether
+   *  the published cleanup state changed. */
+  const reconcileWorktreeCleanup = (panel: ActiveRead): boolean => {
+    const beforeKey = panel.worktreeCleanupKey
+    const beforeSnapshot = panel.worktreeCleanupSnapshot
+    const port = options.worktreeCleanup
+    if (port === undefined) {
+      if (beforeKey !== undefined || beforeSnapshot !== undefined) stopWorktreeCleanup(panel, true)
+      return beforeKey !== undefined || beforeSnapshot !== undefined
+    }
+    ensureCleanupCapabilitySubscription(panel)
+    const sessionId = panel.inspectorId
+    const desired = sessionId !== undefined
+      && panel.inspectorOrigin !== undefined
+      && isActive(panel)
+      && port.available()
+      && archiveFactOf(panel, sessionId) === 'archived'
+    if (!desired || sessionId === undefined) {
+      if (beforeKey !== undefined || beforeSnapshot !== undefined) stopWorktreeCleanup(panel, false)
+      return beforeKey !== undefined || beforeSnapshot !== undefined
+    }
+    const key = JSON.stringify([
+      sessionId,
+      panel.inspectorSourceEpoch,
+      panel.workspaceRevision,
+      panel.workspaceBaselineProven,
+      archiveFactOf(panel, sessionId),
+      panel.worktreeCleanupCapabilityIncarnation,
+    ])
+    if (panel.worktreeCleanupKey === key) return false
+    stopWorktreeCleanup(panel, false)
+    panel.worktreeCleanupKey = key
+    panel.worktreeCleanupSnapshot = { sessionId, state: 'loading' }
+    const token = panel.worktreeCleanupToken
+    startCleanupRead(panel, sessionId, token, key)
+    return true
   }
 
   /** The ONE validity predicate for the selected Inspector target: a main
@@ -812,6 +994,7 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
       panel.inspectorDue = false
       panel.inspectorRequestController?.abort()
       panel.inspectorRequestController = undefined
+      reconcileWorktreeCleanup(panel)
       scheduleInspectorRead(panel)
     } else {
       // Same identity: keep the known cut, mark it refreshing, and coalesce ONE
@@ -841,12 +1024,14 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
     // source: the exact cut belongs to the Session id, not to the presenter mode.
     if (panel.inspectorId === selection.sessionId) {
       panel.inspectorOrigin = selection.origin
+      if (reconcileWorktreeCleanup(panel)) scheduleInspectorPublish(panel)
       return
     }
     // Commit the new selection identity BEFORE releasing the old source/read.
     panel.inspectorId = selection.sessionId
     panel.inspectorOrigin = selection.origin
     panel.inspectorSourceEpoch += 1
+    reconcileWorktreeCleanup(panel)
     if (panel.inspectorTimer !== undefined) {
       clearTimeout(panel.inspectorTimer)
       panel.inspectorTimer = undefined
@@ -2138,6 +2323,11 @@ export function createSessionBrowserReadOwner(options: SessionBrowserReadOwnerOp
         inspectorDirty: false,
         inspectorDue: false,
         inspectorPublishScheduled: false,
+        worktreeCleanupToken: 0,
+        worktreeCleanupKey: undefined,
+        worktreeCleanupSnapshot: undefined,
+        worktreeCleanupUnsubscribe: undefined,
+        worktreeCleanupCapabilityIncarnation: 0,
       }
       active = panel
       let presentationHandle: SessionBrowserPanelHandle

@@ -198,6 +198,11 @@ export interface ApplicationEventsDeps {
   readonly queueManager: {
     open(options?: { readonly initialItemId?: string }): void
   }
+  /** Main Session Worktree entries (controller-owned; read late-bound). */
+  readonly worktree?: {
+    open(): void
+    revisitIfFollowed(): void
+  }
   /** A5b-1: the interactive subagent viewer owner. */
   readonly viewer: ApplicationEventsViewer
   /** The fullscreen side-conversation owner (strictly exclusive with viewer). */
@@ -728,6 +733,7 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // selection cleanup), so the tracker only records state.
     onTerminalFocus: (focused) => {
       deps.surface.handleTerminalFocus(focused)
+      if (focused) deps.worktree?.revisitIfFollowed()
     },
     // Any REAL input (not a focus report) proves the user is operating the
     // terminal: restore the tracker to 'focused' (a missed FOCUS_IN must never
@@ -794,6 +800,9 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     // click passes its Host occurrence id as a PRESELECTION hint only.
     onOpenQueue: (initialItemId?: string) => {
       deps.queueManager.open(initialItemId === undefined ? {} : { initialItemId })
+    },
+    onOpenWorktree: () => {
+      deps.worktree?.open()
     },
     // B4-B retired the old modal-Quick event route: the on-demand Task Quick
     // opens through the app's own `enterTaskQuick()` (the keymap's

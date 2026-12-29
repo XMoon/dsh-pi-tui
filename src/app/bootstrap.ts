@@ -38,6 +38,7 @@ import { stripActionCardFences } from '../tui/presentation/action-cards.ts'
 import { createSessionPolicyObservation } from './command/session-policy-observation.ts'
 import { createSettingsRuntime } from './surface/settings-runtime.ts'
 import { QueueManagerController, queueManagerCommandResult } from './queue/manager.ts'
+import { WorktreeController } from './worktree/controller.ts'
 import { createApplicationEvents, type ApplicationEventsOwner } from './surface/application-events.ts'
 import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
@@ -2412,6 +2413,10 @@ export function applyRunnerWithRuntime(
      * presentation.
      */
     let queueManager: QueueManagerController | undefined
+    /** Main-only Worktree controller: hoisted before the command surface and
+     *  surface-lifecycle closures; instantiated after the submission runtime
+     *  binds. */
+    let worktreeController: WorktreeController | undefined
     // A5b-3b-2: the command authority/state machine + the TuiCommandRunner
     // facade owner. Constructed before the surface cleanup closure can run; the
     // runner facade is built later, after the semantic command runtime binds.
@@ -2602,8 +2607,20 @@ export function applyRunnerWithRuntime(
       // PO-5E: the mounted native `/acp` presenter, read through the SAME live
       // surface getter.
       acpPresentation: () => surface.acpPresentation,
-              sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
+      sessionBrowserPresentation: () => surface.sessionBrowserPresentation,
       sessionBrowserStatus: () => override.sessionBrowserStatus,
+      worktreeCleanup: {
+        available: () => worktreeController?.worktreeCleanupAvailable() === true,
+        read: async (sessionId, revision) => {
+          const controller = worktreeController
+          if (controller === undefined) {
+            return { kind: 'unavailable' as const, message: 'Worktree cleanup is unavailable' }
+          }
+          return await controller.worktreeCleanup(sessionId, revision)
+        },
+        subscribeInvalidation: listener =>
+          worktreeController?.subscribeWorktreeCleanupInvalidation(listener) ?? (() => {}),
+      },
       workspaceArchive: () => workspaceArchive,
       viewedSubagent: () => {
         const viewed = viewerRef?.read()
@@ -2738,6 +2755,9 @@ export function applyRunnerWithRuntime(
           if (controller === undefined) return { kind: 'error', text: 'Queue management is unavailable' }
           return queueManagerCommandResult(controller.open())
         },
+        openWorktree: () => worktreeController?.openEntry()
+          ?? { kind: 'error', text: 'Worktree is unavailable for the current session' },
+        worktreeAvailable: () => worktreeController?.isAdvertisedAvailable() === true,
         // Delivered files (PR1 / M2): the surface's own display-subject
         // decision, exposed as a function-type read capability. The runner
         // forwards it to `/deliverables`; no Folder instance crosses the seam.
@@ -3420,6 +3440,7 @@ export function applyRunnerWithRuntime(
       disposeExitIntent: () => exitIntentDisposeRef?.(),
       disposeModelDirectory: () => disposeModelDirectory?.(),
       disposeSessionScheduleObserver: () => sessionScheduleObserver?.dispose(),
+      disposeWorktree: () => worktreeController?.dispose(),
       disposeViewer: () => viewerRef?.dispose(),
       disposeSideSurface: () => sideSurfaceRef?.dispose(),
       cleanupBeforeRetirement: () => companionSide !== undefined
@@ -3889,6 +3910,10 @@ export function applyRunnerWithRuntime(
       submission,
       queueManager: {
         open: (options) => { queueManager?.open(options) },
+      },
+      worktree: {
+        open: () => { worktreeController?.openEntry() },
+        revisitIfFollowed: () => { worktreeController?.revisitIfFollowed() },
       },
       viewer,
       sideSurface: sideSurfaceRef,
@@ -4771,6 +4796,38 @@ export function applyRunnerWithRuntime(
           backend.sessionWriter.prompt(sessionId, message, 'queue', options),
       },
     })
+    if (!companionMode && !tspRendererActive) {
+      worktreeController = new WorktreeController({
+        port: backend.worktree,
+        pluginManager: backend.pluginManager,
+        connectionGeneration: {
+          getSnapshot: () => remoteSources.commandSource.connectionGeneration(),
+          subscribe: listener => remoteSources.commandSource.subscribeConnectionGeneration(listener),
+        },
+        captureMainSessionId: () => ownership.currentSessionId(),
+        observeMainBinding: (sessionId, listener) => remoteSources.sessionFacts.observeMainBinding(sessionId, listener),
+        isMainBindingOpen: sessionId => remoteSources.sessionFacts.isMainBindingOpen(sessionId),
+        captureScope: () => sessionScope.captureLive(),
+        isScopeCurrent: scope => sessionScope.isCurrent(scope),
+        captureTransportToken: sessionId => remoteSources.sessionFacts.captureTransportToken(sessionId),
+        isTransportTokenCurrent: (sessionId, token) => remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token),
+        isViewing: () => viewer.isViewing(),
+        isSideActive: () => sideSurfaceRef?.isActive() === true,
+        subscribeOwnership: listener => ownership.subscribeScopeInvalidation(listener),
+        subscribeViewer: listener => viewer.subscribeSubjectChange(listener),
+        subscribeSide: listener => sideSurfaceRef?.subscribeSubjectChange(listener) ?? (() => {}),
+        withWriter: (scope, task) => activeSurfaceScope.withWriter(scope, task),
+        withOrderedSessionWrite: (scope, task) => submission.withOrderedSessionWrite(scope, task),
+        beginClientWrite: () => submission.beginClientWrite(),
+        runOwned: (label, task) => {
+          runOwned(label, task, { diag, sessionId: () => ownership.currentSessionId() })
+        },
+        notify: (message, kind) => surface.display.notify(message, kind),
+        refreshCompletions: () => command.refreshCompletions(),
+        isCleanedUp: () => cleanedUp,
+      })
+      surface.attachWorktreeController(worktreeController)
+    }
     const normalRemoteActivationEligible = startupSettlement?.normalPublicLaunch === true
       && configuredExactSessionId === undefined
       && sessionLaunch === undefined

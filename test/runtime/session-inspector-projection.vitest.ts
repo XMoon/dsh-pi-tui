@@ -98,7 +98,34 @@ test('the full legal cut maps every fixed Inspector field with its exact derived
     'workingDirectory',
     'goal',
     'todos',
+    'sessionWorktree',
   ], 'the ONE fixed Inspector key list is the official projection request set')
+})
+
+test('sessionWorktree maps a valid created worktree, preserves an explicit null, and omits malformed values', () => {
+  const occupied = detachSessionInspector(SESSION, 5, fixture({
+    sessionWorktree: { branch: 'feature/worktree', from: 'refs/heads/main' },
+  }))
+  assert.deepEqual(occupied.worktree, { branch: 'feature/worktree', from: 'refs/heads/main' })
+  const head = detachSessionInspector(SESSION, 5, fixture({
+    sessionWorktree: { branch: 'feature/head', from: null },
+  }))
+  assert.deepEqual(head.worktree, { branch: 'feature/head', from: null })
+  const absent = detachSessionInspector(SESSION, 5, fixture({ sessionWorktree: null }))
+  assert.equal(absent.worktree, null, 'an explicit null is a known no-worktree answer')
+  const missing = detachSessionInspector(SESSION, 5, fixture())
+  assert.equal(Object.prototype.hasOwnProperty.call(missing, 'worktree'), false,
+    'an omitted projection stays unknown, never a guessed null')
+  for (const malformed of [
+    { branch: '', from: null },
+    { branch: 'feature/x', from: 3 },
+    { branch: 'feature/x' },
+    'feature/x',
+  ]) {
+    const result = detachSessionInspector(SESSION, 5, fixture({ sessionWorktree: malformed }))
+    assert.equal(Object.prototype.hasOwnProperty.call(result, 'worktree'), false,
+      `malformed sessionWorktree ${JSON.stringify(malformed)} is omitted`)
+  }
 })
 
 test('an authoritative zero is kept and a missing denominator omits only its derived value', () => {

@@ -53,6 +53,7 @@ import type { McpServerPort } from '../mcp-server-port.ts'
 import type { CuaAccessPort } from '../cua-access-port.ts'
 import type { TerminalPort } from '../terminal-port.ts'
 import type { SidechatPort } from '../sidechat-port.ts'
+import type { WorktreePort } from '../worktree-port.ts'
 
 /** Every semantic port the Remote backend serves (one adapter each). */
 export interface RemoteBackendParts {
@@ -120,6 +121,8 @@ export interface RemoteBackendParts {
   readonly terminal: TerminalPort
   /** The optional generated `sidechat` namespace and projection adapter. */
   readonly sidechat: SidechatPort
+  /** The optional generated `worktreeUi` namespace adapter. */
+  readonly worktree?: WorktreePort
 }
 
 /** Assemble the experimental Remote `Backend` from its proven adapters. */

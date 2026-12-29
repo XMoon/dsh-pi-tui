@@ -36,6 +36,7 @@ import type { SplitClientInteractionDelivery } from '../../runtime/remote/intera
 import type { HostShellPathLiteralDialect } from '../../runtime/host-shell-completion-port.ts'
 import type { SessionAllocationClientPort } from '../../runtime/remote/session-allocation-port.ts'
 import { RemoteSidechatPort, type RemoteSidechatNamespace } from '../../runtime/remote/sidechat-remote.ts'
+import { RemoteWorktreePort, type RemoteWorktreeUiNamespace } from '../../runtime/remote/worktree-remote.ts'
 
 /** Compile-time proof that the shared Client runtime source satisfies the
  *  Remote ConfigPort's narrow source face (never called; referenced by the
@@ -224,6 +225,11 @@ export async function createRemoteBackendRuntime(
       }),
     })
     unwind.push(() => sidechat.dispose())
+    const worktree = new RemoteWorktreePort({
+      namespace: (options.runtime.remote as unknown as { readonly worktreeUi?: RemoteWorktreeUiNamespace }).worktreeUi,
+      generation: options.runtime.connection.generation,
+    })
+    unwind.push(() => worktree.dispose())
     let disposed = false
     const dispose = (): void => {
       if (disposed) return
@@ -308,6 +314,7 @@ export async function createRemoteBackendRuntime(
           options.runtime.connection.generation,
         ),
         sidechat,
+        worktree,
       }),
       semantics,
       dispose,

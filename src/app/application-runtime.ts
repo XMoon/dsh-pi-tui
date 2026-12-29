@@ -811,6 +811,11 @@ export interface RemoteSessionFactsSource {
    *  already-retained binding is held by the `tuiMainView` owner. A generic
    *  binding kept alive by another source (operation/child) is NOT a view. */
   mainViewRetained(sessionId: string): boolean
+  /** Whether the live Main binding is retained by `tuiMainView` and its
+   *  official history is open. */
+  isMainBindingOpen(sessionId: string): boolean
+  /** Observe the official Main binding lifecycle without retaining a Session. */
+  observeMainBinding(sessionId: string, listener: () => void): () => void
   /** S3-R0: the read→commit revision/identity proof of one window re-fold
    *  (undefined when a newer window or a replaced identity made the read
    *  superseded; see the owning module). */

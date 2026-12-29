@@ -25,6 +25,7 @@
 import type {
   SessionBrowserRow,
   SessionInspectorSnapshot,
+  SessionInspectorWorktreeCleanup,
 } from '../../app/command/session-browser-presentation.ts'
 import type { SessionWorkspaceFact } from '../../runtime/session-workspace-facts-port.ts'
 import { shortSessionId } from '../../domain/session/browser.ts'
@@ -85,6 +86,11 @@ export interface SessionInspectorViewInput {
   readonly currentSessionId: string | undefined
   /** Present ONLY while this target is the accepted Search result. */
   readonly excerpt?: SessionInspectorExcerpt
+  /** PiTUI selects this renderer-only Worktree/Base fact extension; TSP and
+   *  the compact summary never opt in. */
+  readonly showWorktree?: true
+  /** Present only for the selected archived Session on the PiTUI surface. */
+  readonly worktreeCleanup?: SessionInspectorWorktreeCleanup
 }
 
 /** The ONE display projection of one selected Session's Inspector. */
@@ -324,10 +330,8 @@ function inspectorGroups(
             { label: 'Decode', value: formatInspectorRate(data.stats.decodeTokensPerSec) },
           ],
     },
-    {
-      id: 'workspace',
-      head: 'Workspace & dates',
-      facts: [
+    (() => {
+      const workspaceFacts: SessionInspectorFact[] = [
         { label: 'Workspace', value: membershipValue(fact, input.workspaces, input.workspaceBaselineProven) },
         // row.cwd is the immutable Session-header creation directory, NOT the
         // Session's current working directory and NOT a Workspace identity.
@@ -335,8 +339,33 @@ function inspectorGroups(
         { label: 'Effective cwd', value: data?.effectiveCwd === undefined ? 'Unknown' : sanitizedPhysicalLine(data.effectiveCwd) },
         { label: 'Created', value: row.createdAt === undefined ? 'Unknown' : new Date(row.createdAt).toISOString() },
         { label: 'Updated', value: new Date(row.updatedAt).toISOString() },
-      ],
-    },
+      ]
+      if (input.showWorktree === true) {
+        const worktree = data?.worktree
+        workspaceFacts.push({
+          label: 'Worktree',
+          value: worktree === undefined
+            ? MISSING
+            : worktree === null ? 'None' : sanitizedPhysicalLine(worktree.branch),
+        })
+        workspaceFacts.push({
+          label: 'Base',
+          value: worktree === undefined
+            ? MISSING
+            : worktree === null ? MISSING : sanitizedPhysicalLine(worktree.from ?? 'HEAD'),
+        })
+        if (row.archive === 'archived'
+          && input.worktreeCleanup !== undefined
+          && input.worktreeCleanup.sessionId === row.id) {
+          workspaceFacts.push({ label: 'Worktree cleanup', value: cleanupValue(input.worktreeCleanup) })
+        }
+      }
+      return {
+      id: 'workspace',
+      head: 'Workspace & dates',
+      facts: workspaceFacts,
+      }
+    })(),
     {
       id: 'goal',
       head: 'Goal & todo',
@@ -367,6 +396,36 @@ function inspectorGroups(
     }]),
   ]
   return groups
+}
+
+function cleanupValue(cleanup: SessionInspectorWorktreeCleanup): string {
+  const message = cleanup.message === undefined ? '' : boundedCleanupMessage(cleanup.message)
+  switch (cleanup.state) {
+    case 'loading':
+      return 'Loading…'
+    case 'unavailable':
+      return message === '' ? 'Unavailable' : `Unavailable: ${message}`
+    case 'error':
+      return message === '' ? 'Failed' : `Failed: ${message}`
+    case 'ready':
+      switch (cleanup.status) {
+        case 'scheduled':
+          return 'Scheduled'
+        case 'retained':
+          return 'Retained'
+        case 'removed':
+          return 'Removed'
+        case 'failed':
+          return 'Failed'
+        default:
+          return MISSING
+      }
+  }
+}
+
+function boundedCleanupMessage(message: string): string {
+  const clean = sanitizedPhysicalLine(message)
+  return clean.length > 200 ? `${clean.slice(0, 199)}…` : clean
 }
 
 /** The compact selected-preview groups. Only facts the current cut really

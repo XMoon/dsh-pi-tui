@@ -76,6 +76,8 @@ export type AppKeybindingId =
   | 'app.tasks.open'
   /** PR-Q: open the per-occurrence queued-message manager. */
   | 'app.queue.open'
+  /** Open the Main Session Worktree controls. */
+  | 'app.worktree.open'
   | 'app.history.search'
   // User shell
   | 'app.shell.dismissSettled'

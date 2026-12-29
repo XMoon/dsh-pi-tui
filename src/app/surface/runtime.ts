@@ -153,6 +153,7 @@ import { eligibleFinalAssistant } from '../../domain/transcript/final-assistant.
 import { deliveredTurnsOf, type DeliveredFilesCapability, type DeliveredFilesSnapshot } from '../../domain/deliverables/catalog.ts'
 import type { ActionCardsPort } from '../../runtime/action-cards-port.ts'
 import type { QueueManagerController, QueueManagerPresentation } from '../queue/manager.ts'
+import type { WorktreeController } from '../worktree/controller.ts'
 import type { DeliveredFilePreviewCapability } from '../../runtime/deliverables-port.ts'
 import { collectPublishedVisuals, type PublishedVisual } from '../../domain/visual/publication.ts'
 import {
@@ -1508,6 +1509,8 @@ export interface SurfaceRuntime<Event extends RoutedSessionEvent> {
    * detached at teardown; the controller itself outlives both.
    */
   attachQueueManager(controller: QueueManagerController): void
+  /** Install the ONE application-level Worktree controller before/after mount. */
+  attachWorktreeController(controller: WorktreeController): void
   /** PR-Q: whether the current mount really installed the Queue sheet
    *  presentation (the TSP builtin capability gate reads this). */
   queuePresentationAvailable(): boolean
@@ -1671,6 +1674,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
    *  presentation is attached at the mount and detached at teardown. */
   let queueManager: QueueManagerController | undefined
   let queuePresentation: QueueManagerPresentation | undefined
+  let worktreeController: WorktreeController | undefined
   const attachQueuePresentation = (presentation: QueueManagerPresentation | undefined): void => {
     if (queueManager === undefined || presentation === undefined) return
     queuePresentation = presentation
@@ -3941,6 +3945,10 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       // here (its presentation is attached inside `start`).
       if (app !== undefined) app.attachQueueManager(controller)
     },
+    attachWorktreeController(controller) {
+      worktreeController = controller
+      if (app !== undefined) app.attachWorktreeController(controller)
+    },
     queuePresentationAvailable: () => queuePresentation !== undefined,
     resetPendingPresentation,
     schedulePaint,
@@ -4205,6 +4213,7 @@ export function createSurfaceRuntime<Event extends RoutedSessionEvent>(options: 
       display = pituiDisplaySeam(app)
       exitChoiceSeam = pituiExitChoiceSeam(app)
       if (queueManager !== undefined) app.attachQueueManager(queueManager)
+      if (worktreeController !== undefined) app.attachWorktreeController(worktreeController)
       // B3-A1: the PiTui Task Center presentation sink is the ONE live app
       // itself, wrapped by the pure delegation adapter. It is installed
       // BEFORE the post-mount attention republish below, so that republish

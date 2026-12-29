@@ -88,6 +88,8 @@ export interface SurfaceLifecycleDeps {
   readonly disposeModelDirectory?: () => void
   /** Release the Main-session Schedule observer before presentation teardown. */
   readonly disposeSessionScheduleObserver?: () => void
+  /** Release the Main Session Worktree controller before presentation teardown. */
+  readonly disposeWorktree?: () => void
   readonly disposeViewer: () => void
   /** The active side-conversation view's synchronous close (live ingress
    *  disposed before its retained Session reference release). */
@@ -193,6 +195,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
     disposeExitIntent,
     disposeModelDirectory = () => {},
     disposeSessionScheduleObserver = () => {},
+    disposeWorktree = () => {},
     disposeViewer,
     disposeSideSurface = () => {},
     cleanupBeforeRetirement,
@@ -299,6 +302,7 @@ export function createSurfaceLifecycle(deps: SurfaceLifecycleDeps): SurfaceLifec
       // NO painting: the app is going away, and the adapter -> Client disposal
       // follows this step. Late-bound (`viewerRef`): a startup failure can run
       // this cleanup before the viewer owner exists (TDZ guard).
+      () => disposeWorktree(),
       () => disposeViewer(),
       () => disposeSideSurface(),
       // The pasted-image intake retires BEFORE its draft store: a pending

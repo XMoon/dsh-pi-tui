@@ -247,6 +247,7 @@ let createSplitTspWireReader
 let SPLIT_TSP_PANE_HELLO
 let processC1Work
 let processC1WorkKind
+let processWorktreeFixture
 /** The ONE prepared MCP external fixture set of this Scene, or undefined. */
 let processMcpFixtures
 /** The ONE prepared Client-extension fixture set of this Scene, or undefined. */
@@ -285,6 +286,7 @@ const PROCESS_HOST_SCENARIOS = new Set([
   'acp-content-output',
   'acp-scoped-mcp-b1',
   'macos-cua',
+  'worktree',
 ])
 const PROCESS_DEDICATED_SCENARIOS = new Set([
   'shell-execution', 'shell-sandbox',
@@ -6087,6 +6089,83 @@ async function handleSetExtensionFixtureBytes(message) {
   }
 }
 
+function prepareProcessWorktreeFixture(scene) {
+  if (processWorktreeFixture !== undefined) return processWorktreeFixture
+  const gitBin = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  if (gitBin === '') throw new Error('START_HOST: the Worktree fixture requires a real git executable')
+  const shellQuote = value => `'${String(value).replaceAll("'", "'\\''")}'`
+  const repo = join(scene.workDir, 'p4b-worktree-repo')
+  const remote = join(scene.workDir, 'p4b-worktree-remote.git')
+  mkdirSync(repo, { recursive: true, mode: 0o700 })
+  const git = (cwd, args) => execFileSync(gitBin, args, {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+    stdio: 'pipe',
+  })
+  git(repo, ['init', '-b', 'main'])
+  git(repo, ['config', 'user.name', 'Fixture Author'])
+  git(repo, ['config', 'user.email', 'fixture@example.invalid'])
+  writeFileSync(join(repo, 'fixture.txt'), 'P4-B worktree fixture\n', { mode: 0o600 })
+  git(repo, ['add', 'fixture.txt'])
+  git(repo, ['commit', '-m', 'Initialize the Worktree fixture repository'])
+  git(repo, ['branch', 'p4b-base'])
+  git(repo, ['branch', 'feature-remote'])
+  git(scene.workDir, ['init', '--bare', remote])
+  git(repo, ['remote', 'add', 'origin', remote])
+  git(repo, ['push', 'origin', 'main:refs/heads/main', 'feature-remote:refs/heads/feature-remote'])
+  const controlDir = join(repo, '.git', 'p4b-fixture')
+  const barriersDir = join(controlDir, 'barriers')
+  mkdirSync(barriersDir, { recursive: true, mode: 0o700 })
+  const invocations = join(controlDir, 'invocations.log')
+  writeFileSync(invocations, '', { mode: 0o600 })
+  const wrapper = join(controlDir, 'git-wrapper.sh')
+  writeFileSync(wrapper, [
+    '#!/bin/sh',
+    `fixture=${shellQuote(controlDir)}`,
+    `log=${shellQuote(invocations)}`,
+    'hold_barrier() {',
+    '  name="$1"',
+    '  hold="$fixture/barriers/$name.hold"',
+    '  entered="$fixture/barriers/$name.entered"',
+    '  release="$fixture/barriers/$name.release"',
+    '  if [ -e "$hold" ]; then',
+    '    rm -f "$hold"',
+    '    : > "$entered"',
+    '    while [ ! -e "$release" ]; do sleep 0.02; done',
+    '    rm -f "$release" "$entered"',
+    '  fi',
+    '}',
+    '{',
+    '  printf \'%s\' "$PWD"',
+    '  for arg in "$@"; do printf \'\\037%s\' "$arg"; done',
+    '  printf \'\\n\'',
+    '} >> "$log"',
+    'case " $* " in *" check-ref-format refs/heads/p4b-order-proof "*) hold_barrier check-ref-format-order ;; esac',
+    'case " $* " in *" worktree add "*) hold_barrier worktree-add ;; esac',
+    'case " $* " in *" worktree remove "*) hold_barrier worktree-remove ;; esac',
+    `exec ${shellQuote(gitBin)} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o700 })
+  const barrier = name => ({
+    hold: join(barriersDir, `${name}.hold`),
+    entered: join(barriersDir, `${name}.entered`),
+    release: join(barriersDir, `${name}.release`),
+  })
+  processWorktreeFixture = {
+    repo: realpathSync(repo),
+    gitCommand: wrapper,
+    barriers: {
+      controlDir: realpathSync(controlDir),
+      invocations,
+      remoteRepo: remote,
+      checkRefFormatOrder: barrier('check-ref-format-order'),
+      worktreeAdd: barrier('worktree-add'),
+      worktreeRemove: barrier('worktree-remove'),
+    },
+  }
+  return processWorktreeFixture
+}
+
 async function handleStartHost(message) {
   assertNoIndependentDaemonMode('START_HOST')
   if (scene === undefined) throw new Error('START_HOST: no scene')
@@ -6149,6 +6228,8 @@ async function handleStartHost(message) {
   let webChangesNonce
   let herdr
   let acpMutationBarrierPath
+  let worktreeRepo
+  let worktreeBarriers
   const webFault = message.webFault
   if (scene.kind === 'process') {
     scenario = message.scenario
@@ -6224,6 +6305,15 @@ async function handleStartHost(message) {
     }
     if (message.inspectWait !== undefined && message.inspectWait !== true) {
       throw new Error('INPUT_UNQUALIFIED: START_HOST inspectWait may only be true when set')
+    }
+    if (message.enableWorktree !== undefined && message.enableWorktree !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST enableWorktree may only be true when set')
+    }
+    if (message.enableWorktree === true && scenario !== 'worktree') {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST enableWorktree requires scenario worktree')
+    }
+    if (scenario === 'worktree' && message.enableWorktree !== true) {
+      throw new Error('INPUT_UNQUALIFIED: START_HOST scenario worktree requires enableWorktree')
     }
     inspectWait = message.inspectWait === true
     if (scenario === 'mcp-server-lifecycle') requirePreparedMcpFixtures('lifecycle', 'START_HOST')
@@ -6418,11 +6508,14 @@ async function handleStartHost(message) {
             ? 'mcp-manager'
             : scenario === 'acp-scoped-mcp-b1'
               ? 'scoped-mcp-b1'
-              : 'default'
+              : message.enableWorktree === true
+                ? 'worktree'
+                : 'default'
       if (processC1Work !== undefined && processC1WorkKind !== fixtureKind) {
         throw new Error(`INPUT_UNQUALIFIED: START_HOST fixture options (${fixtureKind}) conflict with earlier Host workload (${String(processC1WorkKind)})`)
       }
       if (processC1Work === undefined) {
+        const worktreeFixture = fixtureKind === 'worktree' ? prepareProcessWorktreeFixture(scene) : undefined
         const fixtureOptions = fixtureKind === 'shell-policy'
           ? { shellPolicyPatches: true }
           : fixtureKind === 'file-probe'
@@ -6431,11 +6524,23 @@ async function handleStartHost(message) {
               ? { mcpManagerProbe: true }
               : fixtureKind === 'scoped-mcp-b1'
                 ? { scopedMcpB1: true }
-                : message.enableSessionSearch === true
-                  ? { enableSessionSearch: true }
-                  : {}
+                : fixtureKind === 'worktree'
+                  ? {
+                    enableWorktree: true,
+                    worktreeGitCommand: worktreeFixture.gitCommand,
+                    worktreeQueryTimeoutMs: 60000,
+                  }
+                  : message.enableSessionSearch === true
+                    ? { enableSessionSearch: true }
+                    : {}
         processC1Work = writeC1WorkFixture(scene.installation.profileDir, scene.workDir, fixtureOptions)
         processC1WorkKind = fixtureKind
+      }
+      if (fixtureKind === 'worktree') {
+        const worktreeFixture = prepareProcessWorktreeFixture(scene)
+        processC1Work.seedMigratedPreferences()
+        worktreeRepo = worktreeFixture.repo
+        worktreeBarriers = worktreeFixture.barriers
       }
       const workloadLabel = `${scenario}-${generationLabel}`
       workloadRoot = scenario === 'job'
@@ -6810,6 +6915,8 @@ async function handleStartHost(message) {
     cancelAgentBarrierPath,
     imageProbePath,
     acpMutationBarrierPath,
+    worktreeRepo,
+    worktreeBarriers,
     webUi: webUiMode ?? null,
     webFault: webFault ?? null,
     webChangesNonce,
@@ -6973,6 +7080,8 @@ async function handleStartHost(message) {
     timedExpiredBarrierPath: handle.timedExpiredBarrierPath ?? null,
     cancelAgentBarrierPath: handle.cancelAgentBarrierPath ?? null,
     imageProbePath: handle.imageProbePath ?? null,
+    worktreeRepo: handle.worktreeRepo ?? null,
+    worktreeBarriers: handle.worktreeBarriers ?? null,
     webUi: handle.webUi ?? null,
     webFault: handle.webFault ?? null,
     webChangesNonce: handle.webChangesNonce ?? null,
