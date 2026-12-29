@@ -8,14 +8,13 @@ import {
 import { AltScreenSearchIndex as RootAltScreenSearchIndex } from "../src/index.ts";
 import { Box } from "../src/components/box.ts";
 import { Editor } from "../src/components/editor.ts";
-import { Container, type OverlayHandle } from "../src/tui.ts";
+import { Container, type Component, type OverlayHandle } from "../src/tui.ts";
 import { Input } from "../src/components/input.ts";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
 import { MouseRegion } from "../src/components/mouse-region.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { SelectList } from "../src/components/select-list.ts";
-import { SettingsList } from "../src/components/settings-list.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings.ts";
@@ -2931,7 +2930,7 @@ describe("TuiAltScreen", () => {
 	});
 
 
-	it("copies line-head selections without the emoji-column indent", async () => {
+	it("copies line-head selections verbatim without stripping leading spaces", async () => {
 		const terminal = new RecordingTerminal(20, 5);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text("🐋  first line\n   second line\n    indented\nlast line", 0, 0));
@@ -2939,16 +2938,14 @@ describe("TuiAltScreen", () => {
 		await terminal.waitForRender();
 
 		// Drag from (col 1, row 1) to (col 1, row 4): the selection covers
-		// all four rows from their line heads. Continuation lines carry the
-		// emoji-column padding (3 spaces) — those must be dropped, while a
-		// 4+ space content indent (the code-block case) retains residual space
-		// after the bounded 1-to-3-space strip.
+		// all four rows from their line heads. Leading spaces are content and
+		// must be copied verbatim.
 		terminal.sendInput("\x1b[<0;1;1M");
 		terminal.sendInput("\x1b[<32;1;4M");
 		terminal.sendInput("\x1b[<0;1;4m");
 		await terminal.waitForRender();
 
-		const expectedClipboard = Buffer.from("🐋  first line\nsecond line\n indented\nl").toString("base64");
+		const expectedClipboard = Buffer.from("🐋  first line\n   second line\n    indented\nl").toString("base64");
 		const clipboardWrites = terminal.events.filter(
 			(event) => event.type === "write" && event.data.includes("\x1b]52;c;"),
 		);
@@ -3814,36 +3811,33 @@ describe("TuiAltScreen viewport listener registration order (X043)", () => {
 		tui.start();
 		await terminal.waitForRender();
 		const changes: string[] = [];
-		const list = new SettingsList(
-			[
-				{ id: "a", label: "A", currentValue: "on", values: ["on", "off"] },
-				{
-					id: "b",
-					label: "B",
-					currentValue: "on",
-					values: ["on", "off"],
-					description: "long description " + "that wraps ".repeat(3),
-				},
-			],
-			10,
-			{
-				label: (text) => text,
-				value: (text) => text,
-				description: (text) => text,
-				cursor: "> ",
-				hint: (text) => text,
+		let expanded = false;
+		const overlay: Component = {
+			render: () => expanded
+				? ["A", "description 1", "description 2", "description 3", "B"]
+				: ["A", "B"],
+			invalidate: () => {},
+			handleMouse: (event: TuiMouseEvent) => {
+				if (event.y !== (expanded ? 4 : 1)) return undefined;
+				if (event.type === "press") {
+					expanded = true;
+					return { handled: true, focus: true };
+				}
+				if (event.type === "click") {
+					changes.push("b");
+					return { handled: true };
+				}
+				return undefined;
 			},
-			(id, value) => changes.push(`${id}:${value}`),
-			() => {},
-		);
-		tui.showOverlay(list, { anchor: "center" });
+		};
+		tui.showOverlay(overlay, { anchor: "center" });
 		await terminal.waitForRender();
 		// Record B's absolute row.
 		const view = terminal.getViewport();
 		const rowB = view.findIndex(line => line.includes("B"));
 		assert.ok(rowB >= 0, `B row missing:\n${view.join("\n")}`);
-		// Press B: the press selects B, its description renders, and the
-		// CENTERED overlay grows and moves up.
+		// Press B: the component grows from two rows to five and the CENTERED
+		// overlay moves up.
 		terminal.sendInput(`\x1b[<0;2;${rowB + 1}M`);
 		await terminal.waitForRender();
 		const after = terminal.getViewport();
@@ -3859,7 +3853,7 @@ describe("TuiAltScreen viewport listener registration order (X043)", () => {
 		terminal.sendInput(`\x1b[<0;2;${rowB2 + 1}M`);
 		terminal.sendInput(`\x1b[<0;2;${rowB2 + 1}m`);
 		await terminal.waitForRender();
-		assert.deepStrictEqual(changes, ["b:off"], "a fresh press at the new row must activate B");
+		assert.deepStrictEqual(changes, ["b"], "a fresh press at the new row must activate B");
 		tui.stop();
 	});
 

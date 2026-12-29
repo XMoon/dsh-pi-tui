@@ -15,7 +15,6 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test, vi } from 'vitest'
-import type { SettingItem } from '@xmoon76/pi-tui'
 import { interruptAgent } from '../../src/index.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -76,9 +75,8 @@ test('a fast second Esc cancels once', async () => {
 test('an overlay keeps Esc for itself', async () => {
   const surface = startApp()
   await surface.vt.waitForRender()
-  const items: SettingItem[] = [{ id: 'a', label: 'alpha', currentValue: '', values: ['✓'] }]
   let closed = false
-  surface.app.openSettings(items, () => {}, () => { closed = true })
+  surface.app.openPicker([{ value: 'a', label: 'alpha' }], () => {}, () => { closed = true })
   await surface.vt.waitForRender()
   surface.vt.sendInput('\x1b')
   surface.vt.sendInput('\x1b')

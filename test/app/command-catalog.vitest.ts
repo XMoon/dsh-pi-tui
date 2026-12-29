@@ -698,8 +698,6 @@ test('bare /skill returns the fixed usage error without catalog, picker or skill
     catalogReads += 1
     return originalListScopedSkills(scope, signal)
   }
-  let settingsOpened = 0
-  app.openSettings = (() => { settingsOpened += 1 }) as unknown as TuiApp['openSettings']
   registerTuiCommands(runner)
   const skillDef = runner.clientCommands.get('skill')
   assert.ok(skillDef?.handler !== undefined)
@@ -711,7 +709,6 @@ test('bare /skill returns the fixed usage error without catalog, picker or skill
     })
   }
   assert.equal(catalogReads, 0, 'the bare usage branch never reads the skill catalog')
-  assert.equal(settingsOpened, 0, 'the bare usage branch never opens a settings list')
   assert.deepEqual(delivered, [], 'the bare usage branch never starts a Skill write')
   assert.deepEqual(writerCalls, [], 'no session writer was reached')
   const loaded = await handler({ rawInput: 'glab alpha beta' })

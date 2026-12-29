@@ -355,11 +355,7 @@ test('Side rejects Ctrl+R history search and Alt+S while an overlay is in front'
   await vt.waitForRender()
   assert.ok(rows(vt).join('\n').includes('Input history is unavailable in a side conversation'),
     'Ctrl+R is explicitly refused inside a Side')
-  app.openSettings(
-    [{ id: 'a', label: 'alpha', currentValue: '', values: ['✓'] }],
-    () => {},
-    () => {},
-  )
+  app.openPicker([{ value: 'a', label: 'alpha' }], () => {}, () => {})
   await vt.waitForRender()
   vt.sendInput('\x1bs')
   await vt.waitForRender()

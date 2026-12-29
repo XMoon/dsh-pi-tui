@@ -26,6 +26,7 @@ import type {
 import { runOwned, type OwnedTaskOptions } from '../../src/runtime/process/tasks.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { currentPalette } from '../../src/tui/theme/runtime.ts'
+import type { RowBudgetAware } from '../../src/tui/components/frame.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 /** Every TuiApp started here is disposed after each test (single-live-TUI
@@ -661,7 +662,7 @@ test('the preset slot is independent from the model slot (one logical overlay ea
   app.start()
   startedApps.add(app)
   let modelDisposed = 0
-  const model: import('@xmoon76/pi-tui').Component & import('@xmoon76/pi-tui').RowBudgetAware = {
+  const model: import('@xmoon76/pi-tui').Component & RowBudgetAware = {
     render: () => ['model-surface-body'],
     invalidate: () => {},
     setMaxRows: () => {},

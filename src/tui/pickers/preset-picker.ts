@@ -32,10 +32,10 @@ import {
   wrapTextWithAnsi,
   type Component,
   type Focusable,
-  type RowBudgetAware,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
+import type { RowBudgetAware } from '../components/frame.ts'
 import type {
   PresetApplyOutcome,
   PresetDefaultOutcome,

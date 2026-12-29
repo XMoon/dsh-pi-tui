@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
  * @xmoon76/dsh-pi-tui/scripts/bench/div-cache-ab — isolated A/B benchmark for
- * the three PERF_HOST_DEPENDENT divergences: X039 (`WIDTH_CACHE_SIZE`),
- * X014 (per-frame `LayoutContext.maxWidthCache`) and X035 (main-screen
- * per-frame processed-line reuse). Measurement only: it never changes
- * production source, and no divergence status is implied by its numbers.
+ * the two PERF_HOST_DEPENDENT divergences: X039 (`WIDTH_CACHE_SIZE`)
+ * and X035 (main-screen per-frame processed-line reuse). Measurement only:
+ * it never changes production source, and no divergence status is implied
+ * by its numbers.
  *
  * The durable record of the measured verdicts lives in
  * `docs/guides/development.md` (benchmark/profiler procedure);
@@ -15,12 +15,9 @@
  * the entry it is given (`--entry`, default: this worktree's dist) so a variant
  * can never silently measure another variant's build.
  *
- * The three families:
+ * The two families:
  *   X039 — does `WIDTH_CACHE_SIZE = 4096` (fork) beat upstream's `512` for
  *          non-ASCII (`visibleWidth` cache) workloads?
- *   X014 — does the per-frame `LayoutContext.maxWidthCache` (fork) beat
- *          upstream's repeated `renderCached(...).reduce(max visibleWidth)`
- *          in layouts that repeat a width measurement?
  *   X035 — how much does `TuiMainScreen`'s same-raw-line preprocessing fast
  *          path save on the real Regular screen, per line count and dirty
  *          fraction? (`NO_RAW_REUSE` disables ONLY that fast path.)
@@ -34,7 +31,7 @@
  *
  * Orchestrator (all variants, interleaved rounds, machine-readable + table):
  *   node --expose-gc --import tsx/esm scripts/bench/div-cache-ab.mts \
- *     --variants BASE=<path>,W512=<path>,NO_LAYOUT_CACHE=<path>,BOTH_OFF=<path> \
+ *     --variants BASE=<path>,W512=<path> \
  *     --rounds 21 --out temp/perf/div-cache-ab
  *
  * ALWAYS run this harness under a hard memory + wall-clock cap, e.g.
@@ -262,7 +259,7 @@ function fnv1a(text: string, seed = 0x811c9dc5): number {
 
 interface Workload {
 	readonly id: string
-	readonly family: 'X039' | 'X014' | 'X035'
+	readonly family: 'X039' | 'X035'
 	/** Human-readable description for the report. */
 	readonly description: string
 	/** Runs one measured trial and returns the measured milliseconds + result hash. */
@@ -365,184 +362,6 @@ const X039_WORKLOADS: Workload[] = [
 			return { ms: performance.now() - start, hash, ops }
 		},
 	},
-]
-
-interface LayoutParts {
-	root: Component
-	frame(i: number): void
-}
-
-/** X014 layout shapes, built with the fork's own components. */
-function buildLayout(entry: ForkEntry, shape: string, args: Args): LayoutParts {
-	const { Text, VStack, HStack, ScrollView, Container } = entry
-	const cols = args.cols
-	if (shape === 'auto-hstack') {
-		// Every entry has no numeric basis -> one measureWidth call each, and the
-		// same (component,width) is never measured twice in a frame.
-		const rowOf = (n: number): Component => {
-			const children: Component[] = []
-			for (let i = 0; i < n; i += 1) {
-				children.push(new Text(makeNonAsciiCorpus(1, 100 + i, false)[0]!.repeat(1) + ` col${i}`, 0, 0))
-			}
-			return new HStack(children, { gap: 1 })
-		}
-		const rows: Component[] = []
-		for (let i = 0; i < 12; i += 1) rows.push(rowOf(8))
-		const root = new VStack(rows.map(component => ({ component, shrink: 0 })))
-		return { root, frame: () => {} }
-	}
-	if (shape === 'aliased-hstack') {
-		// The cache's BEST case: one component instance measured from several
-		// auto entries in the same frame (repeat factor > 1).
-		const longCjk = makeNonAsciiCorpus(1, 31, false)[0]!.repeat(6)
-		const shared = new Text(longCjk, 0, 0)
-		const sharedSecond = new Text(longCjk + 'b', 0, 0)
-		const hstack = new HStack(
-			[
-				{ component: shared, basis: 'auto' },
-				{ component: shared, basis: 'auto' },
-				{ component: sharedSecond, basis: 'auto' },
-				{ component: sharedSecond, basis: 'auto' },
-				{ component: shared, basis: 'auto' },
-			],
-			{ gap: 1 },
-		)
-		const root = new VStack([{ component: hstack, shrink: 0 }])
-		return { root, frame: () => {} }
-	}
-	if (shape === 'host-tree') {
-		// Mirrors the host's fullscreen tree: NO auto-basis entry exists, so
-		// measureWidth is never called (the fork cache is inert here).
-		const transcript = new Container()
-		const transcriptLines = bounded(args.lines, 300, MAX_LINES, 'lines')
-		for (let i = 0; i < transcriptLines; i += 1) {
-			transcript.addChild(new Text(makeNonAsciiCorpus(1, 200 + i, false)[0]!, 1, 0))
-		}
-		const scrollView = new ScrollView(transcript, { follow: 'end', primary: true, overscroll: 'chain', scrollbar: 'auto' })
-		const status = new Text('\x1b[2mstatus: idle\x1b[22m', 1, 0)
-		const footer = new Text('\x1b[2m~/workspaces/pi  main  100k tokens\x1b[22m', 1, 0)
-		const dock = new VStack([
-			{ component: status, shrink: 1, minSize: 1 },
-			{ component: footer, shrink: 1, minSize: 1 },
-		])
-		const root = new VStack([
-			{ component: scrollView, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-			{ component: dock, shrink: 1, minSize: 1 },
-		])
-		return { root, frame: () => {} }
-	}
-	// shape === 'auto-hstack-churn': REAL auto-basis HStack rows whose text value
-	// changes every frame, so renderLayoutFrame re-measures every
-	// (component,width) pair through the X014 path on every frame. The previous
-	// version of this shape was a padded VStack of plain Texts: it never called
-	// measureWidth at all and therefore was not an X014 churn control.
-	const churnCells: ChurnText[] = []
-	const churnRows: Component[] = []
-	for (let row = 0; row < 10; row += 1) {
-		const entries: Array<{ component: Component; basis: 'auto' }> = []
-		for (let cell = 0; cell < 6; cell += 1) {
-			const text = new ChurnText(makeNonAsciiCorpus(1, 300 + row * 10 + cell, false)[0]!, entry.wrapTextWithAnsi)
-			churnCells.push(text)
-			entries.push({ component: text, basis: 'auto' })
-		}
-		churnRows.push(new HStack(entries, { gap: 1 }))
-	}
-	const root = new VStack(churnRows.map(component => ({ component, shrink: 0 })))
-	let churnFrame = 0
-	return {
-		root,
-		frame: () => {
-			churnFrame += 1
-			// Stream-like churn: every cell's value changes, so it re-renders and
-			// its (component,width) pair is measured again by the layout engine.
-			for (const cell of churnCells) cell.setValue(`${cell.value}.`)
-		},
-	}
-}
-
-/** Minimal mutable text component for the churn workload (no fork internals). */
-class ChurnText implements Component {
-	value: string
-	private readonly wrapText: (text: string, width: number) => string[]
-	private cachedWidth = -1
-	private cachedValue = ''
-	private cachedLines: string[] = []
-	constructor(value: string, wrapText: (text: string, width: number) => string[]) {
-		this.value = value
-		this.wrapText = wrapText
-	}
-	setValue(next: string): void {
-		this.value = next
-	}
-	render(width: number): string[] {
-		if (this.cachedWidth === width && this.cachedValue === this.value) return this.cachedLines
-		this.cachedLines = this.wrapText(this.value, Math.max(1, width))
-		this.cachedWidth = width
-		this.cachedValue = this.value
-		return this.cachedLines
-	}
-	invalidate(): void {
-		this.cachedWidth = -1
-	}
-}
-
-function layoutWorkload(id: string, description: string, shape: string): Workload {
-	return {
-		id,
-		family: 'X014',
-		description,
-		run(entry, args) {
-			const terminal = new NullTerminal(ranged(args.cols, 20, MAX_COLS, 'cols'), ranged(args.rows, 5, MAX_ROWS, 'rows'))
-			const tui = new entry.TuiAltScreen(terminal, false, '/tmp/div-cache-ab')
-			const parts = buildLayout(entry, shape, args)
-			tui.setLayoutRoot(parts.root)
-			// The fork's own render-churn bench starts the screen before any
-			// renderNow(); rendering a screen that was never started throws.
-			tui.start()
-			// Discarded warmup frames (JIT + first-paint costs).
-			for (let i = 0; i < 5; i += 1) {
-				parts.frame(i)
-				tui.renderNow()
-			}
-			const frames = bounded(args.frames, 120, MAX_FRAMES, 'frames')
-			const start = performance.now()
-			for (let i = 0; i < frames; i += 1) {
-				parts.frame(i)
-				tui.renderNow()
-			}
-			const ms = performance.now() - start
-			tui.stop()
-			// Equivalence sink: every byte the ALT SCREEN wrote for these frames.
-			// `root.render()` would NOT prove layout equivalence: X014 lives inside
-			// renderLayoutFrame()'s measureWidth, so a different measured width can
-			// change HStack allocation, clipping and the painted rows while the
-			// root's own render() stays identical.
-			return { ms, hash: terminal.writeHash, ops: frames, ...probePayload() }
-		},
-	}
-}
-
-const X014_WORKLOADS: Workload[] = [
-	layoutWorkload(
-		'layout-auto-hstack',
-		'12 rows × 8 auto-basis (no numeric basis) CJK HStack entries — one measureWidth per entry per frame',
-		'auto-hstack',
-	),
-	layoutWorkload(
-		'layout-aliased-hstack',
-		'ALIASED HStack: two component instances reused across 5 auto entries — the cache best case (repeat factor > 1)',
-		'aliased-hstack',
-	),
-	layoutWorkload(
-		'layout-host-tree',
-		'host-like fullscreen tree (VStack + ScrollView transcript + dock): no auto-basis entry, so measureWidth never runs',
-		'host-tree',
-	),
-	layoutWorkload(
-		'layout-auto-hstack-churn',
-		'auto-basis HStack rows invalidated every frame (stream/editor churn)',
-		'auto-hstack-churn',
-	),
 ]
 
 // ── X035: main-screen per-frame processed-line reuse ────────────────────────
@@ -694,7 +513,7 @@ const X035_WORKLOADS: Workload[] = [
 	x035Workload('x035-width-resize', '5k lines, terminal width cycles 80/120/160 every five frames', 5000, { corpus: 'mixed', dirty: 0, tail: 'spinner', resizeWidths: [80, 120, 160] }),
 ]
 
-const WORKLOADS = [...X039_WORKLOADS, ...X014_WORKLOADS, ...X035_WORKLOADS]
+const WORKLOADS = [...X039_WORKLOADS, ...X035_WORKLOADS]
 const WORKLOAD_BY_ID = new Map(WORKLOADS.map(workload => [workload.id, workload]))
 
 // ── CLI ─────────────────────────────────────────────────────────────────────

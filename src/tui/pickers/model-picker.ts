@@ -39,10 +39,10 @@ import {
   visibleWidth,
   type Component,
   type Focusable,
-  type RowBudgetAware,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@xmoon76/pi-tui'
+import type { RowBudgetAware } from '../components/frame.ts'
 import type { OwnedTaskOptions } from '../../runtime/process/tasks.ts'
 import type { ModelDirectoryBadgeDto, ModelSelectionDto } from '../../runtime/catalog-port.ts'
 import type { TeamModeSnapshot } from '../../runtime/team-mode-port.ts'

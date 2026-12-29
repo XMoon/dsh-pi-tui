@@ -1206,19 +1206,15 @@ test('owner displacement retires Quick before History, Settings, managed overlay
 
   assert.equal(h.app.enterTaskQuick(), true, 'Quick can be entered again after History closes')
   await h.vt.waitForRender()
-  const closeSettings = h.app.openSettings(
-    [{ id: 'setting', label: 'Plugin setting', currentValue: 'on', values: ['on', 'off'] }],
-    () => {},
-    () => {},
-  )
+  const picker = h.app.openPicker([{ value: 'a', label: 'Picker item' }], () => {}, () => {})
   await h.vt.waitForRender()
-  assert.ok(view(h.vt).includes('Plugin setting'), `Settings owns the visible overlay:\n${view(h.vt)}`)
-  assert.equal(h.app.taskQuickFocusedForTest(), false, 'Settings displaces Quick focus')
-  assert.equal(h.band().identity, -1, 'Quick paints no rows under Settings')
-  closeSettings()
+  assert.ok(view(h.vt).includes('Picker item'), `Picker owns the visible overlay:\n${view(h.vt)}`)
+  assert.equal(h.app.taskQuickFocusedForTest(), false, 'Picker displaces Quick focus')
+  assert.equal(h.band().identity, -1, 'Quick paints no rows under Picker')
+  picker.close()
   await h.vt.waitForRender()
 
-  assert.equal(h.app.enterTaskQuick(), true, 'Quick can be entered again after Settings closes')
+  assert.equal(h.app.enterTaskQuick(), true, 'Quick can be entered again after Picker closes')
   await h.vt.waitForRender()
   const managed = h.app.showAdvancedInteractiveOverlay({
     render: () => ({ kind: 'text', spans: [{ text: 'managed overlay' }] }),
@@ -2624,15 +2620,11 @@ test('Viewer/Side switches, modal preemption and session reset abort pending pro
   await h.vt.waitForRender()
 
   const modalSignal = await arm()
-  const closeSettings = h.app.openSettings(
-    [{ id: 'setting', label: 'Plugin setting', currentValue: 'on', values: ['on', 'off'] }],
-    () => {},
-    () => {},
-  )
-  await waitForFrame(() => view(h.vt), frame => frame.includes('Plugin setting'),
-    () => h.vt.waitForRender(), 'Settings modal mounts')
+  const picker = h.app.openPicker([{ value: 'a', label: 'Picker item' }], () => {}, () => {})
+  await waitForFrame(() => view(h.vt), frame => frame.includes('Picker item'),
+    () => h.vt.waitForRender(), 'Picker modal mounts')
   await late(modalSignal, 'Late modal')
-  closeSettings()
+  picker.close()
   await h.vt.waitForRender()
 
   const resetSignal = await arm()
