@@ -45,6 +45,8 @@ export interface PromptOptions {
    * correlation metadata only, never acceptance authority.
    */
   readonly onAccepted?: (officialRequestId?: string) => void
+  /** Optional caller cancellation for the complete admission round-trip. */
+  readonly signal?: AbortSignal
 }
 
 /** The session WRITE domain port. */

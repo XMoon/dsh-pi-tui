@@ -150,8 +150,8 @@ const EXPERIMENTAL_BUNDLE_SUPPORT: Readonly<Record<string, ExperimentalBundleSup
     risk: true,
   },
   '@deepseek-ai/dsh-timeline': {
-    surface: 'Host timeline_* tools and /timeline are a Web task-tracking view; PiTui has no native Timeline panel.',
-    limit: 'The Web task tracking interface is not reproduced by enabling this bundle.',
+    surface: 'Host timeline_* tools and /timeline: PiTui shows an active Timeline dock row, Ctrl+T / /timeline Tasks & Reports overlay, and historical task update cards when enabled.',
+    limit: 'Native UI covers viewing, pause/continue, priority and discussion actions; checkpoint file picker, export download and tree removal remain in /timeline commands or Web.',
   },
   '@deepseek-ai/dsh-read-aloud-bundle': {
     surface: 'Official speech synthesis with a Web read-aloud control; PiTui has no native playback control.',

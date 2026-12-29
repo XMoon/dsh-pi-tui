@@ -31,6 +31,7 @@ import type { FooterCommandConfig } from '../domain/footer/command-config.ts'
 import type { FooterCustomItemsParseResult } from '../domain/footer/custom-items.ts'
 import type { McpClassifiedServerEntry } from '../domain/mcp/server-config.ts'
 import type { WebProviderSelectionFacts } from '../domain/web-provider-settings.ts'
+import type { TimelineSettingsConfig } from './timeline/port.ts'
 
 /** The TUI settings document (theme/iconStyle/footer/footerLayout/
  * footerCustomItems/fullscreen/busyEnter/localShellSandbox/homeEndKeys/
@@ -1517,6 +1518,8 @@ export interface McpServerConfigurationConfig {
  * Consumers depend on the sub-interface they use, never on the whole
  * assembly (no generic settings god API). */
 export interface ConfigPort {
+  /** Optional native Timeline settings view read from the Host-owned section. */
+  readonly timeline?: TimelineSettingsConfig
   /** How current the reads below are (§9.1). Direct is always `ready`: its
    *  reads hit the in-process Host authority. A Remote backend reports its
    *  settings mirror's currentness, and a non-`ready` value means the UI

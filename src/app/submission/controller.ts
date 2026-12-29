@@ -258,6 +258,8 @@ export interface SubmissionControllerDeps<ExactAgent extends SubmissionAgentLike
   readonly extensions: SubmissionExtensionsDeps
   /** The client artifact-save owner. */
   readonly artifacts: { start(name: 'export' | 'transcript', agent: ExactAgent): void }
+  /** Notify the composition after an official Host command settles success. */
+  readonly onHostCommandSucceeded?: (name: string, scope: LiveSessionScope) => void
   /** The user-shell owner (the run/inspect seam). `endWrite` releases the
    *  gesture's accepted business-write lifetime at the shell owner's terminal
    *  settlement (M4 PR4). */
@@ -1583,6 +1585,10 @@ export function createSubmissionController<ExactAgent extends SubmissionAgentLik
           shouldConsumeAdvertisedMiss,
           isIndeterminateSkillWrite: (error) => isIndeterminateSkillWrite(error),
           startArtifactSave: (name) => deps.artifacts.start(name, sideAgent ?? agent),
+          ...(deps.onHostCommandSucceeded === undefined ? {} : {
+            onHostCommandSucceeded: (name: string, targetScope: LiveSessionScope) =>
+              deps.onHostCommandSucceeded?.(name, targetScope),
+          }),
           submitPrompt: (submission, options) => deps.submissionRuntime.submitPrompt(
             submission,
             {

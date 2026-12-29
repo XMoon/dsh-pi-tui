@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -149,6 +149,7 @@ export type ProcessHostScenario =
   | 'acp-scoped-mcp-b1'
   | 'macos-cua'
   | 'worktree'
+  | 'timeline'
 
 export type QualificationAcpControl =
   | {
@@ -231,6 +232,8 @@ export interface StartProcessHostOptions {
   inspectWait?: true
   /** Opt-in only: the real worktree/worktreeUi rows over one Supervisor-owned Git checkout. */
   enableWorktree?: true
+  /** Opt-in only: the profile-selected Timeline bundle and its Host toggle fixture. */
+  enableTimeline?: true
 }
 
 export interface SplitProcessHostHandle {
@@ -2354,6 +2357,7 @@ class ProcessScene implements SplitProcessScene {
       ...(options.acpCrash === undefined ? {} : { acpCrash: options.acpCrash }),
       ...(options.inspectWait === undefined ? {} : { inspectWait: options.inspectWait }),
       ...(options.enableWorktree === undefined ? {} : { enableWorktree: options.enableWorktree }),
+      ...(options.enableTimeline === undefined ? {} : { enableTimeline: options.enableTimeline }),
     }, 600_000)
     const host: SplitProcessHostHandle = {
       hostId: String(payload.hostId),
@@ -3285,6 +3289,44 @@ export async function createSplitProcessScene(options: {
   portPolicy?: 'auto' | number
 } = {}): Promise<SplitProcessScene> {
   return await createScene(options)
+}
+
+/**
+ * Ask the real Host Plugin Manager (through the timeline workload fixture's
+ * private control channel) to select/deselect the official Timeline profile
+ * bundle, then wait for its live reload settlement.
+ */
+export async function toggleTimelineBundle(
+  host: SplitProcessHostHandle,
+  id: string,
+  enabled: boolean,
+  timeoutMs = 120_000,
+): Promise<Record<string, any>> {
+  if (typeof host.workloadRoot !== 'string' || host.workloadRoot === '') {
+    throw new Error('toggleTimelineBundle: the Host has no workload root')
+  }
+  const controlDir = join(host.workloadRoot, 'timeline-control')
+  mkdirSync(controlDir, { recursive: true, mode: 0o700 })
+  writeFileSync(
+    join(controlDir, `${id}.json`),
+    `${JSON.stringify({ id, action: 'setBundleEnabled', enabled })}\n`,
+    { mode: 0o600, flag: 'wx' },
+  )
+  const resultPath = join(controlDir, `${id}.result.json`)
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (existsSync(resultPath)) {
+      const result = JSON.parse(readFileSync(resultPath, 'utf8')) as Record<string, any>
+      if (result.error !== undefined && result.error !== null) {
+        throw new Error(`toggleTimelineBundle(${String(enabled)}): ${JSON.stringify(result.error)}`)
+      }
+      return result
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`toggleTimelineBundle(${String(enabled)}): timed out waiting for Host Plugin Manager`)
+    }
+    await sleep(50)
+  }
 }
 
 const CLIENT_CLOSE_OWNER_KEYS = ['typert', 'connection', 'remote', 'fileUpload', 'sessions', 'jobs'] as const

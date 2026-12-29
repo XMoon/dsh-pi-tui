@@ -452,6 +452,11 @@ function main() {
         && pkg.peerDependencies?.['@deepseek-ai/dsh-client-store'] === undefined,
       `dependencies=${JSON.stringify(Object.fromEntries(storeClosure.map(name => [name, pkg.dependencies?.[name]])))}`
         + ` storePeer=${String(pkg.peerDependencies?.['@deepseek-ai/dsh-client-store'])}`)
+    check('published manifest does not declare the bundled Timeline headless closure as a dependency or peer',
+      pkg.dependencies?.['@deepseek-ai/dsh-timeline'] === undefined
+        && pkg.peerDependencies?.['@deepseek-ai/dsh-timeline'] === undefined,
+      `dependencies=${String(pkg.dependencies?.['@deepseek-ai/dsh-timeline'])}`
+        + ` peer=${String(pkg.peerDependencies?.['@deepseek-ai/dsh-timeline'])}`)
     const sourceDistribution = cli.dshDistribution === undefined
       ? undefined
       : loadDshDistribution({ mode: 'source', manifest: cli.dshDistribution, packageJson: pkg })
@@ -749,6 +754,7 @@ function main() {
     const storeChunks = []
     let externalDshImports = 0
     let externalCordisImports = 0
+    const externalTimelineImports = []
     for (const name of distMjs) {
       const text = readFileSync(join(extracted, name), 'utf8')
       const specifiers = specifiersOf(text)
@@ -757,6 +763,9 @@ function main() {
           externalStoreImports.push(`${name}: ${specifier}`)
         }
         if (/^@deepseek-ai\/dsh-/u.test(specifier)) externalDshImports += 1
+        if (specifier === '@deepseek-ai/dsh-timeline' || specifier.startsWith('@deepseek-ai/dsh-timeline/')) {
+          externalTimelineImports.push(`${name}: ${specifier}`)
+        }
         if (specifier === '@deepseek-ai/cordis') externalCordisImports += 1
       }
       if (text.includes('createSnapshotStore') && text.includes('defineStore')) storeChunks.push(name)
@@ -765,6 +774,8 @@ function main() {
       storeChunks.length === 1, storeChunks.join(', '))
     check('no dist module keeps a runtime external Store/Zustand/Immer import',
       externalStoreImports.length === 0, externalStoreImports.slice(0, 8).join(', '))
+    check('no dist module keeps a runtime external Timeline import',
+      externalTimelineImports.length === 0, externalTimelineImports.slice(0, 8).join(', '))
     check('other DSH runtime packages remain external',
       externalDshImports > 0 && externalCordisImports > 0,
       `dsh=${String(externalDshImports)} cordis=${String(externalCordisImports)}`)

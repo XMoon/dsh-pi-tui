@@ -340,7 +340,7 @@ export interface TranscriptToolMessage {
   /** The structured internal failure identity (`{name, code}`), when the
    * tool/result event carried one (e.g. `UserQuestionError` with
    * `ASK_CANCELLED` / `ASK_ABORTED` for a cancelled question flow). */
-  error?: { name: string; code: string }
+  error?: { name: string; code: string; reason?: string }
   /** PTC nested sub-calls, recursively attached to this card. */
   subCalls?: TranscriptToolMessage[]
   /** PTC sub-call identity (the durable `subCallId`), for tree rebuilds. */

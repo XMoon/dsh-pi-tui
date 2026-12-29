@@ -880,7 +880,16 @@ export class TranscriptFolder {
   private readonly ptcRootByCard = new WeakMap<TranscriptToolMessage, TranscriptToolMessage>()
   private readonly orphanSubCalls = new Map<string, {
     start?: { rootCallId: string; parentCallId: string; name: string; arguments: unknown }
-    settle?: { rootCallId: string; parentCallId: string; name: string; arguments: unknown; isError: boolean; content: readonly ContentBlock[] }
+    settle?: {
+      rootCallId: string
+      parentCallId: string
+      name: string
+      arguments: unknown
+      isError: boolean
+      content: readonly ContentBlock[]
+      meta?: TranscriptToolMessage['meta']
+      error?: TranscriptToolMessage['error']
+    }
   }>()
   /** Tool names by callId, for result pairing. */
   private readonly callNames = new Map<string, string>()
@@ -1245,6 +1254,8 @@ export class TranscriptFolder {
     arguments: unknown
     isError: boolean
     content: readonly ContentBlock[]
+    meta?: TranscriptToolMessage['meta']
+    error?: TranscriptToolMessage['error']
   }): void {
     const child = this.pendingSubCalls.get(subCallId)
     if (child !== undefined) {
@@ -1258,6 +1269,8 @@ export class TranscriptFolder {
       child.status = data.isError === true ? 'error' : 'ok'
       child.result = text
       child.resultBlocks = data.content
+      if (data.meta !== undefined) child.meta = data.meta
+      if (data.error !== undefined) child.error = data.error
       this.pendingSubCalls.delete(subCallId)
       // The nested card's own body changed in place; the rooted refresh below
       // stamps the top-level card that the client actually materializes.
@@ -5999,6 +6012,8 @@ export class TranscriptFolder {
           arguments: unknown
           isError: boolean
           content: readonly ContentBlock[]
+          meta?: TranscriptToolMessage['meta']
+          error?: TranscriptToolMessage['error']
         }
         this.settleSubCall(data.subCallId, {
           rootCallId: data.rootCallId,
@@ -6007,6 +6022,8 @@ export class TranscriptFolder {
           arguments: data.arguments,
           isError: data.isError,
           content: data.content,
+          ...(data.meta === undefined ? {} : { meta: data.meta }),
+          ...(data.error === undefined ? {} : { error: data.error }),
         })
         break
       }

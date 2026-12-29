@@ -97,6 +97,17 @@ import type { QueueManagerController, QueueManagerPresentation } from './app/que
 import { DockWorktree, type DockWorktreeAction, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
 import { WorktreePanel, worktreeOverlayGeometry } from './tui/worktree/worktree-panel.ts'
 import type { WorktreeController, WorktreePresentation } from './app/worktree/controller.ts'
+import {
+  parseTimelineReceipt,
+  timelineActionDisplay,
+  timelineFoldedPreview,
+  timelineReceiptBodyLines,
+  timelineReceiptDelta,
+} from './tui/timeline/receipt-presentation.ts'
+import type { TimelineController, TimelinePresentation } from './app/timeline/controller.ts'
+import { TimelinePanel, timelineOverlayGeometry } from './tui/timeline/timeline-panel.ts'
+import { formatTimelineDockLine } from './tui/timeline/format.ts'
+import { peekTimelineHeadless } from './runtime/timeline/loader.ts'
 // The generic overlay frame now lives in the TUI component layer; the stable
 // facade export stays here for existing consumers (TS4 plan §19).
 export { Frame } from './tui/components/frame.ts'
@@ -3367,6 +3378,8 @@ interface MessageComponentEntry {
   subCallExpandedRev?: number
   /** The PTC subtree mutation revision at build time (cache key). */
   subtreeRevision?: number
+  /** The historical Timeline receipt cache revision at build time. */
+  timelineReceiptRevision?: number
   error?: { name: string; code: string }
   /** Compaction card facts (kind 'compaction'). */
   items?: number
@@ -5011,6 +5024,17 @@ export class TuiApp {
   private worktreeScreen: TuiMainScreen | TuiAltScreen | undefined
   private worktreeGeometryKey: string | undefined
   private worktreePointerGeometryRevision = 0
+  /** Native Timeline controller + receipt cache invalidation revision. */
+  private timelineController: TimelineController | undefined
+  private timelinePresentationObject: TimelinePresentation | undefined
+  private timelineReceiptRevision = 0
+  private timelineOverlay: OverlayHandle | undefined
+  private timelineFrame: ResponsiveOverlayFrame | undefined
+  private timelinePanel: TimelinePanel | undefined
+  private timelineScreen: TuiMainScreen | TuiAltScreen | undefined
+  private timelineGeometryKey: string | undefined
+  private timelineReceiptReady = false
+  private timelineDecimals = 2
   private worktreeDockPaint:
     | {
         readonly version: number
@@ -5927,6 +5951,7 @@ export class TuiApp {
         this.syncAutoResumeOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
         this.syncWorktreeOverlayGeometry()
+        this.syncTimelineOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -7354,6 +7379,8 @@ export class TuiApp {
       () => this.closeQueueManager(),
       () => this.closeWorktreeOverlay(),
       () => this.detachWorktreeController(),
+      () => this.closeTimelineOverlay(),
+      () => this.detachTimelineController(),
       () => this.closeAutoResumeOverlay(),
       () => { this.quickProbeEpoch += 1; this.quickProbePending = false; this.quickTaskLeave?.() },
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
@@ -13908,9 +13935,13 @@ export class TuiApp {
    * and Activity consume this ONE bridge — no divergent focus/activity
    * action paths. */
   private compactActionPresentationFor(action: CompactActionSource | undefined): CompactActionPresentation | undefined {
-    return action === undefined
-      ? undefined
-      : compactActionPresentation(action, { presenter: this.present, cwd: this.workspaceRoot })
+    if (action === undefined) return undefined
+    const presentation = compactActionPresentation(action, { presenter: this.present, cwd: this.workspaceRoot })
+    if (action.kind !== 'tool' || action.message.status !== 'ok') return presentation
+    const receipt = parseTimelineReceipt(action.message.meta)
+    return receipt === undefined
+      ? presentation
+      : { ...presentation, display: timelineActionDisplay(receipt, this.timelineReceiptDecimals()) }
   }
 
   /** Get (or rebuild) the FocusActivityComponent for one turn: rebuilds
@@ -18036,6 +18067,33 @@ export class TuiApp {
   }
 
   /** Resolve a painted Todo dock/panel row to its presentation target. */
+  private fullscreenTodoTop(
+    snapshot: {
+      termRows: number
+      footerHeight: number
+      editorHeight: number
+      workingHeight: number
+      queueHeight: number
+      worktreeDockHeight: number
+      goalHeight: number
+      todoHeight: number
+      dockHeight: number
+      widgetAboveHeight: number
+      widgetBelowHeight: number
+      taskQuickHeight: number
+      draftPreviewHeight: number
+    },
+  ): number {
+    const todoBottom = Math.max(0, Math.min(snapshot.termRows,
+      snapshot.termRows - snapshot.taskQuickHeight - snapshot.footerHeight
+      - snapshot.widgetBelowHeight
+      - snapshot.editorHeight
+      - snapshot.draftPreviewHeight
+      - snapshot.widgetAboveHeight - snapshot.workingHeight
+      - snapshot.queueHeight - snapshot.goalHeight))
+    return Math.max(0, todoBottom - snapshot.todoHeight)
+  }
+
   private fullscreenTodoHit(
     snapshot: {
       termRows: number
@@ -18066,7 +18124,7 @@ export class TuiApp {
       - snapshot.draftPreviewHeight
       - snapshot.widgetAboveHeight - snapshot.workingHeight
       - snapshot.queueHeight - snapshot.goalHeight))
-    const todoTop = Math.max(0, todoBottom - snapshot.todoHeight)
+    const todoTop = this.fullscreenTodoTop(snapshot)
     if (snapshot.dockHeight > 0 && y >= todoTop - snapshot.dockHeight && y < todoTop) return 'todo:dock'
     if (todoTop < todoBottom && y >= todoTop && y < todoBottom) return 'todo:panel'
     return undefined
@@ -18083,6 +18141,8 @@ export class TuiApp {
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) return undefined
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
+      if (this.timelineController?.hasActiveTree() === true
+        || this.timelineController?.isOverlayOpen() === true) return undefined
       return {
         owner,
         ownerId: todoHit,
@@ -18152,6 +18212,8 @@ export class TuiApp {
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) return
     if (snapshot.columns !== pressed.columns || snapshot.termRows !== pressed.termRows) return
     if (pressed.target === 'todo') {
+      if (this.timelineController?.hasActiveTree() === true
+        || this.timelineController?.isOverlayOpen() === true) return
       const todoHit = this.fullscreenTodoHit(snapshot, y)
       if (todoHit !== pressed.ownerId) return
       if (todoHit === 'todo:dock') this.toggleTodoPanel()
@@ -18358,6 +18420,10 @@ export class TuiApp {
     // for a dock press.
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
+      if (this.timelineOwnsDock()) {
+        const dockRow = this.fullscreenTodoTop(snapshot) - snapshot.dockHeight
+        if (todoHit === 'todo:panel' || y !== dockRow) return
+      }
       this.fullscreenCellGesture = {
         ownerId: todoHit,
         row: 0,
@@ -18645,6 +18711,13 @@ export class TuiApp {
     // A panel click runs the compact → full list → summary presentation loop.
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
+      if (this.timelineOwnsDock()) {
+        const dockRow = this.fullscreenTodoTop(snapshot) - snapshot.dockHeight
+        if (todoHit === 'todo:panel' || y !== dockRow) {
+          this.fullscreenCellGesture = undefined
+          return
+        }
+      }
       // The dock and the panel are ONE coalescing family, and the first
       // click MUTATES the layout (the dock vanishes, the panel takes its
       // rows): a rapid second click at the same coordinate would land on
@@ -19749,7 +19822,10 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
-    if (mode !== undefined) this.worktreeController?.closeOverlay()
+    if (mode !== undefined) {
+      this.worktreeController?.closeOverlay()
+      this.timelineController?.closeOverlay()
+    }
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       if (this.viewerMode === undefined) return
@@ -19859,7 +19935,10 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
-    if (mode !== undefined) this.worktreeController?.closeOverlay()
+    if (mode !== undefined) {
+      this.worktreeController?.closeOverlay()
+      this.timelineController?.closeOverlay()
+    }
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       const leaving = this.sideMode
@@ -23329,6 +23408,7 @@ export class TuiApp {
         entry.subtreeRevision = message.subtreeRevision
         entry.error = message.error
         entry.resultBlocks = message.resultBlocks
+        entry.timelineReceiptRevision = this.timelineReceiptRevision
         break
       case 'workflow':
         // The run status and the members array reference (replaced on every
@@ -23385,6 +23465,7 @@ export class TuiApp {
           || entry.result !== message.result || entry.meta !== message.meta
           || entry.subCalls !== message.subCalls
           || entry.subtreeRevision !== message.subtreeRevision
+          || entry.timelineReceiptRevision !== this.timelineReceiptRevision
           || ((message.subCalls?.length ?? 0) > 0 && entry.subCallExpandedRev !== this.subCallExpandedRevision)
           || entry.error !== message.error || entry.resultBlocks !== message.resultBlocks
       case 'workflow':
@@ -25043,6 +25124,7 @@ export class TuiApp {
       // summary is empty (e.g. an arg shape the generic derivation cannot
       // read). Web/skill/todo never need it — their headers are friendly.
       const foldedCall = headerSummary === '' ? sanitizedPhysicalLine(foldedCallPreview(message.name, message.args)) : ''
+      const timelineReceipt = message.status === 'ok' ? parseTimelineReceipt(message.meta) : undefined
       let resultPreview: string
       if (message.name === 'read') {
         resultPreview = readFoldedPreview(message.result)
@@ -25101,6 +25183,8 @@ export class TuiApp {
         // schedule error object's code), so it is NOT suppressed.
         const summary = foldedResultSummaryFor(message.name, message.result)
         resultPreview = summary === undefined || summary === '' ? '' : ` — ${summary}`
+      } else if (timelineReceipt !== undefined) {
+        resultPreview = timelineFoldedPreview(timelineReceipt, this.timelineReceiptDecimals())
       } else if (XML_ENVELOPE_RESULT_TOOLS.has(message.name) && message.result.trimStart().startsWith('<')) {
         // Defensive: every XML-envelope tool above (read/write/skill/
         // read_image) has its own parser branch, so this arm only fires
@@ -25235,8 +25319,8 @@ export class TuiApp {
     if (depth >= PTC_MAX_DEPTH) return 0
     let rows = 1
     const header = toolCardHeader(child.name, child.args, this.workspaceRoot)
-    const subTitle = sanitizedPhysicalLine(header.title)
-    const subSummary = sanitizedPhysicalLine(header.summary)
+    let subTitle = sanitizedPhysicalLine(header.title)
+    let subSummary = sanitizedPhysicalLine(header.summary)
     // The DISPLAY status: the durable lifecycle status plus the alpha.2
     // terminal contract (a trailing [exit code: N] / [killed by signal:
     // ...] marker renders a bash/pwsh child failed even when the tool call
@@ -25256,8 +25340,26 @@ export class TuiApp {
       : this.subCallExpanded.has(child.subCallId ?? '') || this.forcesSubCallExpandedTemporarily(child.subCallId ?? '')
     const disclosure = bodyExpanded ? '▼' : '▶'
     const icon = iconPrefix(toolIconSemantic(child.name), this.iconStyle)
-    const head = color.textDim(`${disclosure} ${icon}${subTitle}${subSummary === '' ? '' : ` ${subSummary}`}`)
     const pad = ' '.repeat(indent)
+    const timelineReceipt = child.status === 'ok' ? parseTimelineReceipt(child.meta) : undefined
+    const receiptDelta = timelineReceipt === undefined
+      ? ''
+      : ` · ${timelineReceiptDelta(timelineReceipt, this.timelineReceiptDecimals())}`
+    if (timelineReceipt !== undefined) {
+      // Long raw arguments must not hide the frozen receipt delta or the
+      // status pill at the right edge; budget the title/summary around them.
+      const fixed = visibleWidth(`${pad}${disclosure} ${icon}`) + visibleWidth(`${receiptDelta} ${pill}`)
+      const budget = Math.max(0, width - fixed)
+      if (visibleWidth(subTitle) + (subSummary === '' ? 0 : visibleWidth(subSummary) + 1) > budget) {
+        if (visibleWidth(subTitle) >= budget) {
+          subTitle = truncateToWidth(subTitle, Math.max(1, budget), '…')
+          subSummary = ''
+        } else {
+          subSummary = truncateToWidth(subSummary, Math.max(0, budget - visibleWidth(subTitle) - 1), '…')
+        }
+      }
+    }
+    const head = color.textDim(`${disclosure} ${icon}${subTitle}${subSummary === '' ? '' : ` ${subSummary}`}${receiptDelta}`)
     const subHeadRow = truncateToWidth(`${pad}${head} ${pill}`, width, '…')
     card.addChild(new Text(subHeadRow, 0, 0, undefined, prefixedSelectionRows([subHeadRow], [visibleWidth(pad)])))
     hits.push({ top: row, height: 1, subCallId: child.subCallId ?? '' })
@@ -25356,7 +25458,17 @@ export class TuiApp {
           rows += contentRows
         }
       }
-      if (isVisualToolName(child.name)) {
+      if (timelineReceipt !== undefined) {
+        const resultStart = row + rows
+        const receiptLines = timelineReceiptBodyLines(timelineReceipt, this.timelineReceiptDecimals())
+        regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + receiptLines.length, enumerable: false })
+        const resultPrefix = `${pad}  `
+        for (const line of receiptLines) {
+          const resultRow = truncateToWidth(`${resultPrefix}${color.textDim(sanitizeDisplayText(line))}`, width, '…')
+          card.addChild(new Text(resultRow, 0, 0, undefined, prefixedSelectionRows([resultRow], [visibleWidth(resultPrefix)])))
+          rows += 1
+        }
+      } else if (isVisualToolName(child.name)) {
         const resultStart = row + rows
         const rendered = this.renderVisualChildBody(card, child, width, indent, bodyExpanded)
         regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + rendered, enumerable: false })
@@ -26011,6 +26123,15 @@ export class TuiApp {
       if (message.result !== '') {
         this.addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
       }
+      return
+    }
+    const timelineReceipt = message.status === 'ok' ? parseTimelineReceipt(message.meta) : undefined
+    if (timelineReceipt !== undefined) {
+      this.addContiguousTextRows(
+        card,
+        timelineReceiptBodyLines(timelineReceipt, this.timelineReceiptDecimals())
+          .map(line => color.textDim(sanitizeDisplayText(line))),
+      )
       return
     }
 
@@ -26850,6 +26971,7 @@ export class TuiApp {
         this.syncAutoResumeOverlayGeometry()
         this.syncSessionHubOverlayGeometry()
         this.syncWorktreeOverlayGeometry()
+        this.syncTimelineOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -26971,6 +27093,15 @@ export class TuiApp {
 
   /** Toggle the todo panel between the transcript and the editor. */
   toggleTodoPanel(): boolean {
+    if (this.timelineController?.isOverlayOpen() === true) {
+      this.timelineController.closeOverlay()
+      return false
+    }
+    if (this.timelineController?.hasActiveTree() === true) {
+      if (!this.timelineEntryAllowed()) return false
+      this.timelineController.openFromDock()
+      return false
+    }
     this.todoPanelVisible = !this.todoPanelVisible
     // Hiding resets the expansion: the next todo-toggle shows the compact panel.
     if (!this.todoPanelVisible) this.todoExpanded = false
@@ -27168,6 +27299,7 @@ export class TuiApp {
    * full list). Shared by renderDock and the extension state mirror
    * (P1-5). */
   private todoSummaryText(todos: readonly TodoItem[] = this.displayTodos()): string {
+    if (this.timelineController?.hasActiveTree() === true) return ''
     if (this.todoPanelVisible || todos.length === 0) return ''
     const active = todos.filter(todo => todo.status !== 'completed')
     const done = todos.length - active.length
@@ -28184,6 +28316,14 @@ export class TuiApp {
    * — every fact has exactly one home.
    */
   private renderDock(): void {
+    const timelineLine = this.timelineDockLine(this.terminal.columns)
+    if (timelineLine !== '') {
+      this.extensionHost?.setDockMaxRows(1)
+      const extensionDock = this.extensionHost?.dockText() ?? ''
+      this.dock.setText(extensionDock === '' ? timelineLine : `${timelineLine}\n${extensionDock}`)
+      this.requestRender()
+      return
+    }
     // While the todo panel is expanded the summary would sit directly on
     // top of the full list it summarizes — drop it so the panel's own
     // border rule is the single boundary.
@@ -30486,6 +30626,48 @@ export class TuiApp {
    * PiTui surface. Exactly one surface is mounted per process; the controller
    * attaches once here and its `present()` drives the Dock and overlay below.
    */
+  /** Current Timeline display precision for historical receipt presentation. */
+  private timelineReceiptDecimals(): number {
+    return this.timelineController?.settingsSnapshot().progressDecimals ?? 2
+  }
+
+  /** Rebuild cached tool cards after lazy Timeline receipt support/settings change. */
+  invalidateTimelineReceipts(): void {
+    this.timelineReceiptRevision += 1
+    if (this.disposed) return
+    this.rebuildMessages('other')
+  }
+
+  /** Install the application-level native Timeline controller on this surface. */
+  attachTimelineController(controller: TimelineController): void {
+    const previous = this.timelineController
+    const previousPresentation = this.timelinePresentationObject
+    if (previous !== undefined && previousPresentation !== undefined && previous !== controller) {
+      previous.detach(previousPresentation)
+    }
+    this.timelineController = controller
+    const presentation: TimelinePresentation = {
+      present: () => this.presentTimeline(),
+      retire: () => {
+        this.closeTimelineOverlay()
+        this.renderDock()
+      },
+      entryAllowed: () => this.timelineEntryAllowed(),
+    }
+    this.timelinePresentationObject = presentation
+    controller.attach(presentation)
+  }
+
+  private detachTimelineController(): void {
+    const controller = this.timelineController
+    const presentation = this.timelinePresentationObject
+    this.timelineController = undefined
+    this.timelinePresentationObject = undefined
+    this.closeTimelineOverlay()
+    if (controller !== undefined && presentation !== undefined) controller.detach(presentation)
+    this.renderDock()
+  }
+
   attachWorktreeController(controller: WorktreeController): void {
     const previous = this.worktreeController
     const previousPresentation = this.worktreePresentationObject
@@ -30680,6 +30862,179 @@ export class TuiApp {
     this.worktreePanel = undefined
     this.worktreeScreen = undefined
     this.worktreeGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    panel?.dispose()
+  }
+
+  /** Whether the active Timeline tree currently owns the single dock row. */
+  private timelineOwnsDock(): boolean {
+    return this.timelineController?.hasActiveTree() === true
+  }
+
+  /** Whether the Timeline overlay may open over the current surface chrome. */
+  private timelineEntryAllowed(): boolean {
+    if (this.disposed) return false
+    if (this.timelineOverlay !== undefined || this.timelinePanel !== undefined) return false
+    if (this.overlayBroker.hasFocusedOverlay()) return false
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
+    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
+    return true
+  }
+
+  /** Current Timeline dock line (empty when no active tree owns the dock). */
+  private timelineDockLine(width: number): string {
+    const controller = this.timelineController
+    if (controller === undefined) return ''
+    const summary = controller.dockSummary()
+    if (summary === undefined) return ''
+    return formatTimelineDockLine(
+      summary,
+      controller.settingsSnapshot(),
+      width,
+      this.keybindings.keyHint('app.todo.toggle'),
+    )
+  }
+
+  /** Commit controller state to the dock, chrome and mounted overlay. */
+  private presentTimeline(): void {
+    if (this.disposed) return
+    const controller = this.timelineController
+    if (controller === undefined) {
+      this.closeTimelineOverlay()
+      return
+    }
+    if (controller.hasActiveTree() && (this.todoPanelVisible || this.todoExpanded)) {
+      this.todoPanelVisible = false
+      this.todoExpanded = false
+      this.renderTodoPanel()
+    }
+    const headlessReady = peekTimelineHeadless() !== undefined
+    const decimals = controller.settingsSnapshot().progressDecimals
+    if (headlessReady !== this.timelineReceiptReady || decimals !== this.timelineDecimals) {
+      this.timelineReceiptReady = headlessReady
+      this.timelineDecimals = decimals
+      this.invalidateTimelineReceipts()
+    }
+    this.syncExtensionState()
+    this.renderDock()
+    this.renderFooter()
+    this.requestRender()
+    if (controller.isOverlayOpen()) this.presentTimelineOverlay()
+    else this.closeTimelineOverlay()
+  }
+
+  private presentTimelineOverlay(): void {
+    if (this.disposed) return
+    const controller = this.timelineController
+    if (controller === undefined || !controller.isOverlayOpen()) {
+      this.closeTimelineOverlay()
+      return
+    }
+    if (this.timelinePanel === undefined) {
+      this.mountTimelinePanel(controller)
+      return
+    }
+    if (this.timelineScreen !== this.activeScreen) return
+    this.requestRender()
+  }
+
+  private mountTimelinePanel(controller: TimelineController): void {
+    const panel = new TimelinePanel({
+      controller,
+      requestRender: () => this.requestRender(),
+      screen: () => this.activeScreen,
+      close: () => { controller.closeOverlay() },
+      isToggleAction: data => this.keybindings.matches(data, 'app.todo.toggle'),
+      displayTodos: () => this.displayTodos(),
+    })
+    const frame = this.createTimelineFrame(panel)
+    const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    this.timelinePanel = panel
+    this.timelineFrame = frame
+    this.timelineScreen = this.activeScreen
+    this.timelineGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.timelinePanel !== panel) return
+            const next = this.createTimelineFrame(panel)
+            this.timelineFrame = next
+            this.timelineScreen = this.activeScreen
+            const live = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
+            this.timelineGeometryKey = live.key
+            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.timelinePanel === panel) {
+        this.timelinePanel = undefined
+        this.timelineFrame = undefined
+        this.timelineScreen = undefined
+        this.timelineGeometryKey = undefined
+      }
+      panel.dispose()
+      throw error
+    }
+    if (this.timelinePanel !== panel) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
+    this.timelineOverlay = handle
+  }
+
+  private createTimelineFrame(panel: TimelinePanel): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      panel,
+      () => {
+        const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  private syncTimelineOverlayGeometry(): void {
+    const panel = this.timelinePanel
+    const handle = this.timelineOverlay
+    const screen = this.timelineScreen
+    if (panel === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    if (geometry.key === this.timelineGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.timelineGeometryKey = geometry.key
+    const frame = this.createTimelineFrame(panel)
+    this.timelineFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
+  /** Close the live Timeline overlay (idempotent). */
+  closeTimelineOverlay(): void {
+    const overlay = this.timelineOverlay
+    const panel = this.timelinePanel
+    this.timelineOverlay = undefined
+    this.timelineFrame = undefined
+    this.timelinePanel = undefined
+    this.timelineScreen = undefined
+    this.timelineGeometryKey = undefined
     if (overlay !== undefined) this.overlayRemounts.delete(overlay)
     overlay?.hide()
     panel?.dispose()
@@ -31416,6 +31771,7 @@ export class TuiApp {
       }
     }
     this.worktreeController?.closeOverlay()
+    this.timelineController?.closeOverlay()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
@@ -32159,6 +32515,7 @@ export class TuiApp {
   ): WorkspaceLeaseRecord {
     this.assertWorkspaceLeaseAvailable(kind === 'settings' ? 'Settings' : kind === 'sessions' ? 'Sessions' : kind === 'image' ? 'Image' : 'Schedule')
     this.worktreeController?.closeOverlay()
+    this.timelineController?.closeOverlay()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()

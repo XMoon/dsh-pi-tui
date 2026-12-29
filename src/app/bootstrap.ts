@@ -39,6 +39,7 @@ import { createSessionPolicyObservation } from './command/session-policy-observa
 import { createSettingsRuntime } from './surface/settings-runtime.ts'
 import { QueueManagerController, queueManagerCommandResult } from './queue/manager.ts'
 import { WorktreeController } from './worktree/controller.ts'
+import { TimelineController } from './timeline/controller.ts'
 import { createApplicationEvents, type ApplicationEventsOwner } from './surface/application-events.ts'
 import { createPastedImageIntakeOwner } from './surface/pasted-image-intake.ts'
 import { createClientActions } from './surface/client-actions.ts'
@@ -2417,6 +2418,8 @@ export function applyRunnerWithRuntime(
      *  surface-lifecycle closures; instantiated after the submission runtime
      *  binds. */
     let worktreeController: WorktreeController | undefined
+    /** Native Timeline controller: hoisted before the submission command hook. */
+    let timelineController: TimelineController | undefined
     // A5b-3b-2: the command authority/state machine + the TuiCommandRunner
     // facade owner. Constructed before the surface cleanup closure can run; the
     // runner facade is built later, after the semantic command runtime binds.
@@ -3441,6 +3444,7 @@ export function applyRunnerWithRuntime(
       disposeModelDirectory: () => disposeModelDirectory?.(),
       disposeSessionScheduleObserver: () => sessionScheduleObserver?.dispose(),
       disposeWorktree: () => worktreeController?.dispose(),
+      disposeTimeline: () => timelineController?.dispose(),
       disposeViewer: () => viewerRef?.dispose(),
       disposeSideSurface: () => sideSurfaceRef?.dispose(),
       cleanupBeforeRetirement: () => companionSide !== undefined
@@ -3807,6 +3811,9 @@ export function applyRunnerWithRuntime(
         clearError: (ref) => extensionService?._clearRegistryError(ref as { slot: string; id: string; owner: string }),
       },
       artifacts: { start: (name, agent) => artifacts.start(name, agent) },
+      onHostCommandSucceeded: (name, commandScope) => {
+        if (name === 'timeline') timelineController?.openFromCommand(commandScope)
+      },
       shell: {
         isAvailable: () => localShell.isAvailable(),
         capturePlacement: () => localShell.capturePlacement(),
@@ -4827,6 +4834,45 @@ export function applyRunnerWithRuntime(
         isCleanedUp: () => cleanedUp,
       })
       surface.attachWorktreeController(worktreeController)
+    }
+    if (!tspRendererActive) {
+      timelineController = new TimelineController({
+        port: backend.timeline,
+        pluginManager: backend.pluginManager,
+        connectionGeneration: {
+          getSnapshot: () => remoteSources.commandSource.connectionGeneration(),
+          subscribe: listener => remoteSources.commandSource.subscribeConnectionGeneration(listener),
+        },
+        resolveSubject: () => {
+          if (sideSurfaceRef?.isActive() === true) {
+            const sessionId = sideSurfaceRef.activeSideSessionId()
+            if (sessionId !== undefined) {
+              return { kind: 'side', sessionId, lockedCompanion: companionSide !== undefined }
+            }
+          }
+          if (viewer.isViewing()) {
+            const viewed = viewer.read()
+            if (viewed !== undefined) return { kind: 'subagent', sessionId: viewed.id, lockedCompanion: false }
+          }
+          const sessionId = ownership.currentSessionId()
+          return sessionId === undefined ? undefined : { kind: 'main', sessionId, lockedCompanion: false }
+        },
+        observeMainBinding: (sessionId, listener) => remoteSources.sessionFacts.observeMainBinding(sessionId, listener),
+        captureTransportToken: sessionId => remoteSources.sessionFacts.captureTransportToken(sessionId),
+        isTransportTokenCurrent: (sessionId, token) => remoteSources.sessionFacts.isTransportTokenCurrent(sessionId, token),
+        captureScope: () => activeSurfaceScope.capture(),
+        isScopeCurrent: scope => activeSurfaceScope.isCurrent(scope),
+        subscribeOwnership: listener => ownership.subscribeScopeInvalidation(listener),
+        subscribeViewer: listener => viewer.subscribeSubjectChange(listener),
+        subscribeSide: listener => sideSurfaceRef?.subscribeSubjectChange(listener) ?? (() => {}),
+        withWriter: (scope, task) => activeSurfaceScope.withWriter(scope, task),
+        runOwned: (label, task) => {
+          runOwned(label, task, { diag, sessionId: () => ownership.currentSessionId() })
+        },
+        notify: (message, kind) => surface.display.notify(message, kind),
+        isCleanedUp: () => cleanedUp,
+      })
+      surface.attachTimelineController(timelineController)
     }
     const normalRemoteActivationEligible = startupSettlement?.normalPublicLaunch === true
       && configuredExactSessionId === undefined

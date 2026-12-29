@@ -157,6 +157,7 @@ const peers = new Set(Object.keys(rootPkg.peerDependencies ?? {}))
 const INLINE_BUILD_INPUTS = new Map([
   ['@deepseek-ai/dsh-client-store', 'Client platform Store'],
   ['@deepseek-ai/dsh-util-text-search', 'official text search'],
+  ['@deepseek-ai/dsh-timeline', 'official Timeline headless closure'],
 ])
 for (const imported of [...srcImports].sort()) {
   const inlineLabel = INLINE_BUILD_INPUTS.get(imported)
@@ -185,6 +186,9 @@ check('bundled Client Store is not a runtime dependency', rootPkg.dependencies?.
   String(rootPkg.dependencies?.['@deepseek-ai/dsh-client-store']))
 check('bundled official text search is not a runtime dependency', rootPkg.dependencies?.['@deepseek-ai/dsh-util-text-search'] === undefined,
   String(rootPkg.dependencies?.['@deepseek-ai/dsh-util-text-search']))
+check('bundled official Timeline headless closure is not a runtime dependency',
+  rootPkg.dependencies?.['@deepseek-ai/dsh-timeline'] === undefined,
+  String(rootPkg.dependencies?.['@deepseek-ai/dsh-timeline']))
 
 // 9. The M0–M11 pluginization contract survives the root-package migration:
 //    the public SDK subpaths and their tsdown entries must all stay present.

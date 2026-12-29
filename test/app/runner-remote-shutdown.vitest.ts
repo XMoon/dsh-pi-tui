@@ -341,6 +341,7 @@ test('a throwing real generation unsubscribe cannot truncate the root teardown',
   await host.harness.create(SessionId(mainId), { provider: 'smoke', model: 'smoke' }, { cwd: host.anchorDir })
 
   const failure = new Error('m3-6-pr3 generation unsubscribe exploded')
+  let generationSubscribes = 0
   let generationUnsubscribes = 0
   let transport: TransportDisposalObserver | undefined
   // Observe the PRODUCTION coordinator disposal directly (a call-through
@@ -366,6 +367,7 @@ test('a throwing real generation unsubscribe cannot truncate the root teardown',
       const originalSubscribe = commandSource.subscribeConnectionGeneration.bind(commandSource)
       commandSource.subscribeConnectionGeneration = (listener) => {
         const realUnsubscribe = originalSubscribe(listener)
+        generationSubscribes += 1
         return () => {
           realUnsubscribe()
           generationUnsubscribes += 1
@@ -378,8 +380,10 @@ test('a throwing real generation unsubscribe cannot truncate the root teardown',
 
   await fixture.runnerFiberDispose()
 
-  assert.equal(generationUnsubscribes, 3,
-    'the progress watch, recall watch and command catalog each released their own official generation subscription once')
+  assert.ok(generationSubscribes >= 4,
+    `the progress watch, recall watch, command catalog and Timeline controller each subscribed (got ${String(generationSubscribes)})`)
+  assert.equal(generationUnsubscribes, generationSubscribes,
+    'every official generation subscription (including mounted Worktree/Timeline controllers) released exactly once')
   assert.equal(coordinatorDisposals.length, 1,
     'the production catalog coordinator disposed exactly once despite the throwing unsubscribe')
   assert.ok(transport !== undefined, 'the transport observer was installed')
