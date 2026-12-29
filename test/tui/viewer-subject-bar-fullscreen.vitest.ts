@@ -409,9 +409,12 @@ test('a very long main session title never pushes the bar or editor out of a sho
   const barY = plain.findIndex(line => line.includes('‹'))
   assert.equal(barY, 1, `the subject bar must be the row under the header:\n${plain.join('\n')}`)
   assert.ok(plain[barY]!.includes('resea'), `the bar must keep an identifiable child label:\n${plain.join('\n')}`)
-  const editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1, `the editor top border must survive:\n${plain.join('\n')}`)
-  assert.ok(lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+  const promptRow = plain.findIndex(line => line.includes('❯'))
+  assert.ok(promptRow > 0, `the editor prompt must survive:\n${plain.join('\n')}`)
+  const topLine = plain[promptRow - 1] ?? ''
+  assert.ok(topLine.includes('── ') || topLine.includes('─'.repeat(10)),
+    `the editor top border must survive:\n${plain.join('\n')}`)
+  assert.ok(plain.slice(promptRow + 1).some(line => line.includes('─'.repeat(10))),
     `the editor bottom border must survive:\n${plain.join('\n')}`)
   app.setFullscreen(false)
   app.stop()

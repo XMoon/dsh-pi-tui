@@ -205,7 +205,11 @@ test('Working animates in the active surface, follows icon changes, and removes 
       const rows = (await viewport(vt)).split('\n')
       const index = rows.findIndex(row => row.includes('Working'))
       assert.ok(index >= 0)
-      assert.ok(rows[index + 1]?.includes('─'.repeat(10)))
+      assert.ok(rows[index]!.includes('── ') && rows[index]!.includes('─'.repeat(10)),
+        `working status must sit on the editor top border:\n${rows.join('\n')}`)
+      assert.ok(rows[index + 1]?.includes('❯'), `prompt row must follow the top border:\n${rows.join('\n')}`)
+      assert.ok(rows.slice(index + 1).some(row => row.includes('─'.repeat(10))),
+        `editor bottom border missing:\n${rows.join('\n')}`)
       return rows[index]!
     }
     const first = await working()

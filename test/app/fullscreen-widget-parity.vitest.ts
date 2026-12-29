@@ -862,7 +862,7 @@ const RICH_STATUS: StatusData = {
   },
 }
 
-for (const [rows, widgetRows] of [[12, 2], [10, 0]] as const) {
+for (const [rows, widgetRows] of [[12, 2], [10, 1], [9, 0]] as const) {
   test(`D-T15: at 80x${rows} the multirow footer and its critical hint survive while the widget zones yield to ${widgetRows} rows`, async () => {
     const h = makeHarness(80, rows)
     h.app.setStatus(RICH_STATUS)

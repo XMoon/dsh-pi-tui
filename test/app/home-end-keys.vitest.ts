@@ -22,6 +22,7 @@ import { applyHomeEndKeyMode, homeEndKeysModeOf } from '../../src/tui/keybinding
 import { registerTuiCommands, type TuiCommandRunner, type TuiSettingsLike } from '../../src/commands.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 import { DraftImageStore } from '../../src/client/media/image/draft-store.ts'
+import { darkColors } from '../../src/domain/display/theme.ts'
 import { TranscriptWindowController } from '../../src/domain/transcript/window.ts'
 import { TranscriptFolder } from '../../src/transcript.ts'
 import { TuiApp } from '../../src/tui-app.ts'
@@ -719,4 +720,43 @@ test('jump-to-latest indicator: a history click runs the host semantic jump back
   assert.equal(jumpCalls, 1, 'the semantic host action must run')
   assert.ok(!indicatorViewport(vt).some(line => line.includes('↓ Latest')), 'the indicator disappears at latest')
   app.dispose()
+})
+
+test('jump-to-latest indicator paints a padded pill, keeps its click target, and falls back to the border token without roleUserBg', async () => {
+  resetKeybindings()
+  const { vt, app } = startFullscreenApp()
+  try {
+    await vt.waitForRender()
+    app.scrollToTop({ disableFollow: true })
+    await vt.waitForRender()
+    const findPill = (rgb: number): { row: number; startCol: number; endCol: number; text: string } => {
+      const runs = vt.getRgbBackgroundRuns(rgb).filter(run => run.text.includes('↓ Latest'))
+      assert.equal(runs.length, 1, `expected one ↓ Latest pill with background #${rgb.toString(16)}`)
+      return runs[0]!
+    }
+    const run = findPill(0x2C2C2F)
+    assert.ok(run.text.startsWith(' '), `pill must pad the left edge: ${JSON.stringify(run.text)}`)
+    assert.ok(run.text.endsWith(' '), `pill must pad the right edge: ${JSON.stringify(run.text)}`)
+    assert.ok(run.text.includes('Ctrl+End'), `pill must keep the shortcut label: ${JSON.stringify(run.text)}`)
+
+    const keyOffset = run.text.indexOf('End')
+    const clickX = run.startCol + (keyOffset >= 0 ? keyOffset + 1 : run.text.trimEnd().length - 1)
+    clickIndicator(vt, clickX, run.row)
+    await vt.waitForRender()
+    assert.equal(app.fullscreenScrollForTest()?.isFollowingEnd, true,
+      'clicking the shortcut side of the pill must resume follow-end')
+
+    app.scrollToTop({ disableFollow: true })
+    await vt.waitForRender()
+    const customPalette = { ...darkColors }
+    delete customPalette.roleUserBg
+    app.applyPalette(customPalette)
+    await vt.waitForRender()
+    const fallback = findPill(0x5A5A5A)
+    assert.ok(fallback.text.startsWith(' ') && fallback.text.endsWith(' '),
+      `fallback pill must keep both padding cells: ${JSON.stringify(fallback.text)}`)
+  } finally {
+    app.applyTheme('dark')
+    app.dispose()
+  }
 })
