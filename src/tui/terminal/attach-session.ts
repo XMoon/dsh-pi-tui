@@ -598,33 +598,40 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
 
   const dispatchHandBack = (confirmed: boolean): void => {
     runDetached('terminal attach hand back', async () => {
+      let outcome: Awaited<ReturnType<TerminalPort['handBack']>> | undefined
+      let handBackError: unknown
+      let failed = false
       try {
-        const outcome = await options.port.handBack(options.sessionId, options.terminalId, confirmed, abort.signal)
-        if (outcomeReason !== undefined || abort.signal.aborted) return
-        if (outcome === 'needs-confirmation' && !confirmed) {
-          commitSettledMode(canHandBackInfo(lastInfo) ? 'handback-confirm' : 'normal')
-          requestStatusRedraw()
-          return
-        }
-        if (outcome === 'returned') {
-          commitSettledMode('normal')
-          if (!(lastInfo?.origin === 'agent' && lastInfo.control === 'agent')) {
-            setTransientNotice('Returned to Agent')
-          }
-          requestStatusRedraw()
-          return
-        }
-        commitSettledMode('normal')
-        setTransientNotice('Cannot hand back right now')
-        requestStatusRedraw()
+        outcome = await options.port.handBack(options.sessionId, options.terminalId, confirmed, abort.signal)
       } catch (error) {
-        if (outcomeReason !== undefined || abort.signal.aborted) return
-        commitSettledMode('normal')
-        setTransientNotice(`Hand back failed: ${sanitizeTitleText(safeErrorMessage(error))}`)
-        requestStatusRedraw()
+        failed = true
+        handBackError = error
       } finally {
         handBackInFlight = false
       }
+      if (outcomeReason !== undefined || abort.signal.aborted) return
+      if (failed) {
+        commitSettledMode('normal')
+        setTransientNotice(`Hand back failed: ${sanitizeTitleText(safeErrorMessage(handBackError))}`)
+        requestStatusRedraw()
+        return
+      }
+      if (outcome === 'needs-confirmation' && !confirmed) {
+        commitSettledMode(canHandBackInfo(lastInfo) ? 'handback-confirm' : 'normal')
+        requestStatusRedraw()
+        return
+      }
+      if (outcome === 'returned') {
+        commitSettledMode('normal')
+        if (!(lastInfo?.origin === 'agent' && lastInfo.control === 'agent')) {
+          setTransientNotice('Returned to Agent')
+        }
+        requestStatusRedraw()
+        return
+      }
+      commitSettledMode('normal')
+      setTransientNotice('Cannot hand back right now')
+      requestStatusRedraw()
     }, { diag, sessionId: () => options.sessionId })
   }
 

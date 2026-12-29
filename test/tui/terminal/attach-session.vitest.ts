@@ -885,6 +885,32 @@ test('handback-inflight ignores duplicate requests, survives prefix cancel, and 
   assert.equal(stream.sent.filter(item => item.type === 'write').length, 0)
 })
 
+test('an in-flight hand-back settling in prefix mode restores the h hand back hint', async () => {
+  for (const outcome of ['needs-confirmation', 'unavailable'] as const) {
+    const info = terminalInfo({ origin: 'agent', control: 'user' })
+    const { fixture } = await startWithInfo({}, info)
+    let resolveHandBack!: (value: typeof outcome) => void
+    fixture.port.handBack = () => new Promise<typeof outcome>((resolve) => { resolveHandBack = resolve })
+    fixture.stdin.emitData('\x1dh')
+    await vi.waitFor(() => assert.ok(statusBars(fixture).at(-1)!.includes('Handing back…')))
+    fixture.stdin.emitData('\x1d')
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('detach · Esc'), `prefix bar during in-flight:\n${bar}`)
+      assert.equal(bar.includes('h hand back'), false, 'in-flight prefix hides the ignored hand-back command')
+    })
+    resolveHandBack(outcome)
+    await vi.waitFor(() => {
+      const bar = statusBars(fixture).at(-1)!
+      assert.ok(bar.includes('h hand back'), `settled prefix bar restores hand back:\n${bar}`)
+    })
+    fixture.stdin.emitData('\x1b')
+    fixture.stdin.emitData('\x1dd')
+    assert.equal((await fixture.result).reason, 'detached')
+    assertTerminalRestored(fixture)
+  }
+})
+
 test('unavailable and rejected hand-back outcomes show a notice and keep the attach alive', async () => {
   {
     const { fixture } = await startWithInfo(
