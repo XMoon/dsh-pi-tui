@@ -41,6 +41,17 @@ function contentWidth(row: string): number {
   return visibleWidth(plain(row))
 }
 
+/** Both editor borders survive: anchor on the prompt row, because a busy
+ *  top border also carries the embedded working status at 20 columns. */
+function editorFrameVisible(lines: readonly string[]): boolean {
+  const rows = lines.map(plain)
+  const promptRow = rows.findIndex(line => line.includes('❯'))
+  if (promptRow <= 0) return false
+  const topLine = rows[promptRow - 1] ?? ''
+  return (topLine.includes('── ') || topLine.includes('─'.repeat(10)))
+    && rows.slice(promptRow + 1).some(line => line.includes('─'.repeat(10)))
+}
+
 /** A real extension host with one header badge contribution, wired into the app. */
 function startAppWithHeaderBadge(columns = 40): {
   vt: VirtualTerminal
@@ -184,8 +195,7 @@ test('20x10 fullscreen with a 200-char title keeps the editor on main AND in the
   main.app.setFullscreen(true)
   await main.vt.waitForRender()
   let lines = main.vt.getViewport()
-  let editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1 && lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+  assert.ok(editorFrameVisible(lines),
     `the MAIN editor frame must survive a 200-char title:\n${lines.map(plain).join('\n')}`)
   assert.ok(lines.map(plain)[0]!.startsWith('🐋'), 'the header owns row 0')
   main.app.setFullscreen(false)
@@ -206,8 +216,7 @@ test('20x10 fullscreen with a 200-char title keeps the editor on main AND in the
   const view = lines.map(plain)
   assert.equal(view.findIndex(line => line.includes('‹')), 1,
     `the subject bar must be the row under the one-line header:\n${view.join('\n')}`)
-  editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1 && lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+  assert.ok(editorFrameVisible(lines),
     `the CHILD editor frame must survive:\n${view.join('\n')}`)
   child.app.setFullscreen(false)
   child.app.dispose()
@@ -288,8 +297,7 @@ test('a host-less shrink to 20x10 with a long/multiline title keeps the editor a
   await main.vt.waitForRender()
   let lines = main.vt.getViewport()
   assert.equal(main.app.headerRenderRowsForTest().length, 1, 'MAIN: header one row after shrink')
-  let editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1 && lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+  assert.ok(editorFrameVisible(lines),
     `MAIN: the editor frame must survive the shrink:\n${lines.map(plain).join('\n')}`)
   main.app.setFullscreen(false)
   main.app.dispose()
@@ -311,8 +319,7 @@ test('a host-less shrink to 20x10 with a long/multiline title keeps the editor a
   assert.equal(child.app.headerRenderRowsForTest().length, 1, 'CHILD: header one row after shrink')
   assert.equal(view.findIndex(line => line.includes('‹')), 1,
     `CHILD: the subject bar must be the row under the header:\n${view.join('\n')}`)
-  editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1 && lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+  assert.ok(editorFrameVisible(lines),
     `CHILD: the editor frame must survive:\n${view.join('\n')}`)
   child.app.setFullscreen(false)
   child.app.dispose()

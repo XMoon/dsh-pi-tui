@@ -92,10 +92,15 @@ function assertPinnedChromeIntact(
   const lines = view.split('\n')
   // The editor frame must survive in full: both borders on screen near the
   // bottom (never pushed out or compressed).
-  const editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-  assert.ok(editorTop !== -1, `editor top border missing at ${columns}x${viewportRows}:\n${view}`)
+  const promptRow = lines.findIndex(line => line.includes('❯'))
+  assert.ok(promptRow > 0, `editor prompt missing at ${columns}x${viewportRows}:\n${view}`)
+  const topLine = lines[promptRow - 1] ?? ''
   assert.ok(
-    lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+    topLine.includes('── ') || topLine.includes('─'.repeat(10)),
+    `editor top border missing at ${columns}x${viewportRows}:\n${view}`,
+  )
+  assert.ok(
+    lines.slice(promptRow + 1).some(line => line.includes('─'.repeat(10))),
     `editor bottom border missing at ${columns}x${viewportRows}:\n${view}`,
   )
   // High-importance footer facts survive every width: the permission badge
@@ -170,11 +175,17 @@ test('the footer never clips out of a narrow fullscreen viewport', async () => {
 test.each([40, 20])('the armed Ctrl+D instruction preserves the footer and editor geometry at %i×10', async (columns) => {
   const { vt, app } = await startFullscreenApp(columns, 10)
   const baseline = [...app.footerRenderRowsForTest()]
-  const borderRows = (lines: string[]): number[] => lines
-    .map((line, row) => line.includes('─'.repeat(10)) ? row : -1)
-    .filter(row => row >= 0)
+  const borderRows = (lines: string[]): number[] => {
+    const promptRow = lines.findIndex(line => line.includes('❯'))
+    assert.ok(promptRow > 0, `editor prompt missing:\n${lines.join('\n')}`)
+    const topLine = lines[promptRow - 1] ?? ''
+    assert.ok(topLine.includes('── ') || topLine.includes('─'.repeat(10)),
+      `editor top border missing:\n${lines.join('\n')}`)
+    const bottomRow = lines.findIndex((line, row) => row > promptRow && line.includes('─'.repeat(10)))
+    assert.ok(bottomRow > promptRow, `editor bottom border missing:\n${lines.join('\n')}`)
+    return [promptRow - 1, bottomRow]
+  }
   const borders = borderRows(vt.getViewport())
-  assert.ok(borders.length >= 2, 'both editor borders must be visible before arming')
   vt.sendInput('\x04')
   await vt.waitForRender()
   const lines = vt.getViewport()
@@ -390,9 +401,12 @@ test('a fullscreen child subject keeps its one-row bar inside the footer budget 
     assert.equal(barRow, 1, `the bar must sit under the header (never in the transcript):\n${lines.join('\n')}`)
     assert.ok(plain[barRow]!.includes('resea'), `the bar must keep an identifiable child label:\n${lines.join('\n')}`)
     // The editor frame survives in full.
-    const editorTop = lines.findIndex(line => line.includes('─'.repeat(10)))
-    assert.ok(editorTop !== -1, `editor top border missing:\n${lines.join('\n')}`)
-    assert.ok(lines.slice(editorTop + 1).some(line => line.includes('─'.repeat(10))),
+    const promptRow = plain.findIndex(line => line.includes('❯'))
+    assert.ok(promptRow > 0, `editor prompt missing:\n${lines.join('\n')}`)
+    const topLine = plain[promptRow - 1] ?? ''
+    assert.ok(topLine.includes('── ') || topLine.includes('─'.repeat(10)),
+      `editor top border missing:\n${lines.join('\n')}`)
+    assert.ok(plain.slice(promptRow + 1).some(line => line.includes('─'.repeat(10))),
       `editor bottom border missing:\n${lines.join('\n')}`)
     // Every footer row the surface granted is actually painted in the viewport.
     const footerLines = [...app.footerRenderRowsForTest()]

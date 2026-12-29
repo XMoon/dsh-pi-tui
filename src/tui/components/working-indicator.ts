@@ -22,7 +22,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/components/working-indicator
  */
 
-import { Text } from '@xmoon76/pi-tui'
+import { Text, truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
 import { iconFor } from '../icons.ts'
 import type { IconStyle } from '../../domain/display/icons.ts'
 import { color } from '../theme/runtime.ts'
@@ -49,6 +49,14 @@ export interface WorkingIndicatorOptions {
   intervalMs?: number
   /** The label after the animated frame. */
   message?: string
+  /**
+   * When true, the working indicator is currently painted inside another
+   * component (the host TuiEditor's top border) and its own standalone row
+   * renders zero lines. Evaluated live on every render so a plugin editor
+   * handoff falls back to the standalone row automatically (matching pi's
+   * isEmbeddedStatus semantics) without extra state sync.
+   */
+  isEmbedded?: () => boolean
 }
 
 /** An animated suffix attached to the working row (e.g. an indeterminate
@@ -71,6 +79,7 @@ export class WorkingIndicator extends Text {
    * overwrite a custom indicator (plan §13.2). */
   private readonly customFrames: readonly string[] | undefined
   private readonly intervalMs: number
+  private readonly isEmbedded: (() => boolean) | undefined
   private message: string
   private currentFrame = 0
   private suffixFrames: readonly string[] = []
@@ -85,6 +94,48 @@ export class WorkingIndicator extends Text {
     this.frames = [...(options.frames ?? workingFramesFor('emoji'))]
     this.intervalMs = options.intervalMs ?? 500
     this.message = options.message ?? 'Working...'
+    this.isEmbedded = options.isEmbedded
+  }
+
+  /** The standalone row renders zero lines while the host editor paints the
+   * same state inside its top border. */
+  override render(width: number): readonly string[] {
+    if (this.isEmbedded?.() === true) return []
+    return super.render(width)
+  }
+
+  /** Render the single-line inline status used inside the editor's top
+   * border: frame + dim label + optional animation suffix, never a trailing
+   * space when the message is empty, truncated within `maxWidth` with the
+   * suffix dropped first when it does not fit. */
+  renderInBorder(maxWidth: number): string {
+    if (!this.active || maxWidth <= 0) return ''
+    const frame = this.frames[this.currentFrame] ?? ''
+    const label = this.message === '' ? '' : color.textDim(this.message)
+    const suffix = this.suffixFrames.length > 0 ? (this.suffixFrames[this.suffixFrame] ?? '') : ''
+    const body = [label, suffix].filter(part => part !== '').join(' ')
+    const full = frame === '' ? body : (body === '' ? frame : `${frame} ${body}`)
+    if (full === '') return ''
+    if (visibleWidth(full) <= maxWidth) return full
+    if (suffix !== '') {
+      const withoutSuffix = frame === '' ? label : (label === '' ? frame : `${frame} ${label}`)
+      if (visibleWidth(withoutSuffix) <= maxWidth) return withoutSuffix
+      const truncated = truncateToWidth(withoutSuffix, maxWidth, maxWidth <= 2 ? '' : '…')
+      return visibleWidth(truncated) === 0 ? '' : truncated
+    }
+    const truncated = truncateToWidth(full, maxWidth, maxWidth <= 2 ? '' : '…')
+    return visibleWidth(truncated) === 0 ? '' : truncated
+  }
+
+  /** Render only the animated frame inside the editor's top border. An
+   * emoji frame wider than `maxWidth` truncates to the empty string so the
+   * caller can fall back to the plain border. */
+  renderSpinnerInBorder(maxWidth: number): string {
+    if (!this.active || maxWidth <= 0) return ''
+    const frame = this.frames[this.currentFrame] ?? ''
+    if (frame === '') return ''
+    const truncated = truncateToWidth(frame, maxWidth, '')
+    return visibleWidth(truncated) === 0 ? '' : truncated
   }
 
   /** Replace the animation frames at runtime (an active indicator repaints

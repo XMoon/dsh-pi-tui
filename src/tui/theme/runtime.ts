@@ -72,6 +72,12 @@ export const color = {
   roleUserBg: (text: string) => currentPalette.roleUserBg === undefined
     ? text
     : chalk.bgHex(currentPalette.roleUserBg)(text),
+  /** Floating pill badge overlaid on transcript chrome (e.g. fullscreen
+   * `↓ Latest` jump affordance): explicit themed foreground + subtle surface
+   * fill so the clickable label reads cleanly over dense transcript rows. */
+  floatingPill: (text: string) => chalk
+    .hex(currentPalette.text)
+    .bgHex(currentPalette.roleUserBg ?? currentPalette.border)(text),
   shellMode: (text: string) => hex('shellMode')(text),
   /** Ordinary visible transcript-search occurrence: explicit themed ink on a
    * yellow block, separate from the current occurrence. */

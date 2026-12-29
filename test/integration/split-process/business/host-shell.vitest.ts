@@ -19,6 +19,7 @@ import { expect, test } from 'vitest'
 
 import {
   createSplitProcessScene,
+  splitComposerRegion,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessScene,
@@ -42,18 +43,7 @@ function shellQuote(value: string): string {
 }
 
 function splitFrame(frame: string): { composer: string; below: string } {
-  const lines = frame.split('\n')
-  const ruleIndices: number[] = []
-  for (let index = 0; index < lines.length; index += 1) {
-    if (/^─{10,}$/u.test(lines[index]!.trim())) ruleIndices.push(index)
-  }
-  if (ruleIndices.length < 2) return { composer: '', below: '' }
-  const top = ruleIndices.at(-2)!
-  const bottom = ruleIndices.at(-1)!
-  return {
-    composer: lines.slice(top + 1, bottom).join('\n'),
-    below: lines.slice(bottom + 1).join('\n'),
-  }
+  return splitComposerRegion(frame) ?? { composer: '', below: '' }
 }
 
 function composerRows(frame: string): string[] {

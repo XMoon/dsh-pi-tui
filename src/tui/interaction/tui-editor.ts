@@ -22,7 +22,7 @@
  * @module @xmoon76/dsh-pi-tui/tui/interaction/tui-editor
  */
 
-import { decodePrintableKey, Editor, matchesKey, truncateToWidth, type AutocompleteProvider, type EditorTheme, type SelectListLayoutOptions, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
+import { decodePrintableKey, Editor, matchesKey, truncateToWidth, visibleWidth, type AutocompleteProvider, type EditorTheme, type SelectListLayoutOptions, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from '@xmoon76/pi-tui'
 import { SelectedMarquee } from '../components/marquee.ts'
 import { color } from '../theme/runtime.ts'
 import { classifyFileCompletionContext } from '../file-completion/context.ts'
@@ -59,6 +59,15 @@ export interface TuiEditorRenderLayout {
 export interface TuiEditorPasteCommit {
   readonly text: string
   readonly span: PasteRangeSpan
+}
+
+/** The inline working status the host paints inside the editor's top border
+ *  when the host editor owns the seat. Structural so the editor never depends
+ *  on the concrete WorkingIndicator class. */
+export interface BorderWorkingStatus {
+  isActive(): boolean
+  renderInBorder(maxWidth: number): string
+  renderSpinnerInBorder(maxWidth: number): string
 }
 
 /** The flat UTF-16 caret offset of one editor position. */
@@ -132,12 +141,12 @@ function isFileCompletionContext(textBeforeCursor: string, line: number, shell: 
  * where the input starts (kimi paints unconditionally; the scroll
  * indicator makes the skip unambiguous here).
  */
-function injectEditorPrompt(lines: string[], mode: EditorInputMode): string[] {
+function injectEditorPrompt(lines: string[], mode: EditorInputMode, scrolled: boolean): string[] {
   if (lines.length < 3) return lines
-  // Top row: a plain border when the editor is at the top of the draft, a
-  // `─── ↑ N more ───` scroll indicator when scrolled. The ↑ never appears
-  // in a plain border.
-  if (lines[0]!.includes('↑')) return lines
+  // The base Editor's scrollOffset is recorded by renderTopBorder for this
+  // frame. Never sniff the border text: the embedded working label may
+  // contain `↑` and a narrow border may drop the overflow label entirely.
+  if (scrolled) return lines
   const first = lines[1]!
   if (first.length < PROMPT_WIDTH) return lines
   for (let i = 0; i < PROMPT_WIDTH; i++) {
@@ -166,13 +175,11 @@ function injectEditorPrompt(lines: string[], mode: EditorInputMode): string[] {
  * between the prompt and the (still positioned) cursor. Shell modes never
  * show a placeholder — the shell prompt itself is the affordance.
  */
-function injectEditorPlaceholder(lines: string[], placeholder: string, width: number): string[] {
+function injectEditorPlaceholder(lines: string[], placeholder: string, width: number, scrolled: boolean): string[] {
   if (lines.length < 3) return lines
-  // Top row: a plain border when the editor is at the top of the draft, a
-  // `─── ↑ N more ───` scroll indicator when scrolled. The ↑ never appears
-  // in a plain border — an empty draft is never scrolled, but the guard
-  // keeps the invariant cheap.
-  if (lines[0]!.includes('↑')) return lines
+  // Same scroll truth as injectEditorPrompt: the frame's hidden-line count,
+  // never the border text (an empty draft is never scrolled).
+  if (scrolled) return lines
   const first = lines[1]!
   if (first.length < PROMPT_WIDTH) return lines
   for (let i = 0; i < PROMPT_WIDTH; i++) {
@@ -186,6 +193,12 @@ function injectEditorPlaceholder(lines: string[], placeholder: string, width: nu
 }
 
 export class TuiEditor extends Editor {
+  /** Optional host working indicator rendered inside the top border. */
+  private workingStatusIndicator: BorderWorkingStatus | undefined
+  /** The hidden-line count recorded by the top-border render of the current
+   * frame; the prompt/placeholder injection reads this instead of sniffing
+   * the border glyphs. */
+  private topHiddenLines = 0
   /** The render-time placeholder hint (empty prompt-mode draft only). */
   private placeholderText = ''
   /** The current input mode: `!` / `!!` are state, never document text. */
@@ -493,6 +506,61 @@ export class TuiEditor extends Editor {
     this.placeholderText = text
   }
 
+  /** Attach the host working status painted inside the top border. */
+  setWorkingStatusIndicator(indicator: BorderWorkingStatus | undefined): void {
+    this.workingStatusIndicator = indicator
+  }
+
+  /**
+   * Paint the embedded working status in the top border while the host editor
+   * owns the seat. Degrades in four tiers like upstream pi's CustomEditor:
+   * full status + centered `↑ N more`, spinner + `↑ N more`, full status
+   * without overflow, then spinner-only for extreme widths.
+   */
+  protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+    this.topHiddenLines = hiddenLineCount
+    const indicator = this.workingStatusIndicator
+    if (indicator === undefined || !indicator.isActive() || width <= 0) {
+      return super.renderTopBorder(width, hiddenLineCount)
+    }
+    const overflowLabel = hiddenLineCount > 0 ? ` ↑ ${hiddenLineCount} more ` : undefined
+    const overflowLabelWidth = overflowLabel === undefined ? 0 : visibleWidth(overflowLabel)
+    const overflowStart = overflowLabel === undefined ? -1 : Math.floor((width - overflowLabelWidth) / 2)
+    const statusBudget = Math.max(1, width - 5)
+    const fullStatus = indicator.renderInBorder(statusBudget)
+    const fullStatusWidth = visibleWidth(fullStatus)
+    const canFitOverflow = (statusWidth: number): boolean =>
+      overflowLabel !== undefined
+      && overflowLabelWidth + 2 <= width
+      && overflowStart - (3 + statusWidth + 1) >= 1
+    const buildOverflowBorder = (statusText: string, statusWidth: number, label: string): string => {
+      const leftBlockWidth = 3 + statusWidth + 1
+      return this.borderColor('── ') + statusText + this.borderColor(
+        ` ${'─'.repeat(overflowStart - leftBlockWidth)}${label}${'─'.repeat(width - overflowStart - overflowLabelWidth)}`,
+      )
+    }
+    if (overflowLabel !== undefined && fullStatus !== '' && canFitOverflow(fullStatusWidth)) {
+      return buildOverflowBorder(fullStatus, fullStatusWidth, overflowLabel)
+    }
+    if (overflowLabel !== undefined) {
+      const spinner = indicator.renderSpinnerInBorder(statusBudget)
+      if (spinner !== '') {
+        const spinnerWidth = visibleWidth(spinner)
+        if (canFitOverflow(spinnerWidth)) return buildOverflowBorder(spinner, spinnerWidth, overflowLabel)
+      }
+    }
+    if (fullStatus !== '' && width >= fullStatusWidth + 5) {
+      return this.borderColor('── ') + fullStatus + this.borderColor(` ${'─'.repeat(width - fullStatusWidth - 4)}`)
+    }
+    const narrow = indicator.renderSpinnerInBorder(width)
+    if (narrow === '') return super.renderTopBorder(width, hiddenLineCount)
+    const narrowWidth = visibleWidth(narrow)
+    const prefixWidth = Math.min(3, Math.max(0, width - narrowWidth))
+    const prefix = prefixWidth >= 3 ? '── ' : '─'.repeat(prefixWidth)
+    const remaining = Math.max(0, width - prefixWidth - narrowWidth)
+    return this.borderColor(prefix) + narrow + this.borderColor('─'.repeat(remaining))
+  }
+
   /**
    * Replace the draft with a SERIALIZED user input line (`!!x` →
    * shell-local + `x`, `!x` → shell-context + `x`, anything else →
@@ -547,12 +615,13 @@ export class TuiEditor extends Editor {
 
   override render(width: number): string[] {
     const lines = super.render(width)
+    const scrolled = this.topHiddenLines > 0
     if (!this.isShowingAutocomplete()) {
       this.fileCompletionMarquee.reset()
     }
     const rendered = this.inputMode === 'prompt' && this.placeholderText !== '' && this.getText().trim() === ''
-      ? injectEditorPlaceholder(lines, this.placeholderText, width)
-      : injectEditorPrompt(lines, this.inputMode)
+      ? injectEditorPlaceholder(lines, this.placeholderText, width, scrolled)
+      : injectEditorPrompt(lines, this.inputMode, scrolled)
     const onLastVisualLine = this.isOnLastVisualLineRawForHost(width)
     this.onVisualLayoutRendered?.({
       physicalWidth: width,

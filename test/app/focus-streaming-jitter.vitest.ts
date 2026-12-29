@@ -77,7 +77,9 @@ function frame(app: TuiApp): [number, number, number, boolean] {
 const TABLE_PREFIX = '| one | two | three |\n| --- | --- | --- |\n| alpha | beta | gamma |\n| delta | eps'
 
 test('expanded live Markdown preserves wheel intent across historical growth and shrink', async () => {
-  const { vt, app } = startApp(22, 28)
+  // The embedded working status reclaims one pinned row, so 27 rows keeps
+  // the intended 21-row fullscreen viewport for this growth probe.
+  const { vt, app } = startApp(22, 27)
   const folder = new TranscriptFolder()
   folder.apply([
     eventAt('turn/start', { turn: 1 }, 1),

@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import type { OpaqueHostHandle, UpgradeClientHandle, UpgradeScene } from '../../support/split-upgrade-fixture.ts'
 import { readOfficialClientRecords } from '../../support/split-process-client.ts'
+import { splitComposerRegion } from '../../support/split-process-fixture.ts'
 
 const OBSERVATION_DIR = fileURLToPath(new URL('.', import.meta.url))
 const REPO_ROOT = realpathSync(join(OBSERVATION_DIR, '..', '..', '..'))
@@ -496,17 +497,8 @@ export async function waitForClearedComposer(
 ): Promise<void> {
   const started = Date.now()
   while (Date.now() - started < timeoutMs) {
-    const viewport = (await client.text()).split('\n')
-    const separators = []
-    for (let index = 0; index < viewport.length; index += 1) {
-      if (/^─+$/u.test(viewport[index].trim())) separators.push(index)
-    }
-    if (separators.length > 0) {
-      const top = separators.length >= 2 ? separators[separators.length - 2] : separators[separators.length - 1]
-      const bottom = separators.length >= 2 ? separators[separators.length - 1] : viewport.length
-      const composer = viewport.slice(top + 1, bottom).join('\n')
-      if (composer.includes('❯') && !composer.includes(needle)) return
-    }
+    const composer = splitComposerRegion(await client.text())?.composer
+    if (composer !== undefined && composer.includes('❯') && !composer.includes(needle)) return
     await sleep(50)
   }
   throw new Error(`${label}: the painted composer still contains ${JSON.stringify(needle)} after ${String(timeoutMs)}ms`)

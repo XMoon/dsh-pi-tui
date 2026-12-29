@@ -6380,9 +6380,10 @@ export class TuiApp {
     // the MAIN screen stops rendering while the alt screen (fullscreen) is
     // active, so a captured TuiMainScreen would freeze the animation at the
     // first frame. app.requestRender routes to the ACTIVE screen.
-    this.working = new WorkingIndicator(() => this.requestRender(), options.workingIntervalMs === undefined
-      ? {}
-      : { intervalMs: options.workingIntervalMs })
+    this.working = new WorkingIndicator(() => this.requestRender(), {
+      ...(options.workingIntervalMs === undefined ? {} : { intervalMs: options.workingIntervalMs }),
+      isEmbedded: () => this.editorSeatHolder.currentEditor().id === 'host',
+    })
     // The startup icon style decides the default animation frames (the
     // guard keeps any explicit custom frames untouched).
     this.working.setIconStyleFrames(workingFramesFor(this.iconStyle))
@@ -6497,6 +6498,7 @@ export class TuiApp {
     // protocolSinkFence). Inert while no tenant owns the keyboard, so the
     // pre-existing editor/overlay mouse and focus-report behavior is untouched.
     this.tui.addInputListener((data) => this.protocolSinkFence(data))
+    this.editor.setWorkingStatusIndicator(this.working)
   }
 
   /**
@@ -10029,7 +10031,8 @@ export class TuiApp {
         // bottom instead of returning to the global latest.
         scrollToEndIndicator: () => {
           const key = this.keybindings.keyHint('app.transcript.jumpLatest')
-          return color.textDim(key === '' ? '↓ Latest' : `↓ Latest · ${key}`)
+          const label = key === '' ? '↓ Latest' : `↓ Latest · ${key}`
+          return color.floatingPill(` ${label} `)
         },
         shouldShowScrollToEndIndicator: () => this.transcriptWindow?.mode === 'history',
         onScrollToEndIndicator: () => this.events.onTranscriptJumpLatest?.() === true,
@@ -16405,6 +16408,7 @@ export class TuiApp {
     } else {
       this.working.stop()
       this.working.setText('')
+      this.requestRender()
     }
   }
 
