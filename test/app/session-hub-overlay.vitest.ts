@@ -19,6 +19,7 @@ import type {
   SessionHubTerminalsViewState,
 } from '../../src/app/surface/session-hub-presentation-port.ts'
 import type { TeamBrowserPresentation } from '../../src/app/surface/task-presentation-port.ts'
+import type { TeamBoardTask } from '../../src/runtime/team-board-read-port.ts'
 import type { SideConversationSummary } from '../../src/runtime/sidechat-port.ts'
 
 const strip = (line: string): string => stripTerminalSequences(line)
@@ -210,14 +211,35 @@ test('wide layout paints the 104x28 ladder with 2-cell gutter, no vertical bar a
   assert.equal(press, undefined, 'right preview pane must be inert')
 })
 
-test('medium and narrow ladder widths stay single-column and fit the grant', () => {
-  const { overlay } = makeOverlay()
+test('medium and narrow widths stack list and preview, and short grants drop the preview', () => {
   for (const [cols, inner, rows] of [[100, 84, 24], [80, 68, 24], [64, 60, 24], [50, 46, 24], [44, 40, 24]] as const) {
+    const { overlay, selected } = makeOverlay()
     overlay.setLayout(inner, rows, cols)
-    const lines = overlay.render(inner).map(strip)
+    const frame = overlay.render(inner)
+    const lines = frame.map(strip)
+    const view = lines.join('\n')
     assert.ok(lines.every(line => visibleWidth(line) <= inner), `cols ${cols}: every row fits ${inner}`)
-    assert.ok(!lines.join('\n').includes('Preview ·'), `cols ${cols}: no wide preview in single column`)
-    assert.ok(lines.join('\n').includes('Esc close') || lines.join('\n').includes('Esc cancel'), `cols ${cols}: exit hint survives`)
+    assert.ok(!view.includes('│'), `cols ${cols}: stacked layout never draws a vertical bar`)
+    assert.ok(view.includes('Esc close') || view.includes('Esc cancel'), `cols ${cols}: exit hint survives`)
+    assert.ok(view.includes('Preview · build'), `cols ${cols}: stacked preview is painted:\n${view}`)
+    const previewRow = lines.findIndex(line => line.includes('Preview · build'))
+    const dividerRow = previewRow - 1
+    assert.match(lines[dividerRow]!, /^─+$/u, `cols ${cols}: one border rule separates list and preview:\n${view}`)
+    assert.ok(view.includes('build') && view.includes('review'), `cols ${cols}: the list rows stay above the preview`)
+    for (const type of ['press', 'click', 'wheel'] as const) {
+      assert.equal(overlay.handleMouse(hubMouse(type, 3, dividerRow, inner, rows, 1)), undefined,
+        `cols ${cols}: ${type} on the stacked divider is inert`)
+      assert.equal(overlay.handleMouse(hubMouse(type, 3, previewRow, inner, rows, 1)), undefined,
+        `cols ${cols}: ${type} on the stacked preview is inert`)
+    }
+    assert.deepEqual(selected, [])
+
+    overlay.setLayout(inner, 10, cols)
+    const shortLines = overlay.render(inner).map(strip)
+    assert.ok(shortLines.every(line => visibleWidth(line) <= inner), `cols ${cols}: short render fits ${inner}`)
+    assert.equal(shortLines.join('\n').includes('Preview ·'), false,
+      `cols ${cols} rows 10 (contentBudget 6): list-only fallback hides the preview`)
+    assert.ok(shortLines.join('\n').includes('build'), `cols ${cols}: list rows remain visible`)
   }
 })
 
@@ -558,7 +580,7 @@ test('confirmation, search and rename states lock Tab; the extreme fallback keep
   assert.ok(two.some(line => line.includes('build')), `2-row fallback keeps the selected main row:\n${two.join('\n')}`)
 })
 
-test('Side tab preserves authoritative order, renders 2-line rows, renames inline and confirms running archive', () => {
+test('Side tab preserves authoritative order, renders single-line rows, renames inline and confirms running archive', () => {
   const items = [
     sideRow(0, { status: 'attention', attentionKind: 'approval', displayTitle: 'Needs approval' }),
     sideRow(1, { status: 'running', running: true, displayTitle: 'Working side' }),
@@ -585,13 +607,23 @@ test('Side tab preserves authoritative order, renders 2-line rows, renames inlin
     onSideUndo: () => calls.push('undo'),
   })
   overlay.setLayout(100, 26, 120)
+  const rawView = overlay.render(100).join('\n')
   const view = overlay.render(100).map(strip).join('\n')
   assert.ok(view.includes('[Side (3)]'), `Side tab is active with its count:\n${view}`)
   assert.ok(view.indexOf('Needs approval') < view.indexOf('Working side') && view.indexOf('Working side') < view.indexOf('Quiet side'),
     `authoritative order is consumed verbatim:\n${view}`)
   assert.ok(view.includes('‣ Waiting') && view.includes('‣ Running') && view.includes('‣ Idle'), `Side status words:\n${view}`)
-  assert.ok(view.includes('Waiting approval') && view.includes('· Idle'), `Side subrows:\n${view}`)
+  const approvalRow = view.split('\n').find(line => line.includes('> Needs approval'))!
+  assert.ok(approvalRow.includes('‣ Waiting') && approvalRow.includes('0s ago'), `single-line row carries time and status:\n${view}`)
+  assert.equal(view.includes('· Waiting approval') || view.includes('· Idle'), false, 'no old subrow is painted')
   assert.ok(view.includes('Preview · Needs approval') && view.includes('Source: Main parent'), `Side wide preview:\n${view}`)
+  assert.ok(view.includes('‣ Waiting approval · 0s ago'), `the preview status line keeps the attention phrase:\n${view}`)
+  assert.ok(rawView.includes(color.textDim('Source: ')) && rawView.includes(color.text('Main parent')),
+    'Source uses Role 5 key/value ink')
+  assert.ok(rawView.includes(color.textDim('Session: ')) && rawView.includes(color.text('side-0')),
+    'Session uses Role 5 key/value ink')
+  assert.ok(rawView.includes(color.warning('‣ Waiting approval')) && rawView.includes(color.textMuted(' · ')) && rawView.includes(color.textDim('0s ago')),
+    'the preview status summary keeps semantic ink and dim metadata')
 
   // Rename inline with the durable title seed.
   overlay.handleInput('r')
@@ -636,21 +668,188 @@ test('Side rename admission notice keeps the list and busy lock masks Tab/wheel'
   assert.ok(view.includes('[Side (2)]'))
 })
 
-test('Team tab is read-only, renders 2-line rows and opens inline details only on narrow layouts', () => {
+test('Team tab is read-only, renders single-line rows, previews when stacked and expands inline only without preview', () => {
   const { overlay } = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
   overlay.setLayout(100, 26, 120)
   let view = overlay.render(100).map(strip).join('\n')
   assert.ok(view.includes('[Team (3)]'), `Team tab active with members+tasks count:\n${view}`)
   assert.ok(view.includes('reviewer') && view.includes('Inactive') && view.includes('Ship it') && view.includes('In Progress'),
     `Team rows render shared status words:\n${view}`)
+  const reviewerRow = view.split('\n').find(line => line.includes('reviewer'))!
+  assert.ok(reviewerRow.includes('‣ Inactive'))
+  const taskRow = view.split('\n').find(line => line.includes('Ship it'))!
+  assert.ok(taskRow.includes('‣ In Progress'))
+  assert.equal(view.includes('subagent · depth') || view.includes('owner alice'), false, 'rows have no old subrow')
   assert.ok(view.includes('Preview · lead') || view.includes('Preview · reviewer') || view.includes('Preview · Ship it'), `wide right detail:\n${view}`)
-  // Narrow: Enter reveals the selected task detail inline.
+  // Stacked: the lower preview replaces Enter details; Enter does not duplicate inline detail.
   overlay.setLayout(60, 22, 64)
   overlay.handleInput('\x1b[B')
   overlay.handleInput('\x1b[B') // lead -> reviewer -> Ship it
+  view = overlay.render(60).map(strip).join('\n')
+  assert.ok(view.includes('Preview · Ship it'), `stacked Team previews the selected task:\n${view}`)
+  assert.equal(view.includes('Enter details'), false, 'stacked preview does not advertise duplicate inline details')
   overlay.handleInput('\r')
-  const expanded = overlay.render(60).map(strip).join('\n')
-  assert.ok(expanded.includes('desc: detail line') || expanded.includes('blocked by: t0'), `Enter expands inline details:\n${expanded}`)
+  view = overlay.render(60).map(strip).join('\n')
+  assert.equal(view.includes('desc: detail line') || view.includes('blocked by: t0'), false,
+    'Enter cannot paint inline details while the preview is visible')
+  overlay.handleInput('\r') // collapse the toggled disclosure before leaving the preview layout
+
+  // List-only at contentBudget 6: no preview, Enter details and inline expansion return.
+  overlay.setLayout(60, 10, 64)
+  view = overlay.render(60).map(strip).join('\n')
+  assert.equal(view.includes('Preview ·'), false)
+  assert.ok(view.includes('Enter details'), `list-only Team advertises Enter details:\n${view}`)
+  overlay.handleInput('\r')
+  view = overlay.render(60).map(strip).join('\n')
+  assert.ok(view.includes('desc: detail line') || view.includes('blocked by: t0'),
+    `Enter expands inline details in the list-only layout:\n${view}`)
+})
+
+test('44-column Side and Team rows yield metadata before labels and keep the status at the exact edge', () => {
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, {
+      displayTitle: 'A long side conversation title',
+      status: 'attention',
+      attentionKind: 'approval',
+      updatedAt: Date.now(),
+    })]),
+  })
+  side.overlay.setLayout(44, 24, 100)
+  let lines = side.overlay.render(44).map(strip)
+  assert.ok(lines.every(line => visibleWidth(line) <= 44))
+  const sideLine = lines.find(line => line.includes('A long side') && line.includes('‣ Waiting'))
+  assert.ok(sideLine !== undefined, `Side title and status coexist at 44 columns:\n${lines.join('\n')}`)
+  assert.ok(sideLine.includes('…') && sideLine.includes('0s ago'), `Side truncates the label before its time/status:\n${sideLine}`)
+  side.overlay.setLayout(12, 24, 100)
+  lines = side.overlay.render(12).map(strip)
+  const tightSide = lines.find(line => line.startsWith('>') && line.includes('‣ Waiting'))
+  assert.ok(tightSide !== undefined && !tightSide.includes('…'), `Side labelBudget 0 keeps the status:\n${lines.join('\n')}`)
+  assert.ok(lines.every(line => visibleWidth(line) <= 12))
+
+  const team: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [{
+      id: 't1',
+      revision: 1,
+      subject: 'Ship the very long release checklist',
+      description: 'detail',
+      status: 'in_progress',
+      ready: false,
+      ownerName: 'alice',
+      blockedBy: [],
+      writeScopes: [],
+      writeScopeWarnings: [],
+    }] },
+    members: [{ value: 'member:root', id: 'root', name: 'lead', activity: 'running', kind: 'root', depth: 0 }],
+  }
+  const teamOverlay = makeOverlay({ initialTab: 'team', work: { items: [job()], team } })
+  teamOverlay.overlay.setLayout(44, 24, 100)
+  teamOverlay.overlay.handleInput('\x1b[B')
+  lines = teamOverlay.overlay.render(44).map(strip)
+  const taskLine = lines.find(line => line.startsWith('>') && line.includes('‣ In Progress'))
+  assert.ok(taskLine !== undefined && taskLine.includes('Ship the very long'),
+    `Team keeps the task title and status:\n${lines.join('\n')}`)
+  assert.equal(taskLine.includes('alice'), false, 'narrow Team drops owner metadata before squeezing the subject')
+  assert.ok(lines.join('\n').includes('alice'), 'the preview keeps the owner detail')
+  teamOverlay.overlay.setLayout(16, 24, 100)
+  lines = teamOverlay.overlay.render(16).map(strip)
+  const tightTeam = lines.find(line => line.startsWith('>') && line.includes('‣ In Progress'))
+  assert.ok(tightTeam !== undefined && !tightTeam.includes('…'), `Team labelBudget 0 keeps the status:\n${lines.join('\n')}`)
+  assert.ok(lines.every(line => visibleWidth(line) <= 16))
+})
+
+test('Side and Team previews use Role 5 fact ink and short session ids while copy keeps the full id', () => {
+  const sideSession = 'session-12345678-aaaa-bbbb-cccc-1234567890ab'
+  const parentSession = 'session-parent99-1111-2222-3333-444455556666'
+  const copied: string[] = []
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0, {
+      sessionId: sideSession,
+      parentSessionId: parentSession,
+      displayTitle: 'Long UUID side',
+      status: 'attention',
+      attentionKind: 'approval',
+      updatedAt: Date.now(),
+    })]),
+    onSideCopy: id => { copied.push(id) },
+  })
+  side.overlay.setLayout(100, 26, 120)
+  const sideRaw = side.overlay.render(100).join('\n')
+  const sidePlain = side.overlay.render(100).map(strip).join('\n')
+  assert.ok(sidePlain.includes('Source: parent99'))
+  assert.ok(sidePlain.includes('Session: 12345678'))
+  assert.equal(sidePlain.includes(sideSession) || sidePlain.includes(parentSession) || sidePlain.includes('12345678-aaaa'), false,
+    'the Side preview never paints bare long UUIDs')
+  assert.ok(sideRaw.includes(color.textDim('Source: ')) && sideRaw.includes(color.text('parent99')))
+  assert.ok(sideRaw.includes(color.textDim('Session: ')) && sideRaw.includes(color.text('12345678')))
+  side.overlay.handleInput('c')
+  assert.deepEqual(copied, [sideSession], 'copy ID still copies the full session id')
+
+  const task: TeamBoardTask = {
+    id: 't1',
+    revision: 1,
+    subject: 'Release',
+    description: 'Ship the build',
+    status: 'in_progress',
+    ready: false,
+    ownerName: 'alice',
+    blockedBy: ['t0'],
+    writeScopes: ['src/x'],
+    writeScopeWarnings: ['check scope'],
+  }
+  const team: TeamBrowserPresentation = {
+    snapshot: { kind: 'ready', enabled: true, tasks: [task] },
+    members: [{ value: 'member:root', id: sideSession, name: 'lead', activity: 'running', kind: 'root', depth: 0 }],
+  }
+  const teamOverlay = makeOverlay({ initialTab: 'team', work: { items: [job()], team } })
+  teamOverlay.overlay.setLayout(100, 26, 120)
+  const memberRaw = teamOverlay.overlay.render(100).join('\n')
+  const memberPlain = teamOverlay.overlay.render(100).map(strip).join('\n')
+  assert.ok(memberPlain.includes('Session: 12345678'))
+  assert.equal(memberPlain.includes(sideSession) || memberPlain.includes('12345678-aaaa'), false)
+  assert.ok(memberRaw.includes(color.textDim('Session: ')) && memberRaw.includes(color.text('12345678')))
+  assert.ok(memberPlain.includes('‣ Running · root'))
+  teamOverlay.overlay.handleInput('\x1b[B')
+  const taskRaw = teamOverlay.overlay.render(100).join('\n')
+  const taskPlain = teamOverlay.overlay.render(100).map(strip).join('\n')
+  assert.ok(taskPlain.includes('‣ In Progress · alice'))
+  assert.ok(taskPlain.includes('Blocked by: t0'))
+  assert.ok(taskPlain.includes('Scopes: src/x'))
+  assert.ok(taskPlain.includes('Warning: check scope'))
+  assert.ok(taskPlain.includes('Description: Ship the build'))
+  assert.ok(taskRaw.includes(color.textDim('Blocked by: ')) && taskRaw.includes(color.text('t0')))
+  assert.ok(taskRaw.includes(color.textDim('Scopes: ')) && taskRaw.includes(color.text('src/x')))
+  assert.ok(taskRaw.includes(color.textDim('Warning: ')) && taskRaw.includes(color.warning('check scope')))
+  assert.ok(taskRaw.includes(color.textDim('Description: ')) && taskRaw.includes(color.text('Ship the build')))
+})
+
+test('stacked Side and Team previews reject pointer input without changing selection', () => {
+  const side = makeOverlay({
+    initialTab: 'side',
+    sidechatAvailable: true,
+    side: sideState([sideRow(0), sideRow(1)]),
+  })
+  side.overlay.setLayout(60, 24, 64)
+  let lines = side.overlay.render(60).map(strip)
+  let previewRow = lines.findIndex(line => line.includes('Preview ·'))
+  assert.ok(previewRow > 2)
+  const sideBefore = side.overlay.getViewState().selectedId
+  assert.equal(side.overlay.handleMouse(hubMouse('press', 3, previewRow, 60, 24)), undefined)
+  assert.equal(side.overlay.handleMouse(hubMouse('wheel', 3, previewRow, 60, 24, 1)), undefined)
+  assert.equal(side.overlay.getViewState().selectedId, sideBefore)
+
+  const team = makeOverlay({ initialTab: 'team', work: { items: [job()], team: teamPresentation() } })
+  team.overlay.setLayout(60, 24, 64)
+  lines = team.overlay.render(60).map(strip)
+  previewRow = lines.findIndex(line => line.includes('Preview ·'))
+  assert.ok(previewRow > 2)
+  const teamBefore = team.overlay.getViewState().selectedId
+  assert.equal(team.overlay.handleMouse(hubMouse('press', 3, previewRow, 60, 24)), undefined)
+  assert.equal(team.overlay.handleMouse(hubMouse('wheel', 3, previewRow, 60, 24, 1)), undefined)
+  assert.equal(team.overlay.getViewState().selectedId, teamBefore)
 })
 
 test('Team search does not double-subtract its chrome from the height budget', () => {

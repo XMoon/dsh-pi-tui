@@ -800,7 +800,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
   const previewEligible = (lease: HubLease, key: string): boolean => {
     if (!isLeaseCurrent(lease) || previewPaused || deps.isCleanedUp()) return false
     const context = lease.viewContext
-    if (context === undefined || context.activeTab !== 'work' || !context.wideLayout || context.workBlocksPreview) return false
+    if (context === undefined || context.activeTab !== 'work' || !context.previewVisible || context.workBlocksPreview) return false
     if (lease.preview.key !== key) return false
     const selected = context.selectedWorkValue
     if (selected === undefined) return false
@@ -816,7 +816,7 @@ export function createSessionHubCoordinator(deps: SessionHubCoordinatorDeps): Se
     const item = selected === undefined ? undefined : lease.workItems.find(candidate => candidate.value === selected)
     const eligible = context !== undefined
       && context.activeTab === 'work'
-      && context.wideLayout
+      && context.previewVisible
       && !previewPaused
       && !context.workBlocksPreview
       && !deps.isCleanedUp()

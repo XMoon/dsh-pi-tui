@@ -96,6 +96,7 @@ export interface SessionHubViewContext {
   readonly activeTab: SessionHubTabId
   readonly selectedWorkValue?: string
   readonly wideLayout: boolean
+  readonly previewVisible: boolean
   readonly workBlocksPreview: boolean
 }
 

@@ -25,8 +25,14 @@ import type {
 } from '@deepseek-ai/dsh-api-terminal-controller/types'
 import type { TerminalPort } from '../../runtime/terminal-port.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
+import { runDetached } from '../../runtime/process/tasks.ts'
+import { createDiag } from '../../runtime/process/diagnostics.ts'
 import { sanitizeTitleText } from './title.ts'
-import { TERMINAL_ATTACH_DETACH_LABEL } from '../keybindings/hints.ts'
+import {
+  TERMINAL_ATTACH_DETACH_CHORD_LABEL,
+  TERMINAL_ATTACH_DETACH_LABEL,
+  TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL,
+} from '../keybindings/hints.ts'
 
 export interface TerminalAttachInput {
   readonly isTTY?: boolean
@@ -64,6 +70,13 @@ export type TerminalAttachResult =
       readonly info?: WebTerminalInfo
       readonly error?: string
     }
+
+type AttachReturnMode = 'normal' | 'handback-confirm' | 'handback-inflight'
+type AttachInputMode = AttachReturnMode | 'prefix'
+
+function canHandBackInfo(info: WebTerminalInfo | undefined): boolean {
+  return info !== undefined && info.origin === 'agent' && info.control === 'user' && info.state === 'running'
+}
 
 interface QueuedInput {
   readonly command: TerminalInput
@@ -188,10 +201,9 @@ export function isTerminalProtocolReply(chunk: string): boolean {
 
 function windowTitle(title: string): string {
   const clean = sanitizeTitleText(title).trim() || 'Terminal'
-  return `\x1b]0;DSH Terminal: ${clean} (${TERMINAL_ATTACH_DETACH_LABEL} to detach)\x07`
+  return `\x1b]0;DSH Terminal: ${clean} (${TERMINAL_ATTACH_DETACH_CHORD_LABEL} to detach)\x07`
 }
 
-const STATUS_BAR_RIGHT = `${TERMINAL_ATTACH_DETACH_LABEL} detach`
 const SCROLL_REGION_RESET_PARAMS = /^[0-9;]*$/u
 const VIEWPORT_CLEAR_PARAMS = /^[0-3]?$/u
 
@@ -222,12 +234,16 @@ function rawDimensionsOf(stdout: TerminalAttachOutput): RawDimensions {
   return { rawCols, rawRows, statusBarEnabled: rawRows >= 4 }
 }
 
-function statusBarText(info: WebTerminalInfo | undefined, fallbackId: string): string {
+function statusBarText(info: WebTerminalInfo | undefined, fallbackId: string, transientNotice?: string): string {
   const title = sanitizeTitleText(info?.title ?? fallbackId).trim() || 'Terminal'
+  if (transientNotice !== undefined) return `DSH Terminal · ${title} · ${transientNotice}`
   if (info === undefined) return `DSH Terminal · ${title} · connecting…`
   if (info.state === 'running') {
     if (info.origin === 'agent' && info.control === 'user') {
       return `DSH Terminal · ${title} · agent (user control)`
+    }
+    if (info.origin === 'agent' && info.control === 'agent') {
+      return `DSH Terminal · ${title} · agent (watching)`
     }
     return `DSH Terminal · ${title} · running`
   }
@@ -235,6 +251,28 @@ function statusBarText(info: WebTerminalInfo | undefined, fallbackId: string): s
     ? (info.exitCode === null ? 'exited' : `exited (${info.exitCode})`)
     : 'failed'
   return `DSH Terminal · ${title} · ${state}`
+}
+
+function statusBarRight(mode: AttachInputMode, info: WebTerminalInfo | undefined, rawCols: number): string {
+  switch (mode) {
+    case 'prefix':
+      if (canHandBackInfo(info)) {
+        return rawCols >= 64
+          ? `${TERMINAL_ATTACH_DETACH_LABEL}: h hand back · d/${TERMINAL_ATTACH_DETACH_LABEL} detach · Esc`
+          : 'h hand back · d detach · Esc'
+      }
+      return rawCols >= 48
+        ? `${TERMINAL_ATTACH_DETACH_LABEL}: d/${TERMINAL_ATTACH_DETACH_LABEL} detach · Esc`
+        : 'd detach · Esc'
+    case 'handback-confirm':
+      return rawCols >= 48 ? 'Hand back to Agent? y confirm · n/Esc cancel' : 'Hand back? y/n/Esc'
+    case 'handback-inflight':
+      return rawCols >= 42 ? `Handing back… · ${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach` : 'Handing back…'
+    case 'normal':
+      return canHandBackInfo(info) && rawCols >= 64
+        ? `${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back · d detach`
+        : `${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`
+  }
 }
 
 function truncatePlain(text: string, width: number, ellipsis = '…'): string {
@@ -259,8 +297,14 @@ function statusBarSequence(
   rawCols: number,
   info: WebTerminalInfo | undefined,
   fallbackId: string,
+  mode: AttachInputMode,
+  transientNotice: string | undefined,
 ): string {
-  const row = statusBarRow(rawCols, statusBarText(info, fallbackId), STATUS_BAR_RIGHT)
+  const row = statusBarRow(
+    rawCols,
+    statusBarText(info, fallbackId, transientNotice),
+    statusBarRight(mode, info, rawCols),
+  )
   return `\x1b7\x1b[1;${rawRows - 1}r\x1b[${rawRows};1H\x1b[0;7m${row}\x1b[K\x1b[0m\x1b8`
 }
 
@@ -299,10 +343,25 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   let csiParams = ''
   let csiInvalid = false
   let deferredStatusRedraw = false
+  let inputMode: AttachInputMode = 'normal'
+  let prefixReturnMode: AttachReturnMode = 'normal'
+  let handBackInFlight = false
+  let transientNotice: string | undefined
+  let noticeTimer: NodeJS.Timeout | undefined
+  const diag = createDiag({ filePath: null, stderrLevel: 'off' })
+
+  const clearNotice = (): void => {
+    if (noticeTimer !== undefined) {
+      clearTimeout(noticeTimer)
+      noticeTimer = undefined
+    }
+    transientNotice = undefined
+  }
 
   const stop = (reason: Exclude<TerminalAttachReason, 'not-tty'>, error?: string): void => {
     if (outcomeReason === undefined) outcomeReason = reason
     if (errorText === undefined && error !== undefined) errorText = error
+    clearNotice()
     abort.abort()
     handle?.dispose()
   }
@@ -468,7 +527,14 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
   const drawStatusBar = (dims: AttachDimensions): void => {
     deferredStatusRedraw = false
     if (!dims.statusBarEnabled) return
-    stdout.write(statusBarSequence(dims.rawRows, dims.rawCols, lastInfo, options.terminalId))
+    stdout.write(statusBarSequence(
+      dims.rawRows,
+      dims.rawCols,
+      lastInfo,
+      options.terminalId,
+      inputMode,
+      transientNotice,
+    ))
   }
 
   const requestStatusRedraw = (): void => {
@@ -482,6 +548,75 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
       return
     }
     drawStatusBar(dims)
+  }
+
+  const setTransientNotice = (notice: string): void => {
+    clearNotice()
+    transientNotice = notice
+    noticeTimer = setTimeout(() => {
+      if (outcomeReason !== undefined || abort.signal.aborted) return
+      noticeTimer = undefined
+      transientNotice = undefined
+      requestStatusRedraw()
+    }, 3000)
+    noticeTimer.unref()
+  }
+
+  const resolvePrefixCancelMode = (): AttachReturnMode => {
+    if (handBackInFlight) return 'handback-inflight'
+    if (prefixReturnMode === 'handback-confirm') {
+      return canHandBackInfo(lastInfo) ? 'handback-confirm' : 'normal'
+    }
+    return 'normal'
+  }
+
+  const commitSettledMode = (next: 'normal' | 'handback-confirm'): void => {
+    if (inputMode === 'prefix') {
+      prefixReturnMode = next
+    } else {
+      inputMode = next
+      prefixReturnMode = next
+    }
+  }
+
+  const syncHandBackTarget = (info: WebTerminalInfo | undefined): void => {
+    if (!canHandBackInfo(info)) {
+      if (inputMode === 'handback-confirm') inputMode = 'normal'
+      if (prefixReturnMode === 'handback-confirm') prefixReturnMode = 'normal'
+    }
+    if (info?.origin === 'agent' && info.control === 'agent' && transientNotice === 'Returned to Agent') {
+      clearNotice()
+    }
+  }
+
+  const dispatchHandBack = (confirmed: boolean): void => {
+    runDetached('terminal attach hand back', async () => {
+      try {
+        const outcome = await options.port.handBack(options.sessionId, options.terminalId, confirmed, abort.signal)
+        if (outcomeReason !== undefined || abort.signal.aborted) return
+        if (outcome === 'needs-confirmation' && !confirmed) {
+          commitSettledMode(canHandBackInfo(lastInfo) ? 'handback-confirm' : 'normal')
+          requestStatusRedraw()
+          return
+        }
+        if (outcome === 'returned') {
+          commitSettledMode('normal')
+          setTransientNotice('Returned to Agent')
+          requestStatusRedraw()
+          return
+        }
+        commitSettledMode('normal')
+        setTransientNotice('Cannot hand back right now')
+        requestStatusRedraw()
+      } catch (error) {
+        if (outcomeReason !== undefined || abort.signal.aborted) return
+        commitSettledMode('normal')
+        setTransientNotice(`Hand back failed: ${sanitizeTitleText(safeErrorMessage(error))}`)
+        requestStatusRedraw()
+      } finally {
+        handBackInFlight = false
+      }
+    }, { diag, sessionId: () => options.sessionId })
   }
 
   const flushInput = (): void => {
@@ -539,20 +674,110 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     if (outcomeReason !== undefined) return
     const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
     if (text.length === 0) return
-    if (text.includes('\x1d')) {
-      pendingReply = ''
-      stop('detached')
-      return
-    }
-    if (!writable) {
-      pendingReply = ''
-      return
-    }
-    const scan = scanTerminalInput(pendingReply + text)
-    pendingReply = scan.pending
-    for (const segment of scan.segments) {
-      if (outcomeReason !== undefined) break
-      enqueueWrite(segment.text, segment.typed)
+    let index = 0
+    while (index < text.length && outcomeReason === undefined) {
+      if (inputMode === 'normal') {
+        const prefixIndex = text.indexOf('\x1d', index)
+        if (prefixIndex === -1) {
+          const rest = text.slice(index)
+          if (!writable) {
+            pendingReply = ''
+            return
+          }
+          const scan = scanTerminalInput(pendingReply + rest)
+          pendingReply = scan.pending
+          for (const segment of scan.segments) {
+            if (outcomeReason !== undefined) break
+            enqueueWrite(segment.text, segment.typed)
+          }
+          return
+        }
+        if (prefixIndex > index && writable) {
+          const scan = scanTerminalInput(text.slice(index, prefixIndex))
+          for (const segment of scan.segments) {
+            if (outcomeReason !== undefined) break
+            enqueueWrite(segment.text, segment.typed)
+          }
+        }
+        pendingReply = ''
+        clearNotice()
+        prefixReturnMode = 'normal'
+        inputMode = 'prefix'
+        requestStatusRedraw()
+        index = prefixIndex + 1
+        continue
+      }
+      if (inputMode === 'prefix') {
+        const ch = text[index]!
+        index += 1
+        if (ch === 'd' || ch === 'D' || ch === '\x1d') {
+          stop('detached')
+          return
+        }
+        if (ch === 'h' || ch === 'H') {
+          if (handBackInFlight) {
+            inputMode = 'handback-inflight'
+            prefixReturnMode = 'handback-inflight'
+            requestStatusRedraw()
+            return
+          }
+          if (canHandBackInfo(lastInfo)) {
+            handBackInFlight = true
+            prefixReturnMode = 'handback-inflight'
+            inputMode = 'handback-inflight'
+            requestStatusRedraw()
+            dispatchHandBack(false)
+          } else {
+            inputMode = 'normal'
+            prefixReturnMode = 'normal'
+            setTransientNotice('Hand back unavailable')
+            requestStatusRedraw()
+          }
+          return
+        }
+        inputMode = resolvePrefixCancelMode()
+        requestStatusRedraw()
+        return
+      }
+      if (inputMode === 'handback-confirm') {
+        const ch = text[index]!
+        index += 1
+        if (ch === 'y' || ch === 'Y') {
+          if (!handBackInFlight && canHandBackInfo(lastInfo)) {
+            handBackInFlight = true
+            prefixReturnMode = 'handback-inflight'
+            inputMode = 'handback-inflight'
+            requestStatusRedraw()
+            dispatchHandBack(true)
+          } else {
+            inputMode = 'normal'
+            prefixReturnMode = 'normal'
+            requestStatusRedraw()
+          }
+          return
+        }
+        if (ch === 'n' || ch === 'N' || ch === '\x1b') {
+          inputMode = 'normal'
+          prefixReturnMode = 'normal'
+          requestStatusRedraw()
+          return
+        }
+        if (ch === '\x1d') {
+          prefixReturnMode = 'handback-confirm'
+          inputMode = 'prefix'
+          requestStatusRedraw()
+          continue
+        }
+        continue
+      }
+      const ch = text[index]!
+      index += 1
+      if (ch === '\x1d') {
+        prefixReturnMode = 'handback-inflight'
+        inputMode = 'prefix'
+        requestStatusRedraw()
+        continue
+      }
     }
   }
 
@@ -636,6 +861,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
               case 'state': {
                 lastInfo = frame.info
                 writable = frame.info.state === 'running' && frame.writable
+                syncHandBackTarget(lastInfo)
                 requestStatusRedraw()
                 if (frame.info.state !== 'running') {
                   pendingReply = ''
@@ -672,6 +898,7 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
     if (outcomeReason === undefined) stop('carrier-lost', safeErrorMessage(error))
   } finally {
     options.signal?.removeEventListener('abort', onExternalAbort)
+    clearNotice()
     abort.abort()
     handle?.dispose()
     stdin.off('data', onData)
@@ -683,7 +910,11 @@ export async function runTerminalAttach(options: TerminalAttachOptions): Promise
         stdin.pause()
       }
     } finally {
-      stdout.write(RESTORE_SEQUENCE)
+      try {
+        stdout.write(RESTORE_SEQUENCE)
+      } finally {
+        diag.dispose()
+      }
     }
   }
 

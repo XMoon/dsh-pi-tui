@@ -134,10 +134,10 @@ function createPanel(
 
 /** Set the overlay to the same inner/outer geometry the TuiApp ladder gives one terminal size. */
 function setTerminal(panel: SessionHubOverlay, cols: number, rows = 24): number {
-  const outer = cols >= 108
-    ? Math.min(104, cols - 4)
-    : cols >= 92 ? 88 : cols >= 72 ? 72 : cols >= 64 ? 64 : cols
-  const height = cols >= 108 ? Math.min(28, rows - 2) : Math.min(24, rows - 2)
+  const outer = cols < 80 ? cols : Math.min(120, Math.max(72, Math.floor(cols * 0.80)))
+  const height = rows < 20
+    ? Math.max(1, rows - 2)
+    : Math.min(38, Math.max(1, Math.floor(rows * 0.75)))
   const inner = Math.max(1, outer - 4)
   panel.setLayout(inner, Math.max(1, height - 2), cols)
   return inner
@@ -639,7 +639,7 @@ test('Regular/Main keeps keyboard-only hints with inert mouse targets', () => {
   assert.ok(pending.includes('Stop pnpm build?'))
 })
 
-test('Team tab switches with Tab, keeps its own state and opens inline details on narrow layouts', () => {
+test('Team tab switches with Tab, previews when stacked and opens inline details only in the list-only layout', () => {
   const tasks: TeamBoardTask[] = [
     { id: 't1', revision: 1, subject: 'Ship it', description: 'desc-pointer', status: 'pending', ready: true, blockedBy: [], writeScopes: [], writeScopeWarnings: [] } as never,
     { id: 't2', revision: 1, subject: 'Blocked task', description: 'waiting on t1', status: 'pending', ready: false, blockedBy: ['t1'], writeScopes: ['src/x'], writeScopeWarnings: ['warn'], ownerName: 'alice' } as never,
@@ -657,9 +657,17 @@ test('Team tab switches with Tab, keeps its own state and opens inline details o
   let view = panel.render(68).map(strip).join('\n')
   assert.ok(view.includes('[Team (4)]'), `Team page active:\n${view}`)
   assert.ok(view.includes('lead') && view.includes('reviewer') && view.includes('Ship it'))
-  assert.ok(view.includes('Enter details'), 'narrow Team action bar advertises details')
+  assert.ok(view.includes('Preview ·'), `stacked Team paints the lower preview:\n${view}`)
+  assert.equal(view.includes('Enter details'), false, 'stacked preview hides duplicate Enter details')
   panel.handleInput('\x1b[B')
   panel.handleInput('\x1b[B')
+  view = panel.render(68).map(strip).join('\n')
+  assert.ok(view.includes('Preview · Ship it'), `the preview follows the selected task:\n${view}`)
+
+  panel.setLayout(68, 10, 80)
+  view = panel.render(68).map(strip).join('\n')
+  assert.equal(view.includes('Preview ·'), false, 'contentBudget 6 falls back to list-only')
+  assert.ok(view.includes('Enter details'), 'list-only Team action bar advertises details')
   panel.handleInput('\r')
   view = panel.render(68).map(strip).join('\n')
   assert.ok(view.includes('desc: desc-pointer'), `Enter expands task details inline:\n${view}`)

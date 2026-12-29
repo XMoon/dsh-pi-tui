@@ -61,6 +61,33 @@ interface TabSpec {
   readonly count: number
 }
 
+type HubLayoutMode = 'wide' | 'stacked' | 'list-only' | 'minimal'
+
+const WIDE_MIN_INNER_WIDTH = 100
+const STACKED_MIN_CONTENT_BUDGET = 7
+const STACKED_MIN_LIST_ROWS = 3
+const STACKED_MIN_PREVIEW_ROWS = 3
+const STACKED_PREVIEW_RATIO = 0.40
+
+function resolveHubLayoutMode(innerWidth: number, maxRows: number, noticeRows: number): HubLayoutMode {
+  if (maxRows < 5) return 'minimal'
+  if (!Number.isFinite(maxRows)) return 'list-only'
+  const contentBudget = maxRows - 4 - noticeRows
+  if (contentBudget < 1) return 'minimal'
+  if (innerWidth >= WIDE_MIN_INNER_WIDTH) return 'wide'
+  if (contentBudget >= STACKED_MIN_CONTENT_BUDGET) return 'stacked'
+  return 'list-only'
+}
+
+function stackedBudgets(contentBudget: number): { readonly listBudget: number; readonly previewBudget: number } {
+  const previewBudget = Math.min(
+    contentBudget - 1 - STACKED_MIN_LIST_ROWS,
+    Math.max(STACKED_MIN_PREVIEW_ROWS, Math.floor((contentBudget - 1) * STACKED_PREVIEW_RATIO)),
+  )
+  const listBudget = contentBudget - 1 - previewBudget
+  return { listBudget, previewBudget }
+}
+
 function styledActive(label: string): string {
   return color.textStrong(label, 'primary')
 }
@@ -83,6 +110,7 @@ export class SessionHubOverlay implements Component, Focusable {
   private layoutMaxRows = Number.POSITIVE_INFINITY
   private terminalCols = 0
   private wideLayout = false
+  private previewVisible = false
   private lastRenderedWidth = 0
   private lastRenderedHeight = 0
   private headerLine = ''
@@ -211,6 +239,7 @@ export class SessionHubOverlay implements Component, Focusable {
     this.installWork(options)
     if (this.activeTab === 'team' && this.teamValue === undefined) this.activeTab = 'work'
     if (!this.visibleTabs().some(tab => tab.id === this.activeTab)) this.activeTab = 'work'
+    this.syncLayoutProjection()
     this.invalidatePointer()
     this.requestRender()
     this.emitViewContext(true)
@@ -241,6 +270,7 @@ export class SessionHubOverlay implements Component, Focusable {
       this.activeTab = 'work'
       this.notifyTabChange()
     }
+    this.syncLayoutProjection()
     this.requestRender()
     this.emitViewContext(true)
   }
@@ -254,6 +284,7 @@ export class SessionHubOverlay implements Component, Focusable {
       this.notifyTabChange()
     }
     this.sidePresenter.setState(state)
+    this.syncLayoutProjection()
     this.requestRender()
     this.emitViewContext(true)
   }
@@ -273,7 +304,20 @@ export class SessionHubOverlay implements Component, Focusable {
   }
 
   setMaxRows(rows: number): void {
-    this.setLayout(this.layoutWidth > 0 ? this.layoutWidth : this.lastRenderedWidth, rows, this.terminalCols)
+    if (this.disposed) return
+    const knownWidth = this.layoutWidth > 0 ? this.layoutWidth : this.lastRenderedWidth
+    if (knownWidth > 0) {
+      this.setLayout(knownWidth, rows, this.terminalCols)
+      return
+    }
+    this.layoutMaxRows = Math.max(1, Math.floor(rows))
+    this.invalidatePointer()
+    this.workPresenter?.invalidate()
+    this.sidePresenter.invalidate()
+    this.terminalsPresenter.invalidate()
+    this.teamPresenter.invalidate()
+    this.syncLayoutProjection()
+    this.emitViewContext(false)
   }
 
   setLayout(width: number, maxRows: number, terminalCols: number): void {
@@ -285,11 +329,7 @@ export class SessionHubOverlay implements Component, Focusable {
     this.layoutWidth = safeWidth
     this.layoutMaxRows = safeRows
     this.terminalCols = safeCols
-    const nextWide = safeCols >= 108
-    if (nextWide !== this.wideLayout) {
-      this.wideLayout = nextWide
-      this.teamPresenter.setWideLayout(nextWide)
-    }
+    this.syncLayoutProjection()
     if (changed) {
       this.invalidatePointer()
       this.workPresenter?.invalidate()
@@ -317,6 +357,16 @@ export class SessionHubOverlay implements Component, Focusable {
   refreshViewContext(): void {
     if (this.disposed) return
     this.emitViewContext(true)
+  }
+
+  private syncLayoutProjection(): void {
+    const noticeRows = this.layoutWidth > 0 ? this.sideNoticeLines(this.layoutWidth).length : 0
+    const mode = this.layoutWidth > 0
+      ? resolveHubLayoutMode(this.layoutWidth, this.layoutMaxRows, noticeRows)
+      : 'list-only'
+    this.wideLayout = mode === 'wide'
+    this.previewVisible = mode === 'wide' || mode === 'stacked'
+    this.teamPresenter.setPreviewVisible(this.previewVisible)
   }
 
   visibleItems(): readonly TaskPanelItem[] {
@@ -371,6 +421,7 @@ export class SessionHubOverlay implements Component, Focusable {
     if (tab === this.activeTab) return
     this.invalidatePointer()
     this.activeTab = tab
+    this.syncLayoutProjection()
     const presenter = this.activePresenter()
     presenter.invalidate()
     const focusable = presenter as unknown as { setFocused?: (value: boolean) => void }
@@ -402,9 +453,10 @@ export class SessionHubOverlay implements Component, Focusable {
       activeTab: this.activeTab,
       ...(selected === undefined || selected === null ? {} : { selectedWorkValue: selected }),
       wideLayout: this.wideLayout,
+      previewVisible: this.previewVisible,
       workBlocksPreview: this.activeTab === 'work' && presenter.locksTab(),
     }
-    const key = `${context.activeTab}\u0000${context.selectedWorkValue ?? ''}\u0000${context.wideLayout}\u0000${context.workBlocksPreview}`
+    const key = `${context.activeTab}\u0000${context.selectedWorkValue ?? ''}\u0000${context.wideLayout}\u0000${context.previewVisible}\u0000${context.workBlocksPreview}`
     if (!force && key === this.lastPreviewContext) return
     this.lastPreviewContext = key
     this.options.onViewContextChange?.(context)
@@ -601,24 +653,23 @@ export class SessionHubOverlay implements Component, Focusable {
     this.headerLine = header.line
     this.headerSpans = header.spans
     const presenter = this.activePresenter()
-    const wide = this.wideLayout && safeWidth >= 30
     const clickable = this.options.mouseActionsEnabled()
-    if (maxRows < 5) return this.renderMinimal(safeWidth, maxRows, header, presenter, clickable)
     const noticeLines = this.sideNoticeLines(safeWidth)
+    const mode = resolveHubLayoutMode(safeWidth, maxRows, noticeLines.length)
+    if (mode === 'minimal') return this.renderMinimal(safeWidth, maxRows, header, presenter, clickable)
     const contentBudget = maxRows - 4 - noticeLines.length
-    if (contentBudget < 1) return this.renderMinimal(safeWidth, maxRows, header, presenter, clickable)
-    const leftWidth = wide ? Math.min(safeWidth - 2, Math.max(1, Math.floor((safeWidth - 2) * 0.56))) : safeWidth
-    const rightWidth = wide ? Math.max(1, safeWidth - 2 - leftWidth) : 0
-    this.contentListWidth = leftWidth
-    const body = presenter.render(leftWidth, contentBudget)
-    const preview = wide ? presenter.preview(rightWidth, contentBudget) : undefined
     const contentLines: string[] = []
     const contentHits: RowHit[] = []
-    const maxContent = Math.max(body.lines.length, preview?.lines.length ?? 0, 1)
-    for (let index = 0; index < Math.min(maxContent, contentBudget); index += 1) {
-      const leftLine = body.lines[index] ?? ''
-      const leftHit = body.hits[index]
-      if (wide) {
+    if (mode === 'wide') {
+      const leftWidth = Math.min(safeWidth - 2, Math.max(1, Math.floor((safeWidth - 2) * 0.56)))
+      const rightWidth = Math.max(1, safeWidth - 2 - leftWidth)
+      this.contentListWidth = leftWidth
+      const body = presenter.render(leftWidth, contentBudget)
+      const preview = presenter.preview(rightWidth, contentBudget)
+      const maxContent = Math.max(body.lines.length, preview?.lines.length ?? 0, 1)
+      for (let index = 0; index < Math.min(maxContent, contentBudget); index += 1) {
+        const leftLine = body.lines[index] ?? ''
+        const leftHit = body.hits[index]
         const clippedLeft = truncateToWidth(leftLine, leftWidth, '…')
         const leftPad = ' '.repeat(Math.max(0, leftWidth - visibleWidth(clippedLeft)))
         const rightLine = truncateToWidth(preview?.lines[index] ?? '', rightWidth, '…')
@@ -626,11 +677,38 @@ export class SessionHubOverlay implements Component, Focusable {
         contentHits.push(leftHit === undefined || leftHit.kind === 'inert'
           ? { kind: 'inert' }
           : { kind: 'content', hit: leftHit, listWidth: leftWidth })
-      } else {
-        contentLines.push(truncateToWidth(leftLine, safeWidth, '…'))
+      }
+    } else if (mode === 'stacked') {
+      this.contentListWidth = safeWidth
+      const { listBudget, previewBudget } = stackedBudgets(contentBudget)
+      const body = presenter.render(safeWidth, listBudget)
+      const preview = presenter.preview(safeWidth, previewBudget)
+      const bodyLines = body.lines.slice(0, listBudget)
+      for (let index = 0; index < bodyLines.length; index += 1) {
+        contentLines.push(truncateToWidth(bodyLines[index]!, safeWidth, '…'))
+        const leftHit = body.hits[index]
         contentHits.push(leftHit === undefined || leftHit.kind === 'inert'
           ? { kind: 'inert' }
-          : { kind: 'content', hit: leftHit, listWidth: leftWidth })
+          : { kind: 'content', hit: leftHit, listWidth: safeWidth })
+      }
+      if (preview !== undefined && preview.lines.length > 0) {
+        contentLines.push(color.border('─'.repeat(safeWidth)))
+        contentHits.push({ kind: 'rule' })
+        for (const line of preview.lines.slice(0, previewBudget)) {
+          contentLines.push(truncateToWidth(line, safeWidth, '…'))
+          contentHits.push({ kind: 'inert' })
+        }
+      }
+    } else {
+      this.contentListWidth = safeWidth
+      const body = presenter.render(safeWidth, contentBudget)
+      const bodyLines = body.lines.slice(0, contentBudget)
+      for (let index = 0; index < bodyLines.length; index += 1) {
+        contentLines.push(truncateToWidth(bodyLines[index]!, safeWidth, '…'))
+        const leftHit = body.hits[index]
+        contentHits.push(leftHit === undefined || leftHit.kind === 'inert'
+          ? { kind: 'inert' }
+          : { kind: 'content', hit: leftHit, listWidth: safeWidth })
       }
     }
     const bar = presenter.actionBar(safeWidth, clickable)

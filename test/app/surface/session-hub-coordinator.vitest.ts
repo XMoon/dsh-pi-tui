@@ -16,7 +16,7 @@ import { TuiApp, type OwnedRunner } from '../../../src/tui-app.ts'
 import { VirtualTerminal } from '../../support/virtual-terminal.ts'
 import { waitForFrame } from '../../support/frame-wait.ts'
 import { createDiag, type Diag } from '../../../src/runtime/process/diagnostics.ts'
-import { stripTerminalSequences } from '@xmoon76/pi-tui'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
 import { runOwned } from '../../../src/runtime/process/tasks.ts'
 import { pituiDisplaySeam } from '../../../src/app/surface/display-seam-pitui.ts'
 import { pituiTaskCenterPresentation } from '../../../src/app/surface/task-presentation-pitui.ts'
@@ -664,7 +664,7 @@ test('/side list mounts Side without TaskRuntime activity and lazily attaches Wo
   assert.equal(h.sidechat.listeners.size, 1, 'closing releases the Hub subscription while Quick keeps projecting')
 })
 
-test('150ms single-active Job preview: wide only, sanitized tail, quick Enter opens Inspector without a stream', async () => {
+test('150ms single-active Job preview: wide layout, sanitized tail, quick Enter opens Inspector without a stream', async () => {
   const h = withHarness({ columns: 140, rows: 36, jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }] })
   h.tasks.openTasksBrowser('full')
   await waitFrame(h, frame => frame.includes('Preview · bash · build'), 'wide preview metadata')
@@ -699,13 +699,100 @@ test('150ms single-active Job preview: wide only, sanitized tail, quick Enter op
   assert.equal(resumed.closed, 1, 'returned preview stream releases once on close')
 })
 
-test('narrow (<108 cols) Work never opens a Job preview stream', async () => {
-  const h = withHarness({ columns: 100, rows: 30, jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }] })
+test('stacked 100-column Work opens one Job preview stream, paints the sanitized tail and releases it once', async () => {
+  const h = withHarness({
+    columns: 100,
+    rows: 30,
+    jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }],
+  })
   h.tasks.openTasksBrowser('full')
   await waitFrame(h, frame => frame.includes('[Work (1)]'), 'hub mounted at 100 columns')
+  await waitFrame(h, frame => frame.includes('Preview · bash · build'), 'stacked preview metadata')
+  assert.equal(h.jobOpened.length, 0, 'no stream before the 150ms debounce')
+  await vi.waitFor(() => assert.equal(h.jobOpened.length, 1), { timeout: 1500 })
+  assert.equal(h.jobOpened[0]!.jobId, 'job-a')
+  assert.equal(h.jobOpened[0]!.sessionId, 'main')
+  h.emitObservation('job-a', {
+    jobId: 'job-a',
+    kind: 'bash',
+    label: 'bash · build',
+    status: 'running',
+    text: 'retained first\n\x1b[31mRED line\x1b[0m\n\x1b]52;c;BAD\x07last retained line',
+    gapBefore: false,
+    settled: false,
+  })
+  await h.vt.waitForRender()
+  const raw = h.vt.getViewport().join('\n')
+  const plain = strip(raw)
+  assert.ok(plain.includes('RED line') && plain.includes('last retained line'), `sanitized tail is painted:\n${plain}`)
+  assert.ok(!raw.includes(']52;c;') && !raw.includes('BAD'), 'hostile OSC payload is stripped')
+  assert.ok(!plain.split('\n').some(line => line.includes('‣ Running') && line.includes('Preview · bash · build')),
+    'the stacked preview sits below the list, not beside it')
+  h.vt.sendInput('\x1b')
+  await waitFrame(h, frame => !frame.includes('Preview · bash · build'), 'Esc closes the hub')
+  assert.equal(h.jobOpened[0]!.closed, 1, 'the stacked preview stream releases once on close')
+})
+
+test('list-only 100x12 Work never opens a Job preview stream', async () => {
+  const h = withHarness({
+    columns: 100,
+    rows: 12,
+    jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }],
+  })
+  h.tasks.openTasksBrowser('full')
+  await waitFrame(h, frame => frame.includes('[Work (1)]'), 'hub mounted at 100x12')
   await new Promise(resolve => setTimeout(resolve, 220)) // bounded window to prove no stream starts
-  assert.equal(h.jobOpened.length, 0, 'single-column layout has no preview stream')
-  assert.ok(!h.vt.getViewport().join('\n').includes('Preview ·'), 'single column has no preview pane')
+  assert.equal(h.jobOpened.length, 0, 'a list-only layout has no preview stream')
+  assert.ok(!h.vt.getViewport().join('\n').includes('Preview ·'), 'contentBudget < 7 has no preview pane')
+})
+
+test('real TuiApp percentage geometry switches between wide columns and stacked preview at 160x45, 120x36 and 44x24', async () => {
+  {
+    const h = withHarness({
+      columns: 160,
+      rows: 45,
+      jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }],
+    })
+    h.tasks.openTasksBrowser('full')
+    await waitFrame(h, frame => frame.includes('Preview · bash · build'), '160x45 wide preview')
+    const lines = h.vt.getViewport().map(strip)
+    const previewLine = lines.find(line => line.includes('Preview · bash · build'))
+    assert.ok(previewLine !== undefined)
+    assert.ok(previewLine.includes('‣ Running'), `outer 120x33 grants inner 116x31 side-by-side columns:\n${lines.join('\n')}`)
+    const previewCol = previewLine.indexOf('Preview · bash · build')
+    assert.ok(previewLine.slice(0, previewCol).endsWith('  '), 'the wide pair separates with a two-space gutter')
+    h.disposeAll()
+  }
+  {
+    const h = withHarness({
+      columns: 120,
+      rows: 36,
+      jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }],
+    })
+    h.tasks.openTasksBrowser('full')
+    await waitFrame(h, frame => frame.includes('Preview · bash · build'), '120x36 stacked preview')
+    const lines = h.vt.getViewport().map(strip)
+    const view = lines.join('\n')
+    assert.ok(lines.some(line => line.includes('─'.repeat(92))), `inner width 92 paints the full list/preview divider:\n${view}`)
+    assert.ok(!lines.some(line => line.includes('Preview · bash · build') && line.includes('‣ Running')),
+      `${'outer 96x27 grants inner 92x25 stacked layout'}:\n${view}`)
+    h.disposeAll()
+  }
+  {
+    const h = withHarness({
+      columns: 44,
+      rows: 24,
+      jobs: [{ id: 'job-a', kind: 'bash', label: 'build', status: 'running', startedAt: Date.now() - 2000 }],
+    })
+    h.tasks.openTasksBrowser('full')
+    await waitFrame(h, frame => frame.includes('Preview · bash · build'), '44x24 stacked preview')
+    const lines = h.vt.getViewport().map(strip)
+    assert.ok(lines.every(line => visibleWidth(line) <= 44), `44x24 overflowed no row:\n${lines.join('\n')}`)
+    assert.ok(lines.some(line => line.includes('Preview · bash · build')))
+    assert.ok(!lines.some(line => line.includes('Preview · bash · build') && line.includes('‣ Running')),
+      'outer 44x18 grants inner 40x16 stacked layout')
+    h.disposeAll()
+  }
 })
 
 test('wide mouse wheel moves the single Job preview to the newly selected row', async () => {

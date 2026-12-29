@@ -10,7 +10,9 @@ import type {
   SessionHubTerminalsViewState,
 } from '../../../src/tui/hub/types.ts'
 import {
+  TERMINAL_ATTACH_DETACH_CHORD_LABEL,
   TERMINAL_ATTACH_DETACH_LABEL,
+  TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL,
   TERMINAL_OPEN_FULLSCREEN_LABEL,
 } from '../../../src/tui/keybindings/hints.ts'
 import type { SideConversationSummary } from '../../../src/runtime/sidechat-port.ts'
@@ -181,7 +183,17 @@ function clickText(overlay: SessionHubOverlay, width: number, text: string, occu
   overlay.handleMouse(hubMouse('click', cell.col, cell.row, width, rows.length))
 }
 
-test('two-line terminal rows use shared status words, chips, elided cwd and an informative preview', () => {
+function clickActionBarText(overlay: SessionHubOverlay, width: number, text: string): void {
+  let rows = overlay.render(width)
+  const bar = plain(rows).at(-1)!
+  const col = bar.indexOf(text)
+  assert.ok(col >= 0, `expected ${JSON.stringify(text)} in the action bar:\n${bar}`)
+  rows = overlay.render(width)
+  overlay.handleMouse(hubMouse('press', col, rows.length - 1, width, rows.length))
+  overlay.handleMouse(hubMouse('click', col, rows.length - 1, width, rows.length))
+}
+
+test('single-line terminal rows use shared status words, chips, and a Role 5 preview with raw-TTY hints', () => {
   const items = [
     terminalInfo({
       id: TERM_ID,
@@ -206,6 +218,7 @@ test('two-line terminal rows use shared status words, chips, elided cwd and an i
   ]
   const { overlay } = makeHub({ state: termState(items, { canSplitRight: true }) })
   const rows = render(overlay, 104, 26, 130)
+  const raw = rows.join('\n')
   const lines = plain(rows)
   const view = lines.join('\n')
   assert.match(view, /\[Terminals \(4\)\]/u)
@@ -213,22 +226,35 @@ test('two-line terminal rows use shared status words, chips, elided cwd and an i
   assert.match(view, /‣ Exited \(7\)/u)
   assert.match(view, /‣ Failed/u)
   assert.ok(view.includes('> Build log'), `selected row pointer:\n${view}`)
-  const firstDetail = lines.find(line => line.includes('zsh ·'))!
-  assert.ok(firstDetail.includes('/Users/…/dsh-030-phase3b-pr3b-terminal-ux'))
-  assert.ok(firstDetail.includes('80×24'))
-  const agentLine = lines.find(line => line.includes('Agent term'))!
-  assert.match(agentLine, /\[agent\] · \[user control\] · ‣ Running/u)
+  const buildRow = lines.findIndex(line => line.includes('> Build log'))
+  assert.ok(buildRow >= 0 && lines[buildRow]!.includes('‣ Running'), `selected row carries title and status:\n${view}`)
+  const agentLeftPane = lines[buildRow + 1]!.slice(0, 57)
+  assert.ok(agentLeftPane.includes('Agent term') && agentLeftPane.includes('[agent] · [user control]  ‣ Running'),
+    `single-line rows keep the chips on the same physical row:\n${view}`)
+  assert.equal(agentLeftPane.includes('zsh'), false, 'there is no detail subrow')
   const exitedLine = lines.find(line => line.includes('Old'))!
   assert.equal(exitedLine.includes('[agent]'), false)
   assert.ok(view.includes('Preview · Build log'))
-  assert.ok(view.includes('Title: Build log'))
-  assert.ok(view.includes('Shell: zsh'))
-  assert.ok(view.includes('Directory: /Users/xmoon/'))
-  assert.ok(view.includes('Size: 80×24'))
-  assert.ok(view.includes('State: ‣ Running'))
-  assert.ok(view.includes('Origin / Control: user / user'))
+  assert.equal(view.includes('Title: Build log'), false, 'the preview does not repeat the title')
+  assert.ok(view.includes('‣ Running · zsh · 80×24'), `the status summary joins shell and size:\n${view}`)
+  assert.ok(view.includes('Directory: /Users/…/'), `the directory keeps an elided middle tail:\n${view}`)
+  assert.equal(view.includes('/Users/xmoon/project/dsh-pi-tui'), false, 'the directory does not paint whole')
+  assert.ok(view.includes('Control: user'))
   assert.ok(view.includes('ID: term-1'))
-  assert.ok(view.includes(`${TERMINAL_ATTACH_DETACH_LABEL} detach · ${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`))
+  assert.ok(raw.includes(color.textDim('Directory: ')) && raw.includes(color.textDim('Control: ')) && raw.includes(color.textDim('ID: ')),
+    'preview keys use Role 5 textDim')
+  assert.ok(raw.includes(color.textMuted(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach`)),
+    'the raw-TTY hint uses Role 13 textMuted')
+  const bar = lines.at(-1)!
+  assert.ok(bar.includes(`${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`), 'the Action Bar owns the fullscreen hint')
+  assert.equal(view.split('\n').filter(line => line.includes(`${TERMINAL_OPEN_FULLSCREEN_LABEL} fullscreen`)).length, 1,
+    'the preview does not duplicate Shift+F fullscreen')
+  overlay.handleInput('j')
+  const agentRaw = overlay.render(104).join('\n')
+  const agentPlain = plain(overlay.render(104)).join('\n')
+  assert.ok(agentPlain.includes(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach · ${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back`))
+  assert.ok(agentRaw.includes(color.textMuted(`${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detach · ${TERMINAL_ATTACH_HAND_BACK_CHORD_LABEL} hand back`)))
+  assert.equal(agentPlain.includes('Title: Agent term'), false)
   assert.equal(elideMiddlePath('/a/b/c/d/e', 8), '/a/…/e')
   assert.equal(elideMiddlePath('', 8), '')
   assert.equal(elideMiddlePath('/short', 20), '/short')
@@ -243,7 +269,7 @@ test('empty, loading and failure states render their guidance without leaking co
   const empty = makeHub({ state: termState([]) }).overlay
   const emptyView = plain(render(empty, 84, 24)).join('\n')
   assert.ok(emptyView.includes('No terminals in this session.'))
-  assert.ok(emptyView.includes(`Press n to create one · ${TERMINAL_ATTACH_DETACH_LABEL} detaches once attached.`))
+  assert.ok(emptyView.includes(`Press n to create one · ${TERMINAL_ATTACH_DETACH_CHORD_LABEL} detaches once attached.`))
 
   const failed = makeHub({
     state: termState([], {
@@ -488,17 +514,17 @@ test('pointer clicks hit both rows: first click selects and a second click attac
   const { overlay, calls } = makeHub({ state: termState([build, beta]) })
   render(overlay, 110, 26, 100)
   assert.match(plain(overlay.render(110)).join('\n'), /> Build/u)
-  clickText(overlay, 110, '/second')
+  clickText(overlay, 110, 'Beta')
   assert.match(plain(overlay.render(110)).join('\n'), /> Beta/u)
   assert.equal(calls.attach.length, 0, 'clicking an unselected row only selects it')
-  clickText(overlay, 110, '/second')
+  clickText(overlay, 110, '> Beta')
   assert.deepEqual([...calls.attach], [{ id: BETA_ID }])
 
-  clickText(overlay, 110, 'Enter attach')
+  clickActionBarText(overlay, 110, 'Enter attach')
   assert.equal(calls.attach.length, 2)
   assert.equal(calls.attach[1]!.id, BETA_ID)
   overlay.handleInput('x')
-  clickText(overlay, 110, 'y confirm')
+  clickActionBarText(overlay, 110, 'y confirm')
   assert.deepEqual([...calls.close], [BETA_ID])
 })
 
@@ -507,47 +533,47 @@ test('pointer journeys cover create, hand back, close and confirmation targets a
   {
     const { overlay, calls } = makeHub({ state: termState([agent]) })
     render(overlay, 110, 26, 100)
-    clickText(overlay, 110, 'n new')
+    clickActionBarText(overlay, 110, 'n new')
     assert.equal(calls.create, 1)
 
-    clickText(overlay, 110, 'h hand back')
+    clickActionBarText(overlay, 110, 'h hand back')
     assert.deepEqual([...calls.handBack], [AGENT_ID])
     assert.ok(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term" to the Agent?'))
-    clickText(overlay, 110, 'n cancel')
+    clickActionBarText(overlay, 110, 'n cancel')
     assert.equal(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term"'), false)
-    clickText(overlay, 110, 'h hand back')
-    clickText(overlay, 110, 'Esc cancel')
+    clickActionBarText(overlay, 110, 'h hand back')
+    clickActionBarText(overlay, 110, 'Esc cancel')
     assert.equal(plain(overlay.render(110)).join('\n').includes('Hand back "Agent term"'), false)
     assert.deepEqual(calls.handBackConfirm, [])
-    clickText(overlay, 110, 'h hand back')
-    clickText(overlay, 110, 'y confirm')
+    clickActionBarText(overlay, 110, 'h hand back')
+    clickActionBarText(overlay, 110, 'y confirm')
     assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
 
-    clickText(overlay, 110, 'x close')
+    clickActionBarText(overlay, 110, 'x close')
     assert.ok(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'))
-    clickText(overlay, 110, 'n cancel')
+    clickActionBarText(overlay, 110, 'n cancel')
     assert.equal(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'), false)
-    clickText(overlay, 110, 'x close')
-    clickText(overlay, 110, 'Esc cancel')
+    clickActionBarText(overlay, 110, 'x close')
+    clickActionBarText(overlay, 110, 'Esc cancel')
     assert.equal(plain(overlay.render(110)).join('\n').includes('Close "Agent term"?'), false)
     assert.deepEqual(calls.close, [])
-    clickText(overlay, 110, 'x close')
-    clickText(overlay, 110, 'y confirm')
+    clickActionBarText(overlay, 110, 'x close')
+    clickActionBarText(overlay, 110, 'y confirm')
     assert.deepEqual(calls.close, [AGENT_ID])
-    clickText(overlay, 110, 'Esc close')
+    clickActionBarText(overlay, 110, 'Esc close')
     assert.equal(calls.cancel, 1)
   }
   {
     const { overlay, calls } = makeHub({ state: termState([agent]) })
     render(overlay, 64, 24, 100)
     assert.ok(plain(overlay.render(64)).every(line => visibleWidth(line) <= 64))
-    clickText(overlay, 64, 'n new')
+    clickActionBarText(overlay, 64, 'n new')
     assert.equal(calls.create, 1)
-    clickText(overlay, 64, 'h hand back')
-    clickText(overlay, 64, 'y confirm')
+    clickActionBarText(overlay, 64, 'h hand back')
+    clickActionBarText(overlay, 64, 'y confirm')
     assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
-    clickText(overlay, 64, 'x close')
-    clickText(overlay, 64, 'n cancel')
+    clickActionBarText(overlay, 64, 'x close')
+    clickActionBarText(overlay, 64, 'n cancel')
     assert.deepEqual(calls.close, [])
   }
   {
@@ -557,18 +583,18 @@ test('pointer journeys cover create, hand back, close and confirmation targets a
     assert.ok(labels.every(line => visibleWidth(line) <= 44))
     const bar = labels.at(-1)!
     assert.ok(bar.includes('n new') && bar.includes('h hand') && bar.includes('Esc close'))
-    clickText(overlay, 44, 'n new')
+    clickActionBarText(overlay, 44, 'n new')
     assert.equal(calls.create, 1)
-    clickText(overlay, 44, 'h hand')
-    clickText(overlay, 44, 'n cancel')
+    clickActionBarText(overlay, 44, 'h hand')
+    clickActionBarText(overlay, 44, 'n cancel')
     assert.deepEqual(calls.handBackConfirm, [])
-    clickText(overlay, 44, 'h hand')
-    clickText(overlay, 44, 'Esc cancel')
+    clickActionBarText(overlay, 44, 'h hand')
+    clickActionBarText(overlay, 44, 'Esc cancel')
     assert.equal(plain(overlay.render(44)).join('\n').includes('Hand back "Agent term"'), false)
-    clickText(overlay, 44, 'h hand')
-    clickText(overlay, 44, 'y confirm')
+    clickActionBarText(overlay, 44, 'h hand')
+    clickActionBarText(overlay, 44, 'y confirm')
     assert.deepEqual(calls.handBackConfirm, [AGENT_ID])
-    clickText(overlay, 44, 'Esc close')
+    clickActionBarText(overlay, 44, 'Esc close')
     assert.equal(calls.cancel, 1)
   }
 })
@@ -613,4 +639,53 @@ test('extreme height keeps the Action Bar and top-priority rows pointer-inert wh
   confirm.overlay.setLayout(80, 2, 100)
   labels = plain(confirm.overlay.render(80))
   assert.ok(labels.some(line => line.includes('y confirm') && line.includes('Esc cancel')))
+})
+
+test('44-column agent rows drop chips before squeezing the title and exact-edge labels keep the status', () => {
+  const agent = terminalInfo({ id: AGENT_ID, title: 'Agent term', origin: 'agent', control: 'user' })
+  const { overlay, calls } = makeHub({ state: termState([agent]) })
+  overlay.setLayout(44, 24, 100)
+  const lines = plain(overlay.render(44))
+  const row = lines.find(line => line.startsWith('> Agent term'))
+  assert.ok(row !== undefined, `the title survives at 44 columns:\n${lines.join('\n')}`)
+  assert.ok(row.includes('‣ Running'))
+  assert.equal(row.includes('[user control]'), false, 'chips yield before the title is squeezed')
+  assert.ok(lines.every(line => visibleWidth(line) <= 44))
+  assert.ok(lines.join('\n').includes('Control: agent · user control'), 'the preview keeps the control detail')
+
+  overlay.setLayout(12, 24, 100)
+  const tight = plain(overlay.render(12))
+  const tightRow = tight.find(line => line.startsWith('>') && line.includes('‣ Running'))
+  assert.ok(tightRow !== undefined && !tightRow.includes('…'), `labelBudget 0 keeps the full status:\n${tight.join('\n')}`)
+  assert.ok(tight.every(line => visibleWidth(line) <= 12))
+  assert.deepEqual(calls.attach, [])
+})
+
+test('stacked preview sits below the list divider and both regions reject pointer input', () => {
+  const build = terminalInfo({ title: 'Build', cwd: '/work/a' })
+  const beta = terminalInfo({ id: BETA_ID, title: 'Beta', cwd: '/work/b' })
+  const { overlay, calls } = makeHub({ state: termState([build, beta]) })
+  overlay.setLayout(60, 24, 64)
+  const rows = overlay.render(60)
+  const lines = plain(rows)
+  const previewRow = lines.findIndex(line => line.includes('Preview · Build'))
+  assert.ok(previewRow >= 2, `stacked preview renders below the list:\n${lines.join('\n')}`)
+  const dividerRow = previewRow - 1
+  assert.match(lines[dividerRow]!, /^─+$/u, `the list and preview are separated by a border rule:\n${lines.join('\n')}`)
+  assert.equal(overlay.handleMouse(hubMouse('press', 3, dividerRow, 60, rows.length)), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('click', 3, dividerRow, 60, rows.length)), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 3, dividerRow, 60, rows.length, { wheelDelta: 1 })), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('press', 3, previewRow, 60, rows.length)), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('click', 3, previewRow, 60, rows.length)), undefined)
+  assert.equal(overlay.handleMouse(hubMouse('wheel', 3, previewRow, 60, rows.length, { wheelDelta: 1 })), undefined)
+  assert.ok(plain(overlay.render(60)).join('\n').includes('> Build'))
+  assert.deepEqual(calls.attach, [])
+
+  overlay.setLayout(60, 10, 64)
+  const shortLines = plain(overlay.render(60))
+  assert.ok(shortLines.every(line => visibleWidth(line) <= 60))
+  assert.equal(shortLines.join('\n').includes('Preview ·'), false, 'contentBudget < 7 falls back to list-only')
+  assert.ok(shortLines.join('\n').includes('Build'))
+  clickText(overlay, 60, 'Beta')
+  assert.ok(plain(overlay.render(60)).join('\n').includes('> Beta'))
 })
