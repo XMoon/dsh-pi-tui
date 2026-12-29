@@ -1359,8 +1359,14 @@ export class JobInspectorPanel extends VStack {
     // The ONE gesture-boundary notification: any EFFECTIVE viewport move on
     // either reading page retires a pressed chrome gesture immediately (an
     // away-and-back scroll before the next paint must not revive it).
-    scrollView.onViewportMoved = () => { this.pressed = undefined }
-    commandReader.setViewportMovedCallback(() => { this.pressed = undefined })
+    scrollView.onViewportMoved = () => {
+      this.pressed = undefined
+      this.intents.requestRender()
+    }
+    commandReader.setViewportMovedCallback(() => {
+      this.pressed = undefined
+      this.intents.requestRender()
+    })
     /** The reading facts of the CURRENT page: the page's disclosure plus the real
      *  measured viewport position, or undefined when the page shows none. */
     const readingFacts = (width: number): { readonly note: string; readonly position?: string } | undefined => {
