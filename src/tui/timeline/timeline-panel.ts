@@ -296,6 +296,10 @@ export class TimelinePanel implements Component, Focusable {
     const tabs = this.availableTabs()
     if (!tabs.includes(this.activeTab)) this.activeTab = 'tasks'
     const view = state.view
+    if (this.focusArea === 'treeSelector'
+      && (this.activeTab !== 'tasks' || (view?.trees.length ?? 0) <= 1)) {
+      this.focusArea = 'list'
+    }
     if (view === undefined) {
       this.detailActions = []
       return
@@ -426,8 +430,11 @@ export class TimelinePanel implements Component, Focusable {
     }
     if (matchesKey(data, 'tab') || matchesKey(data, 'shift+tab')) {
       const delta = matchesKey(data, 'shift+tab') ? -1 : 1
-      const order: readonly ('tabs' | 'list' | 'detail')[] = ['tabs', 'list', 'detail']
-      const current = this.focusArea === 'treeSelector' ? 'list' : this.focusArea
+      const treeSelector = this.activeTab === 'tasks' && (state.view?.trees.length ?? 0) > 1
+      const order: readonly ('tabs' | 'treeSelector' | 'list' | 'detail')[] = treeSelector
+        ? ['tabs', 'treeSelector', 'list', 'detail']
+        : ['tabs', 'list', 'detail']
+      const current = this.focusArea === 'treeSelector' && !treeSelector ? 'list' : this.focusArea
       const index = order.indexOf(current)
       this.focusArea = order[(index + delta + order.length) % order.length]!
       this.requestRender()
@@ -1068,15 +1075,18 @@ export class TimelinePanel implements Component, Focusable {
     if (view.trees.length > 1) {
       const plainBefore = `${canPrev ? '<' : ' '} `
       const current = `${tree.title} (${treeIndex + 1}/${view.trees.length})`
-      const plain = `${plainBefore}${current} ${canNext ? '>' : ' '}`
+      const label = truncateToWidth(singleLine(current), Math.max(1, width - 4), '…')
       const regions: HitRegion[] = []
       if (canPrev) regions.push({ start: 0, end: 1, target: { kind: 'tree-prev' } })
       if (canNext) {
-        const end = visibleWidth(plain)
-        regions.push({ start: Math.max(0, end - 1), end, target: { kind: 'tree-next' } })
+        const nextStart = visibleWidth(plainBefore) + visibleWidth(label) + 1
+        regions.push({ start: nextStart, end: nextStart + 1, target: { kind: 'tree-next' } })
       }
-      const paintedCurrent = color.text(color.textStrong(truncateToWidth(singleLine(current), Math.max(1, width - 4), '…')))
-      push(`${canPrev ? color.primary('<') : ' '} ${paintedCurrent} ${canNext ? color.primary('>') : ' '}`, { regions, wheelArea: 'list' })
+      const selectorText = `${canPrev ? '<' : ' '} ${label} ${canNext ? '>' : ' '}`
+      const painted = this.focusArea === 'treeSelector'
+        ? color.textStrong(selectorText, 'primary')
+        : `${canPrev ? color.primary('<') : ' '} ${color.text(color.textStrong(label))} ${canNext ? color.primary('>') : ' '}`
+      push(painted, { regions, wheelArea: 'list' })
     } else {
       push(color.textStrong(truncateToWidth(singleLine(tree.title), width, '…')), { regions: [], wheelArea: 'list' })
     }
@@ -1361,8 +1371,20 @@ export class TimelinePanel implements Component, Focusable {
     }
     this.detailActions = actions
     if (this.detailActionIndex >= actions.length) this.detailActionIndex = Math.max(0, actions.length - 1)
-    // Ensure selected detail action is visible when detail is focused.
-    if (this.focusArea === 'detail' && actions.length > 0 && this.ensureActionVisible) {
+    // Ensure the annotation input and its hint are visible when composing.
+    if (this.annotating) {
+      if (this.ensureActionVisible) {
+        const inputRow = rows.findIndex(row => row.target?.kind === 'annotation-input')
+        if (inputRow >= 0) {
+          const hintRow = Math.min(rows.length - 1, inputRow + 1)
+          if (inputRow < this.detailScroll) this.detailScroll = inputRow
+          if (hintRow >= this.detailScroll + budget) {
+            this.detailScroll = Math.max(0, hintRow - budget + 1)
+          }
+        }
+        this.ensureActionVisible = false
+      }
+    } else if (this.focusArea === 'detail' && actions.length > 0 && this.ensureActionVisible) {
       const actionRowIndices: number[] = []
       rows.forEach((row, index) => {
         if (row.target?.kind === 'action') actionRowIndices.push(index)

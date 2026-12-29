@@ -113,6 +113,7 @@ export class TimelineController {
   private readonly unsubscribers: Array<() => void> = []
   private faceUnsubscribe: (() => void) | undefined
   private faceSessionId: string | undefined
+  private faceToken: unknown
   private bindingObserverUnsubscribe: (() => void) | undefined
   private observedBindingSessionId: string | undefined
   private subject: TimelineSubject | undefined
@@ -130,6 +131,7 @@ export class TimelineController {
   private readToken = 0
   private refreshLoop: Promise<void> | undefined
   private refreshQueued = false
+  private refreshForced = false
 
   constructor(deps: TimelineControllerDeps) {
     this.deps = deps
@@ -145,6 +147,7 @@ export class TimelineController {
         if (Object.is(next, observed)) return
         observed = next
         this.cancelInFlightRead()
+        this.syncFaceSubscription()
         this.invalidateAndRefresh()
       }))
     }
@@ -326,6 +329,7 @@ export class TimelineController {
     this.actionSequence += 1
     this.actionInFlight = false
     this.overlayOpen = false
+    this.refreshForced = false
     this.cancelInFlightRead()
     const unsubscribers = this.unsubscribers.splice(0)
     runSyncDisposalSteps('timeline controller disposal', [
@@ -334,6 +338,7 @@ export class TimelineController {
         this.faceUnsubscribe?.()
         this.faceUnsubscribe = undefined
         this.faceSessionId = undefined
+        this.faceToken = undefined
       },
       () => {
         this.bindingObserverUnsubscribe?.()
@@ -394,6 +399,8 @@ export class TimelineController {
     this.faceUnsubscribe?.()
     this.faceUnsubscribe = undefined
     this.faceSessionId = undefined
+    this.faceToken = undefined
+    this.refreshForced = false
   }
 
   private cancelInFlightRead(): void {
@@ -423,16 +430,25 @@ export class TimelineController {
       this.faceUnsubscribe?.()
       this.faceUnsubscribe = undefined
       this.faceSessionId = undefined
+      this.faceToken = undefined
       return
     }
-    if (this.faceSessionId === subject.sessionId) return
+    if (this.faceSessionId === subject.sessionId
+      && this.faceUnsubscribe !== undefined
+      && this.deps.isTransportTokenCurrent(subject.sessionId, this.faceToken)) return
     this.faceUnsubscribe?.()
     this.faceUnsubscribe = undefined
-    this.faceSessionId = subject.sessionId
-    this.faceUnsubscribe = port.subscribeFaceInvalidation(subject.sessionId, () => {
+    this.faceSessionId = undefined
+    this.faceToken = undefined
+    const token = this.deps.captureTransportToken(subject.sessionId)
+    const unsubscribe = port.subscribeFaceInvalidation(subject.sessionId, () => {
       if (this.disposed) return
       this.invalidateAndRefresh()
     })
+    if (unsubscribe === undefined) return
+    this.faceUnsubscribe = unsubscribe
+    this.faceSessionId = subject.sessionId
+    this.faceToken = token
   }
 
   private onSettingsInvalidated(): void {
@@ -473,26 +489,27 @@ export class TimelineController {
 
   private requestRefresh(force = false): Promise<void> {
     if (this.disposed) return Promise.resolve()
+    if (force) this.refreshForced = true
     if (this.refreshLoop !== undefined) {
       this.refreshQueued = true
       return this.refreshLoop
     }
-    const loop = this.runRefreshLoop(force).finally(() => {
+    const loop = this.runRefreshLoop().finally(() => {
       if (this.refreshLoop === loop) this.refreshLoop = undefined
     })
     this.refreshLoop = loop
     return loop
   }
 
-  private async runRefreshLoop(force: boolean): Promise<void> {
-    let first = true
+  private async runRefreshLoop(): Promise<void> {
     do {
+      const forced = this.refreshForced
+      this.refreshForced = false
       this.refreshQueued = false
-      if (!this.disposed && (force && first || this.shouldRead())) {
+      if (!this.disposed && (forced || this.shouldRead())) {
         await this.performRefresh()
       }
-      first = false
-    } while (this.refreshQueued && !this.disposed && this.shouldRead())
+    } while ((this.refreshQueued || this.refreshForced) && !this.disposed && (this.refreshForced || this.shouldRead()))
   }
 
   private async performRefresh(): Promise<void> {

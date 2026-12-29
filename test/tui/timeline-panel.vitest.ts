@@ -224,6 +224,65 @@ test('wide layout renders tabs, tree rows, details, reports and conditional Todo
   assert.doesNotMatch(frame, /Request Pause/u)
 })
 
+test('multi-tree selector supports truncated hit targets and keyboard navigation', async () => {
+  await loadTimelineHeadless()
+  const base = baseView()
+  const longTitle = `Very Long Timeline Tree Title ${'x'.repeat(90)}`
+  const first = { ...base.trees[0]!, id: 'tree-long', title: longTitle }
+  const second = {
+    ...base.trees[0]!,
+    id: 'tree-second',
+    title: 'Second Tree',
+    tasks: [task('second-task', null, 'Second task', 'active')],
+  }
+  const state = readyState({
+    view: { ...base, trees: [first, second], activeTreeId: first.id },
+  })
+  const leftWidth = Math.floor((120 - 2) * 0.52)
+  const selectorRowOf = (lines: readonly string[]): number =>
+    lines.findIndex(line => {
+      const stripped = stripTerminalSequences(line).slice(0, leftWidth)
+      return stripped.startsWith('< ')
+    })
+
+  const { panel } = mount(state)
+  let lines = panel.render(120)
+  let row = selectorRowOf(lines)
+  assert.ok(row >= 0, plain(lines))
+  let left = stripTerminalSequences(lines[row]!).slice(0, leftWidth)
+  assert.ok(left.includes('…'), 'the long tree title is truncated')
+  const nextCol = left.lastIndexOf('>')
+  assert.ok(nextCol >= 0 && nextCol < leftWidth, `truncated next control stays inside the left pane: ${JSON.stringify(left)}`)
+  mousePanel(panel, 120, lines.length, 'press', nextCol, row)
+  mousePanel(panel, 120, lines.length, 'click', nextCol, row)
+  lines = panel.render(120)
+  left = stripTerminalSequences(lines[selectorRowOf(lines)]!).slice(0, leftWidth)
+  assert.ok(left.includes('Second Tree (2/2)'), plain(lines))
+  const prevCol = left.indexOf('<')
+  assert.ok(prevCol >= 0)
+  row = selectorRowOf(lines)
+  mousePanel(panel, 120, lines.length, 'press', prevCol, row)
+  mousePanel(panel, 120, lines.length, 'click', prevCol, row)
+  lines = panel.render(120)
+  left = stripTerminalSequences(lines[selectorRowOf(lines)]!).slice(0, leftWidth)
+  assert.ok(left.includes('Very Long Timeline Tree Title'), plain(lines))
+  assert.ok(!left.includes('Second Tree'), plain(lines))
+
+  const keyboard = mount(state)
+  keyboard.panel.render(120)
+  keyboard.panel.handleInput(TAB)
+  keyboard.panel.handleInput(TAB)
+  keyboard.panel.handleInput(TAB)
+  keyboard.panel.handleInput(RIGHT)
+  let keyboardFrame = plain(keyboard.panel.render(120))
+  assert.match(keyboardFrame, /\(2\/2\)/u)
+  assert.match(keyboardFrame, /Second Tree/u)
+  keyboard.panel.handleInput(LEFT)
+  keyboardFrame = plain(keyboard.panel.render(120))
+  assert.match(keyboardFrame, /Very Long Timeline Tree Title/u)
+  assert.ok(!keyboardFrame.includes('Second Tree'))
+})
+
 test('wide layout wheel scrolls only the hovered pane', async () => {
   await loadTimelineHeadless()
   const base = baseView()
@@ -329,6 +388,44 @@ test('annotation input is key-isolated and retains the draft on a failed save', 
   assert.equal(controller.closeCalls, 0, 'Esc cancels the annotation compose without closing the overlay')
   panel.handleInput('TOGGLE')
   assert.equal(controller.closeCalls, 1)
+})
+
+test('starting an annotation scrolls the input and its hint into a long detail viewport', async () => {
+  await loadTimelineHeadless()
+  const base = baseView()
+  const longTask = task('long-task', null, 'Long task', 'active', {
+    description: Array.from({ length: 80 }, (_, index) => `detailword${index}`).join(' '),
+    note: 'long note',
+  })
+  const { panel, controller } = mount(readyState({
+    view: {
+      ...base,
+      trees: [{ ...base.trees[0]!, tasks: [longTask] }],
+      annotations: [],
+    },
+  }))
+  panel.setMaxRows(12)
+  const leftWidth = Math.floor((120 - 2) * 0.52)
+  let lines = panel.render(120)
+  assert.ok(plain(lines).split('\n').length <= 12)
+  panel.handleInput(ENTER)
+  lines = panel.render(120)
+  assert.match(plain(lines), /Request Pause/u)
+  for (let step = 0; step < 20; step += 1) {
+    assert.ok(wheelPanel(panel, 120, lines.length, 90, 3, 3) !== undefined)
+  }
+  lines = panel.render(120)
+  const addRow = lines.findIndex(line => stripTerminalSequences(line).includes('Add Discussion…'))
+  assert.ok(addRow >= 0, plain(lines))
+  mousePanel(panel, 120, lines.length, 'press', leftWidth + 4, addRow)
+  mousePanel(panel, 120, lines.length, 'click', leftWidth + 4, addRow)
+  panel.handleInput('long-note')
+  lines = panel.render(120)
+  const frame = plain(lines)
+  assert.ok(frame.includes('› long-note'), frame)
+  assert.ok(frame.includes('Enter save · Esc cancel'), frame)
+  assert.ok(lines.length <= 12, `detail viewport remains bounded (${String(lines.length)} rows)`)
+  assert.equal(controller.annotations.length, 0, 'clicking Add Discussion opens the input without saving')
 })
 
 test('pointer actions and stale-resize click rejection use the painted hit fence', async () => {

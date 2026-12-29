@@ -79,6 +79,9 @@ class FakePort implements TimelinePort {
   readonly settings = new FakeSettings()
   availableFlag = false
   faceSnapshot = false
+  faceSubscriptionEnabled = true
+  faceSubscribeCalls = 0
+  faceUnsubscribeCalls = 0
   reads: Array<{ readonly sessionId: string; readonly signal: AbortSignal }> = []
   executeCalls: TimelineTaskActionInput[] = []
   readImpl: (sessionId: string, signal: AbortSignal) => Promise<TimelineReadOutcome> =
@@ -89,14 +92,23 @@ class FakePort implements TimelinePort {
 
   available(): boolean { return this.availableFlag }
   hasFaceSnapshot(): boolean { return this.faceSnapshot }
-  subscribeFaceInvalidation(sessionId: string, listener: () => void): () => void {
+  subscribeFaceInvalidation(sessionId: string, listener: () => void): (() => void) | undefined {
+    this.faceSubscribeCalls += 1
+    if (!this.faceSubscriptionEnabled) return undefined
     let set = this.faceListeners.get(sessionId)
     if (set === undefined) {
       set = new Set()
       this.faceListeners.set(sessionId, set)
     }
     set.add(listener)
-    return () => { set!.delete(listener) }
+    return () => {
+      if (set!.delete(listener)) this.faceUnsubscribeCalls += 1
+    }
+  }
+  get faceListenerCount(): number {
+    let count = 0
+    for (const listeners of this.faceListeners.values()) count += listeners.size
+    return count
   }
   emitFace(sessionId: string): void {
     for (const listener of [...this.faceListeners.get(sessionId) ?? []]) listener()
@@ -119,6 +131,7 @@ function mount(
 ) {
   let subject: TimelineSubject | undefined = initialSubject
   let generation: { id: number } | undefined = { id: 1 }
+  let transportRevision = 0
   let scopeCurrent = true
   const ownershipListeners = new Set<() => void>()
   const generationListeners = new Set<() => void>()
@@ -154,8 +167,11 @@ function mount(
       bindingListeners.add(listener)
       return () => { bindingListeners.delete(listener) }
     },
-    captureTransportToken: (sessionId) => ({ sessionId }),
-    isTransportTokenCurrent: (sessionId, token) => (token as { sessionId?: string } | undefined)?.sessionId === sessionId,
+    captureTransportToken: (sessionId) => ({ sessionId, revision: transportRevision }),
+    isTransportTokenCurrent: (sessionId, token) => {
+      const value = token as { sessionId?: string; revision?: number } | undefined
+      return value?.sessionId === sessionId && value.revision === transportRevision
+    },
     captureScope: () => ({ sessionId: subject?.sessionId ?? '' } as LiveSessionScope),
     isScopeCurrent: () => scopeCurrent,
     subscribeOwnership: (listener) => {
@@ -198,6 +214,7 @@ function mount(
       generation = next
       for (const listener of [...generationListeners]) listener()
     },
+    advanceTransport() { transportRevision += 1 },
     setScopeCurrent(value: boolean) { scopeCurrent = value },
     async settleOwned() { await Promise.allSettled(owned) },
     get listenerCounts() {
@@ -222,6 +239,63 @@ test('disabled Timeline performs zero reads and does not load the headless chunk
   assert.equal(peekTimelineHeadless(), undefined)
   fixture.controller.dispose()
   assert.ok(fixture.retireCalls >= 1)
+})
+
+test('a cold-start missing face subscription retries after binding and refreshes on face invalidation', async () => {
+  await loadTimelineHeadless()
+  const port = new FakePort()
+  port.faceSubscriptionEnabled = false
+  const fixture = mount(port)
+  assert.equal(port.faceSubscribeCalls, 1)
+  assert.equal(port.faceListenerCount, 0)
+  assert.equal(port.reads.length, 0)
+
+  port.faceSubscriptionEnabled = true
+  fixture.notifyBinding()
+  assert.equal(port.faceSubscribeCalls, 2, 'the binding callback retries the missing face subscription')
+  assert.equal(port.faceListenerCount, 1)
+
+  port.readImpl = async () => ({ kind: 'ready', view: viewWith('Face Plan') })
+  port.availableFlag = true
+  port.emitFace('main-1')
+  await waitFor('face invalidation refresh', () => fixture.controller.dockSummary()?.title === 'Face Plan')
+  assert.equal(port.reads.length, 1)
+  fixture.controller.dispose()
+})
+
+test('binding replacement and generation rollover replace the same-session face subscription', async () => {
+  await loadTimelineHeadless()
+  const port = new FakePort()
+  port.availableFlag = true
+  port.readImpl = async () => ({ kind: 'ready', view: viewWith('Initial Plan') })
+  const fixture = mount(port)
+  await waitFor('initial ready', () => fixture.controller.dockSummary()?.title === 'Initial Plan')
+  assert.equal(port.faceListenerCount, 1)
+  const initialSubscribes = port.faceSubscribeCalls
+
+  fixture.advanceTransport()
+  port.readImpl = async () => ({ kind: 'ready', view: viewWith('Binding Plan') })
+  fixture.notifyBinding()
+  await waitFor('replacement binding refresh', () => fixture.controller.dockSummary()?.title === 'Binding Plan')
+  assert.equal(port.faceListenerCount, 1, 'the old binding face listener is released')
+  assert.equal(port.faceUnsubscribeCalls, 1)
+  assert.equal(port.faceSubscribeCalls, initialSubscribes + 1)
+
+  fixture.advanceTransport()
+  port.readImpl = async () => ({ kind: 'ready', view: viewWith('Generation Plan') })
+  fixture.setGeneration({ id: 2 })
+  await waitFor('generation face refresh', () => fixture.controller.dockSummary()?.title === 'Generation Plan')
+  assert.equal(port.faceListenerCount, 1, 'the old generation face listener is released')
+  assert.equal(port.faceUnsubscribeCalls, 2)
+  assert.equal(port.faceSubscribeCalls, initialSubscribes + 2)
+
+  port.readImpl = async () => ({ kind: 'ready', view: viewWith('Face Plan') })
+  const readsBeforeFace = port.reads.length
+  port.emitFace('main-1')
+  await waitFor('replacement face listener refresh', () =>
+    fixture.controller.dockSummary()?.title === 'Face Plan' && port.reads.length === readsBeforeFace + 1)
+  fixture.controller.dispose()
+  assert.equal(port.faceListenerCount, 0)
 })
 
 test('dispose releases every later subscription even when an earlier unsubscribe throws', () => {
@@ -397,5 +471,31 @@ test('official command success opens even with no active tree, while stale scope
   fixture.controller.openFromCommand({ sessionId: 'main-1' } as LiveSessionScope)
   await waitFor('command open with no tree', () => fixture.controller.isOverlayOpen())
   assert.equal(fixture.controller.hasActiveTree(), false)
+  fixture.controller.dispose()
+})
+
+test('a queued forced command refresh still runs when a non-forced read finishes after shouldRead turns false', async () => {
+  await loadTimelineHeadless()
+  const port = new FakePort()
+  const pending: DeferredRead[] = []
+  let reads = 0
+  port.readImpl = (sessionId) => new Promise<TimelineReadOutcome>(resolve => {
+    reads += 1
+    if (reads === 1) pending.push({ sessionId, resolve })
+    else resolve({ kind: 'ready', view: viewWith('Forced Plan') })
+  })
+  const fixture = mount(port)
+  port.availableFlag = true
+  port.settings.update({ available: true })
+  await waitFor('initial non-forced read pending', () => pending.length === 1)
+
+  port.availableFlag = false
+  port.faceSnapshot = false
+  fixture.controller.openFromCommand({ sessionId: 'main-1' } as LiveSessionScope)
+  pending[0]!.resolve({ kind: 'absent' })
+  await waitFor('queued forced command read opens overlay', () =>
+    fixture.controller.isOverlayOpen() && reads === 2)
+  assert.equal(port.reads.length, 2)
+  assert.equal(fixture.controller.dockSummary()?.title, 'Forced Plan')
   fixture.controller.dispose()
 })
