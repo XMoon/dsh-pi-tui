@@ -13,7 +13,7 @@
  */
 
 import type { ContextCluster } from './context-structure.ts'
-import { projectTranscriptStructure, type TranscriptWorkSpan } from './structure.ts'
+import { projectTranscriptStructure, type TranscriptStructureBlock, type TranscriptWorkSpan } from './structure.ts'
 import type { TranscriptContainerPath } from './container-owner.ts'
 import type { TranscriptMessage } from '../../domain/transcript/types.ts'
 
@@ -56,6 +56,8 @@ export interface CompactProjectionOptions {
    * members render directly instead of a header nobody can open.
    */
   readonly workHeader?: boolean
+  /** Precomputed canonical structure for this frame, reused when provided. */
+  readonly structure?: readonly TranscriptStructureBlock[]
 }
 
 /** Whether one Work span is effectively expanded. */
@@ -109,7 +111,7 @@ export function projectCompact(
   options: CompactProjectionOptions,
 ): CompactProjectedBlock[] {
   const out: CompactProjectedBlock[] = []
-  for (const block of projectTranscriptStructure(messages)) {
+  for (const block of options.structure ?? projectTranscriptStructure(messages)) {
     if (block.kind === 'message') {
       out.push({ kind: 'message', message: block.message })
       continue

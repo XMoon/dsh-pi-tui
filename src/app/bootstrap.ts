@@ -2216,7 +2216,8 @@ export function applyRunnerWithRuntime(
           // or steering occurrence written by ANOTHER Client reaches the ONE
           // pending pane only after that projection value lands, so re-join the
           // presentation here instead of guessing from the durable event.
-          surface.refreshPendingInput()
+          // Unrelated high-frequency projections only refresh status above.
+          if (changedKeys.includes('inbox')) surface.refreshPendingInput()
         },
         onWindowRefoldRequired: (id, reason) => {
           // S3-R0: the incremental sequence is no longer trustworthy (generation

@@ -281,7 +281,7 @@ export function createRemoteChildViewSource<Event>(
             onLiveInput: (input: AssistantLiveInput) => sinks.onLiveInput(input),
             onWindowRefoldRequired: () => sinks.onWindowRefoldRequired(),
             onSessionSnapshotChanged: () => sinks.onSessionSnapshotChanged(),
-            onProjectionsChanged: () => sinks.onProjectionsChanged(),
+            onProjectionsChanged: (_id, changedKeys) => sinks.onProjectionsChanged(changedKeys),
           }, {
             revision: read.revision,
             transportToken: { generation: openFenceGeneration, binding },

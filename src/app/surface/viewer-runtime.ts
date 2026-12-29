@@ -85,7 +85,7 @@ export interface ViewerChildLiveSinks<Event> {
    *  window and acknowledges the committed revision. */
   onWindowRefoldRequired(): void
   onSessionSnapshotChanged(): void
-  onProjectionsChanged(): void
+  onProjectionsChanged(changedKeys: readonly string[]): void
 }
 
 /**
@@ -554,7 +554,7 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
           if (viewing === undefined || viewing.id !== childId) return
           const target = viewing
           applyAssistantLiveInput(target.folder, target.stats, target.previews, input, deps.summaryKeys)
-          deps.surface.repaint()
+          deps.surface.schedulePaint()
         },
         onWindowRefoldRequired: () => {
           const target = viewing
@@ -577,14 +577,14 @@ export function createViewerRuntime<Event extends SessionPresentationEvent>(
           deps.refreshStatus()
           deps.surface.refreshPendingInput()
         },
-        onProjectionsChanged: () => {
+        onProjectionsChanged: (changedKeys) => {
           if (viewing === undefined || viewing.id !== childId) return
           deps.refreshStatus()
-          // The child's official `inbox` projection changed (its own submission
-          // or another Client's occurrence): re-join the pending pane for the
-          // CURRENT subject — never the parent's queue while this viewer owns
-          // the editor seat.
-          deps.surface.refreshPendingInput()
+          // Only the child's official `inbox` projection changed (its own
+          // submission or another Client's occurrence) re-joins the pending
+          // pane for the CURRENT subject — never the parent's queue while this
+          // viewer owns the editor seat, and never on unrelated projections.
+          if (changedKeys.includes('inbox')) deps.surface.refreshPendingInput()
         },
       })
       deps.surface.app.enterFocusViewerScope()

@@ -127,6 +127,8 @@ function makeFixture(options: FixtureOptions = {}) {
     routes: [] as Array<{ sessionId: string; event: Event }>,
     refreshes: 0,
     pendingRefreshes: 0,
+    repaints: 0,
+    scheduledPaints: 0,
     withdrawals: 0,
     notifications: [] as Array<{ text: string; kind?: 'info' | 'error' }>,
     forks: [] as string[],
@@ -257,7 +259,8 @@ function makeFixture(options: FixtureOptions = {}) {
         read.stats.apply([event])
       }
     },
-    repaint: () => {},
+    repaint: () => { effects.repaints += 1 },
+    schedulePaint: () => { effects.scheduledPaints += 1 },
     withdrawReplacedPresentation: () => { effects.withdrawals += 1 },
     refreshPendingInput: () => { effects.pendingRefreshes += 1 },
   } as unknown as SurfaceRuntime<Event>
@@ -806,12 +809,15 @@ test('Remote side view: companion reference, open-error release, live ingress, r
     onLiveInput: () => { seen.push('live') },
     onWindowRefoldRequired: () => { seen.push('refold') },
     onSessionSnapshotChanged: () => { seen.push('snapshot') },
-    onProjectionsChanged: () => { seen.push('projections') },
+    onProjectionsChanged: changedKeys => { seen.push(`projections:${changedKeys.join(',')}`) },
   })
   assert.ok(live !== undefined)
   assert.ok(lastSinks !== undefined)
   lastSinks!.onDurableEvent('side-1', { type: 'turn/start', data: {} } as never)
   assert.deepEqual(seen, ['durable:turn/start'])
+  lastSinks!.onProjectionsChanged('side-1', ['tokenUsage', 'inbox'])
+  assert.deepEqual(seen, ['durable:turn/start', 'projections:tokenUsage,inbox'],
+    'the Remote side view forwards the real projection key batch')
   await view?.loadOlder()
   assert.deepEqual(loadOlder, ['side-1'])
   const refold = await view?.rehydrate()
@@ -1124,4 +1130,36 @@ test('side controller: external archive of a locked companion asks the pane to c
   assert.equal(fixture.controller.isActive(), false)
   assert.equal(fixture.effects.lockedExitRequests, 1)
   assert.ok(fixture.effects.notifications.some(n => n.text === 'The side conversation was archived — closing pane.'))
+})
+
+test('side live input schedules coalesced paints and projections refresh pending input only for inbox', async () => {
+  const fixture = makeFixture()
+  await openSide(fixture)
+  const sinks = fixture.liveSinks()
+  assert.ok(sinks !== undefined)
+  fixture.effects.repaints = 0
+  fixture.effects.scheduledPaints = 0
+  const chunk = (text: string) => ({
+    kind: 'chunk' as const,
+    sessionId: 'side-1',
+    attemptId: 'attempt-1',
+    turn: 0,
+    step: 0,
+    time: 1_700_000_100_000,
+    chunk: { type: 'text-delta' as const, index: 0, text },
+  })
+  sinks.onLiveInput(chunk('first'))
+  sinks.onLiveInput(chunk(' second'))
+  assert.equal(fixture.effects.scheduledPaints, 2, 'every live chunk schedules the coalesced paint path')
+  assert.equal(fixture.effects.repaints, 0, 'live chunks never force a synchronous repaint')
+
+  const beforeRefreshes = fixture.effects.refreshes
+  const beforePending = fixture.effects.pendingRefreshes
+  sinks.onProjectionsChanged(['tokenUsage'])
+  sinks.onProjectionsChanged(['piTuiPerformance'])
+  assert.equal(fixture.effects.refreshes, beforeRefreshes + 2, 'unrelated projections still refresh status')
+  assert.equal(fixture.effects.pendingRefreshes, beforePending, 'unrelated projections never re-join pending input')
+  sinks.onProjectionsChanged(['tokenUsage', 'inbox'])
+  assert.equal(fixture.effects.refreshes, beforeRefreshes + 3)
+  assert.equal(fixture.effects.pendingRefreshes, beforePending + 1, 'the inbox projection re-joins pending input')
 })

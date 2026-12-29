@@ -1981,3 +1981,19 @@ test('a complete catalog update never bridges a hard boundary or mints a Work', 
     }
   }
 })
+
+test('projectCompact consumes a supplied canonical structure with the same projection', () => {
+  const messages = [thinking(1), tool(1), assistant(1, 'done')]
+  const expected = projectCompact(messages, noOptions)
+  const structure = projectTranscriptStructure(messages)
+  let iterations = 0
+  const tracked = new Proxy(structure, {
+    get(target, property, receiver) {
+      if (property === Symbol.iterator) iterations += 1
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  const actual = projectCompact(messages, { ...noOptions, structure: tracked })
+  assert.ok(iterations > 0, 'projectCompact reads the supplied structure instead of rescanning')
+  assert.deepEqual(actual, expected, 'the supplied structure produces the identical Compact projection')
+})

@@ -100,7 +100,7 @@ export interface SideViewLiveSinks<Event> {
   onLiveInput(input: AssistantLiveInput): void
   onWindowRefoldRequired(): void
   onSessionSnapshotChanged(): void
-  onProjectionsChanged(): void
+  onProjectionsChanged(changedKeys: readonly string[]): void
 }
 
 /** One acquired side view handle. Its release is idempotent and disposes any
@@ -551,7 +551,7 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
       onLiveInput: (input) => {
         if (!isActiveView(target)) return
         applyAssistantLiveInput(target.folder, target.stats, target.previews, input, deps.summaryKeys)
-        deps.surface.repaint()
+        deps.surface.schedulePaint()
       },
       onWindowRefoldRequired: () => {
         if (!isActiveView(target)) return
@@ -564,10 +564,10 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
         deps.refreshStatus()
         deps.surface.refreshPendingInput()
       },
-      onProjectionsChanged: () => {
+      onProjectionsChanged: (changedKeys) => {
         if (!isActiveView(target)) return
         deps.refreshStatus()
-        deps.surface.refreshPendingInput()
+        if (changedKeys.includes('inbox')) deps.surface.refreshPendingInput()
       },
     })
     if (active === target) target.live = live

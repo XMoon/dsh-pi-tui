@@ -983,6 +983,8 @@ export class TranscriptFolder {
 
   /** Raw item index just after the LAST `session/end-seed { inherited: true }`. */
   private inheritedEndRawIndex = 0
+  /** Bumped only when the inherited-history projection can change. */
+  private inheritedRevisionCounter = 0
   private cachedInheritedMessages: { readonly revision: number; readonly set: ReadonlySet<TranscriptMessage> } | undefined
   /** The incremental full-history search projection (stage D1): one entry
    * per raw item, index-aligned with {@link items}. Query-time cost is a
@@ -1011,6 +1013,8 @@ export class TranscriptFolder {
    * (proves the query path is O(#dirty), never O(history)). */
   private searchDirtyScanCount = 0
   private searchFullScanCount = 0
+  /** Test-only: how many times `inheritedMessages()` recomputed its set. */
+  private inheritedMessageScanCount = 0
   /** Test-only: the row count of the LAST regroup envelope. It bounds the
    * normal serial case (a display-order change re-groups its affected relation
    * neighborhood); a late/distant settlement may legitimately require a wide
@@ -1639,6 +1643,14 @@ export class TranscriptFolder {
     return index
   }
 
+  /** Bump the inherited-projection revision when one raw item inside the
+   *  inherited prefix changes. */
+  private bumpInheritedRevisionIfAffected(index: number): void {
+    if (this.inheritedEndRawIndex > 0 && index >= 0 && index < this.inheritedEndRawIndex) {
+      this.inheritedRevisionCounter += 1
+    }
+  }
+
   /** Mark ONE search entry dirty (O(1) — the live hot path): the
    * authoritative text changed; the entry is re-normalized lazily at the
    * next search. The dirty SET is the discovery structure — a query
@@ -1646,6 +1658,7 @@ export class TranscriptFolder {
   private markSearchEntryDirty(index: number): void {
     const entry = this.searchEntries[index]
     if (entry === undefined) return
+    this.bumpInheritedRevisionIfAffected(index)
     this.dirtySearchEntries.add(index)
     this.searchRevisionCounter += 1
     // The SAME real content mutation that makes the search corpus stale also
@@ -2017,6 +2030,7 @@ export class TranscriptFolder {
 
   /** Rebuild all read groups once after a cold event-log fold. */
   private rebuildGrouping(): void {
+    this.inheritedRevisionCounter += 1
     this.groupOf.clear()
     this.groupMembers.clear()
     this.groupMeta.clear()
@@ -2287,6 +2301,9 @@ export class TranscriptFolder {
   private regroupDisplaySpan(span: { start: number; end: number }): void {
     this.regroupOperationCount += 1
     this.lastRegroupSpanRows = span.end - span.start + 1
+    if (this.inheritedEndRawIndex > 0 && span.start < this.inheritedEndRawIndex) {
+      this.inheritedRevisionCounter += 1
+    }
     this.groupedTurnIndexDirty = true
     this.detachGroupsInRange(span.start, span.end)
     this.markSpanSearchDirty(span)
@@ -2522,6 +2539,8 @@ export class TranscriptFolder {
       if (entry !== undefined) entry.at = at
     }
     if (!list.some((row, at) => row !== before[at])) return
+    this.bumpInheritedRevisionIfAffected(anchor)
+    for (const row of list) this.bumpInheritedRevisionIfAffected(row)
     this.searchRevisionCounter += 1
     // The visible order of this side changed, and every derived read-group fact
     // follows the DISPLAY order: member order, representative, aggregated result
@@ -3885,6 +3904,8 @@ export class TranscriptFolder {
     this.laneDisplayByAnchor.set(anchor, owned)
     const list = position === 'before' ? owned.before : owned.after
     list.push(displaced)
+    this.bumpInheritedRevisionIfAffected(displaced)
+    this.bumpInheritedRevisionIfAffected(anchor)
     const entry = this.laneDisplayByDisplaced.get(displaced)
     if (entry !== undefined) entry.at = list.length - 1
     // Ordering goes through `resortAnchorSide` (which the diagnostic counts):
@@ -3930,6 +3951,8 @@ export class TranscriptFolder {
       }
     }
     this.laneDisplayByAnchor.delete(anchor)
+    this.bumpInheritedRevisionIfAffected(anchor)
+    for (const displaced of departing) this.bumpInheritedRevisionIfAffected(displaced)
     this.searchRevisionCounter += 1
     // The anchor AND every row that left it all change neighborhood now.
     this.scheduleDisplayRegroup(anchor, departing)
@@ -3952,6 +3975,8 @@ export class TranscriptFolder {
       if (at !== -1) list.splice(at, 1)
       if (owned.before.length === 0 && owned.after.length === 0) this.laneDisplayByAnchor.delete(current.anchor)
     }
+    this.bumpInheritedRevisionIfAffected(displaced)
+    this.bumpInheritedRevisionIfAffected(current.anchor)
     this.searchRevisionCounter += 1
   }
 
@@ -4443,7 +4468,8 @@ export class TranscriptFolder {
   inheritedMessages(): ReadonlySet<TranscriptMessage> {
     if (this.inheritedEndRawIndex === 0) return EMPTY_INHERITED_MESSAGES
     const cached = this.cachedInheritedMessages
-    if (cached !== undefined && cached.revision === this.searchRevisionCounter) return cached.set
+    if (cached !== undefined && cached.revision === this.inheritedRevisionCounter) return cached.set
+    this.inheritedMessageScanCount += 1
     const set = new Set<TranscriptMessage>()
     for (const index of this.displayOrderedRawIds()) {
       if (index >= this.inheritedEndRawIndex) continue
@@ -4460,10 +4486,10 @@ export class TranscriptFolder {
       // Own-history streaming bumps the search revision without changing the
       // inherited set; keep the reference stable so the display projection
       // stays on its incremental path.
-      this.cachedInheritedMessages = { revision: this.searchRevisionCounter, set: cached.set }
+      this.cachedInheritedMessages = { revision: this.inheritedRevisionCounter, set: cached.set }
       return cached.set
     }
-    this.cachedInheritedMessages = { revision: this.searchRevisionCounter, set }
+    this.cachedInheritedMessages = { revision: this.inheritedRevisionCounter, set }
     return set
   }
 
@@ -4639,6 +4665,7 @@ export class TranscriptFolder {
     slotChecks: number
     regroupOperations: number
     sideSortOperations: number
+    inheritedScans: number
   } {
     return {
       entries: this.searchEntries.length,
@@ -4657,6 +4684,7 @@ export class TranscriptFolder {
       slotChecks: this.slotCheckCount,
       regroupOperations: this.regroupOperationCount,
       sideSortOperations: this.sideSortOperationCount,
+      inheritedScans: this.inheritedMessageScanCount,
     }
   }
 
@@ -4816,6 +4844,7 @@ export class TranscriptFolder {
       }
       if (data.inherited === true) {
         this.inheritedEndRawIndex = this.items.length
+        this.inheritedRevisionCounter += 1
         this.cachedInheritedMessages = undefined
       }
       return

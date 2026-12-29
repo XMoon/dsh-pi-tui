@@ -67,6 +67,7 @@ function mountLockedViewer(options: { readonly promptThrows?: boolean } = {}) {
     app,
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     display: displaySeamStub(),
     restoreMainTranscriptAnchor: () => {},
@@ -717,6 +718,7 @@ test('disposing the viewer while a child open is pending aborts it and releases 
     app,
     routeSessionEvent: () => {},
     repaint: () => {},
+    schedulePaint: () => {},
     refreshPendingInput: () => {},
     display: displaySeamStub(),
     restoreMainTranscriptAnchor: () => {},
@@ -772,6 +774,8 @@ test('locked companion subagent routes durable tool/call and tool/result without
   }
   let viewer!: ReturnType<typeof createViewerRuntime<SessionPresentationEvent>>
   let paints = 0
+  let surfaceSchedules = 0
+  let surfaceRepaints = 0
   const noop = () => {}
   const routing = createEventRouting<SessionPresentationEvent>({
     source: () => ({
@@ -807,7 +811,8 @@ test('locked companion subagent routes durable tool/call and tool/result without
     routeSessionEvent: (session: { readonly id: string }, event: SessionPresentationEvent) => {
       routing.routeSessionEvent(session, event)
     },
-    repaint: () => { paints += 1 },
+    repaint: () => { paints += 1; surfaceRepaints += 1 },
+    schedulePaint: () => { paints += 1; surfaceSchedules += 1 },
     refreshPendingInput: noop,
     display: displaySeamStub(),
     restoreMainTranscriptAnchor: noop,
@@ -827,6 +832,9 @@ test('locked companion subagent routes durable tool/call and tool/result without
 
   await viewer.enterView(CHILD, 'Independent review', 'continuable', PARENT, 'running', 1)
   assert.ok(capturedSinks !== undefined, 'the child live sinks are captured')
+  paints = 0
+  surfaceSchedules = 0
+  surfaceRepaints = 0
   capturedSinks!.onLiveInput({
     kind: 'chunk',
     sessionId: CHILD,
@@ -837,6 +845,8 @@ test('locked companion subagent routes durable tool/call and tool/result without
     chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'bash', argumentsDelta: '{"command":"git status"}' },
   })
   assert.equal(viewer.read()!.previews.size, 1, 'live tool-call-delta creates a Preparing preview')
+  assert.equal(surfaceSchedules, 1, 'live input schedules the coalesced paint')
+  assert.equal(surfaceRepaints, 0, 'live input does not force a synchronous repaint')
 
   capturedSinks!.onDurableEvent({
     type: 'tool/call',

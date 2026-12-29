@@ -140,6 +140,8 @@ export interface TranscriptViewOptions {
    * domain identity; the default (`''`) keeps the PR1 oracle's key shapes.
    */
   readonly scopePrefix?: string
+  /** Precomputed canonical structure for this frame, reused when provided. */
+  readonly structure?: readonly TranscriptStructureBlock[]
   /**
    * PR3-B B3 (§3.9): the authoritative settled-answer lookup the interaction
    * owner installs (an official `userQuestions` projection read). It is
@@ -2838,7 +2840,7 @@ export function visibleTranscriptMembers(
   keys: TranscriptNodeKeys,
 ): ReadonlySet<TranscriptMessage> {
   const visible = new Set<TranscriptMessage>()
-  const structure = projectTranscriptStructure(messages)
+  const structure = options.structure ?? projectTranscriptStructure(messages)
   const expandedWorks = options.expandedWorkOwners ?? EMPTY_MESSAGE_SET
   const inner = options.innerDisclosure
   const expandedTools = options.expandedToolKeys
@@ -3231,7 +3233,7 @@ export function describeTranscriptMainBlocks(
   options: TranscriptViewOptions = {},
 ): TranscriptMainBlockDescriptor[] {
   for (const message of messages) keys.keyFor(message)
-  const structure = projectTranscriptStructure(messages)
+  const structure = options.structure ?? projectTranscriptStructure(messages)
   const prefix = options.scopePrefix ?? ''
   const groups = groupPreparingPreviews(options.preparingPreviews ?? [])
   const trailing = structure.length === 0 ? undefined : structure[structure.length - 1]
@@ -3266,7 +3268,7 @@ export function describeTranscriptMainBlocksForPreset(
   // would shift every later `msg-N` and remount unrelated rows: disclosure
   // state must never change a retained message's identity.
   for (const message of messages) keys.keyFor(message)
-  const structure = projectTranscriptStructure(messages)
+  const structure = options.structure ?? projectTranscriptStructure(messages)
   const prefix = options.scopePrefix ?? ''
   const transcriptStats = options.preset === 'focus'
     ? EMPTY_ASSISTANT_STATS
@@ -3294,6 +3296,7 @@ export function describeTranscriptMainBlocksForPreset(
       forcedExpanded: EMPTY_MESSAGE_SET,
       clusterHeader: options.innerDisclosure !== undefined,
       workHeader: true,
+      structure,
     })
     // Only the actual canonical trailing block may own the tail preview. A
     // preceding Work followed by an Assistant is no longer the projected tail,
