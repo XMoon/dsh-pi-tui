@@ -184,7 +184,7 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown, label: s
 }
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
-  const transition = await captureClientTransition(scene, client)
+  const transition = captureClientTransition(scene, client)
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
@@ -196,7 +196,7 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   const sessionId = String(status.openSessionId)
   await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
   await waitForClientSessionTransition(scene, client, transition, sessionId,
-    `${label}: new Session transition settled`, 'new')
+    `${label}: new Session transition settled`)
   expect(durableEvents(scene, sessionId).some(event =>
     event.type === 'user/message' || event.type === 'turn/start'),
   `${label}: the supposedly empty Session has authored work`).toBe(false)

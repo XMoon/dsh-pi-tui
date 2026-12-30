@@ -852,16 +852,23 @@ test('presence collapses expected resolver refusals and propagates an internal r
 test('presence stops waiting for Host Agent resolution on invocation abort or Peer disposal', { timeout: 60_000 }, async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const host = await mountLeaseHost(life)
-  const run = async (mode: 'signal' | 'peer', id: string): Promise<void> => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  life.defer(() => { process.off('unhandledRejection', onUnhandled) })
+  const run = async (mode: 'signal' | 'peer', outcome: 'resolve' | 'reject', id: string): Promise<void> => {
     const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
     life.defer(() => peer.dispose())
     const session = { id, header: {} as { origin?: string } }
     const agent = { session }
     const hold = makeHold()
     life.defer(() => hold.release())
+    let lateFinished = false
     host.sessionController.resolveAgent = async sessionId => {
       hold.markEntered()
       await hold.gate
+      lateFinished = true
+      if (outcome === 'reject') throw new Error(`late resolver failure ${id}`)
       host.sessions.set(sessionId, session)
       host.agents.set(sessionId, agent)
       return { agent }
@@ -886,11 +893,16 @@ test('presence stops waiting for Host Agent resolution on invocation abort or Pe
     ])
     assert.equal(settled, 'settled', `${mode}: the cancelled invocation stops waiting for the resolver`)
     hold.release()
+    await waitUntil(`${mode}/${outcome}: the late resolver settled`, () => lateFinished)
     await flushTaskQueue()
+    await new Promise<void>(resolve => setImmediate(resolve))
     assert.equal(host.presence.recordOf(peer.id), undefined, `${mode}: the late resolution commits nothing`)
+    assert.equal(unhandled.length, 0, `${mode}/${outcome}: no unhandled rejection from the late resolver`)
   }
-  await run('signal', 'cold-presence-abort-signal')
-  await run('peer', 'cold-presence-abort-peer')
+  await run('signal', 'resolve', 'cold-presence-abort-signal')
+  await run('peer', 'resolve', 'cold-presence-abort-peer')
+  await run('signal', 'reject', 'cold-presence-abort-reject-signal')
+  await run('peer', 'reject', 'cold-presence-abort-reject-peer')
 })
 
 test('same-Peer second window cannot claim the pending draft ack; only the exact lease target and exact live watcher acknowledges', { timeout: 60_000 }, async t => {

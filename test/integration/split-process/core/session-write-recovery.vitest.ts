@@ -339,7 +339,7 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(ownProof.workspaceMarkerText).toBe('client-workspace-B')
 
     const resumeBoundary = clientB.readRecords().length
-    const resumeTransition = await captureClientTransition(scene, clientB)
+    const resumeTransition = captureClientTransition(scene, clientB)
     await clientB.submit(`/resume ${sessionA}`)
     const resumed = await waitForSurfaceStatusAfter(clientB, resumeBoundary,
       record => record.sessionOpen === true && record.openSessionId === sessionA,
@@ -347,9 +347,9 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(resumed.surfaceMounted).toBe(true)
     await waitFrame(clientB, 'session a', 'B: resumed A history')
     await waitForClientSessionTransition(scene, clientB, resumeTransition, sessionA,
-      'B: resumed A transition settled', 'resume')
+      'B: resumed A transition settled')
     const crossNewBoundary = clientB.readRecords().length
-    const newTransition = await captureClientTransition(scene, clientB)
+    const newTransition = captureClientTransition(scene, clientB)
     await clientB.submit('/new')
     const crossOpened = await waitForSurfaceStatusAfter(clientB, crossNewBoundary,
       record => record.sessionOpen === true && typeof record.openSessionId === 'string'
@@ -357,7 +357,7 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
       'B: /new from A')
     const sessionD = String(crossOpened.openSessionId)
     await waitForClientSessionTransition(scene, clientB, newTransition, sessionD,
-      'B: /new transition settled', 'new')
+      'B: /new transition settled')
     await submitSettledPrompt(scene, clientB, sessionD, 'session d', 'long-turn answer', 'D')
     const headerD = await scene.waitForHostSessionHeader(sessionD, 'D: durable header')
     expect(headerCwd(headerD)).toBe(headerCwd(headerA))

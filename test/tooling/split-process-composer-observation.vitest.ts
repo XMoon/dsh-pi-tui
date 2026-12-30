@@ -76,7 +76,7 @@ test('reads shell-mode composer regions between plain or busy borders', () => {
   assert.equal(splitComposerRegion([busyRule, '! ls', RULE, 'footer'].join('\n'))?.below, 'footer')
 })
 
-function transitionFixture(life: ReturnType<typeof testLifecycle>, frame: { current: string }) {
+function transitionFixture(life: ReturnType<typeof testLifecycle>) {
   const home = life.tempDir('split-transition-wait-')
   const logDir = join(home, 'logs', 'pi-tui-runtime', 'client')
   mkdirSync(logDir, { recursive: true, mode: 0o700 })
@@ -86,18 +86,17 @@ function transitionFixture(life: ReturnType<typeof testLifecycle>, frame: { curr
   const client = {
     ready: { businessPid: 4242 },
     readRecords: () => [],
-    text: async () => frame.current,
   } as unknown as SplitProcessClient
   return { scene, client, logFile }
 }
 
 test('session transition wait ignores unrelated catalog refreshes and prior switch reports', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const fixture = transitionFixture(life, { current: '❯' })
+  const fixture = transitionFixture(life)
   writeFileSync(fixture.logFile, 'INFO switch ok from=session-old to=session-target\n')
-  const marker = await captureClientTransition(fixture.scene, fixture.client)
+  const marker = captureClientTransition(fixture.scene, fixture.client)
   const waiting = waitForClientSessionTransition(
-    fixture.scene, fixture.client, marker, 'session-target', 'resume transition', 'resume', 5_000)
+    fixture.scene, fixture.client, marker, 'session-target', 'resume transition', 5_000)
   // An old owner's in-flight catalog refresh lands after the marker but before
   // the target transition settles; it must not release the wait.
   appendFileSync(fixture.logFile, 'INFO catalog applied epoch=8 source=invalidation\n')
@@ -112,26 +111,20 @@ test('session transition wait ignores unrelated catalog refreshes and prior swit
   await waiting
 })
 
-test('first-owner /new settlement waits for the submit-ack row to clear after the frame changes', async (t) => {
+test('first-owner /new settlement waits for the switch report targeting the created Session', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const frame = { current: `${RULE}\n❯\n${RULE}` }
-  const fixture = transitionFixture(life, frame)
-  const marker = await captureClientTransition(fixture.scene, fixture.client)
+  const fixture = transitionFixture(life)
+  const marker = captureClientTransition(fixture.scene, fixture.client)
   const waiting = waitForClientSessionTransition(
-    fixture.scene, fixture.client, marker, 'session-new', 'first /new', 'new', 5_000)
-  // Bounded observation windows: the unchanged pre-submit frame and the
-  // painted submit-ack both keep the wait open.
-  const beforeSubmit = await Promise.race([
+    fixture.scene, fixture.client, marker, 'session-new', 'first /new', 5_000)
+  // An unrelated catalog refresh lands while the first-owner transition is
+  // still pending; only the exact from=(none) target report may release it.
+  appendFileSync(fixture.logFile, 'INFO catalog applied epoch=8 source=invalidation\n')
+  const state = await Promise.race([
     waiting.then(() => 'settled'),
-    sleep(80).then(() => 'pending'),
+    sleep(120).then(() => 'pending'), // bounded negative observation window
   ])
-  assert.equal(beforeSubmit, 'pending')
-  frame.current = `── 🐋 Submitting… ${'─'.repeat(20)}\n❯\n${RULE}`
-  const whilePending = await Promise.race([
-    waiting.then(() => 'settled'),
-    sleep(80).then(() => 'pending'),
-  ])
-  assert.equal(whilePending, 'pending')
-  frame.current = `New Session\n${RULE}\n❯\n${RULE}`
+  assert.equal(state, 'pending')
+  appendFileSync(fixture.logFile, 'INFO switch ok from=(none) to=session-new\n')
   await waiting
 })

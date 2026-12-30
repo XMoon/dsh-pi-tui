@@ -141,7 +141,7 @@ async function waitForEventAfter(
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   await waitForText(client, '❯', `${label}: composer ready`)
-  const transition = await captureClientTransition(scene, client)
+  const transition = captureClientTransition(scene, client)
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
@@ -155,11 +155,11 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   // The transition barrier stays frozen through the committed owner's live
   // hydration and catalog refresh; a submission sent in that window is
   // deliberately refused with "a session transition is in progress". The
-  // first-owner /new submit-ack remains painted until the command handler
-  // returns after the barrier unfreezes, so its settlement is the readiness
-  // event a user's next submit waits for.
+  // first-owner /new completion report is emitted with from=(none) and the
+  // exact target Session only after hydration and catalog refresh, before the
+  // barrier unfreezes in the same event-loop turn.
   await waitForClientSessionTransition(scene, client, transition, sessionId,
-    `${label}: new Session transition settled`, 'new')
+    `${label}: new Session transition settled`)
   return sessionId
 }
 

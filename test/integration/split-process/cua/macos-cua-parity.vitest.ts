@@ -374,7 +374,7 @@ async function paintSurfaceId(client: SplitProcessClient, predicate: (record: Re
 
 async function newSession(client: SplitProcessClient, scene: SplitProcessScene, label: string): Promise<string> {
   await returnToComposer(client, label)
-  const transition = await captureClientTransition(scene, client)
+  const transition = captureClientTransition(scene, client)
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
   const sessionId = await paintSurfaceId(client, record => record.sessionOpen === true
@@ -382,7 +382,7 @@ async function newSession(client: SplitProcessClient, scene: SplitProcessScene, 
   await waitComposer(client, label)
   await waitComposerIdle(client, label)
   await waitForClientSessionTransition(scene, client, transition, sessionId,
-    `${label}: new Session transition settled`, 'new')
+    `${label}: new Session transition settled`)
   return sessionId
 }
 

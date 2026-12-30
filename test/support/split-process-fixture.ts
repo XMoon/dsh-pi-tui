@@ -1751,14 +1751,13 @@ function clientSwitchReports(scene: SplitProcessScene, client: SplitProcessClien
 export interface ClientTransitionMarker {
   readonly switchReportCount: number
   readonly fromSessionId?: string
-  readonly frame: string
 }
 
 /** Snapshot the transition inputs BEFORE submitting `/new` or `/resume`. */
-export async function captureClientTransition(
+export function captureClientTransition(
   scene: SplitProcessScene,
   client: SplitProcessClient,
-): Promise<ClientTransitionMarker> {
+): ClientTransitionMarker {
   const surfaceStatus = client.readRecords()
     .filter(record => record?.m4b2s === 'surface-status')
     .at(-1)
@@ -1768,20 +1767,17 @@ export async function captureClientTransition(
   return {
     switchReportCount: clientSwitchReports(scene, client).length,
     ...(fromSessionId === undefined ? {} : { fromSessionId }),
-    frame: await client.text(),
   }
 }
 
 /**
  * Wait for the EXACT transition that started after the marker to settle.
  *
- * Owner-replacing `/new` and `/resume` report `switch ok` with the exact
- * source and target Session only after the committed owner's live hydration
- * and catalog refresh, inside the transition that still holds the writer
- * barrier. Unrelated `catalog applied` records from old-owner refreshes or
- * passive invalidations never satisfy this report. A sessionless first `/new`
- * has no switch report; its own submit-ack (`Submitting…`) stays painted until
- * the command handler returns after the transition barrier unfreezes.
+ * `/new` and `/resume` report `switch ok` with the exact source and target
+ * Session only after the committed owner's live hydration and catalog refresh,
+ * inside the transition that still holds the writer barrier; a sessionless
+ * first `/new` reports `from=(none)`. Unrelated `catalog applied` records from
+ * old-owner refreshes or passive invalidations never satisfy this report.
  */
 export async function waitForClientSessionTransition(
   scene: SplitProcessScene,
@@ -1789,16 +1785,10 @@ export async function waitForClientSessionTransition(
   marker: ClientTransitionMarker,
   targetSessionId: string,
   label: string,
-  navigation: 'new' | 'resume',
   timeoutMs = 120_000,
 ): Promise<void> {
-  const expectSwitchReport = navigation === 'resume' || marker.fromSessionId !== undefined
-  if (expectSwitchReport) {
-    await waitForClientSwitchReport(scene, client, marker.switchReportCount,
-      marker.fromSessionId ?? '(none)', targetSessionId, label, timeoutMs)
-    return
-  }
-  await waitForFirstSessionSubmitSettled(client, marker.frame, label, timeoutMs)
+  await waitForClientSwitchReport(scene, client, marker.switchReportCount,
+    marker.fromSessionId ?? '(none)', targetSessionId, label, timeoutMs)
 }
 
 async function waitForClientSwitchReport(
@@ -1819,26 +1809,6 @@ async function waitForClientSwitchReport(
     }
     if (Date.now() - started >= timeoutMs) {
       throw new Error(`${label}: no switch ok from=${fromSessionId} to=${targetSessionId} after report ${String(priorCount)} within ${String(timeoutMs)}ms`)
-    }
-    await sleep(25)
-  }
-}
-
-async function waitForFirstSessionSubmitSettled(
-  client: SplitProcessClient,
-  baselineFrame: string,
-  label: string,
-  timeoutMs: number,
-): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    const frame = await client.text()
-    if (frame !== baselineFrame && !frame.includes('Submitting…') && !frame.includes('Queued…')) {
-      const confirmed = await client.text()
-      if (confirmed === frame && !confirmed.includes('Submitting…') && !confirmed.includes('Queued…')) return
-    }
-    if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: the first-session /new submit did not settle within ${String(timeoutMs)}ms`)
     }
     await sleep(25)
   }

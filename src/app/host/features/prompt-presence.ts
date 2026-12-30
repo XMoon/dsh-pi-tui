@@ -360,6 +360,8 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       }
       if (!isOrdinarySessionHeader(observed.header)) return
       if (abort.aborted) return
+      // Promise.race observes every input rejection, so a resolver rejection
+      // arriving after abort wins cannot become an unhandled rejection.
       const resolved = resolveAgent(sessionId).then(
         resolution => ({ kind: 'resolved' as const, resolution }),
       )

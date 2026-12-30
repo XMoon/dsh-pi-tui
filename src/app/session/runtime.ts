@@ -78,8 +78,9 @@ export interface SessionRuntimeSurface {
   // resolves its own Direct attachment inside the provider.
   initLiveSession(owner: SessionOwnerRef, readiness?: SessionReadinessSink): Promise<void>
   refreshLiveCatalog(owner: SessionOwnerRef, readiness?: SessionReadinessSink): Promise<void>
-  /** Report a committed switch (the runner logs it and adds its own Direct
-   *  session detail). */
+  /** Report a committed transition (owner-replacing switch or first-owner
+   *  creation) after the committed owner's surface and live catalog are ready;
+   *  the runner logs it and adds its own Direct session detail. */
   reportSwitch(from: string | undefined, to: SessionOwnerRef): void
   /** Drop the unpinned per-session drafts after a committed switch/fork. */
   clearUnpinnedDrafts(): void
@@ -924,7 +925,6 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
           }
           return
         }
-        const firstActualOwner = actualId && oldOwner === undefined
         // Release the OLD Client reference after the synchronous commit.
         if (oldOwner !== undefined) {
           const report = await deps.retirement.retire(oldOwner, 'transition')
@@ -974,7 +974,7 @@ export function bindSessionRuntime(core: SessionOwnershipCore, deps: SessionRunt
         // The checkpoint failure (if any) was already diagnosed and notified at
         // the failure itself; the switch DID commit, so it is never reported as
         // a failed transition.
-        if (!firstActualOwner) deps.surface.reportSwitch(from, nextOwner)
+        deps.surface.reportSwitch(from, nextOwner)
       },
       recordFailure: (phase, error) => {
         deps.diag.error(`transition ${phase} failed`, { from, error: safeErrorMessage(error) })

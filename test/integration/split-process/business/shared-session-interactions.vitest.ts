@@ -179,7 +179,7 @@ async function runApprovalCase(
   const clientA = await scene.startClient({ label: `approval-${outcome}-a`, ...clientDirectories(scene, `approval-${outcome}-a`) })
   const before = new Set(await scene.sessionIds())
   const aOpenBoundary = recordCount(clientA)
-  const transition = await captureClientTransition(scene, clientA)
+  const transition = captureClientTransition(scene, clientA)
   await clientA.submit('/new')
   const sessionId = await scene.waitForNewSessionId(before, `${outcome}: empty Session materialization`)
   const aOpen = await waitForSurfaceStatusAfter(clientA, aOpenBoundary,
@@ -189,7 +189,7 @@ async function runApprovalCase(
   expect(aOpen.openSessionId, 'A and B do not share one Session').toBe(sessionId)
   await waitForComposerDraft(clientA, '', `${outcome}: A new Session composer ready`)
   await waitForClientSessionTransition(scene, clientA, transition, sessionId,
-    `${outcome}: A new Session transition settled`, 'new')
+    `${outcome}: A new Session transition settled`)
   const clientB = await scene.startClient({
     label: `approval-${outcome}-b`,
     ...clientDirectories(scene, `approval-${outcome}-b`),
