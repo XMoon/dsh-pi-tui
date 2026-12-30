@@ -3922,7 +3922,16 @@ export function applyRunnerWithRuntime(
         open: () => { worktreeController?.openEntry() },
         revisitIfFollowed: () => { worktreeController?.revisitIfFollowed() },
       },
-      viewer,
+      viewer: {
+        isViewing: () => viewer.isViewing(),
+        read: () => viewer.read(),
+        exitView: () => viewer.exitView(),
+        followUpSignal: () => viewer.followUpSignal(),
+        settleSubmit: (request, text, outcome, viewerGeneration) =>
+          viewer.settleSubmit(request, text, outcome, viewerGeneration),
+        canInspectQueue: (childSessionId: string) =>
+          viewer.viewedQueueAuthority()?.childSessionId === childSessionId,
+      },
       sideSurface: sideSurfaceRef,
       surface,
       status,

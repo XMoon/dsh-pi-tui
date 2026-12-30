@@ -87,6 +87,8 @@ export interface ApplicationEventsAgent {
  */
 export interface ApplicationEventsViewer {
   isViewing(): boolean
+  /** A2: whether the viewed child's read-only queue authority is current. */
+  canInspectQueue?(childSessionId: string): boolean
   read(): {
     readonly id: string
     readonly parentSessionId: string
@@ -801,6 +803,11 @@ export function createApplicationEvents(deps: ApplicationEventsDeps): Applicatio
     onOpenQueue: (initialItemId?: string) => {
       deps.queueManager.open(initialItemId === undefined ? {} : { initialItemId })
     },
+    // A2: the interactive direct-child viewer's read-only Queue Inspector
+    // admission — delegated to the viewer's verified queue authority, absent
+    // (and refused) when the subject is unavailable.
+    canInspectViewerQueue: (childSessionId: string) =>
+      deps.viewer.canInspectQueue?.(childSessionId) === true,
     onOpenWorktree: () => {
       deps.worktree?.open()
     },
