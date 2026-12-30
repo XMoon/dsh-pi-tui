@@ -187,7 +187,7 @@ import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette }
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
 import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
-import { ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
+import { DISABLE_FOCUS_REPORTING, ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
 import { SessionHubOverlay } from './tui/hub/session-hub-overlay.ts'
 import type {
   SessionHubHandle,
@@ -5529,6 +5529,10 @@ export class TuiApp {
    * attach): set synchronously at launch, cleared in the launch's `finally`
    * (success, failure or cancellation). */
   private exclusiveTerminalInFlight = false
+  /** The active screen has completed its exclusive handoff and the external
+   * terminal user holds the PTY. Physical screen stops must wait until the
+   * exclusive operation settles and live presentation resumes. */
+  private exclusiveTerminalHandoffCompleted = false
   /**
    * PR2/F1: set when a submission attempt settles while the external editor
    * is open. The editor's write-back is then STALE (the attempt settled the
@@ -6739,18 +6743,15 @@ export class TuiApp {
    * the round-trip (they die only with dispose()).
    */
   private suspendTerminalSurface(): void {
-    // $EDITOR is about to take the PTY: report the loss BEFORE the physical
-    // release so no observer writes into the editor's terminal.
-    this.onTerminalOwnership?.(false)
     // A workspace (Job OR Settings) leases its OWN terminal screen: $EDITOR
     // must never take the PTY over while that screen is still the physical
     // owner. Leave the workspace first (the SAME close path Esc uses, restoring
-    // the surface the user was in), then suspend that surface. The lease
-    // admission is frozen for the WHOLE suspend window, so a callback it runs
-    // cannot mint a screen that would outlive the suspend.
-    this.workspaceLeaseFreezeDepth += 1
+    // the surface the user was in), then suspend that surface. The exclusive
+    // operation owns the lease freeze across suspend, external work and resume.
     this.jobWorkspace?.close()
+    if (this.disposed || this.surfaceStopped) return
     this.workspaceLease?.close()
+    if (this.disposed || this.surfaceStopped) return
     this.keybindings.cancelLeader()
     this.clearExitConfirmation()
     this.lastEscapeAt = undefined
@@ -6763,9 +6764,16 @@ export class TuiApp {
     // so its `undefined` can never read as a timeout/fallback.
     this.invalidateAutoThemeObservation()
     this.leaveTerminalPresentation()
+    if (this.disposed || this.surfaceStopped) return
     if (this.fullscreen !== undefined) {
       this.fullscreen.stop({ preserveScreen: true })
     } else {
+      try {
+        this.terminal.write(DISABLE_FOCUS_REPORTING)
+      } catch {
+        // A broken stdout degrades focus reporting silently.
+      }
+      if (this.disposed || this.surfaceStopped) return
       this.tui.stop()
     }
     // A synchronous sink on the retirement write may have re-entered with a
@@ -6784,8 +6792,6 @@ export class TuiApp {
    * break a live question's modal focus and IME anchor.
    */
   private resumeTerminalSurface(): void {
-    // The paired suspend's lease freeze ends here: the surface presents again.
-    this.workspaceLeaseFreezeDepth -= 1
     if (this.fullscreen !== undefined) {
       this.fullscreen.start()
       this.fullscreen.requestRender(true)
@@ -6803,11 +6809,6 @@ export class TuiApp {
     } catch {
       // A broken stdout degrades focus reporting silently.
     }
-    try {
-      this.restoreTerminalTitle?.()
-    } catch {
-      // A broken stdout degrades the title update silently.
-    }
     // A screen that was STOPPED owned no terminal, so the SIXEL readiness
     // projection must be re-bound and re-observed here: the suspend also released
     // the OSC 11 observation, and a resize processed while $EDITOR held the tty
@@ -6821,6 +6822,12 @@ export class TuiApp {
     this.completeScreenHandoff()
     // The screen is physically live again after the editor round-trip.
     this.onTerminalOwnership?.(true)
+    if (this.disposed || this.surfaceStopped) return
+    try {
+      this.restoreTerminalTitle?.()
+    } catch {
+      // A broken stdout degrades the title update silently.
+    }
   }
 
   /** Leave raw mode and stop rendering. The process live-TUI slot is
@@ -6897,8 +6904,8 @@ export class TuiApp {
       () => this.clearFocusLiveHeightState(),
       () => this.clearRenderedViewSearch(),
       () => this.resetScrollProfileFrame(),
-      () => this.tui.stop(),
-      () => this.fullscreen?.stop(),
+      () => { if (!this.exclusiveTerminalHandoffCompleted) this.tui.stop() },
+      () => { if (!this.exclusiveTerminalHandoffCompleted) this.fullscreen?.stop() },
       () => { this.fullscreen = undefined },
       () => { this.fullscreenScroll = undefined },
       // A synchronous sink on the retirement write (or on a screen stop) may
@@ -9408,9 +9415,25 @@ export class TuiApp {
   ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
     if (this.exclusiveTerminalInFlight || this.disposed || this.surfaceStopped) return { ok: false }
     this.exclusiveTerminalInFlight = true
+    this.workspaceLeaseFreezeDepth += 1
     let diagnosticLease: (() => void) | undefined
     try {
       diagnosticLease = borrowDiagnosticScope()
+      // $EDITOR is about to take the PTY: report the loss BEFORE the physical
+      // release so no observer writes into the editor's terminal.
+      try {
+        this.onTerminalOwnership?.(false)
+      } catch (notifyError) {
+        if (!this.disposed && !this.surfaceStopped) {
+          try {
+            this.onTerminalOwnership?.(true)
+          } catch {
+            // Best effort: the gate may already have closed; preserve the original throw.
+          }
+        }
+        throw notifyError
+      }
+      if (this.disposed || this.surfaceStopped) return { ok: false }
       // A PARTIALLY-applied suspend (screen state mutated, then stop() threw)
       // must not leave the TUI permanently stopped — attempt a best-effort
       // resume before propagating, so the outer latch release lands on a
@@ -9418,23 +9441,35 @@ export class TuiApp {
       try {
         this.suspendTerminalSurface()
       } catch (suspendError) {
-        try {
-          this.resumeTerminalSurface()
-        } catch {
-          // Best effort: the diagnostics path reports the original throw.
+        if (!this.disposed && !this.surfaceStopped) {
+          try {
+            this.resumeTerminalSurface()
+          } catch {
+            // Best effort: the diagnostics path reports the original throw.
+          }
         }
         throw suspendError
       }
+      if (this.disposed || this.surfaceStopped) return { ok: false }
+      this.exclusiveTerminalHandoffCompleted = true
       let value: T
       try {
         value = await run()
       } finally {
-        if (!this.disposed) this.resumeTerminalSurface()
+        if (!this.disposed && !this.surfaceStopped) {
+          this.exclusiveTerminalHandoffCompleted = false
+          this.resumeTerminalSurface()
+        }
       }
       return { ok: true, value }
     } finally {
-      diagnosticLease?.()
-      this.exclusiveTerminalInFlight = false
+      try {
+        diagnosticLease?.()
+      } finally {
+        this.exclusiveTerminalHandoffCompleted = false
+        this.workspaceLeaseFreezeDepth -= 1
+        this.exclusiveTerminalInFlight = false
+      }
     }
   }
 
@@ -9927,7 +9962,9 @@ export class TuiApp {
     options: { readonly persistPreference?: boolean; readonly onlyWhenIdle?: boolean } | undefined,
     temporarySearchReaderTransition: boolean,
   ): void {
-    if (this.disposed) return
+    // A stopped surface has no live screen, and the complete exclusive terminal
+    // operation (suspend, external run, recovery) refuses a competing swap.
+    if (this.disposed || this.surfaceStopped || this.exclusiveTerminalInFlight) return
     // A leased workspace (Job OR Settings) owns the physical screen: a
     // display-mode switch now would detach the PAUSED return surface (killing
     // its broker graph, its Task Browser overlay and the transcript object this

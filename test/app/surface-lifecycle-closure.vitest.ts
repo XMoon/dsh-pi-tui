@@ -1794,6 +1794,179 @@ test('stop() releases a leased Settings workspace once and restarts with no ghos
   app.stop()
 })
 
+test('a failed ownership notification releases the lease freeze, compensates, and admits the next operation and workspace lease', async () => {
+  let falseFailed = false
+  let compensated = 0
+  const { vt, app } = startApp({
+    onTerminalOwnership: (owned) => {
+      if (!owned && !falseFailed) {
+        falseFailed = true
+        throw new Error('ownership false failed')
+      }
+      if (owned && falseFailed) compensated += 1
+    },
+  })
+  await assert.rejects(app.runExclusiveTerminal(async () => 'never'), /ownership false failed/)
+  assert.equal(compensated, 1, 'the live observer is restored once')
+  const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true, 'the workspace lease is admitted after the failed attempt')
+  handle.close()
+  await vt.waitForRender()
+  assert.deepEqual(await app.runExclusiveTerminal(async () => 'next'), { ok: true, value: 'next' })
+  const next = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true, 'a completed exclusive round trip still admits a workspace lease')
+  next.close()
+  await vt.waitForRender()
+})
+
+test('a failed physical suspend releases the lease freeze after live recovery', async () => {
+  const { vt, app } = startApp()
+  const stop = vi.spyOn(vt, 'stop').mockImplementationOnce(() => {
+    throw new Error('physical suspend failed')
+  })
+  try {
+    await assert.rejects(app.runExclusiveTerminal(async () => 'never'), /physical suspend failed/)
+  } finally {
+    stop.mockRestore()
+  }
+  const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true, 'the restored live surface admits a workspace lease')
+  handle.close()
+  await vt.waitForRender()
+})
+
+test('ownership(false) synchronously stopping aborts before run and releases the freeze for a restarted workspace', async () => {
+  let appRef: TuiApp | undefined
+  let triggered = false
+  const { vt, app } = startApp({
+    onTerminalOwnership: (owned) => {
+      if (owned || triggered) return
+      triggered = true
+      appRef?.stop()
+    },
+  })
+  appRef = app
+  const outcome = await app.runExclusiveTerminal(async () => 'unexpected')
+  assert.deepEqual(outcome, { ok: false })
+  assert.equal(triggered, true)
+  app.start()
+  await vt.waitForRender()
+  const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease')
+  handle.close()
+  await vt.waitForRender()
+})
+
+test('a held exclusive handoff stopped before settlement releases the freeze for a restarted workspace after release', async () => {
+  const { vt, app } = startApp()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let entered = false
+  const pending = app.runExclusiveTerminal(async () => {
+    entered = true
+    await held
+    return 'done'
+  })
+  await vi.waitFor(() => { assert.equal(entered, true) })
+  app.stop()
+  release()
+  assert.deepEqual(await pending, { ok: true, value: 'done' })
+  app.start()
+  await vt.waitForRender()
+  const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease after settlement')
+  handle.close()
+  await vt.waitForRender()
+})
+
+test.each(['stop', 'dispose'] as const)('a workspace close reentering %s aborts the handoff without a second physical stop and releases the freeze', async (mode) => {
+  const { vt, app } = startApp()
+  let closes = 0
+  let teardown = false
+  app.openSettingsWorkspace(settingsWorkspaceSource(), {
+    aboutVersionFacts: ABOUT_VERSION_FACTS,
+    onClose: () => {
+      closes += 1
+      if (teardown) return
+      teardown = true
+      if (mode === 'stop') app.stop()
+      else app.dispose()
+    },
+  })
+  await vt.waitForRender()
+  assert.equal(settingsScreenOpen(app), true)
+  const stop = vi.spyOn(vt, 'stop')
+  let runs = 0
+  let stopCalls = 0
+  try {
+    const outcome = await app.runExclusiveTerminal(async () => { runs += 1; return 'unexpected' })
+    assert.deepEqual(outcome, { ok: false })
+    stopCalls = stop.mock.calls.length
+  } finally {
+    stop.mockRestore()
+  }
+  assert.equal(closes, 1)
+  assert.equal(runs, 0, 'the external callback never runs after the reentrant teardown')
+  assert.equal(stopCalls, 2, 'only the workspace screen stop and the reentrant stop run')
+  if (mode === 'dispose') {
+    assert.equal(app.isDisposed(), true)
+  } else {
+    app.start()
+    await vt.waitForRender()
+    const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+    await vt.waitForRender()
+    assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease')
+    handle.close()
+    await vt.waitForRender()
+    assert.equal(settingsScreenOpen(app), false)
+  }
+})
+
+test.each(['stop', 'dispose'] as const)('a presentation retirement write reentering %s skips a second physical stop and releases the freeze', async (mode) => {
+  const { vt, app } = startApp()
+  app.setTerminalProgress(true)
+  const stop = vi.spyOn(vt, 'stop')
+  let reentered = false
+  let runs = 0
+  let stopCalls = 0
+  const originalWrite = vt.write
+  vt.write = (data: string): void => {
+    originalWrite.call(vt, data)
+    if (reentered || !data.includes('7501;state=clear')) return
+    reentered = true
+    if (mode === 'stop') app.stop()
+    else app.dispose()
+  }
+  try {
+    const outcome = await app.runExclusiveTerminal(async () => { runs += 1; return 'unexpected' })
+    assert.deepEqual(outcome, { ok: false })
+    stopCalls = stop.mock.calls.length
+  } finally {
+    vt.write = originalWrite
+    stop.mockRestore()
+  }
+  assert.equal(reentered, true, 'precondition: presentation retirement emitted the clear write')
+  assert.equal(runs, 0, 'the external callback never runs after the reentrant teardown')
+  assert.equal(stopCalls, 1, 'the reentrant stop owns the only physical stop')
+  if (mode === 'dispose') {
+    assert.equal(app.isDisposed(), true)
+  } else {
+    app.start()
+    await vt.waitForRender()
+    const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+    await vt.waitForRender()
+    assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease')
+    handle.close()
+    await vt.waitForRender()
+    assert.equal(settingsScreenOpen(app), false)
+  }
+})
+
 test('a Settings round trip preserves an open Task Browser overlay (same instance)', async () => {
   const { vt, app } = startApp()
   const harness = attachTasks(app, { jobIds: ['job-a'] })

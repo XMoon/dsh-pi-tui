@@ -12,18 +12,21 @@
  * - the focus-reporting mode (`CSI ? 1004 h/l`, the same presentation: the exit
  *   cleanup disables the mode through it).
  *
- * The composition arms this gate from the renderer decision: suspended while a
- * TSP attempt is in flight (the connector owns the tty from the moment it
- * starts), resumed only when the SDK honestly declined and PiTui takes over —
- * the unchanged default.
+ * The composition suspends this gate for every non-application owner:
+ * - a TSP attempt from the moment the connector starts until the SDK honestly
+ *   declines and PiTui takes over (teardown keeps it suspended once cleaned up);
+ * - a PiTui exclusive terminal handoff (external editor / attach) and a
+ *   completed PiTui stop/dispose, driven by TuiApp's ownership notification.
+ *   A PiTui ownership-true notification resumes application writes only while
+ *   the surface is live and PiTui (not TSP) owns the tty.
  * @module @xmoon76/dsh-pi-tui/app/bootstrap/terminal-output
  */
 
 /** The ONE gate for the application-side terminal writers. */
 export interface TerminalOutputGate {
-  /** A TSP attempt owns the tty: application-side terminal writes are suspended. */
+  /** A non-application owner (TSP attempt or PiTui exclusive handoff/stop) owns the tty. */
   suspend(): void
-  /** PiTui owns the tty (the unchanged default): application-side writes resume. */
+  /** Live PiTui owns the tty: application-side terminal writes resume. */
   resume(): void
   /** Whether the application may write terminal control sequences right now. */
   applicationOwnsTerminal(): boolean
