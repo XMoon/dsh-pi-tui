@@ -19,6 +19,7 @@ import type { TranscriptCommandMessage, TranscriptMessage, TranscriptSearchMatch
 import { TuiApp } from '../../src/tui-app.ts'
 import { RendererRegistry } from '../../src/extension/internal/renderer-registry.ts'
 import type { DisplayState } from '../../src/domain/display/preset.ts'
+import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
@@ -135,12 +136,41 @@ test('fullscreen Focus gives command its own click disclosure, independent of an
   const initial = await view(vt)
   assert.ok(initial.includes('/export') && initial.includes('/theme'))
   assert.ok(!initial.includes('EXPORT_BODY') && !initial.includes('THEME_BODY'))
+  assert.ok(initial.includes('(click to expand)'), `fullscreen Focus advertises click:\n${initial}`)
+  assert.ok(!initial.includes('(ctrl+o to expand)'), `no dead Ctrl+O hint in fullscreen Focus:\n${initial}`)
   const expanded = await clickCommand(vt, 'export')
   assert.ok(expanded.includes('EXPORT_BODY'), expanded)
   assert.ok(!expanded.includes('THEME_BODY'), expanded)
   const collapsed = await clickCommand(vt, 'export', 12)
   assert.ok(!collapsed.includes('EXPORT_BODY'), collapsed)
   assert.ok(collapsed.includes('export preview'), collapsed)
+  app.stop()
+})
+
+test('fullscreen Focus command hint is click-owned; regular keeps the expand key and disabled regular fails open', async () => {
+  const { vt, app } = startApp('focus')
+  app.setFullscreen(true)
+  app.setTranscript([
+    command({ name: 'export', outcome: { kind: 'success', text: 'export preview\nEXPORT_BODY' } }),
+  ], new Map())
+  let rendered = await view(vt)
+  assert.ok(rendered.includes('(click to expand)'), `fullscreen Focus advertises click:\n${rendered}`)
+  assert.ok(!rendered.includes('(ctrl+o to expand)'), `no dead Ctrl+O hint in fullscreen Focus:\n${rendered}`)
+  const expanded = await clickCommand(vt, 'export')
+  assert.ok(expanded.includes('EXPORT_BODY'), expanded)
+  const collapsed = await clickCommand(vt, 'export', 12)
+  assert.ok(!collapsed.includes('EXPORT_BODY'), collapsed)
+  assert.ok(collapsed.includes('(click to expand)'), `the folded command restores click:\n${collapsed}`)
+
+  app.setFullscreen(false)
+  rendered = await view(vt)
+  assert.ok(rendered.includes('(ctrl+o to expand)'), `regular Focus keeps the expand key hint:\n${rendered}`)
+  assert.ok(!rendered.includes('(click to expand)'), `regular Focus drops the click hint:\n${rendered}`)
+
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': false }))
+  rendered = await view(vt)
+  assert.ok(rendered.includes('EXPORT_BODY'), `regular with the key disabled fails open:\n${rendered}`)
+  assert.ok(!rendered.includes('to expand'), `no dead expand hint when the key is disabled:\n${rendered}`)
   app.stop()
 })
 

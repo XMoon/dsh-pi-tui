@@ -16,8 +16,8 @@ import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
 import { ToolCallId, MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { visibleWidth } from '@xmoon76/pi-tui'
-import { TranscriptFolder, windowMessages, type TranscriptMessage, type TranscriptToolMessage } from '../../src/transcript.ts'
+import { stripTerminalSequences, visibleWidth } from '@xmoon76/pi-tui'
+import { TranscriptFolder, windowMessages, type TranscriptMessage, type TranscriptToolMessage, type WorkflowMemberView, type WorkflowRunId } from '../../src/transcript.ts'
 import type { AssistantLiveChunk, AssistantLiveInput } from '../../src/runtime/assistant-stream-port.ts'
 import { EXPAND_RECENT_TURNS, TuiApp, transcriptContentWidth } from '../../src/tui-app.ts'
 import type { StreamingToolPreview } from '../../src/app/surface/streaming-tool-preparing.ts'
@@ -25,6 +25,7 @@ import type { DisplayState } from '../../src/domain/display/preset.ts'
 import type { ToolPresenter } from '../../src/tui/transcript/tool-presentation.ts'
 import { parseUserKeybindings } from '../../src/tui/keybindings/config.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { deliveredFilesCapabilityStub } from '../support/delivered-files.ts'
 import { countFocusHeaders, findFocusHeaderRow, hasFocusHeader, isFocusHeader } from '../support/focus-header.ts'
 import { setAssistantVisualPresentation } from '../../src/domain/visual/presentation.ts'
 import type { PublishedVisual } from '../../src/domain/visual/publication.ts'
@@ -5251,4 +5252,442 @@ test('fullscreen Full: a master-ON standalone card still closes and reopens thro
   assert.equal(app.isTranscriptDetailExpanded(), false, 'the second press folds the master again')
   assert.ok(!joined.includes('STANDALONE_SUMMARY_BODY'),
     `the regular collapse folds the card again:\n${joined}`)
+})
+
+// ---------------------------------------------------------------------------
+// PR3 B4: ordinary fold hints follow the real disclosure owner
+// ---------------------------------------------------------------------------
+
+test('fullscreen Focus: standalone surfaced Context rows advertise click, ignore Ctrl+O, and toggle by click', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+  })
+  app.start()
+  startedApps.add(app)
+  const notice: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'NOTICE_BODY_MARKER', label: 'Background job', icon: 'context-notice', context: true,
+    summary: 'notice summary',
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  }
+  const relayBody = Array.from({ length: 15 }, (_, index) => index === 7 ? 'RELAY_HIDDEN_MARKER' : `relay line ${index}`).join('\n')
+  const relay: TranscriptMessage = {
+    kind: 'system', turn: 0, text: relayBody, label: 'agent-message', icon: 'context-generic', context: true,
+    contextPresentation: { form: 'relay', sourceKind: 'agent-message', senderSessionId: 'child-2', role: 'inject' },
+  }
+  const recall: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'RECALL_BODY_MARKER', label: 'prior work', icon: 'context-recall', context: true,
+    contextPresentation: { form: 'recall', sourceKind: 'session-reference', role: 'recall' },
+  }
+  const folder = new TranscriptFolder()
+  folder.apply(miniTurn(1, 0))
+  app.setFullscreen(true)
+  app.setTranscript([notice, relay, recall, ...folder.messages()], folder.turnActivities())
+  await vt.waitForRender()
+  const headers = ['Background job', 'Agent message · child-2', 'Session recall · prior work']
+  let view = vt.getViewport()
+  let joined = view.join('\n')
+  for (const label of headers) {
+    const row = findRow(view, label)
+    assert.ok(row >= 0, `standalone context row missing: ${label}\n${joined}`)
+    assert.ok(view[row]!.includes('(click to expand)'), `fullscreen Focus must advertise click for ${label}:\n${view[row]}`)
+    assert.ok(!view[row]!.includes('ctrl+o to expand'), `no dead Ctrl+O hint on ${label}:\n${view[row]}`)
+  }
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `no ordinary card may advertise Ctrl+O in fullscreen Focus:\n${joined}`)
+  assert.ok(!joined.includes('NOTICE_BODY_MARKER'), 'the notice starts folded')
+  assert.ok(!joined.includes('RELAY_HIDDEN_MARKER'), 'the relay middle starts folded')
+  assert.ok(!joined.includes('RECALL_BODY_MARKER'), 'the recall payload starts folded')
+
+  const cards = [
+    { label: 'Background job', body: 'NOTICE_BODY_MARKER' },
+    { label: 'Agent message · child-2', body: 'RELAY_HIDDEN_MARKER' },
+    { label: 'Session recall · prior work', body: 'RECALL_BODY_MARKER' },
+  ]
+  for (const card of cards) {
+    view = vt.getViewport()
+    let row = findRow(view, card.label)
+    assert.ok(row >= 0, `card row missing before expand: ${card.label}`)
+    click(vt, 80, row + 1)
+    await vt.waitForRender()
+    joined = vt.getViewport().join('\n')
+    assert.ok(joined.includes(card.body), `${card.label} opens on its own click:\n${joined}`)
+    view = vt.getViewport()
+    row = findRow(view, card.label)
+    assert.ok(row >= 0, `card row missing after expand: ${card.label}`)
+    assert.ok(!view[row]!.includes('to expand'), `open ${card.label} drops its hint:\n${view[row]}`)
+    click(vt, 80, row + 1)
+    await vt.waitForRender()
+    joined = vt.getViewport().join('\n')
+    assert.ok(!joined.includes(card.body), `${card.label} collapses on its second click:\n${joined}`)
+    view = vt.getViewport()
+    row = findRow(view, card.label)
+    assert.ok(row >= 0, `card row missing after collapse: ${card.label}`)
+    assert.ok(view[row]!.includes('(click to expand)'), `${card.label} restores its click hint:\n${view[row]}`)
+  }
+
+  vt.sendInput('\x0f')
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(app.focusExpandedTurnsForTest().size > 0, `Ctrl+O toggles the Thought roots instead:\n${joined}`)
+  assert.ok(!joined.includes('NOTICE_BODY_MARKER'), 'Ctrl+O leaves the notice folded')
+  assert.ok(!joined.includes('RELAY_HIDDEN_MARKER'), 'Ctrl+O leaves the relay folded')
+  assert.ok(!joined.includes('RECALL_BODY_MARKER'), 'Ctrl+O leaves the recall folded')
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `Ctrl+O never becomes the ordinary card owner:\n${joined}`)
+  for (const label of headers) {
+    const row = findRow(vt.getViewport(), label)
+    assert.ok(row >= 0, `card row missing after Ctrl+O: ${label}`)
+    assert.ok(vt.getViewport()[row]!.includes('(click to expand)'), `${label} still advertises click:\n${joined}`)
+  }
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus context hints follow surface, preset, and keymap switches', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+  })
+  app.start()
+  startedApps.add(app)
+  const notice: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'NOTICE_BODY_MARKER', label: 'Background job', icon: 'context-notice', context: true,
+    summary: 'notice summary',
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  }
+  app.setFullscreen(true)
+  app.setTranscript([notice], new Map())
+  await vt.waitForRender()
+  let joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(click to expand)'), `fullscreen Focus starts click-owned:\n${joined}`)
+  assert.ok(!joined.includes('ctrl+o to expand'), `no dead key hint:\n${joined}`)
+
+  app.setFullscreen(false)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(ctrl+o to expand)'), `regular Focus returns the shared key hint:\n${joined}`)
+  assert.ok(!joined.includes('(click to expand)'), `regular Focus drops the click hint:\n${joined}`)
+
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': 'ctrl+p' }))
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(ctrl+p to expand)'), `keymapRev rebuilds the cached card copy:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `the old key must not linger:\n${joined}`)
+
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': 'ctrl+o' }))
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('(ctrl+o to expand)'), 'restoring the default key updates the copy')
+
+  app.setFullscreen(true)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(click to expand)'), `fullscreen Focus ignores the generic key hint:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `fullscreen Focus drops the generic key hint:\n${joined}`)
+
+  app.setDisplayPreset('full')
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(ctrl+o to expand)'), `fullscreen Full restores the expand key hint:\n${joined}`)
+  assert.ok(!joined.includes('(click to expand)'), `fullscreen Full drops the click hint:\n${joined}`)
+
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': false }))
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(click to expand)'), `disabled key falls back to click:\n${joined}`)
+  assert.ok(!joined.includes('the expand key'), `never a dead key hint:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `no disabled key hint:\n${joined}`)
+  const row = findRow(vt.getViewport(), 'Background job')
+  assert.ok(row >= 0, `notice row missing:\n${vt.getViewport().join('\n')}`)
+  click(vt, 10, row + 1)
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('NOTICE_BODY_MARKER'), 'click still opens the fold with the key disabled')
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: collapsed numeric compaction advertises click and refuses Ctrl+O', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+  })
+  app.start()
+  startedApps.add(app)
+  const folder = standaloneCompactionFolder()
+  app.setFullscreen(true)
+  show(app, folder)
+  await vt.waitForRender()
+  let view = vt.getViewport()
+  let joined = view.join('\n')
+  assert.ok(!joined.includes('NUMERIC_SUMMARY_BODY'), 'the numeric card starts folded')
+  assert.ok(!joined.includes('STANDALONE_SUMMARY_BODY'), 'the standalone card starts folded')
+  const cardRows = view.map((line, index) => line.includes('Context compacted') ? index : -1)
+    .filter(index => index >= 0)
+  assert.equal(cardRows.length, 2, `both compaction cards render:\n${joined}`)
+  for (const row of cardRows) {
+    const hintLine = view[row + 1] ?? ''
+    assert.ok(hintLine.includes('(click to expand)'), `each collapsed compaction card advertises click:\n${view.join('\n')}`)
+    assert.ok(!hintLine.includes('(ctrl+o to expand)'), `no dead Ctrl+O hint:\n${view.join('\n')}`)
+  }
+  const numericTitle = cardRows[0]!
+  click(vt, 10, numericTitle + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('NUMERIC_SUMMARY_BODY'), `the numeric card opens by click:\n${joined}`)
+  assert.ok(!joined.includes('STANDALONE_SUMMARY_BODY'), 'only the clicked numeric card opens')
+  assert.equal(app.focusExpandedTurnsForTest().size, 0, 'opening the card mints no Focus root')
+  view = vt.getViewport()
+  const numericRowsAfter = view.map((line, index) => line.includes('Context compacted') ? index : -1)
+    .filter(index => index >= 0)
+  click(vt, 25, numericRowsAfter[0]! + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(!joined.includes('NUMERIC_SUMMARY_BODY'), `the second click collapses the numeric card:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `the collapsed card never advertises Ctrl+O:\n${joined}`)
+  vt.sendInput('\x0f')
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(app.focusExpandedTurnsForTest().size > 0, `Ctrl+O toggles the Thought roots instead:\n${joined}`)
+  assert.ok(!joined.includes('NUMERIC_SUMMARY_BODY'), `Ctrl+O must not open the numeric compaction:\n${joined}`)
+  assert.ok(!joined.includes('STANDALONE_SUMMARY_BODY'), 'Ctrl+O must not open the standalone compaction')
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `root Ctrl+O never paints an ordinary key hint:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: fail-open tool and non-context system cards advertise click and open by click', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+  })
+  app.start()
+  startedApps.add(app)
+  const commandLines = ['cmd line 0', 'cmd line 1', 'cmd line 2', 'cmd line 3', 'cmd line 4'].join('\n')
+  const resultLines = Array.from({ length: 10 }, (_, index) =>
+    index === 9 ? 'TOOL_RESULT_LAST_MARKER' : `result line ${index}`).join('\n')
+  const tool: TranscriptMessage = {
+    kind: 'tool', turn: 0, name: 'bash',
+    args: JSON.stringify({ command: commandLines }), result: resultLines, status: 'ok',
+  }
+  const system: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'SYSTEM_BODY_MARKER', label: 'llm-retry', origin: 'llm-retry',
+  }
+  app.setFullscreen(true)
+  app.setTranscript([tool, system], new Map())
+  await vt.waitForRender()
+  let view = vt.getViewport()
+  let joined = view.join('\n')
+  assert.ok(joined.includes('more command lines'), `bash extra-line cap renders:\n${joined}`)
+  assert.ok(joined.includes('(click to expand)'), `fail-open cards advertise click:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `no dead Ctrl+O hint on fail-open cards:\n${joined}`)
+  assert.ok(!joined.includes('SYSTEM_BODY_MARKER'), 'the system body starts folded')
+  assert.ok(!joined.includes('TOOL_RESULT_LAST_MARKER'), 'the tool tail starts folded')
+  const capRow = findRow(view, 'more command lines')
+  assert.ok(capRow >= 0, `cap row missing:\n${joined}`)
+  click(vt, 10, capRow + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('TOOL_RESULT_LAST_MARKER'), `the tool opens by click:\n${joined}`)
+  view = vt.getViewport()
+  const systemRow = findRow(view, 'llm-retry')
+  assert.ok(systemRow >= 0, `system row missing:\n${joined}`)
+  assert.ok(view[systemRow]!.includes('(click to expand)'), `the system card still advertises click:\n${view[systemRow]}`)
+  click(vt, 25, systemRow + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('SYSTEM_BODY_MARKER'), `the system card opens by click:\n${joined}`)
+  assert.ok(!joined.includes('(click to expand)'), `all expanded cards drop their hints:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: fail-open diff-capped tool advertises click and expands to the full diff', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const newLines = Array.from({ length: 30 }, (_, index) => `new ${index}`).join('\n')
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+    present: {
+      call: () => ({
+        card: 'diff' as const,
+        title: 'Edit src/big.ts',
+        diffs: [{ path: 'src/big.ts', oldText: null, newText: newLines }],
+        locations: [],
+      }),
+      result: () => undefined,
+    },
+  })
+  app.start()
+  startedApps.add(app)
+  const tool: TranscriptMessage = {
+    kind: 'tool', turn: 0, name: 'edit',
+    args: JSON.stringify({ file_path: 'src/big.ts', old_string: 'new 0', new_string: newLines }),
+    result: '', status: 'ok',
+  }
+  app.setFullscreen(true)
+  app.setTranscript([tool], new Map())
+  await vt.waitForRender()
+  const view = vt.getViewport()
+  let joined = view.join('\n')
+  assert.ok(joined.includes('more changes hidden (click to expand)'), `diff cap advertises click:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `no dead Ctrl+O hint:\n${joined}`)
+  assert.ok(!joined.includes('new 15'), 'the diff body starts capped')
+  const headerRow = findRow(view, 'Edit src/big.ts')
+  assert.ok(headerRow >= 0, `diff card header missing:\n${joined}`)
+  click(vt, 80, headerRow + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('new 15'), `click expands the capped diff:\n${joined}`)
+  assert.ok(!joined.includes('more changes hidden'), `the cap footer disappears:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: search reveal hides the Notice hint and click-collapse restores it with the anchor', async () => {
+  const vt = new VirtualTerminal(100, 22)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+  })
+  app.start()
+  startedApps.add(app)
+  const notice: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'NOTICE_SEARCH_TARGET_MARKER', label: 'Background job', icon: 'context-notice', context: true,
+    summary: 'notice summary',
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  }
+  const filler = Array.from({ length: 60 }, (_, index) => `filler line ${index}`).join('\n')
+  const assistant: TranscriptMessage = { kind: 'assistant', turn: 1, text: filler }
+  app.setFullscreen(true)
+  app.setTranscript([notice, assistant], new Map())
+  await vt.waitForRender()
+  app.scrollToTop()
+  await vt.waitForRender()
+  let view = vt.getViewport()
+  let joined = view.join('\n')
+  assert.ok(joined.includes('Background job'), `notice header missing:\n${joined}`)
+  assert.ok(joined.includes('(click to expand)'), `notice starts click-owned:\n${joined}`)
+  assert.ok(!joined.includes('NOTICE_SEARCH_TARGET_MARKER'), 'notice payload starts hidden')
+  const anchor = app.captureTranscriptViewportAnchor()
+  assert.equal(anchor?.top?.message, notice, `precondition: the Notice owns the top anchor:\n${joined}`)
+
+  app.setTranscriptSearchTarget({
+    query: 'NOTICE_SEARCH_TARGET_MARKER',
+    match: { id: 0, turn: 0, occurrence: 0, source: { kind: 'message' }, sourceOccurrence: 0 },
+    message: notice,
+  })
+  await vt.waitForRender()
+  view = vt.getViewport()
+  joined = view.join('\n')
+  assert.ok(joined.includes('NOTICE_SEARCH_TARGET_MARKER'), `search reveals the Notice payload:\n${joined}`)
+  const noticeRow = findRow(view, 'Background job')
+  assert.ok(noticeRow >= 0, `revealed notice header missing:\n${joined}`)
+  assert.ok(!view[noticeRow]!.includes('to expand'), `revealed Notice hides its hint:\n${view[noticeRow]}`)
+
+  click(vt, 10, noticeRow + 1)
+  await vt.waitForRender()
+  view = vt.getViewport()
+  joined = view.join('\n')
+  assert.ok(!joined.includes('NOTICE_SEARCH_TARGET_MARKER'), `click collapses the revealed Notice:\n${joined}`)
+  const restoredRow = findRow(view, 'Background job')
+  assert.ok(restoredRow >= 0, `collapsed notice header missing:\n${joined}`)
+  assert.ok(view[restoredRow]!.includes('(click to expand)'), `collapsed Notice restores click:\n${view[restoredRow]}`)
+  assert.ok(!view[restoredRow]!.includes('ctrl+o to expand'), `collapsed Notice never advertises Ctrl+O:\n${view[restoredRow]}`)
+  assert.equal(app.restoreTranscriptViewportAnchor(anchor!, 'top'), true, 'the captured Notice anchor still resolves')
+  const after = app.captureTranscriptViewportAnchor()
+  assert.equal(after?.top?.message, notice, 'the viewport keeps the Notice as its top semantic row')
+  assert.equal(after?.top?.viewportOffset, anchor?.top?.viewportOffset, 'the anchor row keeps its viewport offset')
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Full with the expand key disabled paints click and opens ordinary folds by click', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'full' },
+  })
+  app.start()
+  startedApps.add(app)
+  app.keybindingsManager().setUserConfiguration(parseUserKeybindings({ 'app.transcript.toggleExpand': false }))
+  const notice: TranscriptMessage = {
+    kind: 'system', turn: 0, text: 'NOTICE_BODY_MARKER', label: 'Background job', icon: 'context-notice', context: true,
+    summary: 'notice summary',
+    contextPresentation: { form: 'notice', sourceKind: 'subagent-settled', role: 'inject' },
+  }
+  app.setFullscreen(true)
+  app.setTranscript([notice], new Map())
+  await vt.waitForRender()
+  let joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('(click to expand)'), `disabled key falls back to click:\n${joined}`)
+  assert.ok(!joined.includes('the expand key'), `never paint a dead key hint:\n${joined}`)
+  assert.ok(!joined.includes('(ctrl+o to expand)'), `no disabled key hint:\n${joined}`)
+  const row = findRow(vt.getViewport(), 'Background job')
+  assert.ok(row >= 0, `notice row missing:\n${joined}`)
+  click(vt, 10, row + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('NOTICE_BODY_MARKER'), `click opens the fold with the key disabled:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: non-foldable workflow keeps its own run control and no generic expand hint', async () => {
+  const vt = new VirtualTerminal(100, 30)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} })
+  app.start()
+  startedApps.add(app)
+  app.setFullscreen(true)
+  app.setDisplayPreset('focus')
+  const member: WorkflowMemberView = {
+    seq: 0, label: 'a', phase: 'P', childId: 'child-0' as never, status: 'running',
+  }
+  const workflow: TranscriptMessage = {
+    kind: 'workflow', turn: 0, runId: 'run-1' as WorkflowRunId, name: 'audit', status: 'running', members: [member],
+  }
+  app.setTranscript([workflow], new Map())
+  app.expandFocusTurn(0)
+  await vt.waitForRender()
+  let view = vt.getViewport()
+  let joined = view.join('\n')
+  assert.ok(joined.includes('Workflow audit'), `workflow card renders:\n${joined}`)
+  assert.ok(!joined.includes('to expand'), `workflow paints no generic expand hint:\n${joined}`)
+  const headerRow = findRow(view, 'Workflow audit')
+  assert.ok(headerRow >= 0, `workflow run header missing:\n${joined}`)
+  const chevron = (text: string): string => {
+    const line = text.split('\n').find(candidate => stripTerminalSequences(candidate).includes('Workflow audit'))
+    assert.ok(line !== undefined, `workflow run header missing:\n${text}`)
+    const match = stripTerminalSequences(line).match(/^[▶▼]/)
+    assert.ok(match !== null, `workflow run header must start with its chevron:\n${text}`)
+    return match[0]!
+  }
+  assert.equal(chevron(joined), '▼', 'a running workflow run starts open')
+  click(vt, 10, headerRow + 1)
+  await vt.waitForRender()
+  joined = vt.getViewport().join('\n')
+  assert.equal(chevron(joined), '▶', `the workflow run header toggles its own control:\n${joined}`)
+  assert.ok(!joined.includes('to expand'), `the closed workflow card still paints no generic hint:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
+})
+
+test('fullscreen Focus: non-foldable delivered files keeps its own controls and no generic expand hint', async () => {
+  const vt = new VirtualTerminal(100, 40)
+  const app = new TuiApp(vt, { onSubmit: () => {}, onExit: () => {} }, {
+    displayState: { preset: 'focus' },
+    deliveredFiles: deliveredFilesCapabilityStub,
+  })
+  app.start()
+  startedApps.add(app)
+  const assistant: TranscriptMessage = {
+    kind: 'assistant', turn: 1, text: 'final delivered answer',
+    deliverables: [
+      { path: '/ws/docs/a.md' }, { path: '/ws/docs/b.md' }, { path: '/ws/docs/c.md' },
+      { path: '/ws/docs/d.md' }, { path: '/ws/docs/e.md' },
+    ],
+  }
+  app.setFullscreen(true)
+  app.setTranscript([assistant], new Map())
+  await vt.waitForRender()
+  const joined = vt.getViewport().join('\n')
+  assert.ok(joined.includes('Delivered files · 5'), `delivered tail renders:\n${joined}`)
+  assert.ok(joined.includes('Browse all') || joined.includes('/deliverables'), `own controls render:\n${joined}`)
+  assert.ok(!joined.includes('to expand'), `delivered files paints no generic expand hint:\n${joined}`)
+  app.setFullscreen(false)
+  app.stop()
 })
