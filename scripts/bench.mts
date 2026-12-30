@@ -171,9 +171,9 @@ function pushEvent(events: SessionEvent[], type: string, data: unknown, time = e
 function buildReasoningHeavyEvents(turns: number): SessionEvent[] {
   const events: SessionEvent[] = []
   for (let turn = 0; turn < turns; turn += 1) {
-    const base = turn * 1000
-    const deltas = Array.from({ length: 4 }, (_, delta) => `reasoning ${turn}/${delta} `)
-    const reasoningText = deltas.join('').trimEnd()
+    const base = turn * 4000
+    const deltas = Array.from({ length: 4 }, (_, delta) => `${delta === 0 ? '' : ' '}reasoning ${turn}/${delta}`)
+    const reasoningText = deltas.join('')
     const stream: Record<string, unknown>[] = [
       { type: 'chunk', time: base + 1_000, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
       ...deltas.map((text, delta) => ({
@@ -643,7 +643,7 @@ function verifyFixtureControls(): void {
   assert.ok(reasoningMessage !== undefined)
   const reasoningData = reasoningMessage.data as {
     message: { content: readonly { type: string; text?: string }[]; source: { kind?: string }; stream?: unknown }
-    stream?: readonly { chunk?: { type?: string; text?: string } }[]
+    stream?: readonly { chunk?: { type?: string; text?: string; block?: { type?: string; text?: string } } }[]
   }
   assert.equal(reasoningData.message.source.kind, 'model')
   assert.equal(reasoningData.message.stream, undefined, 'durable stream belongs at data.stream, not message.stream')
@@ -655,6 +655,43 @@ function verifyFixtureControls(): void {
     'reasoning-heavy content contains a nonempty reasoning block')
   assert.ok(reasoningData.message.content.some(block => block.type === 'text' && block.text === 'answer 0'),
     'reasoning-heavy content keeps the answer block')
+  const reasoningStream = reasoningData.stream as readonly {
+    chunk?: { type?: string; text?: string; block?: { type?: string; text?: string } }
+  }[]
+  const reasoningDeltaTexts = reasoningStream
+    .filter(entry => entry.chunk?.type === 'reasoning-delta')
+    .map(entry => entry.chunk?.text ?? '')
+  assert.equal(reasoningDeltaTexts.length, 4, 'reasoning stream carries four nonempty delta segments')
+  const reasoningBlock = reasoningData.message.content.find(block => block.type === 'reasoning')
+  const reasoningContentText = reasoningBlock?.text
+  assert.ok(reasoningContentText !== undefined && reasoningContentText.length > 0,
+    'reasoning-heavy settled reasoning content is nonempty')
+  const streamBlockEnd = reasoningStream
+    .find(entry => entry.chunk?.type === 'block-end' && entry.chunk.block?.type === 'reasoning')
+    ?.chunk?.block
+  assert.equal(reasoningDeltaTexts.join(''), reasoningContentText,
+    'reasoning deltas concatenate to the exact settled content block')
+  assert.equal(streamBlockEnd?.text, reasoningContentText,
+    'reasoning block-end matches the exact settled content block')
+  assert.equal(reasoningContentText, 'reasoning 0/0 reasoning 0/1 reasoning 0/2 reasoning 0/3',
+    'reasoning fixture keeps the exact settled reasoning payload without trailing delimiter')
+  const reasoningTurnSpans = new Map<number, { first: number; last: number }>()
+  for (const event of reasoningEvents) {
+    const turn = (event.data as { turn: number }).turn
+    const span = reasoningTurnSpans.get(turn) ?? { first: event.time, last: event.time }
+    span.first = Math.min(span.first, event.time)
+    span.last = Math.max(span.last, event.time)
+    reasoningTurnSpans.set(turn, span)
+  }
+  const orderedSpans = [...reasoningTurnSpans.entries()].sort((left, right) => left[0] - right[0])
+  for (let index = 1; index < orderedSpans.length; index += 1) {
+    const previous = orderedSpans[index - 1]![1]
+    const current = orderedSpans[index]![1]
+    assert.ok(previous.first < current.first && previous.last < current.first,
+      `reasoning-heavy turn ${orderedSpans[index]![0]} starts after turn ${orderedSpans[index - 1]![0]} ends`)
+  }
+  assert.ok(reasoningEvents.every((event, index) => index === 0 || event.time >= reasoningEvents[index - 1]!.time),
+    'reasoning-heavy fixture event times are chronological')
   const reasoningFolder = new TranscriptFolder()
   reasoningFolder.hydrate(reasoningEvents)
   const reasoningRows = reasoningFolder.messages()
