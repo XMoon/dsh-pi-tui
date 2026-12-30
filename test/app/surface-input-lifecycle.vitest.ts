@@ -75,15 +75,110 @@ test('a pending external-editor round-trip finishing after dispose restarts noth
   app.start()
   startedApps.add(app)
   app.setDraft('before')
-  const pending = app.launchExternalEditor()
-  assert.equal(opens, 1, 'the editor callback is in flight')
-  const start = vi.spyOn(vt, 'start')
-  app.dispose()
-  release('late edit')
-  await pending
-  assert.equal(app.isDisposed(), true)
-  assert.equal(start.mock.calls.length, 0, 'late editor completion never reinstalls input')
-  assert.notEqual(app.getDraft(), 'late edit')
+  let pending: Promise<void> | undefined
+  let primaryFailed = false
+  const restores: Array<() => void> = []
+  try {
+    const editing = app.launchExternalEditor()
+    pending = editing
+    assert.equal(opens, 1, 'the editor callback is in flight')
+    const approval = app.showApprovalPrompt({ toolName: 'bash', reason: 'pending while editor is open' })
+    const writesBeforeDispose = vt.writes.length
+    const cursorBeforeDispose = vt.cursorWrites.length
+    const stop = vi.spyOn(vt, 'stop')
+    restores.push(() => stop.mockRestore())
+    const start = vi.spyOn(vt, 'start')
+    restores.push(() => start.mockRestore())
+    app.dispose()
+    assert.equal(await approval, 'cancelled', 'disposal still settles the pending modal')
+    assert.equal(stop.mock.calls.length, 0, 'dispose skips physical screen stops during the held handoff')
+    assert.equal(vt.writes.length, writesBeforeDispose, 'dispose emits no terminal writes while the handoff is held')
+    assert.equal(vt.cursorWrites.length, cursorBeforeDispose, 'dispose does not reset the cursor while held')
+    release('late edit')
+    await editing
+    assert.equal(app.isDisposed(), true)
+    assert.equal(start.mock.calls.length, 0, 'late editor completion never reinstalls input')
+    assert.equal(stop.mock.calls.length, 0, 'late completion never stops the screen again')
+    assert.equal(vt.writes.length, writesBeforeDispose, 'late completion emits no terminal writes')
+    assert.equal(vt.cursorWrites.length, cursorBeforeDispose, 'late completion moves no cursor')
+    assert.notEqual(app.getDraft(), 'late edit')
+  } catch (error) {
+    primaryFailed = true
+    throw error
+  } finally {
+    try {
+      release('late edit')
+      if (pending !== undefined) {
+        try {
+          await pending
+        } catch (error) {
+          if (!primaryFailed) throw error
+        }
+      }
+    } finally {
+      for (const restore of restores) restore()
+    }
+  }
+})
+
+test('a pending external-editor round-trip stopped during handoff keeps physical output quiet and settles modal cleanup', async () => {
+  const vt = new VirtualTerminal(80, 24)
+  let release!: (text: string) => void
+  const gate = new Promise<string>(resolve => { release = resolve })
+  let opens = 0
+  const app = new TuiApp(vt, {
+    onSubmit: () => {},
+    onExit: () => {},
+    openExternalEditor: () => { opens += 1; return gate },
+    runOwned: () => {},
+  })
+  app.start()
+  startedApps.add(app)
+  app.setDraft('before')
+  let pending: Promise<void> | undefined
+  let primaryFailed = false
+  const restores: Array<() => void> = []
+  try {
+    const editing = app.launchExternalEditor()
+    pending = editing
+    assert.equal(opens, 1, 'the editor callback is in flight')
+    const question = app.askQuestions([{ id: 'q1', question: 'still open?' }])
+    const questionSettled = Promise.allSettled([question])
+    const writesBeforeStop = vt.writes.length
+    const cursorBeforeStop = vt.cursorWrites.length
+    const stop = vi.spyOn(vt, 'stop')
+    restores.push(() => stop.mockRestore())
+    const start = vi.spyOn(vt, 'start')
+    restores.push(() => start.mockRestore())
+    app.stop()
+    assert.equal((await questionSettled)[0]?.status, 'rejected', 'stop still settles the pending question')
+    assert.equal(stop.mock.calls.length, 0, 'stop skips physical screen stops during the held handoff')
+    assert.equal(vt.writes.length, writesBeforeStop, 'stop emits no terminal writes while the handoff is held')
+    assert.equal(vt.cursorWrites.length, cursorBeforeStop, 'stop does not reset the cursor while held')
+    release('late edit')
+    await editing
+    assert.equal(start.mock.calls.length, 0, 'late editor completion never reinstalls input')
+    assert.equal(stop.mock.calls.length, 0, 'late completion never stops the screen again')
+    assert.equal(vt.writes.length, writesBeforeStop, 'late completion emits no terminal writes')
+    assert.equal(vt.cursorWrites.length, cursorBeforeStop, 'late completion moves no cursor')
+    assert.equal(app.getDraft(), 'before', 'late editor write-back is refused after stop')
+  } catch (error) {
+    primaryFailed = true
+    throw error
+  } finally {
+    try {
+      release('late edit')
+      if (pending !== undefined) {
+        try {
+          await pending
+        } catch (error) {
+          if (!primaryFailed) throw error
+        }
+      }
+    } finally {
+      for (const restore of restores) restore()
+    }
+  }
 })
 
 test('final disposal drains active and queued input requests and rejects late arrivals', async () => {

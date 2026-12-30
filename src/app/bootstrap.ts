@@ -4181,14 +4181,16 @@ export function applyRunnerWithRuntime(
     try {
       surface.start({
       events: { ...applicationEvents.events, sessionActivity: () => exitIntent.activity() },
-      ...(programResumeReporter === undefined
-        ? {}
-        : {
-            onTerminalOwnership: (owned: boolean) => {
-              if (owned) programResumeReporter.resume()
-              else programResumeReporter.suspend()
-            },
-          }),
+      onTerminalOwnership: (owned: boolean) => {
+        if (owned) {
+          if (cleanedUp || tspRendererActive) return
+          terminalOutput.resume()
+          programResumeReporter?.resume()
+        } else {
+          terminalOutput.suspend()
+          programResumeReporter?.suspend()
+        }
+      },
       restoreTerminalTitle: () => { status.refreshTerminalTitle() },
       terminalPastedPath: pastedImageIntake,
       ...(remoteSources?.actionCards === undefined ? {} : { actionCards: remoteSources.actionCards }),
