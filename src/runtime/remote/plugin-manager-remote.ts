@@ -42,8 +42,10 @@ import type {
   PluginInstallCancellationFact,
   PluginInstallEvent,
   PluginInstallRequest,
+  PluginManagerInventory,
   PluginManagerPort,
   PluginManagerSnapshot,
+  PluginRowFact,
   PluginSpecInspectionFact,
   PluginUpdateProgressFact,
   PluginUpdateResultFact,
@@ -54,7 +56,9 @@ import {
   detachInspection,
   detachLog,
   detachPhase,
+  detachPluginManagerInventory,
   detachPluginManagerSnapshot,
+  detachPluginRows,
   detachPluginUpdateProgress,
   detachPluginUpdateResult,
   detachPluginVersionList,
@@ -150,6 +154,33 @@ export class RemotePluginManagerPort implements PluginManagerPort {
       registries: unwrapRemote(results[2], 'registries'),
       exemptions: unwrapRemote(results[3], 'listVersionExemptions'),
     })
+  }
+
+  async readInventory(): Promise<PluginManagerInventory> {
+    const captured = this.generation.getSnapshot()
+    const stillCurrent = (): boolean => Object.is(captured, this.generation.getSnapshot())
+    let results: [RemoteResultLike<BundleInfo[]>, RemoteResultLike<PluginInfo[]>]
+    try {
+      results = await Promise.all([
+        this.remote.pluginManager.listBundles({}),
+        this.remote.pluginManager.listPlugins(),
+      ])
+    } catch (error) {
+      if (!stillCurrent()) throw new PluginManagerStaleResultError('readInventory')
+      throw error
+    }
+    if (!stillCurrent()) throw new PluginManagerStaleResultError('readInventory')
+    return detachPluginManagerInventory({
+      bundles: unwrapRemote(results[0], 'listBundles'),
+      plugins: unwrapRemote(results[1], 'listPlugins'),
+    })
+  }
+
+  async readPluginRows(): Promise<readonly PluginRowFact[]> {
+    return detachPluginRows(await this.currentness(
+      'readPluginRows',
+      () => this.remote.pluginManager.listPlugins(),
+    ))
   }
 
   async inspect(spec: string, registry?: string | null, signal?: AbortSignal): Promise<PluginSpecInspectionFact> {
@@ -297,7 +328,8 @@ export class RemotePluginManagerPort implements PluginManagerPort {
    *
    * A disconnect (`undefined`) never fabricates inventory and never starts a
    * custom reconnect loop. The listener carries no business truth; the
-   * consumer's `snapshot()` remains the only authority.
+   * consumer's authoritative read (`snapshot()`, `readInventory()`, or
+   * `readPluginRows()`) remains the only authority.
    */
   subscribeInvalidation(listener: () => void): () => void {
     const owned: Array<() => void> = []

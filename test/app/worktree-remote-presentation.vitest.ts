@@ -46,6 +46,8 @@ import type {
   WorktreeUiState,
 } from '../../src/runtime/worktree-port.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
+import { RemotePluginManagerPort, type RemotePluginManagerSource } from '../../src/runtime/remote/plugin-manager-remote.ts'
+import type { BundleInfo, PluginEntryId, PluginInfo } from '@deepseek-ai/dsh-plugin-manager'
 import type { LiveSessionScope } from '../../src/app/session/scope.ts'
 import type { SessionInspectorData } from '../../src/runtime/session-inspector-projection.ts'
 import { buildSessionInspectorView } from '../../src/tui/presentation/session-inspector-view.ts'
@@ -278,6 +280,7 @@ function mountWorktreePresentation(
   options: {
     readonly onSubmit?: (text: string) => void
     readonly onSubagentSubmit?: (request: { readonly text: string }) => void
+    readonly pluginManager?: PluginManagerPort
   } = {},
 ): {
   readonly app: TuiApp
@@ -299,14 +302,16 @@ function mountWorktreePresentation(
   const sideListeners = new Set<() => void>()
   const ownershipListeners = new Set<() => void>()
   const generation = { id: 1 }
-  const pluginManager = {
+  const pluginRows = [{ entryId: 'worktree-ui', moduleName: WORKTREE_UI_MODULE, enabled: true, fiberPhase: 'active' }]
+  const pluginManager = options.pluginManager ?? {
     snapshot: async () => ({
       bundles: [],
-      plugins: [{ entryId: 'worktree-ui', moduleName: WORKTREE_UI_MODULE, enabled: true, fiberPhase: 'active' }],
+      plugins: pluginRows,
       registries: { registry: null, fallbackRegistries: [], resolved: null },
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => pluginRows,
     subscribeInvalidation: () => () => {},
   } as unknown as PluginManagerPort
   const controller = new WorktreeController({
@@ -401,6 +406,85 @@ function mountWorktreePresentation(
     commandOpens: () => opened,
   }
 }
+
+function worktreeRemotePort(): {
+  readonly port: RemotePluginManagerPort
+  readonly calls: string[]
+  setRows(rows: PluginInfo[]): void
+  emitChanged(): void
+} {
+  let rows: PluginInfo[] = [{
+    entryId: 'worktree-ui' as PluginEntryId,
+    moduleName: WORKTREE_UI_MODULE,
+    enabled: true,
+    fiberPhase: 'active',
+    patchId: 'worktree-ui',
+  }]
+  const calls: string[] = []
+  const changedListeners = new Set<() => void>()
+  const ok = <T>(value: T): { readonly ok: true; readonly value: T } => ({ ok: true, value })
+  const source = {
+    pluginManager: {
+      listBundles: async () => {
+        calls.push('listBundles')
+        return ok([] as BundleInfo[])
+      },
+      listPlugins: async () => {
+        calls.push('listPlugins')
+        return ok(rows)
+      },
+      registries: async () => {
+        calls.push('registries')
+        return ok({ registry: null, fallbackRegistries: [], resolved: null })
+      },
+      listVersionExemptions: async () => {
+        calls.push('listVersionExemptions')
+        return ok({ exemptions: {}, warnings: [] })
+      },
+    },
+    $on: (event: string, listener: (...args: unknown[]) => void) => {
+      if (event !== 'plugin-manager/changed') return () => {}
+      const typed = listener as () => void
+      changedListeners.add(typed)
+      return () => { changedListeners.delete(typed) }
+    },
+  } as unknown as RemotePluginManagerSource
+  const generationSnapshot = { id: 1 }
+  const generation = { getSnapshot: () => generationSnapshot, subscribe: () => () => {} }
+  return {
+    port: new RemotePluginManagerPort(source, generation),
+    calls,
+    setRows: (next) => { rows = next },
+    emitChanged: () => { for (const listener of [...changedListeners]) listener() },
+  }
+}
+
+test('Worktree capability probes over the real Remote adapter read only plugin rows and withdraw on invalidation', { timeout: 30_000 }, async () => {
+  const vt = new VirtualTerminal(80, 24)
+  const remote = worktreeRemotePort()
+  const h = mountWorktreePresentation(vt, { pluginManager: remote.port })
+  await waitFor('the initial probe advertises Worktree from live plugin rows', () =>
+    h.controller.isAdvertisedAvailable()
+    && strip(vt.getViewport().join('\n')).includes('New Worktree [Alt+G]'), 20_000)
+  assert.deepEqual(remote.calls, ['listPlugins'])
+  assert.equal(h.controller.openEntry().kind, 'success')
+  await waitFor('the Worktree overlay opens on the proven capability', () => h.controller.isOverlayOpen(), 20_000)
+
+  remote.setRows([{
+    entryId: 'worktree-ui' as PluginEntryId,
+    moduleName: WORKTREE_UI_MODULE,
+    enabled: false,
+    fiberPhase: 'failed',
+    patchId: 'worktree-ui',
+  }])
+  remote.emitChanged()
+  await waitFor('an invalidation reprobes only plugin rows and withdraws the actionable overlay', () =>
+    !h.controller.isAdvertisedAvailable() && !h.controller.isOverlayOpen(), 20_000)
+  assert.deepEqual(remote.calls, ['listPlugins', 'listPlugins'],
+    'each capability probe reads plugin rows only; no bundle, registry or exemption RPC runs')
+  await waitFor('the withdrawn Dock row disappears from the painted frame', () =>
+    !strip(vt.getViewport().join('\n')).includes('New Worktree [Alt+G]'), 20_000)
+})
 
 test('an interactive child viewer keeps literal /worktree as the child prompt with zero Worktree RPC', async () => {
   const vt = new VirtualTerminal(80, 24)

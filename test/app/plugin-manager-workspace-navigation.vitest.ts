@@ -297,6 +297,8 @@ test('an external page disposal notifies exactly once', async () => {
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readInventory: async () => ({ bundles: [], plugins: [] }),
+    readPluginRows: async () => [],
     inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'x' }),
     setBundleEnabled: async () => ({ changed: false, application: 'applied', stage: 'enable', target: '' }),
     setPluginEnabled: async () => ({ changed: false, application: 'applied', stage: 'enable', target: '' }),

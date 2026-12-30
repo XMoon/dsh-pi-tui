@@ -131,13 +131,19 @@ test('the real Host catalog paints the 12 verified B02–B14 boundaries through 
     listVersions(name: string, signal?: AbortSignal): Promise<unknown>
     updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<unknown>
   }
+  const portSnapshot = async () => detachPluginManagerSnapshot({
+    bundles: await service.listBundles() as BundleInfo[],
+    plugins: await service.listPlugins() as never,
+    registries: await service.registries() as never,
+    exemptions: await service.listVersionExemptions() as never,
+  })
   const port: PluginManagerPort = {
-    snapshot: async () => detachPluginManagerSnapshot({
-      bundles: await service.listBundles() as BundleInfo[],
-      plugins: await service.listPlugins() as never,
-      registries: await service.registries() as never,
-      exemptions: await service.listVersionExemptions() as never,
-    }),
+    snapshot: portSnapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await portSnapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await portSnapshot()).plugins,
     inspect: async (spec, registry, signal) => await service.inspect(spec, registry, signal) as never,
     setBundleEnabled: async (name, enabled) => await service.setBundleEnabled(name, enabled) as never,
     setPluginEnabled: async (id, enabled) => await service.setPluginEnabled(id, enabled) as never,
@@ -370,13 +376,19 @@ test('the release Experimental members paint their real TUI surface and platform
     listVersions(name: string, signal?: AbortSignal): Promise<unknown>
     updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<unknown>
   }
+  const portSnapshot = async () => detachPluginManagerSnapshot({
+    bundles: await service.listBundles() as BundleInfo[],
+    plugins: await service.listPlugins() as never,
+    registries: await service.registries() as never,
+    exemptions: await service.listVersionExemptions() as never,
+  })
   const port: PluginManagerPort = {
-    snapshot: async () => detachPluginManagerSnapshot({
-      bundles: await service.listBundles() as BundleInfo[],
-      plugins: await service.listPlugins() as never,
-      registries: await service.registries() as never,
-      exemptions: await service.listVersionExemptions() as never,
-    }),
+    snapshot: portSnapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await portSnapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await portSnapshot()).plugins,
     inspect: async (spec, registry, signal) => await service.inspect(spec, registry, signal) as never,
     setBundleEnabled: async (name, enabled) => await service.setBundleEnabled(name, enabled) as never,
     setPluginEnabled: async (id, enabled) => await service.setPluginEnabled(id, enabled) as never,

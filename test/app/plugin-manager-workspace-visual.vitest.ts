@@ -324,6 +324,11 @@ test('a model refresh whose repaint has NOT run refuses a click on the old Enabl
   const change = (): PluginChangeFact => ({ changed: true, application: 'applied', stage: 'enable', target: '@vendor/foo' })
   const port: PluginManagerPort = {
     snapshot: async () => snapshotOf(),
+    readInventory: async () => {
+      const { bundles, plugins } = snapshotOf()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => snapshotOf().plugins,
     inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'not used' }),
     setBundleEnabled: async (name, next) => { setBundle.push({ name, enabled: next }); enabled = next; return change() },
     setPluginEnabled: async () => change(),

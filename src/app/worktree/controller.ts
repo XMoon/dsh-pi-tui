@@ -881,8 +881,8 @@ export class WorktreeController {
     this.deps.runOwned('worktree capability probe', async () => {
       let next = false
       try {
-        const snapshot = await this.deps.pluginManager.snapshot()
-        next = snapshot.plugins.some(row =>
+        const plugins = await this.deps.pluginManager.readPluginRows()
+        next = plugins.some(row =>
           row.moduleName === WORKTREE_UI_MODULE && row.enabled === true && row.fiberPhase === 'active')
       } catch {
         next = false

@@ -803,3 +803,156 @@ test('a Remote snapshot carried by a superseded Connection generation is never a
   const current = await portOf(remoteFixture()).snapshot()
   assert.equal(current.bundles.length, 1)
 })
+
+// ── D7-B: narrow read scopes ────────────────────────────────────────────────
+
+test('readInventory reads only listBundles({}) and listPlugins and maps frozen inventory facts', async () => {
+  const remote = remoteFixture()
+  const port = portOf(remote)
+  const originalListBundles = remote.pluginManager.listBundles
+  const bundleOptions: unknown[] = []
+  remote.pluginManager.listBundles = async (options) => {
+    bundleOptions.push(options)
+    return originalListBundles(options)
+  }
+  const inventory = await port.readInventory()
+  assert.deepEqual(remote.calls, ['listBundles', 'listPlugins'])
+  assert.deepEqual(bundleOptions, [{}], 'the inventory reads all bundle names without a guessed subset')
+  assert.equal('registries' in inventory, false)
+  assert.equal('exemptions' in inventory, false)
+  assert.equal(Object.isFrozen(inventory), true)
+  assert.equal(Object.isFrozen(inventory.bundles), true)
+  assert.equal(Object.isFrozen(inventory.bundles[0]), true)
+  assert.equal(Object.isFrozen(inventory.plugins), true)
+  assert.equal(Object.isFrozen(inventory.plugins[0]), true)
+  const full = await portOf(remoteFixture()).snapshot()
+  assert.deepEqual(inventory.bundles, full.bundles, 'inventory bundles reuse the exact snapshot mapping')
+  assert.deepEqual(inventory.plugins, full.plugins, 'inventory plugin rows reuse the exact snapshot mapping')
+})
+
+test('readPluginRows reads only listPlugins and returns frozen detached rows', async () => {
+  const remote = remoteFixture()
+  const rows = await portOf(remote).readPluginRows()
+  assert.deepEqual(remote.calls, ['listPlugins'])
+  assert.equal(rows.length, 1)
+  assert.equal(Object.isFrozen(rows), true)
+  assert.equal(Object.isFrozen(rows[0]), true)
+  const full = await portOf(remoteFixture()).snapshot()
+  assert.deepEqual(rows, full.plugins, 'plugin rows reuse the exact snapshot mapping')
+})
+
+test('narrow reads succeed when registries or version exemptions would refuse or reject', async () => {
+  const inventoryRemote = remoteFixture()
+  inventoryRemote.refuse('registries', 'registries offline')
+  inventoryRemote.pluginManager.listVersionExemptions = async () => {
+    throw new Error('exemptions transport lost')
+  }
+  const inventory = await portOf(inventoryRemote).readInventory()
+  assert.equal(inventory.bundles.length, 1)
+  assert.equal(inventory.plugins.length, 1)
+  assert.deepEqual(inventoryRemote.calls, ['listBundles', 'listPlugins'])
+
+  const rowsRemote = remoteFixture()
+  rowsRemote.pluginManager.listBundles = async () => {
+    throw new Error('bundles transport lost')
+  }
+  rowsRemote.refuse('registries', 'registries offline')
+  rowsRemote.refuse('listVersionExemptions', 'exemptions offline')
+  const rows = await portOf(rowsRemote).readPluginRows()
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rowsRemote.calls, ['listPlugins'])
+})
+
+test('same-generation refusal and transport rejection keep their original error for both narrow reads', async () => {
+  const refusedInventory = remoteFixture()
+  refusedInventory.refuse('listBundles', 'inventory denied')
+  await assert.rejects(
+    portOf(refusedInventory).readInventory(),
+    error => error instanceof Error
+      && !(error instanceof PluginManagerStaleResultError)
+      && /pluginManager\.listBundles failed: inventory denied/.test(error.message),
+  )
+
+  const rejectedInventory = remoteFixture()
+  rejectedInventory.pluginManager.listPlugins = async () => { throw new Error('plugins transport lost') }
+  await assert.rejects(portOf(rejectedInventory).readInventory(), /plugins transport lost/)
+
+  const refusedRows = remoteFixture()
+  refusedRows.refuse('listPlugins', 'rows denied')
+  await assert.rejects(
+    portOf(refusedRows).readPluginRows(),
+    error => error instanceof Error
+      && !(error instanceof PluginManagerStaleResultError)
+      && /pluginManager\.readPluginRows failed: rows denied/.test(error.message),
+  )
+
+  const rejectedRows = remoteFixture()
+  rejectedRows.pluginManager.listPlugins = async () => { throw new Error('rows transport lost') }
+  await assert.rejects(portOf(rejectedRows).readPluginRows(), /rows transport lost/)
+})
+
+test('a narrow read carried across a superseded generation is stale for resolve, refusal and transport rejection', async (t) => {
+  type NarrowOperation = 'readInventory' | 'readPluginRows'
+  type NarrowRpc = 'listBundles' | 'listPlugins'
+  type Settlement = 'resolve' | 'refuse' | 'reject'
+
+  const holdRead = (remote: RemotePluginManagerFixture, operation: NarrowRpc, settlement: Settlement): {
+    readonly started: Promise<void>
+    readonly release: () => void
+  } => {
+    const started = Promise.withResolvers<void>()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    if (settlement === 'refuse') remote.refuse(operation, 'held refusal')
+    const original = operation === 'listBundles'
+      ? remote.pluginManager.listBundles
+      : remote.pluginManager.listPlugins
+    const replacement = async (...args: unknown[]) => {
+      started.resolve()
+      await gate
+      if (settlement === 'reject') throw new Error('held transport loss')
+      return (original as (...values: unknown[]) => Promise<unknown>)(...args)
+    }
+    if (operation === 'listBundles') {
+      remote.pluginManager.listBundles = replacement as typeof remote.pluginManager.listBundles
+    } else {
+      remote.pluginManager.listPlugins = replacement as typeof remote.pluginManager.listPlugins
+    }
+    return { started: started.promise, release }
+  }
+
+  for (const operation of ['readInventory', 'readPluginRows'] as const satisfies readonly NarrowOperation[]) {
+    const rpc: NarrowRpc = operation === 'readInventory' ? 'listBundles' : 'listPlugins'
+    for (const settlement of ['resolve', 'refuse', 'reject'] as const satisfies readonly Settlement[]) {
+      const remote = remoteFixture()
+      const hold = holdRead(remote, rpc, settlement)
+      t.onTestFinished(() => { hold.release() })
+      const generation = generationFixture(1)
+      const port = portOf(remote, generation)
+      const pending = operation === 'readInventory' ? port.readInventory() : port.readPluginRows()
+      try {
+        await hold.started
+        generation.set(2)
+      } finally {
+        hold.release()
+      }
+      try {
+        await assert.rejects(
+          pending,
+          error => error instanceof PluginManagerStaleResultError
+            && error.message.includes(`pluginManager.${operation} returned after its currentness context was superseded`),
+        )
+      } finally {
+        await pending.catch(() => {})
+      }
+    }
+  }
+})
+
+test('snapshot still reads all four scopes through its single generation fence', async () => {
+  const remote = remoteFixture()
+  const facts = await portOf(remote).snapshot()
+  assert.deepEqual([...remote.calls].sort(), ['listBundles', 'listPlugins', 'listVersionExemptions', 'registries'])
+  assert.deepEqual(facts.exemptionWarnings, ['unreadable entry'])
+  assert.equal(facts.registries.resolved, 'https://r.example')
+})

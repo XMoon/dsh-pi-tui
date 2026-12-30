@@ -32,12 +32,19 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Context, symbols, type Fiber } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import type { BundleInfo, PluginEntryId, PluginInfo } from '@deepseek-ai/dsh-plugin-manager'
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { TUI_STARTUP_SERVICE, type TuiStartupValues } from '../../src/startup.ts'
 import { createRemoteClientUiRuntime } from '../../src/app/remote/client-ui-runtime.ts'
+import { EXTENSION_CONFIG_MODULE, extensionConfigRowId } from '../../src/app/plugin-manager/client-extension-discovery.ts'
+import { RemotePluginManagerPort, type RemotePluginManagerSource } from '../../src/runtime/remote/plugin-manager-remote.ts'
+import type { ConfigPort, ExtensionConfigRead, ExtensionConfigsConfig } from '../../src/runtime/config-port.ts'
+import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { bundleVersion } from '../../src/client/launcher/version.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
 
@@ -293,4 +300,285 @@ test('a REAL cleanup failure rides the cause chain beside the original error (ne
     'the cause is the genuine disposal failure of the extension-host fiber')
   assert.deepEqual(disposeOrder, ['fiber-2', 'fiber-1'],
     'the cleanup ran to completion despite the failing step (both remaining fibers disposed)')
+})
+
+// ── D7-B: inventory-only Client extension activation ────────────────────────
+
+const CLIENT_EXTENSION_FIXTURE = '@d7b-fixture/client-extension'
+
+interface ClientExtensionFixture {
+  readonly name: string
+  readonly dir: string
+  readonly manifest: Record<string, unknown>
+}
+
+function writeClientExtensionFixture(root: string): ClientExtensionFixture {
+  const dir = join(root, 'node_modules', '@d7b-fixture', 'client-extension')
+  mkdirSync(join(dir, 'dist'), { recursive: true })
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
+    name: CLIENT_EXTENSION_FIXTURE,
+    version: '1.0.0',
+    type: 'module',
+    exports: { './tui': './dist/tui.mjs' },
+    dshPiTui: { manifestVersion: 1, entrypoints: { './tui': 'tui-local' } },
+  }, undefined, 2)}\n`)
+  writeFileSync(join(dir, 'dist', 'tui.mjs'), `export const name = 'd7b-client-extension'
+export function apply() {}
+`)
+  return {
+    name: CLIENT_EXTENSION_FIXTURE,
+    dir,
+    manifest: JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>,
+  }
+}
+
+function clientExtensionBundle(name: string): BundleInfo {
+  return {
+    name,
+    version: '1.0.0',
+    official: false,
+    availability: 'profile',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    rows: [],
+    overrides: [],
+  }
+}
+
+function clientExtensionRow(name: string): PluginInfo {
+  return {
+    entryId: 'host-config-row' as PluginEntryId,
+    moduleName: EXTENSION_CONFIG_MODULE,
+    enabled: true,
+    fiberPhase: 'active',
+    patchId: extensionConfigRowId(name),
+  }
+}
+
+function clientExtensionConfig(name: string): ExtensionConfigsConfig {
+  const value = { revision: 1, effective: { label: 'd7b' }, generation: { package: name } }
+  return {
+    read(packageName: string): ExtensionConfigRead {
+      if (packageName !== name) {
+        return { kind: 'unavailable', reason: `the "${extensionConfigRowId(packageName)}" extension Config row is not mounted` }
+      }
+      return {
+        kind: 'ready',
+        packageName,
+        generation: value.generation,
+        revision: value.revision,
+        effective: value.effective,
+        inherited: value.effective,
+        user: value.effective,
+        userDataPresent: false,
+      }
+    },
+    async refresh(): Promise<void> {},
+    async mutate(): Promise<never> {
+      throw new Error('unexpected extension Config mutation in a Client UI runtime test')
+    },
+  }
+}
+
+function clientExtensionRemoteSource(bundles: BundleInfo[], plugins: PluginInfo[]): {
+  readonly source: RemotePluginManagerSource
+  readonly counts: { listBundles: number; listPlugins: number; registries: number; listVersionExemptions: number }
+} {
+  const counts = { listBundles: 0, listPlugins: 0, registries: 0, listVersionExemptions: 0 }
+  const ok = <T>(value: T): { readonly ok: true; readonly value: T } => ({ ok: true, value })
+  const source = {
+    pluginManager: {
+      listBundles: async () => {
+        counts.listBundles += 1
+        return ok(bundles)
+      },
+      listPlugins: async () => {
+        counts.listPlugins += 1
+        return ok(plugins)
+      },
+      registries: async () => {
+        counts.registries += 1
+        return ok({ registry: null, fallbackRegistries: [], resolved: null })
+      },
+      listVersionExemptions: async () => {
+        counts.listVersionExemptions += 1
+        return ok({ exemptions: {}, warnings: [] })
+      },
+    },
+    $on: () => () => {},
+  } as unknown as RemotePluginManagerSource
+  return { source, counts }
+}
+
+function clientExtensionGeneration(): { getSnapshot: () => { id: number }; subscribe: () => () => void } {
+  const generation = { id: 1 }
+  return { getSnapshot: () => generation, subscribe: () => () => {} }
+}
+
+async function mountRuntimeWithRealLoader(life: ReturnType<typeof testLifecycle>, options: {
+  readonly diag?: Diag
+} = {}): Promise<{
+  readonly runtime: Awaited<ReturnType<typeof createRemoteClientUiRuntime>>
+  readonly loader: Loader
+  readonly fixture: ClientExtensionFixture
+  readonly config: ConfigPort
+}> {
+  const root = life.tempDir('remote-client-ui-d7b-')
+  mkdirSync(join(root, 'node_modules'), { recursive: true })
+  writeFileSync(join(root, 'package.json'), '{"name":"d7b-client-ui-root","private":true}\n')
+  const fixture = writeClientExtensionFixture(root)
+  const baseUrl = pathToFileURL(join(root, 'package.json')).href
+  const context = new Context()
+  life.defer(() => context.fiber.dispose())
+  await context.plugin(Loader, { baseUrl })
+  const loader = context.get('loader') as Loader
+  const runtime = await createRemoteClientUiRuntime({
+    context,
+    startup: {},
+    clientExtensions: {
+      loader,
+      pluginPackages: {
+        packageOf: (specifier: string, parentURL: string) => {
+          void parentURL
+          if (specifier !== fixture.name) return undefined
+          return { name: fixture.name, dir: fixture.dir, manifest: fixture.manifest }
+        },
+      },
+      parentURL: baseUrl,
+      ...(options.diag === undefined ? {} : { diag: options.diag }),
+    },
+  })
+  life.defer(() => runtime.dispose())
+  return {
+    runtime,
+    loader,
+    fixture,
+    config: { extensionConfigs: clientExtensionConfig(fixture.name) } as unknown as ConfigPort,
+  }
+}
+
+test('D7-B: activateClientExtensions reads only inventory and mounts the real Client extension', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const warnings: Array<{ message: string; fields?: Record<string, unknown> }> = []
+  const diag = {
+    debug: () => {},
+    info: () => {},
+    warn: (message: string, fields?: Record<string, unknown>) => { warnings.push({ message, ...(fields === undefined ? {} : { fields }) }) },
+    error: () => {},
+    dispose: () => {},
+  } as unknown as Diag
+  const { runtime, fixture, config } = await mountRuntimeWithRealLoader(life, { diag })
+  const { source, counts } = clientExtensionRemoteSource(
+    [clientExtensionBundle(fixture.name)],
+    [clientExtensionRow(fixture.name)],
+  )
+  const port = new RemotePluginManagerPort(source, clientExtensionGeneration())
+  await runtime.activateClientExtensions({ pluginManager: port, config })
+  assert.deepEqual(counts, { listBundles: 1, listPlugins: 1, registries: 0, listVersionExemptions: 0 })
+  const observation = runtime.clientExtensionObservationSource().observation()
+    .find(entry => entry.packageName === fixture.name)
+  assert.equal(observation?.phase, 'active', JSON.stringify({ observation, warnings }))
+  assert.ok(observation?.entryId !== undefined)
+
+  const inventory = await port.readInventory()
+  assert.equal(counts.listBundles, 2)
+  assert.equal(counts.listPlugins, 2)
+  await runtime.reconcileClientExtensions(inventory)
+  const after = runtime.clientExtensionObservationSource().observation()
+    .find(entry => entry.packageName === fixture.name)
+  assert.equal(after?.phase, 'active')
+  assert.equal(after?.entryId, observation?.entryId,
+    'reconcileClientExtensions accepts an inventory-only value and keeps the real Loader entry')
+})
+
+test('D7-B: activateClientExtensions is a no-op without a Client package source', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const context = new Context()
+  life.defer(() => context.fiber.dispose())
+  const runtime = await createRemoteClientUiRuntime({ context, startup: {} })
+  life.defer(() => runtime.dispose())
+  const { source, counts } = clientExtensionRemoteSource([], [])
+  const port = new RemotePluginManagerPort(source, clientExtensionGeneration())
+  await runtime.activateClientExtensions({
+    pluginManager: port,
+    config: { extensionConfigs: clientExtensionConfig(CLIENT_EXTENSION_FIXTURE) } as unknown as ConfigPort,
+  })
+  assert.deepEqual(counts, { listBundles: 0, listPlugins: 0, registries: 0, listVersionExemptions: 0 })
+  assert.deepEqual(runtime.clientExtensionObservationSource().observation(), [])
+})
+
+test('D7-B: a failed required inventory read only warns and publishes no fabricated roster', async (t) => {
+  for (const failure of ['refusal', 'rejection'] as const) {
+    const life = testLifecycle({ after: t.onTestFinished })
+    const warnings: Array<{ message: string; fields?: Record<string, unknown> }> = []
+    const diag = {
+      debug: () => {},
+      info: () => {},
+      warn: (message: string, fields?: Record<string, unknown>) => { warnings.push({ message, ...(fields === undefined ? {} : { fields }) }) },
+      error: () => {},
+      dispose: () => {},
+    } as unknown as Diag
+    const { runtime, fixture, config } = await mountRuntimeWithRealLoader(life, { diag })
+    const { source } = clientExtensionRemoteSource(
+      [clientExtensionBundle(fixture.name)],
+      [clientExtensionRow(fixture.name)],
+    )
+    if (failure === 'refusal') {
+      source.pluginManager.listPlugins = async () => ({
+        ok: false as const,
+        error: { code: 'gateway/internal', message: 'inventory refused' },
+      })
+    } else {
+      source.pluginManager.listBundles = async () => { throw new Error('inventory transport lost') }
+    }
+    const port = new RemotePluginManagerPort(source, clientExtensionGeneration())
+    await runtime.activateClientExtensions({ pluginManager: port, config })
+    assert.equal(warnings.length, 1, `${failure} warns once and does not reject activation`)
+    assert.match(warnings[0]!.message, /client extension inventory read failed/u)
+    assert.deepEqual(runtime.clientExtensionObservationSource().observation(), [],
+      `${failure} publishes no fabricated empty roster`)
+  }
+})
+
+test('D7-B: dispose during a held inventory read returns before owner reconcile', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const warnings: Array<{ message: string; fields?: Record<string, unknown> }> = []
+  const diag = {
+    debug: () => {},
+    info: () => {},
+    warn: (message: string, fields?: Record<string, unknown>) => { warnings.push({ message, ...(fields === undefined ? {} : { fields }) }) },
+    error: () => {},
+    dispose: () => {},
+  } as unknown as Diag
+  const { runtime, loader, fixture, config } = await mountRuntimeWithRealLoader(life, { diag })
+  const { source } = clientExtensionRemoteSource(
+    [clientExtensionBundle(fixture.name)],
+    [clientExtensionRow(fixture.name)],
+  )
+  const originalListPlugins = source.pluginManager.listPlugins
+  const started = Promise.withResolvers<void>()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  t.onTestFinished(() => { release() })
+  source.pluginManager.listPlugins = async () => {
+    started.resolve()
+    await gate
+    return originalListPlugins()
+  }
+  const port = new RemotePluginManagerPort(source, clientExtensionGeneration())
+  const activation = runtime.activateClientExtensions({ pluginManager: port, config })
+  try {
+    await started.promise
+    const disposing = runtime.dispose()
+    release()
+    await Promise.all([activation, disposing])
+  } finally {
+    release()
+    await activation.catch(() => {})
+  }
+  assert.deepEqual(warnings, [], 'the disposed runtime never attempts owner.reconcile')
+  assert.deepEqual(Object.keys(loader.store).filter(id => id.startsWith('pi-tui-client-')), [],
+    'no Client extension entry was created after disposal')
 })

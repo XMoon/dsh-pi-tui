@@ -18,14 +18,21 @@ import { PluginManagerWorkspacePanel } from '../../src/tui/plugin-manager/worksp
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
 import { createDiag } from '../../src/runtime/process/diagnostics.ts'
 
+const snapshot = async () => ({
+  bundles: [{ name: 'ordinary', official: false, availability: 'profile' as const, enabled: true, installed: true, optional: false, removable: true, update: undefined, rows: [], overrides: [] }],
+  plugins: [],
+  registries: { registry: null, fallbackRegistries: [], resolved: null },
+  exemptions: [],
+  exemptionWarnings: [],
+})
+
 const PORT: PluginManagerPort = {
-  snapshot: async () => ({
-    bundles: [{ name: 'ordinary', official: false, availability: 'profile', enabled: true, installed: true, optional: false, removable: true, update: undefined, rows: [], overrides: [] }],
-    plugins: [],
-    registries: { registry: null, fallbackRegistries: [], resolved: null },
-    exemptions: [],
-    exemptionWarnings: [],
-  }),
+  snapshot,
+  readInventory: async () => {
+    const { bundles, plugins } = await snapshot()
+    return { bundles, plugins }
+  },
+  readPluginRows: async () => (await snapshot()).plugins,
   inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'x' }),
   setBundleEnabled: async () => ({ changed: true, application: 'applied', stage: 'enable', target: '' }),
   setPluginEnabled: async () => ({ changed: true, application: 'applied', stage: 'enable', target: '' }),

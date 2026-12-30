@@ -1046,17 +1046,19 @@ test('the controller preset predicate reaches the REAL mirror queue head with an
     revoke: async () => {},
     retryApproval: async () => {},
   }
+  const pluginRows = [
+    { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+    { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
+  ]
   const pluginManager = {
     snapshot: async () => ({
       bundles: [],
-      plugins: [
-        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
-        { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
-      ],
+      plugins: pluginRows,
       registries: {},
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => pluginRows,
   } as unknown as PluginManagerPort
   const controller = new CuaAccessSettingsController({
     cuaAccess,

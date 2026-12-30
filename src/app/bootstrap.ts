@@ -2933,7 +2933,7 @@ export function applyRunnerWithRuntime(
               const reconcile = override.reconcilePluginInventory
               if (reconcile === undefined) return
               runDetached('client extension config re-read', async () => {
-                await reconcile(await backend.pluginManager.snapshot())
+                await reconcile(await backend.pluginManager.readInventory())
               }, { diag })
             },
           }

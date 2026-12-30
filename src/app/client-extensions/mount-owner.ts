@@ -36,7 +36,7 @@ import { readFileSync } from 'node:fs'
 import { symbols, type Fiber } from '@deepseek-ai/cordis'
 import type { Loader } from '@deepseek-ai/cordis-plugin-loader'
 import type { ExtensionConfigsConfig } from '../../runtime/config-port.ts'
-import type { PluginManagerSnapshot } from '../../runtime/plugin-manager-port.ts'
+import type { PluginManagerInventory } from '../../runtime/plugin-manager-port.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { clientExtensionEntryId } from '../../domain/extension-config/client-entry.ts'
 import { markOwnedClientExtensionEntry, unmarkOwnedClientExtensionEntry } from '../../runtime/plugin-manager-ownership.ts'
@@ -116,7 +116,7 @@ export interface ClientExtensionMountOwnerOptions {
 /** The narrow lifecycle surface every Direct/Split caller uses. */
 export interface ClientExtensionMountOwner extends ClientExtensionObservationSource {
   /** Reconcile the CURRENT Client's entries against ONE committed Host snapshot. */
-  reconcile(snapshot: PluginManagerSnapshot): Promise<void>
+  reconcile(snapshot: PluginManagerInventory): Promise<void>
   /** Unload every owned entry (reverse order, each awaited), idempotent. */
   dispose(): Promise<void>
 }
@@ -398,7 +398,7 @@ export function createClientExtensionMountOwner(
     return fiber
   }
 
-  const reconcileNow = async (snapshot: PluginManagerSnapshot): Promise<void> => {
+  const reconcileNow = async (snapshot: PluginManagerInventory): Promise<void> => {
     const epoch = ++reconciliation
     const outcomes = discoverCurrentClientExtensions(snapshot, pluginPackages, parentURL)
     const candidates = new Map<string, Extract<CurrentClientExtension, { kind: 'candidate' }>>()
@@ -671,7 +671,7 @@ export function createClientExtensionMountOwner(
   }
 
   return {
-    reconcile(snapshot: PluginManagerSnapshot): Promise<void> {
+    reconcile(snapshot: PluginManagerInventory): Promise<void> {
       if (disposed) return Promise.reject(new Error('client extension mount owner is disposed'))
       const run = reconcileTail.then(() => reconcileNow(snapshot))
       reconcileTail = run.then(() => undefined, () => undefined)

@@ -141,10 +141,14 @@ export interface PluginExemptionFact {
   readonly runtimeVersions: readonly string[]
 }
 
-/** Everything the read-only management surface renders, read together. */
-export interface PluginManagerSnapshot {
+/** The Host bundle and Loader plugin rows, read together. */
+export interface PluginManagerInventory {
   readonly bundles: readonly PluginBundleFact[]
   readonly plugins: readonly PluginRowFact[]
+}
+
+/** Everything the read-only management surface renders, read together. */
+export interface PluginManagerSnapshot extends PluginManagerInventory {
   readonly registries: PluginRegistriesFact
   readonly exemptions: readonly PluginExemptionFact[]
   /** Problems the exemption reader rejected (reported, never fatal). */
@@ -331,6 +335,10 @@ export interface PluginInstallCancellationFact {
 export interface PluginManagerPort {
   /** Read bundles, plugins, offered registries and version exemptions together. */
   snapshot(): Promise<PluginManagerSnapshot>
+  /** Read bundles and plugins together without registries or version exemptions. */
+  readInventory(): Promise<PluginManagerInventory>
+  /** Read only the Host Loader plugin rows. */
+  readPluginRows(): Promise<readonly PluginRowFact[]>
   /** Read what a spec names before installing it. */
   inspect(spec: string, registry?: string | null, signal?: AbortSignal): Promise<PluginSpecInspectionFact>
   /** Select or remove a bundle layer, retaining installed dependencies. */
@@ -375,12 +383,12 @@ export interface PluginManagerPort {
   subscribeUpdate(listener: (progress: PluginUpdateProgressFact) => void): () => void
   /**
    * Subscribe to one transport-neutral invalidation hint: the question it
-   * answers is "has something happened that makes the cached snapshot
-   * potentially stale, and therefore worthy of an authoritative
-   * {@link PluginManagerPort.snapshot} reread?".
+   * answers is "has something happened that makes the previously read
+   * inventory stale, and therefore worthy of an authoritative reread?".
    *
    * The listener carries NO new business truth and is NOT authority: only
-   * `snapshot()` answers with inventory. It never implies polling, and a
+   * `snapshot()`, `readInventory()` and `readPluginRows()` answer with
+   * inventory in their respective scopes. It never implies polling, and a
    * consumer that is not showing the inventory must not turn it into a
    * background read. The returned disposer releases exactly this subscription.
    */

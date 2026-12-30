@@ -124,28 +124,34 @@ function memoryPort(options: {
   readonly snapshotFailure?: string
   readonly installFailure?: string
 } = {}): PluginManagerPort {
+  const snapshot = async () => {
+    if (options.snapshotFailure !== undefined) throw new Error(options.snapshotFailure)
+    return {
+      bundles: options.installFailure === undefined
+        ? []
+        : [bundle({
+            name: '@deepseek-ai/dsh-subagent-claude-code',
+            official: true,
+            availability: 'missing',
+            installed: false,
+            optional: true,
+            removable: false,
+            source: undefined,
+            installTarget: { spec: '@deepseek-ai/dsh-subagent-claude-code@0.0.0', version: '0.0.0' },
+          })],
+      plugins: [],
+      registries: { registry: null, fallbackRegistries: [], resolved: null },
+      exemptions: [],
+      exemptionWarnings: [],
+    }
+  }
   return {
-    snapshot: async () => {
-      if (options.snapshotFailure !== undefined) throw new Error(options.snapshotFailure)
-      return {
-        bundles: options.installFailure === undefined
-          ? []
-          : [bundle({
-              name: '@deepseek-ai/dsh-subagent-claude-code',
-              official: true,
-              availability: 'missing',
-              installed: false,
-              optional: true,
-              removable: false,
-              source: undefined,
-              installTarget: { spec: '@deepseek-ai/dsh-subagent-claude-code@0.0.0', version: '0.0.0' },
-            })],
-        plugins: [],
-        registries: { registry: null, fallbackRegistries: [], resolved: null },
-        exemptions: [],
-        exemptionWarnings: [],
-      }
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
     },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async (spec: string) => ({
       status: 'accepted',
       kind: 'registry',

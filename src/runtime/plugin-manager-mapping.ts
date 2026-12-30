@@ -40,6 +40,7 @@ import type {
   PluginIncompatibleFact,
   PluginInstallLogFact,
   PluginInstallPhaseFact,
+  PluginManagerInventory,
   PluginManagerSnapshot,
   PluginPackageResultFact,
   PluginRegistriesFact,
@@ -164,28 +165,51 @@ function detachExemptions(value: PluginExemptionsValue): readonly PluginExemptio
     })))
 }
 
-/** Everything the read-only management surface renders, read together. */
-export interface PluginManagerSnapshotInput {
+/** Host bundle and plugin rows mapped together onto detached inventory facts. */
+export interface PluginManagerInventoryInput {
   readonly bundles: readonly BundleInfo[]
   readonly plugins: readonly PluginInfo[]
   /** Exact Loader entry ids the CURRENT Client mount owner created. */
   readonly ownedClientEntryIds?: ReadonlySet<string>
-  readonly registries: PluginRegistries
-  readonly exemptions: PluginExemptionsValue
 }
 
-/** Map one complete snapshot read onto the detached surface facts. */
-export function detachPluginManagerSnapshot(input: PluginManagerSnapshotInput): PluginManagerSnapshot {
+/** Map Host Loader plugin rows onto detached, frozen row facts. */
+export function detachPluginRows(
+  plugins: readonly PluginInfo[],
+  ownedClientEntryIds?: ReadonlySet<string>,
+): readonly PluginRowFact[] {
+  return Object.freeze(
+    (ownedClientEntryIds === undefined
+      ? plugins
+      : plugins.filter(plugin => !ownedClientEntryIds.has(String(plugin.entryId))))
+      .map(detachPlugin),
+  )
+}
+
+/** Map one inventory read (bundles + plugins) onto detached, frozen facts. */
+export function detachPluginManagerInventory(input: PluginManagerInventoryInput): PluginManagerInventory {
   return Object.freeze({
     bundles: Object.freeze(input.bundles.map(detachBundle)),
     // A Direct process mounts opted-in `./tui` packages as ephemeral
     // Client-local Loader entries. Only entries PROVEN owned by the current
     // Client mount owner are excluded; a legitimate profile/Host row that
     // merely reuses the naming shape stays visible and manageable.
-    plugins: Object.freeze((input.ownedClientEntryIds === undefined
-      ? input.plugins
-      : input.plugins.filter(plugin => !input.ownedClientEntryIds!.has(String(plugin.entryId))))
-      .map(detachPlugin)),
+    plugins: detachPluginRows(input.plugins, input.ownedClientEntryIds),
+  })
+}
+
+/** Everything the read-only management surface renders, read together. */
+export interface PluginManagerSnapshotInput extends PluginManagerInventoryInput {
+  readonly registries: PluginRegistries
+  readonly exemptions: PluginExemptionsValue
+}
+
+/** Map one complete snapshot read onto the detached surface facts. */
+export function detachPluginManagerSnapshot(input: PluginManagerSnapshotInput): PluginManagerSnapshot {
+  const inventory = detachPluginManagerInventory(input)
+  return Object.freeze({
+    bundles: inventory.bundles,
+    plugins: inventory.plugins,
     registries: detachRegistries(input.registries),
     exemptions: detachExemptions(input.exemptions),
     exemptionWarnings: Object.freeze([...input.exemptions.warnings]),

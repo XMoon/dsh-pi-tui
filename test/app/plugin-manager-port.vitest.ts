@@ -226,8 +226,14 @@ function fakePort(state: Partial<FakeState> = {}): {
     }),
     ...state,
   }
+  const readSnapshot = async () => { full.snapshotCalls += 1; return full.snapshotImpl() }
   const port: PluginManagerPort = {
-    snapshot: async () => { full.snapshotCalls += 1; return full.snapshotImpl() },
+    snapshot: readSnapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await readSnapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await readSnapshot()).plugins,
     inspect: async (spec, registry, signal) => {
       full.inspectCalls.push({ spec, registry })
       return full.inspectImpl(spec, registry ?? null, signal)

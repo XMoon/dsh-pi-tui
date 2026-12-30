@@ -29,7 +29,7 @@ import { PI_TUI_EXTENSIONS_SERVICE, type PiTuiExtensionService } from '../../ext
 import { TUI_STARTUP_SERVICE } from '../../startup.ts'
 import type { ClientUiStartupFacts } from '../application-runtime.ts'
 import type { ConfigPort } from '../../runtime/config-port.ts'
-import type { PluginManagerPort, PluginManagerSnapshot } from '../../runtime/plugin-manager-port.ts'
+import type { PluginManagerInventory, PluginManagerPort } from '../../runtime/plugin-manager-port.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { createClientExtensionMountOwner, type ClientExtensionMountOwner, type ClientExtensionObservationSource } from '../client-extensions/mount-owner.ts'
 import type { CurrentClientPackageLookup } from '../client-extensions/discovery.ts'
@@ -42,16 +42,16 @@ export interface RemoteClientUiRuntime {
   readonly extensionService: PiTuiExtensionService
   /**
    * Activate external PiTui `./tui` packages for THIS Client revision: read
-   * ONE current official Host inventory snapshot and reconcile the owner.
+   * ONE current official Host inventory and reconcile the owner.
    * Must run after the application runtime (and its PluginManager/Config
    * ports) exists, and before the surface's first attach.
    */
   activateClientExtensions(deps: RemoteClientExtensionDeps): Promise<void>
   /**
-   * Reconcile against ONE already-committed official Host inventory snapshot
+   * Reconcile against ONE already-committed official Host inventory
    * (the Plugin Manager's explicit refresh / invalidation read commit).
    */
-  reconcileClientExtensions(snapshot: PluginManagerSnapshot): Promise<void>
+  reconcileClientExtensions(snapshot: PluginManagerInventory): Promise<void>
   /**
    * Read/revision/subscribe source for Client-local extension observations,
    * used by the Plugin Manager's `This Client` projection. Process-local only.
@@ -197,9 +197,9 @@ export async function createRemoteClientUiRuntime(
           for (const listener of [...observationListeners]) listener()
         })
         try {
-          const snapshot = await deps.pluginManager.snapshot()
+          const inventory = await deps.pluginManager.readInventory()
           if (disposed) return
-          await owner.reconcile(snapshot)
+          await owner.reconcile(inventory)
         } catch (error) {
           // A failed inventory read only costs external Client extensions; it
           // never fails the already-mounted Client surface or the Host install.
@@ -208,7 +208,7 @@ export async function createRemoteClientUiRuntime(
           })
         }
       },
-      async reconcileClientExtensions(snapshot: PluginManagerSnapshot): Promise<void> {
+      async reconcileClientExtensions(snapshot: PluginManagerInventory): Promise<void> {
         if (disposed) return
         if (extensionMountOwner === undefined) return
         await extensionMountOwner.reconcile(snapshot)

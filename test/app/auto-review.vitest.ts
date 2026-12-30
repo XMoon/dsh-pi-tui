@@ -384,8 +384,14 @@ function pluginManagerPortOf(ctx: { get(name: string): unknown }): PluginManager
     listVersions(name: string, signal?: AbortSignal): Promise<unknown>
     updateBundle(name: string, version: string, registry: string | null, requestId: string): Promise<unknown>
   }
+  const snapshot = async () => detachPluginManagerSnapshot(await service.snapshot() as never)
   return {
-    snapshot: async () => detachPluginManagerSnapshot(await service.snapshot() as never),
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async (spec, registry, signal) => await service.inspect(spec, registry, signal) as never,
     setBundleEnabled: async (name, enabled) => await service.setBundleEnabled(name, enabled) as never,
     setPluginEnabled: async (id, enabled) => await service.setPluginEnabled(id, enabled) as never,
