@@ -138,17 +138,37 @@ export class WelcomeCard implements Component {
   private buildRows(layoutWidth: number, width: number): string[] {
     if (this.idle) {
       const workspace = this.workspace
-      const directory = workspace === undefined
-        ? 'Working directory unavailable'
-        : workspace.status === 'unselected'
-          ? 'No Host workspace selected — choose one below'
-          : `${workspace.status === 'confirmed' ? 'Host directory' : workspace.status === 'rejected' ? 'Host directory unavailable' : workspace.status === 'verifying' ? 'Checking Host directory' : 'Proposed directory'}: ${sanitizedPhysicalLine(workspace.path)}`
+      const status = workspace?.status
+      let directory: string
+      if (workspace === undefined) {
+        directory = 'Working directory unavailable'
+      } else if (status === 'unselected') {
+        directory = 'No Host workspace selected'
+      } else {
+        const label = status === 'confirmed'
+          ? 'Host directory'
+          : status === 'rejected'
+            ? 'Host directory unavailable'
+            : status === 'verifying'
+              ? 'Checking Host directory'
+              : 'Proposed directory'
+        const path = sanitizedPhysicalLine(workspace.path)
+        directory = path === '' ? label : `${label}: ${path}`
+      }
+      const directsToSessions = workspace === undefined || status === 'unselected' || status === 'rejected'
+      const guidance = directsToSessions
+        ? 'Use /sessions to choose a directory or resume'
+        : status === 'proposed'
+          ? 'Type a message to verify and start a session'
+          : status === 'verifying'
+            ? 'Verifying workspace before starting a session'
+            : 'type a message to start a session'
       const lines = [
         width < WELCOME_STACKED_MIN_WIDTH ? color.textStrong('🐋 dsh-pi-tui') : color.textStrong('dsh-pi-tui'),
-        color.textDim('type a message to start a session'),
         color.text(directory),
+        color.textDim(guidance),
         ...(workspace?.error === undefined ? [] : [color.error(sanitizedPhysicalLine(workspace.error))]),
-        color.textMuted('Choose directory · /sessions'),
+        ...(directsToSessions ? [] : [color.textMuted('/sessions to choose a directory or resume')]),
       ]
       return this.layout(layoutWidth, width, lines)
     }

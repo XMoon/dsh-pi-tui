@@ -10,7 +10,9 @@ import { darkColors } from '../../src/domain/display/theme.ts'
 import { setTheme } from '../../src/tui/theme/runtime.ts'
 import { WorkingIndicator } from '../../src/tui/components/working-indicator.ts'
 import { createRenderingHarness } from '../support/rendering-harness.ts'
+import { enterChildDisplaySubject, exitChildDisplaySubject } from '../support/display-subject.ts'
 import type { TranscriptViewportAnchor } from '../../src/tui-app.ts'
+import type { DisplayWelcomeWorkspace } from '../../src/app/surface/display-seam.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
 
@@ -168,8 +170,25 @@ test('Welcome invites the first message until actual facts arrive, and reflows a
     vt.resize(width, 24)
     const view = await viewport(vt)
     const joined = view.replace(/[│╭╮╰╯]/g, '').replace(/\s+/g, ' ')
-    assert.ok(joined.includes('type a message to start a session'))
+    assert.ok(joined.includes('Working directory unavailable'))
+    assert.ok(joined.includes('/sessions to choose a directory or resume'))
+    assert.ok(!joined.includes('type a message to start a session'))
+    assert.ok(!joined.includes('Choose directory'))
+    assert.ok(!joined.includes('choose one below'))
     assert.equal(hasWhale(view), width >= 24)
+  }
+  app.setWelcomeWorkspace({ path: '/ws', status: 'confirmed' })
+  for (const width of [100, 60, 23]) {
+    vt.resize(width, 24)
+    const view = await viewport(vt)
+    const joined = view.replace(/[│╭╮╰╯]/g, '').replace(/\s+/g, ' ')
+    assert.ok(joined.includes('Host directory: /ws'))
+    assert.ok(joined.includes('/sessions to choose a directory or resume'))
+    assert.ok(joined.includes('type a message to start a session'))
+    assert.ok(!joined.includes('Choose directory'))
+    assert.ok(!joined.includes('choose one below'))
+    assert.equal(hasWhale(view), width >= 24)
+    assert.ok(view.split('\n').every(row => visibleWidth(row) <= width))
   }
   app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-1', model: 'p/m', version: '0.1.0', preset: 'code' })
   for (const width of [23, 60, 100]) {
@@ -193,6 +212,138 @@ test('Welcome invites the first message until actual facts arrive, and reflows a
     assert.ok(view.includes('sess1'))
     assert.ok(!/unconfigured|no model|model[ \t]*\S|preset[ \t]*\S/.test(view))
   }
+})
+
+test('sessionless Welcome guidance follows every Host workspace state across widths and fullscreen', async () => {
+  type WorkspaceState = {
+    readonly workspace: DisplayWelcomeWorkspace | undefined
+    readonly directory: string
+    readonly guidance: string
+    readonly error?: string
+  }
+  const hostilePath = '/host/\u001b[31mred\u001b[0m\u001b[12;34r\u009b31m\u001b]52;c;YXR0YWNr\u0007bad'
+  const hostileError = 'Host path refused: \u001b[77;88H\u001b]2;ZXZpbA\u0007reason'
+  const states: readonly WorkspaceState[] = [
+    {
+      workspace: undefined,
+      directory: 'Working directory unavailable',
+      guidance: 'Use /sessions to choose a directory or resume',
+    },
+    {
+      workspace: { path: '', status: 'unselected' },
+      directory: 'No Host workspace selected',
+      guidance: 'Use /sessions to choose a directory or resume',
+    },
+    {
+      workspace: { path: '/host/proposed', status: 'proposed' },
+      directory: 'Proposed directory: /host/proposed',
+      guidance: 'Type a message to verify and start a session',
+    },
+    {
+      workspace: { path: '/host/verifying', status: 'verifying' },
+      directory: 'Checking Host directory: /host/verifying',
+      guidance: 'Verifying workspace before starting a session',
+    },
+    {
+      workspace: { path: hostilePath, status: 'rejected', error: hostileError },
+      directory: 'Host directory unavailable: /host/redbad',
+      guidance: 'Use /sessions to choose a directory or resume',
+      error: 'Host path refused: reason',
+    },
+    {
+      workspace: { path: '/host/refused', status: 'rejected' },
+      directory: 'Host directory unavailable: /host/refused',
+      guidance: 'Use /sessions to choose a directory or resume',
+    },
+    {
+      workspace: { path: '/host/confirmed', status: 'confirmed' },
+      directory: 'Host directory: /host/confirmed',
+      guidance: 'type a message to start a session',
+    },
+  ]
+  const { vt, app, writes } = startAppWithWrites(100, 30)
+  app.setWelcomeIdle(true)
+  for (const state of states) {
+    const stateName = state.workspace?.status ?? 'undefined'
+    app.setWelcomeWorkspace(state.workspace)
+    for (const fullscreen of [false, true]) {
+      app.setFullscreen(fullscreen)
+      for (const width of [100, 60, 44, 23]) {
+        vt.resize(width, 30)
+        const view = await viewport(vt)
+        const joined = view.replace(/[│╭╮╰╯]/g, '').replace(/\s+/g, ' ')
+        assert.ok(joined.includes(state.directory),
+          `${stateName} ${width} ${String(fullscreen)}: directory row missing:\n${view}`)
+        assert.ok(joined.includes(state.guidance),
+          `${stateName} ${width} ${String(fullscreen)}: guidance row missing:\n${view}`)
+        if (state.error !== undefined) {
+          assert.ok(joined.includes(state.error),
+            `${stateName} ${width} ${String(fullscreen)}: sanitized error row missing:\n${view}`)
+        }
+        assert.equal(joined.split('/sessions to choose a directory or resume').length - 1, 1,
+          `${stateName} ${width} ${String(fullscreen)}: /sessions guidance must appear once:\n${view}`)
+        assert.equal(joined.includes('type a message to start a session'), state.workspace?.status === 'confirmed',
+          `${stateName} ${width} ${String(fullscreen)}: only confirmed invites the first message:\n${view}`)
+        assert.ok(!joined.includes('Choose directory'),
+          `${stateName} ${width} ${String(fullscreen)}: fake button copy:\n${view}`)
+        assert.ok(!joined.includes('choose one below'),
+          `${stateName} ${width} ${String(fullscreen)}: fake button copy:\n${view}`)
+        if (state.workspace?.status === 'rejected' && state.error === undefined) {
+          assert.ok(!joined.includes('Host path refused: reason'),
+            `${stateName} ${width} ${String(fullscreen)}: an errorless rejected state drops the previous error:\n${view}`)
+        }
+        assert.ok(view.split('\n').every(row => visibleWidth(row) <= width),
+          `${stateName} ${width} ${String(fullscreen)}: row overflows terminal width:\n${view}`)
+      }
+    }
+  }
+  const stream = writes.join('')
+  assert.ok(!stream.includes('YXR0YWNr'), 'no path OSC payload reaches the TTY')
+  assert.ok(!stream.includes('ZXZpbA'), 'no error OSC payload reaches the TTY')
+  assert.ok(!stream.includes('\u001b]52'), 'no path OSC introducer reaches the TTY')
+  assert.ok(!stream.includes('\u001b]2;'), 'no error OSC introducer reaches the TTY')
+  assert.ok(!stream.includes('\u009b'), 'no C1 CSI reaches the TTY')
+  assert.ok(!stream.includes('\u001b[12;34r'), 'no path CSI reaches the TTY')
+  assert.ok(!stream.includes('\u001b[77;88H'), 'no error CSI reaches the TTY')
+})
+
+test('active session facts replace idle guidance and the welcome card hides and restores around a child viewer', async () => {
+  const { vt, app } = startApp()
+  app.setWelcomeIdle(true)
+  app.setWelcomeWorkspace({ path: '/ws', status: 'confirmed' })
+  let view = await viewport(vt)
+  assert.ok(view.includes('Host directory: /ws'))
+  assert.ok(view.includes('type a message to start a session'))
+  enterChildDisplaySubject(app, {
+    id: 'child-1', label: 'child', mode: 'continuable', activity: 'running',
+    cwd: '/child-ws', turns: 1, steps: 1, model: { provider: 'deepseek', model: 'child-model' },
+  })
+  view = await viewport(vt)
+  assert.ok(!view.includes('Host directory: /ws'), 'idle workspace row leaves the child viewer')
+  assert.ok(!view.includes('type a message to start a session'), 'idle guidance leaves the child viewer')
+  exitChildDisplaySubject(app, { model: 'p/m', cwd: '/ws', turns: 1, steps: 1 })
+  view = await viewport(vt)
+  assert.ok(view.includes('Host directory: /ws'), 'idle workspace row returns on main')
+  assert.ok(view.includes('type a message to start a session'), 'idle guidance returns on main')
+
+  app.setWelcomeCard({ cwd: '/ws', sessionId: 'session-1', model: 'p/m', version: '0.1.0' })
+  view = await viewport(vt)
+  assert.ok(view.includes('session-1'))
+  assert.ok(view.includes('p/m'))
+  assert.ok(!view.includes('type a message to start a session'), 'active facts replace idle guidance')
+  assert.ok(!view.includes('Host directory: /ws'), 'active facts replace the idle workspace row')
+  assert.ok(!view.includes('/sessions to choose a directory or resume'), 'active facts drop the idle command hint')
+  enterChildDisplaySubject(app, {
+    id: 'child-2', label: 'child', mode: 'continuable', activity: 'running',
+    cwd: '/child-ws', turns: 1, steps: 1, model: { provider: 'deepseek', model: 'child-model' },
+  })
+  view = await viewport(vt)
+  assert.ok(!view.includes('session-1'), 'active facts leave the child viewer')
+  assert.ok(!view.includes('p/m'), 'active model fact leaves the child viewer')
+  exitChildDisplaySubject(app, { model: 'p/m', cwd: '/ws', turns: 1, steps: 1 })
+  view = await viewport(vt)
+  assert.ok(view.includes('session-1'), 'active facts return on main')
+  assert.ok(view.includes('p/m'), 'active model fact returns on main')
 })
 
 test('Working animates in the active surface, follows icon changes, and removes its row when idle', async () => {

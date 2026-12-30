@@ -2136,6 +2136,7 @@ test('a preselected Remote runner resolves a unique prefix through the official 
   await waitFor('Remote CLI unique-prefix resume', () => fixture.vt.getViewport().join('\n').includes('remote cli resumed answer'), 20_000)
   const frame = fixture.vt.getViewport().join('\n')
   assert.ok(!frame.includes('type a message to start a session'), 'a resumed Session replaces the sessionless Welcome')
+  assert.ok(!frame.includes('No Host workspace selected'), 'a resumed Session replaces the sessionless Welcome')
   assert.ok(!frame.includes('Back [Esc]'), 'a pre-mount resume never opens the Session Browser')
 })
 
@@ -2187,7 +2188,12 @@ test('a Remote generation replacement between the Workspace baseline and the ros
   await waitFor('continue connection-change notice', () => fixture.vt.getViewport().join('\n')
     .includes('the Host connection changed while reading the workspace'), 20_000)
   const frame = fixture.vt.getViewport().join('\n')
-  assert.ok(frame.includes('type a message to start a session'), 'the generation change keeps the sessionless Welcome')
+  assert.ok(
+    frame.includes('Host directory:')
+      && frame.includes('type a message to start a session')
+      && frame.includes('/sessions to choose a directory or resume'),
+    `the generation change keeps the confirmed sessionless Welcome:\n${frame}`,
+  )
   assert.ok(!frame.includes('Back [Esc]'), '-c never opens the Browser on a generation change')
   assert.ok(!frame.includes('remote generation answer'), 'no stale-membership owner was published')
 })
