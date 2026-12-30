@@ -31,7 +31,7 @@
 import { hostConnection } from '../support/host-connection.ts'
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import type { PeerScope } from '@deepseek-ai/dsh-typert-protocol'
 import { createRemoteHostRuntime } from '../support/m3-inprocess/host-runtime.ts'
 import { createRemoteApplicationHostFixture } from '../support/remote-application-fixture.ts'
@@ -230,6 +230,60 @@ test('an untrusted Session id is refused and the Peer record stays empty', { tim
       await wire.invoke('syncView', { viewedSessionId: 'presence-session-ordinary', displayPreset: 'focus', revision: 1 }, peer),
       { kind: 'applied', revision: 1 },
     )
+  } finally {
+    await wire.dispose()
+  }
+})
+
+test('a persisted cold Side Session is refused without activation while an ordinary cold Session resumes', { timeout: 60_000 }, async (t) => {
+  const wire = await wireHost(testLifecycle({ after: t.onTestFinished }), 'presence-cold-origin')
+  try {
+    const sideId = 'presence-cold-side'
+    const ordinaryId = 'presence-cold-ordinary'
+    const persistence = wire.host.ctx.reflect.get('sessionPersistence') as {
+      create(header: ReturnType<typeof buildSessionHeader>, options?: Record<string, never>): Promise<{
+        flush(): Promise<void>
+        close(): Promise<void>
+      }>
+    }
+    for (const [id, origin] of [[sideId, 'side'], [ordinaryId, undefined]] as const) {
+      const header = buildSessionHeader(SessionId(id), {
+        cwd: wire.host.anchorDir,
+        ...(origin === undefined ? {} : { origin }),
+      })
+      const handle = await persistence.create(header, {})
+      try {
+        await handle.flush()
+      } finally {
+        await handle.close()
+      }
+    }
+    const registered = (name: 'sessions' | 'agents', sessionId: string): boolean =>
+      (wire.host.ctx.reflect.get(name) as { get(id: ReturnType<typeof SessionId>): unknown } | undefined)
+        ?.get(SessionId(sessionId)) !== undefined
+    assert.equal(registered('sessions', sideId), false, 'the persisted Side Session starts cold')
+    assert.equal(registered('agents', sideId), false, 'the persisted Side Session has no Agent')
+
+    const peer = ownerPeer(wire)
+    assertRefused(
+      await wire.invoke('syncView', { viewedSessionId: sideId, displayPreset: 'focus', revision: 1 }, peer),
+      'session-not-live',
+    )
+    assert.equal(registered('sessions', sideId), false,
+      'presence refused the Side header before any cold Session activation')
+    assert.equal(registered('agents', sideId), false,
+      'presence refused the Side header before any cold Agent activation')
+    assert.equal(wire.service().recordOf(peer.id), undefined)
+
+    assert.deepEqual(
+      await wire.invoke('syncView', { viewedSessionId: ordinaryId, displayPreset: 'focus', revision: 2 }, peer),
+      { kind: 'applied', revision: 2 },
+    )
+    const record = wire.service().recordOf(peer.id)
+    assert.equal(record?.session, liveSession(wire, ordinaryId),
+      'the ordinary cold Session commits its exact live Session object')
+    assert.equal(record?.agent, wire.host.ctx.reflect.get('agents')?.get(SessionId(ordinaryId)),
+      'the ordinary cold Session commits its exact resumed Agent object')
   } finally {
     await wire.dispose()
   }

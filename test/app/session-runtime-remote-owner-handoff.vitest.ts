@@ -512,9 +512,11 @@ test('an actual-id first owner uses first-publication ordering without target id
   assert.equal(h.countRefs('session-first'), 1)
   assert.equal(idleCalls, 0, 'explicit Remote first-owner New never waits for target idle')
   assert.equal(h.events.includes('dropDraft'), false)
-  assert.equal(h.events.includes('switch:undefined->session-first'), false)
   assert.ok(h.events.includes('init:session-first'))
   assert.ok(h.events.includes('catalog:session-first'))
+  const reportIndex = h.events.indexOf('switch:(none)->session-first')
+  assert.ok(reportIndex > h.events.indexOf('catalog:session-first'),
+    'the first-owner completion report follows surface hydration and catalog refresh')
 })
 
 test('an actual-id first owner with a normal-return uncommitted hydrate reports degraded, not ready', async () => {

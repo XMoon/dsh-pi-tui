@@ -71,6 +71,8 @@ import { PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE } from '../../runtime/remote/pi-t
 import {
   PiTuiPromptPresenceHostService,
   type PromptPresenceAgentLike,
+  type PromptPresenceAgentResolutionLike,
+  type PromptPresenceSessionHeaderLike,
   type PromptPresenceSessionLike,
   type WatcherTargetKey,
 } from './features/prompt-presence.ts'
@@ -351,6 +353,40 @@ export async function apply(ctx: Context): Promise<void> {
         agents: () => ctx.reflect.get('agents') as
           | { get(sessionId: string): PromptPresenceAgentLike | undefined }
           | undefined,
+        observeSessionHeader: async (sessionId, signal) => {
+          const query = ctx.reflect.get('sessionQuery') as
+            | {
+                observeSession(
+                  sessionId: never,
+                  options?: { readonly signal?: AbortSignal; readonly projectionMode?: 'all' | 'none' },
+                ): Promise<{
+                  readonly header: PromptPresenceSessionHeaderLike
+                  [Symbol.dispose](): void
+                }>
+              }
+            | undefined
+          if (query === undefined) {
+            throw new Error('pi-tui-prompt-presence: the official Host Session query is not available')
+          }
+          const observation = await query.observeSession(sessionId as never, {
+            projectionMode: 'none',
+            signal,
+          })
+          try {
+            return observation.header
+          } finally {
+            observation[Symbol.dispose]()
+          }
+        },
+        resolveAgent: async sessionId => {
+          const controller = ctx.reflect.get('sessionController') as
+            | { resolveAgent(sessionId: never): Promise<PromptPresenceAgentResolutionLike> }
+            | undefined
+          if (controller === undefined) {
+            throw new Error('pi-tui-prompt-presence: the official Host Session controller is not available')
+          }
+          return await controller.resolveAgent(sessionId as never)
+        },
         leases: leaseAuthority,
       })
     })

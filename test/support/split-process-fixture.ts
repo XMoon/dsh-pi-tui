@@ -1708,6 +1708,112 @@ export function matchesKnownDraft(observed: string | undefined, expected: string
   return forms.includes(observed)
 }
 
+/** The private runtime log of one Client business process. */
+function clientRuntimeLogPath(scene: SplitProcessScene, client: SplitProcessClient): string {
+  return join(
+    scene.installation.dshHome,
+    'logs',
+    'pi-tui-runtime',
+    'client',
+    `runtime-${String(client.ready.businessPid)}.log`,
+  )
+}
+
+function readClientRuntimeLogLines(scene: SplitProcessScene, client: SplitProcessClient): string[] {
+  let text: string
+  try {
+    text = readFileSync(clientRuntimeLogPath(scene, client), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  return text.split('\n')
+}
+
+interface ClientSwitchReport {
+  readonly from: string | undefined
+  readonly to: string | undefined
+}
+
+function clientSwitchReports(scene: SplitProcessScene, client: SplitProcessClient): ClientSwitchReport[] {
+  return readClientRuntimeLogLines(scene, client)
+    .filter(line => line.includes('switch ok'))
+    .map(line => {
+      const fields = new Map<string, string>()
+      for (const token of line.trim().split(/\s+/u)) {
+        const equals = token.indexOf('=')
+        if (equals > 0) fields.set(token.slice(0, equals), token.slice(equals + 1))
+      }
+      return { from: fields.get('from'), to: fields.get('to') }
+    })
+}
+
+export interface ClientTransitionMarker {
+  readonly switchReportCount: number
+  readonly fromSessionId?: string
+}
+
+/** Snapshot the transition inputs BEFORE submitting `/new` or `/resume`. */
+export function captureClientTransition(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+): ClientTransitionMarker {
+  const surfaceStatus = client.readRecords()
+    .filter(record => record?.m4b2s === 'surface-status')
+    .at(-1)
+  const fromSessionId = typeof surfaceStatus?.openSessionId === 'string' && surfaceStatus.openSessionId !== ''
+    ? surfaceStatus.openSessionId
+    : undefined
+  return {
+    switchReportCount: clientSwitchReports(scene, client).length,
+    ...(fromSessionId === undefined ? {} : { fromSessionId }),
+  }
+}
+
+/**
+ * Wait for the EXACT transition that started after the marker to settle.
+ *
+ * `/new` and `/resume` report `switch ok` with the exact source and target
+ * Session only after the committed owner's live hydration and catalog refresh,
+ * inside the transition that still holds the writer barrier; a sessionless
+ * first `/new` reports `from=(none)`. Unrelated `catalog applied` records from
+ * old-owner refreshes or passive invalidations never satisfy this report.
+ */
+export async function waitForClientSessionTransition(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  marker: ClientTransitionMarker,
+  targetSessionId: string,
+  label: string,
+  timeoutMs = 120_000,
+): Promise<void> {
+  await waitForClientSwitchReport(scene, client, marker.switchReportCount,
+    marker.fromSessionId ?? '(none)', targetSessionId, label, timeoutMs)
+}
+
+async function waitForClientSwitchReport(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  priorCount: number,
+  fromSessionId: string,
+  targetSessionId: string,
+  label: string,
+  timeoutMs: number,
+): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const current = clientSwitchReports(scene, client)
+    if (current.length > priorCount && current.slice(priorCount).some(report =>
+      report.from === fromSessionId && report.to === targetSessionId)) {
+      return
+    }
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: no switch ok from=${fromSessionId} to=${targetSessionId} after report ${String(priorCount)} within ${String(timeoutMs)}ms`)
+    }
+    await sleep(25)
+  }
+}
+
 class ProcessClient implements SplitProcessClient {
   readonly clientId: string
   readonly label: string
