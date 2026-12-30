@@ -2641,7 +2641,7 @@ export function applyRunnerWithRuntime(
         if (sideSurfaceRef === undefined) return Promise.resolve(undefined)
         return sideSurfaceRef.withSideWriter(side, task)
       },
-      lastSideAssistantText: side => sideSurfaceRef?.lastSideAssistantText(side),
+      lastSideAssistantText: (side, offset) => sideSurfaceRef?.lastSideAssistantText(side, offset),
       sidechatAvailable: () => backend.sidechat.available(),
       sidechatControl: {
         openNewSide: async () => sideCommandResult(
@@ -2984,12 +2984,13 @@ export function applyRunnerWithRuntime(
             signal,
           })
         },
-        lastAssistantText: (sessionId, signal) =>
+        lastAssistantText: (sessionId, signal, offset) =>
           composeRemoteLastAssistantText({
             sessionId,
             reader: remoteSources.presentationReader,
             fence: presentationBridge.remoteTransportFenceOf(sessionId),
             signal,
+            offset,
           }),
         promptAdmission: <T>(_agent: unknown, _hasImages: boolean, task: () => Promise<T> | T): Promise<T> =>
           Promise.resolve(task()) as Promise<T>,

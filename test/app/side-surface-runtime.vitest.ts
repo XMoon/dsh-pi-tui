@@ -487,6 +487,27 @@ test('side controller: toggle, draft restore, quote, and archive cleanup', async
   assert.equal((await makeFixture().controller.quoteSideToMain()).kind, 'error')
 })
 
+test('side controller: lastSideAssistantText selects the Nth completed turn while quote stays on the latest', async () => {
+  const fixture = makeFixture({
+    initialEvents: [
+      ...durableTurn('first side reply', 0),
+      ...durableTurn('second side reply', 1),
+      ...durableTurn('third side reply', 2),
+    ],
+  })
+  const ref = await openSide(fixture)
+  assert.equal(fixture.controller.lastSideAssistantText(ref, 1), 'third side reply')
+  assert.equal(fixture.controller.lastSideAssistantText(ref, 2), 'second side reply')
+  assert.equal(fixture.controller.lastSideAssistantText(ref, 3), 'first side reply')
+  assert.equal(fixture.controller.lastSideAssistantText(ref, 4), undefined)
+  assert.equal(fixture.controller.lastSideAssistantText(ref, 0), undefined)
+
+  const quoted = await fixture.controller.quoteSideToMain()
+  assert.equal(quoted.kind, 'success')
+  assert.ok(fixture.app.mainDraft.includes('> third side reply'))
+  assert.ok(!fixture.app.mainDraft.includes('second side reply'))
+})
+
 test('side controller: external archive auto-exits, live event fold and side stop idle proof', async () => {
   const fixture = makeFixture({ initialEvents: durableTurn('initial') })
   await openSide(fixture)

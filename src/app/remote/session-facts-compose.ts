@@ -17,10 +17,10 @@
  *   window is NOT folded and `loadOlder()` is NOT paged for performance: the
  *   Host projection is complete by construction, so no amount of local
  *   history proves it better;
- * - lastAssistantText scans the window newest-first and pages `loadOlder()`
- *   until the newest durable assistant/message is inside the window (or the
- *   history start is reached): `undefined` = no assistant message yet, `''`
- *   = the message carries no text;
+ * - lastAssistantText scans the window newest-first for the Nth newest
+ *   non-empty durable assistant/message and pages `loadOlder()` until it is
+ *   inside the window (or the history start is reached): `undefined` = no such
+ *   message yet, `''` = the latest assistant message carries no text;
  * - the currentness fence is re-checked; a superseded operation settles as
  *   stale/undefined and NEVER retargets to a replacement binding.
  *
@@ -71,8 +71,13 @@ function numericTotalsOf(value: unknown): Partial<Record<'turns' | 'steps' | 'll
   return out
 }
 
-/** The newest durable assistant/message text of a window, newest-first. */
-function lastAssistantTextOfWindow(events: readonly PresentationDurableEvent[]): string | undefined {
+/** The Nth newest non-empty durable assistant/message text of a window. */
+function nthAssistantTextOfWindow(
+  events: readonly PresentationDurableEvent[],
+  offset: number,
+): { readonly found: string | undefined; readonly sawEmptyAssistant: boolean } {
+  let matched = 0
+  let sawEmptyAssistant = false
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]!
     if (event.type !== 'assistant/message') continue
@@ -83,9 +88,14 @@ function lastAssistantTextOfWindow(events: readonly PresentationDurableEvent[]):
         typeof block === 'object' && block !== null && (block as { readonly type?: unknown }).type === 'text')
       .map(block => block.text)
       .join('')
-    return text
+    if (text === '') {
+      sawEmptyAssistant = true
+      continue
+    }
+    matched += 1
+    if (matched === offset) return { found: text, sawEmptyAssistant }
   }
-  return undefined
+  return { found: undefined, sawEmptyAssistant }
 }
 
 /**
@@ -147,8 +157,8 @@ export async function composeRemoteSessionStats(input: {
 }
 
 /**
- * Compose the Remote last assistant text for one session (§3.6): scan the
- * current window newest-first; page `loadOlder` until the newest durable
+ * Compose the Remote Nth-newest assistant text for one session (§3.6): scan
+ * the current window newest-first; page `loadOlder` until the target durable
  * assistant message is inside the window or the history start is reached.
  */
 export async function composeRemoteLastAssistantText(input: {
@@ -156,17 +166,27 @@ export async function composeRemoteLastAssistantText(input: {
   readonly reader: RemoteFactsReader
   readonly fence: RemoteFactsFence
   readonly signal?: AbortSignal
+  readonly offset?: number
 }): Promise<string | undefined> {
   const { sessionId, reader, fence, signal } = input
+  const target = input.offset ?? 1
+  if (!Number.isInteger(target) || target < 1) return undefined
   signal?.throwIfAborted()
+  let sawAnyEmptyAssistant = false
   let snapshot = await reader.read(sessionId, signal)
   while (snapshot !== undefined && fence.isCurrent()) {
-    const text = lastAssistantTextOfWindow(snapshot.durableEvents)
-    if (text !== undefined) return text
-    if (snapshot.coverage === 'full' || !snapshot.hasMore || snapshot.loadingOlder) return undefined
+    const { found, sawEmptyAssistant } = nthAssistantTextOfWindow(snapshot.durableEvents, target)
+    if (found !== undefined) return found
+    if (sawEmptyAssistant) sawAnyEmptyAssistant = true
+    if (snapshot.coverage === 'full' || !snapshot.hasMore || snapshot.loadingOlder) {
+      return target === 1 && sawAnyEmptyAssistant ? '' : undefined
+    }
     signal?.throwIfAborted()
     const next = await reader.loadOlder(sessionId, signal)
     if (next === undefined || !fence.isCurrent()) return undefined
+    if (next.durableEvents.length <= snapshot.durableEvents.length) {
+      return target === 1 && sawAnyEmptyAssistant ? '' : undefined
+    }
     snapshot = next
   }
   return undefined

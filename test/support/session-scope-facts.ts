@@ -70,7 +70,7 @@ export interface SessionScopeFacts {
    *  synchronous `currentApprovalOverride` read moved there). */
   readonly policy: SessionPolicyObservation
   currentSessionStats(scope: LiveSessionScope, signal?: AbortSignal): Promise<SessionStats | undefined>
-  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal): Promise<string | undefined>
+  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal, offset?: number): Promise<string | undefined>
   refreshSessionCatalog(scope: SessionScope, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
   /** C3 About seams (generic stub defaults; a suite overrides after the spread). */
   forceContextMeasurementResult(): { readonly value: number | undefined; readonly observation: 'fresh' | 'last-known' | 'unavailable' }
@@ -190,17 +190,26 @@ export function sessionScopeFacts(
       }
     },
     currentSessionStats: async (scope) => computeStats(agentForLiveScope(scope).session.snapshotEvents()),
-    lastAssistantText: async (scope) => {
+    lastAssistantText: async (scope, _signal, offset = 1) => {
+      if (!Number.isInteger(offset) || offset < 1) return undefined
       const session = agentForLiveScope(scope).session
+      let matched = 0
+      let sawEmptyAssistant = false
       for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
         const event = session.eventAt(SessionSeq(seq))
         if (event?.type !== 'assistant/message') continue
-        return event.data.message.content
+        const text = event.data.message.content
           .filter(block => block.type === 'text')
           .map(block => block.text)
           .join('')
+        if (text === '') {
+          sawEmptyAssistant = true
+          continue
+        }
+        matched += 1
+        if (matched === offset) return text
       }
-      return undefined
+      return offset === 1 && sawEmptyAssistant ? '' : undefined
     },
     // Catalog refreshes are suite-specific; the default reports "not wired".
     refreshSessionCatalog: async (scope) => {

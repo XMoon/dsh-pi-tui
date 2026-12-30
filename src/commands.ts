@@ -346,9 +346,10 @@ export interface TuiCommandRunner {  ctx: Context
     side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
     task: () => Promise<T> | T,
   ): Promise<T | undefined>
-  /** Latest completed side assistant reply (already folded in memory). */
+  /** Nth-latest completed side assistant reply (default 1; already folded in memory). */
   lastSideAssistantText?: (
     side: { readonly sideSessionId: string; readonly parentSessionId: string; readonly viewerGeneration: number },
+    offset?: number,
   ) => string | undefined
   /** Side conversation command/event entrypoints. */
   readonly sidechatControl?: {
@@ -724,13 +725,13 @@ export interface TuiCommandRunner {  ctx: Context
   currentSessionStats(scope: LiveSessionScope, signal?: AbortSignal): Promise<SessionStatsFacts | undefined>
   /**
   /**
-   * The pinned Session's last assistant-message text ('' when the message
-   * carries no text block), or `undefined` when there is none. Async since
-   * M3-4 PR4 §D5: the Remote branch pages loadOlder until the newest
-   * durable assistant message is inside the window. A stale scope throws
-   * {@link SupersededReadError}.
+   * The pinned Session's Nth-latest assistant-message text (default 1; ''
+   * when the latest message carries no text block), or `undefined` when there
+   * is none. Async since M3-4 PR4 §D5: the Remote branch pages loadOlder
+   * until the target durable assistant message is inside the window. A stale
+   * scope throws {@link SupersededReadError}.
    */
-  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal): Promise<string | undefined>
+  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal, offset?: number): Promise<string | undefined>
   /** Refresh the LIVE Session's scoped catalog through the coordinator. The
    *  scope is validated at the SYNC admission (the exact owner is captured
    *  there) and again after the read settles; a stale scope throws

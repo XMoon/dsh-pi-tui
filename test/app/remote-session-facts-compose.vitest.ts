@@ -26,6 +26,15 @@ function assistantMessage(seq: number, text: string) {
   }
 }
 
+function assistantToolUse(seq: number) {
+  return {
+    type: 'assistant/message',
+    seq,
+    time: 1_700_000_000_000 + seq,
+    data: { message: { content: [{ type: 'tool_use', id: `tool-${seq}`, name: 'read', input: {} }] } },
+  }
+}
+
 test('stats: authoritative projection groups retain their measured totals', async () => {
   const stats = await composeRemoteSessionStats({
     sessionId: 's',
@@ -173,6 +182,83 @@ test('lastAssistantText: a superseded paging result is dropped (undefined)', asy
   })
   assert.equal(pagingCalls, 1, 'the paging request must actually dispatch before supersession')
   assert.equal(text, undefined, 'a stale paging settle never presents its page')
+})
+
+test('lastAssistantText: offset skips empty assistant messages and selects the Nth-newest text', async () => {
+  const window: PresentationReadSnapshot = {
+    sessionId: 's',
+    durableEvents: [
+      assistantMessage(0, 'third reply'),
+      assistantToolUse(1),
+      assistantMessage(2, 'second reply'),
+      assistantToolUse(3),
+      assistantMessage(4, 'newest reply'),
+      assistantToolUse(5),
+    ] as never,
+    liveInputs: [], revision: 1, coverage: 'full', hasMore: true, loadingOlder: false, openState: 'open',
+  }
+  const reader = {
+    read: async () => window,
+    loadOlder: async () => assert.fail('a full coverage window must not page'),
+  }
+  const fence = { isCurrent: () => true }
+  for (const [offset, expected] of [[1, 'newest reply'], [2, 'second reply'], [3, 'third reply'], [4, undefined]] as const) {
+    assert.equal(
+      await composeRemoteLastAssistantText({ sessionId: 's', reader, fence, offset }),
+      expected,
+      `offset ${offset} selects its non-empty reply`,
+    )
+  }
+  assert.equal(await composeRemoteLastAssistantText({ sessionId: 's', reader, fence, offset: 0 }), undefined)
+})
+
+test('lastAssistantText: offset 2 pages loadOlder across a cumulative window boundary', async () => {
+  const initialEvents = [assistantMessage(10, 'newest reply'), assistantToolUse(11)]
+  const freshPage: PresentationReadSnapshot = {
+    sessionId: 's', durableEvents: initialEvents as never, liveInputs: [], revision: 2,
+    coverage: 'bounded', hasMore: true, loadingOlder: false, openState: 'open',
+  }
+  const olderPage: PresentationReadSnapshot = {
+    sessionId: 's',
+    durableEvents: [
+      assistantMessage(8, 'second reply'),
+      assistantToolUse(9),
+      ...initialEvents,
+    ] as never,
+    liveInputs: [], revision: 2, coverage: 'bounded', hasMore: false, loadingOlder: false, openState: 'open',
+  }
+  let loadOlderCalls = 0
+  const text = await composeRemoteLastAssistantText({
+    sessionId: 's',
+    reader: {
+      read: async () => freshPage,
+      loadOlder: async () => { loadOlderCalls += 1; return olderPage },
+    },
+    fence: { isCurrent: () => true },
+    offset: 2,
+  })
+  assert.equal(text, 'second reply')
+  assert.equal(loadOlderCalls, 1)
+})
+
+test('lastAssistantText: loadOlder without window growth stops instead of looping', async () => {
+  const page: PresentationReadSnapshot = {
+    sessionId: 's',
+    durableEvents: [assistantMessage(1, 'newest reply')] as never,
+    liveInputs: [], revision: 1, coverage: 'bounded', hasMore: true, loadingOlder: false, openState: 'open',
+  }
+  let loadOlderCalls = 0
+  const text = await composeRemoteLastAssistantText({
+    sessionId: 's',
+    reader: {
+      read: async () => page,
+      loadOlder: async () => { loadOlderCalls += 1; return page },
+    },
+    fence: { isCurrent: () => true },
+    offset: 2,
+  })
+  assert.equal(text, undefined)
+  assert.equal(loadOlderCalls, 1, 'a non-growing page terminates after one loadOlder')
 })
 
 /* ── PR5 v2 §1B-2: unknown stays unknown (never `?? 0`) ─────────────────── */
