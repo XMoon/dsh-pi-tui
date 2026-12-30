@@ -22,9 +22,11 @@ export interface OutletRenderSink {
 }
 
 /** The header badge outlet: renders `[text]` runs after the host title.
- * Host title stays host-owned; badges are appended. The host-owned width
- * budget (plan §19) bounds the badge run: on a narrow terminal the run is
- * truncated ANSI-safely instead of wrapping onto a second row. */
+ * Host title stays host-owned; badges are appended in ledger order. The
+ * host-owned width budget (plan §19) bounds the run: default/info badges
+ * yield atomically from tail to head so the host title keeps a recognizable
+ * width, while warning/error/success badges are protected and only the
+ * protected run itself is ANSI-safely truncated if it exceeds the budget. */
 export class HeaderBadgeOutlet {
   private readonly ledger: ExtensionLedger
   private readonly sink: OutletRenderSink
@@ -34,6 +36,9 @@ export class HeaderBadgeOutlet {
   private themeRevision = -1
   /** The cell-width budget for the whole badge run (host-owned; plan §19). */
   private widthBudget = 80
+  /** The host title target/floor the badge run coordinates with. */
+  private titleTarget = 0
+  private titleFloor = 0
   private textValue = ''
 
   constructor(ledger: ExtensionLedger, sink: OutletRenderSink) {
@@ -47,22 +52,43 @@ export class HeaderBadgeOutlet {
   }
 
   /** Rebuild the badge text from the ledger (cheap: skipped when neither
-   * the ledger revision, the theme revision nor the width budget changed).
-   * Per-contribution error isolation (P1-4): a throwing contribution is
-   * recorded in the health ledger and OMITTED — it can never abort the
-   * chrome refresh. */
-  refresh(themeRevision = 0, widthBudget = this.widthBudget): void {
+   * the ledger revision, the theme revision nor the width/title budgets
+   * changed). Per-contribution error isolation (P1-4): a throwing
+   * contribution is recorded in the health ledger and OMITTED — it can
+   * never abort the chrome refresh. */
+  refresh(
+    themeRevision = 0,
+    widthBudget = this.widthBudget,
+    titleTarget = this.titleTarget,
+    titleFloor = this.titleFloor,
+  ): void {
+    const maxTotalWidth = Math.max(0, Math.floor(widthBudget))
+    const normalizedTitleTarget = Math.max(0, Math.floor(titleTarget))
+    const normalizedTitleFloor = Math.max(0, Math.floor(titleFloor))
     const snapshot = this.ledger.snapshot<HeaderBadge>('chrome.header.badge')
     if (snapshot.revision === this.revision && themeRevision === this.themeRevision
-      && widthBudget === this.widthBudget) return
+      && maxTotalWidth === this.widthBudget
+      && normalizedTitleTarget === this.titleTarget
+      && normalizedTitleFloor === this.titleFloor) return
     this.revision = snapshot.revision
     this.themeRevision = themeRevision
-    this.widthBudget = widthBudget
-    const parts: string[] = []
+    this.widthBudget = maxTotalWidth
+    this.titleTarget = normalizedTitleTarget
+    this.titleFloor = normalizedTitleFloor
+    interface BadgeEntry { text: string; width: number; protected: boolean }
+    const entries: BadgeEntry[] = []
     for (const record of snapshot.records) {
       try {
-        const styled = styleBadge(record.value)
-        if (styled !== '') parts.push(` ${styled}`)
+        const badge = record.value
+        const styled = styleBadge(badge)
+        if (styled !== '') {
+          const text = ` ${styled}`
+          entries.push({
+            text,
+            width: visibleWidth(text),
+            protected: badge.tone === 'warning' || badge.tone === 'error' || badge.tone === 'success',
+          })
+        }
         // A successful render clears any earlier failure (P2: recovery —
         // the next failure starts a NEW error generation).
         this.ledger.clearError('chrome.header.badge', record.id, record.owner)
@@ -70,12 +96,35 @@ export class HeaderBadgeOutlet {
         this.ledger.recordError('chrome.header.badge', record.id, record.owner, safeMessage(error))
       }
     }
-    // Host-owned width budget (plan §19): the badge run must never exceed
-    // its budget — truncate ANSI-safely (the fork's truncateToWidth strips
-    // styling, measures the visible width and re-applies the style).
-    const joined = parts.join('')
-    this.textValue = visibleWidth(joined) > Math.max(1, widthBudget)
-      ? truncateToWidth(joined, Math.max(1, widthBudget), '…')
+    if (maxTotalWidth <= 0) {
+      this.textValue = ''
+      this.sink.requestRender()
+      return
+    }
+    const protectedWidth = entries.reduce((sum, entry) => sum + (entry.protected ? entry.width : 0), 0)
+    const canFitTitle = normalizedTitleTarget > 0
+      && maxTotalWidth - protectedWidth >= Math.max(1, normalizedTitleFloor)
+    const target = canFitTitle ? Math.max(0, maxTotalWidth - normalizedTitleTarget) : maxTotalWidth
+    let totalWidth = entries.reduce((sum, entry) => sum + entry.width, 0)
+    const survivors = [...entries]
+    while (totalWidth > target) {
+      let victim = -1
+      for (let index = survivors.length - 1; index >= 0; index--) {
+        if (!survivors[index]!.protected) {
+          victim = index
+          break
+        }
+      }
+      if (victim === -1) break
+      totalWidth -= survivors[victim]!.width
+      survivors.splice(victim, 1)
+    }
+    // Host-owned width budget (plan §19): the surviving run must never
+    // exceed it. Protected badges never yield for the title; only a
+    // protected run wider than the whole budget is ANSI-safely truncated.
+    const joined = survivors.map(entry => entry.text).join('')
+    this.textValue = totalWidth > maxTotalWidth
+      ? truncateToWidth(joined, maxTotalWidth, '…')
       : joined
     this.sink.requestRender()
   }

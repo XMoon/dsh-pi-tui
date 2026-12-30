@@ -10,9 +10,15 @@
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { afterEach, test } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { stripTerminalSequences, Text, visibleWidth } from '@xmoon76/pi-tui'
+import { apply as applyBuiltins } from '../../src/builtins.ts'
 import { ExtensionLedger } from '../../src/extension/internal/ledger.ts'
 import { SurfaceHost } from '../../src/extension/internal/surface-host.ts'
+import type { HeaderBadge } from '../../src/extension/public-types.ts'
+import { apply as applyExtensionHost } from '../../src/extensions.ts'
+import { TUI_STARTUP_SERVICE } from '../../src/startup.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { enterChildDisplaySubject } from '../support/display-subject.ts'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
@@ -79,6 +85,61 @@ function startAppWithHeaderBadge(columns = 40): {
   return { vt: started.vt, app, host, ledger }
 }
 
+type HeaderBadgeSpec = {
+  readonly id: string
+  readonly order: number
+  readonly text: string
+  readonly tone?: 'info' | 'warning' | 'error' | 'success'
+}
+
+function attachHostApp(columns: number, ledger: ExtensionLedger): {
+  vt: VirtualTerminal
+  app: TuiApp
+  host: SurfaceHost
+} {
+  let app!: TuiApp
+  const host = new SurfaceHost(ledger, () => app.requestRender())
+  const started = startApp(columns, 24, host)
+  app = started.app
+  host.attach({ header: new Text('', 0, 0), dock: new Text('', 0, 0), footer: new Text('', 0, 0) }, {
+    surfaceId: host.surfaceId,
+    generation: 1,
+    width: columns,
+    height: 24,
+    fullscreen: false,
+    focusedSeat: 'editor',
+    themeId: 'dark',
+    themeRevision: 0,
+  })
+  return { vt: started.vt, app, host }
+}
+
+function startAppWithHeaderBadges(columns: number, badges: readonly HeaderBadgeSpec[]): {
+  vt: VirtualTerminal
+  app: TuiApp
+  host: SurfaceHost
+  ledger: ExtensionLedger
+} {
+  const ledger = new ExtensionLedger(() => {})
+  const { vt, app, host } = attachHostApp(columns, ledger)
+  for (const badge of badges) {
+    ledger.register<HeaderBadge>('chrome.header.badge', { id: badge.id, order: badge.order }, {
+      text: badge.text,
+      ...badge.tone === undefined ? {} : { tone: badge.tone },
+    }, 'p1')
+  }
+  host.refreshOutlets()
+  return { vt, app, host, ledger }
+}
+
+function assertSingleHeaderRow(app: TuiApp, columns: number): string {
+  const rows = app.headerRenderRowsForTest()
+  assert.equal(rows.length, 1, `${columns} cols: the header must be one physical row:\n${rows.join('\n')}`)
+  assert.ok(visibleWidth(rows[0]!) <= columns,
+    `${columns} cols: the header must fit (got ${visibleWidth(rows[0]!)}):\n${rows[0]}`)
+  return plain(rows[0]!)
+}
+
 test('the header stays one physical line at narrow and wide columns for a 200-char title', async () => {
   for (const columns of [20, 120]) {
     const { vt, app } = startApp(columns, 24)
@@ -106,8 +167,9 @@ test('the header budget accounts for plan + extension badges, not only the title
   assert.equal(rows.length, 1, `a long title + plan + extension badge must stay one row:\n${rows.join('\n')}`)
   assert.ok(visibleWidth(rows[0]!) <= 40, `the row must fit 40 (got ${visibleWidth(rows[0]!)}):\n${rows[0]}`)
   assert.ok(plain(rows[0]!).includes('[plan]'), `the plan badge must survive:\n${rows[0]}`)
-  // A LONG title must not starve the extension badge run: the badges are
-  // budgeted before the title, which takes only the remainder.
+  // A long title must not starve an extension badge that fits alongside the
+  // recognizable-title target: the title takes the truncated remainder while
+  // `[B]` survives.
   assert.ok(plain(rows[0]!).includes('[B]'),
     `the extension badge must survive a long title + plan:\n${rows[0]}`)
   // A short title leaves room for both the title and the badge run.
@@ -323,4 +385,264 @@ test('a host-less shrink to 20x10 with a long/multiline title keeps the editor a
     `CHILD: the editor frame must survive:\n${view.join('\n')}`)
   child.app.setFullscreen(false)
   child.app.dispose()
+})
+
+test('the 44-column header keeps a recognizable title and yields default/info badges tail-to-head', async () => {
+  const badges: readonly HeaderBadgeSpec[] = [
+    { id: 'alpha', order: 0, text: 'alpha', tone: 'info' },
+    { id: 'beta', order: 1, text: 'beta-long', tone: 'info' },
+    { id: 'gamma', order: 2, text: 'gamma' },
+  ]
+  const titles = [
+    { title: 'Investigate header truncation', expectedTitle: '· Investigat' },
+    { title: '研究子会话标题', expectedTitle: '· 研究子会话' },
+    { title: 'short', expectedTitle: '· short' },
+  ] as const
+  for (const { title, expectedTitle } of titles) {
+    const { vt, app } = startAppWithHeaderBadges(44, badges)
+    app.setPlanMode(true)
+    app.setSessionTitle(title)
+    app.refreshChrome()
+    await vt.waitForRender()
+    let row = assertSingleHeaderRow(app, 44)
+    assert.ok(row.includes('dsh-pi-tui'), `app mark must survive:\n${row}`)
+    assert.ok(row.includes('[plan]'), `plan badge must survive whole at 44 cols:\n${row}`)
+    assert.ok(row.includes('[alpha]'), `head yieldable badge must survive whole:\n${row}`)
+    assert.ok(!row.includes('beta-long') && !row.includes('gamma'),
+      `tail yieldable badges must yield atomically:\n${row}`)
+    assert.ok(!/\[[^\]]*…/.test(row), `no badge may be half-cut:\n${row}`)
+    assert.ok(row.includes(expectedTitle), `recognizable title missing for ${JSON.stringify(title)}:\n${row}`)
+    for (const columns of [80, 120]) {
+      vt.resize(columns, 24)
+      await vt.waitForRender()
+      row = assertSingleHeaderRow(app, columns)
+      assert.ok(row.includes('[alpha] [beta-long] [gamma]'),
+        `${columns} cols must restore all badges in original registration order:\n${row}`)
+      assert.ok(row.includes(expectedTitle), `${columns} cols must keep the title:\n${row}`)
+    }
+    app.dispose()
+  }
+})
+
+test('protected warning/error/success badges never yield to the title', async () => {
+  for (const tone of ['warning', 'error', 'success'] as const) {
+    const { vt, app } = startAppWithHeaderBadges(44, [{ id: 'keep', order: 0, text: 'keep', tone }])
+    app.setPlanMode(true)
+    app.setSessionTitle('Investigate header truncation')
+    app.refreshChrome()
+    await vt.waitForRender()
+    const row = assertSingleHeaderRow(app, 44)
+    assert.ok(row.includes('[keep]'), `${tone} badge must never yield for the title:\n${row}`)
+    assert.ok(row.includes('· Investigat'), `${tone} case must keep a recognizable title:\n${row}`)
+    app.dispose()
+  }
+})
+
+test('a protected badge run wider than the budget is truncated ANSI-safely without cutting graphemes', async () => {
+  const { vt, app, host } = startAppWithHeaderBadges(40, [
+    { id: 'err-one', order: 0, text: 'err-one', tone: 'error' },
+    { id: 'cjk-warn', order: 1, text: '中文标题', tone: 'warning' },
+  ])
+  app.setPlanMode(true)
+  app.setSessionTitle('Investigate header truncation')
+  app.refreshChrome()
+  await vt.waitForRender()
+  const rows = app.headerRenderRowsForTest()
+  assert.equal(rows.length, 1, `a truncated protected run must stay one row:\n${rows.join('\n')}`)
+  assert.ok(visibleWidth(rows[0]!) <= 40,
+    `40 cols: the header must fit (got ${visibleWidth(rows[0]!)}):\n${rows[0]}`)
+  assert.ok(visibleWidth(host.headerBadgeText()) <= 19,
+    `the protected run must stay inside its 19-cell extension room:\n${host.headerBadgeText()}`)
+  const row = plain(rows[0]!)
+  assert.ok(row.includes('[plan]'), `plan badge must survive whole:\n${row}`)
+  assert.ok(row.includes('err-one'), `a protected badge must not be dropped whole:\n${row}`)
+  assert.ok(row.includes('中文'), `CJK protected text must be truncated at grapheme boundaries:\n${row}`)
+  assert.ok(row.includes('…'), `a truncated protected run must show the ellipsis:\n${row}`)
+  assert.ok(!row.includes('\uFFFD'), `a truncated protected run must not split a grapheme:\n${row}`)
+  const withoutSgr = rows[0]!.replace(/\x1b\[[0-9;]*m/g, '')
+  assert.ok(!withoutSgr.includes('\x1b'), `truncation must not leave a broken escape sequence:\n${JSON.stringify(withoutSgr)}`)
+  assert.ok(!row.includes('·'), `the title must be dropped whole when its budget is zero:\n${row}`)
+  assert.ok(!row.includes(' · …') && !row.includes(' ·…') && !row.includes(' …'),
+    `the header must not render a meaningless ellipsis fragment:\n${row}`)
+  app.dispose()
+})
+
+test('yieldable badges around a protected badge yield tail-to-head and restore in registration order', async () => {
+  const { vt, app } = startAppWithHeaderBadges(44, [
+    { id: 'alpha', order: 0, text: 'alpha', tone: 'info' },
+    { id: 'warn', order: 1, text: 'warn', tone: 'warning' },
+    { id: 'beta', order: 2, text: 'beta', tone: 'info' },
+  ])
+  app.setPlanMode(true)
+  app.setSessionTitle('Investigate header truncation')
+  app.refreshChrome()
+  await vt.waitForRender()
+  let row = assertSingleHeaderRow(app, 44)
+  assert.ok(row.includes('[warn]'), `protected badge must survive at 44 cols:\n${row}`)
+  assert.ok(!row.includes('[alpha]') && !row.includes('[beta]'),
+    `yieldable badges around the protected badge must yield:\n${row}`)
+  assert.ok(!/\[[^\]]*…/.test(row), `no badge may be half-cut:\n${row}`)
+  assert.ok(row.includes('· Investigat'), `title must stay recognizable:\n${row}`)
+  vt.resize(120, 24)
+  await vt.waitForRender()
+  row = assertSingleHeaderRow(app, 120)
+  assert.ok(row.includes('[alpha] [warn] [beta]'),
+    `120 cols must restore original registration order:\n${row}`)
+  app.dispose()
+})
+
+test('a title below its meaningful floor is dropped whole while exact-fit short titles render', async () => {
+  const droppedCases = [
+    { columns: 25, title: 'Investigate header truncation' },
+    { columns: 26, title: '研究子会话标题' },
+    { columns: 25, title: '\u0301' + 'a'.repeat(50) },
+  ] as const
+  for (const { columns, title } of droppedCases) {
+    const { vt, app } = startApp(columns, 24)
+    app.setPlanMode(true)
+    app.setSessionTitle(title)
+    await vt.waitForRender()
+    const row = assertSingleHeaderRow(app, columns)
+    assert.ok(row.includes('[plan]'), `${columns} cols must keep the plan badge:\n${row}`)
+    assert.ok(!row.includes('·') && !row.includes('…'),
+      `${columns} cols must drop the title and separator whole for ${JSON.stringify(title)}:\n${row}`)
+    assert.ok(!row.includes(' · …') && !row.includes(' ·…') && !row.includes(' …'),
+      `${columns} cols must not render a meaningless ellipsis fragment:\n${row}`)
+    app.dispose()
+  }
+  const exactFitCases = [
+    { columns: 25, title: 'x', expected: '· x' },
+    { columns: 26, title: '研', expected: '· 研' },
+  ] as const
+  for (const { columns, title, expected } of exactFitCases) {
+    const { vt, app } = startApp(columns, 24)
+    app.setPlanMode(true)
+    app.setSessionTitle(title)
+    await vt.waitForRender()
+    const row = assertSingleHeaderRow(app, columns)
+    assert.ok(row.includes(expected), `${columns} cols must render the exact-fit title ${JSON.stringify(title)}:\n${row}`)
+    assert.ok(!row.includes('…'), `${columns} cols must not truncate an exact-fit title:\n${row}`)
+    app.dispose()
+  }
+})
+
+test('a small default/info badge is kept when protected badges already leave less than the title floor', async () => {
+  for (const tone of [undefined, 'info'] as const) {
+    const smallBadge: HeaderBadgeSpec = tone === undefined
+      ? { id: 'small', order: 2, text: 'B' }
+      : { id: 'small', order: 2, text: 'B', tone }
+    const { vt, app } = startAppWithHeaderBadges(46, [
+      { id: 'err-one', order: 0, text: 'err-one', tone: 'error' },
+      { id: 'warn-two', order: 1, text: 'warn-two', tone: 'warning' },
+      smallBadge,
+    ])
+    app.setPlanMode(true)
+    app.setSessionTitle('Investigate header truncation')
+    app.refreshChrome()
+    await vt.waitForRender()
+    const row = assertSingleHeaderRow(app, 46)
+    assert.ok(row.includes('[err-one] [warn-two] [B]'),
+      `small ${tone ?? 'default'} badge must not be sacrificed for a title that cannot survive:\n${row}`)
+    assert.ok(!row.includes('·'), `the title must be dropped when its budget is zero:\n${row}`)
+    app.dispose()
+  }
+})
+
+test('regular and fullscreen resize shrink/grow keeps one row and restores all badges in order', async () => {
+  const badges: readonly HeaderBadgeSpec[] = [
+    { id: 'alpha', order: 0, text: 'alpha', tone: 'info' },
+    { id: 'beta', order: 1, text: 'beta-long', tone: 'info' },
+    { id: 'gamma', order: 2, text: 'gamma' },
+  ]
+  for (const mode of ['regular', 'fullscreen'] as const) {
+    const { vt, app } = startAppWithHeaderBadges(120, badges)
+    app.setPlanMode(true)
+    app.setSessionTitle('Investigate header truncation')
+    if (mode === 'fullscreen') app.setFullscreen(true)
+    app.refreshChrome()
+    await vt.waitForRender()
+    let row = assertSingleHeaderRow(app, 120)
+    assert.ok(row.includes('[alpha] [beta-long] [gamma]'),
+      `${mode}: all badges must render in registration order at 120 cols:\n${row}`)
+    assert.ok(row.includes('· Investigate header truncation'),
+      `${mode}: the whole title must render at 120 cols:\n${row}`)
+
+    vt.resize(44, 24)
+    await vt.waitForRender()
+    row = assertSingleHeaderRow(app, 44)
+    assert.ok(row.includes('[alpha]') && !row.includes('beta-long') && !row.includes('[gamma]'),
+      `${mode}: 44 cols must yield tail badges and keep [alpha]:\n${row}`)
+    assert.ok(!/\[[^\]]*…/.test(row), `${mode}: no badge may be half-cut at 44 cols:\n${row}`)
+    assert.ok(row.includes('· Investigat'), `${mode}: recognizable title at 44 cols:\n${row}`)
+    vt.resize(120, 24)
+    await vt.waitForRender()
+    row = assertSingleHeaderRow(app, 120)
+    assert.ok(row.includes('[alpha] [beta-long] [gamma]'),
+      `${mode}: 44 -> 120 cols must restore all badges in order:\n${row}`)
+
+    vt.resize(44, 24)
+    await vt.waitForRender()
+    row = assertSingleHeaderRow(app, 44)
+    assert.ok(row.includes('[alpha]') && !row.includes('beta-long') && !row.includes('[gamma]'),
+      `${mode}: 44 cols must yield tail badges before 20 cols:\n${row}`)
+    vt.resize(20, 24)
+    await vt.waitForRender()
+    row = assertSingleHeaderRow(app, 20)
+    assert.ok(!row.includes('['), `${mode}: no badge or plan fragment at 20 cols:\n${row}`)
+    assert.ok(!row.includes(' · …') && !row.includes(' ·…') && !row.includes(' …'),
+      `${mode}: no meaningless ellipsis fragment at 20 cols:\n${row}`)
+    vt.resize(120, 24)
+    await vt.waitForRender()
+    row = assertSingleHeaderRow(app, 120)
+    assert.ok(row.includes('[alpha] [beta-long] [gamma]'),
+      `${mode}: 20 -> 120 cols must restore all badges in order:\n${row}`)
+    if (mode === 'fullscreen') app.setFullscreen(false)
+    app.dispose()
+  }
+})
+
+test('the real builtin version badge yields at 44 columns and restores at 120', async () => {
+  const ctx = new Context()
+  let app: TuiApp | undefined
+  try {
+    await ctx.plugin(Loader)
+    const startupFiber = ctx.plugin((c) => {
+      c.provide(TUI_STARTUP_SERVICE, {})
+    })
+    await startupFiber
+    const hostFiber = ctx.plugin(applyExtensionHost)
+    await hostFiber
+    const builtinsFiber = ctx.plugin(applyBuiltins)
+    await builtinsFiber
+    const service = ctx.get('piTuiExtensions') as { _ledger(): ExtensionLedger }
+    const ledger = service._ledger()
+    const versionBadge = ledger.snapshot<HeaderBadge>('chrome.header.badge').records
+      .find(record => record.id === 'builtin-version')
+    assert.equal(versionBadge?.value.tone, 'info', 'the real builtin version badge must use info tone')
+
+    const fixture = attachHostApp(44, ledger)
+    app = fixture.app
+    app.setPlanMode(true)
+    app.setSessionTitle('Investigate header truncation')
+    app.refreshChrome()
+    await fixture.vt.waitForRender()
+    let row = assertSingleHeaderRow(app, 44)
+    assert.ok(row.includes('[plan]'), `plan badge must survive at 44 cols:\n${row}`)
+    assert.ok(!row.includes('[tui-v'), `the builtin version badge must yield at 44 cols:\n${row}`)
+    assert.ok(row.includes('· Investigat'), `title must stay recognizable at 44 cols:\n${row}`)
+    assert.ok(!/\[[^\]]*…/.test(row), `no badge may be half-cut at 44 cols:\n${row}`)
+
+    fixture.vt.resize(120, 24)
+    await fixture.vt.waitForRender()
+    row = assertSingleHeaderRow(app, 120)
+    assert.ok(/\[(?:dsh-[^\]·]+ · )?tui-v[^\]]+\]/.test(row),
+      `the builtin version badge must restore at 120 cols:\n${row}`)
+    assert.ok(row.includes('· Investigate header truncation'),
+      `the whole title must render at 120 cols:\n${row}`)
+  } finally {
+    app?.dispose()
+    for (const runtime of [...ctx.registry.values()]) {
+      for (const fiber of runtime.fibers) await Promise.resolve(fiber.dispose())
+    }
+  }
 })

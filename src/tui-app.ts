@@ -3896,6 +3896,21 @@ function sixelScreenPortOf(graphics: ImageGraphics | undefined): DirectSixelScre
   return undefined
 }
 
+/** Up to the separator + 8 content cells is the recognizable title target;
+ * the hard floor is only the first grapheme + one more cell. */
+const MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS = 8
+
+/** The minimum header width at which `titleText` stays recognizable: the
+ * `' · '` separator plus the first grapheme plus the ellipsis cell, capped
+ * at the whole title width. A zero-width first grapheme still needs one
+ * visible content cell so truncation never renders a bare `' · …'`. */
+function minMeaningfulTitleWidth(titleText: string, titleFullWidth: number): number {
+  for (const { segment } of getGraphemeSegmenter().segment(titleText)) {
+    return Math.min(titleFullWidth, 3 + Math.max(1, visibleWidth(segment)) + 1)
+  }
+  return 0
+}
+
 export class TuiApp {
   private readonly terminal: Terminal
   /**
@@ -27681,31 +27696,39 @@ export class TuiApp {
    * badge and the viewer-label override are retired). */
   private renderHeader(): void {
     // STRICT one-physical-line header. Deterministic priority (external review
-    // round 2): the app mark, the complete plan badge and the extension badge
-    // run are budgeted FIRST; the SESSION TITLE is the flexible element and
-    // takes only the remainder (dropped when no cell remains). The title is
-    // projected onto one physical row at this display boundary (complete
-    // terminal sequences stripped, line breaks/tabs normalized, remaining
-    // controls dropped) and cell-width truncated. The semantic
-    // `sessionTitleText` stays RAW; only its rendered form is bounded.
+    // round 2): the app mark and the complete plan badge come FIRST; the
+    // SESSION TITLE keeps a minimum recognizable floor and up to 8 content
+    // cells, while yieldable default/info extension badges yield atomically
+    // tail-to-head to return room to the title (protected warning/error/
+    // success badges never yield). The title is projected onto one physical
+    // row at this display boundary (complete terminal sequences stripped, line
+    // breaks/tabs normalized, remaining controls dropped) and cell-width
+    // truncated. The semantic `sessionTitleText` stays RAW; only its rendered
+    // form is bounded.
     const appMark = '🐋  dsh-pi-tui'
     const planText = '[plan]'
     // A STATE badge is shown whole or dropped — never half-cut (so narrow
     // terminals cannot render `[pla…`).
     const includePlan = this.planMode && visibleWidth(appMark) + planText.length + 1 <= this.terminal.columns
     const beforeTitle = `${appMark}${includePlan ? ` ${color.warning(planText)}` : ''}`
-    // The extension badge run is budgeted BEFORE the title (a long title must
-    // never starve it): it gets every cell the fixed chrome leaves. When that
-    // is ZERO the outlet's min-1 budget would append a stray `…` the final
-    // width bound then clips — cutting a whole state badge's closing bracket —
-    // so the run is not appended at all and the fixed chrome owns the row.
-    const extensionRoom = this.terminal.columns - visibleWidth(beforeTitle)
-    this.extensionHost?.setHeaderBudget(Math.max(1, extensionRoom))
-    const extensionBadges = extensionRoom >= 1 ? (this.extensionHost?.headerBadgeText() ?? '') : ''
+    // The extension badge run gets every cell the fixed chrome leaves; a
+    // zero budget renders no badge run (never a stray `…` clipping a whole
+    // badge), and default/info badges yield atomically for the title target.
     const titleText = sanitizedPhysicalLine(this.sessionTitleText)
-    const title = titleText === '' ? '' : ` · ${color.textMuted(titleText)}`
+    const titleFullWidth = titleText === '' ? 0 : 3 + visibleWidth(titleText)
+    const titleFloor = titleText === '' ? 0 : minMeaningfulTitleWidth(titleText, titleFullWidth)
+    const titleTarget = titleText === ''
+      ? 0
+      : Math.max(titleFloor, Math.min(titleFullWidth, 3 + MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS))
+    const extensionRoom = this.terminal.columns - visibleWidth(beforeTitle)
+    this.extensionHost?.setHeaderBudget(Math.max(0, extensionRoom), titleTarget, titleFloor)
+    const extensionBadges = extensionRoom >= 1 ? (this.extensionHost?.headerBadgeText() ?? '') : ''
     const titleBudget = this.terminal.columns - visibleWidth(beforeTitle) - visibleWidth(extensionBadges)
-    const fittedTitle = title === '' || titleBudget <= 0 ? '' : truncateToWidth(title, titleBudget, '…')
+    const fittedTitle = titleText === '' || titleBudget < titleFloor
+      ? ''
+      : titleFullWidth <= titleBudget
+        ? ` · ${color.textMuted(titleText)}`
+        : ` · ${color.textMuted(truncateToWidth(titleText, titleBudget - 3, '…'))}`
     // Belt-and-braces: the composed row can never exceed the terminal width
     // (a degenerate terminal narrower than the app mark included).
     this.header.setText(truncateToWidth(
