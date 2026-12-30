@@ -38,6 +38,11 @@ function splitFrame(frame: string): { composer: string; below: string } {
   return splitComposerRegion(frame) ?? { composer: '', below: '' }
 }
 
+/** Whether a Client-local path completion list is painted below the editor. */
+function hasPathCompletion(frame: string): boolean {
+  return splitFrame(frame).below.split('\n').some(line => line.trimStart().startsWith('→ '))
+}
+
 async function waitForFrame(
   client: SplitProcessClient,
   predicate: (frame: string) => boolean,
@@ -216,6 +221,20 @@ async function stageAttachment(
         && continuations.every(line => line.startsWith('  '))
         && continuations.map(line => line.slice(2)).join('') === filePath)
   }, `${label}: typed ${command}`)
+  // Typing a Client-local path opens the path-completion list below the
+  // editor; Enter from that menu accepts the completion instead of submitting
+  // the command. Wait for the suggestion row, dismiss it through the editor's
+  // autocomplete-cancel path, then submit the exact draft.
+  await waitForFrame(client, frame => hasPathCompletion(frame), `${label}: path completion`)
+  await client.press('Escape')
+  await waitForFrame(client, frame => {
+    if (hasPathCompletion(frame)) return false
+    const [first, ...continuations] = splitFrame(frame).composer.split('\n').map(line => line.trimEnd())
+    return (first === `❯ ${draft}` && continuations.length === 0)
+      || (first === `❯ ${command}` && continuations.length > 0
+        && continuations.every(line => line.startsWith('  '))
+        && continuations.map(line => line.slice(2)).join('') === filePath)
+  }, `${label}: dismissed path completion`)
   await client.press('Enter')
   const pattern = placeholderKind === 'image' ? /\[image #\d+ \([^)]+\)\]/u : /\[file #\d+ \([^)]+\)\]/u
   const frame = await waitForFrame(

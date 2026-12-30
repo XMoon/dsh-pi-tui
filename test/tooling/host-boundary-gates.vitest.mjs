@@ -28,6 +28,16 @@ test('Source Mode runs the Remote fixture after the vendored build, without dupl
   assert.ok(jobs['client-family-compat'].steps.some(step => step.run === 'pnpm compat:dsh:client-family'))
 })
 
+test('npm Split qualification builds the vendored pi-tui before running split tests', () => {
+  const { jobs } = parseYaml(readFileSync(CI_WORKFLOW, 'utf8'))
+  for (const name of ['split-process-core', 'split-process', 'split-process-upgrade']) {
+    const steps = jobs[name].steps
+    const build = steps.findIndex(step => step.run === 'pnpm build:fork')
+    const run = steps.findIndex(step => step.run === 'bash scripts/ci-split-qualification.sh')
+    assert.ok(build >= 0 && run > build, `${name} must build vendored pi-tui before Split tests`)
+  }
+})
+
 // ── deprecated synchronous Session history reader freeze (WP2) ─────────────
 
 /** Write one synthetic source file under a temp root at `relPath`. */

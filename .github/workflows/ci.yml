@@ -1205,6 +1205,8 @@ jobs:
           install: false
       - name: Prepare DSH dependency environment
         run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Build vendored pi-tui before Split qualification
+        run: pnpm build:fork
       - name: Allocate private qualification directories
         run: |
           set -euo pipefail
@@ -1293,6 +1295,8 @@ jobs:
           install: false
       - name: Prepare DSH dependency environment
         run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Build vendored pi-tui before Split qualification
+        run: pnpm build:fork
       - name: Allocate private qualification directories
         run: |
           set -euo pipefail
@@ -1424,6 +1428,8 @@ jobs:
           install: false
       - name: Prepare DSH dependency environment
         run: node scripts/ci-deps.mjs --mode npm --workspace "$GITHUB_WORKSPACE"
+      - name: Build vendored pi-tui before Split qualification
+        run: pnpm build:fork
       - name: Allocate private qualification directories
         run: |
           set -euo pipefail
