@@ -35,6 +35,11 @@ import {
 } from '@xmoon76/pi-tui'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
+import {
+  DETAIL_PROSE_MAX_WIDTH,
+  DETAIL_READABLE_MAX_WIDTH,
+  elasticDualListWidth,
+} from '../presentation/dual-pane-layout.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { TextSearchIndex, type SearchKeys } from '@deepseek-ai/dsh-util-text-search'
@@ -112,9 +117,9 @@ const FILTER_LABELS: Record<PluginListFilter, string> = {
   available: 'Available',
 }
 
-/** Compact source-labelled Client status for the real 30-42-column List pane.
- *  The full words live in the Detail; the List keeps the host chip and adds
- *  this second labelled fact only when the actual painted width is safe. */
+/** Compact source-labelled Client status for the List pane. The full words
+ *  live in the Detail; the List keeps the host chip and adds this second
+ *  labelled fact only when the actual painted width is safe. */
 const CLIENT_LIST_LABELS: Readonly<Record<CurrentClientPluginStatus, string>> = Object.freeze({
   ACTIVE: 'act',
   PENDING: 'pend',
@@ -2602,19 +2607,14 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
       return `${color.textDim('Search: ')}${input[0] ?? ''}`
     }
     const query = this.query === '' ? '/' : sanitizedPhysicalLine(this.query)
-    const painted = composeEdge(
-      `${color.textDim('Search: ')}${color.text(query)}`,
-      this.filterChips(),
-      plan.width,
-    )
     const text = this.query === '' ? 'Search: /' : `Search: ${query}`
-    targets.push({ kind: 'search', value: 'search', row, startCol: 0, endCol: visibleWidth(text) })
-    // The chips are painted only when the whole row fits beside the search
-    // field; their hit targets are computed from the REAL painted columns.
-    const rendered = this.filterChips()
-    const start = plan.width - visibleWidth(rendered)
-    if (start >= visibleWidth(text) + 1) {
-      let column = start
+    const searchStyled = `${color.textDim('Search: ')}${color.text(query)}`
+    const searchLen = visibleWidth(text)
+    const chipsRendered = this.filterChips()
+    const chipsLen = visibleWidth(chipsRendered)
+    targets.push({ kind: 'search', value: 'search', row, startCol: 0, endCol: Math.min(plan.width, searchLen) })
+    const registerFilters = (chipsStart: number): void => {
+      let column = chipsStart
       for (const filter of FILTERS) {
         const label = FILTER_LABELS[filter]
         const width = visibleWidth(label)
@@ -2622,7 +2622,22 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
         column += width + 3
       }
     }
-    return painted
+    if (!plan.dual) {
+      const chipsStart = plan.width - chipsLen
+      if (chipsStart >= searchLen + 1) registerFilters(chipsStart)
+      return composeEdge(searchStyled, chipsRendered, plan.width)
+    }
+    if (searchLen + 2 + chipsLen <= plan.leftWidth) {
+      const chipsStart = plan.leftWidth - chipsLen
+      registerFilters(chipsStart)
+      return fit(composeEdge(searchStyled, chipsRendered, plan.leftWidth), plan.width)
+    }
+    if (searchLen + 2 + chipsLen <= plan.width) {
+      const chipsStart = searchLen + 2
+      registerFilters(chipsStart)
+      return fit(`${searchStyled}  ${chipsRendered}`, plan.width)
+    }
+    return fit(searchStyled, plan.width)
   }
 
   private filterChips(): string {
@@ -2904,11 +2919,20 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
     const busy = busyValue === card.value
       || card.rows.some(row => busyValue === rowToggleValue(row.entryId))
     const chip = busy ? 'busy' : cardStatusChip(card)
-    let chipText = chip === undefined ? '' : `[${chip}]`
-    // R8-E PR-4: the second, independently labelled Client signal only when the
-    // pane is wide enough; a narrow pane drops this secondary chip (the Detail
-    // still carries both facts verbatim).
-    if (card.target === 'bundle' && width >= 38) {
+    const baseChip = chip === undefined ? '' : `[${chip}]`
+    const batchOutcome = card.target === 'bundle'
+      ? this.controller.batchUpdateCheckView()?.outcomes.get(card.name)
+      : undefined
+    const updateHint = batchOutcome?.kind === 'updates'
+      ? `${batchOutcome.count} ${batchOutcome.count === 1 ? 'update' : 'updates'}`
+      : undefined
+    const appendChip = (current: string, next: string): string =>
+      current === '' ? next : `${current} · ${next}`
+    // R8-E PR-4: the independently labelled Client signal is kept only when
+    // the complete chip budget (including any update hint) leaves the name its
+    // readable 22-cell floor; otherwise the Detail still carries the Client fact.
+    let clientText: string | undefined
+    if (card.target === 'bundle') {
       const source = this.clientExtensions()
       if (source !== undefined) {
         const client = classifyCurrentClientPluginStatus(
@@ -2918,16 +2942,20 @@ export class PluginManagerWorkspacePanel implements Component, Focusable {
           source.observation(),
         )
         const compact = CLIENT_LIST_LABELS[client.status]
-        chipText = chipText === '' ? `[Client:${compact}]` : `${chipText} · Client:${compact}`
+        clientText = baseChip === '' ? `[Client:${compact}]` : `Client:${compact}`
       }
     }
-    const batchOutcome = card.target === 'bundle'
-      ? this.controller.batchUpdateCheckView()?.outcomes.get(card.name)
-      : undefined
-    if (batchOutcome?.kind === 'updates') {
-      const hint = `${batchOutcome.count} ${batchOutcome.count === 1 ? 'update' : 'updates'}`
-      chipText = chipText === '' ? hint : `${chipText} · ${hint}`
-    }
+    const candidateWithClient = clientText === undefined
+      ? undefined
+      : updateHint === undefined
+        ? appendChip(baseChip, clientText)
+        : appendChip(appendChip(baseChip, clientText), updateHint)
+    let chipText = candidateWithClient !== undefined
+      && width - 2 - (visibleWidth(candidateWithClient) + 1) >= 22
+      ? candidateWithClient
+      : updateHint === undefined
+        ? baseChip
+        : appendChip(baseChip, updateHint)
     let chipWidth = visibleWidth(chipText)
     // The floor guarantee: at an absurdly narrow width the chip yields WHOLE
     // rather than being cut by the line fit.
@@ -4261,10 +4289,17 @@ function planChrome(viewport: PluginContentViewport, view: PluginWorkspaceView, 
     && (view === 'list' || view === 'details')
     && width >= DUAL_MIN_COLUMNS
     && bodyRows >= 6
-  // The fixed split (§3.2): 42% of the pair, clamped to 30..42 columns. The
-  // 76-column floor above keeps the right pane at >= 24 columns by
-  // construction, so no second admission test is needed.
-  const leftWidth = dual ? Math.min(42, Math.max(30, Math.floor((width - COLUMN_GAP) * 0.42))) : width
+  // The elastic split: keep the 30-column floor and 36-column Detail floor,
+  // then widen with the body up to the Settings rows width.
+  const leftWidth = dual
+    ? elasticDualListWidth(width, {
+        minListWidth: 30,
+        maxListWidth: 70,
+        minDetailWidth: 36,
+        ratio: 0.42,
+        gutter: COLUMN_GAP,
+      })
+    : width
   const rightWidth = dual ? width - leftWidth - COLUMN_GAP : width
   return {
     width,
@@ -4372,14 +4407,14 @@ function detailLines(detail: PluginDetailView, width: number, focused: boolean, 
     lines.push('')
     lines.push(color.textDim(group.title === 'Status' ? '‣ Status' : group.title))
     for (const fact of group.facts) {
-      // Ordinary facts read in at most 64 cells and explanatory prose in at
-      // most 72; a long Source identity keeps the real grant. Wrapping never
+      // Ordinary facts read in at most 88 cells and explanatory prose in at
+      // most 96; a long Source identity keeps the real grant. Wrapping never
       // truncates the value.
       const factWidth = group.title === 'Description'
-        ? Math.min(width, 72)
+        ? Math.min(width, DETAIL_PROSE_MAX_WIDTH)
         : fact.label === 'Source'
           ? width
-          : Math.min(width, 64)
+          : Math.min(width, DETAIL_READABLE_MAX_WIDTH)
       lines.push(...factLines(fact.label, fact.value, fact.tone, factWidth))
     }
   }

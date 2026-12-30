@@ -603,9 +603,11 @@ test('the dual Applications wheel follows the painted region and the gutter stay
   await h.vt.waitForRender()
   const before = h.view()
   // The two-cell gutter between the painted panes owns no scroll.
-  // Categories rail + 34-cell List => the page-local 2-cell gutter is at x=58..59.
-  await sgrWheel(h, 'down', 58, 5)
-  assert.equal(h.view(), before, 'the gutter wheel changes nothing')
+  // Categories rail + 39-cell elastic List => the page-local 2-cell gutter is at x=63..64.
+  for (const x of [63, 64] as const) {
+    await sgrWheel(h, 'down', x, 5)
+    assert.equal(h.view(), before, `the gutter wheel at x=${String(x)} changes nothing`)
+  }
   // Over the List the List scrolls; the selected row may leave the viewport and
   // the Open hint must disappear with it.
   await sgrWheel(h, 'down', 30, 5)

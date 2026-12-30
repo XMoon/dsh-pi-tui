@@ -807,7 +807,7 @@ async function closeWorkspace(h: Harness): Promise<void> {
 }
 
 test('the workspace row reports the configured providers and opens the Web page focused', async t => {
-  const h = setup()
+  const h = setup({ columns: 160 })
   t.onTestFinished(h.dispose)
   h.invoke('settings')
   await h.vt.waitForRender()
@@ -1513,7 +1513,7 @@ test('a settled unknown in the list is not a Detail task seat: a clean parent ch
     frame.includes('Could not confirm save') && !frame.includes('Saving…'))
   assert.deepEqual(h.writes, ['searchBilling:account'], 'the exact billing mutation was accepted')
   assert.equal(h.store.web.api.searchBilling, 'account')
-  assert.ok(unknown.includes('the Host readback after the write was unavailable'),
+  assert.ok(detailPaneText(h.vt).includes('the Host readback after the write was unavailable'),
     `the Detail states what could not be observed:
 ${unknown}`)
   assert.doesNotMatch(unknown, /Saved/u, 'an unreadable read-back is never a save')
@@ -1794,7 +1794,7 @@ test('an EXTERNAL provider change after the page read is never overwritten by a 
     frame.includes('Could not save') && !frame.includes('Saving…'))
   assert.deepEqual(h.writes, [], 'the stale base never dispatches a Host write')
   assert.equal(h.store.web.searchProvider, 'acme-search', 'the external custom route is preserved')
-  assert.match(refused, /the Host Web selection changed since the page read it/u,
+  assert.match(detailPaneText(h.vt), /the Host Web selection changed since the page read it/u,
     `the refusal states the stale decision no longer describes the Host:\n${refused}`)
   assert.match(refused, /Current: acme-search/u, 'the fresh authority facts replace the stale snapshot')
 })
@@ -2388,7 +2388,7 @@ test('the delegated Confirm re-proves the LIVE authority and revokes a stale ges
 })
 
 test('a wide Detail whose candidate is cropped by a long verdict publishes no Confirm target', async () => {
-  // width 100 = wide layout: the Detail column is 64 cells while the bar's
+  // width 100 = wide layout: the Detail column is 57 cells while the bar's
   // projection used to wrap at the full 100. A 200-cell verdict therefore
   // cropped the highlighted candidate in the REAL Detail pane while the
   // full-width projection still called it visible.
@@ -2497,7 +2497,7 @@ test('a wide Detail wheel onto the candidate row keeps the bar and the activatio
   }
   try {
     page.focused = true
-    page.setWebWorkbenchGrant({ width: 100, rows: 5, barWidth: 100, allowDual: true }) // the wide Detail column is 64 cells
+    page.setWebWorkbenchGrant({ width: 100, rows: 5, barWidth: 100, allowDual: true }) // the wide Detail column is 57 cells
     page.render(100)
     page.handleInput('\r') // provider Detail
     page.render(100)
@@ -2508,9 +2508,9 @@ test('a wide Detail wheel onto the candidate row keeps the bar and the activatio
     page.handleInput('\x1b[6~') // PgDn once (a full Detail page)
     page.render(100)
     for (let step = 0; step < 2; step += 1) {
-      // Wheel inside the Detail column (x = 40 is past the 34-cell list).
+      // Wheel inside the Detail column (x = 45 is past the 41-cell List + gutter).
       page.handleMouse({
-        type: 'wheel', button: 'none', x: 40, y: 1, screenX: 40, screenY: 1,
+        type: 'wheel', button: 'none', x: 45, y: 1, screenX: 45, screenY: 1,
         width: 100, height: 6, shift: false, alt: false, ctrl: false, wheelDelta: 1,
       })
       page.render(100)
@@ -2930,7 +2930,7 @@ test('a stale restore gesture is refused with ZERO writes after another Writer m
   await key(h, ENTER)
   const refused = await settlePainted(h, 'the stale restore refusal', frame =>
     frame.includes('Could not save') && !frame.includes('Saving…'))
-  assert.match(refused, /the Host Web settings section changed since the page read it/u)
+  assert.match(detailPaneText(h.vt), /the Host Web settings section changed since the page read it/u)
   assert.deepEqual(h.writes, [], 'a stale clear gesture writes NOTHING')
   assert.equal(h.store.web.searchProvider, 'deepseek-official', 'the external value is preserved')
 })
@@ -2949,7 +2949,7 @@ test('a restore gesture is refused when the deployment selection changed under i
   await key(h, ENTER)
   const refused = await settlePainted(h, 'the deployment-change refusal', frame =>
     frame.includes('Could not save') && !frame.includes('Saving…'))
-  assert.match(refused, /the Host Web selection changed since the page read it/u)
+  assert.match(detailPaneText(h.vt), /the Host Web selection changed since the page read it/u)
   assert.deepEqual(h.writes, [], 'a gesture decided against another deployment default writes NOTHING')
   assert.equal(h.store.web.providerSelection.search.baseId, 'deepseek-official')
 })
@@ -2983,7 +2983,7 @@ test('a restore whose read-back is unreadable is Could not confirm save, never S
   releaseReadback()
   const unknown = await settlePainted(h, 'the unreadable restore read-back', frame =>
     frame.includes('Could not confirm save') && !frame.includes('Saving…'))
-  assert.match(unknown, /the Host readback after the write was unavailable/u)
+  assert.match(detailPaneText(h.vt), /the Host readback after the write was unavailable/u)
   assert.doesNotMatch(unknown, /Saved/u)
   assert.deepEqual(h.writes, ['restore-fetch'], 'the official unset really ran')
 })
@@ -3284,7 +3284,7 @@ test('a mounted Web page binds the REAL RemoteConfigPort capture to the target n
     frame.includes('Could not save') && !frame.includes('Saving…'))
   assert.equal(remote.mutateCalls.length, callsBefore, 'the stale capture dispatches ZERO target mutations')
   assert.equal((remote.namespaces.get('web')!.value as Record<string, unknown>).searchProvider, 'deepseek-official')
-  assert.match(refused, /the Host Web settings section changed since the page read it/u)
+  assert.match(detailPaneText(h.vt), /the Host Web settings section changed since the page read it/u)
 
   // A fresh explicit gesture reads the NEW authority and writes exactly once.
   await key(h, 'r')
@@ -3580,10 +3580,11 @@ test('a rejected child click never steals the rail seat; a real row click does',
   const contentRow = headerRow + 1
   // The 2-cell child gutter and the passive Detail carry no target. Neither a
   // completed click there nor a row-to-row mismatch may steal the rail seat.
-  pointerClick(h, contentRow, listStart + 34)
+  // At 120 columns the child bodyWidth is 96, so the elastic List is 39 cells.
+  pointerClick(h, contentRow, listStart + 39)
   await h.vt.waitForRender()
   assert.match(h.view(), /\[Categories \(10\)\]/u, 'the gutter never steals the rail seat')
-  pointerClick(h, contentRow, listStart + 34 + 2 + 10)
+  pointerClick(h, contentRow, listStart + 39 + 2 + 10)
   await h.vt.waitForRender()
   assert.match(h.view(), /\[Categories \(10\)\]/u, 'the passive Detail has no action target')
   h.vt.sendInput(`\x1b[<0;${listStart + 2 + 1};${contentRow + 1}M`)
@@ -3599,6 +3600,58 @@ test('a rejected child click never steals the rail seat; a real row click does',
   assert.match(h.view(), /\[Web Search \/ Fetch\]/u, 'the real row click takes the child list seat')
   assert.match(h.view(), /Open \[Enter\]/u)
   assert.equal(h.readCount(), readsBefore, 'pointer seat transitions start no Host read')
+})
+
+test('the 200-column Web workbench aligns its widened List, gutter and Detail targets', async t => {
+  const h = setup({ columns: 200, rows: 20 })
+  t.onTestFinished(h.dispose)
+  await openWebPage(h)
+  const lines = (): string[] => h.view().split('\n')
+  const headerRow = lines().findIndex(line => line.includes('Current / Detail'))
+  assert.ok(headerRow >= 0, `the dual pane header must be painted:\n${h.view()}`)
+  const header = lines()[headerRow]!
+  const label = header.indexOf('Web Search / Fetch')
+  const listStart = header[label - 1] === '[' ? label - 1 : label
+  const detailStart = header.indexOf('Current / Detail')
+  assert.equal(detailStart - listStart, 68 + 2, 'the elastic 68-cell List is followed by the 2-cell gutter')
+  const contentRow = headerRow + 1
+  assert.equal(lines()[contentRow]!.indexOf('Current: DeepSeek server-side search'), detailStart,
+    'the body Detail text starts at the widened pane boundary')
+
+  const before = h.view()
+  for (const x of [detailStart - 2, detailStart - 1] as const) {
+    h.vt.sendInput(`\x1b[<65;${x + 1};${contentRow + 1}M`)
+    await h.vt.waitForRender()
+    assert.equal(h.view(), before, `the gutter wheel at x=${String(x)} is inert`)
+  }
+
+  await key(h, '\t') // hand the Detail the active device
+  const optionRow = lines().findIndex(line => line.slice(detailStart).includes('DeepSeek Search API · explicit'))
+  assert.ok(optionRow >= 0, `the Search API option must be painted:\n${h.view()}`)
+  const optionBefore = h.view()
+  pointerClick(h, optionRow, detailStart - 1)
+  await h.vt.waitForRender()
+  assert.equal(h.view(), optionBefore, 'a gutter click never reaches the Detail option')
+  await settlePointerClick(h)
+  pointerClick(h, optionRow, detailStart + 1)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /› DeepSeek Search API/u, 'the painted Detail option starts at the new boundary')
+  assert.deepEqual(h.writes, [], 'selecting a Detail option is a local draft only')
+
+  const detailWidth = 200 - detailStart
+  const serverSideRow = lines().findIndex(line => line.slice(detailStart).includes('DeepSeek server-side search [current]'))
+  assert.ok(serverSideRow >= 0, `the server-side option must be painted:\n${h.view()}`)
+  pointerClick(h, serverSideRow, detailStart + detailWidth - 1)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /› DeepSeek server-side search/u,
+    'the right half of the widened Detail target is clickable')
+  assert.deepEqual(h.writes, [], 'the right-edge click is also a local draft only')
+
+  await key(h, '\t') // return the keyboard to the List
+  const listBefore = h.view()
+  h.vt.sendInput(`\x1b[<65;${listStart + 5 + 1};${contentRow + 1}M`)
+  await h.vt.waitForRender()
+  assert.notEqual(h.view(), listBefore, 'the wheel over the widened List changes its selection')
 })
 
 test('a passive single-region wheel moves the visible list, never the hidden Detail', async t => {

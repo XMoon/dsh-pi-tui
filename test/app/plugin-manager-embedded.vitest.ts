@@ -2041,8 +2041,8 @@ test('the 200-column plugin page runs a pointer-only browse and never mistakes a
   await contentFocus(harness)
   const split = harness.panel.contentLayout()
   assert.equal(split.dual, true, 'the 200x40 child admits the business pair')
-  assert.equal(split.leftWidth, 42, 'the fixture list keeps its frozen local split')
-  assert.equal(split.rightWidth, 124, 'the Details column wins the widened remainder')
+  assert.equal(split.leftWidth, 69, 'the 200-column list expands to its elastic width')
+  assert.equal(split.rightWidth, 97, 'the Details column keeps the widened remainder')
   assert.equal(columnOf(harness, rowOf(harness, 'Search: /'), 'Search: /'), 32, 'the child body starts after the 30-cell rail + gutter')
   const reads = harness.snapshotCalls()
 
@@ -2081,7 +2081,8 @@ test('the 200-column plugin page runs a pointer-only browse and never mistakes a
   // same word are the fork's text-selection double-click, not a disclosure.
   await clickCell(harness, cardRow, cardColumn + 20)
   assert.equal(harness.panel.currentView(), 'details', 'the fresh second gesture opens Details')
-  assert.equal(columnOf(harness, rowOf(harness, '[Details]'), '[Details]'), 76, 'the real Details column starts at x=76')
+  assert.equal(columnOf(harness, rowOf(harness, '[Details]'), '[Details]'), 32 + split.leftWidth + 2,
+    'the real Details column starts after the elastic List and 2-cell gutter')
 
   // 5) The visible Remove… action opens the full-width confirmation; clicking
   // its Cancel row returns to Details with ZERO mutation.
@@ -2110,7 +2111,7 @@ test('the 200-column plugin page runs a pointer-only browse and never mistakes a
   }
   assert.equal(harness.panel.focused, true, 'the outer 2-cell gutter never takes the rail owner')
   const innerGutterBefore = harness.panel.selectedCardValue()
-  for (const x of [74, 75] as const) {
+  for (const x of [32 + split.leftWidth, 32 + split.leftWidth + 1] as const) {
     await clickCell(harness, gutterRow, x)
   }
   assert.equal(harness.panel.selectedCardValue(), innerGutterBefore, 'the inner 2-cell gutter never selects a card')
@@ -2136,7 +2137,7 @@ test('the 200-column short frame scrolls only the painted pane and keeps gutters
   await contentFocus(harness)
   const split = harness.panel.contentLayout()
   assert.equal(split.dual, true, '7 real business body rows keep the pair')
-  assert.equal(split.leftWidth, 42)
+  assert.equal(split.leftWidth, 69)
   const selected = harness.panel.selectedCardValue()
   const listOf = (frame: readonly string[]): string[] => frame.map(line => sliceCells(line, 32, split.leftWidth))
   const detailOf = (frame: readonly string[]): string[] => frame.map(line => sliceCells(line, 32 + split.leftWidth + 2, split.rightWidth))
@@ -2158,7 +2159,14 @@ test('the 200-column short frame scrolls only the painted pane and keeps gutters
 
   const frozen = harness.view()
   // The shared header, the ONE physical bar and BOTH 2-cell gutters are inert.
-  for (const [row, column] of [[3, 100], [frameRows(harness).length - 1, 10], [5, 30], [5, 31], [5, 74], [5, 75]] as const) {
+  for (const [row, column] of [
+    [3, 100],
+    [frameRows(harness).length - 1, 10],
+    [5, 30],
+    [5, 31],
+    [5, 32 + split.leftWidth],
+    [5, 32 + split.leftWidth + 1],
+  ] as const) {
     wheel(harness, row, column)
     await harness.waitForFrame()
     assert.equal(harness.view(), frozen, `the wheel at (${row}, ${column}) owns no scroll`)
@@ -2173,6 +2181,181 @@ test('the 200-column short frame scrolls only the painted pane and keeps gutters
   assert.notDeepEqual(frameRows(harness).slice(4, 11).map(line => sliceCells(line, 0, 30)), initial.slice(4, 11).map(line => sliceCells(line, 0, 30)),
     'the rail scrolled under the pointer')
   assert.deepEqual(detailOf(frameRows(harness)), detailOf(afterDetail), 'the rail wheel never moved the Details column')
+  harness.app.dispose()
+})
+
+test('the 200-column plugin list anchors filters to the list and keeps long names readable', async () => {
+  const longName = '@vendor/very-long-package-name-readable'
+  const harness = await open({
+    columns: 200,
+    rows: 40,
+    bundles: [
+      bundle({ name: longName, enabled: true, installed: true, source: 'file:/tmp/long' }),
+      bundle({ name: '@vendor/disabled-filter', enabled: false, installed: true, source: 'file:/tmp/disabled' }),
+      bundle({
+        name: '@vendor/available-filter',
+        official: true,
+        availability: 'missing',
+        installed: false,
+        enabled: false,
+        optional: true,
+        removable: false,
+        source: undefined,
+      }),
+    ],
+    plugins: [],
+  })
+  await contentFocus(harness)
+  const split = harness.panel.contentLayout()
+  assert.equal(split.leftWidth, 69)
+  const bodyStart = columnOf(harness, rowOf(harness, 'Search: /'), 'Search: /')
+  assert.equal(bodyStart, 32)
+  const row = frameRows(harness).find(line => line.includes(longName))
+  assert.ok(row !== undefined, `the long package name must be painted:\n${harness.view()}`)
+  assert.ok(!row.includes('…'), `the 69-cell List keeps the long package name whole: ${row}`)
+  const filterRow = rowOf(harness, 'Search: /')
+  const filterLine = frameRows(harness)[filterRow]!
+  const availableCol = filterLine.indexOf('Available')
+  assert.ok(availableCol >= bodyStart, `the filter row stays in the child body: ${filterLine}`)
+  assert.ok(availableCol + visibleWidth('Available') <= bodyStart + split.leftWidth,
+    `the filter chips end at the List right edge: ${filterLine}`)
+
+  const clickFilter = async (label: string, check: () => void): Promise<void> => {
+    const rowIndex = rowOf(harness, 'Search: /')
+    const column = columnOf(harness, rowIndex, label)
+    await clickCell(harness, rowIndex, column + 1)
+    check()
+    assert.equal(harness.snapshotCalls(), 1, `${label} stays a local projection`)
+  }
+  await clickFilter('Enabled', () => {
+    assert.match(harness.view(), /@vendor\/very-long-package-name-readable/u)
+    assert.doesNotMatch(harness.view(), /@vendor\/disabled-filter/u)
+    assert.doesNotMatch(harness.view(), /@vendor\/available-filter/u)
+  })
+  await clickFilter('Installed', () => {
+    assert.match(harness.view(), /@vendor\/disabled-filter/u)
+    assert.doesNotMatch(harness.view(), /@vendor\/available-filter/u)
+  })
+  await clickFilter('Available', () => {
+    assert.match(harness.view(), /@vendor\/available-filter/u)
+    assert.match(harness.view(), /@vendor\/disabled-filter/u)
+    assert.doesNotMatch(harness.view(), /@vendor\/very-long-package-name-readable/u)
+  })
+  await clickFilter('All', () => {
+    assert.match(harness.view(), /@vendor\/very-long-package-name-readable/u)
+    assert.match(harness.view(), /@vendor\/available-filter/u)
+  })
+
+  harness.vt.sendInput('/')
+  await harness.waitForFrame()
+  harness.vt.sendInput('x'.repeat(170))
+  await harness.waitForFrame()
+  harness.vt.sendInput('\r')
+  await harness.waitForFrame()
+  const longQueryRow = rowOf(harness, 'Search: xxx')
+  const longQueryLine = frameRows(harness)[longQueryRow]!
+  assert.doesNotMatch(longQueryLine, /Available|Enabled|Installed/u, 'a full-width query drops the filter chips whole')
+  const panelInternals = harness.panel as unknown as {
+    readonly paintedTargets: readonly { readonly kind: string; readonly endCol: number }[]
+  }
+  const contentWidth = split.leftWidth + 2 + split.rightWidth
+  const searchTarget = panelInternals.paintedTargets.find(target => target.kind === 'search')
+  assert.ok(searchTarget !== undefined)
+  assert.ok(searchTarget.endCol <= contentWidth, `the search target must stay inside ${String(contentWidth)} cells`)
+  assert.equal(panelInternals.paintedTargets.some(target => target.kind === 'filter'), false,
+    'omitted filter chips register no filter target')
+  await clickCell(harness, longQueryRow, bodyStart + contentWidth - 1)
+  assert.match(bar(harness), /Enter apply/u, 'the capped search target still covers the painted search row')
+  harness.app.dispose()
+})
+
+test('a 160-column batch update hint keeps a bundle name above the 22-cell floor', async () => {
+  const name = '@vendor/readable-plugin-1'
+  const source: import('../../src/app/client-extensions/mount-owner.ts').ClientExtensionObservationSource = {
+    observation: () => [{ packageName: name, phase: 'active', entryId: 'client-a', configRevision: 1 }],
+    revision: () => 1,
+    subscribe: () => () => {},
+  }
+  const harness = await open({
+    columns: 160,
+    rows: 40,
+    bundles: [bundle({
+      name,
+      enabled: true,
+      installed: true,
+      update: 'registry',
+      version: '1.0.0',
+      source: 'file:/tmp/readable',
+    })],
+    plugins: [],
+    clientExtensions: () => source,
+    versionsImpl: async () => ({
+      status: 'listed',
+      installed: '1.0.0',
+      registry: 'https://registry.example/',
+      attempts: [{ registry: 'https://registry.example/' }],
+      versions: [
+        { version: '1.1.0', tags: ['latest'], prerelease: false, bundle: true },
+        { version: '1.2.0', tags: [], prerelease: false, bundle: true },
+      ],
+      omitted: 0,
+    }),
+  })
+  await contentFocus(harness)
+  assert.equal(harness.panel.contentLayout().leftWidth, 54)
+  assert.match(harness.view(), /Client:act/u, 'the initial wide List carries the compact Client status')
+  harness.vt.sendInput('U')
+  await harness.waitForViewport(view => view.includes('2 updates'), { message: 'the batch update hint did not paint' })
+  const split = harness.panel.contentLayout()
+  const bodyStart = columnOf(harness, rowOf(harness, 'Search: /'), 'Search: /')
+  const row = frameRows(harness)
+    .map(line => line.slice(bodyStart, bodyStart + split.leftWidth))
+    .find(line => line.includes(name))
+  assert.ok(row !== undefined, `the bundle row must stay painted:\n${harness.view()}`)
+  assert.match(row, /2 updates/u, 'the batch update hint stays visible')
+  assert.doesNotMatch(row, /Client:act/u, 'the secondary Client chip yields before the name budget')
+  assert.ok(!row.includes('…'), `the readable name is not abbreviated: ${row}`)
+  harness.app.dispose()
+})
+
+test('the 120-column plugin filter row follows the search field with aligned click targets', async () => {
+  const harness = await open({ columns: 120, rows: 40 })
+  await contentFocus(harness)
+  const split = harness.panel.contentLayout()
+  assert.equal(split.dual, true)
+  assert.equal(split.leftWidth, 39)
+  const bodyStart = columnOf(harness, rowOf(harness, 'Search: /'), 'Search: /')
+  assert.equal(bodyStart, 24)
+  const searchRow = rowOf(harness, 'Search: /')
+  const searchLen = visibleWidth('Search: /')
+  const allCol = columnOf(harness, searchRow, 'All')
+  assert.equal(allCol, bodyStart + searchLen + 2,
+    'the chips follow the search field by two cells when the 39-cell List cannot hold them')
+  assert.ok(allCol + visibleWidth('All · Enabled · Installed · Available') <= bodyStart + split.leftWidth + 2 + split.rightWidth)
+
+  const clickFilter = async (label: string, check: () => void): Promise<void> => {
+    const rowIndex = rowOf(harness, 'Search: /')
+    const column = columnOf(harness, rowIndex, label)
+    await clickCell(harness, rowIndex, column + 1)
+    check()
+    assert.equal(harness.snapshotCalls(), 1, `${label} stays a local projection`)
+  }
+  await clickFilter('Enabled', () => {
+    assert.doesNotMatch(harness.view(), /@vendor\/foo/u)
+    assert.doesNotMatch(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('Installed', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.doesNotMatch(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('Available', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.match(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('All', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.match(harness.view(), /\[available\]/u)
+  })
   harness.app.dispose()
 })
 

@@ -39,6 +39,7 @@ import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { ACTION_BAR_SEPARATOR } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
+import { elasticDualListWidth } from '../presentation/dual-pane-layout.ts'
 import type { ModelsInitialView } from './models-workspace-page.ts'
 import type { EmbeddedSpecialistPage, WebWorkbenchGrant } from './settings-workspace-panel.ts'
 
@@ -1378,11 +1379,17 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
   }
 
   private listColumnWidth(width: number): number {
-    return Math.min(34, Math.max(1, width))
+    return elasticDualListWidth(width, {
+      minListWidth: 34,
+      maxListWidth: 68,
+      minDetailWidth: 36,
+      ratio: 0.42,
+      gutter: 2,
+    })
   }
 
   /** The REAL Detail content width for the granted local projection. A dual
-   *  grant paints `List(34) | 2 | Details(rest)`; a single-region grant paints
+   *  grant paints `List(elastic) | 2 | Details(rest)`; a single-region grant paints
    *  its one region across the whole child body width. */
   private detailWidth(width: number, _bodyRows: number): number {
     if (!this.paintsBothRegions()) return width
@@ -1524,7 +1531,13 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
       }
       targets.push(...list.targets)
       if (detailActive) {
-        for (const target of detail.targets) targets.push({ ...target, startCol: target.startCol + listWidth + 2 })
+        for (const target of detail.targets) {
+          targets.push({
+            ...target,
+            startCol: target.startCol + listWidth + 2,
+            endCol: target.endCol + listWidth + 2,
+          })
+        }
       }
     } else if (this.region === 'list' || passiveSingle) {
       const list = this.renderList(facts, bodyWidth, bodyRows)

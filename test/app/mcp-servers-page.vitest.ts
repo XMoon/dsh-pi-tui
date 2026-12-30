@@ -255,6 +255,79 @@ test('the wide frame paints the list and the selected detail, one marker and no 
   assert.equal(lines.length, 20, 'the page fills its exact grant')
 })
 
+test('the 200-column MCP workbench widens the list, shows Source and aligns gutter/Detail routing', () => {
+  const longName = 'server-with-readable-name-12345'
+  const lastError = 'diagnostic '.repeat(12)
+  const rows = [
+    {
+      name: longName,
+      configured: true,
+      status: { state: 'failed' as const, reason: 'gave-up' as const, lastError },
+      source: 'Configured' as const,
+    },
+    ...Array.from({ length: 2 }, (_, index) => connected(`server-${String(index + 2)}`)),
+  ]
+  const { page, controller } = makePage(snapshot({ rows, selectedName: longName }))
+  const before = render(page, 200, 6)
+  const header = before.find(line => line.includes('Name'))
+  assert.ok(header !== undefined, `the list header must be painted:\n${before.join('\n')}`)
+  assert.match(header, /Name\s+Status\s+Source/u, 'the 68-cell List shows all three columns')
+  const listRow = before.slice(0, -1).map(line => line.slice(0, 68)).find(line => line.includes(longName))
+  assert.ok(listRow !== undefined, `the selected server row must be painted:\n${before.join('\n')}`)
+  assert.match(listRow, new RegExp(longName, 'u'), 'the widened List keeps the complete name')
+  assert.match(listRow, /Failed \(gave up\)/u)
+  assert.match(listRow, /Configured/u)
+  for (const line of before.slice(0, -1)) {
+    assert.equal(visibleWidth(line), 200)
+    assert.equal(line.slice(68, 70), '  ', 'the 2-cell gutter stays blank')
+  }
+  const errorRow = before.findIndex(line => line.includes('Last error:'))
+  assert.ok(errorRow >= 0, `the long error must be painted:\n${before.join('\n')}`)
+  assert.equal(before[errorRow]!.indexOf('Last error:'), 68 + 2,
+    'the Detail text starts exactly after the elastic List and gutter')
+  let maxErrorWidth = 0
+  for (let row = errorRow; row < before.length - 1; row += 1) {
+    const detail = before[row]!.slice(70).trimEnd()
+    if (!detail.includes('diagnostic') && !detail.startsWith('                  ')) break
+    if (detail.trim() === '') break
+    const detailWidth = visibleWidth(detail)
+    if (detail.includes('Last error:') || detail.trimStart().startsWith('diagnostic')) {
+      assert.ok(detailWidth <= 96, `the error stays within the 96-cell prose cap: ${detail}`)
+      maxErrorWidth = Math.max(maxErrorWidth, detailWidth)
+    }
+  }
+  assert.ok(maxErrorWidth > 64 && maxErrorWidth <= 96, 'the error uses the widened 88..96-cell readable range')
+
+  const base = mouseBase(200, 6)
+  const listRowIndex = before.slice(0, -1).findIndex(line => line.slice(0, 68).includes('server-2'))
+  assert.ok(listRowIndex >= 0)
+  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 68, y: listRowIndex })
+  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 69, y: listRowIndex })
+  assert.deepEqual(controller.calls, [], 'both gutter wheel cells are inert')
+  render(page, 200, 6)
+  page.handleMouse({ ...base, type: 'press', x: 68, y: listRowIndex })
+  page.handleMouse({ ...base, type: 'click', x: 68, y: listRowIndex })
+  assert.deepEqual(controller.calls, [], 'the gutter click selects nothing')
+
+  const middleBefore = render(page, 200, 6)
+  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 75, y: 1 })
+  const middleAfter = render(page, 200, 6)
+  assert.notDeepEqual(
+    middleAfter.map(line => line.slice(70)),
+    middleBefore.map(line => line.slice(70)),
+    'the wheel over the widened Detail scrolls it',
+  )
+  assert.deepEqual(controller.calls, [])
+  page.handleMouse({ ...base, type: 'wheel', wheelDelta: 1, x: 5, y: listRowIndex })
+  assert.deepEqual(controller.calls, ['move:1'], 'the wheel over the widened List selects')
+  const moved = render(page, 200, 6)
+  const thirdRowIndex = moved.slice(0, -1).findIndex(line => line.slice(0, 68).includes('server-3'))
+  assert.ok(thirdRowIndex >= 0)
+  page.handleMouse({ ...base, type: 'press', x: 5, y: thirdRowIndex })
+  page.handleMouse({ ...base, type: 'click', x: 5, y: thirdRowIndex })
+  assert.deepEqual(controller.calls, ['move:1', 'select:server-3'], 'a painted List-row click still selects')
+})
+
 test('the Detail explains a waiting authorization grant and its browser attempt', () => {
   const reasons = [
     ['missing', 'No saved OAuth grant'],

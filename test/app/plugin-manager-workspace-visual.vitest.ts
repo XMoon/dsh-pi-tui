@@ -945,13 +945,13 @@ test('the SAME Detail paints Host installed/selected and CURRENT Client status s
     },
   }
   const harness = await open({
-    columns: 120,
+    columns: 160,
     rows: 40,
     bundles: [bundle({ name: '@r8/a', enabled: true, installed: true })],
     plugins: [],
     clientExtensions: () => source,
   })
-  // The real 120-column Settings layout paints a 42-column List pane; the
+  // The real 160-column Settings layout paints an elastic 54-column List pane; the
   // source-labelled Client signal must be reachable BEFORE opening Detail.
   assert.match(harness.view(), /Client:act/u, 'the real wide List pane carries the compact Client status')
   harness.vt.sendInput('\r')
@@ -968,6 +968,22 @@ test('the SAME Detail paints Host installed/selected and CURRENT Client status s
   assert.match(harness.view(), /Client reason\s+apply failed/u)
   assert.match(harness.view(), /Client:err/u, 'the real List pane follows the same observation revision')
   assert.match(harness.view(), /Host profile\s+Selected/u, 'a Client error never rewrites the Host selection')
+
+  // At 120 columns the List is 39 cells: the Client suffix yields so the name
+  // keeps its readable floor, while the Detail still carries the Client state.
+  harness.vt.resize(120, 40)
+  await harness.waitForFrame()
+  const narrowLayout = harness.panel.contentLayout()
+  assert.equal(narrowLayout.leftWidth, 39)
+  const lines = harness.viewport().map(line => plain([line]))
+  const headerRow = lines.findIndex(line => line.includes('[Details]'))
+  assert.ok(headerRow >= 0, `the dual pane header must be painted:\n${harness.view()}`)
+  const listStart = lines[headerRow]!.indexOf('Plugins')
+  assert.ok(listStart >= 0)
+  const narrowList = lines.map(line => line.slice(listStart, listStart + narrowLayout.leftWidth)).join('\n')
+  assert.match(narrowList, /@r8\/a/u, 'the plugin name stays readable')
+  assert.doesNotMatch(narrowList, /Client:/u, 'the Client suffix does not squeeze the 39-cell List')
+  assert.match(harness.view(), /This Client \.\/tui\s+Error/u, 'the Detail keeps the Client state')
 
   // A present but EMPTY observation source is the initial inventory-read-failed
   // shape, not a proven negative opt-in.

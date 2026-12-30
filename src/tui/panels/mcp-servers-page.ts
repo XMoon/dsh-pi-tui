@@ -41,6 +41,7 @@ import type {
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
+import { DETAIL_PROSE_MAX_WIDTH, elasticDualListWidth } from '../presentation/dual-pane-layout.ts'
 import { color } from '../theme/runtime.ts'
 import type { EmbeddedSpecialistPage, WebWorkbenchGrant } from './settings-workspace-panel.ts'
 import {
@@ -56,8 +57,9 @@ export const MCP_SERVERS_PAGE_TITLE = 'MCP servers'
 /** The local region of the mounted workbench. */
 type McpPageRegion = 'list' | 'detail'
 
-/** The frozen 34-cell List column of the Adaptive Workbench. */
-const MCP_LIST_COLUMN_WIDTH = 34
+/** The elastic List column bounds of the Adaptive Workbench. */
+const MCP_LIST_MIN_WIDTH = 34
+const MCP_LIST_MAX_WIDTH = 68
 
 /** The official status word (never an invented `connected-ish` label). */
 export function mcpServerStatusText(status: McpManagedServerStatus): string {
@@ -309,7 +311,8 @@ function reconstruct(lines: readonly string[], breaks: readonly boolean[]): stri
 function wrapField(label: string, value: string, width: number, valueInk: (text: string) => string = color.text): string[] {
   const prefix = `${label}: `
   const prefixWidth = visibleWidth(prefix)
-  const valueWidth = Math.max(1, width - prefixWidth)
+  const fieldWidth = Math.min(width, DETAIL_PROSE_MAX_WIDTH)
+  const valueWidth = Math.max(1, fieldWidth - prefixWidth)
   const wrapped = wrapCellsHard(value, valueWidth, 1000)
   const lines: string[] = []
   for (let index = 0; index < wrapped.lines.length; index += 1) {
@@ -1150,8 +1153,9 @@ export class McpServersPage implements EmbeddedSpecialistPage {
       // ANY effective wheel input starts a new semantic frame — even a
       // boundary/no-op one or one a modal ignores.
       this.revokePointerGesture()
+      const listWidth = this.listColumnWidth(paint.width)
       if (event.y < this.listHeaderRows
-        && (!this.allowDual() || event.x < MCP_LIST_COLUMN_WIDTH)) return { handled: true }
+        && (!this.allowDual() || event.x < listWidth)) return { handled: true }
       if (this.modalOwned()) {
         if (this.searching && this.region === 'list' && !this.inDetailAt(event.x)) {
           this.moveSelection(event.wheelDelta < 0 ? -1 : 1, this.controller.snapshot())
@@ -1169,7 +1173,7 @@ export class McpServersPage implements EmbeddedSpecialistPage {
         this.scrollDetail(event.wheelDelta < 0 ? -1 : 1)
         return { handled: true }
       }
-      if (this.allowDual() && event.x < MCP_LIST_COLUMN_WIDTH) {
+      if (this.allowDual() && event.x < listWidth) {
         if (this.listItemRows.includes(event.y)) {
           this.moveSelection(event.wheelDelta < 0 ? -1 : 1, this.controller.snapshot())
         }
@@ -1485,7 +1489,7 @@ export class McpServersPage implements EmbeddedSpecialistPage {
       const listLabel = `${MCP_SERVERS_PAGE_TITLE} (${String(count)})`
       const left = listActive ? color.textStrong(`[${listLabel}]`, 'primary') : color.textDim(listLabel)
       const right = detailActive ? color.textStrong('[Details]', 'primary') : color.textDim('Details')
-      const listWidth = Math.min(MCP_LIST_COLUMN_WIDTH, width)
+      const listWidth = this.listColumnWidth(width)
       const leftFitted = fit(left, listWidth)
       const rightFitted = fit(right, Math.max(1, width - listWidth - 2))
       return fit(`${leftFitted}${' '.repeat(2)}${rightFitted}`, width)
@@ -1515,8 +1519,18 @@ export class McpServersPage implements EmbeddedSpecialistPage {
     return this.grant?.allowDual === true && this.bodyRows() >= 2
   }
 
+  private listColumnWidth(width: number): number {
+    return elasticDualListWidth(width, {
+      minListWidth: MCP_LIST_MIN_WIDTH,
+      maxListWidth: MCP_LIST_MAX_WIDTH,
+      minDetailWidth: 36,
+      ratio: 0.42,
+      gutter: 2,
+    })
+  }
+
   private detailX(): number {
-    return Math.min(MCP_LIST_COLUMN_WIDTH, this.rendering?.width ?? this.bodyWidth(this.paint?.width ?? 0)) + 2
+    return this.listColumnWidth(this.rendering?.width ?? this.bodyWidth(this.paint?.width ?? 0)) + 2
   }
 
   private detailWidth(): number {
@@ -1682,7 +1696,7 @@ export class McpServersPage implements EmbeddedSpecialistPage {
       const full = this.renderFullWidth(snapshot, bodyWidth, bodyRows, targets)
       lines.push(...full)
     } else if (this.allowDual()) {
-      const listWidth = Math.min(MCP_LIST_COLUMN_WIDTH, bodyWidth)
+      const listWidth = this.listColumnWidth(bodyWidth)
       const detailWidth = Math.max(1, bodyWidth - listWidth - 2)
       const list = this.renderList(snapshot, listWidth, bodyRows, targets)
       const detail = this.renderDetail(snapshot, detailWidth, bodyRows,
