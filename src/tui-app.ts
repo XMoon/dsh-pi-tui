@@ -23134,7 +23134,7 @@ export class TuiApp {
             ? (this.fullscreen !== undefined ? 'click' : undefined)
             : isStandaloneCompactionDisclosure(message) && this.fullscreen !== undefined
               ? 'click'
-              : this.ordinaryFoldHint()
+              : isFoldableMessageDisclosure(message) ? this.ordinaryFoldHint() : undefined
     // The FULL-REVEAL flag for tool bodies (large diffs): true for the
     // per-card override AND for any REGULAR expanded root (the surface
     // contract — no mouse, so a capped diff would be unreadable); fullscreen
@@ -29353,13 +29353,20 @@ export class TuiApp {
   /**
    * The fold-hint OWNER of an ordinary (non-Thinking, non-Work-member) foldable
    * row: `fold` is the shared Ctrl+O transcript-detail master (regular surfaces
-   * and fullscreen Full), `click` is the fullscreen Compact mouse-owned fold,
+   * and fullscreen Full while its expand key is available), `click` is the
+   * fullscreen mouse-owned fold where Ctrl+O does not own the ordinary card
+   * (Compact, Focus's Thought-root bulk, or Full with the expand key disabled),
    * and `undefined` means the surface presents the row in full (no operable
    * action at all).
    */
   private ordinaryFoldHint(): ExpandHint {
     if (!this.messageFoldDisclosureAvailable()) return undefined
-    if (this.displayState.preset === 'compact' && this.fullscreen !== undefined) return 'click'
+    if (this.fullscreen !== undefined
+      && (this.displayState.preset === 'compact'
+        || isFocusDisplayPreset(this.displayState.preset)
+        || !this.regularExpandKeyAvailable())) {
+      return 'click'
+    }
     return 'fold'
   }
 
