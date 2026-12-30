@@ -279,6 +279,17 @@ export async function runAttachmentIntake(deps: AttachmentIntakeDeps): Promise<v
   )
 }
 
+const MAX_COPY_OFFSET = 50
+
+function parseCopyOffset(rawInput: string): number | undefined {
+  const trimmed = rawInput.trim()
+  if (trimmed === '') return 1
+  if (!/^[1-9]\d*$/u.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_COPY_OFFSET) return undefined
+  return parsed
+}
+
 export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCommandRegistrars {
   const { runner, app, composer: composerGetter, registerOne, registerTuiCommand, detach, notifyOutcome } = deps
 
@@ -454,34 +465,44 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
   const registerCopy = (): void => {
     registerOne({
       name: 'copy',
-      description: 'Copy the last assistant message to the system clipboard (tmux-aware)',
-      handler: async () => {
+      description: 'Copy the last or Nth-latest assistant message to the system clipboard (tmux-aware)',
+      input: { hint: '[n]' },
+      handler: async (invocation) => {
+        const offset = parseCopyOffset(invocation.rawInput)
+        if (offset === undefined) {
+          return { kind: 'error', text: `Usage: /copy [n] (n must be an integer between 1 and ${MAX_COPY_OFFSET})` }
+        }
+        const signal = invocation.signal === undefined || invocation.signal === runner.signal
+          ? runner.signal
+          : AbortSignal.any([runner.signal, invocation.signal])
+        const targetLabel = offset === 1 ? 'last assistant message' : `assistant message #${offset}`
+        const missingText = offset === 1 ? 'no assistant message yet' : `fewer than ${offset} assistant messages available`
         const activeSide = runner.activeSide?.()
         if (activeSide !== undefined) {
-          const rawText = runner.lastSideAssistantText?.(activeSide)
-          if (rawText === undefined) return { kind: 'error', text: 'no assistant message yet' }
+          const rawText = runner.lastSideAssistantText?.(activeSide, offset)
+          if (rawText === undefined) return { kind: 'error', text: missingText }
           const text = stripActionCardFences(rawText)
-          if (text === '') return { kind: 'error', text: 'last assistant message has no text' }
+          if (text === '') return { kind: 'error', text: `${targetLabel} has no text` }
           const copied = await runner.copyToClipboard(text)
-          if (!copied) return { kind: 'error', text: 'failed to copy last assistant message' }
+          if (!copied) return { kind: 'error', text: `failed to copy ${targetLabel}` }
           if (runner.activeSide?.()?.sideSessionId === activeSide.sideSessionId && !runner.signal.aborted) {
-            notifyOutcome('copied last assistant message')
+            notifyOutcome(`copied ${targetLabel}`)
           }
-          return { kind: 'success', text: 'copied last assistant message' }
+          return { kind: 'success', text: `copied ${targetLabel}` }
         }
         const scope = await runner.requireLiveSessionScope()
         // The last assistant-message text comes from the exact owner the scope
         // pins (the facade throws on a stale scope, never a stale read).
-        const rawText = await runner.lastAssistantText(scope)
-        if (rawText === undefined) return { kind: 'error', text: 'no assistant message yet' }
+        const rawText = await runner.lastAssistantText(scope, signal, offset)
+        if (rawText === undefined) return { kind: 'error', text: missingText }
         const text = stripActionCardFences(rawText)
-        if (text === '') return { kind: 'error', text: 'last assistant message has no text' }
+        if (text === '') return { kind: 'error', text: `${targetLabel} has no text` }
         // Issue #7: the SAME client-local shared user-clipboard policy as the
         // fullscreen drag selection (src/client/clipboard/copy.ts): an independent
         // terminal-client OSC 52 leg plus an independent native/platform
         // compatibility leg. A helper success never suppresses the OSC 52 leg.
         const ok = await runner.copyToClipboard(text)
-        if (!ok) return { kind: 'error', text: 'failed to copy last assistant message' }
+        if (!ok) return { kind: 'error', text: `failed to copy ${targetLabel}` }
         // PR4-B2-A: the CONFIRMED success is supplemented through the
         // renderer-neutral outcome notice, so a renderer without a PiTui
         // command card still reports it. The text states only what the policy
@@ -492,9 +513,9 @@ export function createArtifactsCommands(deps: ArtifactsCommandDeps): ArtifactsCo
         // native helper awaits across a /resume commit), so a late success is
         // never announced on the replacement owner's surface.
         if (runner.isSessionScopeCurrent(scope) && !runner.signal.aborted) {
-          notifyOutcome('copied last assistant message')
+          notifyOutcome(`copied ${targetLabel}`)
         }
-        return { kind: 'success', text: 'copied last assistant message' }
+        return { kind: 'success', text: `copied ${targetLabel}` }
       },
     })
   }

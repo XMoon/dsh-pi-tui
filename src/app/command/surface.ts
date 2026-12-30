@@ -1454,7 +1454,7 @@ export function createCommandSurface<Selection extends ModelSelectionValue, Id e
           }
         },
         sessionStats: (sessionId) => deps.direct.sessionStats(sessionId),
-        lastAssistantText: (sessionId) => deps.direct.lastAssistantText(sessionId),
+        lastAssistantText: (sessionId, signal, offset) => deps.direct.lastAssistantText(sessionId, signal, offset),
         refreshLiveCatalog: async (sessionId, source) => {
           if (!catalogRefreshAvailable()) return { kind: 'failed', error: 'catalog refresh unavailable' }
           return requestCatalogRefresh({

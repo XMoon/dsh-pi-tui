@@ -242,7 +242,7 @@ export interface SideSurfaceController<Event> {
   toggle(): Promise<SideOperationResult>
   exitToMain(options?: { readonly restoreMainDraft?: boolean }): boolean
   quoteSideToMain(): Promise<SideOperationResult>
-  lastSideAssistantText(ref?: ActiveSideRef): string | undefined
+  lastSideAssistantText(ref?: ActiveSideRef, offset?: number): string | undefined
   teardownForSessionSwap(): void
   cleanupCreatedSidesOnExit(): Promise<void>
   cleanupLockedCompanionOnExit(): Promise<void>
@@ -1434,10 +1434,10 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
     toggle,
     exitToMain,
     quoteSideToMain,
-    lastSideAssistantText: (ref) => {
+    lastSideAssistantText: (ref, offset) => {
       if (ref !== undefined && activeRefCurrent(ref) === undefined) return undefined
       const current = active
-      return current === undefined ? undefined : lastAssistantTextOf(current.folder)
+      return current === undefined ? undefined : lastAssistantTextOf(current.folder, offset)
     },
     teardownForSessionSwap,
     cleanupCreatedSidesOnExit,
@@ -1448,14 +1448,18 @@ export function createSideSurfaceController<Event extends SessionPresentationEve
 }
 
 
-function lastAssistantTextOf(folder: TranscriptFolder): string | undefined {
+function lastAssistantTextOf(folder: TranscriptFolder, offset = 1): string | undefined {
+  if (!Number.isInteger(offset) || offset < 1) return undefined
   const turns = [...folder.turnActivities().entries()].sort((left, right) => right[0] - left[0])
   if (turns.length === 0) return undefined
   const messages = folder.messages()
+  let seen = 0
   for (const [turn, activity] of turns) {
     const group = messages.filter(message => 'turn' in message && message.turn === turn)
     const eligible = eligibleFinalAssistant(activity, group)
-    if (eligible !== undefined) return eligible.message.text
+    if (eligible === undefined) continue
+    seen += 1
+    if (seen === offset) return eligible.message.text
   }
   return undefined
 }

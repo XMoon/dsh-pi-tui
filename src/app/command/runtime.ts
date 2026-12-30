@@ -64,11 +64,11 @@ export interface CommandRuntimeSurface {
    * weakens the semantics.
    */
   sessionStats(sessionId: string, signal?: AbortSignal): Promise<SessionStatsFacts | undefined>
-  /** The live owner's last assistant text, or `undefined` ('' = the
-   *  message carries no text; undefined = no assistant message yet). Async
-   *  since PR4 §3.6: the Remote branch pages loadOlder until the newest
-   *  durable assistant message is inside the window. */
-  lastAssistantText(sessionId: string, signal?: AbortSignal): Promise<string | undefined>
+  /** The live owner's Nth-latest assistant text (default 1), or `undefined`
+   *  ('' = the latest message carries no text; undefined = no assistant
+   *  message yet). Async since PR4 §3.6: the Remote branch pages loadOlder
+   *  until the target durable assistant message is inside the window. */
+  lastAssistantText(sessionId: string, signal?: AbortSignal, offset?: number): Promise<string | undefined>
   /** The LIVE agent-scoped catalog refresh (exact owner + generation captured
    *  in the same synchronous step). */
   refreshLiveCatalog(sessionId: string, source: CatalogRefreshSource): Promise<CatalogRefreshOutcome>
@@ -111,7 +111,7 @@ export interface CommandRuntime {
    *  backends. Not a synchronous override read anymore. */
   readonly policy: SessionPolicyObservation
   currentSessionStats(scope: LiveSessionScope, signal?: AbortSignal): Promise<SessionStatsFacts | undefined>
-  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal): Promise<string | undefined>
+  lastAssistantText(scope: LiveSessionScope, signal?: AbortSignal, offset?: number): Promise<string | undefined>
   /** Refresh the LIVE Session's scoped catalog. The scope is validated at the
    *  SYNC admission (the exact owner is captured there) and again after the
    *  read settles. Accepts a sessionless-capable capture so /preset's live
@@ -185,9 +185,9 @@ export function bindCommandRuntime(deps: CommandRuntimeDeps): CommandRuntime {
     // PR5 (plan §3.7): the paged last-assistant-text read applies the SAME
     // post-await original-scope fence — a /copy that began on session A
     // must never clipboard A's text after the visible owner became B.
-    lastAssistantText: async (scope, signal) => {
+    lastAssistantText: async (scope, signal, offset) => {
       const sessionId = liveSessionId(scope)
-      const text = await deps.surface.lastAssistantText(sessionId, signal)
+      const text = await deps.surface.lastAssistantText(sessionId, signal, offset)
       if (!deps.scope.isCurrent(scope)) {
         throw new SupersededReadError('the session changed while reading the last assistant text')
       }
