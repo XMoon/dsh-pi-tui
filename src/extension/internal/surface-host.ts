@@ -192,7 +192,12 @@ export class SurfaceHost {
     // (attach publishes width/height); a pre-attach host (width 0) keeps
     // the outlet defaults so early bakes are never squeezed into 1 column.
     const width = state.surface.width > 0 ? Math.max(1, state.surface.width) : 80
-    this.headerBadges.refresh(themeRevision, this.headerBudget)
+    this.headerBadges.refresh(
+      themeRevision,
+      this.headerBudget,
+      this.headerTitleTarget,
+      this.headerTitleFloor,
+    )
     // The dock gets BOTH budgets (plan §19, follow-up P1): the row budget
     // AND the current cell width, so a long label is truncated instead of
     // wrapping into extra rows.
@@ -222,12 +227,22 @@ export class SurfaceHost {
   /** The header badge run budget (host-owned; plan §19): the cell width the
    * badge run may occupy after the host title. */
   private headerBudget = 80
+  /** The session-title target/floor the header badge run coordinates with. */
+  private headerTitleTarget = 0
+  private headerTitleFloor = 0
 
   /** Set the header badge run budget and re-bake. */
-  setHeaderBudget(width: number): void {
+  setHeaderBudget(width: number, titleTarget = 0, titleFloor = 0): void {
     if (this.disposed) return
-    this.headerBudget = Math.max(1, Math.floor(width))
-    this.headerBadges.refresh(this.store.get().surface.themeRevision, this.headerBudget)
+    this.headerBudget = Math.max(0, Math.floor(width))
+    this.headerTitleTarget = Math.max(0, Math.floor(titleTarget))
+    this.headerTitleFloor = Math.max(0, Math.floor(titleFloor))
+    this.headerBadges.refresh(
+      this.store.get().surface.themeRevision,
+      this.headerBudget,
+      this.headerTitleTarget,
+      this.headerTitleFloor,
+    )
   }
 
   /** The footer compact flag the outlet should bake with (host sets it via
