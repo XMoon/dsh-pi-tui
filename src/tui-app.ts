@@ -93,6 +93,7 @@ import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
 import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
 import { QueuePanel, queueOverlayGeometry } from './tui/queue/queue-panel.ts'
+import { QueueInspectorPanel, type QueueInspectorModel } from './tui/queue/queue-inspector-panel.ts'
 import type { QueueManagerController, QueueManagerPresentation } from './app/queue/manager.ts'
 import { DockWorktree, type DockWorktreeAction, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
 import { WorktreePanel, worktreeOverlayGeometry } from './tui/worktree/worktree-panel.ts'
@@ -1583,6 +1584,12 @@ export interface TuiAppEventsBase {
    * it before any write. Optional.
    */
   onOpenQueue?: (initialItemId?: string) => void
+  /**
+   * A2: whether one child session's read-only queue authority is currently
+   * verified for the interactive direct-child viewer (the host resolves the
+   * viewer's published queue subject; absent/refused fails closed).
+   */
+  canInspectViewerQueue?: (childSessionId: string) => boolean
   /** Open (or toggle) the Main Session Worktree controls. Optional. */
   onOpenWorktree?: () => void
   /**
@@ -4436,6 +4443,11 @@ export class TuiApp {
   private readonly worktreeDock: DockWorktree
   /** The semantic queued pending-input occurrences for the active subject. */
   private queueItems: readonly QueueItem[] = []
+  /** The cached Queue layout/model signature (zero-churn geometry sync). */
+  private lastQueueLayoutKey = ''
+  /** True once the constructor has created every chrome component the Queue
+   * layout measures (guards early keybinding/editor callbacks). */
+  private queueLayoutReady = false
   /** The ONE ordered ephemeral pending tail lane (authoritative steering +
    * non-user context occurrences + local submission echoes) rendered after
    * the live transcript tail. */
@@ -5015,6 +5027,12 @@ export class TuiApp {
   private queuePanel: QueuePanel | undefined
   private queueScreen: TuiMainScreen | TuiAltScreen | undefined
   private queueGeometryKey: string | undefined
+  /** A2: the read-only Queue Inspector overlay lease for a viewer. */
+  private queueInspectorOverlay: OverlayHandle | undefined
+  private queueInspectorFrame: ResponsiveOverlayFrame | undefined
+  private queueInspectorPanel: QueueInspectorPanel | undefined
+  private queueInspectorScreen: TuiMainScreen | TuiAltScreen | undefined
+  private queueInspectorGeometryKey: string | undefined
   /** Worktree controller + its live overlay projection. */
   private worktreeController: WorktreeController | undefined
   private worktreePresentationObject: WorktreePresentation | undefined
@@ -5839,6 +5857,7 @@ export class TuiApp {
         // before the footer text exists.
         if (this.footer !== undefined) this.renderFooter()
         if (this.worktreeDock !== undefined) this.renderWorktreePane()
+        this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
         this.worktreeDockPress = undefined
         this.worktreeDock?.clearPointerGesture()
         this.requestRender()
@@ -5952,6 +5971,7 @@ export class TuiApp {
         this.syncSessionHubOverlayGeometry()
         this.syncWorktreeOverlayGeometry()
         this.syncTimelineOverlayGeometry()
+        this.syncQueueInspectorOverlayGeometry()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -6167,6 +6187,7 @@ export class TuiApp {
       // shrinks with its content) never reaches TuiApp.requestRender — the
       // fork repaints the screen itself — so the fullscreen widget grant is
       // re-derived from the LIVE chrome height here, before that repaint.
+      this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
       this.syncLiveWidgetBudget()
       // The visible editor IS the child draft while a continuable viewer
       // is up: mirror every change into the per-child slot (the runner's
@@ -6499,6 +6520,7 @@ export class TuiApp {
     // pre-existing editor/overlay mouse and focus-report behavior is untouched.
     this.tui.addInputListener((data) => this.protocolSinkFence(data))
     this.editor.setWorkingStatusIndicator(this.working)
+    this.queueLayoutReady = true
   }
 
   /**
@@ -7379,6 +7401,7 @@ export class TuiApp {
       // into a dying surface.
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
+      () => this.closeQueueInspector(),
       () => this.closeWorktreeOverlay(),
       () => this.detachWorktreeController(),
       () => this.closeTimelineOverlay(),
@@ -10299,6 +10322,7 @@ export class TuiApp {
     }
     // The surface slice tracks the mode switch (plan §7.1).
     this.extensionHost?.updateSurface({ fullscreen: enabled })
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     // PR-D: the widget zones are mounted on BOTH roots, but the protected
     // pinned chrome differs per root — re-budget them for the surface that
     // is now the active physical owner, even when the terminal geometry did
@@ -19826,9 +19850,11 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
+    this.closeQueueInspector()
     if (mode !== undefined) {
       this.worktreeController?.closeOverlay()
       this.timelineController?.closeOverlay()
+      this.queueManager?.retireIfStale()
     }
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
@@ -19864,6 +19890,7 @@ export class TuiApp {
       seat.invalidate()
       this.editorSeatHolder.notifyChanged()
       this.renderHeader()
+      this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
       this.requestRender()
       this.syncExtensionState()
       // M3-5 PR1: the display subject returns to main through the runner's
@@ -19920,6 +19947,7 @@ export class TuiApp {
     seat.invalidate()
     this.editorSeatHolder.notifyChanged()
     this.renderHeader()
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     this.requestRender()
     this.syncExtensionState()
   }
@@ -19939,6 +19967,7 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
+    this.closeQueueInspector()
     if (mode !== undefined) {
       this.worktreeController?.closeOverlay()
       this.timelineController?.closeOverlay()
@@ -19969,6 +19998,7 @@ export class TuiApp {
       seat.invalidate()
       this.editorSeatHolder.notifyChanged()
       this.renderHeader()
+      this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
       this.requestRender()
       this.syncExtensionState()
       return
@@ -20004,6 +20034,7 @@ export class TuiApp {
     seat.invalidate()
     this.editorSeatHolder.notifyChanged()
     this.renderHeader()
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     this.requestRender()
     this.syncExtensionState()
   }
@@ -20283,6 +20314,25 @@ export class TuiApp {
     if (this.disposed) return
     if (!isViewerAccessInteractive(resolveViewerAccess(target.mode, target.access))) return
     if (this.blocksPastedPathDelivery(serialized)) return
+    if (gesture === 'enter' && this.editor.getInputMode() === 'prompt' && serialized.trim() === '/queue') {
+      // A2: the bare prompt-mode `/queue` is the SAME read-only inspection
+      // intent as `app.queue.open` / the Dock Inspect entry. Admission is
+      // checked BEFORE clearing the child draft; a refusal preserves the
+      // child draft and never reaches the child or parent submit path.
+      if (!this.viewerQueueInspectAllowed(target)) {
+        this.notify('Queue management is unavailable in a subagent viewer', 'info')
+        return
+      }
+      if (!this.queueEntryAllowed()) return
+      this.clearNotify()
+      this.subagentDrafts.set(target.childSessionId, '')
+      this.seatEditor().setText('')
+      this.editorSeatHolder.notifyChanged()
+      this.resetEditorMode()
+      this.requestRender()
+      this.openQueueInspector()
+      return
+    }
     if (gesture === 'enter' && this.editor.getInputMode() === 'prompt' && serialized.trim() === '/model') {
       this.clearNotify()
       this.subagentDrafts.set(target.childSessionId, '')
@@ -21569,6 +21619,7 @@ export class TuiApp {
     const blockerLive = (): boolean =>
       this.activeQuestions !== undefined || this.activeSaveLocation !== undefined
     if (blockerLive()) return
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     const focusRevision = this.overlayBroker.focusTransitionRevision()
     this.overlayBroker.suspendVisibleRoots(pending)
     // A synchronous focus/blur callback inside the suspension may settle/replace
@@ -21633,6 +21684,7 @@ export class TuiApp {
   private unprojectApprovalSeat(_pending: PendingApproval, label: string): void {
     runSyncDisposalSteps(label, [
       () => this.mountSeatChild(),
+      () => this.syncQueueLayout(this.terminal.columns, this.terminal.rows),
       () => this.publishFocusSeat(),
       () => this.requestRender(),
     ])
@@ -21664,7 +21716,7 @@ export class TuiApp {
       chrome += painted(this.viewerSubjectBar)
         + painted(this.widgetsAbove) + painted(this.draftImagePreview)
         + painted(this.working)
-        + painted(this.queuePane) + painted(this.goalLine)
+        + this.queuePane.render(width).length + painted(this.goalLine)
         + painted(this.worktreeDock)
         + painted(this.todoPanel) + painted(this.dock)
     }
@@ -26858,7 +26910,6 @@ export class TuiApp {
         // Queue/todo rows are width-baked strings, not merely live-wrapped
         // components. Rebuild from their raw state before chrome measurement
         // so fullscreen hit-testing and footer budgets see the new geometry.
-        this.rebuildQueuePane(width)
         // The goal line and the host-less dock fallback bake their width-aware
         // truncation at setText time too (each is one physical row);
         // re-project them at the new width on the same geometry pass.
@@ -26879,6 +26930,11 @@ export class TuiApp {
         if (this.todoExpanded && !this.hasTodoOverflow()) this.todoExpanded = false
         this.rebuildTodoPanel(width)
       }
+      // PR1 A1/A3: re-derive the bounded Queue model AFTER the fixed chrome
+      // rebuilds and BEFORE the widget/footer budgets read queuePane. Runs on
+      // every geometry pass (not only width changes) so height-only resizes,
+      // modal transitions and live chrome changes share one grant with paint.
+      this.syncQueueLayout(width, height)
       // M5: a material WIDTH change refreshes the command surface (the
       // runner coalesces to its interval).
       if (width !== this.lastCommandWidth) {
@@ -26946,6 +27002,10 @@ export class TuiApp {
       // explicit call on `!widthChanged` to avoid a second identical bake.
       if (heightChanged && !widthChanged && host !== undefined && host.state().surface.width === width
         && host.state().surface.height === height) this.renderWidgets()
+      // The extension host refresh above can re-bake fixed chrome (dock/header)
+      // at the new width; re-check the Queue grant before the widget/footer
+      // budgets that consume it (cached no-op when unchanged).
+      this.syncQueueLayout(width, height)
       // PR-D: the fullscreen widget grant is derived from the LIVE protected
       // pinned chrome height, and that height changes WITHOUT a terminal
       // resize — a multi-line draft, an expanded Todo panel, a dock summary,
@@ -26976,6 +27036,7 @@ export class TuiApp {
         this.syncSessionHubOverlayGeometry()
         this.syncWorktreeOverlayGeometry()
         this.syncTimelineOverlayGeometry()
+        this.syncQueueInspectorOverlayGeometry()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -27939,19 +28000,101 @@ export class TuiApp {
     // The activity notify re-renders the footer.
     this.projectActivity()
     this.renderQueuePane()
+    if (this.queueInspectorPanel !== undefined) {
+      if (!this.viewerQueueInspectAllowed()) this.closeQueueInspector()
+      else this.requestRender()
+    }
     // Commit a changed tail with the queue in the same frame. Unrelated
     // pending refreshes must not bypass the coalesced transcript publication.
     if (tailChanged) this.rebuildMessages()
     this.syncExtensionState()
   }
 
-  /** Rebuild the Dock Queue pane from the current pending presentation. The
-   * component builds its own rows/hit map from the LAST paint width, so the
-   * pinned chrome height and the pointer identity can never be baked into a
-   * stale Text string. */
-  private rebuildQueuePane(width: number): void {
-    void width
+  /** The fixed pinned chrome rows ABOVE the queue that participate in the
+   * fullscreen Queue grant (widgets, footer, Task Quick and the editor seat are
+   * budgeted by their own owners). */
+  private nonQueueChromeRows(width: number): number {
+    const safeWidth = Math.max(1, Math.floor(width))
+    let used = 0
+    for (const chrome of [
+      this.header, this.viewerSubjectBar, this.worktreeDock, this.dock,
+      this.todoPanel, this.goalLine, this.working, this.draftImagePreview,
+    ]) {
+      used += chrome.render(safeWidth).length
+    }
+    return used
+  }
+
+  /** The bounded Queue row grant for the live geometry and foreground state. */
+  private computeQueueLayout(width: number, height: number): { maxRows?: number; modalInert: boolean } {
+    if (this.queueItems.length === 0) return { maxRows: undefined, modalInert: false }
+    const safeWidth = Math.max(1, Math.floor(width))
+    const safeHeight = Math.max(1, Math.floor(height))
+    const modalActive = this.activeQuestions !== undefined || this.approvals.isActive()
+    if (this.fullscreen === undefined) {
+      return modalActive ? { maxRows: 1, modalInert: true } : { maxRows: undefined, modalInert: false }
+    }
+    const otherChrome = this.nonQueueChromeRows(safeWidth)
+    if (modalActive) {
+      if (this.activeQuestions !== undefined) {
+        const questionRows = this.editorSeat.render(safeWidth).length
+        return {
+          maxRows: otherChrome + questionRows + 1 <= safeHeight ? 1 : 0,
+          modalInert: true,
+        }
+      }
+      const approvalFloor = 8
+      const transcriptMin = safeHeight >= 12 ? 1 : 0
+      return {
+        maxRows: safeHeight - otherChrome - approvalFloor - transcriptMin >= 1 ? 1 : 0,
+        modalInert: true,
+      }
+    }
+    const editorRows = this.editorSeat.render(safeWidth).length
+    const otherFixed = otherChrome + editorRows
+    const minTranscript = safeHeight >= 20 ? 4 : 2
+    const footerReserve = safeHeight >= 20
+      ? (this.footerPreset === 'compact' ? 1 : 2)
+      : (safeHeight >= 12 ? 1 : 0)
+    const available = safeHeight - otherFixed - minTranscript - footerReserve
+    if (available >= 1) return { maxRows: Math.min(5, available), modalInert: false }
+    if (safeHeight - otherFixed >= 2) return { maxRows: 1, modalInert: false }
+    return { maxRows: 0, modalInert: false }
+  }
+
+  /** Re-derive the bounded Dock Queue model from the live state. The cache key
+   * covers every input `DockQueue.render` consumes, so an unchanged frame is a
+   * strict no-op (a repaint does not retire an in-flight pointer press). */
+  private syncQueueLayout(width: number, height: number): void {
+    if (!this.queueLayoutReady) return
+    const safeWidth = Math.max(1, Math.floor(width))
+    const safeHeight = Math.max(1, Math.floor(height))
+    const layout = this.computeQueueLayout(safeWidth, safeHeight)
     const items = this.queueItems
+    const viewer = this.viewerMode !== undefined
+    const viewerInspect = viewer && this.viewerQueueInspectAllowed()
+    const manageKey = this.keybindings.keyHint('app.queue.open')
+    const steerKey = this.keybindings.keyHint('app.input.steer')
+    const recallKey = this.keybindings.keyHint('app.input.dequeue')
+    const itemsSignature = items
+      .map(item => `${item.local === true ? '1' : '0'}\u0000${item.id}\u0000${item.text}`)
+      .join('\u0001')
+    const key = JSON.stringify([
+      this.fullscreen !== undefined,
+      safeWidth,
+      safeHeight,
+      layout.maxRows ?? null,
+      layout.modalInert,
+      viewer,
+      viewerInspect,
+      this.queueRunning,
+      manageKey,
+      steerKey,
+      recallKey,
+      itemsSignature,
+    ])
+    if (key === this.lastQueueLayoutKey) return
+    this.lastQueueLayoutKey = key
     const model: DockQueueModel = {
       rows: items.length === 0
         ? []
@@ -27961,22 +28104,20 @@ export class TuiApp {
             local: item.local === true,
           })),
       running: this.queueRunning,
-      steerKey: this.keybindings.keyHint('app.input.steer'),
-      recallKey: this.keybindings.keyHint('app.input.dequeue'),
-      manageKey: this.keybindings.keyHint('app.queue.open'),
-      viewer: this.viewerMode !== undefined,
+      steerKey,
+      recallKey,
+      manageKey,
+      viewer,
+      viewerInspect,
+      ...(layout.maxRows === undefined ? {} : { maxRows: layout.maxRows }),
+      modalInert: layout.modalInert,
     }
     this.queuePane.setModel(model)
-    if (items.length === 0) {
-      // An emptied pane must not leave its previously painted rows behind: the
-      // model is empty and the requested frame repaints the region.
-      this.queuePane.setModel(model)
-    }
   }
 
-  /** Rebuild the queue pane at the current terminal width and repaint. */
+  /** Rebuild the queue pane at the current terminal geometry and repaint. */
   private renderQueuePane(): void {
-    this.rebuildQueuePane(this.terminal.columns)
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     this.requestRender()
   }
 
@@ -30507,13 +30648,177 @@ export class TuiApp {
     controller.attach(presentation)
   }
 
+  /** A2: whether the active viewer target is an interactive direct-child
+   * continuable viewer whose exact read-only queue authority is verified. */
+  private viewerQueueInspectAllowed(target: SubagentViewerTarget | undefined = this.viewerMode): boolean {
+    if (target === undefined) return false
+    if (target.mode !== 'continuable') return false
+    if (resolveViewerAccess(target.mode, target.access) !== 'interactive-direct-child') return false
+    return this.events.canInspectViewerQueue?.(target.childSessionId) === true
+  }
+
+  /** The Queue entry's shared admission: no blocking modal or workspace lease
+   * owns the surface, and no other managed overlay holds the keyboard (the live
+   * Queue/Inspector overlay itself may toggle closed). */
+  private queueEntryAllowed(): boolean {
+    if (this.disposed) return false
+    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
+    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
+    if (this.deliveredFilesPanel !== undefined || this.modelPickerOverlay !== undefined) return false
+    if (this.queueOverlay === undefined && this.queueInspectorOverlay === undefined
+      && this.overlayBroker.hasFocusedOverlay()) return false
+    return true
+  }
+
+  /** The inspector's live read model: the full pending presentation for the
+   * viewed child, with local echoes separated from Host occurrences. */
+  private queueInspectorModel(): QueueInspectorModel {
+    return {
+      items: this.queueItems.map(item => ({
+        key: item.local === true ? `local:${item.id}` : `occ:${item.id}`,
+        ...(item.local === true ? {} : { id: item.id }),
+        text: item.text,
+        local: item.local === true,
+      })),
+      running: this.queueRunning,
+      subjectLabel: this.viewerMode?.label ?? 'main',
+    }
+  }
+
+  private createQueueInspectorFrame(panel: QueueInspectorPanel): ResponsiveOverlayFrame {
+    return new ResponsiveOverlayFrame(
+      panel,
+      () => {
+        const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
+        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
+      },
+      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
+    )
+  }
+
+  /** Mount (or update) the read-only Queue Inspector overlay for the verified
+   * interactive direct-child viewer. Logical fields are committed BEFORE the
+   * managed mount so a synchronous focus callback always sees the live owner. */
+  private openQueueInspector(initialItemId?: string): void {
+    if (this.disposed) return
+    const existing = this.queueInspectorPanel
+    if (existing !== undefined) {
+      if (initialItemId === undefined) this.closeQueueInspector()
+      else existing.selectOccurrence(initialItemId)
+      return
+    }
+    const panel = new QueueInspectorPanel({
+      readModel: () => this.queueInspectorModel(),
+      ...(initialItemId === undefined ? {} : { initialItemId }),
+      requestRender: () => this.requestRender(),
+      screen: () => this.activeScreen,
+      close: () => { this.closeQueueInspector() },
+      isToggleAction: (data) => this.keybindings.matches(data, 'app.queue.open'),
+    })
+    const frame = this.createQueueInspectorFrame(panel)
+    const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    this.queueInspectorPanel = panel
+    this.queueInspectorFrame = frame
+    this.queueInspectorScreen = this.activeScreen
+    this.queueInspectorGeometryKey = geometry.key
+    let handle: OverlayHandle
+    try {
+      handle = this.showOverlayOnHost(
+        frame,
+        { width: geometry.width, maxHeight: geometry.maxHeight },
+        {
+          remountable: true,
+          remount: (logical) => {
+            if (this.queueInspectorPanel !== panel) return
+            const next = this.createQueueInspectorFrame(panel)
+            this.queueInspectorFrame = next
+            this.queueInspectorScreen = this.activeScreen
+            const live = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
+            this.queueInspectorGeometryKey = live.key
+            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
+          },
+        },
+      )
+    } catch (error) {
+      if (this.queueInspectorPanel === panel) {
+        this.queueInspectorPanel = undefined
+        this.queueInspectorFrame = undefined
+        this.queueInspectorScreen = undefined
+        this.queueInspectorGeometryKey = undefined
+      }
+      panel.dispose()
+      throw error
+    }
+    if (this.queueInspectorPanel !== panel) {
+      this.overlayRemounts.delete(handle)
+      handle.hide()
+      return
+    }
+    this.queueInspectorOverlay = handle
+    this.requestRender()
+  }
+
+  /** Close the live read-only Queue Inspector overlay (idempotent). Fields are
+   * dropped BEFORE the broker hide can run focus callbacks. */
+  private closeQueueInspector(): void {
+    const overlay = this.queueInspectorOverlay
+    const panel = this.queueInspectorPanel
+    this.queueInspectorOverlay = undefined
+    this.queueInspectorFrame = undefined
+    this.queueInspectorPanel = undefined
+    this.queueInspectorScreen = undefined
+    this.queueInspectorGeometryKey = undefined
+    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
+    overlay?.hide()
+    panel?.dispose()
+  }
+
+  /** Keep the mounted Inspector's physical geometry aligned with the live
+   * terminal/screen (the same fence as the Timeline overlay). */
+  private syncQueueInspectorOverlayGeometry(): void {
+    const panel = this.queueInspectorPanel
+    const handle = this.queueInspectorOverlay
+    const screen = this.queueInspectorScreen
+    if (panel === undefined || handle === undefined || screen === undefined) return
+    if (this.activeScreen !== screen) return
+    const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
+    if (geometry.key === this.queueInspectorGeometryKey) return
+    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
+    this.queueInspectorGeometryKey = geometry.key
+    const frame = this.createQueueInspectorFrame(panel)
+    this.queueInspectorFrame = frame
+    const wasFocused = handle.isFocused()
+    const previous = this.overlayBroker.rawOf(handle)
+    const raw = screen.showOverlay(frame, {
+      width: geometry.width,
+      maxHeight: geometry.maxHeight,
+      disposeOnHide: false,
+      initialFocus: false,
+    })
+    this.overlayBroker.rebind(handle, raw)
+    if (wasFocused) raw.focus({ preserveOrder: true })
+    previous?.hide()
+  }
+
   /** The ONE entry shared by the Dock header/rows and `app.queue.open`. A
    *  managed overlay already owns the keyboard: never stack the queue panel on
    *  it (the host key ladder resolves actions before the overlay capture). */
   private openQueueEntry(initialItemId?: string): void {
-    if (this.disposed) return
-    if (this.queueOverlay === undefined && this.overlayBroker.hasFocusedOverlay()) return
-    if (this.deliveredFilesPanel !== undefined || this.modelPickerOverlay !== undefined) return
+    if (!this.queueEntryAllowed()) return
+    const viewer = this.viewerMode
+    if (viewer !== undefined) {
+      if (!this.viewerQueueInspectAllowed(viewer)) {
+        this.notify('Queue management is unavailable in a subagent viewer', 'info')
+        return
+      }
+      if (this.queueInspectorPanel !== undefined) {
+        if (initialItemId === undefined) this.closeQueueInspector()
+        else this.queueInspectorPanel.selectOccurrence(initialItemId)
+        return
+      }
+      this.openQueueInspector(initialItemId)
+      return
+    }
     this.events.onOpenQueue?.(initialItemId)
   }
 
@@ -31776,6 +32081,7 @@ export class TuiApp {
     }
     this.worktreeController?.closeOverlay()
     this.timelineController?.closeOverlay()
+    this.closeQueueInspector()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
@@ -32520,6 +32826,7 @@ export class TuiApp {
     this.assertWorkspaceLeaseAvailable(kind === 'settings' ? 'Settings' : kind === 'sessions' ? 'Sessions' : kind === 'image' ? 'Image' : 'Schedule')
     this.worktreeController?.closeOverlay()
     this.timelineController?.closeOverlay()
+    this.closeQueueInspector()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
@@ -34343,6 +34650,7 @@ export class TuiApp {
     // ALIVE but detached; the non-owning replace() never disposes it (a
     // disposed component tree would render empty after the round-trip).
     this.editorSeat.replace(frame)
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     const screen = this.activeScreen
     screen.setFocus(frame)
     // The focus transition runs the previous owner's onBlur: a newer operation
@@ -34572,6 +34880,7 @@ export class TuiApp {
       // stays 'overlay', so this is the only place that can re-derive the
       // widget grant and the footer capacity — through the HOST render
       // funnel, not the raw screen.
+      () => this.syncQueueLayout(this.terminal.columns, this.terminal.rows),
       () => this.requestRender(),
     ])
   }
@@ -34654,6 +34963,7 @@ export class TuiApp {
             // PR-D (external review P2): the editor is back in the seat, so the
             // widget grant may GROW again — re-derive it (and the footer
             // capacity) through the host render funnel.
+            () => this.syncQueueLayout(this.terminal.columns, this.terminal.rows),
             () => this.requestRender(),
           ])
       },

@@ -221,3 +221,182 @@ test('Host control sequences in a queued row never reach the terminal', () => {
   dock.handleMouse(pointer(row, 2, width, 'click'))
   assert.deepEqual(opens, ['evil'])
 })
+
+function acceptedRows(count: number): DockQueueModel['rows'] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `occ-${index + 1}`,
+    text: `queued message ${index + 1}`,
+    local: false,
+  }))
+}
+
+test('a 20-item queue previews only the three FIFO-head rows and reports +17 overflow', () => {
+  const { dock, opens } = harness(model({ rows: acceptedRows(20) }))
+  const width = 80
+  const lines = dock.render(width)
+  assert.equal(lines.length, 5, 'header + 3 preview rows + steer/recall hint')
+  const header = plain(lines[0]!)
+  assert.ok(header.includes('Queue · 20'), `accepted count stays whole:\n${header}`)
+  assert.ok(header.includes('+17'), `hidden accepted rows are reported separately:\n${header}`)
+  assert.ok(header.includes('Manage [Alt+I]'))
+  const plainLines = lines.map(plain)
+  assert.ok(plainLines.some(line => line.includes('queued message 1')))
+  assert.ok(plainLines.some(line => line.includes('queued message 3')))
+  assert.ok(!plainLines.some(line => line.includes('queued message 4')), 'row 4 is hidden by bounding')
+  // The three visible rows share the exact clickable target; hidden rows are
+  // not painted and therefore never hit-testable.
+  const row3 = lines.findIndex(line => plain(line).includes('queued message 3'))
+  dock.handleMouse(pointer(row3, 2, width, 'press'))
+  dock.handleMouse(pointer(row3, 2, width, 'release'))
+  dock.handleMouse(pointer(row3, 2, width, 'click'))
+  assert.deepEqual(opens, ['occ-3'])
+  assert.equal(dock.handleMouse(pointer(lines.length, 2, width, 'press')), undefined)
+})
+
+test('sending counts stay separate from accepted and overflow counts for local-only and mixed queues', () => {
+  const localOnly = harness(model({
+    rows: [{ id: 'req-1', text: 'local queued', local: true }],
+  }))
+  const oneLine = plain(localOnly.dock.render(80)[0]!)
+  assert.ok(oneLine.includes('Queue · 0'), `local echo is not an accepted occurrence:\n${oneLine}`)
+  assert.ok(oneLine.includes('1 sending…'), `local-only summary names the sending count:\n${oneLine}`)
+  assert.ok(oneLine.includes('Manage [Alt+I]'))
+  const singleRow = localOnly.dock.render(80).find(line => plain(line).includes('local queued'))!
+  assert.ok(plain(singleRow).includes('sending…'), 'the visible local row keeps its suffix')
+
+  const hiddenLocal = harness(model({ rows: acceptedRows(2).map(row => ({ ...row, local: false })).concat([
+    { id: 'req-2', text: 'local queued 2', local: true },
+    { id: 'req-3', text: 'local queued 3', local: true },
+  ]), maxRows: 3 }))
+  const hiddenHeader = plain(hiddenLocal.dock.render(80)[0]!)
+  assert.ok(hiddenHeader.includes('Queue · 2'), hiddenHeader)
+  assert.ok(hiddenHeader.includes('2 sending…'), `hidden local echoes report their own count:\n${hiddenHeader}`)
+  assert.ok(!/\+\d/u.test(hiddenHeader), 'accepted overflow is not fabricated when only local rows are hidden')
+  const hiddenLines = hiddenLocal.dock.render(80).map(plain)
+  assert.ok(!hiddenLines.some(line => line.includes('local queued 2')), 'hidden local rows are never painted')
+
+  const mixed = harness(model({
+    rows: [
+      { id: 'occ-1', text: 'accepted one', local: false },
+      { id: 'req-a', text: 'local one', local: true },
+      { id: 'req-b', text: 'local two', local: true },
+      { id: 'occ-2', text: 'accepted two', local: false },
+    ],
+    maxRows: 3,
+  }))
+  const mixedHeader = plain(mixed.dock.render(80)[0]!)
+  assert.ok(mixedHeader.includes('Queue · 2'), mixedHeader)
+  assert.ok(mixedHeader.includes('1 sending…'), mixedHeader)
+  assert.ok(mixedHeader.includes('+1'), 'the hidden accepted occurrence is reported separately')
+  const mixedLines = mixed.dock.render(80).map(plain)
+  assert.ok(mixedLines.some(line => line.includes('accepted one')))
+  assert.ok(mixedLines.some(line => line.includes('local one')))
+  assert.ok(!mixedLines.some(line => line.includes('local two')), 'hidden local row is absent')
+  assert.ok(!mixedLines.some(line => line.includes('accepted two')), 'hidden accepted row is absent')
+})
+
+test('the tight row-budget ladder drops the ordinary hint before shrinking preview rows', () => {
+  for (const maxRows of [5, 4, 3, 2, 1, 0]) {
+    const { dock } = harness(model({ rows: acceptedRows(20), maxRows }))
+    const lines = dock.render(80).map(plain)
+    assert.equal(lines.length, maxRows, `exact row budget ${maxRows}`)
+    if (maxRows === 0) continue
+    const previews = lines.filter(line => line.includes('queued message ')).length
+    const hints = lines.filter(line => line.includes('to steer') || line.includes('to recall')).length
+    const expectedPreviews = maxRows === 5 ? 3 : maxRows - 1
+    assert.equal(previews, expectedPreviews, `preview count at maxRows=${maxRows}:\n${lines.join('\n')}`)
+    assert.equal(hints, maxRows === 5 ? 1 : 0, `ordinary hint drops first at maxRows=${maxRows}`)
+    const header = lines[0]!
+    assert.ok(header.includes('Queue · 20'))
+    assert.ok(header.includes(`+${20 - previews}`), `overflow is exact at maxRows=${maxRows}:\n${header}`)
+  }
+})
+
+test('the parked recovery hint outranks preview rows and folds paused into the one-row summary', () => {
+  const expected = [
+    { maxRows: 5, previews: 3, hint: true },
+    { maxRows: 4, previews: 2, hint: true },
+    { maxRows: 3, previews: 1, hint: true },
+    { maxRows: 2, previews: 0, hint: true },
+    { maxRows: 1, previews: 0, hint: false },
+    { maxRows: 0, previews: 0, hint: false },
+  ] as const
+  for (const { maxRows, previews: expectedPreviews, hint } of expected) {
+    const { dock } = harness(model({ rows: acceptedRows(20), running: false, maxRows }))
+    const lines = dock.render(80).map(plain)
+    assert.equal(lines.length, maxRows, `exact parked row budget ${maxRows}`)
+    if (maxRows === 0) continue
+    const previews = lines.filter(line => line.includes('queued message ')).length
+    const parkedHints = lines.filter(line => line.includes('waiting for the next prompt')).length
+    assert.equal(previews, expectedPreviews, `parked previews at maxRows=${maxRows}:\n${lines.join('\n')}`)
+    assert.equal(parkedHints, hint ? 1 : 0, `parked hint at maxRows=${maxRows}`)
+    if (maxRows === 1) {
+      assert.ok(lines[0]!.includes('paused'), `one-row parked summary folds the paused cue:\n${lines[0]}`)
+    }
+  }
+  const twoRow = harness(model({ rows: acceptedRows(20), running: false, maxRows: 2 })).dock.render(80).map(plain)
+  assert.ok(twoRow[1]!.includes('waiting for the next prompt'), 'maxRows=2 keeps header + parked hint')
+})
+
+test('modal-inert mode paints one summary line and refuses every pointer target', () => {
+  const { dock, opens } = harness(model({
+    rows: acceptedRows(2).concat([{ id: 'req-m', text: 'local', local: true }]),
+    running: false,
+    modalInert: true,
+    viewer: true,
+    viewerInspect: true,
+  }))
+  const width = 44
+  const lines = dock.render(width)
+  assert.equal(lines.length, 1)
+  const header = plain(lines[0]!)
+  assert.ok(header.includes('Queue · 2'), header)
+  assert.ok(header.includes('1 sending…'), header)
+  assert.ok(header.includes('paused'), header)
+  assert.ok(!header.includes('Manage') && !header.includes('Inspect'), 'no action affordance is painted')
+  assert.ok(!header.includes('steer') && !header.includes('recall'), 'no ordinary hint is painted')
+  assert.ok(visibleWidth(lines[0]!) <= width)
+  assert.equal(dock.handleMouse(pointer(0, 2, width, 'press')), undefined)
+  assert.equal(dock.handleMouse(pointer(0, 2, width, 'click')), undefined)
+  assert.deepEqual(opens, [])
+})
+
+test('viewerInspect paints Inspect [Key] and makes only the visible rows clickable', () => {
+  const { dock, opens } = harness(model({
+    rows: acceptedRows(20),
+    viewer: true,
+    viewerInspect: true,
+    manageKey: 'Alt+I',
+    maxRows: 5,
+  }))
+  const width = 80
+  const lines = dock.render(width).map(plain)
+  assert.ok(lines[0]!.includes('Inspect [Alt+I]'), `viewer advertises Inspect, not Manage:\n${lines[0]}`)
+  assert.ok(!lines[0]!.includes('Manage'))
+  assert.ok(lines[0]!.includes('+17'))
+  for (let y = 4; y <= 6; y += 1) {
+    assert.equal(dock.handleMouse(pointer(y, 2, width, 'press')), undefined, `hidden/no-row y=${y} is not a target`)
+  }
+  const header = dock.render(width)
+  const headerX = plain(header[0]!).indexOf('Inspect')
+  dock.handleMouse(pointer(0, headerX, width, 'press'))
+  dock.handleMouse(pointer(0, headerX, width, 'release'))
+  dock.handleMouse(pointer(0, headerX, width, 'click'))
+  assert.deepEqual(opens, [undefined], 'Inspect opens the read-only inspector without a preselection')
+
+  const row = header.findIndex(line => plain(line).includes('queued message 2'))
+  dock.handleMouse(pointer(row, 2, width, 'press'))
+  dock.handleMouse(pointer(row, 2, width, 'release'))
+  dock.handleMouse(pointer(row, 2, width, 'click'))
+  assert.deepEqual(opens, [undefined, 'occ-2'], 'visible viewer rows pass their exact occurrence id')
+
+  const disabled = harness(model({
+    rows: acceptedRows(1),
+    viewer: true,
+    viewerInspect: true,
+    manageKey: '',
+  }))
+  const disabledHeader = plain(disabled.dock.render(80)[0]!)
+  assert.ok(disabledHeader.includes('Inspect'))
+  assert.ok(!disabledHeader.includes('['), 'a disabled binding paints no dead key hint')
+})

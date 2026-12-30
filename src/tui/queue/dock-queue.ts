@@ -32,6 +32,9 @@ import { truncateToWidth, visibleWidth } from '@xmoon76/pi-tui'
 import { color } from '../theme/runtime.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 
+/** The default FIFO-head preview cap: at most this many queued rows paint. */
+export const DEFAULT_MAX_PREVIEW_ITEMS = 3
+
 /** One queued row this pane paints. */
 export interface DockQueueRow {
   /** The Host occurrence id, or undefined for a client-local echo. */
@@ -51,6 +54,12 @@ export interface DockQueueModel {
   readonly manageKey: string
   /** A subagent viewer hides the bulk recall hint (the parent queue is not editable). */
   readonly viewer: boolean
+  /** Total physical row budget; `undefined` keeps the bounded default cap. */
+  readonly maxRows?: number
+  /** Active Question/Approval foreground: paint one inert summary only. */
+  readonly modalInert?: boolean
+  /** An interactive direct-child viewer with verified read-only queue authority. */
+  readonly viewerInspect?: boolean
 }
 
 /** The pane's ONE open intent. */
@@ -110,10 +119,60 @@ export class DockQueue implements Component {
     this.hits = []
     const rows = this.model.rows
     if (rows.length === 0) return []
+    if (this.model.maxRows !== undefined && this.model.maxRows <= 0) return []
+    const acceptedCount = rows.filter(row => !row.local).length
+    const localCount = rows.length - acceptedCount
+    const hasAccepted = acceptedCount > 0
+    const parked = !this.model.running && hasAccepted
+    if (this.model.modalInert === true) {
+      this.lastHeaderHit = { kind: 'inert' }
+      this.hits.push({ kind: 'inert' })
+      return [this.inertSummaryLine(safeWidth, acceptedCount, localCount, parked)]
+    }
+    const pointerAllowed = !this.model.viewer || this.model.viewerInspect === true
+    const budget = this.model.maxRows === undefined
+      ? 1 + DEFAULT_MAX_PREVIEW_ITEMS + (hasAccepted ? 1 : 0)
+      : Math.max(1, Math.floor(this.model.maxRows))
+    const rem = budget - 1
+    const desiredPreview = Math.min(DEFAULT_MAX_PREVIEW_ITEMS, rows.length)
+    let previewCount = 0
+    let showHint = false
+    if (rem === 0) {
+      previewCount = 0
+      showHint = false
+    } else if (parked) {
+      // The parked recovery line is the primary signal and beats preview rows.
+      showHint = true
+      previewCount = Math.min(desiredPreview, rem - 1)
+    } else if (hasAccepted) {
+      if (rem >= desiredPreview + 1) {
+        previewCount = desiredPreview
+        showHint = true
+      } else {
+        // The ordinary steer/recall hint yields FIRST, then preview shrinks.
+        showHint = false
+        previewCount = Math.min(desiredPreview, rem)
+      }
+    } else {
+      showHint = false
+      previewCount = Math.min(desiredPreview, rem)
+    }
+    const visibleRows = rows.slice(0, previewCount)
+    const visibleAccepted = visibleRows.filter(row => !row.local).length
+    const visibleLocal = visibleRows.length - visibleAccepted
+    const hiddenAccepted = acceptedCount - visibleAccepted
+    const hiddenLocal = localCount - visibleLocal
+    const sendingCount = hiddenLocal > 0
+      ? hiddenLocal
+      : acceptedCount === 0 && localCount > 0 ? localCount : 0
+    const suffixes: string[] = []
+    if (sendingCount > 0) suffixes.push(` · ${sendingCount} sending…`)
+    if (hiddenAccepted > 0) suffixes.push(` · +${hiddenAccepted}`)
+    if (parked && !showHint) suffixes.push(' · paused')
     const lines: string[] = []
-    lines.push(this.headerLine(safeWidth))
+    lines.push(this.headerLine(safeWidth, acceptedCount, pointerAllowed, suffixes))
     this.hits.push(this.lastHeaderHit)
-    for (const row of rows) {
+    for (const row of visibleRows) {
       const text = sanitizeRowText(row.text)
       const prefix = '❯ '
       const suffix = row.local ? ' sending…' : ''
@@ -123,15 +182,15 @@ export class DockQueue implements Component {
       const available = Math.max(1, safeWidth - prefixWidth - (suffixFits ? suffixWidth : 0))
       const truncated = truncateToWidth(text, available, '…')
       lines.push(`${color.roleUser('❯')} ${truncated}${color.textDim(suffixFits ? suffix : '')}`)
-      this.hits.push(this.model.viewer
+      this.hits.push(!pointerAllowed
         ? { kind: 'inert' }
         : row.local ? { kind: 'row' } : { kind: 'row', id: row.id })
     }
     // The bulk steer/recall hint addresses authoritative rows only; a pane
     // holding only local echoes keeps its `sending…` state and advertises no
     // no-op gesture (the historical pane rule).
-    const hasLocalRows = rows.some(row => row.local)
-    if (rows.some(row => !row.local)) {
+    if (showHint) {
+      const hasLocalRows = localCount > 0
       const scope = hasLocalRows ? 'accepted' : 'all'
       const steerHint = this.model.running
         ? `${this.model.steerKey === '' ? 'the steer key' : this.model.steerKey.toLowerCase()} to steer ${scope}`
@@ -148,7 +207,9 @@ export class DockQueue implements Component {
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | TuiMouseEventResult | undefined {
-    if (this.model.viewer) return undefined
+    const pointerAllowed = this.model.modalInert !== true
+      && (!this.model.viewer || this.model.viewerInspect === true)
+    if (!pointerAllowed) return undefined
     if (event.type !== 'press' && event.type !== 'click' && event.type !== 'release') return undefined
     // The fork dispatches press → release → synthesized click. A RELEASE must
     // not consume this pane's press identity: the click is the one event that
@@ -183,25 +244,61 @@ export class DockQueue implements Component {
   /** The header paint result (also the manage hit region of this frame). */
   private lastHeaderHit: DockQueueHit = { kind: 'inert' }
 
-  private headerLine(width: number): string {
-    const count = this.model.rows.filter(row => !row.local).length
-    const left = ` Queue · ${count}`
-    if (this.model.viewer === true) {
-      this.lastHeaderHit = { kind: 'inert' }
-      return color.textStrong(truncateToWidth(left, width, '…'))
+  /** The one-line inert summary painted under an active Question/Approval. */
+  private inertSummaryLine(
+    width: number,
+    acceptedCount: number,
+    localCount: number,
+    parked: boolean,
+  ): string {
+    const base = ` Queue · ${acceptedCount}`
+    const suffix = (localCount > 0 ? ` · ${localCount} sending…` : '')
+      + (parked ? ' · paused' : '')
+    const baseWidth = visibleWidth(base)
+    if (width <= baseWidth) return color.textStrong(truncateToWidth(base, width, '…'))
+    if (suffix === '') return color.textStrong(base)
+    if (baseWidth + visibleWidth(suffix) <= width) {
+      return color.textStrong(base) + color.textDim(suffix)
     }
-    const right = this.model.manageKey === '' ? 'Manage' : `Manage [${this.model.manageKey}]`
-    const leftWidth = visibleWidth(left)
+    return color.textStrong(base)
+      + color.textDim(truncateToWidth(suffix, width - baseWidth, '…'))
+  }
+
+  private headerLine(
+    width: number,
+    acceptedCount: number,
+    pointerAllowed: boolean,
+    suffixes: readonly string[],
+  ): string {
+    const base = ` Queue · ${acceptedCount}`
+    const leftFor = (count: number): string => base + suffixes.slice(0, count).join('')
+    const paintLeft = (count: number): string => {
+      const suffix = suffixes.slice(0, count).join('')
+      return suffix === '' ? color.textStrong(base) : color.textStrong(base) + color.textDim(suffix)
+    }
+    if (!pointerAllowed) {
+      this.lastHeaderHit = { kind: 'inert' }
+      for (let count = suffixes.length; count >= 0; count -= 1) {
+        if (visibleWidth(leftFor(count)) <= width) return paintLeft(count)
+      }
+      return color.textStrong(truncateToWidth(base, width, '…'))
+    }
+    const action = this.model.viewer === true ? 'Inspect' : 'Manage'
+    const right = this.model.manageKey === '' ? action : `${action} [${this.model.manageKey}]`
     const rightWidth = visibleWidth(right)
     if (rightWidth > width) {
       // Ultra-narrow: the clickable Manage affordance is the only survivor.
       this.lastHeaderHit = { kind: 'manage' }
       return color.primary(truncateToWidth(right, width, '…'))
     }
-    if (leftWidth + 1 + rightWidth <= width) {
-      this.lastHeaderHit = { kind: 'manage' }
-      const gap = width - leftWidth - rightWidth
-      return color.textStrong(left) + ' '.repeat(gap) + color.primary(right)
+    for (let count = suffixes.length; count >= 0; count -= 1) {
+      const left = leftFor(count)
+      const leftWidth = visibleWidth(left)
+      if (leftWidth + 1 + rightWidth <= width) {
+        this.lastHeaderHit = { kind: 'manage' }
+        const gap = width - leftWidth - rightWidth
+        return paintLeft(count) + ' '.repeat(gap) + color.primary(right)
+      }
     }
     // The count yields first and whole; the title is truncated only when it
     // cannot share the row with the manage affordance.
