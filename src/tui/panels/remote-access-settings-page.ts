@@ -59,6 +59,7 @@ import {
 } from '../../runtime/remote-access-network-policy.ts'
 import { ACTION_BAR_SEPARATOR, layoutActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
+import { DETAIL_READABLE_MAX_WIDTH } from '../presentation/dual-pane-layout.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import { sameRemoteNetworkUpdate } from './remote-access-network-commit.ts'
@@ -1156,7 +1157,7 @@ export class RemoteAccessSettingsPage implements EmbeddedSpecialistPage {
       }
       return lines
     }
-    const valueRoom = Math.min(64, width - indentCells - labelRoom - 1)
+    const valueRoom = Math.min(DETAIL_READABLE_MAX_WIDTH, width - indentCells - labelRoom - 1)
     const labelPad = ' '.repeat(Math.max(0, labelRoom - labelCells))
     const paintedLabel = `${INDENT}${color.textDim(label)}${labelPad} `
     if (valueRoom >= 1) {

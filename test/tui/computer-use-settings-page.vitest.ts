@@ -643,14 +643,16 @@ test('the dual Applications wheel consumes the actual signed line delta per pain
   const mounted = mount({ cua: { readApplications: async () => MANY_LONG } })
   await enterApplications(mounted, { width: 120, rows: 6, allowDual: true })
   const columns = (frame: string[]): { list: string[], detail: string[] } => ({
-    list: frame.slice(0, -1).map(line => line.slice(0, 34)),
-    detail: frame.slice(0, -1).map(line => line.slice(36)),
+    list: frame.slice(0, -1).map(line => line.slice(0, 49)),
+    detail: frame.slice(0, -1).map(line => line.slice(51)),
   })
   const before = columns(mounted.render(120))
   // The two-cell gutter between the painted panes owns no scroll.
-  wheelCell(mounted, 120, 6, 34, 1, 2)
-  const gutter = columns(mounted.render(120))
-  assert.deepEqual(gutter, before, 'the gutter wheel changes nothing')
+  for (const x of [49, 50] as const) {
+    wheelCell(mounted, 120, 6, x, 1, 2)
+    const gutter = columns(mounted.render(120))
+    assert.deepEqual(gutter, before, `the gutter wheel at x=${String(x)} changes nothing`)
+  }
   // Over the List, the ACTUAL delta 2 advances the viewport by exactly 2 lines
   // (never a hidden ±3 multiplier).
   wheelCell(mounted, 120, 6, 5, 1, 2)
@@ -663,6 +665,35 @@ test('the dual Applications wheel consumes the actual signed line delta per pain
   const detailMoved = columns(mounted.render(120))
   assert.deepEqual(detailMoved.detail.slice(0, detailMoved.detail.length - 2), detailBefore.detail.slice(2))
   assert.deepEqual(detailMoved.list, detailBefore.list, 'the wheel over the Detail leaves the List alone')
+  mounted.page.dispose()
+})
+
+test('the 200-column Applications workbench aligns its header, body, gutter and pointer regions', async () => {
+  const mounted = mount({ cua: { readApplications: async () => MANY_LONG } })
+  await enterApplications(mounted, { width: 200, rows: 6, allowDual: true })
+  const header = stripTerminalSequences(mounted.page.paneHeader(200))
+  assert.equal(header.lastIndexOf('Application'), 68 + 2, 'the 68-cell elastic List is followed by the 2-cell gutter')
+  const frame = mounted.render(200)
+  for (const line of frame.slice(0, -1)) {
+    assert.equal(line.slice(68, 70), '  ', `the gutter stays blank on every body row: ${line}`)
+  }
+  const columns = (lines: string[]): { list: string[], detail: string[] } => ({
+    list: lines.slice(0, -1).map(line => line.slice(0, 68)),
+    detail: lines.slice(0, -1).map(line => line.slice(70)),
+  })
+  const before = columns(frame)
+  for (const x of [68, 69] as const) {
+    wheelCell(mounted, 200, 6, x, 1, 2)
+    assert.deepEqual(columns(mounted.render(200)), before, `the gutter wheel at x=${String(x)} changes nothing`)
+  }
+  wheelCell(mounted, 200, 6, 5, 1, 2)
+  const listMoved = columns(mounted.render(200))
+  assert.deepEqual(listMoved.list.slice(0, listMoved.list.length - 2), before.list.slice(2))
+  assert.deepEqual(listMoved.detail, before.detail, 'the wheel over the widened List leaves the Detail alone')
+  wheelCell(mounted, 200, 6, 75, 1, 2)
+  const detailMoved = columns(mounted.render(200))
+  assert.deepEqual(detailMoved.detail.slice(0, detailMoved.detail.length - 2), listMoved.detail.slice(2))
+  assert.deepEqual(detailMoved.list, listMoved.list, 'the wheel over the widened Detail leaves the List alone')
   mounted.page.dispose()
 })
 

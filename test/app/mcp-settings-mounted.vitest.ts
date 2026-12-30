@@ -579,6 +579,39 @@ test('the Tools row opens the same-lease MCP page with real source classificatio
   assert.deepEqual(h.settingsMutateCalls, [], 'opening/observing never writes the profile')
 })
 
+test('the 200-column mounted MCP page widens List and keeps gutter and pane wheel routing aligned', async () => {
+  const h = setup({ columns: 200, rows: 12 })
+  await openMcpPage(h)
+  const lines = (): string[] => h.vt.getViewport().map(stripTerminalSequences)
+  const headerRow = lines().findIndex(line => line.includes('Details') && line.includes('MCP servers'))
+  assert.ok(headerRow >= 0, `the pane header must be painted:\n${h.view()}`)
+  const header = lines()[headerRow]!
+  const listLabel = header.indexOf('MCP servers')
+  const listStart = header[listLabel - 1] === '[' ? listLabel - 1 : listLabel
+  const detailStart = header.indexOf('Details')
+  assert.equal(detailStart - listStart, 68 + 2, 'the elastic 68-cell List is followed by the 2-cell gutter')
+  assert.match(lines().find(line => line.includes('Name')) ?? '', /Name\s+Status\s+Source/u,
+    'the 68-cell List shows Name, Status and Source on one header')
+  const alphaRow = lines().findIndex(line => line.includes('> alpha'))
+  assert.ok(alphaRow >= 0, `alpha must be the painted selection:\n${h.view()}`)
+  const before = h.view()
+  for (const x of [detailStart - 2, detailStart - 1] as const) {
+    sgrWheel(h, 'down', x, alphaRow)
+    await frames(h.vt, 2)
+    await flushOwnedTurns()
+    assert.equal(h.view(), before, `the gutter wheel at x=${String(x)} is inert`)
+  }
+  sgrWheel(h, 'down', detailStart + 5, alphaRow)
+  await frames(h.vt, 2)
+  await flushOwnedTurns()
+  const detailAfter = h.view()
+  assert.notEqual(detailAfter, before, 'the wheel over the widened Detail scrolls it')
+  sgrWheel(h, 'down', listStart + 4, alphaRow)
+  await frames(h.vt, 2)
+  await flushOwnedTurns()
+  assert.notEqual(h.view(), detailAfter, 'the wheel over the widened List moves its selection')
+})
+
 test('Probe reaches the Host once and cancels a restart that y executes exactly once', async () => {
   const h = setup()
   await openMcpPage(h)

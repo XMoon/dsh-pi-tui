@@ -52,6 +52,7 @@ import {
 } from '../../app/command/cua-access-settings.ts'
 import type { CuaApplicationFact, CuaPermission, CuaSystemStatus } from '../../runtime/cua-access-port.ts'
 import { layoutActionBarRow, type ActionBarSegment } from '../presentation/action-bar.ts'
+import { elasticDualListWidth } from '../presentation/dual-pane-layout.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { color } from '../theme/runtime.ts'
 import type { EmbeddedSpecialistPage, SpecialistParentLeaveTarget, WebWorkbenchGrant } from './settings-workspace-panel.ts'
@@ -902,7 +903,13 @@ export class ComputerUseSettingsPage implements EmbeddedSpecialistPage {
   }
 
   private listColumnWidth(width: number): number {
-    return Math.max(20, Math.min(34, Math.max(1, width - 36)))
+    return elasticDualListWidth(width, {
+      minListWidth: 34,
+      maxListWidth: 68,
+      minDetailWidth: 36,
+      ratio: 0.42,
+      gutter: 2,
+    })
   }
 
   private renderWorkbench(snapshot: CuaAccessSettingsSnapshot, width: number): {
