@@ -2318,6 +2318,47 @@ test('a 160-column batch update hint keeps a bundle name above the 22-cell floor
   harness.app.dispose()
 })
 
+test('the 120-column plugin filter row follows the search field with aligned click targets', async () => {
+  const harness = await open({ columns: 120, rows: 40 })
+  await contentFocus(harness)
+  const split = harness.panel.contentLayout()
+  assert.equal(split.dual, true)
+  assert.equal(split.leftWidth, 39)
+  const bodyStart = columnOf(harness, rowOf(harness, 'Search: /'), 'Search: /')
+  assert.equal(bodyStart, 24)
+  const searchRow = rowOf(harness, 'Search: /')
+  const searchLen = visibleWidth('Search: /')
+  const allCol = columnOf(harness, searchRow, 'All')
+  assert.equal(allCol, bodyStart + searchLen + 2,
+    'the chips follow the search field by two cells when the 39-cell List cannot hold them')
+  assert.ok(allCol + visibleWidth('All · Enabled · Installed · Available') <= bodyStart + split.leftWidth + 2 + split.rightWidth)
+
+  const clickFilter = async (label: string, check: () => void): Promise<void> => {
+    const rowIndex = rowOf(harness, 'Search: /')
+    const column = columnOf(harness, rowIndex, label)
+    await clickCell(harness, rowIndex, column + 1)
+    check()
+    assert.equal(harness.snapshotCalls(), 1, `${label} stays a local projection`)
+  }
+  await clickFilter('Enabled', () => {
+    assert.doesNotMatch(harness.view(), /@vendor\/foo/u)
+    assert.doesNotMatch(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('Installed', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.doesNotMatch(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('Available', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.match(harness.view(), /\[available\]/u)
+  })
+  await clickFilter('All', () => {
+    assert.match(harness.view(), /@vendor\/foo/u)
+    assert.match(harness.view(), /\[available\]/u)
+  })
+  harness.app.dispose()
+})
+
 test('a held card press cannot open Details across a resize, and a short frame keeps ONE business column', async () => {
   // Forward: press at 120, resize to 200 without a repaint, release -> refused.
   const held = await open({ columns: 120, rows: 24 })

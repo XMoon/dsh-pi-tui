@@ -1531,7 +1531,13 @@ export class WebSettingsPage implements EmbeddedSpecialistPage {
       }
       targets.push(...list.targets)
       if (detailActive) {
-        for (const target of detail.targets) targets.push({ ...target, startCol: target.startCol + listWidth + 2 })
+        for (const target of detail.targets) {
+          targets.push({
+            ...target,
+            startCol: target.startCol + listWidth + 2,
+            endCol: target.endCol + listWidth + 2,
+          })
+        }
       }
     } else if (this.region === 'list' || passiveSingle) {
       const list = this.renderList(facts, bodyWidth, bodyRows)

@@ -3638,6 +3638,15 @@ test('the 200-column Web workbench aligns its widened List, gutter and Detail ta
   assert.match(h.view(), /› DeepSeek Search API/u, 'the painted Detail option starts at the new boundary')
   assert.deepEqual(h.writes, [], 'selecting a Detail option is a local draft only')
 
+  const detailWidth = 200 - detailStart
+  const serverSideRow = lines().findIndex(line => line.slice(detailStart).includes('DeepSeek server-side search [current]'))
+  assert.ok(serverSideRow >= 0, `the server-side option must be painted:\n${h.view()}`)
+  pointerClick(h, serverSideRow, detailStart + detailWidth - 1)
+  await h.vt.waitForRender()
+  assert.match(h.view(), /› DeepSeek server-side search/u,
+    'the right half of the widened Detail target is clickable')
+  assert.deepEqual(h.writes, [], 'the right-edge click is also a local draft only')
+
   await key(h, '\t') // return the keyboard to the List
   const listBefore = h.view()
   h.vt.sendInput(`\x1b[<65;${listStart + 5 + 1};${contentRow + 1}M`)
