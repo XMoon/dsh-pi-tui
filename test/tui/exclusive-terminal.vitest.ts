@@ -71,42 +71,76 @@ test('runExclusiveTerminal and $EDITOR are mutually exclusive and preserve the d
   })
   app.setDraft('hello')
   const focusWritesBefore = vt.writes.filter(write => write.includes('\x1b[?1004h')).length
-  const editing = app.launchExternalEditor()
-  await vi.waitFor(() => {
-    assert.equal(opens, 1)
-  })
-  assert.equal(focusDisabledBeforeEditor, true,
-    'ordinary-screen focus reporting is disabled before the external editor runs')
+  let pending: Promise<unknown> | undefined
+  let primaryFailed = false
+  try {
+    const editing = app.launchExternalEditor()
+    pending = editing
+    await vi.waitFor(() => {
+      assert.equal(opens, 1)
+    })
+    assert.equal(focusDisabledBeforeEditor, true,
+      'ordinary-screen focus reporting is disabled before the external editor runs')
 
-  const rejected = await app.runExclusiveTerminal(async () => 'attached')
-  assert.deepEqual(rejected, { ok: false }, 'attach is refused while $EDITOR owns the terminal')
-  await app.launchExternalEditor()
-  assert.equal(opens, 1, 'a second $EDITOR launch is refused while one is in flight')
+    const rejected = await app.runExclusiveTerminal(async () => 'attached')
+    assert.deepEqual(rejected, { ok: false }, 'attach is refused while $EDITOR owns the terminal')
+    await app.launchExternalEditor()
+    assert.equal(opens, 1, 'a second $EDITOR launch is refused while one is in flight')
 
-  gate.resolve('hello edited')
-  await editing
-  await vt.waitForRender()
-  assert.equal(app.getDraft(), 'hello edited')
-  assert.equal(titleRestores, 1, 'the surface title is restored after the editor handoff')
-  assert.ok(vt.writes.filter(write => write.includes('\x1b[?1004h')).length > focusWritesBefore,
-    'focus reporting is re-asserted after the exclusive terminal returns')
+    gate.resolve('hello edited')
+    await editing
+    await vt.waitForRender()
+    assert.equal(app.getDraft(), 'hello edited')
+    assert.equal(titleRestores, 1, 'the surface title is restored after the editor handoff')
+    assert.ok(vt.writes.filter(write => write.includes('\x1b[?1004h')).length > focusWritesBefore,
+      'focus reporting is re-asserted after the exclusive terminal returns')
+  } catch (error) {
+    primaryFailed = true
+    throw error
+  } finally {
+    gate.resolve('hello edited')
+    if (pending !== undefined) {
+      try {
+        await pending
+      } catch (error) {
+        if (!primaryFailed) throw error
+      }
+    }
+  }
 
   const hold = deferred<void>()
   let entered = false
-  const attaching = app.runExclusiveTerminal(async () => {
-    entered = true
-    await hold.promise
-    return 'attached'
-  })
-  await vi.waitFor(() => {
-    assert.equal(entered, true)
-  })
-  await app.launchExternalEditor()
-  assert.equal(opens, 1, '$EDITOR is refused while a terminal attach owns the terminal')
-  hold.resolve()
-  assert.deepEqual(await attaching, { ok: true, value: 'attached' })
-  await vt.waitForRender()
-  assert.equal(titleRestores, 2, 'the surface title is restored after an attach handoff')
+  let attachPending: Promise<unknown> | undefined
+  let attachFailed = false
+  try {
+    const attaching = app.runExclusiveTerminal(async () => {
+      entered = true
+      await hold.promise
+      return 'attached'
+    })
+    attachPending = attaching
+    await vi.waitFor(() => {
+      assert.equal(entered, true)
+    })
+    await app.launchExternalEditor()
+    assert.equal(opens, 1, '$EDITOR is refused while a terminal attach owns the terminal')
+    hold.resolve()
+    assert.deepEqual(await attaching, { ok: true, value: 'attached' })
+    await vt.waitForRender()
+    assert.equal(titleRestores, 2, 'the surface title is restored after an attach handoff')
+  } catch (error) {
+    attachFailed = true
+    throw error
+  } finally {
+    hold.resolve()
+    if (attachPending !== undefined) {
+      try {
+        await attachPending
+      } catch (error) {
+        if (!attachFailed) throw error
+      }
+    }
+  }
   app.setDraft('')
   vt.sendInput('ok')
   assert.equal(app.getDraft(), 'ok', 'the surface is live again after the exclusive terminal returns')
@@ -125,23 +159,29 @@ test.each([false, true])('setFullscreen is refused during a held exclusive hando
   const writesAtStart = vt.writes.length
   const hold = deferred<void>()
   let entered = false
-  const pending = app.runExclusiveTerminal(async () => {
-    entered = true
-    await hold.promise
-    return 'handoff'
-  })
-  await vi.waitFor(() => { assert.equal(entered, true) })
-  const handoffWrites = vt.writes.slice(writesAtStart).join('')
-  assert.equal(
-    (handoffWrites.match(/\x1b\[\?1004l/g) ?? []).length,
-    1,
-    'the handoff emits exactly one focus disable (ordinary direct or fullscreen mouse release)',
-  )
-  const writesBefore = vt.writes.length
-  const cursorBefore = vt.cursorWrites.length
-  const stop = vi.spyOn(vt, 'stop')
-  const start = vi.spyOn(vt, 'start')
+  let pending: Promise<unknown> | undefined
+  let primaryFailed = false
+  const restores: Array<() => void> = []
   try {
+    const operation = app.runExclusiveTerminal(async () => {
+      entered = true
+      await hold.promise
+      return 'handoff'
+    })
+    pending = operation
+    await vi.waitFor(() => { assert.equal(entered, true) })
+    const handoffWrites = vt.writes.slice(writesAtStart).join('')
+    assert.equal(
+      (handoffWrites.match(/\x1b\[\?1004l/g) ?? []).length,
+      1,
+      'the handoff emits exactly one focus disable (ordinary direct or fullscreen mouse release)',
+    )
+    const writesBefore = vt.writes.length
+    const cursorBefore = vt.cursorWrites.length
+    const stop = vi.spyOn(vt, 'stop')
+    restores.push(() => stop.mockRestore())
+    const start = vi.spyOn(vt, 'start')
+    restores.push(() => start.mockRestore())
     app.setFullscreen(!initialFullscreen)
     assert.equal(app.isFullscreen(), initialFullscreen, 'the handoff refuses the competing screen switch')
     assert.deepEqual(fullscreenChanges.slice(changesBefore), [], 'the refused switch emits no persistence callback')
@@ -149,12 +189,25 @@ test.each([false, true])('setFullscreen is refused during a held exclusive hando
     assert.equal(vt.cursorWrites.length, cursorBefore, 'the refused switch does not move the cursor')
     assert.equal(stop.mock.calls.length, 0, 'the refused switch does not stop a screen')
     assert.equal(start.mock.calls.length, 0, 'the refused switch does not start a screen')
-  } finally {
-    stop.mockRestore()
-    start.mockRestore()
     hold.resolve()
+    assert.deepEqual(await operation, { ok: true, value: 'handoff' })
+  } catch (error) {
+    primaryFailed = true
+    throw error
+  } finally {
+    try {
+      hold.resolve()
+      if (pending !== undefined) {
+        try {
+          await pending
+        } catch (error) {
+          if (!primaryFailed) throw error
+        }
+      }
+    } finally {
+      for (const restore of restores) restore()
+    }
   }
-  assert.deepEqual(await pending, { ok: true, value: 'handoff' })
   await vt.waitForRender()
   app.setFullscreen(!initialFullscreen)
   assert.equal(app.isFullscreen(), !initialFullscreen, 'an active screen switch works after the handoff settles')
@@ -172,29 +225,47 @@ test('stopping while an exclusive handoff is held skips physical stops and never
     },
   })
   app.setDraft('before')
-  const pending = app.launchExternalEditor()
-  assert.equal(opens, 1, 'the external editor callback is active')
-  const writesBefore = vt.writes.length
-  const cursorBefore = vt.cursorWrites.length
-  const stop = vi.spyOn(vt, 'stop')
-  const start = vi.spyOn(vt, 'start')
+  let pending: Promise<unknown> | undefined
+  let primaryFailed = false
+  const restores: Array<() => void> = []
   try {
+    const editing = app.launchExternalEditor()
+    pending = editing
+    assert.equal(opens, 1, 'the external editor callback is active')
+    const writesBefore = vt.writes.length
+    const cursorBefore = vt.cursorWrites.length
+    const stop = vi.spyOn(vt, 'stop')
+    restores.push(() => stop.mockRestore())
+    const start = vi.spyOn(vt, 'start')
+    restores.push(() => start.mockRestore())
     app.stop()
     assert.equal(stop.mock.calls.length, 0, 'stop skips the physical screen stop during the completed handoff')
     assert.equal(start.mock.calls.length, 0, 'stop never starts the screen')
     assert.equal(vt.writes.length, writesBefore, 'stop emits no terminal writes during the held handoff')
     assert.equal(vt.cursorWrites.length, cursorBefore, 'stop does not reset the cursor during the held handoff')
     hold.resolve('late edit')
-    await pending
+    await editing
     assert.equal(start.mock.calls.length, 0, 'late completion never restarts a stopped surface')
     assert.equal(stop.mock.calls.length, 0, 'late completion never stops the screen again')
     assert.equal(vt.writes.length, writesBefore, 'late completion emits no terminal writes')
     assert.equal(vt.cursorWrites.length, cursorBefore, 'late completion moves no cursor')
     assert.equal(app.getDraft(), 'before', 'late editor write-back is refused after stop')
+  } catch (error) {
+    primaryFailed = true
+    throw error
   } finally {
-    hold.resolve('late edit')
-    stop.mockRestore()
-    start.mockRestore()
+    try {
+      hold.resolve('late edit')
+      if (pending !== undefined) {
+        try {
+          await pending
+        } catch (error) {
+          if (!primaryFailed) throw error
+        }
+      }
+    } finally {
+      for (const restore of restores) restore()
+    }
   }
 })
 

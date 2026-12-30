@@ -1866,22 +1866,39 @@ test('a held exclusive handoff stopped before settlement releases the freeze for
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
   let entered = false
-  const pending = app.runExclusiveTerminal(async () => {
-    entered = true
-    await held
-    return 'done'
-  })
-  await vi.waitFor(() => { assert.equal(entered, true) })
-  app.stop()
-  release()
-  assert.deepEqual(await pending, { ok: true, value: 'done' })
-  app.start()
-  await vt.waitForRender()
-  const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
-  await vt.waitForRender()
-  assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease after settlement')
-  handle.close()
-  await vt.waitForRender()
+  let pending: Promise<unknown> | undefined
+  let primaryFailed = false
+  try {
+    const operation = app.runExclusiveTerminal(async () => {
+      entered = true
+      await held
+      return 'done'
+    })
+    pending = operation
+    await vi.waitFor(() => { assert.equal(entered, true) })
+    app.stop()
+    release()
+    assert.deepEqual(await operation, { ok: true, value: 'done' })
+    app.start()
+    await vt.waitForRender()
+    const handle = app.openSettingsWorkspace(settingsWorkspaceSource(), { aboutVersionFacts: ABOUT_VERSION_FACTS })
+    await vt.waitForRender()
+    assert.equal(settingsScreenOpen(app), true, 'the restarted surface admits a workspace lease after settlement')
+    handle.close()
+    await vt.waitForRender()
+  } catch (error) {
+    primaryFailed = true
+    throw error
+  } finally {
+    release()
+    if (pending !== undefined) {
+      try {
+        await pending
+      } catch (error) {
+        if (!primaryFailed) throw error
+      }
+    }
+  }
 })
 
 test.each(['stop', 'dispose'] as const)('a workspace close reentering %s aborts the handoff without a second physical stop and releases the freeze', async (mode) => {
