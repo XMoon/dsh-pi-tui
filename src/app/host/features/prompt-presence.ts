@@ -20,15 +20,18 @@
  *   Client can never speak for another.
  * - A viewed Session id must resolve FRESH to the live Host `Session` AND the
  *   live `Agent` of that Session (`agent.session === session`), and the
- *   Session must be ordinary (`header.origin !== 'subagent'`). When the
- *   official Client's history open has only started the Host's background
- *   Agent activation, the service awaits the official Host resolver for that
- *   ordinary Session before re-reading the live pair, so a resumed Session
- *   does not transiently reject its own view. An expected resolution refusal
- *   (absent, busy, or writer-held Session), or any non-live/non-ordinary
- *   pair, is a definite `session-not-live` refusal — a subagent-origin
- *   Session can never acquire TUI prompt policy through presence; an internal
- *   resolution failure propagates instead of masquerading as that refusal.
+ *   Session must be ordinary (`header.origin !== 'subagent'` and
+ *   `header.origin !== 'side'`). Without a live pair, the service first reads
+ *   the official Host Session header without activating an Agent: a
+ *   non-ordinary Session is refused BEFORE any cold resume. For an ordinary
+ *   Session whose official Client history open has only started the Host's
+ *   background Agent activation, the service awaits the official Host resolver
+ *   before re-reading the live pair, so a resumed Session does not transiently
+ *   reject its own view. An expected resolution refusal (absent, busy, or
+ *   writer-held Session), or any non-live/non-ordinary pair, is a definite
+ *   `session-not-live` refusal — a Subagent- or Side-origin Session can never
+ *   acquire TUI prompt policy through presence; an internal resolution
+ *   failure propagates instead of masquerading as that refusal.
  * - The record holds the EXACT Session/Agent objects accepted at commit; the
  *   per-Turn fold compares object identity against the CURRENT registries, so
  *   a same-id replacement invalidates the voter instead of voting.
@@ -69,11 +72,16 @@ import {
 } from '../../../runtime/remote/pi-tui-prompt-presence-contract.ts'
 import type { PiTuiRemoteLeaseAuthority } from './remote-client.ts'
 
+/** The official creation header facts that decide ordinary prompt eligibility. */
+export interface PromptPresenceSessionHeaderLike {
+  readonly origin?: string
+}
+
 /** The structural Host Session face this service validates and stores. */
 export interface PromptPresenceSessionLike {
   readonly id: string
-  /** The official creation header; `origin === 'subagent'` marks a subagent. */
-  readonly header: { readonly origin?: string }
+  /** The official creation header; subagent/Side origins are non-ordinary. */
+  readonly header: PromptPresenceSessionHeaderLike
 }
 
 /** The structural Host Agent face this service validates and stores. */
@@ -99,6 +107,10 @@ export type WatcherTargetKey = `peer:${string}` | `lease:${string}`
 export interface PiTuiPromptPresenceHostDeps {
   sessions(): { get(sessionId: string): PromptPresenceSessionLike | undefined } | undefined
   agents(): { get(sessionId: string): PromptPresenceAgentLike | undefined } | undefined
+  /** Read the authoritative Session header through the official Host query
+   *  without activating an Agent, so non-ordinary cold Sessions are refused
+   *  before any resume. Required whenever `resolveAgent` is provided. */
+  observeSessionHeader?(sessionId: string, signal: AbortSignal): Promise<PromptPresenceSessionHeaderLike>
   /** Resolve the live ordinary Agent through the official Host Session
    *  resolver, joining any Agent activation already in flight. Absent in
    *  reduced fixtures without the official Session controller. */
@@ -216,7 +228,7 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       pair = this.livePair(viewedSessionId)
     }
     if (viewedSessionId !== null
-      && (pair === undefined || pair.session.header.origin === 'subagent' || pair.session.header.origin === 'side')) {
+      && (pair === undefined || !isOrdinarySessionHeader(pair.session.header))) {
       return { kind: 'refused', reason: 'session-not-live' }
     }
     const record: PromptPresenceRecord = {
@@ -279,7 +291,7 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       pair = this.livePair(viewedSessionId)
     }
     if (viewedSessionId !== null
-      && (pair === undefined || pair.session.header.origin === 'subagent' || pair.session.header.origin === 'side')) {
+      && (pair === undefined || !isOrdinarySessionHeader(pair.session.header))) {
       return { kind: 'refused', reason: 'session-not-live' }
     }
     const record: PromptPresenceRecord = {
@@ -318,6 +330,10 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
   ): Promise<void> {
     const resolveAgent = this.deps.resolveAgent
     if (resolveAgent === undefined) return
+    const observeSessionHeader = this.deps.observeSessionHeader
+    if (observeSessionHeader === undefined) {
+      throw new Error('pi-tui-prompt-presence: the official Host Session observation is not available')
+    }
     const abort = AbortSignal.any([signal, peerSignal, this.lifecycle.signal])
     if (abort.aborted) return
     let onAbort: (() => void) | undefined
@@ -325,10 +341,28 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       onAbort = () => resolve({ kind: 'aborted' })
       abort.addEventListener('abort', onAbort, { once: true })
     })
-    const resolved = resolveAgent(sessionId).then(
-      resolution => ({ kind: 'resolved' as const, resolution }),
-    )
     try {
+      const observed = await Promise.race([
+        observeSessionHeader(sessionId, abort).then(
+          header => ({ kind: 'observed' as const, header }),
+          (error: unknown) => ({ kind: 'observe-failed' as const, error }),
+        ),
+        aborted,
+      ])
+      if (observed.kind === 'aborted') return
+      if (observed.kind === 'observe-failed') {
+        if (abort.aborted) return
+        if (typeof observed.error === 'object' && observed.error !== null
+          && (observed.error as { readonly code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+          return
+        }
+        throw observed.error
+      }
+      if (!isOrdinarySessionHeader(observed.header)) return
+      if (abort.aborted) return
+      const resolved = resolveAgent(sessionId).then(
+        resolution => ({ kind: 'resolved' as const, resolution }),
+      )
       const outcome = await Promise.race([resolved, aborted])
       if (outcome.kind === 'resolved' && 'error' in outcome.resolution) {
         const { error } = outcome.resolution
@@ -438,4 +472,9 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       if (record !== undefined && record.leaseId === leaseId) this.records.delete(key)
     })
   }
+}
+
+/** The Host prompt policy is for ordinary main Sessions only. */
+function isOrdinarySessionHeader(header: PromptPresenceSessionHeaderLike): boolean {
+  return header.origin !== 'subagent' && header.origin !== 'side'
 }

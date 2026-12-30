@@ -140,6 +140,7 @@ export async function mountLeaseHost(life: TestLifecycle): Promise<LeaseHostStac
     presence = new PiTuiPromptPresenceHostService(pluginCtx, {
       sessions: () => ({ get: (sessionId: string) => sessions.get(sessionId) }),
       agents: () => ({ get: (sessionId: string) => agents.get(sessionId) }),
+      observeSessionHeader: async () => ({ origin: undefined }),
       resolveAgent: sessionId => sessionController.resolveAgent(sessionId),
       leases: service,
     })
@@ -504,6 +505,7 @@ test('same-generation logical cancel during a real HTTP unary create keeps the r
   const oldLease = a.leaseId
   const originalCreate = host.sessionController.create
   const hold = makeHold()
+  life.defer(() => hold.release())
   let creates = 0
   host.sessionController.create = async function (request) {
     creates += 1
@@ -548,6 +550,7 @@ test('a tokenless receipt released before the pending scope settles never resurr
   const a = await mountLeaseClient(life, host, cookie)
   const originalCreate = host.sessionController.create
   const hold = makeHold()
+  life.defer(() => hold.release())
   host.sessionController.create = async function (request) {
     hold.markEntered()
     await hold.gate
@@ -597,6 +600,7 @@ test('an unbound explicit reserve grant whose lease drops is refused and never b
   const second = await a.leaseOwner.ensureLease()
   const originalReserve = host.allocation.reserveRemote
   const hold = makeHold()
+  life.defer(() => hold.release())
   host.allocation.reserveRemote = async function (request, signal) {
     hold.markEntered()
     await hold.gate
@@ -690,6 +694,7 @@ test('presence: lease invalidation clears commitment, null view resamples throug
   // lease (or leave a stale commitment).
   const originalSync = host.presence.syncRemoteView
   const hold = makeHold()
+  life.defer(() => hold.release())
   host.presence.syncRemoteView = async function (leaseId, viewedSessionId, displayPreset, revision, signal) {
     hold.markEntered()
     await hold.gate
@@ -713,6 +718,7 @@ test('presence awaits an in-flight Host Agent resolution before committing the v
   const session = { id: 'cold-presence-s1', header: {} as { origin?: string } }
   const agent = { session }
   const hold = makeHold()
+  life.defer(() => hold.release())
   const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
   life.defer(() => peer.dispose())
   host.sessionController.resolveAgent = async sessionId => {
@@ -761,6 +767,7 @@ test('presence revalidates revision and lease after awaiting Host Agent resoluti
   const sessionA = { id: 'cold-presence-a', header: {} as { origin?: string } }
   const agentA = { session: sessionA }
   const holdA = makeHold()
+  life.defer(() => holdA.release())
   host.sessionController.resolveAgent = async sessionId => {
     holdA.markEntered()
     await holdA.gate
@@ -783,6 +790,7 @@ test('presence revalidates revision and lease after awaiting Host Agent resoluti
   const sessionB = { id: 'cold-presence-b', header: {} as { origin?: string } }
   const agentB = { session: sessionB }
   const holdB = makeHold()
+  life.defer(() => holdB.release())
   host.sessionController.resolveAgent = async sessionId => {
     holdB.markEntered()
     await holdB.gate
@@ -839,6 +847,50 @@ test('presence collapses expected resolver refusals and propagates an internal r
     'an internal resolver failure surfaces with its real code instead of becoming session-not-live',
   )
   assert.equal(host.presence.recordOf(peer.id), undefined)
+})
+
+test('presence stops waiting for Host Agent resolution on invocation abort or Peer disposal', { timeout: 60_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountLeaseHost(life)
+  const run = async (mode: 'signal' | 'peer', id: string): Promise<void> => {
+    const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
+    life.defer(() => peer.dispose())
+    const session = { id, header: {} as { origin?: string } }
+    const agent = { session }
+    const hold = makeHold()
+    life.defer(() => hold.release())
+    host.sessionController.resolveAgent = async sessionId => {
+      hold.markEntered()
+      await hold.gate
+      host.sessions.set(sessionId, session)
+      host.agents.set(sessionId, agent)
+      return { agent }
+    }
+    const abort = new AbortController()
+    life.defer(() => abort.abort())
+    const invocation = host.ctx.typertGateway.invoke({
+      namespace: PI_TUI_PROMPT_PRESENCE_NAMESPACE,
+      method: 'syncView',
+      args: { viewedSessionId: id, displayPreset: 'focus', revision: 1 },
+      peer,
+      signal: abort.signal,
+    })
+    await hold.entered
+    await flushTaskQueue()
+    if (mode === 'signal') abort.abort(new Error('caller cancelled'))
+    else await peer.dispose()
+    const settled = await Promise.race([
+      invocation.then(() => 'settled', () => 'settled'),
+      // bounded negative observation window: cancellation must settle while the resolver hold is closed
+      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 1_000)),
+    ])
+    assert.equal(settled, 'settled', `${mode}: the cancelled invocation stops waiting for the resolver`)
+    hold.release()
+    await flushTaskQueue()
+    assert.equal(host.presence.recordOf(peer.id), undefined, `${mode}: the late resolution commits nothing`)
+  }
+  await run('signal', 'cold-presence-abort-signal')
+  await run('peer', 'cold-presence-abort-peer')
 })
 
 test('same-Peer second window cannot claim the pending draft ack; only the exact lease target and exact live watcher acknowledges', { timeout: 60_000 }, async t => {
@@ -928,6 +980,7 @@ test('a tokenless receipt bound after an empty reconcile recovers from live clai
   const initialLease = a.leaseId
   const originalCreate = host.sessionController.create
   const hold = makeHold()
+  life.defer(() => hold.release())
   host.sessionController.create = async function (request) {
     hold.markEntered()
     await hold.gate

@@ -1709,7 +1709,7 @@ export function matchesKnownDraft(observed: string | undefined, expected: string
 }
 
 /** The private runtime log of one Client business process. */
-export function clientRuntimeLogPath(scene: SplitProcessScene, client: SplitProcessClient): string {
+function clientRuntimeLogPath(scene: SplitProcessScene, client: SplitProcessClient): string {
   return join(
     scene.installation.dshHome,
     'logs',
@@ -1719,43 +1719,126 @@ export function clientRuntimeLogPath(scene: SplitProcessScene, client: SplitProc
   )
 }
 
-/** Latest applied Client command-catalog epoch (-1 before any refresh settles). */
-export function clientCatalogAppliedEpoch(scene: SplitProcessScene, client: SplitProcessClient): number {
+function readClientRuntimeLogLines(scene: SplitProcessScene, client: SplitProcessClient): string[] {
   let text: string
   try {
     text = readFileSync(clientRuntimeLogPath(scene, client), 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return -1
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
-  let epoch = -1
-  for (const line of text.split('\n')) {
-    if (!line.includes('catalog applied')) continue
-    const match = /catalog applied epoch=(\d+)/u.exec(line)
-    if (match !== null) epoch = Math.max(epoch, Number(match[1]))
+  return text.split('\n')
+}
+
+interface ClientSwitchReport {
+  readonly from: string | undefined
+  readonly to: string | undefined
+}
+
+function clientSwitchReports(scene: SplitProcessScene, client: SplitProcessClient): ClientSwitchReport[] {
+  return readClientRuntimeLogLines(scene, client)
+    .filter(line => line.includes('switch ok'))
+    .map(line => {
+      const fields = new Map<string, string>()
+      for (const token of line.trim().split(/\s+/u)) {
+        const equals = token.indexOf('=')
+        if (equals > 0) fields.set(token.slice(0, equals), token.slice(equals + 1))
+      }
+      return { from: fields.get('from'), to: fields.get('to') }
+    })
+}
+
+export interface ClientTransitionMarker {
+  readonly switchReportCount: number
+  readonly fromSessionId?: string
+  readonly frame: string
+}
+
+/** Snapshot the transition inputs BEFORE submitting `/new` or `/resume`. */
+export async function captureClientTransition(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+): Promise<ClientTransitionMarker> {
+  const surfaceStatus = client.readRecords()
+    .filter(record => record?.m4b2s === 'surface-status')
+    .at(-1)
+  const fromSessionId = typeof surfaceStatus?.openSessionId === 'string' && surfaceStatus.openSessionId !== ''
+    ? surfaceStatus.openSessionId
+    : undefined
+  return {
+    switchReportCount: clientSwitchReports(scene, client).length,
+    ...(fromSessionId === undefined ? {} : { fromSessionId }),
+    frame: await client.text(),
   }
-  return epoch
 }
 
 /**
- * A `/new` or session-switch command commits its owner before the transition
- * barrier unfreezes through the committed owner's catalog refresh. The catalog
- * commit logs its applied epoch immediately before that unfreeze in the same
- * event-loop turn, so a later action admitted after this wait observes a
- * settled transition barrier.
+ * Wait for the EXACT transition that started after the marker to settle.
+ *
+ * Owner-replacing `/new` and `/resume` report `switch ok` with the exact
+ * source and target Session only after the committed owner's live hydration
+ * and catalog refresh, inside the transition that still holds the writer
+ * barrier. Unrelated `catalog applied` records from old-owner refreshes or
+ * passive invalidations never satisfy this report. A sessionless first `/new`
+ * has no switch report; its own submit-ack (`Submitting…`) stays painted until
+ * the command handler returns after the transition barrier unfreezes.
  */
-export async function waitForClientCatalogAppliedAfter(
+export async function waitForClientSessionTransition(
   scene: SplitProcessScene,
   client: SplitProcessClient,
-  priorEpoch: number,
+  marker: ClientTransitionMarker,
+  targetSessionId: string,
   label: string,
+  navigation: 'new' | 'resume',
   timeoutMs = 120_000,
+): Promise<void> {
+  const expectSwitchReport = navigation === 'resume' || marker.fromSessionId !== undefined
+  if (expectSwitchReport) {
+    await waitForClientSwitchReport(scene, client, marker.switchReportCount,
+      marker.fromSessionId ?? '(none)', targetSessionId, label, timeoutMs)
+    return
+  }
+  await waitForFirstSessionSubmitSettled(client, marker.frame, label, timeoutMs)
+}
+
+async function waitForClientSwitchReport(
+  scene: SplitProcessScene,
+  client: SplitProcessClient,
+  priorCount: number,
+  fromSessionId: string,
+  targetSessionId: string,
+  label: string,
+  timeoutMs: number,
 ): Promise<void> {
   const started = Date.now()
   for (;;) {
-    if (clientCatalogAppliedEpoch(scene, client) > priorEpoch) return
+    const current = clientSwitchReports(scene, client)
+    if (current.length > priorCount && current.slice(priorCount).some(report =>
+      report.from === fromSessionId && report.to === targetSessionId)) {
+      return
+    }
     if (Date.now() - started >= timeoutMs) {
-      throw new Error(`${label}: catalog applied epoch did not advance beyond ${String(priorEpoch)} within ${String(timeoutMs)}ms`)
+      throw new Error(`${label}: no switch ok from=${fromSessionId} to=${targetSessionId} after report ${String(priorCount)} within ${String(timeoutMs)}ms`)
+    }
+    await sleep(25)
+  }
+}
+
+async function waitForFirstSessionSubmitSettled(
+  client: SplitProcessClient,
+  baselineFrame: string,
+  label: string,
+  timeoutMs: number,
+): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    const frame = await client.text()
+    if (frame !== baselineFrame && !frame.includes('Submitting…') && !frame.includes('Queued…')) {
+      const confirmed = await client.text()
+      if (confirmed === frame && !confirmed.includes('Submitting…') && !confirmed.includes('Queued…')) return
+    }
+    if (Date.now() - started >= timeoutMs) {
+      throw new Error(`${label}: the first-session /new submit did not settle within ${String(timeoutMs)}ms`)
     }
     await sleep(25)
   }

@@ -19,10 +19,10 @@ import {
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
 import {
-  clientCatalogAppliedEpoch,
+  captureClientTransition,
   composerDraft,
   matchesKnownDraft,
-  waitForClientCatalogAppliedAfter,
+  waitForClientSessionTransition,
 } from '../../../support/split-process-fixture.ts'
 
 async function waitForFrame(
@@ -141,7 +141,7 @@ async function waitForEventAfter(
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   await waitForText(client, '❯', `${label}: composer ready`)
-  const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
+  const transition = await captureClientTransition(scene, client)
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
@@ -155,11 +155,11 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   // The transition barrier stays frozen through the committed owner's live
   // hydration and catalog refresh; a submission sent in that window is
   // deliberately refused with "a session transition is in progress". The
-  // catalog commit is the last async step and logs its applied epoch before
-  // the barrier unfreezes in the same event-loop turn, so a keystroke sent
-  // after this record is processed only once the new Session is writable.
-  await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
-    `${label}: new Session transition catalog refresh settled`)
+  // first-owner /new submit-ack remains painted until the command handler
+  // returns after the barrier unfreezes, so its settlement is the readiness
+  // event a user's next submit waits for.
+  await waitForClientSessionTransition(scene, client, transition, sessionId,
+    `${label}: new Session transition settled`, 'new')
   return sessionId
 }
 
