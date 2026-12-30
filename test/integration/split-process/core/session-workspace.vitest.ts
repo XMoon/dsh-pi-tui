@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, test } from 'vitest'
 import { readOfficialClientRecords } from '../../../support/split-process-client.ts'
 import {
+  clientCatalogAppliedEpoch,
   createSplitProcessScene,
   composerDraft,
   matchesKnownDraft,
@@ -11,6 +12,7 @@ import {
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
+  waitForClientCatalogAppliedAfter,
 } from '../../../support/split-process-fixture.ts'
 import { submitFirstPrompt, submitLine } from '../../../support/split-process-skills-ui.ts'
 
@@ -183,6 +185,7 @@ async function disposeScene(scene: SplitProcessScene, primary: unknown, label: s
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   const before = new Set(await scene.sessionIds())
+  const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
     record => record.sessionOpen === true && record.transport === 'connected'
@@ -192,6 +195,8 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   )
   const sessionId = String(status.openSessionId)
   await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
+  await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+    `${label}: new Session transition catalog refresh settled`)
   expect(durableEvents(scene, sessionId).some(event =>
     event.type === 'user/message' || event.type === 'turn/start'),
   `${label}: the supposedly empty Session has authored work`).toBe(false)

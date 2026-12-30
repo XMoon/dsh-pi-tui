@@ -13,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { expect, test } from 'vitest'
 import { visibleWidth } from '@xmoon76/pi-tui'
 import {
+  clientCatalogAppliedEpoch,
   createSplitProcessScene,
   type SessionEvent,
   type SplitProcessClient,
@@ -20,6 +21,7 @@ import {
   type SplitProcessScene,
   type SplitProcessWorktreeBarrier,
   type SplitProcessWorktreeBarriers,
+  waitForClientCatalogAppliedAfter,
 } from '../../../support/split-process-fixture.ts'
 import { composerDraft, matchesKnownDraft } from '../../../support/split-process-fixture.ts'
 import { waitForConfirmedDirectory } from '../../../support/split-process-skills-ui.ts'
@@ -152,6 +154,7 @@ function durableEvents(scene: SplitProcessScene, sessionId: string): SessionEven
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   const before = new Set(await scene.sessionIds())
+  const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
     record => record.sessionOpen === true && record.transport === 'connected'
@@ -161,6 +164,8 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   )
   const sessionId = String(status.openSessionId)
   await scene.waitForHostSessionHeader(sessionId, `${label}: Session header`)
+  await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+    `${label}: new Session transition catalog refresh settled`)
   expect(durableEvents(scene, sessionId).some(event => event.type === 'user/message' || event.type === 'turn/start'),
     `${label}: the supposedly empty Session has no authored work`).toBe(false)
   await waitForText(client, 'New Worktree [Alt+G]', `${label}: editable empty Session Dock`, 30_000)
@@ -996,6 +1001,7 @@ test('without the worktreeUi Host composition the Dock and /worktree stay absent
     })
     await waitForConfirmedDirectory(client, repo, 'ordinary Host directory confirmed in Git checkout')
     const sessionsBefore = new Set(await scene.sessionIds())
+    const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
     await client.submit('/new')
     const status = await client.waitForSurfaceStatus(
       record => record.sessionOpen === true && record.transport === 'connected'
@@ -1004,6 +1010,8 @@ test('without the worktreeUi Host composition the Dock and /worktree stay absent
     )
     const sessionId = String(status.openSessionId)
     await scene.waitForHostSessionHeader(sessionId, 'ordinary Host Session header')
+    await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+      'ordinary Host new Session transition catalog refresh settled')
     const frame = await waitForFrame(client, candidate => candidate.includes('❯')
       && !candidate.includes('New Worktree [Alt+G]'), 'ordinary Host paints no Worktree Dock')
     expect(frame).not.toContain('Worktree')
@@ -1039,6 +1047,7 @@ test('a non-Git checkout keeps the Worktree Dock and /worktree absent', async ()
     })
     await waitForConfirmedDirectory(client, cwd, 'non-Git Client confirmed its Host directory')
     const sessionsBefore = new Set(await scene.sessionIds())
+    const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
     await client.submit('/new')
     const status = await client.waitForSurfaceStatus(
       record => record.sessionOpen === true && record.transport === 'connected'
@@ -1047,6 +1056,8 @@ test('a non-Git checkout keeps the Worktree Dock and /worktree absent', async ()
     )
     const sessionId = String(status.openSessionId)
     await scene.waitForHostSessionHeader(sessionId, 'non-Git Session header')
+    await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+      'non-Git new Session transition catalog refresh settled')
     await waitForFrame(client, candidate => candidate.includes('❯') && !candidate.includes('New Worktree [Alt+G]'),
       'non-Git checkout paints no Worktree Dock')
     await submitDraft(client, '/worktree', 'bare /worktree in a non-Git checkout')

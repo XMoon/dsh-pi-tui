@@ -351,6 +351,15 @@ export async function apply(ctx: Context): Promise<void> {
         agents: () => ctx.reflect.get('agents') as
           | { get(sessionId: string): PromptPresenceAgentLike | undefined }
           | undefined,
+        resolveAgent: async sessionId => {
+          const controller = ctx.reflect.get('sessionController') as
+            | { resolveAgent(sessionId: never): Promise<PromptPresenceAgentLike> }
+            | undefined
+          if (controller === undefined) {
+            throw new Error('pi-tui-prompt-presence: the official Host Session controller is not available')
+          }
+          return await controller.resolveAgent(sessionId as never)
+        },
         leases: leaseAuthority,
       })
     })

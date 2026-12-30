@@ -4,7 +4,7 @@
  * toggles, /timeline RPC + RemoteSessionWriter actions, official /timeline
  * command, Todo coexistence, historical receipts and PTC nested receipts.
  */
-import { mkdirSync, readFileSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -18,7 +18,12 @@ import {
   type SplitProcessHostHandle,
   type SplitProcessScene,
 } from '../../../support/split-process-fixture.ts'
-import { composerDraft, matchesKnownDraft } from '../../../support/split-process-fixture.ts'
+import {
+  clientCatalogAppliedEpoch,
+  composerDraft,
+  matchesKnownDraft,
+  waitForClientCatalogAppliedAfter,
+} from '../../../support/split-process-fixture.ts'
 
 async function waitForFrame(
   client: SplitProcessClient,
@@ -47,41 +52,6 @@ async function waitForTextGone(client: SplitProcessClient, text: string, label: 
 
 function timelineDockLine(frame: string): string | undefined {
   return frame.split('\n').find(line => /^Timeline\s+\d+\.\d+%/u.test(line))
-}
-
-async function waitForCondition(predicate: () => boolean, label: string, timeoutMs = 120_000): Promise<void> {
-  const started = Date.now()
-  for (;;) {
-    if (predicate()) return
-    if (Date.now() - started >= timeoutMs) throw new Error(`${label}: condition not met within ${String(timeoutMs)}ms`)
-    await sleep(25)
-  }
-}
-
-function clientLogPath(scene: SplitProcessScene, client: SplitProcessClient): string {
-  return join(
-    scene.installation.dshHome,
-    'logs',
-    'pi-tui-runtime',
-    'client',
-    `runtime-${String(client.ready.businessPid)}.log`,
-  )
-}
-
-function catalogAppliedEpoch(logPath: string): number {
-  let text: string
-  try {
-    text = readFileSync(logPath, 'utf8')
-  } catch {
-    return -1
-  }
-  let epoch = -1
-  for (const line of text.split('\n')) {
-    if (!line.includes('catalog applied')) continue
-    const match = /catalog applied epoch=(\d+)/u.exec(line)
-    if (match !== null) epoch = Math.max(epoch, Number(match[1]))
-  }
-  return epoch
 }
 
 function cellOf(frame: string, needle: string, occurrence: 'first' | 'last' = 'last'): { row: number; col: number } {
@@ -171,8 +141,7 @@ async function waitForEventAfter(
 
 async function openEmptySession(scene: SplitProcessScene, client: SplitProcessClient, label: string): Promise<string> {
   await waitForText(client, '❯', `${label}: composer ready`)
-  const logPath = clientLogPath(scene, client)
-  const priorCatalogEpoch = catalogAppliedEpoch(logPath)
+  const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
   const before = new Set(await scene.sessionIds())
   await client.submit('/new')
   const status = await client.waitForSurfaceStatus(
@@ -189,10 +158,8 @@ async function openEmptySession(scene: SplitProcessScene, client: SplitProcessCl
   // catalog commit is the last async step and logs its applied epoch before
   // the barrier unfreezes in the same event-loop turn, so a keystroke sent
   // after this record is processed only once the new Session is writable.
-  await waitForCondition(
-    () => catalogAppliedEpoch(logPath) > priorCatalogEpoch,
-    `${label}: new Session transition catalog refresh settled`,
-  )
+  await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+    `${label}: new Session transition catalog refresh settled`)
   return sessionId
 }
 

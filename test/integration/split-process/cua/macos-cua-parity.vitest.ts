@@ -9,11 +9,13 @@ import { parse as parseYaml } from 'yaml'
 import { test } from 'vitest'
 
 import {
+  clientCatalogAppliedEpoch,
   createSplitProcessScene,
   type SessionEvent,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
+  waitForClientCatalogAppliedAfter,
 } from '../../../support/split-process-fixture.ts'
 import {
   attachmentObjectPath,
@@ -373,11 +375,14 @@ async function paintSurfaceId(client: SplitProcessClient, predicate: (record: Re
 async function newSession(client: SplitProcessClient, scene: SplitProcessScene, label: string): Promise<string> {
   await returnToComposer(client, label)
   const before = new Set(await scene.sessionIds())
+  const priorCatalogEpoch = clientCatalogAppliedEpoch(scene, client)
   await client.submit('/new')
   const sessionId = await paintSurfaceId(client, record => record.sessionOpen === true
     && typeof record.openSessionId === 'string' && !before.has(record.openSessionId), `${label} new Session paint`)
   await waitComposer(client, label)
   await waitComposerIdle(client, label)
+  await waitForClientCatalogAppliedAfter(scene, client, priorCatalogEpoch,
+    `${label}: new Session transition catalog refresh settled`)
   return sessionId
 }
 

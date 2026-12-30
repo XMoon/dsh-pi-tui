@@ -4,12 +4,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { expect, test } from 'vitest'
 import {
+  clientCatalogAppliedEpoch,
   createSplitProcessScene,
   composerDraft,
   type SplitProcessClient,
   type SplitProcessHostHandle,
   type SplitProcessScene,
   type SessionEvent,
+  waitForClientCatalogAppliedAfter,
 } from '../../../support/split-process-fixture.ts'
 
 const fixtureHelpers = await import(
@@ -337,19 +339,25 @@ test('two real Clients create isolated Sessions in their own launch workspaces a
     expect(ownProof.workspaceMarkerText).toBe('client-workspace-B')
 
     const resumeBoundary = clientB.readRecords().length
+    const priorResumeCatalogEpoch = clientCatalogAppliedEpoch(scene, clientB)
     await clientB.submit(`/resume ${sessionA}`)
     const resumed = await waitForSurfaceStatusAfter(clientB, resumeBoundary,
       record => record.sessionOpen === true && record.openSessionId === sessionA,
       'B: resumed A from another launch Workspace')
     expect(resumed.surfaceMounted).toBe(true)
     await waitFrame(clientB, 'session a', 'B: resumed A history')
+    await waitForClientCatalogAppliedAfter(scene, clientB, priorResumeCatalogEpoch,
+      'B: resumed A transition catalog refresh settled')
     const crossNewBoundary = clientB.readRecords().length
+    const priorNewCatalogEpoch = clientCatalogAppliedEpoch(scene, clientB)
     await clientB.submit('/new')
     const crossOpened = await waitForSurfaceStatusAfter(clientB, crossNewBoundary,
       record => record.sessionOpen === true && typeof record.openSessionId === 'string'
         && record.openSessionId !== sessionA && record.openSessionId !== sessionB,
       'B: /new from A')
     const sessionD = String(crossOpened.openSessionId)
+    await waitForClientCatalogAppliedAfter(scene, clientB, priorNewCatalogEpoch,
+      'B: /new transition catalog refresh settled')
     await submitSettledPrompt(scene, clientB, sessionD, 'session d', 'long-turn answer', 'D')
     const headerD = await scene.waitForHostSessionHeader(sessionD, 'D: durable header')
     expect(headerCwd(headerD)).toBe(headerCwd(headerA))
