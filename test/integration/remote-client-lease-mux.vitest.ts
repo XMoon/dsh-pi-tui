@@ -21,9 +21,13 @@ import { RemoteAccessService } from '@deepseek-ai/dsh-api-remote-access'
 import * as AuthenticationToken from '@deepseek-ai/dsh-host-authentication-token'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { PiTuiRemoteClientHostService } from '../../src/app/host/features/remote-client.ts'
 import { PiTuiSessionAllocationHostService } from '../../src/app/host/features/session-allocation.ts'
-import { PiTuiPromptPresenceHostService } from '../../src/app/host/features/prompt-presence.ts'
+import {
+  PiTuiPromptPresenceHostService,
+  type PromptPresenceAgentResolutionLike,
+} from '../../src/app/host/features/prompt-presence.ts'
 import { PiTuiCompanionDraftHostService } from '../../src/app/host/features/companion-draft.ts'
 import { PiTuiRemoteAccessHostService } from '../../src/app/host/features/remote-access.ts'
 import {
@@ -83,7 +87,7 @@ export interface LeaseHostStack {
   readonly draft: PiTuiCompanionDraftHostService
   readonly sessionController: {
     create(request: { workspaceId: string; sessionId?: string; agentPreset?: string }): Promise<{ sessionId: string }>
-    resolveAgent(sessionId: string): Promise<{ session: { id: string; header: { origin?: string } } }>
+    resolveAgent(sessionId: string): Promise<PromptPresenceAgentResolutionLike>
   }
 }
 
@@ -107,7 +111,7 @@ export async function mountLeaseHost(life: TestLifecycle): Promise<LeaseHostStac
       sessionId: request.sessionId ?? `session-${randomUUID()}`,
     }),
     async resolveAgent(sessionId: string) {
-      throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })
+      return { error: Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' }) }
     },
   }
 
@@ -717,7 +721,7 @@ test('presence awaits an in-flight Host Agent resolution before committing the v
     await hold.gate
     host.sessions.set(sessionId, session)
     host.agents.set(sessionId, agent)
-    return agent
+    return { agent }
   }
   const invoke = async (viewedSessionId: string | null, displayPreset: 'focus' | 'full', revision: number) =>
     parsePresenceSyncResult(await host.ctx.typertGateway.invoke({
@@ -762,7 +766,7 @@ test('presence revalidates revision and lease after awaiting Host Agent resoluti
     await holdA.gate
     host.sessions.set(sessionId, sessionA)
     host.agents.set(sessionId, agentA)
-    return agentA
+    return { agent: agentA }
   }
   const stale = invoke(sessionA.id, 'focus', 1)
   await holdA.entered
@@ -784,7 +788,7 @@ test('presence revalidates revision and lease after awaiting Host Agent resoluti
     await holdB.gate
     host.sessions.set(sessionId, sessionB)
     host.agents.set(sessionId, agentB)
-    return agentB
+    return { agent: agentB }
   }
   const sync = (client.remote.piTuiPromptPresence as unknown as {
     syncRemoteView(
@@ -802,6 +806,39 @@ test('presence revalidates revision and lease after awaiting Host Agent resoluti
   assert.deepEqual(await sync, { ok: true, value: { kind: 'refused', reason: 'lease-invalid' } },
     'an invalidated lease cannot commit after the resolution settles')
   assert.equal(host.presence.leaseRecordOf(client.leaseId), undefined)
+})
+
+test('presence collapses expected resolver refusals and propagates an internal resolution failure', { timeout: 60_000 }, async t => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const host = await mountLeaseHost(life)
+  const peer = hostConnection(host.ctx).createPeer({ principal: { kind: 'owner' } })
+  life.defer(() => peer.dispose())
+  const invoke = async (viewedSessionId: string, revision: number) =>
+    parsePresenceSyncResult(await host.ctx.typertGateway.invoke({
+      namespace: PI_TUI_PROMPT_PRESENCE_NAMESPACE,
+      method: 'syncView',
+      args: { viewedSessionId, displayPreset: 'focus', revision },
+      peer,
+      signal: new AbortController().signal,
+    }))
+
+  host.sessionController.resolveAgent = async () => ({
+    error: Object.assign(new Error('the Session is writer-held'), { code: 'session/writer-held' }),
+  })
+  assert.deepEqual(await invoke('cold-presence-writer-held', 1), { kind: 'refused', reason: 'session-not-live' },
+    'an expected resolver refusal stays a session-not-live refusal')
+  assert.equal(host.presence.recordOf(peer.id), undefined)
+
+  host.sessionController.resolveAgent = async () => ({
+    error: new RemoteError('gateway/internal', 'resume failed for cold-presence-internal', {}),
+  })
+  await assert.rejects(
+    () => invoke('cold-presence-internal', 2),
+    (error: unknown) => (error as { code?: unknown }).code === 'gateway/internal'
+      && (error as { message?: unknown }).message === 'resume failed for cold-presence-internal',
+    'an internal resolver failure surfaces with its real code instead of becoming session-not-live',
+  )
+  assert.equal(host.presence.recordOf(peer.id), undefined)
 })
 
 test('same-Peer second window cannot claim the pending draft ack; only the exact lease target and exact live watcher acknowledges', { timeout: 60_000 }, async t => {

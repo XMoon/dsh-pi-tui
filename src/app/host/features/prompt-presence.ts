@@ -24,10 +24,11 @@
  *   official Client's history open has only started the Host's background
  *   Agent activation, the service awaits the official Host resolver for that
  *   ordinary Session before re-reading the live pair, so a resumed Session
- *   does not transiently reject its own view. Resolution failure, or any
- *   non-live/non-ordinary pair, is a definite `session-not-live` refusal — a
- *   subagent-origin Session can never acquire TUI prompt policy through
- *   presence.
+ *   does not transiently reject its own view. An expected resolution refusal
+ *   (absent, busy, or writer-held Session), or any non-live/non-ordinary
+ *   pair, is a definite `session-not-live` refusal — a subagent-origin
+ *   Session can never acquire TUI prompt policy through presence; an internal
+ *   resolution failure propagates instead of masquerading as that refusal.
  * - The record holds the EXACT Session/Agent objects accepted at commit; the
  *   per-Turn fold compares object identity against the CURRENT registries, so
  *   a same-id replacement invalidates the voter instead of voting.
@@ -81,6 +82,11 @@ export interface PromptPresenceAgentLike {
   readonly session: PromptPresenceSessionLike
 }
 
+/** The official Host Session resolver result: a live Agent or typed failure. */
+export type PromptPresenceAgentResolutionLike =
+  | { readonly agent: PromptPresenceAgentLike }
+  | { readonly error: Error & { readonly code: string } }
+
 /**
  * The exact routing key a watcher target is known by (Host-internal, never a
  * wire value): a local watcher is `peer:<peerId>`, a remote lease watcher is
@@ -96,7 +102,7 @@ export interface PiTuiPromptPresenceHostDeps {
   /** Resolve the live ordinary Agent through the official Host Session
    *  resolver, joining any Agent activation already in flight. Absent in
    *  reduced fixtures without the official Session controller. */
-  resolveAgent?(sessionId: string): Promise<PromptPresenceAgentLike>
+  resolveAgent?(sessionId: string): Promise<PromptPresenceAgentResolutionLike>
   /** The Host-internal remote lease currentness authority. */
   readonly leases: PiTuiRemoteLeaseAuthority
 }
@@ -302,9 +308,9 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
   }
 
   /** Await the official Host resolver for an ordinary viewed Session without
-   *  letting a cancelled invocation wait for a long activation. Refusals from
-   *  the resolver fall through to the live-pair check (session-not-live);
-   *  unexpected resolver failures propagate. */
+   *  letting a cancelled invocation wait for a long activation. Expected
+   *  Session refusals fall through to the live-pair check (session-not-live);
+   *  an internal resolution failure propagates. */
   private async awaitLivePair(
     sessionId: string,
     signal: AbortSignal,
@@ -320,17 +326,15 @@ export class PiTuiPromptPresenceHostService extends TypertRemoteService {
       abort.addEventListener('abort', onAbort, { once: true })
     })
     const resolved = resolveAgent(sessionId).then(
-      (): { readonly kind: 'resolved' } | { readonly kind: 'failed'; readonly error: unknown } => ({ kind: 'resolved' }),
-      (error: unknown) => ({ kind: 'failed' as const, error }),
+      resolution => ({ kind: 'resolved' as const, resolution }),
     )
     try {
       const outcome = await Promise.race([resolved, aborted])
-      if (outcome.kind === 'failed') {
-        const error = outcome.error
-        const code = typeof error === 'object' && error !== null
-          ? (error as { readonly code?: unknown }).code
-          : undefined
-        if (code !== 'session/not-found' && code !== 'session/agent-busy' && code !== 'session/writer-held') {
+      if (outcome.kind === 'resolved' && 'error' in outcome.resolution) {
+        const { error } = outcome.resolution
+        if (error.code !== 'session/not-found'
+          && error.code !== 'session/agent-busy'
+          && error.code !== 'session/writer-held') {
           throw error
         }
       }

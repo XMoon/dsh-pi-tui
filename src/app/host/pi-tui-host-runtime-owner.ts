@@ -71,6 +71,7 @@ import { PI_TUI_NATIVE_CONTRIBUTIONS_NAMESPACE } from '../../runtime/remote/pi-t
 import {
   PiTuiPromptPresenceHostService,
   type PromptPresenceAgentLike,
+  type PromptPresenceAgentResolutionLike,
   type PromptPresenceSessionLike,
   type WatcherTargetKey,
 } from './features/prompt-presence.ts'
@@ -353,7 +354,7 @@ export async function apply(ctx: Context): Promise<void> {
           | undefined,
         resolveAgent: async sessionId => {
           const controller = ctx.reflect.get('sessionController') as
-            | { resolveAgent(sessionId: never): Promise<PromptPresenceAgentLike> }
+            | { resolveAgent(sessionId: never): Promise<PromptPresenceAgentResolutionLike> }
             | undefined
           if (controller === undefined) {
             throw new Error('pi-tui-prompt-presence: the official Host Session controller is not available')
