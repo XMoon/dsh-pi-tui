@@ -24,6 +24,7 @@
  */
 
 import xterm from '@xterm/headless'
+import assert from 'node:assert/strict'
 import { TuiApp } from '../src/tui-app.ts'
 import { TranscriptFolder } from '../src/transcript.ts'
 import { StatsFolder } from '../src/domain/status/stats.ts'
@@ -103,7 +104,7 @@ const MARKDOWN_BLOCKS = [
 
 const DIFF_BODY = 'diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n const a = 1\n+const b = 2\n-const old = 3\n // tail'
 
-/** Build `turns` turns of events; each turn is about 16 events. */
+/** Build `turns` turns of durable events; each turn has 8 events. */
 function buildEvents(turns: number): SessionEvent[] {
   const events: SessionEvent[] = []
   let seq = 0
@@ -117,18 +118,11 @@ function buildEvents(turns: number): SessionEvent[] {
         source: { kind: 'user' },
       },
     } as SessionEvent)
-    for (let chunk = 0; chunk < 8; chunk += 1) {
-      events.push({
-        type: 'assistant/chunk', seq: seq++, time: turn * 1000 + 2 + chunk, data: {
-          turn, step: 0, index: chunk,
-          chunk: { type: 'text-delta', index: chunk, text: MARKDOWN_BLOCKS[turn % 3]!.slice(chunk * 40, chunk * 40 + 40) },
-        },
-      } as unknown as SessionEvent)
-    }
     events.push({
       type: 'assistant/message', seq: seq++, time: turn * 1000 + 11, data: {
         turn, step: 0,
-        message: { id: `msg-${turn}`, role: 'assistant', content: [{ type: 'text', text: MARKDOWN_BLOCKS[turn % 3]! }], source: { kind: 'assistant' } },
+        stream: [],
+        message: { id: MessageId(`msg-${turn}`), role: 'assistant', content: [{ type: 'text', text: MARKDOWN_BLOCKS[turn % 3]! }], source: { kind: 'model', provider: 'bench', model: 'bench' } },
       },
     } as unknown as SessionEvent)
     events.push({
@@ -167,37 +161,50 @@ function buildEvents(turns: number): SessionEvent[] {
 }
 
 /** Append a synthetic event while keeping fixture construction readable. */
-function pushEvent(events: SessionEvent[], type: string, data: unknown): void {
+function pushEvent(events: SessionEvent[], type: string, data: unknown, time = events.length): void {
   const seq = events.length
-  events.push({ type, seq, time: seq, data } as SessionEvent)
+  events.push({ type, seq, time, data } as SessionEvent)
 }
 
-/** Build reasoning-heavy history: every turn opens a reasoning entry before it settles. */
+/** Build reasoning-heavy durable history: every turn settles a nonempty
+ * reasoning block and answer with its embedded durable stream. */
 function buildReasoningHeavyEvents(turns: number): SessionEvent[] {
   const events: SessionEvent[] = []
   for (let turn = 0; turn < turns; turn += 1) {
-    pushEvent(events, 'turn/start', { turn })
-    pushEvent(events, 'step/start', { turn, step: 0 })
-    for (let delta = 0; delta < 4; delta += 1) {
-      pushEvent(events, 'assistant/chunk', {
-        turn,
-        step: 0,
-        chunk: { type: 'reasoning-delta', index: delta, text: `reasoning ${turn}/${delta}` },
-      })
-    }
+    const base = turn * 4000
+    const deltas = Array.from({ length: 4 }, (_, delta) => `${delta === 0 ? '' : ' '}reasoning ${turn}/${delta}`)
+    const reasoningText = deltas.join('')
+    const stream: Record<string, unknown>[] = [
+      { type: 'chunk', time: base + 1_000, chunk: { type: 'block-start', index: 0, blockType: 'reasoning' } },
+      ...deltas.map((text, delta) => ({
+        type: 'chunk',
+        time: base + 1_100 + delta * 100,
+        chunk: { type: 'reasoning-delta', index: 0, text },
+      })),
+      { type: 'chunk', time: base + 1_600, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: reasoningText } } },
+      { type: 'chunk', time: base + 2_000, chunk: { type: 'block-start', index: 1, blockType: 'text' } },
+      { type: 'chunk', time: base + 2_000, chunk: { type: 'text-delta', index: 1, text: `answer ${turn}` } },
+      { type: 'chunk', time: base + 2_200, chunk: { type: 'block-end', index: 1, block: { type: 'text', text: `answer ${turn}` } } },
+    ]
+    pushEvent(events, 'turn/start', { turn }, base)
+    pushEvent(events, 'step/start', { turn, step: 0 }, base + 100)
     pushEvent(events, 'assistant/message', {
       turn,
       step: 0,
       message: {
-        id: `reasoning-message-${turn}`,
+        id: MessageId(`reasoning-message-${turn}`),
         role: 'assistant',
-        content: [{ type: 'text', text: `answer ${turn}` }],
+        content: [
+          { type: 'reasoning', text: reasoningText },
+          { type: 'text', text: `answer ${turn}` },
+        ],
         source: { kind: 'model', provider: 'bench', model: 'bench' },
       },
       usage: { inputTokens: 100, outputTokens: 40 },
-    })
-    pushEvent(events, 'step/end', { turn, step: 0 })
-    pushEvent(events, 'turn/end', { turn, reason: { kind: 'completed' } })
+      stream,
+    }, base + 3_000)
+    pushEvent(events, 'step/end', { turn, step: 0 }, base + 3_100)
+    pushEvent(events, 'turn/end', { turn, reason: { kind: 'completed' } }, base + 3_200)
   }
   return events
 }
@@ -243,28 +250,27 @@ function repeatedText(length: number): string {
 /** Build one long turn with many settled model steps (tool-loop shape). */
 function buildManyStepEvents(steps: number): SessionEvent[] {
   const events: SessionEvent[] = []
-  pushEvent(events, 'turn/start', { turn: 0 })
+  pushEvent(events, 'turn/start', { turn: 0 }, 0)
   for (let step = 0; step < steps; step += 1) {
-    pushEvent(events, 'step/start', { turn: 0, step })
-    pushEvent(events, 'assistant/chunk', {
-      turn: 0,
-      step,
-      chunk: { type: 'text-delta', index: 0, text: 'x' },
-    })
+    const startedAt = 1 + step * 10
+    pushEvent(events, 'step/start', { turn: 0, step }, startedAt)
     pushEvent(events, 'assistant/message', {
       turn: 0,
       step,
       message: {
-        id: `many-step-message-${step}`,
+        id: MessageId(`many-step-message-${step}`),
         role: 'assistant',
         content: [{ type: 'text', text: 'x' }],
         source: { kind: 'model', provider: 'bench', model: 'bench' },
       },
       usage: { inputTokens: 1, outputTokens: 1 },
-    })
-    pushEvent(events, 'step/end', { turn: 0, step })
+      stream: [
+        { type: 'chunk', time: startedAt + 1, chunk: { type: 'text-delta', index: 0, text: 'x' } },
+      ],
+    }, startedAt + 2)
+    pushEvent(events, 'step/end', { turn: 0, step }, startedAt + 3)
   }
-  pushEvent(events, 'turn/end', { turn: 0, reason: { kind: 'completed' } })
+  pushEvent(events, 'turn/end', { turn: 0, reason: { kind: 'completed' } }, 1 + steps * 10)
   return events
 }
 
@@ -616,9 +622,121 @@ function formatPresentationDiagnostics(diagnostics: ReturnType<TuiApp['transcrip
   return `structural/content/no-op ${diagnostics.structuralCommits} / ${diagnostics.contentCommits} / ${diagnostics.noopCommits}`
 }
 
+function verifyFixtureControls(): void {
+  const standardEvents = buildEvents(2)
+  assert.equal(standardEvents.length, 16, 'standard durable fixture has 8 events/turn')
+  const standardAssistantEvent = standardEvents.find(event => event.type === 'assistant/message')
+  assert.ok(standardAssistantEvent !== undefined)
+  const standardData = standardAssistantEvent.data as { message: { source: { kind?: string } } }
+  assert.equal(standardData.message.source.kind, 'model', 'standard durable assistant uses a model source')
+  const standardFolder = new TranscriptFolder()
+  standardFolder.apply(standardEvents)
+  const standardRows = standardFolder.messages()
+  assert.equal(standardRows.length, 8, 'standard durable fixture keeps 4 visible messages/turn')
+  const standardAssistantRow = standardRows.find(row => row.kind === 'assistant' && row.turn === 0)
+  assert.ok(standardAssistantRow !== undefined && standardAssistantRow.kind === 'assistant')
+  assert.equal(standardAssistantRow.text, MARKDOWN_BLOCKS[0], 'standard durable assistant keeps its markdown payload')
+
+  const reasoningEvents = buildReasoningHeavyEvents(2)
+  assert.equal(reasoningEvents.length, 10, 'reasoning-heavy durable fixture has 5 events/turn')
+  const reasoningMessage = reasoningEvents.find(event => event.type === 'assistant/message' && (event.data as { turn: number }).turn === 0)
+  assert.ok(reasoningMessage !== undefined)
+  const reasoningData = reasoningMessage.data as {
+    message: { content: readonly { type: string; text?: string }[]; source: { kind?: string }; stream?: unknown }
+    stream?: readonly { chunk?: { type?: string; text?: string; block?: { type?: string; text?: string } } }[]
+  }
+  assert.equal(reasoningData.message.source.kind, 'model')
+  assert.equal(reasoningData.message.stream, undefined, 'durable stream belongs at data.stream, not message.stream')
+  assert.ok(Array.isArray(reasoningData.stream) && reasoningData.stream.length > 0,
+    'reasoning-heavy durable fixture carries top-level data.stream evidence')
+  assert.ok(reasoningData.stream.some(entry => entry.chunk?.type === 'reasoning-delta' && (entry.chunk.text ?? '').length > 0),
+    'reasoning stream carries a nonempty reasoning-delta')
+  assert.ok(reasoningData.message.content.some(block => block.type === 'reasoning' && (block.text ?? '').length > 0),
+    'reasoning-heavy content contains a nonempty reasoning block')
+  assert.ok(reasoningData.message.content.some(block => block.type === 'text' && block.text === 'answer 0'),
+    'reasoning-heavy content keeps the answer block')
+  const reasoningStream = reasoningData.stream as readonly {
+    chunk?: { type?: string; text?: string; block?: { type?: string; text?: string } }
+  }[]
+  const reasoningDeltaTexts = reasoningStream
+    .filter(entry => entry.chunk?.type === 'reasoning-delta')
+    .map(entry => entry.chunk?.text ?? '')
+  assert.equal(reasoningDeltaTexts.length, 4, 'reasoning stream carries four nonempty delta segments')
+  const reasoningBlock = reasoningData.message.content.find(block => block.type === 'reasoning')
+  const reasoningContentText = reasoningBlock?.text
+  assert.ok(reasoningContentText !== undefined && reasoningContentText.length > 0,
+    'reasoning-heavy settled reasoning content is nonempty')
+  const streamBlockEnd = reasoningStream
+    .find(entry => entry.chunk?.type === 'block-end' && entry.chunk.block?.type === 'reasoning')
+    ?.chunk?.block
+  assert.equal(reasoningDeltaTexts.join(''), reasoningContentText,
+    'reasoning deltas concatenate to the exact settled content block')
+  assert.equal(streamBlockEnd?.text, reasoningContentText,
+    'reasoning block-end matches the exact settled content block')
+  assert.equal(reasoningContentText, 'reasoning 0/0 reasoning 0/1 reasoning 0/2 reasoning 0/3',
+    'reasoning fixture keeps the exact settled reasoning payload without trailing delimiter')
+  const reasoningTurnSpans = new Map<number, { first: number; last: number }>()
+  for (const event of reasoningEvents) {
+    const turn = (event.data as { turn: number }).turn
+    const span = reasoningTurnSpans.get(turn) ?? { first: event.time, last: event.time }
+    span.first = Math.min(span.first, event.time)
+    span.last = Math.max(span.last, event.time)
+    reasoningTurnSpans.set(turn, span)
+  }
+  const orderedSpans = [...reasoningTurnSpans.entries()].sort((left, right) => left[0] - right[0])
+  for (let index = 1; index < orderedSpans.length; index += 1) {
+    const previous = orderedSpans[index - 1]![1]
+    const current = orderedSpans[index]![1]
+    assert.ok(previous.first < current.first && previous.last < current.first,
+      `reasoning-heavy turn ${orderedSpans[index]![0]} starts after turn ${orderedSpans[index - 1]![0]} ends`)
+  }
+  assert.ok(reasoningEvents.every((event, index) => index === 0 || event.time >= reasoningEvents[index - 1]!.time),
+    'reasoning-heavy fixture event times are chronological')
+  const reasoningFolder = new TranscriptFolder()
+  reasoningFolder.hydrate(reasoningEvents)
+  const reasoningRows = reasoningFolder.messages()
+  const thinkingRow = reasoningRows.find(row => row.kind === 'thinking' && row.turn === 0)
+  assert.ok(thinkingRow !== undefined && thinkingRow.kind === 'thinking', 'reasoning-heavy fixture displays a thinking row')
+  assert.match(thinkingRow.kind === 'thinking' ? thinkingRow.text : '', /reasoning 0\/0/,
+    'reasoning row displays the nonempty reasoning payload')
+  const reasoningAssistant = reasoningRows.find(row => row.kind === 'assistant' && row.turn === 0)
+  assert.ok(reasoningAssistant !== undefined && reasoningAssistant.kind === 'assistant',
+    'reasoning-heavy fixture displays its settled answer row')
+  assert.equal(reasoningAssistant.text, 'answer 0', 'reasoning-heavy answer keeps its durable payload')
+
+  const manyStepEvents = buildManyStepEvents(3)
+  assert.equal(manyStepEvents.length, 11, 'many-step durable fixture has 3 events/step + 2')
+  const manyStepAssistant = manyStepEvents.find(event => event.type === 'assistant/message')
+  assert.ok(manyStepAssistant !== undefined)
+  const manyStepData = manyStepAssistant.data as { message: { source: { kind?: string } }; stream?: unknown }
+  assert.equal(manyStepData.message.source.kind, 'model')
+  assert.ok(Array.isArray(manyStepData.stream) && manyStepData.stream.length > 0)
+  const manyStepFolder = new StatsFolder()
+  manyStepFolder.apply(manyStepEvents)
+  const manyStepSnapshot = manyStepFolder.snapshot()
+  assert.equal(manyStepSnapshot.turns, 1)
+  assert.equal(manyStepSnapshot.steps, 3, 'many-step fixture counts real settled steps')
+  assert.equal(manyStepSnapshot.llmMs, 6, 'step/start -> assistant/message timing preserved at 2ms/step')
+  assert.equal(manyStepSnapshot.inputTokens, 3)
+  assert.equal(manyStepSnapshot.outputTokens, 3)
+
+  const readHeavyEvents = buildReadHeavyEvents(1, 2)
+  assert.equal(readHeavyEvents.length, 6)
+  for (const [label, events] of [
+    ['standard', standardEvents],
+    ['reasoning', reasoningEvents],
+    ['many-step', manyStepEvents],
+    ['read-heavy', readHeavyEvents],
+  ] as const) {
+    assert.ok(events.every(event => (event.type as string) !== 'assistant/chunk'),
+      `${label} fixture contains no retired assistant/chunk event`)
+  }
+}
+
 // --- the benchmark ----------------------------------------------------------
 
 async function main(): Promise<void> {
+  verifyFixtureControls()
   const rows: string[] = []
   const row = (label: string, value: string): void => { rows.push(`${label.padEnd(58)} ${value}`) }
 
@@ -1130,19 +1248,71 @@ async function main(): Promise<void> {
   //    lowercase work; a 1000-read group used to re-scan the whole merged
   //    text per append.)
   {
-    // Streaming: one growing assistant message, fixed 1 KiB chunks.
+    // Live streaming: one growing assistant message through the transient
+    // live-input seam, fixed 1 KiB chunks at the same block index.
+    const STREAM_MAINTENANCE_SAMPLES = FAST ? 3 : 5
     for (const totalKiB of [10, 100, 1000]) {
-      const events: SessionEvent[] = []
-      pushEvent(events, 'turn/start', { turn: 0 })
+      const lateSentinel = `bench-late-sentinel-${totalKiB}`
       const chunk = 'x'.repeat(1024)
-      for (let i = 0; i < totalKiB; i += 1) {
-        pushEvent(events, 'assistant/chunk', { turn: 0, step: 0, chunk: { type: 'text-delta', index: i, text: chunk } })
-      }
-      const apply = warmedP50(FAST ? 3 : 5, () => {
+      const finalChunk = `${'x'.repeat(1024 - lateSentinel.length)}${lateSentinel}`
+      const openCandidate = (): TranscriptFolder => {
         const folder = new TranscriptFolder()
-        folder.apply(events)
-      })
-      row(`streaming search-index maintenance (${totalKiB} KiB assistant, 1 KiB chunks)`, fmtMs(apply))
+        folder.apply([{
+          type: 'turn/start',
+          seq: 0,
+          time: 0,
+          data: { turn: 0 },
+        } as SessionEvent])
+        folder.applyLiveInput({
+          kind: 'start',
+          sessionId: 'bench-session',
+          attemptId: 'bench-attempt',
+          turn: 0,
+          step: 0,
+        })
+        return folder
+      }
+      const applyLiveChunks = (folder: TranscriptFolder): void => {
+        for (let i = 0; i < totalKiB; i += 1) {
+          folder.applyLiveInput({
+            kind: 'chunk',
+            sessionId: 'bench-session',
+            attemptId: 'bench-attempt',
+            turn: 0,
+            step: 0,
+            time: i + 1,
+            chunk: { type: 'text-delta', index: 0, text: i === totalKiB - 1 ? finalChunk : chunk },
+          })
+        }
+      }
+      const warmup = openCandidate()
+      assert.equal(warmup.search(lateSentinel).length, 0, 'late sentinel is absent before live ingress')
+      applyLiveChunks(warmup)
+      const samples: number[] = []
+      let candidate: TranscriptFolder | undefined
+      for (let sample = 0; sample < STREAM_MAINTENANCE_SAMPLES; sample += 1) {
+        const folder = openCandidate()
+        assert.equal(folder.search(lateSentinel).length, 0, 'late sentinel is absent before measured live ingress')
+        const started = performance.now()
+        applyLiveChunks(folder)
+        samples.push(performance.now() - started)
+        candidate = folder
+      }
+      assert.ok(candidate !== undefined, 'streaming maintenance produced a measured candidate')
+      const assistantRows = candidate.messages().filter(row => row.kind === 'assistant')
+      assert.equal(assistantRows.length, 1, 'live ingress produced one visible assistant row')
+      const assistant = assistantRows[0]!
+      assert.ok(assistant.kind === 'assistant')
+      const expectedText = 'x'.repeat(totalKiB * 1024 - lateSentinel.length) + lateSentinel
+      assert.equal(Buffer.byteLength(assistant.text), totalKiB * 1024)
+      assert.equal(assistant.text, expectedText)
+      const hits = candidate.search(lateSentinel)
+      assert.equal(hits.length, 1, 'late sentinel has exactly one search occurrence')
+      assert.equal(hits[0]?.occurrence, 0)
+      assert.equal(hits[0]?.turn, 0)
+      const resolved = candidate.resolveSearchMatch(hits[0]!)
+      assert.ok(resolved !== undefined && resolved.kind === 'assistant' && resolved.text === expectedText)
+      row(`live streaming search-index maintenance (${totalKiB} KiB assistant, 1 KiB chunks)`, fmtMs(stats(samples).p50))
     }
     // Live adjacent read grouping: one growing merged read group.
     for (const reads of [10, 100, 1000]) {
