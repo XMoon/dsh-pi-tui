@@ -76,7 +76,10 @@ test('reads shell-mode composer regions between plain or busy borders', () => {
   assert.equal(splitComposerRegion([busyRule, '! ls', RULE, 'footer'].join('\n'))?.below, 'footer')
 })
 
-function transitionFixture(life: ReturnType<typeof testLifecycle>) {
+function transitionFixture(
+  life: ReturnType<typeof testLifecycle>,
+  records: Array<{ m4b2s: string; openSessionId?: string }> = [],
+) {
   const home = life.tempDir('split-transition-wait-')
   const logDir = join(home, 'logs', 'pi-tui-runtime', 'client')
   mkdirSync(logDir, { recursive: true, mode: 0o700 })
@@ -85,29 +88,37 @@ function transitionFixture(life: ReturnType<typeof testLifecycle>) {
   const scene = { installation: { dshHome: home } } as unknown as SplitProcessScene
   const client = {
     ready: { businessPid: 4242 },
-    readRecords: () => [],
+    readRecords: () => records,
   } as unknown as SplitProcessClient
   return { scene, client, logFile }
 }
 
-test('session transition wait ignores unrelated catalog refreshes and prior switch reports', async (t) => {
+test('session transition wait ignores unrelated catalog refreshes, prior reports and mismatched fresh reports', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const fixture = transitionFixture(life)
+  const fixture = transitionFixture(life, [
+    { m4b2s: 'surface-status', openSessionId: 'session-old' },
+  ])
+  // A prior identical A→B report must not satisfy a new transition that reuses
+  // the same source and target ids.
   writeFileSync(fixture.logFile, 'INFO switch ok from=session-old to=session-target\n')
   const marker = captureClientTransition(fixture.scene, fixture.client)
   const waiting = waitForClientSessionTransition(
     fixture.scene, fixture.client, marker, 'session-target', 'resume transition', 5_000)
   // An old owner's in-flight catalog refresh lands after the marker but before
-  // the target transition settles; it must not release the wait.
+  // the target transition settles; fresh reports for a mismatched source or
+  // target likewise must not release it.
   appendFileSync(fixture.logFile, 'INFO catalog applied epoch=8 source=invalidation\n')
-  // Bounded observation window: an unrelated catalog refresh and an older
-  // switch report do not prove this target transition settled.
+  appendFileSync(fixture.logFile, 'INFO switch ok from=session-other to=session-target\n')
+  appendFileSync(fixture.logFile, 'INFO switch ok from=session-old to=session-other\n')
+  // Bounded observation window: unrelated catalog refreshes, an older
+  // identical report and mismatched fresh reports do not prove this target
+  // transition settled.
   const state = await Promise.race([
     waiting.then(() => 'settled'),
     sleep(120).then(() => 'pending'), // bounded negative observation window
   ])
   assert.equal(state, 'pending')
-  appendFileSync(fixture.logFile, 'INFO switch ok from=(none) to=session-target\n')
+  appendFileSync(fixture.logFile, 'INFO switch ok from=session-old to=session-target\n')
   await waiting
 })
 
