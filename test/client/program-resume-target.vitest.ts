@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'vitest'
 import { encodeProgramResumeHandoff } from '../../src/client/program-resume/handoff.ts'
+import { formatManagedOverlayFilename } from '../../src/client/supervisor-overlay/index.ts'
 import {
   clientProgramResumeCapability,
   clientProgramResumeWithdrawal,
@@ -28,7 +30,7 @@ interface Fixture {
 }
 
 function fixture(t: TestContext): Fixture {
-  const root = testLifecycle({ after: t.onTestFinished }).tempDir('program-resume-target-')
+  const root = realpathSync(testLifecycle({ after: t.onTestFinished }).tempDir('program-resume-target-'))
   const home = join(root, 'dsh-home')
   const cwd = join(root, 'launch-cwd')
   const packageRoot = join(root, 'dsh-install')
@@ -255,4 +257,224 @@ test('the daemon handoff validates the official scope, owner, v1 facts and env p
   // The existing expected-instance reexec is the only case whose parent is the
   // waiting old Client, not the stable supervisor.
   assert.ok(clientProgramResumeCapability({ ...base, isReexec: true, parentPid: 9999 }))
+})
+
+function managedOverlayFile(f: Fixture): { readonly path: string; readonly sha: string; readonly content: string } {
+  const root = realpathSync(f.root)
+  const dir = join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o700)
+  const content = '[{"id":"a","name":"b","disabled":true}]\n'
+  const sha = createHash('sha256').update(content).digest('hex')
+  const path = join(dir, formatManagedOverlayFilename('0.2.2-rc.5', '0.8.0', sha))
+  writeFileSync(path, content)
+  chmodSync(path, 0o600)
+  return { path, sha, content }
+}
+
+test('one verified managed overlay yields a v2 daemon capability and the exact 11-element target argv', t => {
+  const f = fixture(t)
+  const managed = managedOverlayFile(f)
+  const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
+  const profileDir = join(f.home, 'profiles', PROFILE)
+  const verifyCalls: Array<Record<string, unknown>> = []
+  const capability = daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...f.profileContext, dir: profileDir, overlayPaths: [managed.path] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: input => {
+      verifyCalls.push({ ...input })
+      return { ok: true, path: managed.path, sha256: managed.sha }
+    },
+  }))
+  assert.ok(capability)
+  assert.equal(verifyCalls.length, 1)
+  assert.deepEqual(verifyCalls[0], {
+    overlayPath: managed.path,
+    installAnchor: f.installAnchor,
+    dshHome: f.home,
+    profileName: PROFILE,
+    profileDir,
+    pituiPackageRoot: '/pitui/root',
+    platform: 'linux',
+  })
+  assert.deepEqual(capability, {
+    token: TOKEN,
+    facts: {
+      version: 2,
+      ownerPid: process.pid,
+      home: f.home,
+      profile: PROFILE,
+      backend: 'daemon',
+      cwd: f.cwd,
+      nodePath: process.execPath,
+      cliPath: f.entry,
+      managedOverlay: { path: managed.path, sha256: managed.sha },
+    },
+  })
+  assert.deepEqual(programResumeTarget(capability, SESSION), {
+    token: TOKEN,
+    ownerPid: process.pid,
+    cwd: f.cwd,
+    argv: [
+      '/usr/bin/env',
+      `DSH_HOME=${f.home}`,
+      'DSH_PI_TUI_BACKEND=daemon',
+      process.execPath,
+      f.entry,
+      '--profile',
+      PROFILE,
+      '--patch',
+      managed.path,
+      '--session',
+      SESSION,
+    ],
+  })
+  assert.equal(programResumeTarget(capability, 'short-id'), undefined)
+})
+
+test('multiple overlays, user overlays and rejected managed overlays fail closed with the managed-only callback', t => {
+  const f = fixture(t)
+  const managed = managedOverlayFile(f)
+  const profileDir = join(f.home, 'profiles', PROFILE)
+  const inherited = launchFrom({ OSC7577_TOKEN: { value: TOKEN, source: 'process' } })
+  const profileContext = { ...f.profileContext, dir: profileDir }
+  let verifyCalls = 0
+  const rejectedReasons: string[] = []
+  const verifyOk = () => {
+    verifyCalls += 1
+    return { ok: true as const, path: managed.path, sha256: managed.sha }
+  }
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...profileContext, overlayPaths: [managed.path, join(f.root, 'user.patch.yml')] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: verifyOk,
+    onManagedOverlayRejected: reason => { rejectedReasons.push(reason) },
+  })), undefined)
+  assert.equal(verifyCalls, 0, 'two overlays are rejected before any graph verification')
+
+  const userRejected = daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...profileContext, overlayPaths: [join(f.root, 'user.patch.yml')] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: () => ({ ok: false, looksManaged: false, reason: 'not-managed-namespace' }),
+    onManagedOverlayRejected: reason => { rejectedReasons.push(reason) },
+  }))
+  assert.equal(userRejected, undefined)
+  assert.equal(rejectedReasons.length, 0, 'an ordinary user overlay stays silently rejected')
+
+  const managedRejected = daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...profileContext, overlayPaths: [managed.path] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: () => ({ ok: false, looksManaged: true, reason: 'digest-mismatch' }),
+    onManagedOverlayRejected: reason => { rejectedReasons.push(reason) },
+  }))
+  assert.equal(managedRejected, undefined)
+  assert.deepEqual(rejectedReasons, ['digest-mismatch'], 'a managed-shaped failure reports exactly one reason')
+
+  let noTokenVerifyCalls = 0
+  const noToken = daemonProgramResumeCapability(daemonInput(f, launchFrom({}), {
+    profileContext: { ...profileContext, overlayPaths: [managed.path] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: () => {
+      noTokenVerifyCalls += 1
+      return { ok: true, path: managed.path, sha256: managed.sha }
+    },
+  }))
+  assert.equal(noToken, undefined)
+  assert.equal(noTokenVerifyCalls, 0, 'without a process-layer token no managed graph verification runs')
+
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...profileContext, overlayPaths: [managed.path] },
+    verifyManagedOverlay: verifyOk,
+  })), undefined, 'a missing pitui package root fails closed')
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
+    profileContext: { ...profileContext, overlayPaths: [managed.path] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: verifyOk,
+    presetId: 'standard',
+  })), undefined, 'existing preset guards still reject before verification')
+})
+
+test('the v2 Client channel re-verifies the local managed overlay and rejects drift, permissions, symlinks and version mismatches', t => {
+  const f = fixture(t)
+  const managed = managedOverlayFile(f)
+  const facts = {
+    version: 2 as const,
+    ownerPid: 4242,
+    home: f.home,
+    profile: PROFILE,
+    backend: 'daemon' as const,
+    cwd: f.cwd,
+    nodePath: process.execPath,
+    cliPath: f.entry,
+    managedOverlay: { path: managed.path, sha256: managed.sha },
+  }
+  const handoff = encodeProgramResumeHandoff(facts)
+  assert.equal(Object.keys(JSON.parse(handoff)).length, 9)
+  const base = {
+    token: TOKEN,
+    handoff,
+    handoffVersion: 2 as const,
+    expectedHome: f.home,
+    expectedProfile: PROFILE,
+    isReexec: false,
+    parentPid: 4242,
+    env: {},
+    execArgv: [],
+    stdinIsTTY: true,
+    stdoutIsTTY: true,
+    platform: 'linux' as NodeJS.Platform,
+  }
+  const capability = clientProgramResumeCapability(base)
+  assert.ok(capability)
+  assert.equal(capability.facts.version, 2)
+  if (capability.facts.version === 2) {
+    assert.deepEqual(capability.facts.managedOverlay, { path: managed.path, sha256: managed.sha })
+  }
+  assert.deepEqual(programResumeTarget(capability, SESSION)?.argv, [
+    '/usr/bin/env', `DSH_HOME=${realpathSync(f.home)}`, 'DSH_PI_TUI_BACKEND=daemon',
+    process.execPath, f.entry, '--profile', PROFILE, '--patch', managed.path, '--session', SESSION,
+  ])
+  const reexecPreset = { ...base, env: { DSH_PI_TUI_PRESET: ' standard ' }, isReexec: true, parentPid: 9999 }
+  assert.equal(clientProgramResumeCapability(reexecPreset), undefined)
+  assert.deepEqual(clientProgramResumeWithdrawal(reexecPreset), { token: TOKEN, ownerPid: 4242 })
+
+  assert.equal(clientProgramResumeCapability({ ...base, handoffVersion: 1 }), undefined, 'v2 JSON on the v1 channel is rejected')
+  const v1Facts = {
+    version: 1 as const,
+    ownerPid: 4242,
+    home: f.home,
+    profile: PROFILE,
+    backend: 'daemon' as const,
+    cwd: f.cwd,
+    nodePath: process.execPath,
+    cliPath: f.entry,
+  }
+  assert.equal(clientProgramResumeCapability({
+    ...base,
+    handoff: encodeProgramResumeHandoff(v1Facts),
+    handoffVersion: 2,
+  }), undefined, 'v1 JSON on the v2 channel is rejected')
+
+  writeFileSync(managed.path, '[{"id":"tampered","name":"b","disabled":true}]\n')
+  assert.equal(clientProgramResumeCapability(base), undefined, 'tampered content fails the digest check')
+  writeFileSync(managed.path, managed.content)
+  chmodSync(managed.path, 0o644)
+  assert.equal(clientProgramResumeCapability(base), undefined, 'group/other-readable permissions are rejected')
+  chmodSync(managed.path, 0o600)
+
+  const outside = join(realpathSync(f.root), 'managed-outside.json')
+  renameSync(managed.path, outside)
+  symlinkSync(outside, managed.path)
+  assert.equal(clientProgramResumeCapability(base), undefined, 'a symlinked managed file is rejected')
+  rmSync(managed.path)
+  renameSync(outside, managed.path)
+  assert.ok(clientProgramResumeCapability(base), 'the restored regular file verifies again')
+
+  assert.equal(clientProgramResumeCapability({
+    ...base,
+    handoff: encodeProgramResumeHandoff({
+      ...facts,
+      managedOverlay: { path: join(realpathSync(f.root), 'outside.json'), sha256: managed.sha },
+    }),
+  }), undefined, 'a path outside the managed namespace is rejected')
 })

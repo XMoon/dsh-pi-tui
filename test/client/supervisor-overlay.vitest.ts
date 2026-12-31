@@ -1,0 +1,743 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { test, type TestContext } from 'vitest'
+import {
+  bundlePatchPaths,
+  composeEntries,
+  getDshRuntimeVersion,
+  loadOverlayPatches,
+  readProfileManifest,
+  resolveBundleDir,
+} from '@deepseek-ai/dsh-app-boot'
+import {
+  computeSupervisorOverlayProjection,
+  formatManagedOverlayFilename,
+  inspectManagedSupervisorOverlayFile,
+  parseCanonicalManagedOverlay,
+  parseManagedOverlayFilename,
+  serializeCanonicalManagedOverlay,
+  verifyManagedSupervisorOverlayFile,
+  type ComputeSupervisorOverlayProjectionInput,
+  type ManagedSupervisorOverlayEntry,
+} from '../../src/client/supervisor-overlay/index.ts'
+import {
+  daemonProgramResumeCapability,
+  programResumeTarget,
+  type ProgramResumeLaunchEnvironment,
+} from '../../src/client/program-resume/target.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = realpathSync(join(TEST_DIR, '..', '..'))
+const DSH_VERSION = getDshRuntimeVersion()
+const PITUI_VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }).version
+const STOCK_BUNDLES = ['@deepseek-ai/dsh-base', '@xmoon76/dsh-pi-tui']
+
+function sha256(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+interface OverlayFixture {
+  readonly root: string
+  readonly installRoot: string
+  readonly installAnchor: string
+  readonly dshHome: string
+  readonly profileName: string
+  readonly profileDir: string
+  readonly pituiRoot: string
+  readonly ctlRoot: string
+}
+
+function createFixture(t: TestContext, options: {
+  readonly profileName?: string
+  readonly bundles?: string[]
+  readonly dependencies?: Record<string, string>
+} = {}): OverlayFixture {
+  const root = realpathSync(testLifecycle({ after: t.onTestFinished }).tempDir('supervisor-overlay-'))
+  const installRoot = join(root, 'install')
+  const installAnchor = join(installRoot, 'package.json')
+  mkdirSync(join(installRoot, 'lib'), { recursive: true })
+  writeFileSync(join(installRoot, 'lib', 'bin.js'), '// official CLI entry fixture\n')
+  writeFileSync(installAnchor, JSON.stringify({
+    name: '@deepseek-ai/dsh',
+    version: DSH_VERSION,
+    bin: { dsh: 'lib/bin.js' },
+  }))
+  mkdirSync(join(installRoot, 'node_modules', '@xmoon76'), { recursive: true })
+  symlinkSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai'), join(installRoot, 'node_modules', '@deepseek-ai'), 'dir')
+  symlinkSync(REPO_ROOT, join(installRoot, 'node_modules', '@xmoon76', 'dsh-pi-tui'), 'dir')
+  const profileName = options.profileName ?? 'pi-tui'
+  const dshHome = join(root, 'home')
+  const profileDir = join(dshHome, 'profiles', profileName)
+  mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+  writeProfileManifest({
+    name: 'fixture-profile',
+    private: true,
+    ...(options.dependencies === undefined ? {} : { dependencies: options.dependencies }),
+    dsh: { profile: { bundles: options.bundles ?? STOCK_BUNDLES } },
+  }, profileDir)
+  return {
+    root,
+    installRoot,
+    installAnchor,
+    dshHome,
+    profileName,
+    profileDir,
+    pituiRoot: REPO_ROOT,
+    ctlRoot: join(root, 'ctl', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+  }
+}
+
+function writeProfileManifest(manifest: Record<string, unknown>, profileDir: string): void {
+  writeFileSync(join(profileDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+}
+
+function projectionInput(f: OverlayFixture, userOverlayPaths: readonly string[] = [], platform = process.platform): ComputeSupervisorOverlayProjectionInput {
+  return {
+    installAnchor: f.installAnchor,
+    dshHome: f.dshHome,
+    profileName: f.profileName,
+    profileDir: f.profileDir,
+    pituiPackageRoot: f.pituiRoot,
+    userOverlayPaths,
+    platform: platform as NodeJS.Platform,
+  }
+}
+
+function verifyInput(f: OverlayFixture, overlayPath: string) {
+  return {
+    overlayPath,
+    installAnchor: f.installAnchor,
+    dshHome: f.dshHome,
+    profileName: f.profileName,
+    profileDir: f.profileDir,
+    pituiPackageRoot: f.pituiRoot,
+    platform: process.platform,
+  }
+}
+
+function profilePatchPath(f: OverlayFixture): string {
+  return join(f.profileDir, 'cordis.patch.yml')
+}
+
+function homePatchPath(f: OverlayFixture): string {
+  return join(f.dshHome, 'cordis.patch.yml')
+}
+
+function writeProfilePatch(f: OverlayFixture, patches: unknown): void {
+  writeFileSync(profilePatchPath(f), `${JSON.stringify(patches)}\n`)
+}
+
+function writeHomePatch(f: OverlayFixture, patches: unknown): void {
+  writeFileSync(homePatchPath(f), `${JSON.stringify(patches)}\n`)
+}
+
+function resetPatches(f: OverlayFixture): void {
+  rmSync(profilePatchPath(f), { force: true })
+  rmSync(homePatchPath(f), { force: true })
+}
+
+function writeOverlayFile(f: OverlayFixture, content: string, options: {
+  readonly dshVersion?: string
+  readonly pituiVersion?: string
+  readonly sha256?: string
+  readonly mode?: number
+  readonly dirMode?: number
+  readonly directory?: string
+} = {}): { readonly path: string; readonly filename: string } {
+  const digest = options.sha256 ?? sha256(content)
+  const filename = formatManagedOverlayFilename(
+    options.dshVersion ?? DSH_VERSION,
+    options.pituiVersion ?? PITUI_VERSION,
+    digest,
+  )
+  const directory = options.directory ?? f.ctlRoot
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  chmodSync(directory, options.dirMode ?? 0o700)
+  const filePath = join(directory, filename)
+  writeFileSync(filePath, content)
+  chmodSync(filePath, options.mode ?? 0o600)
+  return { path: filePath, filename }
+}
+
+function snapshotTree(root: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!existsSync(root)) return out
+  const walk = (dir: string, prefix: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))
+    for (const entry of entries) {
+      const path = join(dir, entry.name)
+      const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      if (entry.isSymbolicLink()) {
+        out[rel] = `symlink:${readlinkSync(path)}`
+      } else if (entry.isDirectory()) {
+        walk(path, rel)
+      } else {
+        const mode = lstatSync(path).mode & 0o777
+        out[rel] = `file:${sha256(readFileSync(path).toString('base64'))}:${mode.toString(8)}`
+      }
+    }
+  }
+  walk(root, '')
+  return out
+}
+
+function loadFirstPartyLayers(f: OverlayFixture): {
+  readonly base: ReturnType<typeof loadOverlayPatches>
+  readonly pitui: ReturnType<typeof loadOverlayPatches>
+} {
+  const load = (packageName: string): ReturnType<typeof loadOverlayPatches> => {
+    const dir = resolveBundleDir('dsh-test', packageName, f.installAnchor, f.profileDir)
+    const manifest = readProfileManifest('dsh-test', dir)
+    const bundle = manifest.dsh?.bundle
+    assert.ok(bundle, `${packageName} must declare dsh.bundle`)
+    return bundlePatchPaths(dir, bundle).flatMap(path => loadOverlayPatches('dsh-test', path))
+  }
+  return { base: load('@deepseek-ai/dsh-base'), pitui: load('@xmoon76/dsh-pi-tui') }
+}
+
+function stockProjection(f: OverlayFixture) {
+  const projection = computeSupervisorOverlayProjection(projectionInput(f))
+  assert.equal(projection.kind, 'eligible', projection.kind === 'eligible' ? '' : projection.reason)
+  if (projection.kind !== 'eligible') throw new Error('unreachable')
+  return projection
+}
+
+test('the stock first-party projection is the 219-row canonical overlay and round-trips through the official composer', t => {
+  const f = createFixture(t)
+  const before = {
+    profile: snapshotTree(f.profileDir),
+    home: snapshotTree(f.dshHome),
+  }
+  const projection = stockProjection(f)
+  assert.equal(projection.schemaVersion, 1)
+  assert.equal(projection.dshVersion, DSH_VERSION)
+  assert.equal(projection.pituiVersion, PITUI_VERSION)
+  assert.equal(projection.entries.length, 219)
+  assert.deepEqual(projection.retainedUnknownIds, [])
+  assert.deepEqual(projection.protectedUserTouchedIds, [])
+  assert.ok(projection.content.endsWith('\n'))
+  assert.equal(projection.content.endsWith('\n\n'), false)
+  assert.equal(projection.sha256, sha256(projection.content))
+  assert.equal(parseManagedOverlayFilename(projection.filename)?.dshVersion, DSH_VERSION)
+  assert.equal(parseManagedOverlayFilename(projection.filename)?.pituiVersion, PITUI_VERSION)
+  assert.deepEqual(parseCanonicalManagedOverlay(projection.content), projection.entries)
+  assert.equal(serializeCanonicalManagedOverlay(projection.entries), projection.content)
+  for (let index = 0; index < projection.entries.length; index += 1) {
+    const entry = projection.entries[index] as ManagedSupervisorOverlayEntry
+    assert.equal(entry.disabled, true)
+    if (index > 0) {
+      const previous = projection.entries[index - 1] as ManagedSupervisorOverlayEntry
+      assert.ok(previous.id < entry.id, 'entries are sorted by code-unit id')
+    }
+  }
+
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const baselineWarnings: string[] = []
+  const baseline = composeEntries([base, pitui], message => baselineWarnings.push(message))
+  assert.deepEqual(baselineWarnings, [])
+  assert.equal(baseline.length, 221)
+  const baselineById = new Map(baseline.map(row => [row.id, row]))
+  assert.equal(baselineById.get('tui-startup')?.name, '@xmoon76/dsh-pi-tui/startup')
+  assert.equal(baselineById.get('pi-tui-daemon-launcher')?.name, '@xmoon76/dsh-pi-tui/daemon-launcher')
+  const projectedIds = new Set(projection.entries.map(entry => entry.id))
+  const expectedIds = baseline
+    .filter(row => row.id !== 'tui-startup' && row.id !== 'pi-tui-daemon-launcher')
+    .map(row => row.id)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+  assert.deepEqual(projection.entries.map(entry => entry.id), expectedIds)
+  assert.equal(projectedIds.has('tui-startup') || projectedIds.has('pi-tui-daemon-launcher'), false)
+
+  const file = writeOverlayFile(f, projection.content)
+  assert.equal(statSync(file.path).mode & 0o777, 0o600)
+  assert.equal(statSync(f.ctlRoot).mode & 0o777, 0o700)
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path))
+  assert.equal(verified.ok, true)
+  if (!verified.ok) throw new Error('unreachable')
+  assert.equal(verified.path, file.path)
+  assert.equal(verified.sha256, projection.sha256)
+  assert.deepEqual(verified.entries, projection.entries)
+
+  const token = 'dummy-token-replace-me'
+  const launch: ProgramResumeLaunchEnvironment = {
+    getFrom(name, sources) {
+      if (name === 'OSC7577_TOKEN' && sources.includes('process')) return { value: token, source: 'process' }
+      return undefined
+    },
+  }
+  const sessionId = `session-${'a'.repeat(32)}`
+  const realCapability = daemonProgramResumeCapability({
+    profileContext: {
+      name: f.profileName,
+      dir: f.profileDir,
+      home: f.dshHome,
+      cwd: f.root,
+      installAnchor: f.installAnchor,
+      overlayPaths: [file.path],
+      telemetryDisabledEnv: undefined,
+    },
+    launch,
+    presetId: undefined,
+    env: {},
+    execArgv: [],
+    argv: ['/node', join(f.installRoot, 'lib', 'bin.js')],
+    execPath: process.execPath,
+    stdinIsTTY: true,
+    stdoutIsTTY: true,
+    platform: process.platform,
+    pituiPackageRoot: f.pituiRoot,
+  })
+  assert.ok(realCapability)
+  assert.equal(realCapability.facts.version, 2)
+  if (realCapability.facts.version === 2) {
+    assert.deepEqual(realCapability.facts.managedOverlay, { path: file.path, sha256: projection.sha256 })
+  }
+  assert.deepEqual(programResumeTarget(realCapability, sessionId)?.argv, [
+    '/usr/bin/env',
+    `DSH_HOME=${f.dshHome}`,
+    'DSH_PI_TUI_BACKEND=daemon',
+    process.execPath,
+    join(f.installRoot, 'lib', 'bin.js'),
+    '--profile',
+    f.profileName,
+    '--patch',
+    file.path,
+    '--session',
+    sessionId,
+  ])
+
+  const overlayPatches = loadOverlayPatches('dsh-test', file.path)
+  const roundtripWarnings: string[] = []
+  const roundtrip = composeEntries([base, pitui, overlayPatches], message => roundtripWarnings.push(message))
+  assert.deepEqual(roundtripWarnings, [])
+  assert.equal(roundtrip.length, baseline.length)
+  for (const row of roundtrip) {
+    if (row.id === 'tui-startup' || row.id === 'pi-tui-daemon-launcher') {
+      assert.deepEqual(row, baselineById.get(row.id))
+    } else {
+      assert.equal(row.disabled, true, `${row.id} is disabled by the managed overlay`)
+    }
+  }
+  assert.deepEqual(snapshotTree(f.profileDir), before.profile, 'the projection never writes the profile')
+  assert.deepEqual(snapshotTree(f.dshHome), before.home, 'the projection never writes the home layer')
+})
+
+test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {
+  const f = createFixture(t)
+  const stock = stockProjection(f)
+  const stockFile = writeOverlayFile(f, stock.content)
+  writeProfilePatch(f, [
+    { id: 'pi-tui-preferences', config: { compact: true } },
+    { id: 'tool-web', disabled: false },
+  ])
+  writeHomePatch(f, [{ id: 'webserver', config: { port: 0 } }])
+  const overridden = stockProjection(f)
+  assert.equal(overridden.filename, stock.filename, 'persistent config/disabled overrides reuse the same managed file')
+  assert.equal(overridden.sha256, stock.sha256)
+  assert.equal(overridden.content, stock.content)
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, stockFile.path))
+  assert.equal(verified.ok, true)
+
+  const userOverlay = join(f.root, 'user-overlay.json')
+  writeFileSync(userOverlay, `${JSON.stringify([
+    { id: 'llm-pi-ai', config: { provider: 'user-only-marker' } },
+    { insert: [{ id: 'custom-user-row', name: '@example/custom-plugin', config: { enabled: true } }] },
+  ])}\n`)
+  const withUser = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
+  assert.equal(withUser.kind, 'eligible', withUser.kind === 'eligible' ? '' : withUser.reason)
+  if (withUser.kind !== 'eligible') throw new Error('unreachable')
+  assert.deepEqual(withUser.protectedUserTouchedIds, ['custom-user-row', 'llm-pi-ai'])
+  assert.deepEqual(withUser.retainedUnknownIds, [])
+  assert.equal(withUser.entries.length, 218)
+  assert.equal(withUser.entries.some(entry => entry.id === 'llm-pi-ai'), false)
+  assert.ok(withUser.entries.some(entry => entry.id === 'tool-web' && entry.disabled === true))
+  const userFile = writeOverlayFile(f, withUser.content)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, userFile.path)).ok, false,
+    'verification uses the no-user-overlay recipe, so a user-touched projection is not the unique managed file')
+  const verifiedUser = verifyManagedSupervisorOverlayFile(verifyInput(f, userFile.path))
+  assert.equal(verifiedUser.ok, false)
+  // The managed file for a user-overlay launch remains invalid by design; a fresh
+  // no-user overlay compute with no user paths is the stock file, which still verifies.
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, stockFile.path)).ok, true)
+
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const homePatches = loadOverlayPatches('dsh-test', homePatchPath(f))
+  const userPatches = loadOverlayPatches('dsh-test', userOverlay)
+  const actualWarnings: string[] = []
+  const actual = composeEntries([base, pitui, profilePatches, homePatches, userPatches], message => actualWarnings.push(message))
+  assert.deepEqual(actualWarnings, [])
+  const projectedWarnings: string[] = []
+  const projected = composeEntries(
+    [base, pitui, profilePatches, homePatches, [...withUser.entries], userPatches],
+    message => projectedWarnings.push(message),
+  )
+  assert.deepEqual(projectedWarnings, [])
+  const projectedById = new Map(projected.map(row => [row.id, row]))
+  const llmRow = projectedById.get('llm-pi-ai')
+  assert.ok(llmRow)
+  assert.equal(llmRow.disabled, undefined, 'a user config-only touched row keeps its original enabled state')
+  assert.deepEqual(llmRow.config, { provider: 'user-only-marker' })
+  const customRow = projectedById.get('custom-user-row')
+  assert.ok(customRow)
+  assert.equal(customRow.disabled, undefined)
+  assert.deepEqual(customRow.config, { enabled: true })
+  for (const entry of withUser.entries) {
+    assert.equal(projectedById.get(entry.id)?.disabled, true, `${entry.id} stays disabled`)
+  }
+})
+
+test('unknown third-party bundle rows and profile-inserted rows are retained, never disabled', t => {
+  const f = createFixture(t, { bundles: [...STOCK_BUNDLES, '@test/third-party-bundle'] })
+  const bundleDir = join(f.profileDir, 'node_modules', '@test', 'third-party-bundle')
+  mkdirSync(bundleDir, { recursive: true })
+  writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({
+    name: '@test/third-party-bundle',
+    version: '1.0.0',
+    dsh: { bundle: { patch: ['./cordis.patch.yml'] } },
+  }))
+  writeFileSync(join(bundleDir, 'cordis.patch.yml'), `${JSON.stringify([
+    { insert: [{ id: 'third-party-row', name: '@test/third-party-plugin', config: { enabled: true } }] },
+  ])}\n`)
+  writeProfilePatch(f, [
+    { insert: [{ id: 'profile-extra-row', name: '@test/profile-extra-plugin' }] },
+  ])
+  const projection = stockProjection(f)
+  assert.equal(projection.entries.length, 219)
+  assert.deepEqual(projection.retainedUnknownIds, ['profile-extra-row', 'third-party-row'])
+  assert.deepEqual(projection.protectedUserTouchedIds, [])
+  const stock = stockProjection(createFixture(t))
+  assert.equal(projection.content, stock.content, 'retained unknown rows add nothing to the disable overlay')
+  const file = writeOverlayFile(f, projection.content)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
+
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const bundlePatches = loadOverlayPatches('dsh-test', join(bundleDir, 'cordis.patch.yml'))
+  const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const warnings: string[] = []
+  const composed = composeEntries([base, pitui, bundlePatches, profilePatches, [...projection.entries]], message => warnings.push(message))
+  assert.deepEqual(warnings, [])
+  const byId = new Map(composed.map(row => [row.id, row]))
+  assert.equal(byId.get('third-party-row')?.disabled, undefined)
+  assert.equal(byId.get('profile-extra-row')?.disabled, undefined)
+  assert.equal(byId.get('tool-web')?.disabled, true)
+  assert.deepEqual(byId.get('tui-startup'), composeEntries([base, pitui]).find(row => row.id === 'tui-startup'))
+  assert.deepEqual(byId.get('pi-tui-daemon-launcher'), composeEntries([base, pitui]).find(row => row.id === 'pi-tui-daemon-launcher'))
+})
+
+test('every official migration trigger fails closed without writing the profile or home', t => {
+  const cases: Array<{ readonly name: string; readonly build: () => OverlayFixture }> = [
+    {
+      name: 'link projection directory',
+      build: () => {
+        const f = createFixture(t)
+        mkdirSync(join(f.profileDir, '.dsh-module-fallback'))
+        return f
+      },
+    },
+    {
+      name: 'retired bundle',
+      build: () => createFixture(t, { bundles: [...STOCK_BUNDLES, '@deepseek-ai/dsh-experimental-ralph-bundle'] }),
+    },
+    {
+      name: 'cua bundle',
+      build: () => createFixture(t, { bundles: [...STOCK_BUNDLES, '@deepseek-ai/dsh-cua-bundle'] }),
+    },
+    {
+      name: 'cua dependency',
+      build: () => createFixture(t, { dependencies: { '@deepseek-ai/dsh-cua-bundle': '0.4.0-rc.2' } }),
+    },
+    {
+      name: 'shipped headless tuple',
+      build: () => createFixture(t, {
+        profileName: 'headless',
+        bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-headless'],
+      }),
+    },
+  ]
+  for (const scenario of cases) {
+    const f = scenario.build()
+    const before = { profile: snapshotTree(f.profileDir), home: snapshotTree(f.dshHome) }
+    const projection = computeSupervisorOverlayProjection(projectionInput(f))
+    assert.equal(projection.kind, 'ineligible', scenario.name)
+    if (projection.kind === 'ineligible') {
+      assert.equal(projection.reason, 'profile-migration-required', scenario.name)
+    }
+    assert.deepEqual(snapshotTree(f.profileDir), before.profile, `${scenario.name}: profile must stay untouched`)
+    assert.deepEqual(snapshotTree(f.dshHome), before.home, `${scenario.name}: home must stay untouched`)
+  }
+})
+
+test('startup-row edits, opaque structures, duplicate ids and invalid overlays fail closed', t => {
+  const f = createFixture(t)
+  const expectProfile = (patches: unknown, reason: string): void => {
+    resetPatches(f)
+    writeProfilePatch(f, patches)
+    const projection = computeSupervisorOverlayProjection(projectionInput(f))
+    assert.equal(projection.kind, 'ineligible', JSON.stringify(patches))
+    if (projection.kind === 'ineligible') assert.equal(projection.reason, reason, JSON.stringify(patches))
+  }
+  expectProfile([{ id: 'tui-startup', disabled: true }], 'startup-row-modified')
+  expectProfile([{ id: 'pi-tui-daemon-launcher', inject: ['tuiDaemonStartup', 'extra'] }], 'startup-row-modified')
+  expectProfile([{ id: 'tui-startup', name: '@attacker/replacement' }], 'startup-row-modified')
+  expectProfile([{ insert: [{ id: 'grp', name: '@example/group', group: true, config: [] }] }], 'opaque-structure')
+  expectProfile([{ id: 'tool-web', group: true }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'inc', name: 'cordis:include', config: {} }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'inc2', name: '@deepseek-ai/cordis-plugin-include/sub', config: {} }] }], 'opaque-structure')
+  expectProfile([
+    { insert: [{ id: 'duplicate-insert', name: '@example/a' }] },
+    { insert: [{ id: 'duplicate-insert', name: '@example/b' }] },
+  ], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'tool-web', name: '@example/replacement' }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: '', name: '@example/empty-id' }] }], 'opaque-structure')
+  resetPatches(f)
+
+  const unsupported = computeSupervisorOverlayProjection(projectionInput(f, [], 'win32'))
+  assert.deepEqual(unsupported, { kind: 'ineligible', reason: 'unsupported-platform' })
+  const badBundles = computeSupervisorOverlayProjection({
+    ...projectionInput(f),
+    profileDir: f.profileDir,
+    profileName: 'pi-tui',
+  })
+  assert.equal(badBundles.kind, 'eligible')
+
+  const expectUser = (content: string, reason: string): void => {
+    resetPatches(f)
+    const userOverlay = join(f.root, `user-overlay-${sha256(content).slice(0, 8)}.json`)
+    writeFileSync(userOverlay, content)
+    const projection = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
+    assert.equal(projection.kind, 'ineligible', content)
+    if (projection.kind === 'ineligible') assert.equal(projection.reason, reason, content)
+  }
+  expectUser('{}\n', 'invalid-user-overlay')
+  expectUser('[{}]\n', 'invalid-user-overlay')
+  expectUser('[{"insert":[{"id":"tool-web","name":"@example/duplicate"}]}]\n', 'duplicate-row-id')
+  expectUser('[{"id":"tui-startup","disabled":true}]\n', 'startup-row-modified')
+  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true}]}]\n', 'opaque-structure')
+  expectUser('[{"insert":[{"id":"user-include","name":"cordis:include"}]}]\n', 'opaque-structure')
+  expectUser('not json\n', 'invalid-user-overlay')
+  resetPatches(f)
+
+  const pituiMismatch = computeSupervisorOverlayProjection({
+    ...projectionInput(f),
+    pituiPackageRoot: join(f.root, 'not-the-pitui-package'),
+  })
+  assert.deepEqual(pituiMismatch, { kind: 'ineligible', reason: 'invalid-package' })
+})
+
+test('on-disk managed overlay inspection rejects every unsafe or non-canonical form with precise classifications', t => {
+  const f = createFixture(t)
+  const projection = stockProjection(f)
+  const valid = writeOverlayFile(f, projection.content)
+  const inspect = (path: string, expected?: { dshVersion?: string; pituiVersion?: string; sha256?: string }) =>
+    inspectManagedSupervisorOverlayFile(path, expected)
+
+  const relative = inspect('dsh-pi-ctl/startup-overlays/v1/x.json')
+  assert.deepEqual(relative, { ok: false, looksManaged: false, reason: 'invalid-path' })
+  const otherNamespace = inspect(join(f.root, 'ctl', 'other', 'startup-overlays', 'v1', valid.filename))
+  assert.deepEqual(otherNamespace, { ok: false, looksManaged: false, reason: 'not-managed-namespace' })
+  const badName = inspect(join(f.ctlRoot, 'not-managed.json'))
+  assert.deepEqual(badName, { ok: false, looksManaged: true, reason: 'invalid-filename' })
+  const versionMismatch = inspect(valid.path, { dshVersion: '0.0.0' })
+  assert.deepEqual(versionMismatch, { ok: false, looksManaged: true, reason: 'version-mismatch' })
+  const pituiMismatch = inspect(valid.path, { pituiVersion: '0.0.0' })
+  assert.deepEqual(pituiMismatch, { ok: false, looksManaged: true, reason: 'version-mismatch' })
+  const expectedDigestMismatch = inspect(valid.path, { sha256: '0'.repeat(64) })
+  assert.deepEqual(expectedDigestMismatch, { ok: false, looksManaged: true, reason: 'digest-mismatch' })
+  const missing = inspect(join(f.ctlRoot, formatManagedOverlayFilename(DSH_VERSION, PITUI_VERSION, 'a'.repeat(64))))
+  assert.deepEqual(missing, { ok: false, looksManaged: true, reason: 'read-failed' })
+
+  const symlinkTarget = join(f.root, 'symlink-target.json')
+  writeFileSync(symlinkTarget, projection.content)
+  chmodSync(symlinkTarget, 0o600)
+  const symlinkPath = join(f.ctlRoot, valid.filename)
+  rmSync(symlinkPath)
+  symlinkSync(symlinkTarget, symlinkPath)
+  assert.deepEqual(inspect(symlinkPath), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+  rmSync(symlinkPath)
+
+  const realDir = join(f.root, 'real-managed', 'v1')
+  mkdirSync(realDir, { recursive: true, mode: 0o700 })
+  chmodSync(realDir, 0o700)
+  const realFile = join(realDir, valid.filename)
+  writeFileSync(realFile, projection.content)
+  chmodSync(realFile, 0o600)
+  const linkRoot = join(f.root, 'link-managed', 'dsh-pi-ctl')
+  mkdirSync(linkRoot, { recursive: true })
+  symlinkSync(join(f.root, 'real-managed'), join(linkRoot, 'startup-overlays'), 'dir')
+  const viaSymlinkParent = join(linkRoot, 'startup-overlays', 'v1', valid.filename)
+  assert.deepEqual(inspect(viaSymlinkParent), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+
+  const permFile = writeOverlayFile(f, projection.content, { directory: join(f.root, 'perm-file', 'dsh-pi-ctl', 'startup-overlays', 'v1'), mode: 0o644 })
+  assert.deepEqual(inspect(permFile.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
+  const permDir = writeOverlayFile(f, projection.content, { directory: join(f.root, 'perm-dir', 'dsh-pi-ctl', 'startup-overlays', 'v1'), dirMode: 0o755 })
+  assert.deepEqual(inspect(permDir.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
+
+  const digestFilename = formatManagedOverlayFilename(DSH_VERSION, PITUI_VERSION, 'b'.repeat(64))
+  const digestDir = join(f.root, 'digest-drift', 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  mkdirSync(digestDir, { recursive: true, mode: 0o700 })
+  chmodSync(digestDir, 0o700)
+  const digestPath = join(digestDir, digestFilename)
+  writeFileSync(digestPath, projection.content)
+  chmodSync(digestPath, 0o600)
+  assert.deepEqual(inspect(digestPath), { ok: false, looksManaged: true, reason: 'digest-mismatch' })
+
+  const oversizeDir = join(f.root, 'oversize', 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  const oversizeFile = writeOverlayFile(f, 'x'.repeat(512 * 1024 + 1), { directory: oversizeDir })
+  assert.deepEqual(inspect(oversizeFile.path), { ok: false, looksManaged: true, reason: 'oversize' })
+
+  const badContents = [
+    '[]\n',
+    '[{"name":"x","id":"a","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":true,"extra":1}]\n',
+    '[{"id":"a","name":"x","disabled":true},{"id":"a","name":"y","disabled":true}]\n',
+    '[{"id":"b","name":"y","disabled":true},{"id":"a","name":"x","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":false}]\n',
+    '[{"id":"a","name":"x","disabled":true}]\n\n',
+  ]
+  for (const [index, content] of badContents.entries()) {
+    const directory = join(f.root, `bad-canonical-${index}`, 'dsh-pi-ctl', 'startup-overlays', 'v1')
+    const bad = writeOverlayFile(f, content, { directory })
+    assert.deepEqual(inspect(bad.path), { ok: false, looksManaged: true, reason: 'invalid-canonical-content' }, content)
+  }
+
+  const driftContent = serializeCanonicalManagedOverlay([{ id: 'a', name: 'x', disabled: true }])
+  const driftDir = join(f.root, 'drift', 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  const drift = writeOverlayFile(f, driftContent, { directory: driftDir })
+  const driftVerified = verifyManagedSupervisorOverlayFile(verifyInput(f, drift.path))
+  assert.deepEqual(driftVerified, { ok: false, looksManaged: true, reason: 'projection-mismatch' })
+
+  const versionDir = join(f.root, 'version-drift', 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  const wrongVersion = writeOverlayFile(f, projection.content, {
+    directory: versionDir,
+    dshVersion: '0.0.0',
+    pituiVersion: '0.0.0',
+  })
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(f, wrongVersion.path)), {
+    ok: false, looksManaged: true, reason: 'version-mismatch',
+  })
+
+  const restoredValid = writeOverlayFile(f, projection.content)
+  writeProfilePatch(f, [{ id: 'tui-startup', disabled: true }])
+  const ineligibleVerified = verifyManagedSupervisorOverlayFile(verifyInput(f, restoredValid.path))
+  assert.equal(ineligibleVerified.ok, false)
+  if (!ineligibleVerified.ok) {
+    assert.equal(ineligibleVerified.looksManaged, true)
+    assert.equal(ineligibleVerified.reason, 'projection-ineligible')
+    assert.equal(ineligibleVerified.detail, 'startup-row-modified')
+  }
+  resetPatches(f)
+
+  const nonManaged = join(f.root, 'not-managed.json')
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(f, nonManaged)), {
+    ok: false, looksManaged: false, reason: 'not-managed-namespace',
+  })
+})
+
+test('canonical managed overlay schema helpers reject invalid shapes and sort deterministically', () => {
+  assert.throws(() => serializeCanonicalManagedOverlay([]), /non-empty/u)
+  assert.throws(() => serializeCanonicalManagedOverlay([
+    { id: 'b', name: 'x', disabled: true },
+    { id: 'b', name: 'y', disabled: true },
+  ]), /duplicate/u)
+  const serialized = serializeCanonicalManagedOverlay([
+    { id: 'b', name: 'beta', disabled: true },
+    { id: 'a', name: 'alpha', disabled: true },
+  ])
+  assert.equal(serialized, '[{"id":"a","name":"alpha","disabled":true},{"id":"b","name":"beta","disabled":true}]\n')
+  assert.deepEqual(parseCanonicalManagedOverlay(serialized), [
+    { id: 'a', name: 'alpha', disabled: true },
+    { id: 'b', name: 'beta', disabled: true },
+  ])
+  assert.equal(parseCanonicalManagedOverlay('[{"id":"a","name":"alpha","disabled":true}]'), undefined,
+    'missing the single trailing newline is rejected')
+  assert.throws(() => formatManagedOverlayFilename('1.2', PITUI_VERSION, 'a'.repeat(64)), /dsh version/u)
+  assert.throws(() => formatManagedOverlayFilename(DSH_VERSION, '1.2', 'a'.repeat(64)), /pitui version/u)
+  assert.throws(() => formatManagedOverlayFilename(DSH_VERSION, PITUI_VERSION, 'ABC'), /sha256/u)
+  assert.equal(parseManagedOverlayFilename('v1-dsh-1.2.3-pitui-4.5.6-abc.json'), undefined)
+})
+
+test('the real supervisor capability rejects a damaged managed overlay and reports only managed-shaped rejections', t => {
+  const f = createFixture(t)
+  const projection = stockProjection(f)
+  const file = writeOverlayFile(f, projection.content)
+  const launch: ProgramResumeLaunchEnvironment = {
+    getFrom(name, sources) {
+      if (name === 'OSC7577_TOKEN' && sources.includes('process')) {
+        return { value: 'dummy-token-replace-me', source: 'process' }
+      }
+      return undefined
+    },
+  }
+  const rejected: string[] = []
+  const input = {
+    profileContext: {
+      name: f.profileName,
+      dir: f.profileDir,
+      home: f.dshHome,
+      cwd: f.root,
+      installAnchor: f.installAnchor,
+      overlayPaths: [file.path],
+      telemetryDisabledEnv: undefined,
+    },
+    launch,
+    presetId: undefined,
+    env: {},
+    execArgv: [],
+    argv: ['/node', join(f.installRoot, 'lib', 'bin.js')],
+    execPath: process.execPath,
+    stdinIsTTY: true,
+    stdoutIsTTY: true,
+    platform: process.platform,
+    pituiPackageRoot: f.pituiRoot,
+    onManagedOverlayRejected: (reason: string) => { rejected.push(reason) },
+  }
+  assert.ok(daemonProgramResumeCapability(input))
+
+  chmodSync(file.path, 0o644)
+  assert.equal(daemonProgramResumeCapability(input), undefined)
+  assert.deepEqual(rejected, ['unsafe-permissions'])
+  chmodSync(file.path, 0o600)
+  rejected.length = 0
+
+  writeFileSync(file.path, '[{"id":"tampered","name":"y","disabled":true}]\n')
+  assert.equal(daemonProgramResumeCapability(input), undefined)
+  assert.deepEqual(rejected, ['digest-mismatch'])
+  writeFileSync(file.path, projection.content)
+  rejected.length = 0
+
+  const outside = join(f.root, 'managed-outside.json')
+  writeFileSync(outside, projection.content)
+  chmodSync(outside, 0o600)
+  rmSync(file.path)
+  symlinkSync(outside, file.path)
+  assert.equal(daemonProgramResumeCapability(input), undefined)
+  assert.deepEqual(rejected, ['symlink-or-non-regular'])
+  rmSync(file.path)
+  writeOverlayFile(f, projection.content)
+  rejected.length = 0
+
+  const userOverlay = join(f.root, 'user.patch.yml')
+  writeFileSync(userOverlay, '[]\n')
+  assert.equal(daemonProgramResumeCapability({
+    ...input,
+    profileContext: { ...input.profileContext, overlayPaths: [userOverlay] },
+  }), undefined)
+  assert.deepEqual(rejected, [], 'a non-managed user overlay stays silently rejected')
+})

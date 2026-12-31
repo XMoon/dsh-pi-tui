@@ -41,6 +41,7 @@ import {
   routeReexecTermination,
   stopLocalClient,
   surfaceStartupFailureLine,
+  targetSupportsProgramResume,
   type ClientShutdownFatalReport,
   type ClientReexecIntent,
   type ReexecChildHandle,
@@ -60,7 +61,12 @@ import {
   REMOTE_HOST_PREREQUISITE_SERVICES,
 } from '../../src/app/remote/host-prerequisites.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { decodeProgramResumeHandoff, PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
+import {
+  decodeProgramResumeHandoff,
+  PROGRAM_RESUME_HANDOFF_ENV,
+  PROGRAM_RESUME_HANDOFF_V2_ENV,
+  PROGRAM_RESUME_TOKEN_ENV,
+} from '../../src/client/program-resume/handoff.ts'
 
 test('a failed native stop waiter enters the same stop owner and still rejects', async () => {
   let requests = 0
@@ -605,10 +611,12 @@ function writePackage(root: string, options: {
   peerDependencies?: Record<string, unknown>
   name?: string
   programResumeHandoff?: boolean
+  managedOverlayHandoff?: boolean
   hostReplacementHandoff?: boolean
 } = {}): void {
   const capabilities = {
     ...(options.programResumeHandoff === true ? { osc7577ClientHandoff: 1 } : {}),
+    ...(options.managedOverlayHandoff === true ? { osc7577ManagedOverlayHandoff: 1 } : {}),
     ...(options.hostReplacementHandoff === true ? { hostReplacementClientHandoff: 1 } : {}),
   }
   const peerDependencies = options.peerDependencies ?? (
@@ -1496,7 +1504,7 @@ test('a handoff failure line is concise, actionable and never leaks paths, PIDs 
   }
 })
 
-function automaticRecoveryFixture(t: TestContext, options: { hostReplacementHandoff?: boolean } = {}) {
+function automaticRecoveryFixture(t: TestContext, options: { hostReplacementHandoff?: boolean; managedOverlayHandoff?: boolean } = {}) {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('dsh-auto-handoff-')
   const profileDir = join(root, 'profile')
@@ -1506,6 +1514,7 @@ function automaticRecoveryFixture(t: TestContext, options: { hostReplacementHand
   writePackage(packageRoot, {
     programResumeHandoff: true,
     hostReplacementHandoff: options.hostReplacementHandoff !== false,
+    managedOverlayHandoff: options.managedOverlayHandoff === true,
   })
   const target = resolveProfileInstalledClientTarget(profileDir, '0.2.1-rc.4')
   const oldHost: LocalInstanceRecord = {
@@ -2117,5 +2126,242 @@ test('official Computer Use provisioning serializes with a concurrent official p
   } finally {
     release.resolve()
     await Promise.allSettled([writer, ...(provisioning === undefined ? [] : [provisioning])])
+  }
+})
+
+test('inspectClientReexecTarget reads osc7577ManagedOverlayHandoff strictly and independently of the v1 marker', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-managed-cap-')
+  const bothRoot = join(root, 'both')
+  writePackage(bothRoot, { programResumeHandoff: true, managedOverlayHandoff: true })
+  const both = inspectClientReexecTarget(bothRoot, '0.2.1-rc.4')
+  assert.equal(both.programResumeHandoff, true)
+  assert.equal(both.programResumeManagedOverlayHandoff, true)
+
+  const missingRoot = join(root, 'missing')
+  writePackage(missingRoot)
+  const missing = inspectClientReexecTarget(missingRoot, '0.2.1-rc.4')
+  assert.equal(missing.programResumeHandoff, false)
+  assert.equal(missing.programResumeManagedOverlayHandoff, false)
+
+  const managedOnlyRoot = join(root, 'managed-only')
+  writePackage(managedOnlyRoot, { managedOverlayHandoff: true })
+  const managedOnly = inspectClientReexecTarget(managedOnlyRoot, '0.2.1-rc.4')
+  assert.equal(managedOnly.programResumeHandoff, false)
+  assert.equal(managedOnly.programResumeManagedOverlayHandoff, true)
+
+  const wrongRoot = join(root, 'wrong-type')
+  writePackage(wrongRoot, { programResumeHandoff: true })
+  const manifestPath = join(wrongRoot, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  manifest.dshPiTuiInternalCapabilities = { osc7577ClientHandoff: 1, osc7577ManagedOverlayHandoff: '1' }
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  const wrong = inspectClientReexecTarget(wrongRoot, '0.2.1-rc.4')
+  assert.equal(wrong.programResumeHandoff, true)
+  assert.equal(wrong.programResumeManagedOverlayHandoff, false)
+})
+
+test('the replacement child environment negotiates v1/v2 independently and never downgrades v2 to v1', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-managed-env-')
+  const intent: ClientReexecIntent = {
+    expectedInstanceId: REEXEC_HOST_INSTANCE,
+    sessionId: 'session-s',
+    dshAnchor: join(root, 'dsh', 'package.json'),
+    profile: 'pi-tui',
+    dshVersion: '0.2.1-rc.4',
+    targetPackageRoot: join(root, 'package'),
+    targetEntry: join(root, 'package', 'dist', 'local-client.mjs'),
+    targetBuildId: 'b'.repeat(64),
+    targetBundleVersion: '0.5.4',
+  }
+  const v1 = {
+    token: 'dummy-token-replace-me',
+    facts: {
+      version: 1 as const,
+      ownerPid: 4242,
+      home: '/home/user/.dsh',
+      profile: 'pi-tui',
+      backend: 'daemon' as const,
+      cwd: '/home/user/project',
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/dsh/lib/bin.js',
+    },
+  }
+  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json'
+  const v2 = {
+    token: 'dummy-token-replace-me',
+    facts: {
+      version: 2 as const,
+      ownerPid: 4242,
+      home: '/home/user/.dsh',
+      profile: 'pi-tui',
+      backend: 'daemon' as const,
+      cwd: '/home/user/project',
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/dsh/lib/bin.js',
+      managedOverlay: { path: managedPath, sha256: 'a'.repeat(64) },
+    },
+  }
+  const source = {
+    PATH: '/bin',
+    [PROGRAM_RESUME_TOKEN_ENV]: 'stale-token',
+    [PROGRAM_RESUME_HANDOFF_ENV]: '{"stale":true}',
+    [PROGRAM_RESUME_HANDOFF_V2_ENV]: '{"stale":true}',
+  }
+
+  const v1ToV1 = createClientReexecChildEnvironment({ ...intent, targetProgramResumeHandoff: true }, source, v1)
+  assert.equal(v1ToV1[PROGRAM_RESUME_TOKEN_ENV], v1.token)
+  assert.deepEqual(decodeProgramResumeHandoff(v1ToV1[PROGRAM_RESUME_HANDOFF_ENV] as string), v1.facts)
+  assert.equal(v1ToV1[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
+
+  const v1ToV2 = createClientReexecChildEnvironment({
+    ...intent,
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: true,
+  }, source, v1)
+  assert.equal(v1ToV2[PROGRAM_RESUME_TOKEN_ENV], v1.token)
+  assert.deepEqual(decodeProgramResumeHandoff(v1ToV2[PROGRAM_RESUME_HANDOFF_ENV] as string), v1.facts,
+    'a v1 capability still uses the v1 channel against a v2-capable target')
+  assert.equal(v1ToV2[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
+
+  const v2ToV2 = createClientReexecChildEnvironment({
+    ...intent,
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: true,
+  }, source, v2)
+  assert.equal(v2ToV2[PROGRAM_RESUME_TOKEN_ENV], v2.token)
+  assert.equal(v2ToV2[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.deepEqual(decodeProgramResumeHandoff(v2ToV2[PROGRAM_RESUME_HANDOFF_V2_ENV] as string), v2.facts)
+
+  const v2ToV1Only = createClientReexecChildEnvironment({
+    ...intent,
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: false,
+  }, source, v2)
+  assert.equal(v2ToV1Only[PROGRAM_RESUME_TOKEN_ENV], undefined)
+  assert.equal(v2ToV1Only[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.equal(v2ToV1Only[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined,
+    'a v2 capability is never injected as a downgraded v1 handoff')
+
+  const v2ToNone = createClientReexecChildEnvironment({
+    ...intent,
+    targetProgramResumeHandoff: false,
+    targetProgramResumeManagedOverlayHandoff: false,
+  }, source, v2)
+  assert.equal(v2ToNone[PROGRAM_RESUME_TOKEN_ENV], undefined)
+  assert.equal(v2ToNone[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.equal(v2ToNone[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
+
+  assert.equal(targetSupportsProgramResume({ ...intent, targetProgramResumeHandoff: true }, v1), true)
+  assert.equal(targetSupportsProgramResume({ ...intent, targetProgramResumeHandoff: false, targetProgramResumeManagedOverlayHandoff: true }, v1), false)
+  assert.equal(targetSupportsProgramResume({ ...intent, targetProgramResumeManagedOverlayHandoff: true }, v2), true)
+  assert.equal(targetSupportsProgramResume({ ...intent, targetProgramResumeHandoff: true, targetProgramResumeManagedOverlayHandoff: false }, v2), false,
+    'a v2 capability against a v1-only target requires accepted-reload withdrawal, never downgrade')
+})
+
+test('finishClientEntryShutdown revalidates the managed-overlay handoff marker before spawning', async t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pr3-managed-toctou-')
+  const packageRoot = join(root, 'package')
+  writePackage(packageRoot, {
+    programResumeHandoff: true,
+    managedOverlayHandoff: true,
+    hostReplacementHandoff: true,
+  })
+  const target = inspectClientReexecTarget(packageRoot, '0.2.1-rc.4')
+  assert.equal(target.programResumeManagedOverlayHandoff, true)
+  const intent: ClientReexecIntent = {
+    expectedInstanceId: REEXEC_HOST_INSTANCE,
+    sessionId: 'session-s',
+    dshAnchor: join(root, 'dsh', 'package.json'),
+    profile: 'pi-tui',
+    dshVersion: '0.2.1-rc.4',
+    targetPackageRoot: target.packageRoot,
+    targetEntry: target.entry,
+    targetBuildId: target.buildId,
+    targetBundleVersion: target.bundleVersion,
+    targetProgramResumeHandoff: target.programResumeHandoff,
+    targetProgramResumeManagedOverlayHandoff: target.programResumeManagedOverlayHandoff,
+  }
+  const manifestPath = join(packageRoot, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  delete manifest.dshPiTuiInternalCapabilities.osc7577ManagedOverlayHandoff
+  writeFileSync(manifestPath, JSON.stringify(manifest))
+  const revalidated = inspectClientReexecTarget(packageRoot, '0.2.1-rc.4')
+  assert.equal(revalidated.programResumeManagedOverlayHandoff, false)
+  assert.equal(revalidated.buildId, target.buildId, 'the capability marker itself does not change the build fingerprint')
+
+  let spawned = 0
+  const records: Array<Record<string, unknown>> = []
+  const stderr: string[] = []
+  const code = await finishClientEntryShutdown({
+    seat: { assertCurrent: () => {}, close: async () => {} },
+    reexec: { intent, teardownSucceeded: true },
+    emit: record => { records.push(record) },
+    stderr: line => { stderr.push(line) },
+    spawnChild: async () => { spawned += 1; return { code: 0, signal: null } },
+  })
+  assert.equal(code, 1)
+  assert.equal(spawned, 0, 'a target that lost the managed-overlay handoff after preflight never spawns')
+  assert.equal(records.filter(record => record.m4r === 'handoff-failed' && record.phase === 'target').length, 1)
+  assert.match(stderr.join('\n'), /changed between the preflight and the spawn/u)
+
+  const matched = await finishClientEntryShutdown({
+    seat: { assertCurrent: () => {}, close: async () => {} },
+    reexec: { intent: { ...intent, targetProgramResumeManagedOverlayHandoff: false }, teardownSucceeded: true },
+    emit: () => {},
+    stderr: () => {},
+    spawnChild: async () => ({ code: 0, signal: null }),
+  })
+  assert.equal(matched, 0, 'matching the revalidated target marker spawns normally')
+})
+
+test('automatic Host replacement forwards a v2 managed-overlay handoff only to a managed-capable target', async t => {
+  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json'
+  const capability = {
+    token: 'automatic-managed-resume-token',
+    facts: {
+      version: 2 as const,
+      ownerPid: 4242,
+      home: '/home/user/.dsh',
+      profile: 'pi-tui',
+      backend: 'daemon' as const,
+      cwd: '/home/user/project',
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/dsh/lib/bin.js',
+      managedOverlay: { path: managedPath, sha256: 'a'.repeat(64) },
+    },
+  }
+  for (const managedCapable of [true, false]) {
+    const fixture = automaticRecoveryFixture(t, { managedOverlayHandoff: managedCapable })
+    let spawnedEnv: NodeJS.ProcessEnv | undefined
+    const code = await finishClientEntryShutdown({
+      seat: { assertCurrent: () => {}, close: async () => {} },
+      reexec: {
+        automatic: fixture.automatic,
+        teardownSucceeded: true,
+        programResume: capability,
+        recovery: { target: fixture.automatic.target },
+      },
+      emit: () => {},
+      stderr: () => {},
+      observeReplacementHost: async () => fixture.candidate,
+      spawnChild: async (_entry, env) => {
+        spawnedEnv = env
+        return { code: 0, signal: null }
+      },
+    })
+    assert.equal(code, 0)
+    if (managedCapable) {
+      assert.equal(spawnedEnv?.[PROGRAM_RESUME_TOKEN_ENV], capability.token)
+      assert.equal(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+      assert.deepEqual(
+        decodeProgramResumeHandoff(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_V2_ENV] as string, 2),
+        capability.facts,
+      )
+    } else {
+      assert.equal(spawnedEnv?.[PROGRAM_RESUME_TOKEN_ENV], undefined,
+        'a v2 capability is dropped instead of downgraded to a v1 handoff')
+      assert.equal(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+      assert.equal(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
+    }
   }
 })

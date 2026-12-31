@@ -813,6 +813,20 @@ function main() {
     check('types dist/web-preferences.d.mts', has('dist/web-preferences.d.mts'))
     check('exports entry dist/daemon-launcher.mjs', has('dist/daemon-launcher.mjs'))
     check('types dist/daemon-launcher.d.mts', has('dist/daemon-launcher.d.mts'))
+    check('exports entry dist/supervisor-overlay.mjs', has('dist/supervisor-overlay.mjs'))
+    check('types dist/supervisor-overlay.d.mts', has('dist/supervisor-overlay.d.mts'))
+    check('supervisor-overlay subpath is exported',
+      pkg.exports?.['./supervisor-overlay']?.default === './dist/supervisor-overlay.mjs'
+        && pkg.exports?.['./supervisor-overlay']?.types === './dist/supervisor-overlay.d.mts',
+      JSON.stringify(pkg.exports?.['./supervisor-overlay']))
+    check('internal capability markers stay exact',
+      pkg.dshPiTuiInternalCapabilities?.osc7577ClientHandoff === 1
+        && pkg.dshPiTuiInternalCapabilities?.osc7577ManagedOverlayHandoff === 1
+        && pkg.dshPiTuiInternalCapabilities?.supervisorFastOverlay === 1,
+      JSON.stringify(pkg.dshPiTuiInternalCapabilities))
+    check('dist/startup.mjs stays isolated from supervisor-overlay',
+      has('dist/startup.mjs')
+        && !readFileSync(join(extracted, 'dist/startup.mjs'), 'utf8').includes('supervisor-overlay'))
     check('exports entry dist/acp-preferences.mjs', has('dist/acp-preferences.mjs'))
     check('types dist/acp-preferences.d.mts', has('dist/acp-preferences.d.mts'))
     check('exports entry dist/host-runtime.mjs', has('dist/host-runtime.mjs'))
@@ -1005,7 +1019,7 @@ function main() {
         const match = /\/\/#region\s+(\S+)/.exec(line)
         if (match) {
           const regionPath = match[1]
-          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-interactions|app\/remote-process\/native-client-files|app\/remote-process\/native-client-fork|app\/remote-process\/native-client-schedule|app\/remote-process\/native-client-mcp|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
+          const allowed = /^src\/(app\/bootstrap\/profile|app\/config\/preferences|app\/config\/schema|app\/host\/acp-preferences|app\/host\/features\/file-reference|app\/host\/features\/terminal-progress|app\/host\/host-runtime-ready|app\/host\/performance-host|app\/host\/pi-tui-host-runtime|app\/host\/extension-config-carrier|app\/host\/visual-tools|app\/host\/web-preferences|app\/remote-process\/daemon-launcher|app\/remote-process\/native-client|app\/remote-process\/native-client-interactions|app\/remote-process\/native-client-files|app\/remote-process\/native-client-fork|app\/remote-process\/native-client-schedule|app\/remote-process\/native-client-mcp|app\/session\/interrupt|app\/submission\/command-policy|app\/submission\/pending-input|app\/surface\/compaction-presentation|app\/surface\/pending-presentation|app\/surface\/task-presentation|app\/surface\/viewer-policy|builtins|client\/launcher\/profile|client\/media\/image\/types|client\/supervisor-overlay\/(?:index|schema|projection)|commands|display-preset|domain\/catalog\/skill|domain\/catalog\/surface|domain\/command\/policy|domain\/communication\/policy|domain\/media\/types|domain\/shell\/danger|extension\/advanced|extension\/advanced-types|extension\/public-types|extension\/service|extension\/slot-map|extension\/unstable|extension\/unstable-types|extensions|index|runtime\/direct\/surface-catalog|runtime\/process\/diagnostics|runtime\/remote\/pi-tui-native-contributions-types|startup)\.d\.ts$/.test(regionPath)
           const rootAllowed = isRoot && /^src\/tui-app\.d\.ts$/.test(regionPath)
           const internalHostOwnerAllowed = isInternalHostOwner && /^src\/app\/host\/pi-tui-host-runtime-owner\.d\.ts$/.test(regionPath)
           if (!allowed && !rootAllowed && !internalHostOwnerAllowed) dtsLeaks.push(`${name}: region ${regionPath}`)
@@ -1376,7 +1390,8 @@ console.log('installed Darwin native helper exposes the pinned five-function API
             + "import('@xmoon76/dsh-pi-tui/host-runtime'), import('@xmoon76/dsh-pi-tui/web-preferences'),"
             + "import('@xmoon76/dsh-pi-tui/daemon-launcher'),"
             + "import('@xmoon76/dsh-pi-tui/acp-preferences'),"
-            + "import('@xmoon76/dsh-pi-tui/preferences')])"
+            + "import('@xmoon76/dsh-pi-tui/preferences'),"
+            + "import('@xmoon76/dsh-pi-tui/supervisor-overlay')])"
             + ".then(m => { if (m[4].ADVANCED_API_LEVEL !== 1) throw new Error('ADVANCED_API_LEVEL');"
             + "if (m[5].UNSTABLE_API_LEVEL !== 1) throw new Error('UNSTABLE_API_LEVEL');"
             + "if (m[6].name !== 'pi-tui-performance-host') throw new Error('performance-host row');"
@@ -1405,6 +1420,10 @@ console.log('installed Darwin native helper exposes the pinned five-function API
             + "if (m[12].name !== 'pi-tui-preferences') throw new Error('preferences row');"
             + "if (typeof m[12].Config !== 'function' && typeof m[12].Config !== 'object') throw new Error('preferences Config');"
             + "if (typeof m[12].apply !== 'function') throw new Error('preferences apply');"
+            + "if (m[13].SUPERVISOR_OVERLAY_SCHEMA_VERSION !== 1) throw new Error('SUPERVISOR_OVERLAY_SCHEMA_VERSION');"
+            + "if (typeof m[13].computeSupervisorOverlayProjection !== 'function') throw new Error('computeSupervisorOverlayProjection');"
+            + "if (typeof m[13].verifyManagedSupervisorOverlayFile !== 'function') throw new Error('verifyManagedSupervisorOverlayFile');"
+            + "if (typeof m[13].inspectManagedSupervisorOverlayFile !== 'function') throw new Error('inspectManagedSupervisorOverlayFile');"
             + "console.log('imports-ok') })"
             + ".catch(e => { console.error(e.message); process.exit(1) })",
         ], { cwd: probeDir })

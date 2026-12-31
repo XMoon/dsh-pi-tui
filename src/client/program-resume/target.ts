@@ -16,15 +16,21 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { canonicalFullSessionId } from '../../domain/session/browser.ts'
+import {
+  inspectManagedSupervisorOverlayFile,
+  verifyManagedSupervisorOverlayFile,
+} from '../supervisor-overlay/index.ts'
 import { isProgramResumeToken } from './codec.ts'
 import {
   decodeProgramResumeHandoff,
   type ProgramResumeLaunchFacts,
+  type ProgramResumeLaunchFactsV1,
 } from './handoff.ts'
 
 /** The official installed DSH manifest path (the launcher's install anchor). */
 export interface ProgramResumeProfileContext {
   readonly name: string
+  readonly dir?: string
   readonly home: string
   readonly cwd: string
   readonly installAnchor: string
@@ -173,7 +179,7 @@ function profileAdmitted(input: {
   if (input.platform !== 'linux' && input.platform !== 'darwin') return false
   if (!input.stdinIsTTY || !input.stdoutIsTTY) return false
   if (!presetAdmitted(input.presetId, input.env)) return false
-  if (input.profileContext.overlayPaths.length !== 0) return false
+  if (input.profileContext.overlayPaths.length > 1) return false
   if ((input.profileContext.telemetryDisabledEnv ?? '') !== '') return false
   if (input.execArgv.length !== 0) return false
   if (processLayer(input.launch, 'NODE_OPTIONS') !== undefined) return false
@@ -204,7 +210,7 @@ function capabilityOf(input: {
   readonly ownerPid: number
   readonly nodePath: string
   readonly cliPath: string
-}): ProgramResumeCapability | undefined {
+}): { readonly token: string; readonly facts: ProgramResumeLaunchFactsV1 } | undefined {
   if (!isProgramResumeToken(input.token)) return undefined
   if (!Number.isSafeInteger(input.ownerPid) || input.ownerPid <= 0) return undefined
   if (!pathTextAdmitted(input.nodePath) || !pathTextAdmitted(input.cliPath)) return undefined
@@ -237,6 +243,18 @@ export function daemonProgramResumeCapability(input: {
   readonly stdinIsTTY: boolean
   readonly stdoutIsTTY: boolean
   readonly platform: NodeJS.Platform
+  readonly pituiPackageRoot?: string
+  readonly verifyManagedOverlay?: (input: {
+    readonly overlayPath: string
+    readonly installAnchor: string
+    readonly dshHome: string
+    readonly profileName: string
+    readonly profileDir: string
+    readonly pituiPackageRoot: string
+    readonly platform: NodeJS.Platform
+  }) => { readonly ok: true; readonly path: string; readonly sha256: string }
+    | { readonly ok: false; readonly looksManaged: boolean; readonly reason: string }
+  readonly onManagedOverlayRejected?: (reason: string) => void
 }): ProgramResumeCapability | undefined {
   if (!profileAdmitted(input)) return undefined
   const token = processLayer(input.launch, 'OSC7577_TOKEN')
@@ -245,7 +263,41 @@ export function daemonProgramResumeCapability(input: {
   if (argv1 === undefined) return undefined
   const cli = resolveOfficialCliEntry(input.profileContext.installAnchor, argv1)
   if (cli === undefined) return undefined
-  return capabilityOf({
+  const overlays = input.profileContext.overlayPaths
+  if (overlays.length === 0) {
+    return capabilityOf({
+      profileContext: input.profileContext,
+      launch: input.launch,
+      token,
+      backend: 'daemon',
+      ownerPid: process.pid,
+      nodePath: input.execPath,
+      cliPath: cli,
+    })
+  }
+  const overlayPath = overlays[0]
+  if (overlayPath === undefined) return undefined
+  const profileDir = input.profileContext.dir
+  const pituiPackageRoot = input.pituiPackageRoot
+  if (profileDir === undefined || profileDir === '' || pituiPackageRoot === undefined || pituiPackageRoot === '') {
+    return undefined
+  }
+  const verify = input.verifyManagedOverlay ?? verifyManagedSupervisorOverlayFile
+  const verified = verify({
+    overlayPath,
+    installAnchor: input.profileContext.installAnchor,
+    dshHome: input.profileContext.home,
+    profileName: input.profileContext.name,
+    profileDir,
+    pituiPackageRoot,
+    platform: input.platform,
+  })
+  if (!verified.ok) {
+    if (verified.looksManaged) input.onManagedOverlayRejected?.(verified.reason)
+    return undefined
+  }
+  if (!pathTextAdmitted(verified.path)) return undefined
+  const base = capabilityOf({
     profileContext: input.profileContext,
     launch: input.launch,
     token,
@@ -254,6 +306,21 @@ export function daemonProgramResumeCapability(input: {
     nodePath: input.execPath,
     cliPath: cli,
   })
+  if (base === undefined) return undefined
+  return {
+    token: base.token,
+    facts: {
+      version: 2,
+      ownerPid: base.facts.ownerPid,
+      home: base.facts.home,
+      profile: base.facts.profile,
+      backend: base.facts.backend,
+      cwd: base.facts.cwd,
+      nodePath: base.facts.nodePath,
+      cliPath: base.facts.cliPath,
+      managedOverlay: { path: verified.path, sha256: verified.sha256 },
+    },
+  }
 }
 
 /**
@@ -264,6 +331,7 @@ export function daemonProgramResumeCapability(input: {
  */
 interface ClientProgramResumeHandoffInput {
   readonly handoff: string | undefined
+  readonly handoffVersion?: 1 | 2
   readonly expectedHome: string
   readonly expectedProfile: string
   readonly isReexec: boolean
@@ -291,7 +359,7 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
     const value = input.env[name]
     if (value !== undefined && value !== '') return undefined
   }
-  const facts = decodeProgramResumeHandoff(input.handoff)
+  const facts = decodeProgramResumeHandoff(input.handoff, input.handoffVersion)
   if (facts === undefined) return undefined
   if (facts.profile !== input.expectedProfile) return undefined
   if (facts.profile === '' || facts.profile.startsWith('-') || FORBIDDEN_PATH_TEXT.test(facts.profile)) return undefined
@@ -311,6 +379,14 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
   const profileDir = join(home, 'profiles', input.expectedProfile)
   if (!directory(profileDir)) return undefined
   if (!directory(facts.cwd) || !executableFile(ENV) || !executableFile(facts.nodePath) || !regularFile(facts.cliPath)) return undefined
+  if (facts.version === 2) {
+    if (!pathTextAdmitted(facts.managedOverlay.path)) return undefined
+    const inspected = inspectManagedSupervisorOverlayFile(facts.managedOverlay.path, {
+      sha256: facts.managedOverlay.sha256,
+    })
+    if (!inspected.ok) return undefined
+    return { ...facts, home }
+  }
   return { ...facts, home }
 }
 
@@ -343,20 +419,35 @@ export function programResumeTarget(
 ): ProgramResumeTarget | undefined {
   if (sessionId === undefined || !canonicalFullSessionId(sessionId)) return undefined
   const facts = capability.facts
+  const argv = facts.version === 2
+    ? [
+        ENV,
+        `DSH_HOME=${facts.home}`,
+        `DSH_PI_TUI_BACKEND=${facts.backend}`,
+        facts.nodePath,
+        facts.cliPath,
+        '--profile',
+        facts.profile,
+        '--patch',
+        facts.managedOverlay.path,
+        '--session',
+        sessionId,
+      ]
+    : [
+        ENV,
+        `DSH_HOME=${facts.home}`,
+        `DSH_PI_TUI_BACKEND=${facts.backend}`,
+        facts.nodePath,
+        facts.cliPath,
+        '--profile',
+        facts.profile,
+        '--session',
+        sessionId,
+      ]
   return {
     token: capability.token,
     ownerPid: facts.ownerPid,
     cwd: facts.cwd,
-    argv: [
-      ENV,
-      `DSH_HOME=${facts.home}`,
-      `DSH_PI_TUI_BACKEND=${facts.backend}`,
-      facts.nodePath,
-      facts.cliPath,
-      '--profile',
-      facts.profile,
-      '--session',
-      sessionId,
-    ],
+    argv,
   }
 }

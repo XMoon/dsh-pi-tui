@@ -41,9 +41,6 @@ import { abandonDiagnosticScope, acquireDiagnosticScope, createDiag, diagFromEnv
 import { readKernelProcess } from '../../runtime/native-process/identity.ts'
 import type { CliSessionLaunchIntent } from '../../startup.ts'
 import {
-  encodeProgramResumeHandoff,
-  PROGRAM_RESUME_HANDOFF_ENV,
-  PROGRAM_RESUME_TOKEN_ENV,
   scrubProgramResumeEnvironment,
   takeProgramResumeHandoff,
 } from '../../client/program-resume/handoff.ts'
@@ -55,6 +52,7 @@ import {
 import type { ProgramResumeReporter } from '../../client/program-resume/reporter.ts'
 import type { ProgramResumeClientHandle } from '../application-runtime.ts'
 import { programResumeAdmitted } from '../program-resume-admission.ts'
+import { applyProgramResumeChildEnvironment } from './program-resume-child.ts'
 import { attachEntryControl, createEntryDiag, writeEntryRecord, type EntryControlRequest, type EntryRecordSink } from './entry-control.ts'
 import {
   clientDiagnosticLocation,
@@ -493,6 +491,8 @@ export interface ClientReexecTarget {
   readonly bundleVersion: string
   /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
   readonly programResumeHandoff: boolean
+  /** Whether the replacement artifact consumes the v2 managed-overlay handoff. */
+  readonly programResumeManagedOverlayHandoff: boolean
   /** Whether the target explicitly implements replacement-Host recovery. */
   readonly hostReplacementHandoff: boolean
 }
@@ -510,6 +510,8 @@ export interface ClientReexecIntent {
   readonly targetBundleVersion: string
   /** Whether the replacement artifact consumes the v1 OSC 7577 handoff. */
   readonly targetProgramResumeHandoff?: boolean
+  /** Whether the replacement artifact consumes the v2 managed-overlay handoff. */
+  readonly targetProgramResumeManagedOverlayHandoff?: boolean
   /** Internal host-replacement semantics; absent keeps the old same-Host transfer. */
   readonly handoffMode?: 'host-replacement'
 }
@@ -606,6 +608,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function clientHandoffCapability(manifest: Record<string, unknown>): boolean {
   const capabilities = manifest.dshPiTuiInternalCapabilities
   return isRecord(capabilities) && capabilities.osc7577ClientHandoff === 1
+}
+
+/** Whether the installed target manifest implements the v2 managed-overlay handoff. */
+function clientManagedOverlayHandoffCapability(manifest: Record<string, unknown>): boolean {
+  const capabilities = manifest.dshPiTuiInternalCapabilities
+  return isRecord(capabilities) && capabilities.osc7577ManagedOverlayHandoff === 1
 }
 
 /** Whether the installed target explicitly understands host-replacement mode. */
@@ -737,6 +745,7 @@ export function inspectClientReexecTarget(
     buildId: computeBuildId(root, dshVersion),
     bundleVersion: manifest.version,
     programResumeHandoff: clientHandoffCapability(manifest),
+    programResumeManagedOverlayHandoff: clientManagedOverlayHandoffCapability(manifest),
     hostReplacementHandoff: hostReplacementHandoffCapability(manifest),
   }
 }
@@ -840,6 +849,7 @@ export function prepareClientReexec(options: PrepareClientReexecOptions): Client
     targetBuildId: target.buildId,
     targetBundleVersion: target.bundleVersion,
     targetProgramResumeHandoff: target.programResumeHandoff,
+    targetProgramResumeManagedOverlayHandoff: target.programResumeManagedOverlayHandoff,
   }
 }
 
@@ -945,6 +955,15 @@ export function createClientReexecRequestHandler(options: ClientReexecRequestOpt
 }
 
 /** Build the environment of the ONE replacement Client child. */
+export function targetSupportsProgramResume(
+  intent: ClientReexecIntent,
+  capability: ProgramResumeCapability,
+): boolean {
+  return capability.facts.version === 2
+    ? intent.targetProgramResumeManagedOverlayHandoff === true
+    : intent.targetProgramResumeHandoff === true
+}
+
 export function createClientReexecChildEnvironment(
   intent: ClientReexecIntent,
   source: NodeJS.ProcessEnv = process.env,
@@ -972,9 +991,8 @@ export function createClientReexecChildEnvironment(
   env.SPLIT_PROCESS_PROFILE = intent.profile
   if (intent.sessionId === undefined) delete env.SPLIT_PROCESS_CLIENT_SESSION
   else env.SPLIT_PROCESS_CLIENT_SESSION = intent.sessionId
-  if (intent.targetProgramResumeHandoff === true && programResume !== undefined) {
-    env[PROGRAM_RESUME_TOKEN_ENV] = programResume.token
-    env[PROGRAM_RESUME_HANDOFF_ENV] = encodeProgramResumeHandoff(programResume.facts)
+  if (programResume !== undefined && targetSupportsProgramResume(intent, programResume)) {
+    applyProgramResumeChildEnvironment(env, programResume)
   }
   // Test-only child fault injection: only the replacement child receives the
   // existing injection variable, never the old Client and never a later child.
@@ -1281,6 +1299,7 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
       targetBuildId: target.buildId,
       targetBundleVersion: target.bundleVersion,
       targetProgramResumeHandoff: target.programResumeHandoff,
+      targetProgramResumeManagedOverlayHandoff: target.programResumeManagedOverlayHandoff,
       handoffMode: 'host-replacement',
     }
   } else {
@@ -1296,7 +1315,8 @@ export async function finishClientEntryShutdown(options: ClientEntryShutdownOpti
     }
     if (target.buildId !== manual!.targetBuildId
       || target.entry !== manual!.targetEntry
-      || target.programResumeHandoff !== (manual!.targetProgramResumeHandoff === true)) {
+      || target.programResumeHandoff !== (manual!.targetProgramResumeHandoff === true)
+      || target.programResumeManagedOverlayHandoff !== (manual!.targetProgramResumeManagedOverlayHandoff === true)) {
       const changed = new Error('local client reexec: the replacement Client package changed between the preflight and the spawn')
       reportManualFailure(changed, 'target')
       return 1
@@ -1652,6 +1672,7 @@ async function runLocalClientEntryBody(
           const input = {
             token: programResumeCapture.token,
             handoff: programResumeCapture.handoff,
+            handoffVersion: programResumeCapture.handoffVersion,
             expectedHome: dshHome,
             expectedProfile: options.profile,
             isReexec: expectedHostInstanceId !== undefined,
@@ -2930,7 +2951,11 @@ async function runLocalClientEntryBody(
           // supervisor record pointing at a Session the old build can no
           // longer report. This runs at ACCEPTANCE while the old surface still
           // owns the TTY; refused/already-current reloads never clear.
-          if (accepted.targetProgramResumeHandoff !== true) programResumeHandle?.unsupportedReloadAccepted()
+          const currentProgramResume = programResumeHandle?.forReexec()
+          const supported = currentProgramResume !== undefined
+            ? targetSupportsProgramResume(accepted, currentProgramResume)
+            : accepted.targetProgramResumeHandoff === true
+          if (!supported) programResumeHandle?.unsupportedReloadAccepted()
         },
       })
       // The qualification reexec trigger is POSIX-only; Windows never registers

@@ -4,6 +4,7 @@ import { test } from 'vitest'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { createProgramResumeReporter, createProgramResumeWithdrawalReporter } from '../../src/client/program-resume/reporter.ts'
 import type { ProgramResumeCapability } from '../../src/client/program-resume/target.ts'
+import type { ProgramResumeLaunchFactsV1 } from '../../src/client/program-resume/handoff.ts'
 
 const TOKEN = 'dummy-token-replace-me'
 const OWNER = 4242
@@ -17,7 +18,7 @@ const diag = {
   error: () => {},
 } as unknown as Diag
 
-function capability(overrides: Partial<ProgramResumeCapability['facts']> = {}): ProgramResumeCapability {
+function capability(overrides: Partial<ProgramResumeLaunchFactsV1> = {}): ProgramResumeCapability {
   return {
     token: TOKEN,
     facts: {

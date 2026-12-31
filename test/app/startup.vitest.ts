@@ -81,20 +81,25 @@ function mountStartup(t: TestContext, args: string[] = []): Context {
 // startup-local comparator is exercised through its only surviving consumer,
 // the matrix selection, at the exact prerelease/range boundaries.
 
-test('the startup row withdraws both OSC 7577 ambient fields as its first step', t => {
+test('the startup row withdraws all three OSC 7577 ambient fields as its first step', t => {
   const previousToken = process.env.OSC7577_TOKEN
   const previousHandoff = process.env.SPLIT_PROCESS_OSC7577_V1
+  const previousHandoffV2 = process.env.SPLIT_PROCESS_OSC7577_V2
   process.env.OSC7577_TOKEN = 'dummy-token-replace-me'
   process.env.SPLIT_PROCESS_OSC7577_V1 = '{"version":1}'
+  process.env.SPLIT_PROCESS_OSC7577_V2 = '{"version":2}'
   t.onTestFinished(() => {
     if (previousToken === undefined) delete process.env.OSC7577_TOKEN
     else process.env.OSC7577_TOKEN = previousToken
     if (previousHandoff === undefined) delete process.env.SPLIT_PROCESS_OSC7577_V1
     else process.env.SPLIT_PROCESS_OSC7577_V1 = previousHandoff
+    if (previousHandoffV2 === undefined) delete process.env.SPLIT_PROCESS_OSC7577_V2
+    else process.env.SPLIT_PROCESS_OSC7577_V2 = previousHandoffV2
   })
   mountStartup(t)
   assert.equal(process.env.OSC7577_TOKEN, undefined)
   assert.equal(process.env.SPLIT_PROCESS_OSC7577_V1, undefined)
+  assert.equal(process.env.SPLIT_PROCESS_OSC7577_V2, undefined)
 })
 
 test('harnessCompatEntryFor selects the range whose inclusive min the version reaches', () => {

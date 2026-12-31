@@ -3,7 +3,9 @@
   "version": "0.8.0",
   "dshPiTuiInternalCapabilities": {
     "osc7577ClientHandoff": 1,
-    "hostReplacementClientHandoff": 1
+    "hostReplacementClientHandoff": 1,
+    "osc7577ManagedOverlayHandoff": 1,
+    "supervisorFastOverlay": 1
   },
   "description": "The dsh-pi-tui bundle: a TUI surface for DeepSeek Harness profiles (dsh --profile pi-tui)",
   "license": "MIT",
@@ -87,6 +89,10 @@
     "./extension-config": {
       "types": "./dist/extension-config.d.mts",
       "default": "./dist/extension-config.mjs"
+    },
+    "./supervisor-overlay": {
+      "types": "./dist/supervisor-overlay.d.mts",
+      "default": "./dist/supervisor-overlay.mjs"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
