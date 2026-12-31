@@ -408,7 +408,9 @@ function inspectComposedRows(
     for (const id of STARTUP_ROW_IDS) {
       const row = byId.get(id)
       const baselineRow = baselineById.get(id)
-      if (row === undefined || baselineRow === undefined || !isDeepStrictEqual(row, baselineRow)) {
+      if (row === undefined || baselineRow === undefined
+        || !sameFirstPartyRowStructure(row, baselineRow)
+        || !isDeepStrictEqual(row.disabled, baselineRow.disabled)) {
         return { ok: false, reason: 'startup-row-modified' }
       }
     }
@@ -442,7 +444,10 @@ function validateRawPatches(
   const insertedIds = new Set<string>()
   for (const patch of patches) {
     if (!isLooseRecord(patch)) return 'opaque-structure'
-    if (patch.group === true) return 'opaque-structure'
+    if (patch.group === true) {
+      if (typeof patch.id === 'string' && STARTUP_ROW_IDS.has(patch.id)) return 'startup-row-modified'
+      return 'opaque-structure'
+    }
     if (typeof patch.id === 'string' && patch.id !== '' && STARTUP_ROW_IDS.has(patch.id)) {
       if (typeof patch.name === 'string' && patch.name !== EXPECTED_STARTUP_NAMES[patch.id]) return 'startup-row-modified'
       const baselineRow = baselineById.get(patch.id)
@@ -452,6 +457,11 @@ function validateRawPatches(
     if (!Array.isArray(patch.insert)) return 'opaque-structure'
     for (const inserted of patch.insert) {
       if (!isLooseRecord(inserted)) return 'opaque-structure'
+      const insertedId = inserted.id
+      if (typeof insertedId === 'string' && STARTUP_ROW_IDS.has(insertedId)) {
+        if (inserted.group === true || inserted.name !== EXPECTED_STARTUP_NAMES[insertedId]) return 'startup-row-modified'
+        if (checkDuplicates && insertedIds.has(insertedId)) return 'startup-row-modified'
+      }
       if (isOpaqueCarrierRow(inserted, opaqueCarrierRoots, officialProvisionedById)) return 'opaque-structure'
       if (typeof inserted.id !== 'string' || inserted.id === '') return 'opaque-structure'
       if (checkDuplicates) {
@@ -735,7 +745,12 @@ export function computeSupervisorOverlayProjection(
           if (typeof insertedId !== 'string' || insertedId === '') {
             return { kind: 'ineligible', reason: 'opaque-structure' }
           }
-          if (knownIds.has(insertedId)) return { kind: 'ineligible', reason: 'duplicate-row-id' }
+          if (knownIds.has(insertedId)) {
+            return {
+              kind: 'ineligible',
+              reason: STARTUP_ROW_IDS.has(insertedId) ? 'startup-row-modified' : 'duplicate-row-id',
+            }
+          }
           knownIds.add(insertedId)
           protectedUserTouchedIds.add(insertedId)
         }

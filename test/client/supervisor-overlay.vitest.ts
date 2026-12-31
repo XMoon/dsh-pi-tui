@@ -530,6 +530,29 @@ test('persistent profile/home overrides keep the same projection while an explic
   }
 })
 
+test('a legacy profile tui-startup config override stays eligible and keeps the startup row config', t => {
+  const f = createFixture(t)
+  writeProfilePatch(f, [{ id: 'tui-startup', config: { backend: 'daemon' } }])
+  const projection = stockProjection(f)
+  assert.equal(projection.entries.some(entry => entry.id === 'tui-startup'), false)
+  const file = writeOverlayFile(f, projection.content)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
+
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const warnings: string[] = []
+  const composed = composeEntries(
+    [base, pitui, profilePatches, [...projection.entries]],
+    message => warnings.push(message),
+  )
+  assert.deepEqual(warnings, [])
+  const startup = composed.find(row => row.id === 'tui-startup')
+  assert.ok(startup)
+  assert.equal(startup.name, '@xmoon76/dsh-pi-tui/startup')
+  assert.deepEqual(startup.config, { backend: 'daemon' })
+  assert.notEqual(startup.disabled, true)
+})
+
 test('unknown third-party bundle rows and profile-inserted rows are retained, never disabled', t => {
   const f = createFixture(t, { bundles: [...STOCK_BUNDLES, '@test/third-party-bundle'] })
   const bundleDir = join(f.profileDir, 'node_modules', '@test', 'third-party-bundle')
@@ -621,8 +644,21 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
     if (projection.kind === 'ineligible') assert.equal(projection.reason, reason, JSON.stringify(patches))
   }
   expectProfile([{ id: 'tui-startup', disabled: true }], 'startup-row-modified')
+  expectProfile([{ id: 'pi-tui-daemon-launcher', disabled: true }], 'startup-row-modified')
   expectProfile([{ id: 'pi-tui-daemon-launcher', inject: ['tuiDaemonStartup', 'extra'] }], 'startup-row-modified')
+  expectProfile([{ id: 'tui-startup', inject: ['tuiDaemonStartup'] }], 'startup-row-modified')
+  expectProfile([{ id: 'tui-startup', isolate: true }], 'startup-row-modified')
   expectProfile([{ id: 'tui-startup', name: '@attacker/replacement' }], 'startup-row-modified')
+  expectProfile([{ id: 'pi-tui-daemon-launcher', name: '@attacker/replacement' }], 'startup-row-modified')
+  expectProfile([{ id: 'tui-startup', group: true }], 'startup-row-modified')
+  expectProfile([{ id: 'pi-tui-daemon-launcher', group: true }], 'startup-row-modified')
+  expectProfile([{ insert: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup' }] }], 'startup-row-modified')
+  expectProfile([{
+    insert: [{ id: 'pi-tui-daemon-launcher', name: '@xmoon76/dsh-pi-tui/daemon-launcher', inject: ['tuiDaemonStartup'] }],
+  }], 'startup-row-modified')
+  expectProfile([{ insert: [{ id: 'tui-startup', name: '@attacker/replacement' }] }], 'startup-row-modified')
+  expectProfile([{ insert: [{ id: 'pi-tui-daemon-launcher', name: '@attacker/replacement' }] }], 'startup-row-modified')
+  expectProfile([{ insert: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup', group: true }] }], 'startup-row-modified')
   expectProfile([{ insert: [{ id: 'grp', name: '@example/group', group: true, config: [] }] }], 'opaque-structure')
   expectProfile([{ id: 'tool-web', group: true }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'inc', name: 'cordis:include', config: {} }] }], 'opaque-structure')
@@ -672,6 +708,7 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectUser('{}\n', 'invalid-user-overlay')
   expectUser('[{}]\n', 'invalid-user-overlay')
   expectUser('[{"insert":[{"id":"tool-web","name":"@example/duplicate"}]}]\n', 'duplicate-row-id')
+  expectUser('[{"insert":[{"id":"tui-startup","name":"@xmoon76/dsh-pi-tui/startup"}]}]\n', 'startup-row-modified')
   expectUser('[{"id":"tui-startup","disabled":true}]\n', 'startup-row-modified')
   expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true}]}]\n', 'opaque-structure')
   expectUser('[{"insert":[{"id":"user-include","name":"cordis:include"}]}]\n', 'opaque-structure')
