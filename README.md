@@ -231,7 +231,7 @@ Web 与 ACP 管理命令不会自动启动 Host。TUI 的 `/web` 和 `/acp` 设�
 
 Companion 面板支持 tmux、zellij、wezterm、tern、rex 和 herdr-app 宿主，可在分栏中承载终端、Job、Subagent、Side 与高级扩展面板；`/terminals`（`/term`）提供 Session 终端列表、创建与全屏附加。
 
-支持 [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume) 的终端（如 Rex）会在注入 `OSC7577_TOKEN` 时收到已提交主 Session 的精确恢复命令。兼容的 Client 重载保留记录，正常人工退出时撤销。信号、终端丢失、崩溃与 HMR 不撤销记录。Rex 0.1.0-preview.25 已验证记录接收；Direct 模式下的命令手动重放是退役前的历史验证。自动重启恢复、跨 Server 重启持久化及信任规则自动执行尚未验证。
+支持 [OSC 7577 Program Resume Protocol v0.5](https://www.superlogical.com/rex/docs/build/program-resume) 的终端（如 Rex）会在注入 `OSC7577_TOKEN` 时收到已提交主 Session 的精确冷启动恢复命令。OSC 7577 接受的启动形态为常规无 overlay 的本地交互 Daemon 启动（v1 目标），以及经 `dsh-pi-ctl` 默认 fast 启动且仅携带单个已验证受管 overlay 的启动；该受管 overlay 位于 `$XDG_CONFIG_HOME/dsh-pi-ctl/startup-overlays/v1/`（默认 `~/.config/dsh-pi-ctl/startup-overlays/v1/`）。冻结的冷启动恢复命令复用官方 Node/CLI，携带受管 overlay 时在 `--profile` 与 `--session` 之间包含 `--patch <managed-file>`。任意用户 `--patch`（包括内部受管 overlay 与用户 overlay 叠加）、`--preset`、Remote/TSP、SSH/多路复用器、`NODE_OPTIONS` 等原有拒绝合同保持不变。兼容的 Client 重载保留记录，正常人工退出时撤销；信号、终端丢失、崩溃与 HMR 不撤销记录。受管 overlay 缓存目录是已保存终端恢复目标的持久依赖，不会自动清理；仅当没有活跃 Supervisor 且不再需要任何引用它的终端恢复记录时，才可手动清理。在 DSH/PiTUI 升级或手动清理后，已保存的旧冻结目标可能失效，请使用当前 `dsh-pi-ctl`（必要时加 `--no-fast`）手动重新打开 Session。Rex 0.1.0-preview.25 已验证记录接收；已在 macOS 与 Linux x64 实测验证本地 fast warm/cold 恢复命令精确重放。实机 Rex 自动重启恢复、跨 Server 重启持久化及信任规则自动执行仍为未验证。
 
 ## 平台说明
 
