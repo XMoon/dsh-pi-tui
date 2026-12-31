@@ -11,7 +11,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'vitest'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -1429,7 +1429,6 @@ describe('completed start and restart requests report an unconfirmed expected re
         readRecord: () => (ensured > 0 || (verb === 'restart' && oldAlive) ? old : undefined),
         inspectProcess: () => (verb === 'restart' && (oldAlive || ensured > 0) ? 'alive' : 'dead'),
         authenticate: async record => ({ record, cookie: 'c', identity: record }),
-        readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
         readStarttime: () => oldAlive ? old.hostStarttime : undefined,
         kill: () => { signals += 1; oldAlive = false },
         ensureHost: async () => { ensured += 1; return { record: old, cookie: 'c', identity: old } },
@@ -1905,7 +1904,7 @@ test('darwin status reports an authenticated Host as process-supervised with no 
   assert.match(result.stdout, /^instance=11111111$/mu)
 })
 
-test('darwin logs reads actual fixed files and keeps content when another fixed source fails', async t => {
+test('darwin logs follows a symlinked log and sanitizes its content', async t => {
   const reason = DARWIN_SKIP
   if (reason) t.skip(reason)
   const fx = fixture(t)
@@ -1914,7 +1913,7 @@ test('darwin logs reads actual fixed files and keeps content when another fixed 
   writeFileSync(join(fx.scope.dir, 'host.log'), 'token=SECRET host line\n', { mode: 0o600 })
   writeFileSync(fixed.stdout, 'launchd stdout line\n', { mode: 0o600 })
   const sentinel = join(fx.profile.home, 'stderr-sentinel.log')
-  writeFileSync(sentinel, 'SYMLINK_TARGET_SECRET\n', { mode: 0o600 })
+  writeFileSync(sentinel, 'token=SECRET symlink stderr line\n', { mode: 0o600 })
   symlinkSync(sentinel, fixed.stderr)
   const result = await runDaemonControl({ verb: 'logs', lines: 20 }, fx.profile, darwinDepsOf(fx, {
     readRecord: () => { throw new Error('logs must not read a Host record') },
@@ -1926,10 +1925,12 @@ test('darwin logs reads actual fixed files and keeps content when another fixed 
   assertCode(result, 0)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
   assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stdout\]$/mu)
-  assert.doesNotMatch(result.stdout, /launchd stderr|SECRET/u)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: launchd stderr\]$/mu)
+  assert.match(result.stdout, /symlink stderr line/u)
+  assert.doesNotMatch(result.stdout, /SECRET/u)
   assert.match(result.stdout, /host line/u)
   assert.match(result.stdout, /launchd stdout line/u)
-  assert.match(result.stderr, /launchd stderr unavailable/u)
+  assert.doesNotMatch(result.stderr, /launchd stderr unavailable/u)
 })
 
 test('darwin install writes one owned LaunchAgent without observing or controlling a Host', async t => {
@@ -3373,7 +3374,6 @@ test('restart refuses a broken current build before signalling or replacing the 
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => record.hostStarttime,
     kill: () => { signals += 1 },
     ensureHost: async () => { ensured += 1; throw new Error('restart must refuse before starting') },
@@ -3554,7 +3554,6 @@ test('stop signals an authenticated independent Host when its installed build en
     readRecord: () => record,
     inspectProcess: recordValue => inspectHostProcess(recordValue, procRoot),
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => record.hostStarttime,
     kill: (pid, signal) => {
       signals.push([pid, signal])
@@ -3593,46 +3592,24 @@ test('stop refuses a live Host whose manager state cannot be confirmed', async t
   assert.equal(existsSync(unit.path), true)
 })
 
-test('the process identity check reads a real procfs cmdline despite st_size=0', async t => {
+test('stop signals the authenticated Host using kernel starttime without a procfs command-line check', async t => {
   const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
   if (reason) t.skip(reason)
   const fx = fixture(t)
-  const record = recordOf(fx.scope)
-  // The production default reads THIS process's real /proc/<pid>/cmdline, which
-  // reports st_size = 0: a size-based read returns an empty string and would
-  // refuse every real independent Host. Node's own argv must come back intact.
+  let alive = true
+  const record = recordOf(fx.scope, { hostPid: process.pid, hostStarttime: readLinuxStarttime(process.pid) })
+  const signals: Array<[number, NodeJS.Signals]> = []
   const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
-    readRecord: () => {
-      const withOwnPid = { ...record, hostPid: process.pid, hostStarttime: readLinuxStarttime(process.pid) }
-      return withOwnPid
-    },
-    inspectProcess: r => (r.hostPid === process.pid ? 'alive' : 'dead'),
+    readRecord: () => (alive ? record : undefined),
+    inspectProcess: () => (alive ? 'alive' : 'dead'),
     authenticate: async r => ({ record: r, cookie: 'c', identity: r }),
-    readStarttime: () => readLinuxStarttime(process.pid),
-    kill: () => {},
+    readStarttime: () => (alive ? readLinuxStarttime(process.pid) : undefined),
+    kill: (pid, signal) => { signals.push([pid, signal]); alive = false },
     sleep: async () => {},
     now: () => 0,
   }))
-  // The identity check passed (node is not the Host entry, so the command must
-  // refuse on ownership — NOT on an empty command line).
-  assertCode(result, 3, /is not the product Host entry/u)
-})
-
-test('stop refuses a non-Host command line and never signals it', async t => {
-  const reason = process.platform !== 'linux' ? 'Linux systemd user-unit tests require Linux' : false
-  if (reason) t.skip(reason)
-  const fx = fixture(t)
-  const record = recordOf(fx.scope)
-  let signals = 0
-  const result = await runDaemonControl({ verb: 'stop' }, fx.profile, depsOf(fx, {
-    readRecord: () => record,
-    inspectProcess: () => 'alive',
-    authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => 'node\0/tmp/not-the-host.mjs\0',
-    kill: () => { signals += 1 },
-  }))
-  assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
-  assert.equal(signals, 0)
+  assertCode(result, 0)
+  assert.deepEqual(signals, [[process.pid, 'SIGTERM']])
 })
 
 test('stop refuses when the kernel starttime changed before the signal', async t => {
@@ -3645,7 +3622,6 @@ test('stop refuses when the kernel starttime changed before the signal', async t
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => '99999',
     kill: () => { signals += 1 },
   }))
@@ -3667,7 +3643,6 @@ test('stop signals an independent Host beside a loaded inactive unit and leaves 
     readRecord: () => alive ? record : undefined,
     inspectProcess: () => alive ? 'alive' : 'dead',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => alive ? record.hostStarttime : undefined,
     kill: pid => { signals.push(pid); alive = false },
     sleep: async () => {},
@@ -3689,7 +3664,6 @@ test('a stop that cannot confirm the Host exit is TRANSITION_UNCERTAIN, not stop
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => record.hostStarttime,
     kill: () => {},
     stopTimeoutMs: 100,
@@ -3983,7 +3957,6 @@ test('restart refuses to start when the old Host exit is unconfirmed', async t =
     readRecord: () => record,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record, cookie: 'c', identity: record }),
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => record.hostStarttime,
     kill: () => {},
     ensureHost: async () => { ensured += 1; throw new Error('must not ensure') },
@@ -4163,7 +4136,6 @@ test('restart starts a fresh authenticated instance after the old Host stopped w
       if (ensured > 0) postEnsureAuthCalls += 1
       return { record: recordValue, cookie: 'c', identity: recordValue }
     },
-    readCmdline: () => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`,
     readStarttime: () => oldRecord.hostStarttime,
     kill: () => { alive = false },
     ensureHost: async () => { ensured += 1; return { record: newRecord, cookie: 'c', identity: newRecord } },
@@ -4175,8 +4147,6 @@ test('restart starts a fresh authenticated instance after the old Host stopped w
   assert.equal(postEnsureAuthCalls, 0, 'post-ensure verification must not repeat /connect HTTP auth')
   assert.match(result.stdout, /^instance=22222222$/mu)
 })
-
-const HOST_ENTRY = (fx: Fixture): string => `node\0${join(fx.profile.packageRoot, 'dist', 'local-host.mjs')}\0`
 
 for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
   test(`stop signals the exact authenticated independent Host with a different ${kind} once`, async t => {
@@ -4190,7 +4160,6 @@ for (const [kind, overrides] of INCOMPATIBLE_HOSTS) {
       readRecord: () => (alive ? record : undefined),
       inspectProcess: () => (alive ? 'alive' : 'dead'),
       authenticate: async () => ({ record, cookie: 'c', identity: record }),
-      readCmdline: () => HOST_ENTRY(fx),
       readStarttime: () => (alive ? record.hostStarttime : undefined),
       kill: (pid, signal) => { signals.push([pid, signal]); alive = false },
       sleep: async () => {},
@@ -4214,7 +4183,6 @@ test('restart of an authenticated incompatible independent Host starts a compati
     readRecord: () => (alive ? oldRecord : (ensured > 0 ? newRecord : undefined)),
     inspectProcess: recordValue => (recordValue.instanceId === newRecord.instanceId || alive ? 'alive' : 'dead'),
     authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
-    readCmdline: () => HOST_ENTRY(fx),
     readStarttime: () => oldRecord.hostStarttime,
     kill: () => { alive = false },
     ensureHost: async () => {
@@ -4244,7 +4212,6 @@ for (const verb of ['stop', 'restart'] as const) {
       readRecord: () => record,
       inspectProcess: () => 'alive',
       authenticate: async () => { throw new LocalScopeError('HOST_AUTH_FAILED', 'launch material rejected') },
-      readCmdline: () => HOST_ENTRY(fx),
       readStarttime: () => record.hostStarttime,
       kill: () => { throw new Error('an unauthenticated Host must not be signalled') },
       ensureHost: async () => { throw new Error('an unauthenticated Host must not be replaced') },
@@ -4265,7 +4232,6 @@ test('stop refuses and signals nothing when the registry names another instance 
     readRecord: () => (authentications >= 2 ? replacement : record),
     inspectProcess: () => 'alive',
     authenticate: async () => { authentications += 1; return { record, cookie: 'c', identity: record } },
-    readCmdline: () => HOST_ENTRY(fx),
     readStarttime: () => record.hostStarttime,
     kill: () => { throw new Error('a replaced registry must not be signalled') },
   }))
@@ -4283,7 +4249,6 @@ test('restart does not start a Host when a live successor appears after the old 
     readRecord: () => (stopped ? successor : oldRecord),
     inspectProcess: recordValue => (recordValue.instanceId === successor.instanceId ? 'alive' : stopped ? 'dead' : 'alive'),
     authenticate: async recordValue => ({ record: recordValue, cookie: 'c', identity: recordValue }),
-    readCmdline: () => HOST_ENTRY(fx),
     readStarttime: () => oldRecord.hostStarttime,
     kill: () => { stopped = true },
     ensureHost: async () => { throw new Error('a live successor must not be controlled or replaced') },
@@ -4327,7 +4292,6 @@ test('restart of an incompatible independent Host refuses to start when the old 
     readRecord: () => oldRecord,
     inspectProcess: () => 'alive',
     authenticate: async () => ({ record: oldRecord, cookie: 'c', identity: oldRecord }),
-    readCmdline: () => HOST_ENTRY(fx),
     readStarttime: () => oldRecord.hostStarttime,
     kill: () => {},
     ensureHost: async () => { ensured += 1; throw new Error('must not ensure while old Host is live') },
@@ -4667,51 +4631,42 @@ test('logs reads a real bounded regular file without modifying it', async t => {
   assert.equal(readFileSync(path, 'utf8'), content, 'reading logs never rewrites the source')
 })
 
-test('logs refuses a real final symlink without reading its target', async t => {
+test('logs follows a real final symlink and reads the rotated log target', async t => {
   const reason = process.platform === 'win32' ? 'POSIX final-symlink reader test' : false
   if (reason) t.skip(reason)
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const target = join(fx.profile.home, 'private-sentinel.log')
-  writeFileSync(target, 'SYMLINK_TARGET_SECRET\n', { mode: 0o600 })
+  writeFileSync(target, 'rotated log line\n', { mode: 0o600 })
   symlinkSync(target, join(fx.scope.dir, 'host.log'))
   const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, { journal: async () => undefined }))
-  assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(result.stdout, '')
-  assert.match(result.stderr, /host\.log unavailable/u)
-  assert.doesNotMatch(result.stderr, /SYMLINK_TARGET_SECRET/u)
+  assertCode(result, 0)
+  assert.match(result.stdout, /^\[dsh-pi-tui daemon: host\.log\]$/mu)
+  assert.match(result.stdout, /rotated log line/u)
+  assert.equal(result.stderr.includes('unavailable'), false)
 })
 
-test('logs refuses a real writerless FIFO promptly in a bounded child process', async t => {
-  const reason = process.platform === 'win32' ? 'POSIX FIFO reader test' : false
+test('logs preserves the safe errno when the Host log cannot be read', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX permission reader test' : false
   if (reason) t.skip(reason)
+  if (typeof process.getuid === 'function' && process.getuid() === 0) {
+    t.skip('root can read mode-000 files')
+    return
+  }
   const fx = fixture(t)
   mkdirSync(fx.scope.dir, { recursive: true, mode: 0o700 })
   const path = join(fx.scope.dir, 'host.log')
-  const made = spawnSync('mkfifo', [path])
-  assert.equal(made.status, 0, `could not create the FIFO: ${made.stderr}`)
-  const moduleUrl = new URL('../../src/app/remote-process/local-daemon-control.ts', import.meta.url).href
-  const script = [
-    `import { runDaemonControl } from ${JSON.stringify(moduleUrl)}`,
-    'const input = JSON.parse(process.env.DAEMON_LOG_PROBE)',
-    'const result = await runDaemonControl({ verb: "logs" }, input.profile, { platform: "linux", uid: input.uid, journal: async () => undefined })',
-    'process.stdout.write(JSON.stringify(result))',
-  ].join('\n')
-  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    env: {
-      ...process.env,
-      DAEMON_LOG_PROBE: JSON.stringify({ profile: fx.profile, uid: process.getuid?.() ?? 1000, unitDir: fx.unitDir }),
-    },
-  })
-  assert.notEqual((child.error as NodeJS.ErrnoException | undefined)?.code, 'ETIMEDOUT', 'a writerless FIFO must not block the log reader')
-  assert.equal(child.status, 0, `the bounded log child failed: ${child.stderr}`)
-  const result = JSON.parse(child.stdout) as { code: number; stdout: string; stderr: string }
-  assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
-  assert.equal(result.stdout, '')
-  assert.match(result.stderr, /host\.log unavailable/u)
-  assert.doesNotMatch(result.stderr, /timed out/u)
+  writeFileSync(path, 'unreadable host line\n', { mode: 0o600 })
+  chmodSync(path, 0o000)
+  try {
+    const result = await runDaemonControl({ verb: 'logs' }, fx.profile, depsOf(fx, { journal: async () => undefined }))
+    assertCode(result, 4, /LOG_SOURCE_UNAVAILABLE/u)
+    assert.equal(result.stdout, '')
+    assert.match(result.stderr, /host\.log unavailable/u)
+    assert.match(result.stderr, /EACCES/u)
+  } finally {
+    chmodSync(path, 0o600)
+  }
 })
 
 // ── install ─────────────────────────────────────────────────────────────────
@@ -5536,20 +5491,16 @@ describe('verified native authority, unreadable vs unverifiable records, final c
       hostKernelIdentity: { platform: 'win32', pid: 999_999_999, ownerSid: 'S-1-5-21-1-2-3-1001', creationFiletime: '123456789' },
     }
     const signals: NodeJS.Signals[] = []
-    let readCmdlineCalls = 0
     const result = await runDaemonControl({ verb: 'restart' }, fx.profile, depsOf(fx, {
       platform: 'win32',
       readRecord: () => oldRecord,
       inspectProcess: () => 'alive',
       authenticate: async () => ({ record: oldRecord, cookie: 'c', identity: oldRecord }),
       kill: (_pid, signal) => { signals.push(signal) },
-      readCmdline: () => { readCmdlineCalls += 1; return undefined },
       ensureHost: async () => { throw new Error('must not ensure before old win32 handle settles') },
     }))
     assertCode(result, 3, /IDENTITY_OR_OWNERSHIP_REFUSED/u)
     assert.deepEqual(signals, [])
-    assert.equal(readCmdlineCalls, 0)
-    assert.doesNotMatch(result.stderr, /command line is unavailable/u)
   })
 
   test('genuine cold restart with no old Host reuses an appearing compatible Host via ensure', async t => {

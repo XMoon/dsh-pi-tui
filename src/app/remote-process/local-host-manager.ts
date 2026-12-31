@@ -28,13 +28,12 @@
  */
 
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   constants,
-  fchmodSync,
+  fstatSync,
   fsyncSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -57,7 +56,6 @@ import {
   type LocalScopeIdentity,
   type ProfileScopeIdentity,
 } from './local-scope.ts'
-import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 import {
   inspectOwnedLaunchdUnit,
   startLaunchdService,
@@ -624,7 +622,7 @@ export interface UnitInstallResult {
 }
 
 /**
- * Atomically install ONE default unit file. A pre-existing target is a user
+ * Exclusively install ONE default unit file. A pre-existing target is a user
  * configuration fact, not a template conflict: leave it byte-for-byte untouched
  * and let the later identity/FragmentPath checks decide whether this Profile may
  * manage it. Two concurrent creators still converge on exactly one winner.
@@ -635,11 +633,21 @@ export function installProfileUnit(options: {
   readonly content: string
 }): UnitInstallResult {
   const finalPath = join(options.unitDir, options.unitName)
-  const tempPath = join(options.unitDir, `.${options.unitName}.${String(process.pid)}.${randomUUID()}.tmp`)
   let fd: number | undefined
   try {
-    fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-    fchmodSync(fd, 0o600)
+    fd = openSync(finalPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      // Existing regular files and user-created symlinks are preserved. The
+      // downstream identity inspection owns the authorization decision.
+      return { created: false }
+    }
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit could not be installed', error)
+  }
+  let identity: { readonly dev: number; readonly ino: number } | undefined
+  try {
+    const opened = fstatSync(fd)
+    identity = { dev: opened.dev, ino: opened.ino }
     const buffer = Buffer.from(options.content, 'utf8')
     let offset = 0
     while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset)
@@ -647,26 +655,22 @@ export function installProfileUnit(options: {
     closeSync(fd)
     fd = undefined
   } catch (error) {
-    if (fd !== undefined) closeSync(fd)
-    try { unlinkSync(tempPath) } catch { /* temp may not exist */ }
-    if (error instanceof LocalScopeError) throw error
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit temp file could not be written', error)
-  }
-  let created = false
-  try {
-    linkSync(tempPath, finalPath)
-    created = true
-  } catch (linkError) {
-    if ((linkError as NodeJS.ErrnoException).code !== 'EEXIST') {
-      try { unlinkSync(tempPath) } catch { /* temp may not exist */ }
-      throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit could not be installed atomically', linkError)
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* the write failure stays primary */ }
     }
-    // Existing regular files and user-created symlinks are preserved. The
-    // downstream identity inspection owns the authorization decision.
-  } finally {
-    try { unlinkSync(tempPath) } catch { /* temp may already be gone */ }
+    if (identity !== undefined) {
+      try {
+        const current = lstatSync(finalPath)
+        if (current.isFile() && current.dev === identity.dev && current.ino === identity.ino) {
+          unlinkSync(finalPath)
+        }
+      } catch {
+        // Preserve any replaced path; only this call's partial file is removed.
+      }
+    }
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit could not be installed', error)
   }
-  return { created }
+  return { created: true }
 }
 
 /** One parsed `systemctl show` property set for the target unit. */
@@ -708,7 +712,16 @@ async function showUnit(unitName: string, runtimeDir: string | undefined, system
     runtimeDir,
   )
   if (result.kind !== 'exited' || result.code !== 0) {
-    throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit state could not be queried')
+    const cause = result.kind === 'spawn-error'
+      ? result.error
+      : result.kind === 'timeout'
+        ? new Error('systemctl show timed out')
+        : result.kind === 'output-overflow'
+          ? new Error('systemctl show output overflow')
+          : new Error(`systemctl show failed (exit ${String(result.code)})`)
+    const code = result.kind === 'spawn-error' ? (result.error as NodeJS.ErrnoException).code : undefined
+    const suffix = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/u.test(code) ? ` (${code})` : ''
+    throw new LocalScopeError('HOST_MANAGER_START_FAILED', `managed Host: the unit state could not be queried${suffix}`, cause)
   }
   const read = (key: string): string => {
     const match = new RegExp(`^${key}=(.*)$`, 'mu').exec(result.stdout)
@@ -768,14 +781,9 @@ export interface OwnedProfileUnit {
   readonly unitDir: string
   /** The unit path as named by this Profile; it may be a user-created symlink. */
   readonly filePath: string
+  readonly scopeId: string
   readonly content: string
   readonly resolvedPath: string
-  /** Canonical target identity captured for TOCTOU re-checks. */
-  readonly device: number
-  readonly inode: number
-  /** Identity of the named unit path itself, including a symlink inode. */
-  readonly pathDevice: number
-  readonly pathInode: number
 }
 
 /** The read-only file ownership answer: this Profile's unit, or none at all. */
@@ -846,17 +854,12 @@ function readUnitMetadata(lines: readonly string[], key: string): string {
   return matches[0].slice(key.length + 1)
 }
 
-/** Read the named user unit and its regular canonical target without mutation. */
+/** Read the named user unit (following a legal user symlink) without mutation. */
 function readUnitFileIdentity(filePath: string): {
   readonly content: string
   readonly resolvedPath: string
-  readonly pathDevice: number
-  readonly pathInode: number
-  readonly device: number
-  readonly inode: number
 } {
   try {
-    const pathInfo = lstatSync(filePath)
     const resolvedPath = realpathSync(filePath)
     const target = lstatSync(resolvedPath)
     if (!target.isFile()) {
@@ -865,10 +868,6 @@ function readUnitFileIdentity(filePath: string): {
     return {
       content: readFileSync(resolvedPath, 'utf8'),
       resolvedPath,
-      pathDevice: pathInfo.dev,
-      pathInode: pathInfo.ino,
-      device: target.dev,
-      inode: target.ino,
     }
   } catch (error) {
     if (error instanceof LocalScopeError) throw error
@@ -877,25 +876,21 @@ function readUnitFileIdentity(filePath: string): {
 }
 
 /** Runtime directives belong to the user and systemd; only owner and full scope prove identity. */
-function inspectUnitIdentity(content: string, scope: ProfileScopeIdentity): void {
+function inspectUnitIdentity(content: string, scopeId: string): void {
   const lines = content.split('\n')
   if (readUnitMetadata(lines, 'X-DshPiTuiOwner') !== UNIT_OWNER_MARKER) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit is not owned by this product')
   }
-  if (readUnitMetadata(lines, 'X-DshPiTuiScopeId') !== scope.scopeId) {
+  if (readUnitMetadata(lines, 'X-DshPiTuiScopeId') !== scopeId) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the unit belongs to another profile scope')
   }
 }
 
-/** Compare this operation's observation, never the generated default template. */
+/** Re-read the unit and prove it still carries this profile's owner/scope
+ * identity. Runtime directives and other user edits are admitted. */
 function assertUnitFileIdentity(unit: OwnedProfileUnit): void {
   const current = readUnitFileIdentity(unit.filePath)
-  if (current.pathDevice !== unit.pathDevice || current.pathInode !== unit.pathInode
-    || current.resolvedPath !== unit.resolvedPath
-    || current.device !== unit.device || current.inode !== unit.inode
-    || current.content !== unit.content) {
-    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit file changed during the transition')
-  }
+  inspectUnitIdentity(current.content, unit.scopeId)
 }
 
 /** Inspect the exact Profile unit path, following a user-created configuration link. */
@@ -911,8 +906,8 @@ export function inspectOwnedProfileUnit(scope: ProfileScopeIdentity, profile: st
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the profile unit path is not accessible', error)
   }
   const file = readUnitFileIdentity(filePath)
-  inspectUnitIdentity(file.content, scope)
-  return { kind: 'owned', unitName, unitDir: dir, filePath, ...file }
+  inspectUnitIdentity(file.content, scope.scopeId)
+  return { kind: 'owned', unitName, unitDir: dir, filePath, scopeId: scope.scopeId, ...file }
 }
 
 /**
@@ -930,7 +925,9 @@ export async function queryOwnedProfileUnit(
   if (state.loadState === 'not-found') {
     return { loadState: state.loadState, activeState: state.activeState, mainPid: 0, unitFileState: state.unitFileState }
   }
-  assertUnitOwned(state, unit.resolvedPath)
+  const current = readUnitFileIdentity(unit.filePath)
+  inspectUnitIdentity(current.content, unit.scopeId)
+  assertUnitOwned(state, current.resolvedPath)
   return {
     loadState: state.loadState,
     activeState: state.activeState,
@@ -1173,7 +1170,7 @@ function requireLinuxUid(): number {
  * Install the ONE explicit systemd user unit for this profile. This is the only
  * path that writes a unit: it proves the user manager is reachable before any
  * write (an empty target directory is legitimately absent from `UnitPath`),
- * installs the rendered file atomically (never overwriting user content),
+ * installs the rendered file exclusively (never overwriting user content),
  * re-verifies the same-profile owner/scope identity and reloads/verifies the
  * manager's real `LoadState`/`FragmentPath`. It never starts, stops,
  * enables or restarts a unit and never creates a Client/Host.
@@ -1203,6 +1200,7 @@ export async function installProfileHostUnit(
   const unitName = buildUnitName(target.profile, target.scope.scopeId)
   let unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   let created = false
+  let freshDigest: string | undefined
   if (unit.kind === 'none') {
     // A FRESH unit launches the stable lexical Profile entry, never the frozen
     // physical store path the official resolution currently happens to expose.
@@ -1217,6 +1215,7 @@ export async function installProfileHostUnit(
     // runs from a lower-priority path; refuse that before any write/reload.
     await assertFreshUnitNameIsNotShadowed(unitName, unitDir, runtimeDir, systemctl)
     created = installProfileUnit({ unitDir, unitName, content }).created
+    if (created) freshDigest = createHash('sha256').update(content).digest('hex')
     unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   }
   if (unit.kind !== 'owned') {
@@ -1233,7 +1232,7 @@ export async function installProfileHostUnit(
     const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDir)
     if (reload.kind !== 'exited' || reload.code !== 0) {
       const reloadFailure = new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: systemctl daemon-reload failed after the unit install')
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1252,7 +1251,7 @@ export async function installProfileHostUnit(
       // the committed state of this fresh file is unknown. Treat it exactly
       // like the other unverified outcomes and roll this install's file back;
       // an unreadable manager must not leave a poisoned unit behind.
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1269,7 +1268,7 @@ export async function installProfileHostUnit(
       // owned-but-unloadable: every later start would refuse instead of using
       // the basic daemon. Roll this install's own file back so the profile
       // returns to the no-unit state (a foreign file is never touched).
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1286,7 +1285,7 @@ export async function installProfileHostUnit(
       // unverified, so remove exactly what this install created. The loaded
       // definition itself is the manager's/foreign service's and is never
       // modified here; a retry re-runs the fresh-install checks.
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_UNIT_CONFLICT',
@@ -1319,9 +1318,16 @@ export async function installProfileHostUnit(
  * Remove only the unit file THIS install just created, after a failed load
  * request. A changed identity is left alone (the user won the race).
  */
-function rollbackFreshUnit(unit: OwnedProfileUnit): Error | undefined {
+function rollbackFreshUnit(unit: OwnedProfileUnit, expectedDigest: string | undefined): Error | undefined {
   try {
     assertUnitFileIdentity(unit)
+    if (expectedDigest === undefined) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the freshly installed unit identity is unavailable; preserving it')
+    }
+    const current = readUnitFileIdentity(unit.filePath)
+    if (createHash('sha256').update(current.content).digest('hex') !== expectedDigest) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the freshly installed unit changed before rollback; preserving it')
+    }
     unlinkSync(unit.filePath)
     return undefined
   } catch (error) {
@@ -1493,23 +1499,7 @@ export function spawnHostCandidate(options: DetachedHostStartOptions): HostStart
   const logPath = join(scope.dir, 'host.log')
   let fd: number | undefined
   try {
-    let logFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND
-    let win32LogMissing = false
-    if (process.platform === 'win32') {
-      const status = win32PrivateFileStatus(logPath)
-      if (status === 'unsafe') {
-        throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'managed Host: the existing Host log is not a private regular file')
-      }
-      win32LogMissing = status === 'missing'
-    } else {
-      logFlags |= constants.O_NOFOLLOW
-    }
-    fd = openSync(logPath, logFlags, 0o600)
-    // Only a newly created log needs its inherited private boundary proved
-    // before spawn; an already proven existing target is not re-verified.
-    if (win32LogMissing && win32PrivateFileStatus(logPath) !== 'private') {
-      throw new LocalScopeError('LOCAL_FILE_UNSAFE', 'managed Host: the Host log did not inherit a private boundary')
-    }
+    fd = openSync(logPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
     const env = hostCandidateEnvironment(options)
     const child = spawn(process.execPath, [options.hostEntryPath], {
       cwd: scope.profileRealpath,

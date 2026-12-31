@@ -206,7 +206,7 @@ test('the three seat purposes and two profiles never conflict', { timeout: 60_00
   }
 })
 
-test('existing unsafe seat files and directories are refused, never repaired', { timeout: 30_000 }, async (t) => {
+test('existing user seat layout is accepted while a symlinked seat and missing directory are refused', { timeout: 30_000 }, async (t) => {
   const reason = DARWIN_ONLY
   if (reason) t.skip(reason)
   const life = testLifecycle({ after: t.onTestFinished })
@@ -224,27 +224,32 @@ test('existing unsafe seat files and directories are refused, never repaired', {
   symlinkSync(target, path)
   await assertRejected(bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
 
-  // Over-permissive mode is refused (the open must not chmod an existing file).
+  // An existing user mode is not an ownership requirement; the kernel lock is.
   reset()
   writeFileSync(path, '', { mode: 0o600 })
   chmodSync(path, 0o644)
-  await assertRejected(bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
+  const modeSeat = await bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED')
+  await modeSeat.close()
 
-  // A hardlinked seat file (nlink > 1) is a foreign alias, not ownership.
+  // A hardlinked marker still names one inode; the kernel lock protects it.
   reset()
   const shared = join(dir, 'shared-file')
   writeFileSync(shared, '', { mode: 0o600 })
   linkSync(shared, path)
-  await assertRejected(bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
+  const linkedSeat = await bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED')
+  await linkedSeat.close()
   reset()
 
-  // The directory itself must stay private 0700 and a real directory.
+  // Existing user directory modes and resolvable directory symlinks are
+  // accepted; only a missing or non-directory path is refused.
   chmodSync(dir, 0o755)
-  await assertRejected(bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
+  const openDirSeat = await bindDarwinKernelSeat(dir, id, 'host', 'HOST_ALREADY_OWNED')
+  await openDirSeat.close()
   chmodSync(dir, 0o700)
   const linked = join(life.tempDir('darwin-seat-link-'), 'linked-scope')
   symlinkSync(dir, linked)
-  await assertRejected(bindDarwinKernelSeat(linked, id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
+  const linkedDirSeat = await bindDarwinKernelSeat(linked, id, 'host', 'HOST_ALREADY_OWNED')
+  await linkedDirSeat.close()
   await assertRejected(bindDarwinKernelSeat(join(dir, 'missing'), id, 'host', 'HOST_ALREADY_OWNED'), 'SCOPE_DIRECTORY_UNSAFE')
 })
 

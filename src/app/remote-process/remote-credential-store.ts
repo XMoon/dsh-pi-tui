@@ -36,7 +36,9 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   ensureWin32PrivateDirectory,
-  win32PrivateDirectorySafe,
+  win32BridgeDiagnostic,
+  win32BridgeDiagnosticText,
+  win32PrivateDirectoryStatus,
   win32PrivateFileStatus,
 } from '../../runtime/native-process/win32.ts'
 
@@ -351,9 +353,16 @@ function assertPosixDirectory(info: Stats, label: string): void {
 }
 
 function assertWindowsPrivateDirectory(path: string, dshAnchor: string): void {
-  if (!win32PrivateDirectorySafe(path, dshAnchor)) {
-    throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the private directory is not private')
+  const status = win32PrivateDirectoryStatus(path, dshAnchor)
+  if (status === 'private') return
+  if (status === 'unavailable') {
+    throw new RemoteCredentialStoreError(
+      'REMOTE_CREDENTIALS_IO',
+      `remote credential store: the Windows native bridge is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+      win32BridgeDiagnostic(),
+    )
   }
+  throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the private directory is not private')
 }
 
 function lstatStoreDirectory(directory: string, dshAnchor: string): 'missing' | 'ok' {
@@ -387,6 +396,13 @@ function ensureStoreDirectory(dshHome: string, directory: string, dshAnchor: str
     try {
       ensureWin32PrivateDirectory(directory, dshAnchor)
     } catch (error) {
+      if (win32BridgeDiagnosticText() !== undefined) {
+        throw new RemoteCredentialStoreError(
+          'REMOTE_CREDENTIALS_IO',
+          `remote credential store: the Windows native bridge is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+          error,
+        )
+      }
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the private directory could not be verified or created', error)
     }
     assertWindowsPrivateDirectory(directory, dshAnchor)
@@ -421,6 +437,13 @@ function readStoreTextIfPresent(filePath: string, dshAnchor: string): string | u
   if (process.platform === 'win32') {
     const status = win32PrivateFileStatus(filePath, dshAnchor)
     if (status === 'missing') return undefined
+    if (status === 'unavailable') {
+      throw new RemoteCredentialStoreError(
+        'REMOTE_CREDENTIALS_IO',
+        `remote credential store: the cache is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+        win32BridgeDiagnostic(),
+      )
+    }
     if (status !== 'private') {
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the cache must be a private regular file')
     }
@@ -443,6 +466,7 @@ function readStoreTextIfPresent(filePath: string, dshAnchor: string): string | u
       }
       return text
     } catch (error) {
+      if (error instanceof RemoteCredentialStoreError) throw error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the cache is not readable', error)
     }
   }
@@ -471,6 +495,7 @@ function readStoreTextIfPresent(filePath: string, dshAnchor: string): string | u
       }
       return text
     } catch (error) {
+      if (error instanceof RemoteCredentialStoreError) throw error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the cache is not readable', error)
     }
   } finally {
@@ -510,13 +535,28 @@ async function writeStoreAtomically(
   const temp = join(dirname(filePath), `.${REMOTE_CREDENTIALS_FILE}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`)
   if (process.platform === 'win32') {
     const targetStatus = win32PrivateFileStatus(filePath, dshAnchor)
+    if (targetStatus === 'unavailable') {
+      throw new RemoteCredentialStoreError(
+        'REMOTE_CREDENTIALS_IO',
+        `remote credential store: the cache is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+        win32BridgeDiagnostic(),
+      )
+    }
     if (targetStatus === 'unsafe') {
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: refusing to overwrite an unsafe cache file')
     }
     let fd: number | undefined
     try {
       fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
-      if (win32PrivateFileStatus(temp, dshAnchor) !== 'private') {
+      const tempStatus = win32PrivateFileStatus(temp, dshAnchor)
+      if (tempStatus === 'unavailable') {
+        throw new RemoteCredentialStoreError(
+          'REMOTE_CREDENTIALS_IO',
+          `remote credential store: the Windows native bridge is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+          win32BridgeDiagnostic(),
+        )
+      }
+      if (tempStatus !== 'private') {
         throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the temp file did not inherit private permissions')
       }
       writeFileSync(fd, text, 'utf8')

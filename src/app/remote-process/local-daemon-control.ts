@@ -23,7 +23,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import {
@@ -278,7 +278,6 @@ export interface DaemonControlDeps {
   readonly ensureHost?: (options: EnsureLocalHostOptions) => Promise<VerifiedLocalHost>
   readonly kill?: (pid: number, signal: NodeJS.Signals) => void
   readonly readStarttime?: (pid: number) => string | undefined
-  readonly readCmdline?: (pid: number) => string | undefined
   /** Fresh kernel-identity reader; production uses the platform-native one. */
   readonly readKernel?: (pid: number) => KernelObservation
   readonly journal?: (unit: string, lines: number) => Promise<{ readonly stdout: string } | undefined>
@@ -383,7 +382,27 @@ function toDaemonControlError(error: unknown): DaemonControlError {
         return new DaemonControlError('MANAGER_OR_OS_FAILURE', error.message, error)
     }
   }
-  return new DaemonControlError('MANAGER_OR_OS_FAILURE', 'an unexpected local management failure occurred', error)
+  const code = safeErrorCode(error)
+  return new DaemonControlError(
+    'MANAGER_OR_OS_FAILURE',
+    `an unexpected local management failure occurred${code === undefined ? '' : ` (${code})`}`,
+    error,
+  )
+}
+
+/** Safe errno-shaped code of one thrown OS/control failure, if present. */
+function safeErrorCode(error: unknown): string | undefined {
+  const record = error as { readonly code?: unknown; readonly cause?: unknown } | null | undefined
+  for (const candidate of [record?.cause, record]) {
+    const code = (candidate as { readonly code?: unknown } | null | undefined)?.code
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/u.test(code)) return code
+  }
+  return undefined
+}
+
+function logFailure(message: string, error: unknown): DaemonControlError {
+  const code = safeErrorCode(error)
+  return new DaemonControlError('LOG_SOURCE_UNAVAILABLE', code === undefined ? message : `${message} (${code})`, error)
 }
 
 const COMMITTED_ACTION_PREFIX = 'may already be committed; final verification failed.'
@@ -1094,44 +1113,6 @@ async function waitForHostStopped(
   }
 }
 
-/** Reject an obviously non-Host command before signalling the authenticated PID. */
-function assertProcessHostOwnership(record: LocalInstanceRecord, deps: DaemonControlDeps): void {
-  const readCmdline = deps.readCmdline ?? ((pid: number) => {
-    try { return readFileString(`/proc/${String(pid)}/cmdline`) } catch { return undefined }
-  })
-  const cmdline = readCmdline(record.hostPid)
-  if (cmdline === undefined || cmdline === '') {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the Host process command line is unavailable')
-  }
-  const argv = cmdline.split('\0').filter(part => part !== '')
-  const entry = argv[1]
-  if (entry === undefined || !entry.endsWith('/dist/local-host.mjs')) {
-    throw new DaemonControlError('IDENTITY_OR_OWNERSHIP_REFUSED', 'the live process is not the product Host entry')
-  }
-}
-
-/** Bounded read-to-EOF for procfs text files: `/proc` entries report
- *  `st_size = 0` even when the content is readable, so the length must come
- *  from reading until EOF under an explicit byte cap, never from `fstat.size`. */
-function readFileString(path: string): string {
-  const fd = openSync(path, constants.O_RDONLY)
-  try {
-    const chunks: Buffer[] = []
-    let total = 0
-    for (;;) {
-      const chunk = Buffer.alloc(4096)
-      const read = readSync(fd, chunk, 0, chunk.length, null)
-      if (read <= 0) break
-      total += read
-      if (total > 64 * 1024) throw new Error('unexpected process command line size')
-      chunks.push(read === chunk.length ? chunk : chunk.subarray(0, read))
-    }
-    return Buffer.concat(chunks).toString('utf8')
-  } finally {
-    closeSync(fd)
-  }
-}
-
 /** Stop one live independent authenticated Host through exactly one verified
  *  POSIX SIGTERM (Linux procfs identity or Darwin schema-2 kernel identity). */
 async function stopIndependentHost(
@@ -1162,7 +1143,6 @@ async function stopIndependentHost(
       throw toDaemonControlError(error)
     }
   } else {
-    assertProcessHostOwnership(record, deps)
     const readStarttime = deps.readStarttime ?? ((pid: number) => {
       try { return readLinuxStarttime(pid) } catch { return undefined }
     })
@@ -2478,45 +2458,24 @@ function runJournalctl(unit: string, lines: number): Promise<{ readonly stdout: 
         resolve({ stdout: `${stdout.toString('utf8')}\n${LOG_TRUNCATION_MARKER}\n` })
         return
       }
-      reject(new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host journal could not be read'))
+      reject(logFailure('the Host journal could not be read', error))
     })
   })
 }
 
-/**
- * Read a bounded tail of a fixed log. POSIX never follows a final symlink and
- * opens non-blocking; Windows rejects an identifiable final symlink/non-file
- * before an ordinary read. Both paths admit only the opened regular file.
- */
+/** Read a bounded tail of a fixed user log. The path may be a regular file or
+ * a user-managed symlink (for log rotation); the opened regular file is read
+ * with the hard tail cap and a close failure never masks content already read. */
 async function tailHostLog(path: string): Promise<string | undefined> {
   let fd: number
-  if (process.platform === 'win32') {
-    try {
-      const info = lstatSync(path)
-      if (info.isSymbolicLink() || !info.isFile()) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log is not a regular file')
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-      if (error instanceof DaemonControlError) throw error
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be inspected')
-    }
-    try {
-      fd = openSync(path, constants.O_RDONLY)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be opened')
-    }
-  } else {
-    try {
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT') return undefined
-      throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be opened')
-    }
+  try {
+    fd = openSync(path, constants.O_RDONLY)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw logFailure('the Host log could not be opened', error)
   }
   let readFailure: DaemonControlError | undefined
+  let result: string | undefined
   try {
     const info = fstatSync(fd)
     if (!info.isFile()) {
@@ -2532,21 +2491,20 @@ async function tailHostLog(path: string): Promise<string | undefined> {
       offset += read
     }
     const text = buffer.toString('utf8', 0, offset)
-    return `${start > 0 ? `${LOG_TRUNCATION_MARKER}\n` : ''}${text}`
+    result = `${start > 0 ? `${LOG_TRUNCATION_MARKER}\n` : ''}${text}`
   } catch (error) {
     readFailure = error instanceof DaemonControlError
       ? error
-      : new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be read')
-    throw readFailure
+      : logFailure('the Host log could not be read', error)
   } finally {
     try {
       closeSync(fd)
     } catch {
-      if (readFailure === undefined) {
-        throw new DaemonControlError('LOG_SOURCE_UNAVAILABLE', 'the Host log could not be closed')
-      }
+      // A close failure never masks content already read or the read failure.
     }
   }
+  if (readFailure !== undefined) throw readFailure
+  return result
 }
 
 /** Remove terminal control sequences and best-effort secret material. */
@@ -2614,7 +2572,8 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
       value = await tail(path)
     } catch (error) {
       if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
-      warn(source, 'file could not be read')
+      const code = safeErrorCode(error)
+      warn(source, code === undefined ? 'file could not be read' : `file could not be read (${code})`)
       return
     }
     if (value !== undefined) append(label, value)
@@ -2636,7 +2595,8 @@ async function runLogs(profile: DaemonControlProfile, intent: DaemonControlInten
       }
     } catch (error) {
       if (!(error instanceof DaemonControlError) || error.code !== 'LOG_SOURCE_UNAVAILABLE') throw error
-      warn('systemd user-unit journal', 'journal could not be read')
+      const code = safeErrorCode(error)
+      warn('systemd user-unit journal', code === undefined ? 'journal could not be read' : `journal could not be read (${code})`)
     }
   }
 

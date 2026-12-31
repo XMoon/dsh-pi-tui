@@ -409,7 +409,7 @@ test('existing registry/launch modes are not part of the read policy while new w
   }
 })
 
-test('a final registry symlink is rejected while each platform enforces its run-chain policy', t => {
+test('a final registry symlink is rejected while both POSIX platforms follow a resolvable run-root symlink', t => {
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
@@ -431,21 +431,11 @@ test('a final registry symlink is rejected while each platform enforces its run-
       const outside = join(symlinked.root, 'outside-run')
       mkdirSync(outside, { recursive: true, mode: 0o700 })
       symlinkSync(outside, join(symlinked.home, 'run'))
-      if (process.platform === 'linux') {
-        // The Linux user layout follows a legal run-root symlink and creates
-        // the private scope directory through it.
-        const linkedScope = scopeFor(symlinked)
-        assert.equal(existsSync(join(outside, 'dsh-pi-tui', linkedScope.scopeId)), true)
-        assert.equal(lstatSync(linkedScope.dir).mode & 0o777, 0o700)
-      } else {
-        // Darwin requires the owned real-directory chain; a symlinked run root
-        // is refused and nothing is created through it.
-        assert.throws(
-          () => scopeFor(symlinked),
-          (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
-        )
-        assert.equal(existsSync(join(outside, 'dsh-pi-tui')), false)
-      }
+      // Both platforms follow a legal run-root symlink and create the private
+      // scope directory through it.
+      const linkedScope = scopeFor(symlinked)
+      assert.equal(existsSync(join(outside, 'dsh-pi-tui', linkedScope.scopeId)), true)
+      assert.equal(lstatSync(linkedScope.dir).mode & 0o777, 0o700)
     } finally {
       cleanup(symlinked.root)
     }
@@ -1837,15 +1827,13 @@ test('macOS dispatches one exclusive kernel seat per profile scope', async t => 
     } finally {
       await host.close()
     }
-    // An existing over-permissive seat file is refused BEFORE the open, not
-    // silently repaired.
+    // An existing user seat file mode is not an ownership requirement; the
+    // O_EXLOCK kernel claim still guards the seat.
     const tamperedScope = scopeFor(fixture(t))
     const tamperedPath = processSeatPath(darwinHostProfileSeatDir(tamperedScope.scopeId, accountHome), tamperedScope.scopeId, 'host')
     writeFileSync(tamperedPath, '', { mode: 0o644 })
-    await assert.rejects(
-      bindProfileKernelSeat(tamperedScope, 'host', 'HOST_ALREADY_OWNED', { accountHome }),
-      (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
-    )
+    const tamperedSeat = await bindProfileKernelSeat(tamperedScope, 'host', 'HOST_ALREADY_OWNED', { accountHome })
+    await tamperedSeat.close()
   } finally {
     cleanup(first.root)
     cleanup(second.root)
@@ -2120,15 +2108,14 @@ test('two DSH homes aliasing one canonical profile share ONE global Darwin Host 
   await afterRelease.close()
 })
 
-test('the global Darwin Host seat refuses unsafe account-home chains', async t => {
+test('the global Darwin Host seat follows the same resolvable account-home chain policy', async t => {
   const reason = process.platform !== 'darwin' ? 'Darwin file seats require macOS' : false
   if (reason) t.skip(reason)
   const value = fixture(t)
   try {
     const scope = scopeFor(value)
-    // A pre-existing user-owned 0755 account directory (the real machine has
-    // `~/.dsh-pi-tui/themes`) is a safe read-only parent; only group/other
-    // WRITE would let another account replace the private chain.
+    // Existing 0755/0775/0777 user directories and resolvable directory
+    // symlinks are the user's layout; missing components are created 0700.
     const readableRoot = join(value.root, 'readable-home')
     mkdirSync(readableRoot, { mode: 0o700 })
     mkdirSync(join(readableRoot, '.dsh-pi-tui'), { mode: 0o755 })
@@ -2138,17 +2125,22 @@ test('the global Darwin Host seat refuses unsafe account-home chains', async t =
     mkdirSync(writableRoot, { mode: 0o700 })
     mkdirSync(join(writableRoot, '.dsh-pi-tui'), { mode: 0o700 })
     chmodSync(join(writableRoot, '.dsh-pi-tui'), 0o777)
-    await assert.rejects(
-      bindProfileKernelSeat(scope, 'host', 'HOST_ALREADY_OWNED', { accountHome: writableRoot }),
-      (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
-    )
+    const writableSeat = await bindProfileKernelSeat(scope, 'host', 'HOST_ALREADY_OWNED', { accountHome: writableRoot })
+    await writableSeat.close()
+    assert.equal(lstatSync(join(writableRoot, '.dsh-pi-tui')).mode & 0o777, 0o777, 'existing user mode is never rewritten')
     const linkedRoot = join(value.root, 'linked-home')
     mkdirSync(linkedRoot, { mode: 0o700 })
     const target = join(value.root, 'outside-seat-root')
     mkdirSync(target, { mode: 0o700 })
     symlinkSync(target, join(linkedRoot, '.dsh-pi-tui'))
+    const linkedSeat = await bindProfileKernelSeat(scope, 'host', 'HOST_ALREADY_OWNED', { accountHome: linkedRoot })
+    await linkedSeat.close()
+    assert.equal(existsSync(join(target, 'run', scope.scopeId, `seat-host-${scope.scopeId}.lock`)), true)
+    const fileRoot = join(value.root, 'file-home')
+    mkdirSync(fileRoot, { mode: 0o700 })
+    writeFileSync(join(fileRoot, '.dsh-pi-tui'), 'not a directory')
     await assert.rejects(
-      bindProfileKernelSeat(scope, 'host', 'HOST_ALREADY_OWNED', { accountHome: linkedRoot }),
+      bindProfileKernelSeat(scope, 'host', 'HOST_ALREADY_OWNED', { accountHome: fileRoot }),
       (error: unknown) => error instanceof LocalScopeError && error.code === 'SCOPE_DIRECTORY_UNSAFE',
     )
   } finally {

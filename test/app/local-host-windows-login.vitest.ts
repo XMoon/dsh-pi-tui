@@ -271,21 +271,39 @@ test('fresh create fails closed before spawning PowerShell when installed facts 
   assert.equal(fake.calls.length, 0, 'invalid fresh facts must not dispatch a native process')
 })
 
-test('fresh create rejects non-official and escaping manifest bins before native dispatch', async t => {
+test('fresh create resolves the validated manifest bin without a hardcoded entry layout', async t => {
   const fx = fixture(t)
   writeFileSync(join(fx.root, 'outside.js'), 'process.exit(0)\n')
   writeFileSync(join(fx.root, 'dsh', 'lib', 'other.js'), 'process.exit(0)\n')
-  for (const bin of ['lib/other.js', '../outside.js']) {
+  for (const bin of ['lib/other.js', './lib/other.js']) {
     writeFileSync(fx.profile.installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: bin } }))
-    const fake = deps(fx, [])
+    const fake = deps(fx, [exited({ kind: 'created', identity: identity(fx) })])
     const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
-    assert.equal(result.kind, 'os-failure', bin)
-    assert.equal(fake.calls.length, 0, `${bin} must not dispatch a native process`)
+    assert.equal(result.kind, 'created', bin)
+    const payload = decodePayload(fake.calls[0])
+    const action = payload.action as { readonly arguments: string }
+    const actionScript = Buffer.from(action.arguments.slice(action.arguments.lastIndexOf(' ') + 1), 'base64').toString('utf16le')
+    const actionPayload = /FromBase64String\('([^']+)'\)/u.exec(actionScript)
+    assert.ok(actionPayload)
+    const data = JSON.parse(Buffer.from(actionPayload[1], 'base64').toString('utf8')) as { readonly cli: string }
+    assert.equal(data.cli, realpathSync.native(join(fx.root, 'dsh', 'lib', 'other.js')))
   }
   writeFileSync(fx.profile.installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: './lib/bin.js' } }))
   const fake = deps(fx, [exited({ kind: 'created', identity: identity(fx) })])
   const result = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, fake))
   assert.equal(result.kind, 'created', 'an equivalent lexical official bin remains accepted')
+
+  for (const manifest of [
+    { name: '@deepseek-ai/dsh', version: DSH_VERSION },
+    { name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: '' } },
+    { name: '@deepseek-ai/dsh', version: DSH_VERSION, bin: { dsh: 'lib/missing.js' } },
+  ]) {
+    writeFileSync(fx.profile.installAnchor, JSON.stringify(manifest))
+    const invalid = deps(fx, [])
+    const outcome = await createWindowsLoginTask(fx.scope, fx.profile, withDeps(fx, invalid))
+    assert.equal(outcome.kind, 'os-failure', JSON.stringify(manifest))
+    assert.equal(invalid.calls.length, 0, 'an invalid declared bin must not dispatch a native process')
+  }
 })
 
 test('create reuses an owned existing task, refuses a foreign one, and never updates', async t => {

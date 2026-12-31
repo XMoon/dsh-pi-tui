@@ -21,6 +21,7 @@ import {
   acquireWin32KernelSeat,
   ensureWin32PrivateDirectory,
   isWin32LocalFixedNtfs,
+  win32BridgeDiagnosticText,
   win32CurrentTokenSid,
   win32SeatName,
 } from '../../runtime/native-process/win32.ts'
@@ -156,6 +157,9 @@ export interface InstalledProfileFacts {
   readonly packageRoot: string
   /** Installed `@deepseek-ai/dsh` package version. */
   readonly dshVersion: string
+  /** Already-read installed bundle version; callers that resolved the package
+   * manifest supply it to avoid reading the same `package.json` again. */
+  readonly bundleVersion?: string
 }
 
 /**
@@ -255,9 +259,10 @@ export function processSeatPath(scopeDir: string, scopeId: string, kind: Process
   return join(scopeDir, `seat-${kind}-${scopeId}.lock`)
 }
 
-/** Read and validate one seat file: a real regular file, owned by this user,
- * readable/writable by this user ONLY, with exactly one link. Absence is the
- * normal create path; every other read or validation failure is unsafe. */
+/** Read and validate one seat file: a real regular file owned by this user.
+ * Its exact mode and link count are not ownership requirements; the kernel
+ * `O_EXLOCK` on the held inode is the seat. Absence is the normal create
+ * path; every other read or validation failure is unsafe. */
 function readSafeSeatFile(path: string, uid: number): Stats | undefined {
   let info
   try {
@@ -272,27 +277,25 @@ function readSafeSeatFile(path: string, uid: number): Stats | undefined {
   if (!info.isFile()) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must be a regular file`)
   }
-  if (info.uid !== uid || (info.mode & 0o777) !== DARWIN_SEAT_FILE_MODE) {
-    // Never "fix" an existing file with chmod: a mode this process did not
-    // create is not ownership, it is a foreign file that must be refused.
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must be owned by uid ${String(uid)} with mode 0600`)
-  }
-  if (info.nlink !== 1) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must have exactly one link`)
+  if (info.uid !== uid) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must be owned by uid ${String(uid)}`)
   }
   return info
 }
 
-/** Validate the private 0700 directory the seat file lives in. */
-function assertSeatDirectorySafe(dir: string, uid: number): { readonly dev: number; readonly ino: number } {
-  let info
+/** Resolve and validate the directory the seat file lives in. Existing user
+ * directories may be 0755 or resolvable directory symlinks, matching the Linux
+ * scope chain; only a non-directory or inaccessible path is refused. */
+function assertSeatDirectorySafe(dir: string): { readonly dev: number; readonly ino: number } {
+  let real: string
   try {
-    info = lstatSync(dir)
+    real = realpathSync(dir)
   } catch (error) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${dir} is not accessible`, error)
   }
-  if (info.isSymbolicLink() || !info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${dir} must be a real uid-${String(uid)} directory without group/other access`)
+  const info = lstatSync(real)
+  if (!info.isDirectory()) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${dir} must be a directory`)
   }
   return { dev: info.dev, ino: info.ino }
 }
@@ -325,7 +328,7 @@ class DarwinKernelSeat implements ProcessSeat {
     if (this.fd === undefined) {
       throw new LocalScopeError('HOST_IDENTITY_MISMATCH', `local scope: seat ${this.path} was already closed`)
     }
-    const directory = assertSeatDirectorySafe(this.dir, this.uid)
+    const directory = assertSeatDirectorySafe(this.dir)
     if (directory.dev !== this.dirDev || directory.ino !== this.dirIno) {
       throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat directory ${this.dir} was replaced`)
     }
@@ -336,9 +339,7 @@ class DarwinKernelSeat implements ProcessSeat {
     const held = fstatSync(this.fd)
     if (held.dev !== pathInfo.dev
       || held.ino !== pathInfo.ino
-      || held.uid !== pathInfo.uid
-      || (held.mode & 0o777) !== (pathInfo.mode & 0o777)
-      || held.nlink !== pathInfo.nlink) {
+      || held.uid !== pathInfo.uid) {
       // The path no longer names the inode this FD holds: unlink/recreate (or a
       // rename) produced a double owner. Refuse further use; the holder must
       // stop and let PR-2's admission handle the split-brain.
@@ -368,11 +369,8 @@ class DarwinKernelSeat implements ProcessSeat {
  * is reported as-is (never re-labelled "already owned"). */
 export async function bindDarwinKernelSeat(scopeDir: string, scopeId: string, kind: ProcessSeatKind, conflictCode: ProcessSeatConflictCode): Promise<ProcessSeat> {
   const uid = assertDarwin()
-  const dirIdentity = assertSeatDirectorySafe(scopeDir, uid)
+  const dirIdentity = assertSeatDirectorySafe(scopeDir)
   const path = processSeatPath(scopeDir, scopeId, kind)
-  // An existing seat file is validated BEFORE the open: O_CREAT must never
-  // "repair" a symlink, hardlink or over-permissive file in place.
-  readSafeSeatFile(path, uid)
   let fd: number
   try {
     fd = openSync(path, DARWIN_SEAT_FLAGS, DARWIN_SEAT_FILE_MODE)
@@ -381,7 +379,10 @@ export async function bindDarwinKernelSeat(scopeDir: string, scopeId: string, ki
     if (code === 'EAGAIN' || code === 'EWOULDBLOCK') {
       throw new LocalScopeError(conflictCode, `local scope: the ${kind} seat of this profile is already held by another live process`, error)
     }
-    throw error
+    if (code === 'ELOOP') {
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: seat ${path} must not be a symlink`, error)
+    }
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: the ${kind} seat could not be opened`, error)
   }
   const seat = new DarwinKernelSeat(fd, path, scopeDir, uid, dirIdentity)
   try {
@@ -456,25 +457,19 @@ function canonicalDirectory(path: string, label: string): string {
 }
 
 /**
- * Create and prove one directory component WITHOUT following a pre-existing
- * symlink. Each component is lstat-checked before its child is created. A
- * `privateMode` component must have no group/other access at all (0700); an
- * inherited account-level parent may be readable but never group/other
- * writable, because only its owner may create the private chain below it.
+ * Ensure one directory component exists as a resolvable directory. Existing
+ * user directories (including 0755 directories and directory symlinks) are
+ * accepted as the user's layout; a missing component is created 0700 and never
+ * chmodded afterwards.
  */
-function ensureOwnedDirectory(path: string, uid: number, privateMode: boolean): void {
-  let info
+function ensureResolvableDirectory(path: string): void {
+  let real: string
   try {
-    info = lstatSync(path)
+    real = realpathSync(path)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not accessible`, error)
     }
-    // The parent was already proved (or is the canonical base directory); a
-    // non-recursive mkdir cannot traverse a symlink for this component. A
-    // concurrent first start may win the mkdir with EEXIST; that is not an
-    // unsafe path, so re-read and validate the winner's directory instead of
-    // turning a normal kernel-seat race into SCOPE_DIRECTORY_UNSAFE.
     try {
       mkdirSync(path, { mode: 0o700 })
     } catch (mkdirError) {
@@ -483,69 +478,30 @@ function ensureOwnedDirectory(path: string, uid: number, privateMode: boolean): 
       }
     }
     try {
-      info = lstatSync(path)
-    } catch (lstatError) {
-      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not accessible after creation`, lstatError)
+      real = realpathSync(path)
+    } catch (realpathError) {
+      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not accessible after creation`, realpathError)
     }
   }
-  if (info.isSymbolicLink() || !info.isDirectory() || info.uid !== uid) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} must be a real directory owned by uid ${String(uid)}`)
-  }
-  const forbiddenMode = privateMode ? 0o077 : 0o022
-  if ((info.mode & forbiddenMode) !== 0) {
-    throw new LocalScopeError(
-      'SCOPE_DIRECTORY_UNSAFE',
-      privateMode
-        ? `local scope: ${path} must not be readable or writable by group/other`
-        : `local scope: ${path} must not be writable by group/other`,
-    )
+  if (!statSync(real).isDirectory()) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not a directory`)
   }
 }
 
 /**
- * Create and prove the private run chain. On Linux a component missing from the
- * user's existing layout is created 0700 and an existing component is accepted
- * as a real directory or a resolvable directory symlink regardless of
- * owner/mode (D0 keeps the user's install layout); it is never chmodded. On
- * Darwin the stricter owned chain is required. Only an inaccessible path, a
- * non-directory, or a real filesystem failure is refused. A concurrent first
- * start may win the mkdir with EEXIST; that normal kernel-seat race re-reads
- * the winner.
+ * Create and prove the private run chain. A component missing from the user's
+ * existing layout is created 0700 and an existing component is accepted as a
+ * real directory or a resolvable directory symlink regardless of owner/mode
+ * (D0 keeps the user's install layout); it is never chmodded. Only an
+ * inaccessible path, a non-directory, or a real filesystem failure is refused.
+ * A concurrent first start may win the mkdir with EEXIST; that normal
+ * kernel-seat race re-reads the winner.
  */
-function ensureScopeDirectory(dshHome: string, scopeId: string, uid?: number): string {
+function ensureScopeDirectory(dshHome: string, scopeId: string): string {
   const runRoot = join(dshHome, RUN_ROOT_NAME)
   const scopeRoot = join(runRoot, SCOPE_ROOT_NAME)
   const dir = join(scopeRoot, scopeId)
-  if (process.platform === 'darwin') {
-    const owner = uid ?? assertDarwin()
-    for (const path of [runRoot, scopeRoot, dir]) ensureOwnedDirectory(path, owner, true)
-    return dir
-  }
-  for (const path of [runRoot, scopeRoot, dir]) {
-    let real: string
-    try {
-      real = realpathSync(path)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not accessible`, error)
-      }
-      try {
-        mkdirSync(path, { mode: 0o700 })
-      } catch (mkdirError) {
-        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} could not be created safely`, mkdirError)
-        }
-      }
-      try {
-        real = realpathSync(path)
-      } catch (realpathError) {
-        throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not accessible after creation`, realpathError)
-      }
-    }
-    if (!statSync(real).isDirectory()) {
-      throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${path} is not a directory`)
-    }
-  }
+  for (const path of [runRoot, scopeRoot, dir]) ensureResolvableDirectory(path)
   return dir
 }
 
@@ -562,15 +518,14 @@ export function darwinHostProfileSeatDir(scopeId: string, accountHome?: string):
     ? resolveDarwinAccountHome(uid)
     : canonicalOwnedDirectory(accountHome, uid, 'Darwin test account home')
   // `~/.dsh-pi-tui` may already exist as the user's 0755 theme/config
-  // directory. It is safe as the account-level parent as long as it is a real
-  // uid-owned directory that group/other cannot WRITE; the `run` chain and the
-  // per-scope seat directory below it are created strictly 0700.
-  const root = join(home, '.dsh-pi-tui')
-  ensureOwnedDirectory(root, uid, false)
-  const run = join(root, RUN_ROOT_NAME)
-  ensureOwnedDirectory(run, uid, true)
-  const dir = join(run, scopeId)
-  ensureOwnedDirectory(dir, uid, true)
+  // directory or a resolvable symlink; it and the `run` chain follow the same
+  // resolvable-directory policy as the Linux scope chain. Missing components
+  // are created 0700 and an existing layout is never chmodded.
+  let dir = home
+  for (const component of ['.dsh-pi-tui', RUN_ROOT_NAME, scopeId]) {
+    dir = join(dir, component)
+    ensureResolvableDirectory(dir)
+  }
   return dir
 }
 
@@ -590,23 +545,38 @@ function resolveDarwinAccountHome(uid: number): string {
   return canonicalOwnedDirectory(home, uid, 'Darwin account home')
 }
 
+/** The installed package root and its validated manifest, read once. */
+export interface InstalledPackageEntry {
+  readonly packageRoot: string
+  readonly manifest: Record<string, unknown>
+}
+
+function pathInside(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}${sep}`)
+}
+
 /**
- * Resolve the installed package root from one built entry's own URL.
+ * Resolve the installed package root from one built entry's own URL and return
+ * the validated manifest read by the same pass.
  *
- * The walk uses the INVOKED (lexical) entry path, never its realpath: a legal
- * shared-store or symlinked `dist` still has its named entry under
- * `<packageRoot>/dist/`, so walking the lexical parents finds the package
- * manifest even when the real target lives elsewhere. The nearest
- * `package.json` is the package boundary; it must be this product. A first
- * manifest of another package is a hard failure (never walk past it).
+ * The package boundary is found by walking the INVOKED (lexical) entry path so
+ * a legal shared-store package symlink or a `dist` directory symlink still
+ * finds the package manifest; the result is the canonical package root. The
+ * entry's real target must remain within that root or within its own resolved
+ * entry directory, so a final entry symlink cannot silently point at another
+ * package while a shared `dist` directory symlink remains supported. The
+ * nearest `package.json` must be this product; a first manifest of another
+ * package is a hard failure (never walk past it).
  */
-export function installedPackageRootFromEntry(entryUrl: string): string {
-  let current: string
+export function installedPackageFromEntry(entryUrl: string): InstalledPackageEntry {
+  let entryPath: string
   try {
-    current = dirname(fileURLToPath(entryUrl))
+    entryPath = fileURLToPath(entryUrl)
   } catch (error) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: this entry is not a readable installed file', error)
   }
+  let current = dirname(entryPath)
+  let found: { readonly lexicalRoot: string; readonly manifest: Record<string, unknown> } | undefined
   for (let depth = 0; depth < 64; depth += 1) {
     let text: string | undefined
     try {
@@ -623,8 +593,10 @@ export function installedPackageRootFromEntry(entryUrl: string): string {
       } catch (error) {
         throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the nearest package manifest is not valid JSON', error)
       }
-      if (manifest !== null && typeof manifest === 'object' && (manifest as { readonly name?: unknown }).name === '@xmoon76/dsh-pi-tui') {
-        return current
+      if (manifest !== null && typeof manifest === 'object' && !Array.isArray(manifest)
+        && (manifest as { readonly name?: unknown }).name === '@xmoon76/dsh-pi-tui') {
+        found = { lexicalRoot: current, manifest: manifest as Record<string, unknown> }
+        break
       }
       throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the nearest package manifest is not @xmoon76/dsh-pi-tui')
     }
@@ -632,7 +604,28 @@ export function installedPackageRootFromEntry(entryUrl: string): string {
     if (parent === current) break
     current = parent
   }
-  throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: this entry is not running from an installed @xmoon76/dsh-pi-tui package')
+  if (found === undefined) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: this entry is not running from an installed @xmoon76/dsh-pi-tui package')
+  }
+  let realRoot: string
+  let realEntry: string
+  let realEntryDir: string
+  try {
+    realRoot = realpathSync(found.lexicalRoot)
+    realEntry = realpathSync(entryPath)
+    realEntryDir = realpathSync(dirname(entryPath))
+  } catch (error) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: this installed entry or package root is not readable', error)
+  }
+  if (!pathInside(realEntry, realRoot) && !pathInside(realEntry, realEntryDir)) {
+    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: this installed entry resolves outside its package')
+  }
+  return { packageRoot: realRoot, manifest: found.manifest }
+}
+
+/** Resolve the installed package root from one built entry's own URL. */
+export function installedPackageRootFromEntry(entryUrl: string): string {
+  return installedPackageFromEntry(entryUrl).packageRoot
 }
 
 /** Read the installed DSH version from the launcher's package anchor. */
@@ -650,8 +643,8 @@ export function readInstalledDshVersion(dshAnchor: string): string {
   return version
 }
 
-/** Read and validate the installed bundle manifest. */
-export function readBundleVersion(packageRoot: string): string {
+/** Read and validate the installed bundle manifest once. */
+function readBundleManifest(packageRoot: string): { readonly name: string; readonly version: string } {
   let manifest: unknown
   try {
     manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
@@ -665,7 +658,12 @@ export function readBundleVersion(packageRoot: string): string {
   if (record.name !== '@xmoon76/dsh-pi-tui' || typeof record.version !== 'string' || record.version === '') {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the installed package manifest is not @xmoon76/dsh-pi-tui')
   }
-  return record.version
+  return { name: record.name, version: record.version }
+}
+
+/** Read and validate the installed bundle manifest. */
+export function readBundleVersion(packageRoot: string): string {
+  return readBundleManifest(packageRoot).version
 }
 
 /**
@@ -741,7 +739,11 @@ function listInstalledDistFiles(packageRoot: string): readonly string[] {
  * once by the Host at startup and by surface Client startup/reexec paths that
  * need exact process identity.
  */
-export function computeBuildId(packageRoot: string, dshVersion: string): string {
+function computeBuildIdFromManifest(
+  packageRoot: string,
+  dshVersion: string,
+  manifest: { readonly name: string; readonly version: string },
+): string {
   if (dshVersion === '') throw new Error('local scope: the installed DSH version must not be empty')
   const hash = createHash('sha256')
   for (const relativeName of listInstalledDistFiles(packageRoot)) {
@@ -750,10 +752,6 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
     hash.update('\0')
     hash.update(createHash('sha256').update(content).digest('hex'))
     hash.update('\n')
-  }
-  const manifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
-    readonly name: string
-    readonly version: string
   }
   hash.update('package.json\0')
   hash.update(manifest.name)
@@ -764,6 +762,10 @@ export function computeBuildId(packageRoot: string, dshVersion: string): string 
   hash.update(dshVersion)
   hash.update('\n')
   return hash.digest('hex')
+}
+
+export function computeBuildId(packageRoot: string, dshVersion: string): string {
+  return computeBuildIdFromManifest(packageRoot, dshVersion, readBundleManifest(packageRoot))
 }
 
 /** Canonicalize one official Windows directory to the local fixed-NTFS domain. */
@@ -781,7 +783,12 @@ function canonicalWin32Directory(pathValue: string, label: string, dshAnchor?: s
   // returned, so a case-sensitive directory is never merged with another.
   const canonical = real.slice(0, 1).toUpperCase() + real.slice(1)
   if (!isWin32LocalFixedNtfs(canonical, dshAnchor)) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be on a local fixed NTFS volume`)
+    const diagnostic = win32BridgeDiagnosticText()
+    throw new LocalScopeError(
+      'SCOPE_DIRECTORY_UNSAFE',
+      `local scope: ${label} must be on a local fixed NTFS volume${diagnostic === undefined ? '' : ` (${diagnostic})`}`,
+      diagnostic === undefined ? undefined : new Error(diagnostic),
+    )
   }
   if (!statSync(canonical).isDirectory()) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be a directory`)
@@ -795,7 +802,12 @@ function inspectWin32ProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' |
   const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory', dshAnchor)
   const sid = win32CurrentTokenSid(dshAnchor)
   if (sid === undefined) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the current token SID is unavailable')
+    const diagnostic = win32BridgeDiagnosticText()
+    throw new LocalScopeError(
+      'SCOPE_DIRECTORY_UNSAFE',
+      `local scope: the current token SID is unavailable${diagnostic === undefined ? '' : ` (${diagnostic})`}`,
+      diagnostic === undefined ? undefined : new Error(diagnostic),
+    )
   }
   const scopeId = createHash('sha256')
     .update(`dsh-pi-tui/local-scope/win32/1\0${sid}\0${profileRealpath}`)
@@ -864,7 +876,7 @@ export function inspectProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome'
  */
 export function inspectInstalledProfileScope(facts: InstalledProfileFacts, dshAnchor?: string): LocalScopeIdentity {
   const scope = inspectProfileScope(facts, dshAnchor)
-  const bundleVersion = readBundleVersion(facts.packageRoot)
+  const bundleVersion = facts.bundleVersion ?? readBundleVersion(facts.packageRoot)
   return Object.freeze({
     ...scope,
     bundleVersion,
@@ -890,8 +902,8 @@ export function ensureInstalledProfileScopeDirectory<T extends ProfileScopeIdent
   if (process.platform === 'win32') {
     return Object.freeze({ ...scope, dir: ensureWin32ScopeDirectory(scope.dshHome, scope.scopeId) }) as T
   }
-  const uid = assertSupportedPosixScopePlatform()
-  const dir = ensureScopeDirectory(scope.dshHome, scope.scopeId, uid)
+  assertSupportedPosixScopePlatform()
+  const dir = ensureScopeDirectory(scope.dshHome, scope.scopeId)
   return Object.freeze({ ...scope, dir }) as T
 }
 
@@ -904,7 +916,11 @@ export function ensureInstalledProfileScopeDirectory<T extends ProfileScopeIdent
  * happens before any directory creation.
  */
 export function scopeFromInstalledProfile(facts: InstalledProfileFacts): LocalScope {
-  return ensureInstalledProfileScopeDirectory(materializeBuild(inspectInstalledProfileScope(facts), facts.packageRoot))
+  const scope = inspectProfileScope(facts)
+  const manifest = readBundleManifest(facts.packageRoot)
+  const identity = Object.freeze({ ...scope, bundleVersion: manifest.version, dshVersion: facts.dshVersion })
+  const buildId = computeBuildIdFromManifest(facts.packageRoot, identity.dshVersion, manifest)
+  return ensureInstalledProfileScopeDirectory(Object.freeze({ ...identity, buildId }))
 }
 
 /**

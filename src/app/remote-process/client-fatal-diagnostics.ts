@@ -1,18 +1,19 @@
 /**
- * Private Client fatal diagnostics.
+ * Sanitized Client fatal diagnostics.
  *
  * The Split Client runs in its own process; its launcher inherits this
  * process's terminal but cannot report the child's cause, and the official
  * `daemon logs` command must remain a Host-only source. This module is the ONE
  * Client-owned fatal artifact writer: on a real surface fatal it stores a
- * bounded, redacted, human-readable report under the private
- * `$DSH_HOME/logs/pi-tui-client/` directory and returns a terminal-safe
- * locator. It writes nothing on a successful start, depends on no Cordis /
+ * bounded, redacted, human-readable report under
+ * `$DSH_HOME/logs/pi-tui-client/` and returns a terminal-safe locator. It
+ * writes nothing on a successful start, depends on no Cordis /
  * Host / Remote state, and an IO failure is a secondary result that never
  * replaces the primary failure.
  *
- * The file is private incident data, not a shareable report: mode 0600 is
- * mandatory, and redaction covers only the well-known credential carriers.
+ * New files are created 0600, but the directory follows the user's existing
+ * DSH home layout (0755 and symlinked `logs` are legal) so a crash report is
+ * never dropped. Redaction covers only the well-known credential carriers.
  * Arbitrary secrets embedded in a user-thrown error cannot be fully
  * recognized; never treat this file as safe to share anonymously.
  * @module app/remote-process/client-fatal-diagnostics
@@ -20,23 +21,15 @@
 
 import { randomUUID } from 'node:crypto'
 import {
-  chmodSync,
   closeSync,
   constants,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
   mkdirSync,
   openSync,
-  realpathSync,
-  rmSync,
-  statSync,
   writeSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import { dshHome } from '../../runtime/process/diagnostics.ts'
 import { safeErrorMessage } from '../../runtime/process/errors.ts'
-import { ensureWin32PrivateDirectory, win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
 
 /** The existing lifecycle state a fatal is observed from. */
 export type ClientFatalPhase = 'pre-entry' | 'pre-context' | 'client-assembly' | 'client-runtime'
@@ -80,9 +73,11 @@ class DiagnosticWriteRefusal extends Error {
   }
 }
 
-/** Read one error-like field without letting a hostile getter or proxy escape. */
+/** Read one error-like field without letting a hostile getter or proxy escape
+ * the fatal fallback boundary. */
 function readField(value: unknown, field: 'name' | 'message' | 'stack' | 'code' | 'cause' | 'errors'): unknown {
   try {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined
     return (value as Record<string, unknown>)[field]
   } catch {
     return undefined
@@ -159,7 +154,6 @@ function singleLine(text: string, maxBytes: number): string {
   return truncateUtf8(redactPrivateText(text).replace(/[\r\n]+/gu, ' '), maxBytes)
 }
 
-/** Observe Error/AggregateError identity without a hostile trap escaping. */
 function isErrorLike(value: unknown): boolean {
   try {
     return value instanceof Error
@@ -280,86 +274,15 @@ export function clientDiagnosticLocation(result: ClientFatalWriteResult): string
   return `Client diagnostics unavailable (DIAGNOSTIC_WRITE_FAILURE: ${result.errno})`
 }
 
-/** Create (or tighten) the Client-only directory and prove it is a private 0700 real directory. */
-function ensurePrivateClientDirectory(path: string, uid: number | undefined): string {
-  let info: ReturnType<typeof lstatSync>
-  try {
-    info = lstatSync(path)
-  } catch (error) {
-    if (controlledErrno(error) !== 'ENOENT') throw error
-    try {
-      mkdirSync(path, { mode: 0o700 })
-    } catch (mkdirError) {
-      if (controlledErrno(mkdirError) !== 'EEXIST') throw mkdirError
-    }
-    info = lstatSync(path)
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) throw new DiagnosticWriteRefusal('ELOOP')
-  if (uid !== undefined && info.uid !== uid) throw new DiagnosticWriteRefusal('EPERM')
-  if ((info.mode & 0o777) !== 0o700) {
-    chmodSync(path, 0o700)
-    info = lstatSync(path)
-    if (info.isSymbolicLink() || !info.isDirectory() || (info.mode & 0o777) !== 0o700) {
-      throw new DiagnosticWriteRefusal('EPERM')
-    }
-    if (uid !== undefined && info.uid !== uid) throw new DiagnosticWriteRefusal('EPERM')
-  }
-  return path
-}
-
 /**
- * Resolve the real DSH home, prove the actual `logs` parent and the Client-only
- * child are uid-owned real directories, and create only the Client-specific
- * directory when missing. The shared `logs` directory is never chmodded.
+ * Create or reuse the Client-only directory below the DSH home. These are
+ * sanitized, non-secret fatal logs: an existing 0755 directory or a stable
+ * symlinked `logs` parent is normal user layout and must not drop a crash
+ * report. The directory is created 0700 when missing and never chmodded.
  */
 function prepareDiagnosticDirectory(env: NodeJS.ProcessEnv): string {
-  if (process.platform === 'win32') return prepareWin32DiagnosticDirectory(env)
-  const home = realpathSync(dshHome(env))
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  const homeInfo = statSync(home)
-  if (!homeInfo.isDirectory()) throw new DiagnosticWriteRefusal('ENOTDIR')
-  if (uid !== undefined && homeInfo.uid !== uid) throw new DiagnosticWriteRefusal('EPERM')
-  const logs = join(home, 'logs')
-  let logsInfo: ReturnType<typeof lstatSync>
-  try {
-    logsInfo = lstatSync(logs)
-  } catch (error) {
-    if (controlledErrno(error) !== 'ENOENT') throw error
-    mkdirSync(logs, { mode: 0o700 })
-    logsInfo = lstatSync(logs)
-  }
-  if (logsInfo.isSymbolicLink() || !logsInfo.isDirectory()) throw new DiagnosticWriteRefusal('ELOOP')
-  if (uid !== undefined && logsInfo.uid !== uid) throw new DiagnosticWriteRefusal('EPERM')
-  // A group/other-writable parent could let another account replace the
-  // Client-only directory between proof and write. A normal `logs` is 0755.
-  if ((logsInfo.mode & 0o022) !== 0) throw new DiagnosticWriteRefusal('EPERM')
-  const directory = ensurePrivateClientDirectory(join(logs, 'pi-tui-client'), uid)
-  if (realpathSync(directory) !== directory) throw new DiagnosticWriteRefusal('ELOOP')
-  return directory
-}
-
-/**
- * Windows diagnostic directory: the user-chosen DSH home and shared `logs`
- * directory are used as they are, including a legitimate junction/symlink that
- * resolves to an ordinary directory. Their owner-chosen ACL is NEVER modified.
- * Only the product-owned `pi-tui-client` child is managed: when newly created it
- * receives a protected owner-only DACL; an existing child is reused only under
- * the shared existing-object predicate, and an unsafe one fails closed.
- */
-function prepareWin32DiagnosticDirectory(env: NodeJS.ProcessEnv): string {
-  const home = realpathSync(dshHome(env))
-  if (!statSync(home).isDirectory()) throw new DiagnosticWriteRefusal('ENOTDIR')
-  const logs = join(home, 'logs')
-  try {
-    lstatSync(logs)
-  } catch (error) {
-    if (controlledErrno(error) !== 'ENOENT') throw error
-    mkdirSync(logs)
-  }
-  const logsReal = realpathSync(logs)
-  if (!statSync(logsReal).isDirectory()) throw new DiagnosticWriteRefusal('ENOTDIR')
-  const directory = join(logsReal, 'pi-tui-client')
-  ensureWin32PrivateDirectory(directory)
+  const directory = join(dshHome(env), 'logs', 'pi-tui-client')
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
   return directory
 }
 
@@ -399,37 +322,8 @@ export function writeClientFatalDiagnostic(
   const fileName = `startup-${randomUUID()}.log`
   const target = join(directory, fileName)
   let fd: number | undefined
-  let created = false
   try {
-    fd = openSync(
-      target,
-      process.platform === 'win32'
-        // Windows has no POSIX mode/NOFOLLOW semantics; the already-proven
-        // private parent plus the exclusive create are the protection, and the
-        // actual DACL is verified below before any payload is written.
-        ? constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL
-        : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600,
-    )
-    created = true
-    let info = fstatSync(fd)
-    if (!info.isFile()) throw new DiagnosticWriteRefusal('EPERM')
-    if (process.platform === 'win32') {
-      // ACL before bytes: a new file inherits its parent directory's ACL and
-      // must satisfy the shared private-file predicate; the file itself need not
-      // carry the protected bit.
-      if (win32PrivateFileStatus(target) !== 'private') throw new DiagnosticWriteRefusal('EPERM')
-    } else {
-      const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-      if (uid !== undefined && info.uid !== uid) throw new DiagnosticWriteRefusal('EPERM')
-      if ((info.mode & 0o777) !== 0o600) {
-        fchmodSync(fd, 0o600)
-        info = fstatSync(fd)
-      }
-      if (!info.isFile() || (info.mode & 0o777) !== 0o600 || (uid !== undefined && info.uid !== uid)) {
-        throw new DiagnosticWriteRefusal('EPERM')
-      }
-    }
+    fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
     writeAllBytes(fd, clientFatalErrorDetails(error, phase).text)
     closeSync(fd)
     fd = undefined
@@ -440,13 +334,6 @@ export function writeClientFatalDiagnostic(
         closeSync(fd)
       } catch {
         // Best effort: the original IO failure stays primary.
-      }
-    }
-    if (created) {
-      try {
-        rmSync(target, { force: true })
-      } catch {
-        // Best effort: a leaked private file must not mask the primary failure.
       }
     }
     return { kind: 'unavailable', errno: controlledErrno(ioError) }

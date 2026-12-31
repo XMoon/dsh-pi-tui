@@ -459,9 +459,6 @@ async function loadLocalTransportModules(dshAnchor: string): Promise<LoadedLocal
   const requireFromDsh = createRequire(realpathSync(dshAnchor))
   const importResolved = async <T>(specifier: string): Promise<T> => {
     const resolved = requireFromDsh.resolve(specifier)
-    if (!/client\.node\.js$/u.test(resolved)) {
-      throw new Error(`local transport: ${specifier} did not resolve to the Node client entry (${resolved})`)
-    }
     return await import(pathToFileURL(resolved).href) as T
   }
   const [typert, connection, gateway] = await Promise.all([
