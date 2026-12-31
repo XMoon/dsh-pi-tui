@@ -938,30 +938,22 @@ export function relativizeToCwd(text: string, cwd: string | undefined): string {
 }
 
 /** Parsed tool args are reused across the helpers of one card render (header,
- *  compact row, call preview, result presenter) and treated as read-only
- *  presentation input. Bounded LRU keeps the reused value while treating
- *  invalid JSON as the same tolerant `undefined`. */
-const PARSED_ARGS_CACHE_LIMIT = 8
-const parsedArgsCache = new Map<string, unknown>()
+ *  compact row, call preview, folded preview) and treated as read-only
+ *  presentation input. One-entry reuse keeps only the current card's value
+ *  while treating invalid JSON as the same tolerant `undefined`. */
+let lastParsedArgsRaw: string | undefined
+let lastParsedArgsValue: unknown
 
 function parseArgs(argsRaw: string): unknown {
-  if (parsedArgsCache.has(argsRaw)) {
-    const cached = parsedArgsCache.get(argsRaw)
-    parsedArgsCache.delete(argsRaw)
-    parsedArgsCache.set(argsRaw, cached)
-    return cached
-  }
+  if (argsRaw === lastParsedArgsRaw) return lastParsedArgsValue
   let parsed: unknown
   try {
     parsed = JSON.parse(argsRaw)
   } catch {
     parsed = undefined
   }
-  parsedArgsCache.set(argsRaw, parsed)
-  if (parsedArgsCache.size > PARSED_ARGS_CACHE_LIMIT) {
-    const oldest = parsedArgsCache.keys().next().value
-    if (oldest !== undefined) parsedArgsCache.delete(oldest)
-  }
+  lastParsedArgsRaw = argsRaw
+  lastParsedArgsValue = parsed
   return parsed
 }
 

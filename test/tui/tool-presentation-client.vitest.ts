@@ -26,7 +26,10 @@ import {
 
 const presenter = createClientToolPresenter()
 
-test('one tool card parses its raw arguments JSON once across every presentation helper', () => {
+// Scope: the helpers exported by tool-presentation.ts. The production
+// `createClientToolPresenter` lives outside Track 5's exclusive production
+// files and still parses separately; that residual is recorded in the PR.
+test('tool-presentation helpers reuse one JSON.parse of argsRaw per card', () => {
   const argsRaw = JSON.stringify({ command: 'echo hi', description: 'Run echo', workdir: '/ws' })
   const parse = vi.spyOn(JSON, 'parse')
   try {
