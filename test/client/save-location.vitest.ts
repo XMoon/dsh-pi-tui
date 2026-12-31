@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDirectoryPath, resolveClientDirectory } from '../../src/client/artifact/save.ts'
 import { SaveLocationPrompt, type SaveLocationDeps, type SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
@@ -141,6 +141,22 @@ test('initial directory is ./ and the filename row is fixed', (t) => {
   assert.equal(result, undefined)
 })
 
+test('isDirectoryPath is a total boolean predicate for missing, file and looping paths', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-is-directory-')
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'file'), 'x')
+  assert.equal(isDirectoryPath(join(dir, 'sub')), true)
+  assert.equal(isDirectoryPath(join(dir, 'missing')), false)
+  assert.equal(isDirectoryPath(join(dir, 'file')), false)
+  assert.equal(isDirectoryPath(join(dir, 'file', 'child')), false, 'ENOTDIR is a missing path')
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    const loop = join(dir, 'loop')
+    symlinkSync(loop, loop)
+    assert.equal(isDirectoryPath(loop), false)
+  }
+})
+
 test('suggestions are directory-only and Tab accepts one', async (t) => {
   const { deps } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
   let result: SaveLocationResult | undefined
@@ -170,6 +186,25 @@ test('Enter validates: a file path is rejected', (t) => {
   // Type a path that resolves to the notes.txt file (not a directory).
   prompt.handleInput('notes.txt')
   prompt.handleInput('\r')
+  assert.equal(result, undefined)
+  assert.ok(prompt.getValidationError() !== undefined)
+})
+
+test('Enter on a looping directory path reports validation without throwing', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('requires POSIX symlink creation')
+    return
+  }
+  const { deps, cwd } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
+  symlinkSync(join(cwd, 'loop'), join(cwd, 'loop'))
+  let result: SaveLocationResult | undefined
+  const prompt = new SaveLocationPrompt(
+    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
+    deps,
+    (value) => { result = value },
+  )
+  prompt.handleInput('loop')
+  assert.doesNotThrow(() => prompt.handleInput('\r'))
   assert.equal(result, undefined)
   assert.ok(prompt.getValidationError() !== undefined)
 })

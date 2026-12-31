@@ -15,7 +15,7 @@ import { unavailableAcpAccess, unavailableWebAccess, unavailableMcpServers } fro
 import { createAppLifecycleGuard } from '../support/app-lifecycle-guard.ts'
 import { createClientCommandRegistry } from '../../src/app/command/client-command-registry.ts'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
-import { afterEach, test } from 'vitest'
+import { afterEach, test, vi } from 'vitest'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -37,10 +37,23 @@ process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
 process.env.CI = ''
 
+const linkState = vi.hoisted(() => ({ failure: undefined as NodeJS.ErrnoException | undefined }))
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    link: async (existingPath: string, newPath: string) => {
+      if (linkState.failure !== undefined) throw linkState.failure
+      return await actual.link(existingPath, newPath)
+    },
+  }
+})
+
 /** Re-vendor lifecycle follow-up P3: every TuiApp constructed in this file
  * is disposed after each test. */
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
+  linkState.failure = undefined
   disposeStartedApps()
 })
 
@@ -520,17 +533,12 @@ test('streamToFile releases the reader lock when the temp open fails', async (t)
   reader.releaseLock()
 })
 
-test('streamToFile without overwrite consent refuses a target that appeared after the check', async (t) => {
+test('streamToFile without overwrite consent refuses an existing target', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
-  // The target exists when the sink commits: the no-overwrite guard must
-  // refuse it and never replace it. (The EXACT lstat→link race window —
-  // a target inserted between the guard and the atomic link() — is closed
-  // by the kernel's link() EEXIST semantics and is not directly testable
-  // without an injection seam; the existing-target case pins the same
-  // no-silent-overwrite contract, and the dangling-symlink case pins the
-  // non-following guard.)
+  // The target exists when the sink commits: link() reports EEXIST and the
+  // no-overwrite guard must refuse it without replacing it.
   writeFileSync(target, 'another process wrote this')
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -563,8 +571,8 @@ test('streamToFile without overwrite consent refuses a dangling symlink target',
   const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-sink-')
   const target = join(dir, 'out.zip')
-  // A dangling symlink: statSync would follow it into ENOENT, but the entry
-  // itself exists — it must never be silently replaced.
+  // A dangling symlink is a real directory entry; link() reports EEXIST even
+  // though statSync would follow it into ENOENT, so it is never replaced.
   symlinkSync(join(dir, 'missing-target'), target)
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -577,12 +585,10 @@ test('streamToFile without overwrite consent refuses a dangling symlink target',
   assert.deepEqual(readdirSync(dir), ['out.zip'], 'the temp file is cleaned')
 })
 
-test('streamToFile fails closed when the filesystem cannot commit without replacing', async (t) => {
-  // The no-overwrite commit uses link() (atomic no-replace). A filesystem
-  // that refuses hard links must FAIL the save — never fall back to an
-  // unchecked rename that could silently overwrite. The directory is made
-  // read-only mid-save (after the temp file is open) so link() returns
-  // EPERM; root and Windows bypass POSIX permission enforcement.
+test('a failed no-overwrite commit preserves the real errno and leaves no final file', async (t) => {
+  // The directory is made read-only mid-save (after the temp file is open)
+  // so link()/exclusive open fail with EACCES/EPERM. Root and Windows bypass
+  // POSIX permission enforcement.
   if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
     t.skip('requires POSIX permission enforcement')
     return
@@ -610,13 +616,51 @@ test('streamToFile fails closed when the filesystem cannot commit without replac
   try {
     await assert.rejects(
       streamToFile(target, stream, new AbortController().signal, false),
-      /does not support atomic no-replace commit/,
+      (error: NodeJS.ErrnoException) => {
+        assert.ok(error.code === 'EACCES' || error.code === 'EPERM', `expected EACCES/EPERM, got ${error.code}`)
+        return true
+      },
     )
-    assert.ok(!existsSync(target), 'no final file on the fail-closed path')
+    assert.ok(!existsSync(target), 'no final file on the failed-commit path')
   } finally {
     // Restore write permission so the temp cleanup and the fixture teardown
     // can remove the directory.
     chmodSync(dir, 0o755)
+  }
+})
+
+test('hardlink-less volumes commit through exclusive create without overwriting', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-sink-fallback-')
+  for (const [index, code] of (['ENOTSUP', 'EPERM', 'EXDEV'] as const).entries()) {
+    linkState.failure = Object.assign(new Error('hard links unavailable'), { code })
+    try {
+      const target = join(dir, `out-${code}.zip`)
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]))
+          controller.enqueue(new Uint8Array([4, 5]))
+          controller.close()
+        },
+      })
+      await streamToFile(target, stream, new AbortController().signal, false)
+      assert.deepEqual([...readFileSync(target)], [1, 2, 3, 4, 5], code)
+      if (index === 0) {
+        const textTarget = join(dir, 'out-fallback.md')
+        await writeTextAtomically(textTarget, '# fallback\n', new AbortController().signal, false)
+        assert.equal(readFileSync(textTarget, 'utf8'), '# fallback\n')
+      }
+      const existing = join(dir, `existing-${code}.zip`)
+      writeFileSync(existing, 'original')
+      await assert.rejects(
+        writeTextAtomically(existing, 'new', new AbortController().signal, false),
+        /appeared after the collision check/,
+      )
+      assert.equal(readFileSync(existing, 'utf8'), 'original', `${code}: existing target is never overwritten`)
+      assert.equal(readdirSync(dir).some(name => name.includes('.tmp')), false, `${code}: temp files are cleaned`)
+    } finally {
+      linkState.failure = undefined
+    }
   }
 })
 

@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,16 +28,17 @@ const EXPECTED_UPGRADE = FLOOR_ENTRY?.upgradeCommand ?? ''
 
 /** Point process.argv[1] at a fabricated @deepseek-ai/dsh package whose
  * version the launcher walk resolves. */
-function fakeLauncher(life: TestLifecycle, version: string): { restore: () => void } {
+function fakeLauncher(life: TestLifecycle, version: string): { restore: () => void; manifestPath: string } {
   const root = life.tempDir('dsh-startup-gate-')
   const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')
   mkdirSync(join(dshDir, 'bin'), { recursive: true })
-  writeFileSync(join(dshDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version }))
+  const manifestPath = join(dshDir, 'package.json')
+  writeFileSync(manifestPath, JSON.stringify({ name: '@deepseek-ai/dsh', version }))
   const bin = join(dshDir, 'bin', 'dsh')
   writeFileSync(bin, '')
   const previous = process.argv[1]
   process.argv[1] = bin
-  return { restore: () => { process.argv[1] = previous } }
+  return { restore: () => { process.argv[1] = previous }, manifestPath }
 }
 
 /** Capture stderr writes into an array. */
@@ -251,6 +252,33 @@ test('an unresolvable launcher version does not block startup', (t) => {
     assert.ok(ctx.get(TUI_DAEMON_STARTUP_SERVICE) !== undefined, 'unknown harness version must not block startup')
   } finally {
     process.argv[1] = previous
+  }
+})
+
+test('a malformed installed DSH manifest surfaces instead of silently skipping the compatibility gate', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const launcher = fakeLauncher(life, '0.4.0-rc.1')
+  writeFileSync(launcher.manifestPath, '{not valid json\n')
+  try {
+    assert.throws(() => mountStartup(t, []), SyntaxError)
+  } finally {
+    launcher.restore()
+  }
+})
+
+test('an unreadable installed DSH manifest surfaces its errno instead of being treated as absent', (t) => {
+  if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    t.skip('requires POSIX permission enforcement')
+    return
+  }
+  const life = testLifecycle({ after: t.onTestFinished })
+  const launcher = fakeLauncher(life, '0.4.0-rc.1')
+  chmodSync(launcher.manifestPath, 0o000)
+  try {
+    assert.throws(() => mountStartup(t, []), (error: NodeJS.ErrnoException) => error.code === 'EACCES')
+  } finally {
+    chmodSync(launcher.manifestPath, 0o600)
+    launcher.restore()
   }
 })
 

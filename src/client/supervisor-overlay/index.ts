@@ -9,14 +9,14 @@
 export {
   MANAGED_FAST_RETRY_HINT,
   MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES,
-  SUPERVISOR_OVERLAY_NAMESPACE_SEGMENTS,
   SUPERVISOR_OVERLAY_SCHEMA_VERSION,
-  hasManagedOverlayNamespace,
   inspectManagedSupervisorOverlayFile,
   isManagedOverlayFilename,
   isSafeManagedOverlayPath,
   managedOverlayFilename,
+  parseCanonicalManagedOverlay,
   serializeCanonicalManagedOverlay,
+  type ManagedOverlayFileFailureReason,
   type ManagedOverlayFileInspection,
   type ManagedSupervisorOverlayEntry,
 } from './schema.ts'

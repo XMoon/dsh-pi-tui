@@ -8,7 +8,7 @@
 
 import { Command, Option } from 'commander'
 import { readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { parseCmdline } from '@deepseek-ai/dsh-cmdline'
 import compatMatrix from './dsh-compat-matrix.json' with { type: 'json' }
@@ -59,25 +59,41 @@ function isHostOnlyRole(): boolean {
   }
 }
 
-/** The installed dsh version, resolved from the launcher's real path. */
+function isMissingManifestError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+/** The installed dsh version, resolved from the launcher's real path. Only a
+ *  missing manifest path means "not a manifest directory"; permission, I/O and
+ *  malformed-manifest failures surface instead of silently skipping the gate. */
 function installedDshVersion(): string | undefined {
   const bin = process.argv[1]
   if (bin === undefined) return undefined
+  let dir: string
   try {
-    let dir = dirname(realpathSync(bin))
-    for (let depth = 0; depth < 8; depth += 1) {
-      try {
-        const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name?: string; version?: string }
-        if (pkg.name === '@deepseek-ai/dsh' && typeof pkg.version === 'string') return pkg.version
-      } catch {
-        // Not a manifest directory; keep walking up.
-      }
-      const parent = dirname(dir)
-      if (parent === dir) return undefined
-      dir = parent
+    dir = dirname(realpathSync(bin))
+  } catch (error) {
+    if (isMissingManifestError(error)) return undefined
+    throw error
+  }
+  for (let depth = 0; depth < 8; depth += 1) {
+    let raw: string | undefined
+    try {
+      raw = readFileSync(join(dir, 'package.json'), 'utf8')
+    } catch (error) {
+      if (!isMissingManifestError(error)) throw error
     }
-  } catch {
-    // Unreadable launcher path: the gate cannot prove incompatibility.
+    if (raw !== undefined) {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const pkg = parsed as { readonly name?: unknown; readonly version?: unknown }
+        if (pkg.name === '@deepseek-ai/dsh' && typeof pkg.version === 'string') return pkg.version
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
   }
   return undefined
 }
@@ -234,14 +250,29 @@ export function bundleVersionLabel(since: string): string {
   return version === undefined ? `>= ${since}` : `v${version}`
 }
 
-/** The installed bundle version, read from the package manifest at runtime. */
+let ownPackageVersionLoaded = false
+let ownPackageVersionValue: string | undefined
+
+/** The installed bundle version, read once from the package manifest at runtime. */
 function ownPackageVersion(): string | undefined {
+  if (ownPackageVersionLoaded) return ownPackageVersionValue
+  let raw: string
   try {
-    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { readonly version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : undefined
-  } catch {
+    raw = readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')
+  } catch (error) {
+    if (!isMissingManifestError(error)) throw error
+    ownPackageVersionLoaded = true
+    ownPackageVersionValue = undefined
     return undefined
   }
+  const parsed: unknown = JSON.parse(raw)
+  ownPackageVersionValue = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    && typeof (parsed as { readonly version?: unknown }).version === 'string'
+    && (parsed as { readonly version: string }).version !== ''
+    ? (parsed as { readonly version: string }).version
+    : undefined
+  ownPackageVersionLoaded = true
+  return ownPackageVersionValue
 }
 
 /** The official Profile identity composed by the DSH Profile Loader for this
@@ -579,14 +610,7 @@ function hasManagedFastOverlayPath(ctx: Context): boolean {
   const overlayPaths = profileContext?.overlayPaths
   if (!Array.isArray(overlayPaths) || overlayPaths.length === 0) return false
   const filePath = overlayPaths[0]
-  if (typeof filePath !== 'string' || !isAbsolute(filePath)) return false
-  const v1Dir = dirname(filePath)
-  const overlaysDir = dirname(v1Dir)
-  const ctlDir = dirname(overlaysDir)
-  return basename(v1Dir) === 'v1'
-    && basename(overlaysDir) === 'startup-overlays'
-    && basename(ctlDir) === 'dsh-pi-ctl'
-    && /^overlay-[0-9a-f]{16}\.json$/u.test(basename(filePath))
+  return typeof filePath === 'string' && /^overlay-[0-9a-f]{16}\.json$/u.test(basename(filePath))
 }
 
 /** Force every Commander usage rejection below `command` onto the fixed

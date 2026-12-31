@@ -10,14 +10,14 @@ import { createRequire } from 'node:module'
 import { basename, join } from 'node:path'
 import {
   inspectManagedSupervisorOverlayFile, managedOverlayFilename, serializeCanonicalManagedOverlay,
-  SUPERVISOR_OVERLAY_SCHEMA_VERSION, type ManagedSupervisorOverlayEntry,
+  STARTUP_ROW_IDS, SUPERVISOR_OVERLAY_SCHEMA_VERSION, type ManagedSupervisorOverlayEntry,
 } from './schema.ts'
 
 export const FIRST_PARTY_BASE_BUNDLE = '@deepseek-ai/dsh-base'
 export const FIRST_PARTY_PITUI_BUNDLE = '@xmoon76/dsh-pi-tui'
 export const CUA_RETIRED_BUNDLE = '@deepseek-ai/dsh-cua-bundle'
 export const LINK_PROJECTION_DIR = '.dsh-module-fallback'
-export const STARTUP_ROW_IDS = new Set(['tui-startup', 'pi-tui-daemon-launcher'])
+export { STARTUP_ROW_IDS }
 export const EXPECTED_STARTUP_NAMES: Readonly<Record<string, string>> = {
   'tui-startup': '@xmoon76/dsh-pi-tui/startup',
   'pi-tui-daemon-launcher': '@xmoon76/dsh-pi-tui/daemon-launcher',
@@ -27,12 +27,12 @@ type LooseRecord = Record<string, unknown>
 
 export type SupervisorOverlayProjectionIneligibleReason =
   | 'official-api-unavailable' | 'unsupported-platform' | 'invalid-package' | 'invalid-profile'
-  | 'profile-migration-required' | 'pitui-root-mismatch' | 'opaque-structure' | 'duplicate-row-id'
+  | 'profile-migration-required' | 'opaque-structure' | 'duplicate-row-id'
   | 'invalid-user-overlay' | 'startup-row-modified' | 'no-eligible-rows'
 
 export interface ComputeSupervisorOverlayProjectionInput {
   readonly installAnchor: string; readonly dshHome: string; readonly profileName: string; readonly profileDir: string
-  readonly pituiPackageRoot: string; readonly userOverlayPaths: readonly string[]; readonly platform?: NodeJS.Platform
+  readonly userOverlayPaths: readonly string[]; readonly platform?: NodeJS.Platform
 }
 
 export interface EligibleSupervisorOverlayProjection {
@@ -47,13 +47,12 @@ export interface IneligibleSupervisorOverlayProjection {
 export type SupervisorOverlayProjection = EligibleSupervisorOverlayProjection | IneligibleSupervisorOverlayProjection
 
 export interface VerifyManagedSupervisorOverlayFileInput {
-  readonly overlayPath: string; readonly installAnchor: string; readonly dshHome: string; readonly profileName: string
-  readonly profileDir: string; readonly pituiPackageRoot: string; readonly platform?: NodeJS.Platform
+  readonly overlayPath: string
 }
 
 export type ManagedSupervisorOverlayVerificationFailureReason =
   | Extract<ReturnType<typeof inspectManagedSupervisorOverlayFile>, { readonly ok: false }>['reason']
-  | 'projection-ineligible' | 'projection-mismatch'
+  | 'filename-mismatch'
 
 export type ManagedSupervisorOverlayVerificationResult =
   | { readonly ok: true; readonly path: string; readonly entries: readonly ManagedSupervisorOverlayEntry[] }
@@ -89,15 +88,6 @@ const isLooseRecord = (value: unknown): value is LooseRecord =>
 function isIncludeName(name: string): boolean {
   const lower = name.toLowerCase()
   return INCLUDE_NAMES.has(lower) || lower.startsWith('@deepseek-ai/cordis-plugin-include/')
-}
-
-function hasPituiPackageManifest(packageRoot: string): boolean {
-  try {
-    const manifest: unknown = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'))
-    return isLooseRecord(manifest) && manifest.name === FIRST_PARTY_PITUI_BUNDLE
-  } catch {
-    return false
-  }
 }
 
 function loadOfficialReadOnlyAppBoot(installAnchor: string): OfficialApi | undefined {
@@ -140,13 +130,10 @@ export function computeSupervisorOverlayProjection(
   const official = loadOfficialReadOnlyAppBoot(input.installAnchor)
   if (official === undefined) return ineligible('official-api-unavailable')
   const { appBoot, officialBundles } = official
-  if (!hasPituiPackageManifest(input.pituiPackageRoot)) return ineligible('invalid-package')
 
   let realAnchor: string
-  let realPituiRoot: string
   try {
     realAnchor = realpathSync(input.installAnchor)
-    realPituiRoot = realpathSync(input.pituiPackageRoot)
   } catch {
     return ineligible('invalid-package')
   }
@@ -189,16 +176,10 @@ export function computeSupervisorOverlayProjection(
   for (const packageName of bundles) {
     try {
       const bundleDir = appBoot.resolveBundleDir(DIAGNOSTIC_BIN, packageName, realAnchor, input.profileDir)
-      if (packageName === FIRST_PARTY_PITUI_BUNDLE) {
-        let sameRoot = false
-        try {
-          sameRoot = realpathSync(bundleDir) === realPituiRoot
-        } catch {
-          sameRoot = false
-        }
-        if (!sameRoot) return ineligible('pitui-root-mismatch')
-      }
       const bundleManifest: unknown = appBoot.readProfileManifest(DIAGNOSTIC_BIN, bundleDir)
+      if (!isLooseRecord(bundleManifest) || bundleManifest.name !== packageName) {
+        return ineligible('invalid-profile')
+      }
       const bundleDsh = isLooseRecord(bundleManifest) && isLooseRecord(bundleManifest.dsh)
         ? bundleManifest.dsh : undefined
       const bundle = bundleDsh !== undefined && isLooseRecord(bundleDsh.bundle) ? bundleDsh.bundle : undefined
@@ -263,6 +244,10 @@ export function computeSupervisorOverlayProjection(
 
   const knownIds = new Set(rowById.keys())
   const protectedUserTouchedIds = new Set<string>()
+  // Verified against the installed @deepseek-ai/dsh-app-boot: its YAML
+  // parser preserves aliases, so a self-referential `&loop`/`*loop` user
+  // overlay can produce cyclic arrays. The WeakSet keeps that input rejected
+  // instead of recursing forever.
   const collectEntryIds = (entries: readonly unknown[], seen = new WeakSet<object>()): string[] => {
     if (seen.has(entries)) return []
     seen.add(entries)
@@ -385,28 +370,19 @@ export function computeSupervisorOverlayProjection(
 }
 
 /**
- * Verify that one on-disk managed overlay is the unique allowed projection of
- * the current official Profile, without writing anything.
+ * Verify one on-disk managed overlay using only its single-file contract:
+ * canonical disabled-only JSON that never touches a startup row, under its
+ * content-addressed filename. Ordinary user `--patch` files (YAML, config
+ * overrides, inserts, enabling rows, startup rows) are rejected without
+ * re-reading the profile or bundles.
  */
 export function verifyManagedSupervisorOverlayFile(
   input: VerifyManagedSupervisorOverlayFileInput,
 ): ManagedSupervisorOverlayVerificationResult {
   const inspected = inspectManagedSupervisorOverlayFile(input.overlayPath)
   if (!inspected.ok) return inspected
-  const projection = computeSupervisorOverlayProjection({
-    installAnchor: input.installAnchor,
-    dshHome: input.dshHome,
-    profileName: input.profileName,
-    profileDir: input.profileDir,
-    pituiPackageRoot: input.pituiPackageRoot,
-    userOverlayPaths: [],
-    ...(input.platform === undefined ? {} : { platform: input.platform }),
-  })
-  if (projection.kind !== 'eligible') {
-    return { ok: false, looksManaged: true, reason: 'projection-ineligible', detail: projection.reason }
+  if (basename(inspected.path) !== managedOverlayFilename(inspected.content)) {
+    return { ok: false, looksManaged: true, reason: 'filename-mismatch' }
   }
-  if (basename(inspected.path) !== projection.filename || inspected.content !== projection.content) {
-    return { ok: false, looksManaged: true, reason: 'projection-mismatch' }
-  }
-  return { ok: true, path: inspected.path, entries: projection.entries }
+  return { ok: true, path: inspected.path, entries: inspected.entries }
 }

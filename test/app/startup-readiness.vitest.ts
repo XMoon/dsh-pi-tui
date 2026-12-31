@@ -257,7 +257,7 @@ function managedOverlayFixture(t: TestContext, options: {
   readonly mode?: number
 } = {}): string {
   const root = testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-overlay-')
-  const dir = join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1')
+  const dir = join(root, 'flat-overlays')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const content = options.content ?? serializeCanonicalManagedOverlay([
@@ -288,7 +288,7 @@ test('a missing launcher under a managed fast overlay path appends the actionabl
   assert.match(text, /If this launch used fast startup, retry with: dsh-pi-ctl --no-fast \(keeping your original arguments\)\./u)
 })
 
-test('an ordinary launch, a user overlay and a non-managed path keep the original missing-launcher message', (t) => {
+test('an ordinary launch, a user overlay and a non-managed filename keep the original missing-launcher message', (t) => {
   const cases: Array<{ readonly name: string; readonly overlayPaths: readonly string[] }> = []
   const root = testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-user-overlay-')
   const userOverlay = join(root, 'user.patch.yml')
@@ -296,12 +296,8 @@ test('an ordinary launch, a user overlay and a non-managed path keep the origina
   cases.push({ name: 'ordinary launch', overlayPaths: [] })
   cases.push({ name: 'user overlay', overlayPaths: [userOverlay] })
   cases.push({
-    name: 'managed namespace with non-overlay filename',
+    name: 'non-overlay filename',
     overlayPaths: [join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1', 'file.json')],
-  })
-  cases.push({
-    name: 'relative managed-shaped path',
-    overlayPaths: ['dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json'],
   })
   for (const scenario of cases) {
     const readiness = new LauncherReadiness()
@@ -319,5 +315,25 @@ test('an ordinary launch, a user overlay and a non-managed path keep the origina
     assert.match(text, /--profile tui-custom/u, scenario.name)
     assert.equal(text.includes('--no-fast'), false, `${scenario.name}: the fast hint must not be shown`)
     assert.equal(text.includes('fast startup'), false, `${scenario.name}: the fast hint must not be shown`)
+  }
+})
+
+test('a managed overlay filename gets the retry hint regardless of directory or relative form', (t) => {
+  for (const overlayPath of [
+    join('/arbitrary', 'directory', 'overlay-0123456789abcdef.json'),
+    'dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json',
+  ]) {
+    const readiness = new LauncherReadiness()
+    const exitCodes: number[] = []
+    const stderr = captureStderr()
+    try {
+      mountStartup(t, readiness, exitCodes, { overlayPaths: [overlayPath] })
+      readiness.commit()
+    } finally {
+      stderr.restore()
+    }
+    const text = stderr.lines.join('')
+    assert.deepEqual(exitCodes, [1], overlayPath)
+    assert.ok(text.includes(MANAGED_FAST_RETRY_HINT), `${overlayPath}: the managed fast hint must be appended`)
   }
 })
