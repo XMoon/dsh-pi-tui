@@ -28,8 +28,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
-import { win32PrivateDirectorySafe, win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
+import { constants, closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { constants as osConstants, homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -274,13 +273,14 @@ function hostRecordForTrace(host: VerifiedLocalHost): Record<string, unknown> {
 }
 
 /**
- * The surface-mode telemetry sink: an owner-managed `0600` absolute JSONL file
- * under the isolated qualification work root. Terminal bytes never carry JSON
- * in surface mode, and the file never records a Cookie, token or private Host
- * profile path. The parent directory's REAL path and ownership are validated
- * before the file is opened; a symlinked target is refused.
+ * The surface-mode telemetry sink: an owner-managed absolute JSONL file.
+ * Terminal bytes never carry JSON in surface mode, and the file never records
+ * a Cookie, token or private Host profile path. It is an ordinary non-secret
+ * log: an existing broader mode or a symlinked target is followed as the
+ * owner's layout, a new file is created 0600, and an existing mode is never
+ * changed. The operator-selected path must still be absolute.
  */
-function createSurfaceRecordSink(): { emit: EntryRecordSink; close(): void } | undefined {
+export function createSurfaceRecordSink(): { emit: EntryRecordSink; close(): void } | undefined {
   const target = process.env.SPLIT_PROCESS_CLIENT_RECORD_FILE
   // Optional: a real daemon Client is launched with NO record file. The
   // surface sink is initialized only when the qualification channel explicitly
@@ -289,66 +289,7 @@ function createSurfaceRecordSink(): { emit: EntryRecordSink; close(): void } | u
   if (!isAbsolute(target)) {
     throw new Error('local client entry: the surface record file path must be absolute')
   }
-  const directory = realpathSync(dirname(target))
-  const directoryStats = statSync(directory)
-  if (!directoryStats.isDirectory()) {
-    throw new Error('local client entry: the surface record directory is not a directory')
-  }
-  if (process.platform === 'win32') {
-    // Qualification-only Windows sink: the injected parent must already be an
-    // isolated protected owner-only directory (the test harness creates it);
-    // this product code never chmods/ACLs a foreign directory. The target is
-    // an existing verified private regular file or an exclusively created new
-    // one whose inherited ACL is proved BEFORE any record byte is written.
-    if (!win32PrivateDirectorySafe(directory)) {
-      throw new Error('local client entry: the surface record directory is not a private owner-only directory')
-    }
-    const existing = win32PrivateFileStatus(target)
-    if (existing === 'unsafe') {
-      throw new Error('local client entry: the surface record file is not a private regular file')
-    }
-    let fd: number
-    let newlyCreated = false
-    try {
-      fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_APPEND, 0o600)
-      newlyCreated = true
-    } catch (error) {
-      if (existing !== 'private' || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      fd = openSync(target, constants.O_WRONLY | constants.O_APPEND, 0o600)
-    }
-    try {
-      if (!fstatSync(fd).isFile()) {
-        throw new Error('local client entry: the surface record file must be a private regular file')
-      }
-      // An existing target was already proved private above; only a new file
-      // needs its inherited private boundary checked before the first record.
-      if (newlyCreated && win32PrivateFileStatus(target) !== 'private') {
-        throw new Error('local client entry: the surface record file must be a private regular file')
-      }
-    } catch (error) {
-      closeSync(fd)
-      throw error
-    }
-    return {
-      emit: record => { writeSync(fd, `${JSON.stringify(record)}\n`) },
-      close: () => { closeSync(fd) },
-    }
-  }
-  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-  if (uid !== undefined && directoryStats.uid !== uid) {
-    throw new Error('local client entry: the surface record directory is not owned by this process user')
-  }
-  if (existsSync(target) && lstatSync(target).isSymbolicLink()) {
-    throw new Error('local client entry: the surface record file must not be a symlink')
-  }
-  const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600)
-  // `openSync` honors the supplied creation mode only for a NEW file; an
-  // existing broader mode is narrowed explicitly so the sink is always 0600.
-  if ((fstatSync(fd).mode & 0o777) !== 0o600) fchmodSync(fd, 0o600)
-  if ((fstatSync(fd).mode & 0o777) !== 0o600) {
-    closeSync(fd)
-    throw new Error('local client entry: the surface record file must have mode 0600')
-  }
+  const fd = openSync(target, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
   return {
     emit: record => { writeSync(fd, `${JSON.stringify(record)}\n`) },
     close: () => { closeSync(fd) },
@@ -1779,8 +1720,8 @@ async function runLocalClientEntryBody(
   const profileDaemonAdmin = createProfileDaemonAdmin(daemonAdminProfile)
   const processStartIdentity = readProcessStartDiagnostic()
   // Surface mode separates the terminal (owned by PiTui) from the structured
-  // telemetry channel (a private 0600 JSONL file). Qualification keeps the
-  // frozen JSONL control channel on stdin/stdout.
+  // telemetry channel (an owner-managed JSONL file, new files 0600).
+  // Qualification keeps the frozen JSONL control channel on stdin/stdout.
   const recordSink = options.mode === 'surface' ? createSurfaceRecordSink() : undefined
   // Surface mode never writes JSON to the terminal. With no explicitly injected
   // record file the sink is a silent, non-tty observation sink (never a
@@ -1870,8 +1811,8 @@ async function runLocalClientEntryBody(
   const diag = createEntryDiag('client', recordSink?.emit ?? (options.mode === 'surface' ? () => {} : undefined))
   if (import.meta.main) nameMainThread('xmdsh-client', options.dshAnchor, diag)
   /** Monotonic process-relative stamp for the shutdown qualification records.
-   *  Surface mode writes these ONLY to its private 0600 JSONL sink; the real
-   *  terminal never carries timing JSON. */
+   *  Surface mode writes these ONLY to its JSONL sink; the real terminal never
+   *  carries timing JSON. */
   const processStartedAt = performance.now()
   const elapsedMs = (): number => Math.round((performance.now() - processStartedAt) * 10) / 10
   const CLIENT_DISPOSE_DEADLINE_MS = 10_000
