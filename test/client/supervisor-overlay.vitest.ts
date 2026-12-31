@@ -124,7 +124,7 @@ function projectionInput(f: OverlayFixture, userOverlayPaths: readonly string[] 
   }
 }
 
-function verifyInput(f: OverlayFixture, overlayPath: string) {
+function verifyInput(f: OverlayFixture, overlayPath: string, platform: NodeJS.Platform = process.platform) {
   return {
     overlayPath,
     installAnchor: f.installAnchor,
@@ -132,7 +132,7 @@ function verifyInput(f: OverlayFixture, overlayPath: string) {
     profileName: f.profileName,
     profileDir: f.profileDir,
     pituiPackageRoot: f.pituiRoot,
-    platform: process.platform,
+    platform,
   }
 }
 
@@ -332,6 +332,24 @@ test('the stock first-party projection is the 219-row canonical overlay and roun
   }
   assert.deepEqual(snapshotTree(f.profileDir), before.profile, 'the projection never writes the profile')
   assert.deepEqual(snapshotTree(f.dshHome), before.home, 'the projection never writes the home layer')
+})
+
+test('win32 computes and verifies an eligible managed supervisor overlay projection', t => {
+  const f = createFixture(t)
+  const projection = computeSupervisorOverlayProjection(projectionInput(f, [], 'win32'))
+  assert.equal(projection.kind, 'eligible', projection.kind === 'eligible' ? '' : projection.reason)
+  if (projection.kind !== 'eligible') throw new Error('unreachable')
+  assert.equal(projection.entries.length, 219)
+  assert.deepEqual(projection.retainedUnknownIds, [])
+  assert.deepEqual(projection.protectedUserTouchedIds, [])
+  assert.ok(projection.entries.some(entry => entry.id === 'pwsh-sandbox'))
+  assert.ok(projection.entries.some(entry => entry.id === 'bash-sandbox'))
+  const file = writeOverlayFile(f, projection.content)
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path, 'win32'))
+  assert.equal(verified.ok, true)
+  if (!verified.ok) throw new Error('unreachable')
+  assert.equal(verified.path, file.path)
+  assert.deepEqual(verified.entries, projection.entries)
 })
 
 test('a provisioned official Computer Use profile projects and verifies both rows as disabled first-party entries', t => {
@@ -688,7 +706,7 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectProfile([{ insert: [{ id: '', name: '@example/empty-id' }] }], 'opaque-structure')
   resetPatches(f)
 
-  const unsupported = computeSupervisorOverlayProjection(projectionInput(f, [], 'win32'))
+  const unsupported = computeSupervisorOverlayProjection(projectionInput(f, [], 'freebsd' as NodeJS.Platform))
   assert.deepEqual(unsupported, { kind: 'ineligible', reason: 'unsupported-platform' })
   const badBundles = computeSupervisorOverlayProjection({
     ...projectionInput(f),
