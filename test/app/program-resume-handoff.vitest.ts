@@ -103,10 +103,7 @@ test('the admitted child environment writes exactly the matching handoff version
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',
-      managedOverlay: {
-        path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
-        sha256: 'a'.repeat(64),
-      },
+      managedOverlayPath: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json',
     },
   }
   const envV2: NodeJS.ProcessEnv = { PATH: '/bin', [PROGRAM_RESUME_HANDOFF_ENV]: '{"stale":true}' }
@@ -153,7 +150,7 @@ test('takeProgramResumeHandoff consumes both channels and fails closed when V1 a
   assert.deepEqual(scrubbed, { KEEP: '1' })
 })
 
-test('v2 handoff encoding and decoding enforce the strict nine-key managed overlay shape', () => {
+test('v2 handoff encoding and decoding enforce the strict nine-key flat managed overlay path shape', () => {
   const facts = {
     version: 2 as const,
     ownerPid: 4242,
@@ -163,17 +160,14 @@ test('v2 handoff encoding and decoding enforce the strict nine-key managed overl
     cwd: '/home/user/project',
     nodePath: '/usr/local/bin/node',
     cliPath: '/opt/dsh/lib/bin.js',
-    managedOverlay: {
-      path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
-      sha256: 'b'.repeat(64),
-    },
+    managedOverlayPath: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-fedcba9876543210.json',
   }
   const encoded = encodeProgramResumeHandoff(facts)
   const parsed = JSON.parse(encoded) as Record<string, unknown>
   assert.deepEqual(Object.keys(parsed), [
-    'version', 'ownerPid', 'home', 'profile', 'backend', 'cwd', 'nodePath', 'cliPath', 'managedOverlay',
+    'version', 'ownerPid', 'home', 'profile', 'backend', 'cwd', 'nodePath', 'cliPath', 'managedOverlayPath',
   ])
-  assert.deepEqual(Object.keys(parsed.managedOverlay as Record<string, unknown>), ['path', 'sha256'])
+  assert.equal(Object.keys(parsed).length, 9)
   assert.deepEqual(decodeProgramResumeHandoff(encoded), facts)
   assert.deepEqual(decodeProgramResumeHandoff(encoded, 2), facts)
   assert.equal(decodeProgramResumeHandoff(encoded, 1), undefined)
@@ -188,11 +182,14 @@ test('v2 handoff encoding and decoding enforce the strict nine-key managed overl
     cliPath: '/opt/dsh/lib/bin.js',
   })
   assert.equal(decodeProgramResumeHandoff(v1Encoded, 2), undefined)
-  assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, managedOverlay: { ...facts.managedOverlay, extra: 1 } })), undefined)
-  assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, managedOverlay: { ...facts.managedOverlay, path: '' } })), undefined)
-  assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, managedOverlay: { ...facts.managedOverlay, sha256: 'ABC' } })), undefined)
+  assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, managedOverlayPath: '' })), undefined)
+  assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, managedOverlayPath: 7 })), undefined)
   assert.equal(decodeProgramResumeHandoff(JSON.stringify({ ...parsed, extra: 1 })), undefined)
-  const { managedOverlay: _omitted, ...withoutOverlay } = parsed
+  const { managedOverlayPath: _omitted, ...withoutOverlay } = parsed
   void _omitted
   assert.equal(decodeProgramResumeHandoff(JSON.stringify(withoutOverlay)), undefined)
+  assert.equal(decodeProgramResumeHandoff(JSON.stringify({
+    ...withoutOverlay,
+    managedOverlay: { path: facts.managedOverlayPath, sha256: 'a'.repeat(64) },
+  })), undefined, 'the retired nested overlay shape is rejected')
 })

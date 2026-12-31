@@ -14,11 +14,9 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  formatManagedOverlayFilename,
-  hasManagedOverlayNamespace,
   inspectManagedSupervisorOverlayFile,
+  managedOverlayFilename,
   serializeCanonicalManagedOverlay,
-  sha256Hex,
   SUPERVISOR_OVERLAY_SCHEMA_VERSION,
   type ManagedSupervisorOverlayEntry,
 } from './schema.ts'
@@ -68,10 +66,7 @@ export interface ComputeSupervisorOverlayProjectionInput {
 export interface EligibleSupervisorOverlayProjection {
   readonly kind: 'eligible'
   readonly schemaVersion: typeof SUPERVISOR_OVERLAY_SCHEMA_VERSION
-  readonly dshVersion: string
-  readonly pituiVersion: string
   readonly filename: string
-  readonly sha256: string
   readonly content: string
   readonly entries: readonly ManagedSupervisorOverlayEntry[]
   readonly retainedUnknownIds: readonly string[]
@@ -106,9 +101,6 @@ export type ManagedSupervisorOverlayVerificationResult =
   | {
       readonly ok: true
       readonly path: string
-      readonly sha256: string
-      readonly dshVersion: string
-      readonly pituiVersion: string
       readonly entries: readonly ManagedSupervisorOverlayEntry[]
     }
   | {
@@ -289,17 +281,6 @@ function resolveOpaqueCarrierRoot(appBootRequire: NodeRequire, packageName: stri
     return undefined
   }
   return undefined
-}
-
-function readInstalledDshVersion(installAnchor: string): string | undefined {
-  try {
-    const manifest: unknown = JSON.parse(readFileSync(realpathSync(installAnchor), 'utf8'))
-    if (!isLooseRecord(manifest)) return undefined
-    if (manifest.name !== '@deepseek-ai/dsh' || !versionTokenAdmitted(manifest.version)) return undefined
-    return manifest.version
-  } catch {
-    return undefined
-  }
 }
 
 function readPituiVersion(packageRoot: string): string | undefined {
@@ -533,8 +514,9 @@ export function computeSupervisorOverlayProjection(
   if (!official.ok) return { kind: 'ineligible', reason: official.reason }
   const { appBoot, officialBundles, opaqueCarrierRoots, officialProvisionedById } = official
   const dshVersion = official.dshVersion
-  const pituiVersion = readPituiVersion(input.pituiPackageRoot)
-  if (pituiVersion === undefined) return { kind: 'ineligible', reason: 'invalid-package' }
+  if (readPituiVersion(input.pituiPackageRoot) === undefined) {
+    return { kind: 'ineligible', reason: 'invalid-package' }
+  }
 
   if (!checkProfileIdentity(appBoot, input.profileName, input.dshHome, input.profileDir)) {
     return { kind: 'ineligible', reason: 'invalid-profile' }
@@ -798,8 +780,7 @@ export function computeSupervisorOverlayProjection(
   } catch {
     return { kind: 'ineligible', reason: 'verification-failed' }
   }
-  const sha256 = sha256Hex(content)
-  const filename = formatManagedOverlayFilename(dshVersion, pituiVersion, sha256)
+  const filename = managedOverlayFilename(content)
 
   const projectedWarnings: string[] = []
   let projectedRaw: unknown[]
@@ -841,10 +822,7 @@ export function computeSupervisorOverlayProjection(
   return {
     kind: 'eligible',
     schemaVersion: SUPERVISOR_OVERLAY_SCHEMA_VERSION,
-    dshVersion,
-    pituiVersion,
     filename,
-    sha256,
     content,
     entries: disableEntries,
     retainedUnknownIds,
@@ -859,16 +837,7 @@ export function computeSupervisorOverlayProjection(
 export function verifyManagedSupervisorOverlayFile(
   input: VerifyManagedSupervisorOverlayFileInput,
 ): ManagedSupervisorOverlayVerificationResult {
-  const dshVersion = readInstalledDshVersion(input.installAnchor)
-  const pituiVersion = readPituiVersion(input.pituiPackageRoot)
-  if (dshVersion === undefined || pituiVersion === undefined) {
-    return {
-      ok: false,
-      looksManaged: hasManagedOverlayNamespace(input.overlayPath),
-      reason: 'version-mismatch',
-    }
-  }
-  const inspected = inspectManagedSupervisorOverlayFile(input.overlayPath, { dshVersion, pituiVersion })
+  const inspected = inspectManagedSupervisorOverlayFile(input.overlayPath)
   if (!inspected.ok) return inspected
   const projection = computeSupervisorOverlayProjection({
     installAnchor: input.installAnchor,
@@ -882,17 +851,12 @@ export function verifyManagedSupervisorOverlayFile(
   if (projection.kind !== 'eligible') {
     return { ok: false, looksManaged: true, reason: 'projection-ineligible', detail: projection.reason }
   }
-  if (basename(inspected.path) !== projection.filename
-    || inspected.sha256 !== projection.sha256
-    || inspected.content !== projection.content) {
+  if (basename(inspected.path) !== projection.filename || inspected.content !== projection.content) {
     return { ok: false, looksManaged: true, reason: 'projection-mismatch' }
   }
   return {
     ok: true,
     path: inspected.path,
-    sha256: inspected.sha256,
-    dshVersion,
-    pituiVersion,
-    entries: inspected.entries,
+    entries: projection.entries,
   }
 }

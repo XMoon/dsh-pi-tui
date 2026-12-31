@@ -11,15 +11,14 @@ export {
   MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES,
   SUPERVISOR_OVERLAY_NAMESPACE_SEGMENTS,
   SUPERVISOR_OVERLAY_SCHEMA_VERSION,
-  formatManagedOverlayFilename,
   hasManagedOverlayNamespace,
   inspectManagedSupervisorOverlayFile,
-  parseCanonicalManagedOverlay,
-  parseManagedOverlayFilename,
+  isManagedOverlayFilename,
+  isSafeManagedOverlayPath,
+  managedOverlayFilename,
   serializeCanonicalManagedOverlay,
   type ManagedOverlayFileInspection,
   type ManagedSupervisorOverlayEntry,
-  type ParsedManagedOverlayFilename,
 } from './schema.ts'
 export {
   computeSupervisorOverlayProjection,

@@ -20,11 +20,11 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { constants as osConstants } from 'node:os'
 import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { installedPackageRootFromEntry, readBundleVersion, readInstalledDshVersion } from './local-scope.ts'
+import { installedPackageRootFromEntry, readInstalledDshVersion } from './local-scope.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { createEntryDiag } from './entry-control.ts'
 import type {
@@ -40,7 +40,11 @@ import type {
 } from '../../startup.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { daemonProgramResumeCapability } from '../../client/program-resume/target.ts'
-import { inspectManagedSupervisorOverlayFile, MANAGED_FAST_RETRY_HINT } from '../../client/supervisor-overlay/index.ts'
+import {
+  hasManagedOverlayNamespace,
+  isManagedOverlayFilename,
+  MANAGED_FAST_RETRY_HINT,
+} from '../../client/supervisor-overlay/index.ts'
 import { admitProgramResume } from '../program-resume-admission.ts'
 import { applyProgramResumeChildEnvironment } from './program-resume-child.ts'
 import {
@@ -927,20 +931,10 @@ export function apply(ctx: Context): void {
       }))
   const env = buildChildEnvironment(profileContext, encodeLaunchEnvelope(startup), process.env)
   if (programResume !== undefined) applyProgramResumeChildEnvironment(env, programResume)
-  let managedFastOverlay = false
-  if (profileContext.overlayPaths.length >= 1) {
-    try {
-      const overlayPath = profileContext.overlayPaths[0]
-      if (overlayPath !== undefined) {
-        managedFastOverlay = inspectManagedSupervisorOverlayFile(overlayPath, {
-          dshVersion: readInstalledDshVersion(profileContext.installAnchor),
-          pituiVersion: readBundleVersion(packageRoot),
-        }).ok
-      }
-    } catch {
-      managedFastOverlay = false
-    }
-  }
+  const managedFastOverlayPath = profileContext.overlayPaths[0]
+  const managedFastOverlay = managedFastOverlayPath !== undefined
+    && hasManagedOverlayNamespace(managedFastOverlayPath)
+    && isManagedOverlayFilename(basename(managedFastOverlayPath))
   // Qualification-only (env-gated) runtime Loader-state dump: writes every entry's
   // EVALUATED `disabled` + fiber state from the real supervisor Context, so the
   // isolation proof reads real admission state, not composed config strings.

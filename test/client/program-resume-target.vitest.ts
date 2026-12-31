@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { chmodSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'vitest'
 import { encodeProgramResumeHandoff } from '../../src/client/program-resume/handoff.ts'
-import { formatManagedOverlayFilename } from '../../src/client/supervisor-overlay/index.ts'
+import { managedOverlayFilename } from '../../src/client/supervisor-overlay/index.ts'
 import {
   clientProgramResumeCapability,
   clientProgramResumeWithdrawal,
@@ -259,17 +258,16 @@ test('the daemon handoff validates the official scope, owner, v1 facts and env p
   assert.ok(clientProgramResumeCapability({ ...base, isReexec: true, parentPid: 9999 }))
 })
 
-function managedOverlayFile(f: Fixture): { readonly path: string; readonly sha: string; readonly content: string } {
+function managedOverlayFile(f: Fixture): { readonly path: string; readonly content: string } {
   const root = realpathSync(f.root)
   const dir = join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const content = '[{"id":"a","name":"b","disabled":true}]\n'
-  const sha = createHash('sha256').update(content).digest('hex')
-  const path = join(dir, formatManagedOverlayFilename('0.2.2-rc.5', '0.8.0', sha))
+  const path = join(dir, managedOverlayFilename(content))
   writeFileSync(path, content)
   chmodSync(path, 0o600)
-  return { path, sha, content }
+  return { path, content }
 }
 
 test('one verified managed overlay yields a v2 daemon capability and the exact 11-element target argv', t => {
@@ -283,7 +281,7 @@ test('one verified managed overlay yields a v2 daemon capability and the exact 1
     pituiPackageRoot: '/pitui/root',
     verifyManagedOverlay: input => {
       verifyCalls.push({ ...input })
-      return { ok: true, path: managed.path, sha256: managed.sha }
+      return { ok: true, path: managed.path }
     },
   }))
   assert.ok(capability)
@@ -308,7 +306,7 @@ test('one verified managed overlay yields a v2 daemon capability and the exact 1
       cwd: f.cwd,
       nodePath: process.execPath,
       cliPath: f.entry,
-      managedOverlay: { path: managed.path, sha256: managed.sha },
+      managedOverlayPath: managed.path,
     },
   })
   assert.deepEqual(programResumeTarget(capability, SESSION), {
@@ -342,7 +340,7 @@ test('multiple overlays, user overlays and rejected managed overlays fail closed
   const rejectedReasons: string[] = []
   const verifyOk = () => {
     verifyCalls += 1
-    return { ok: true as const, path: managed.path, sha256: managed.sha }
+    return { ok: true as const, path: managed.path }
   }
   assert.equal(daemonProgramResumeCapability(daemonInput(f, inherited, {
     profileContext: { ...profileContext, overlayPaths: [managed.path, join(f.root, 'user.patch.yml')] },
@@ -364,11 +362,11 @@ test('multiple overlays, user overlays and rejected managed overlays fail closed
   const managedRejected = daemonProgramResumeCapability(daemonInput(f, inherited, {
     profileContext: { ...profileContext, overlayPaths: [managed.path] },
     pituiPackageRoot: '/pitui/root',
-    verifyManagedOverlay: () => ({ ok: false, looksManaged: true, reason: 'digest-mismatch' }),
+    verifyManagedOverlay: () => ({ ok: false, looksManaged: true, reason: 'projection-mismatch' }),
     onManagedOverlayRejected: reason => { rejectedReasons.push(reason) },
   }))
   assert.equal(managedRejected, undefined)
-  assert.deepEqual(rejectedReasons, ['digest-mismatch'], 'a managed-shaped failure reports exactly one reason')
+  assert.deepEqual(rejectedReasons, ['projection-mismatch'], 'a managed-shaped failure reports exactly one reason')
 
   let noTokenVerifyCalls = 0
   const noToken = daemonProgramResumeCapability(daemonInput(f, launchFrom({}), {
@@ -376,7 +374,7 @@ test('multiple overlays, user overlays and rejected managed overlays fail closed
     pituiPackageRoot: '/pitui/root',
     verifyManagedOverlay: () => {
       noTokenVerifyCalls += 1
-      return { ok: true, path: managed.path, sha256: managed.sha }
+      return { ok: true, path: managed.path }
     },
   }))
   assert.equal(noToken, undefined)
@@ -400,13 +398,13 @@ test('multiple overlays, user overlays and rejected managed overlays fail closed
     pituiPackageRoot: '/pitui/root',
     verifyManagedOverlay: () => {
       badTokenVerifyCalls += 1
-      return { ok: true, path: managed.path, sha256: managed.sha }
+      return { ok: true, path: managed.path }
     },
   })), undefined, 'remaining existing guards reject before verification')
   assert.equal(badTokenVerifyCalls, 0)
 })
 
-test('the v2 Client channel re-verifies the local managed overlay and rejects drift, permissions, symlinks and version mismatches', t => {
+test('the v2 Client channel validates only the managed overlay path boundary without reading content', t => {
   const f = fixture(t)
   const managed = managedOverlayFile(f)
   const facts = {
@@ -418,7 +416,7 @@ test('the v2 Client channel re-verifies the local managed overlay and rejects dr
     cwd: f.cwd,
     nodePath: process.execPath,
     cliPath: f.entry,
-    managedOverlay: { path: managed.path, sha256: managed.sha },
+    managedOverlayPath: managed.path,
   }
   const handoff = encodeProgramResumeHandoff(facts)
   assert.equal(Object.keys(JSON.parse(handoff)).length, 9)
@@ -440,7 +438,7 @@ test('the v2 Client channel re-verifies the local managed overlay and rejects dr
   assert.ok(capability)
   assert.equal(capability.facts.version, 2)
   if (capability.facts.version === 2) {
-    assert.deepEqual(capability.facts.managedOverlay, { path: managed.path, sha256: managed.sha })
+    assert.equal(capability.facts.managedOverlayPath, managed.path)
   }
   assert.deepEqual(programResumeTarget(capability, SESSION)?.argv, [
     '/usr/bin/env', `DSH_HOME=${realpathSync(f.home)}`, 'DSH_PI_TUI_BACKEND=daemon',
@@ -468,11 +466,19 @@ test('the v2 Client channel re-verifies the local managed overlay and rejects dr
   }), undefined, 'v1 JSON on the v2 channel is rejected')
 
   writeFileSync(managed.path, '[{"id":"tampered","name":"b","disabled":true}]\n')
-  assert.equal(clientProgramResumeCapability(base), undefined, 'tampered content fails the digest check')
-  writeFileSync(managed.path, managed.content)
+  assert.ok(clientProgramResumeCapability(base), 'the Client trusts the Supervisor projection and never re-reads content')
+  chmodSync(managed.path, 0o000)
+  assert.ok(clientProgramResumeCapability(base), 'the path check never opens or reads the file')
   chmodSync(managed.path, 0o644)
   assert.equal(clientProgramResumeCapability(base), undefined, 'group/other-readable permissions are rejected')
   chmodSync(managed.path, 0o600)
+
+  const ctlDir = join(realpathSync(f.root), 'dsh-pi-ctl')
+  chmodSync(ctlDir, 0o755)
+  assert.ok(clientProgramResumeCapability(base), 'ctlDir 0755 is allowed')
+  chmodSync(ctlDir, 0o775)
+  assert.equal(clientProgramResumeCapability(base), undefined, 'ctlDir 0775 is rejected')
+  chmodSync(ctlDir, 0o700)
 
   const outside = join(realpathSync(f.root), 'managed-outside.json')
   renameSync(managed.path, outside)
@@ -486,7 +492,21 @@ test('the v2 Client channel re-verifies the local managed overlay and rejects dr
     ...base,
     handoff: encodeProgramResumeHandoff({
       ...facts,
-      managedOverlay: { path: join(realpathSync(f.root), 'outside.json'), sha256: managed.sha },
+      managedOverlayPath: join(realpathSync(f.root), 'outside.json'),
     }),
   }), undefined, 'a path outside the managed namespace is rejected')
+  assert.equal(clientProgramResumeCapability({
+    ...base,
+    handoff: encodeProgramResumeHandoff({
+      ...facts,
+      managedOverlayPath: join(realpathSync(f.root), 'dsh-pi-ctl', 'startup-overlays', 'v1', 'file.json'),
+    }),
+  }), undefined, 'a non-managed filename inside the namespace is rejected')
+  assert.equal(clientProgramResumeCapability({
+    ...base,
+    handoff: encodeProgramResumeHandoff({
+      ...facts,
+      managedOverlayPath: 'dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json',
+    }),
+  }), undefined, 'a relative managed-shaped path is rejected')
 })

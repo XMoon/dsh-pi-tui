@@ -2188,7 +2188,7 @@ test('the replacement child environment negotiates v1/v2 independently and never
       cliPath: '/opt/dsh/lib/bin.js',
     },
   }
-  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json'
+  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json'
   const v2 = {
     token: 'dummy-token-replace-me',
     facts: {
@@ -2200,7 +2200,7 @@ test('the replacement child environment negotiates v1/v2 independently and never
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',
-      managedOverlay: { path: managedPath, sha256: 'a'.repeat(64) },
+      managedOverlayPath: managedPath,
     },
   }
   const source = {
@@ -2317,7 +2317,7 @@ test('finishClientEntryShutdown revalidates the managed-overlay handoff marker b
 })
 
 test('automatic Host replacement forwards a v2 managed-overlay handoff only to a managed-capable target', async t => {
-  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json'
+  const managedPath = '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-fedcba9876543210.json'
   const capability = {
     token: 'automatic-managed-resume-token',
     facts: {
@@ -2329,7 +2329,7 @@ test('automatic Host replacement forwards a v2 managed-overlay handoff only to a
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',
-      managedOverlay: { path: managedPath, sha256: 'a'.repeat(64) },
+      managedOverlayPath: managedPath,
     },
   }
   for (const managedCapable of [true, false]) {
@@ -2395,10 +2395,7 @@ test('an accepted reload retires the supervisor record instead of downgrading a 
     facts: {
       version: 2 as const,
       ...factsBase,
-      managedOverlay: {
-        path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
-        sha256: 'a'.repeat(64),
-      },
+      managedOverlayPath: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json',
     },
   }
   let clears = 0
@@ -2453,10 +2450,7 @@ test('the production accepted-reload hook commits recovery facts and clears an i
       cwd: '/home/user/project',
       nodePath: '/usr/local/bin/node',
       cliPath: '/opt/dsh/lib/bin.js',
-      managedOverlay: {
-        path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
-        sha256: 'a'.repeat(64),
-      },
+      managedOverlayPath: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/overlay-fedcba9876543210.json',
     },
   }
   const acceptedBase: ClientReexecIntent = {

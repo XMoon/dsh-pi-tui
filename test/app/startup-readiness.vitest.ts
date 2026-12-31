@@ -22,14 +22,13 @@
 
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
-import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyStartup, TUI_STARTUP_SERVICE, TUI_DAEMON_STARTUP_SERVICE } from '../../src/startup.ts'
 import {
-  formatManagedOverlayFilename,
   MANAGED_FAST_RETRY_HINT,
+  managedOverlayFilename,
   serializeCanonicalManagedOverlay,
 } from '../../src/client/supervisor-overlay/index.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
@@ -253,54 +252,25 @@ test('an ordinary CLI that merely inherits the host role string still delivers t
   assert.deepEqual(exitCodes, [1], 'the role string alone is not Host-entry admission')
 })
 
-function fakeInstalledDsh(t: TestContext, version: string): { readonly restore: () => void } {
-  const root = realpathSync(testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-dsh-'))
-  const dshDir = join(root, 'node_modules', '@deepseek-ai', 'dsh')
-  mkdirSync(join(dshDir, 'bin'), { recursive: true })
-  writeFileSync(join(dshDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version }))
-  const bin = join(dshDir, 'bin', 'dsh')
-  writeFileSync(bin, '')
-  const previous = process.argv[1]
-  process.argv[1] = bin
-  return {
-    restore: () => {
-      if (previous === undefined) delete (process.argv as unknown as { 1?: string })[1]
-      else process.argv[1] = previous
-    },
-  }
-}
-
 function managedOverlayFixture(t: TestContext, options: {
-  readonly dshVersion: string
-  readonly pituiVersion: string
   readonly content?: string
-  readonly filenameVersion?: { readonly dsh?: string; readonly pitui?: string }
   readonly mode?: number
-}): string {
-  const root = realpathSync(testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-overlay-'))
+} = {}): string {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-overlay-')
   const dir = join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
   const content = options.content ?? serializeCanonicalManagedOverlay([
     { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', disabled: true },
   ])
-  const sha = createHash('sha256').update(content).digest('hex')
-  const filename = formatManagedOverlayFilename(
-    options.filenameVersion?.dsh ?? options.dshVersion,
-    options.filenameVersion?.pitui ?? options.pituiVersion,
-    sha,
-  )
-  const filePath = join(dir, filename)
+  const filePath = join(dir, managedOverlayFilename(content))
   writeFileSync(filePath, content)
   chmodSync(filePath, options.mode ?? 0o600)
   return filePath
 }
 
-test('a missing launcher under a verified managed fast overlay appends the actionable --no-fast retry hint', (t) => {
-  const dshVersion = '0.4.0-rc.2'
-  const pituiVersion = (JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version: string }).version
-  const overlayPath = managedOverlayFixture(t, { dshVersion, pituiVersion })
-  const launcher = fakeInstalledDsh(t, dshVersion)
+test('a missing launcher under a managed fast overlay path appends the actionable --no-fast retry hint', (t) => {
+  const overlayPath = managedOverlayFixture(t)
   const readiness = new LauncherReadiness()
   const exitCodes: number[] = []
   const stderr = captureStderr()
@@ -309,7 +279,6 @@ test('a missing launcher under a verified managed fast overlay appends the actio
     readiness.commit()
   } finally {
     stderr.restore()
-    launcher.restore()
   }
   const text = stderr.lines.join('')
   assert.deepEqual(exitCodes, [1])
@@ -319,51 +288,36 @@ test('a missing launcher under a verified managed fast overlay appends the actio
   assert.match(text, /If this launch used fast startup, retry with: dsh-pi-ctl --no-fast \(keeping your original arguments\)\./u)
 })
 
-test('an ordinary launch, a user overlay and a damaged managed overlay keep the original missing-launcher message', (t) => {
-  const dshVersion = '0.4.0-rc.2'
-  const pituiVersion = (JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version: string }).version
-  const launcher = fakeInstalledDsh(t, dshVersion)
+test('an ordinary launch, a user overlay and a non-managed path keep the original missing-launcher message', (t) => {
   const cases: Array<{ readonly name: string; readonly overlayPaths: readonly string[] }> = []
-  const root = realpathSync(testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-user-overlay-'))
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('startup-readiness-user-overlay-')
   const userOverlay = join(root, 'user.patch.yml')
   writeFileSync(userOverlay, '[]\n')
   cases.push({ name: 'ordinary launch', overlayPaths: [] })
   cases.push({ name: 'user overlay', overlayPaths: [userOverlay] })
   cases.push({
-    name: 'damaged managed content',
-    overlayPaths: [managedOverlayFixture(t, { dshVersion, pituiVersion, content: '[]\n' })],
+    name: 'managed namespace with non-overlay filename',
+    overlayPaths: [join(root, 'dsh-pi-ctl', 'startup-overlays', 'v1', 'file.json')],
   })
   cases.push({
-    name: 'wide managed permissions',
-    overlayPaths: [managedOverlayFixture(t, { dshVersion, pituiVersion, mode: 0o644 })],
+    name: 'relative managed-shaped path',
+    overlayPaths: ['dsh-pi-ctl/startup-overlays/v1/overlay-0123456789abcdef.json'],
   })
-  cases.push({
-    name: 'wrong managed version',
-    overlayPaths: [managedOverlayFixture(t, {
-      dshVersion,
-      pituiVersion,
-      filenameVersion: { dsh: '0.3.0-rc.1' },
-    })],
-  })
-  try {
-    for (const scenario of cases) {
-      const readiness = new LauncherReadiness()
-      const exitCodes: number[] = []
-      const stderr = captureStderr()
-      try {
-        mountStartup(t, readiness, exitCodes, { overlayPaths: scenario.overlayPaths })
-        readiness.commit()
-      } finally {
-        stderr.restore()
-      }
-      const text = stderr.lines.join('')
-      assert.deepEqual(exitCodes, [1], scenario.name)
-      assert.match(text, /daemon launcher row did not mount/u, scenario.name)
-      assert.match(text, /--profile tui-custom/u, scenario.name)
-      assert.equal(text.includes('--no-fast'), false, `${scenario.name}: the fast hint must not be shown`)
-      assert.equal(text.includes('fast startup'), false, `${scenario.name}: the fast hint must not be shown`)
+  for (const scenario of cases) {
+    const readiness = new LauncherReadiness()
+    const exitCodes: number[] = []
+    const stderr = captureStderr()
+    try {
+      mountStartup(t, readiness, exitCodes, { overlayPaths: scenario.overlayPaths })
+      readiness.commit()
+    } finally {
+      stderr.restore()
     }
-  } finally {
-    launcher.restore()
+    const text = stderr.lines.join('')
+    assert.deepEqual(exitCodes, [1], scenario.name)
+    assert.match(text, /daemon launcher row did not mount/u, scenario.name)
+    assert.match(text, /--profile tui-custom/u, scenario.name)
+    assert.equal(text.includes('--no-fast'), false, `${scenario.name}: the fast hint must not be shown`)
+    assert.equal(text.includes('fast startup'), false, `${scenario.name}: the fast hint must not be shown`)
   }
 })

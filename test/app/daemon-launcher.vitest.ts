@@ -11,7 +11,6 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
 import { EventEmitter } from 'node:events'
-import { createHash } from 'node:crypto'
 import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -36,8 +35,8 @@ import {
   PROGRAM_RESUME_TOKEN_ENV,
 } from '../../src/client/program-resume/handoff.ts'
 import {
-  formatManagedOverlayFilename,
   MANAGED_FAST_RETRY_HINT,
+  managedOverlayFilename,
   serializeCanonicalManagedOverlay,
 } from '../../src/client/supervisor-overlay/index.ts'
 
@@ -908,7 +907,7 @@ test('apply resolves packageRoot/dshVersion lazily for control while sibling ent
   }
 })
 
-test('the daemon launcher appends the --no-fast hint only when the launch carried a verified managed fast overlay', async (t: TestContext) => {
+test('the daemon launcher appends the --no-fast hint only when the launch carried a managed fast overlay path', async (t: TestContext) => {
   const reason = process.platform === 'win32' ? 'POSIX deleted-cwd spawn failure' : false
   if (reason) {
     t.skip(reason)
@@ -916,43 +915,38 @@ test('the daemon launcher appends the --no-fast hint only when the launch carrie
   }
   const life = testLifecycle({ after: t.onTestFinished })
   const root = realpathSync(life.tempDir('m62a-managed-fast-'))
-  const dshVersion = '0.4.0-rc.2'
-  const pituiVersion = (JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version: string }).version
   const packageRoot = join(root, 'pkg')
   mkdirSync(join(packageRoot, 'dist'), { recursive: true })
   writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({
     name: '@xmoon76/dsh-pi-tui',
-    version: pituiVersion,
+    version: '0.0.0-test',
   }))
   writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
   const installAnchor = join(root, 'dsh-install', 'package.json')
-  mkdirSync(join(root, 'dsh-install'), { recursive: true })
-  writeFileSync(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: dshVersion }))
   const content = serializeCanonicalManagedOverlay([
     { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', disabled: true },
   ])
-  const digest = createHash('sha256').update(content).digest('hex')
-  const managedFilename = formatManagedOverlayFilename(dshVersion, pituiVersion, digest)
+  const managedFilename = managedOverlayFilename(content)
 
   interface Scenario {
     readonly name: string
     readonly expectHint: boolean
     readonly overlayPaths: (profileDir: string) => readonly string[]
   }
-  function writeManagedFile(name: string, mode: number): string {
+  function writeManagedFile(name: string): string {
     const dir = join(root, name, 'dsh-pi-ctl', 'startup-overlays', 'v1')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
     const path = join(dir, managedFilename)
     writeFileSync(path, content)
-    chmodSync(path, mode)
+    chmodSync(path, 0o600)
     return path
   }
   const scenarios: Scenario[] = [
     {
-      name: 'verified managed fast overlay',
+      name: 'managed fast overlay path',
       expectHint: true,
-      overlayPaths: () => [writeManagedFile('managed', 0o600)],
+      overlayPaths: () => [writeManagedFile('managed')],
     },
     {
       name: 'normal launch',
@@ -969,9 +963,9 @@ test('the daemon launcher appends the --no-fast hint only when the launch carrie
       },
     },
     {
-      name: 'damaged managed overlay',
+      name: 'managed namespace with non-overlay filename',
       expectHint: false,
-      overlayPaths: () => [writeManagedFile('damaged', 0o644)],
+      overlayPaths: () => [join(root, 'bad-name', 'dsh-pi-ctl', 'startup-overlays', 'v1', 'file.json')],
     },
   ]
 
