@@ -36,6 +36,7 @@
 
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { authorizeSvg, type SvgFact } from './svg.ts'
+import type { SvgAdmissionOk } from './svg-admission.ts'
 import type { ChartFact } from './chart.ts'
 import { visualParts } from './visual-facts.ts'
 import { parseVisualReferenceLine, VISUAL_REFERENCE_PREFIX, visualReference } from './reference.ts'
@@ -221,6 +222,8 @@ export interface VisualSource {
    * SVG admission decided); present only with `svgSource`. A renderer reuses
    * this value instead of re-running admission. */
   readonly svgAdmissionWidth: number | undefined
+  /** The verified admission of the same `svgSource`, when present. */
+  readonly svgAdmission?: SvgAdmissionOk
 }
 
 /** The parsed and structurally validated publication receipt. */
@@ -482,6 +485,7 @@ function qualifySource(call: IndexedCall): QualifiedSource | undefined {
       svg: fact,
       svgSource: authorization.source,
       svgAdmissionWidth: authorization.admission.width,
+      svgAdmission: authorization.admission,
     },
     epoch: call.epoch,
   }

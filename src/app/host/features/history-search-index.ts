@@ -612,23 +612,25 @@ export class HistorySearchIndex {
       let inspected: SchemaState | undefined
       if (!created) {
         let probe: DatabaseSync | undefined
+        let probeCorruption: unknown
         try {
           probe = new DatabaseSync(dbPath, { readOnly: true })
           inspected = inspectSchema(probe)
         } catch (error) {
           // A WAL that needs recovery can refuse a read-only open; that is not
-          // a corruption verdict. Corruption is quarantined here; any other
-          // failure falls through to the bounded read-write validation once.
-          if (isCorruptionError(error)) {
-            if (quarantined) {
-              throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine', { cause: error })
-            }
-            quarantineDatabaseFile(dbPath)
-            quarantined = true
-            continue
-          }
+          // a corruption verdict. Record corruption and quarantine only after
+          // the probe closes: Windows cannot rename an open SQLite file.
+          if (isCorruptionError(error)) probeCorruption = error
         } finally {
           probe?.close()
+        }
+        if (probeCorruption !== undefined) {
+          if (quarantined) {
+            throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine', { cause: probeCorruption })
+          }
+          quarantineDatabaseFile(dbPath)
+          quarantined = true
+          continue
         }
         if (inspected === 'foreign') {
           throw new HistorySearchIndexUnavailableError('the derived history index path holds a foreign database')

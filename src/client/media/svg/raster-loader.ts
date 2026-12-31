@@ -24,6 +24,7 @@
 import type { SvgRasterize } from './rasterize.ts'
 
 import { isRetryableRasterFailure } from './rasterize.ts'
+import type { SvgAdmissionOk } from '../../../domain/visual/svg-admission.ts'
 
 /** One source's display state as a render component sees it. */
 export type SvgRasterState =
@@ -41,6 +42,7 @@ interface Queued {
   readonly key: string
   readonly digest: string
   readonly source: string
+  readonly admission?: SvgAdmissionOk
   readonly targetWidth: number
   readonly entry: Entry
 }
@@ -131,11 +133,11 @@ export class SvgRasterLoader {
    * A repeated call while the rebuilt request is in flight finds a `loading`
    * entry and returns false, so keyboard repeat cannot stack requests.
    */
-  retryFailed(digest: string, source: string, targetWidth: number): boolean {
+  retryFailed(digest: string, source: string, targetWidth: number, admission?: SvgAdmissionOk): boolean {
     if (!this.canRetryFailed(digest, targetWidth)) return false
     const key = variantKey(digest, targetWidth)
     this.entries.delete(key)
-    this.load(digest, source, targetWidth)
+    this.load(digest, source, targetWidth, admission)
     return true
   }
 
@@ -146,7 +148,7 @@ export class SvgRasterLoader {
    * @param source - the admitted SVG text.
    * @param targetWidth - the requested raster width in pixels.
    */
-  load(digest: string, source: string, targetWidth: number): void {
+  load(digest: string, source: string, targetWidth: number, admission?: SvgAdmissionOk): void {
     const width = Math.max(1, Math.floor(targetWidth))
     const key = variantKey(digest, width)
     // A live demand that saw its entry evicted is terminal for this epoch;
@@ -156,7 +158,14 @@ export class SvgRasterLoader {
     if (this.terminalEvictions.has(key) || this.entries.has(key)) return
     const entry: Entry = { controller: new AbortController(), state: { state: 'loading' } }
     this.entries.set(key, entry)
-    this.queue.push({ key, digest, source, targetWidth: width, entry })
+    this.queue.push({
+      key,
+      digest,
+      source,
+      ...(admission === undefined ? {} : { admission }),
+      targetWidth: width,
+      entry,
+    })
     this.evict()
     this.pump()
   }
@@ -219,7 +228,11 @@ export class SvgRasterLoader {
       }
       this.active = next
       const epoch = this.epoch
-      this.rasterize(next.source, { targetWidth: next.targetWidth, signal: next.entry.controller.signal }).then((result) => {
+      this.rasterize(next.source, {
+        targetWidth: next.targetWidth,
+        signal: next.entry.controller.signal,
+        ...(next.admission === undefined ? {} : { admission: next.admission }),
+      }).then((result) => {
         this.settle(next, epoch, {
           state: 'ready', base64: result.base64, widthPx: result.widthPx, heightPx: result.heightPx,
         })

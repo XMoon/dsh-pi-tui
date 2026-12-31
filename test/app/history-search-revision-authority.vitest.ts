@@ -28,7 +28,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, vi } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -272,6 +272,28 @@ test('static install facts are cached per anchor while a malformed manifest surf
     await assert.rejects(capture(malformedFixture), SyntaxError)
   } finally {
     await malformedFixture.dispose()
+  }
+})
+
+test('an unreadable static manifest surfaces EACCES instead of an ineligible verdict', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    t.skip('requires POSIX non-root permission enforcement')
+    return
+  }
+  const life = testLifecycle({ after: t.onTestFinished })
+  const fixture = await mountAuthorityFixture(life, {
+    root: life.tempDir('dsh-history-q-eacces-root-'),
+    provider: 'real',
+  })
+  try {
+    chmodSync(fixture.anchorManifestPath, 0o000)
+    await assert.rejects(
+      capture(fixture),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === 'EACCES',
+    )
+  } finally {
+    chmodSync(fixture.anchorManifestPath, 0o600)
+    await fixture.dispose()
   }
 })
 

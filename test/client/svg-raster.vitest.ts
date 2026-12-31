@@ -398,6 +398,31 @@ test('a carried verified SVG admission skips the rasterizer\'s second SAX parse'
     'a carried admission avoids the second full SAX security/budget parse')
 })
 
+test('the loader carries the verified admission through load and retryFailed', async () => {
+  const admission = admitSvg(SVG_SOURCE)
+  assert.equal(admission.ok, true)
+  if (!admission.ok) return
+  const seen: Array<unknown> = []
+  let fail = true
+  const loader = new SvgRasterLoader(async (_source, options) => {
+    seen.push(options.admission)
+    if (fail) {
+      fail = false
+      throw timeoutFailure()
+    }
+    return { png: new Uint8Array(), base64: TINY_PNG_BASE64, widthPx: 1, heightPx: 1 }
+  })
+  loader.subscribe('digest-admission', 64, () => {})
+  loader.load('digest-admission', SVG_SOURCE, 64, admission)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(seen[0], admission)
+  assert.equal(loader.canRetryFailed('digest-admission', 64), true)
+  assert.equal(loader.retryFailed('digest-admission', SVG_SOURCE, 64, admission), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(seen[1], admission, 'retryFailed hands the same-source admission to the rebuilt request')
+  loader.dispose()
+})
+
 test('the raster timeout renders the worker milestones in the order the parent observed them', { skip: nativeRasterSkip, timeout: 25000 }, async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   t.onTestFinished(() => { vi.useRealTimers() })

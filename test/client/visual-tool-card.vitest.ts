@@ -18,6 +18,7 @@ import { TranscriptFolder } from '../../src/transcript.ts'
 import { TuiApp } from '../../src/tui-app.ts'
 import { chartContentBlocks, chartFactFromArgs } from '../../src/domain/visual/chart.ts'
 import { svgContentBlocks, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
+import { admitSvg, type SvgAdmissionOk } from '../../src/domain/visual/svg-admission.ts'
 import { SvgRasterLoader } from '../../src/client/media/svg/raster-loader.ts'
 import { resetCapabilitiesCache, setCapabilities } from '@xmoon76/pi-tui'
 import { setAssistantVisualPresentation } from '../../src/domain/visual/presentation.ts'
@@ -140,8 +141,10 @@ test('the SVG card always shows the description; a matching credential adds the 
   // terminal's detected capability: a no-TTY/CI parent must still pass.
   setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
   const requests: string[] = []
-  const loader = new SvgRasterLoader(async (source) => {
+  const admissions: Array<SvgAdmissionOk | undefined> = []
+  const loader = new SvgRasterLoader(async (source, options) => {
     requests.push(source)
+    admissions.push(options.admission)
     return { png: new Uint8Array(), base64: TINY_PNG_BASE64, widthPx: 1, heightPx: 1 }
   })
   const { vt, app } = mountApp({ svgRasterLoader: loader })
@@ -158,6 +161,8 @@ test('the SVG card always shows the description; a matching credential adds the 
   // The pane detected inline images in this environment: the matching
   // credential fires exactly ONE request for the admitted source.
   assert.deepEqual(requests, [SVG_SOURCE], 'the admitted source is the only raster input')
+  assert.deepEqual(admissions, [admitSvg(SVG_SOURCE)],
+    'the direct card forwards the authorization admission to the raster request')
   app.stop()
 })
 
@@ -383,8 +388,10 @@ test('a blocked chart/SVG result with copied visual content never draws', async 
 test('a PTC SVG child gets the same raster path with a fixed image budget', async () => {
   setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
   const requests: string[] = []
-  const loader = new SvgRasterLoader(async (source) => {
+  const admissions: Array<SvgAdmissionOk | undefined> = []
+  const loader = new SvgRasterLoader(async (source, options) => {
     requests.push(source)
+    admissions.push(options.admission)
     return { png: new Uint8Array(), base64: TINY_PNG_BASE64, widthPx: 1, heightPx: 1 }
   })
   const { vt, app } = mountApp({ svgRasterLoader: loader })
@@ -404,6 +411,8 @@ test('a PTC SVG child gets the same raster path with a fixed image budget', asyn
   app.setTranscript([parent as never])
   await vt.waitForRender()
   assert.deepEqual(requests, [SVG_SOURCE], 'the child admits and rasterizes its own source')
+  assert.deepEqual(admissions, [admitSvg(SVG_SOURCE)],
+    'the nested card forwards its authorization admission to the raster request')
   const view = vt.getViewport().join('\n')
   assert.ok(view.includes('Gateway -> App -> Database'), 'the child description remains')
   app.stop()

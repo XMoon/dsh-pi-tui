@@ -474,7 +474,8 @@ export class SvgViewerPanel implements Component {
   /** Subscribe to (and start) the exact grant-derived variant when it changes. */
   private ensureVariant(width: number, bodyRows: number): void {
     const loader = this.input.loader
-    if (loader === undefined || !this.admission.ok) return
+    const admission = this.admission
+    if (loader === undefined || !admission.ok) return
     const target = this.targetWidthFor(width, bodyRows)
     if (this.subscribedWidth === target) return
     this.releaseVariant()
@@ -483,7 +484,7 @@ export class SvgViewerPanel implements Component {
       this.invalidate()
       this.input.requestRender()
     })
-    loader.load(this.input.source.digest, this.input.source.svgSource, target)
+    loader.load(this.input.source.digest, this.input.source.svgSource, target, admission)
   }
 
   /** Unsubscribe and cancel ONLY this Viewer's exact unused variant. */
@@ -507,8 +508,9 @@ export class SvgViewerPanel implements Component {
    */
   private retryPreview(): void {
     const loader = this.input.loader
-    if (!this.previewSupported() || loader === undefined || this.subscribedWidth === undefined) return
-    if (loader.retryFailed(this.input.source.digest, this.input.source.svgSource, this.subscribedWidth)) {
+    const admission = this.admission
+    if (!admission.ok || !this.previewSupported() || loader === undefined || this.subscribedWidth === undefined) return
+    if (loader.retryFailed(this.input.source.digest, this.input.source.svgSource, this.subscribedWidth, admission)) {
       this.invalidate()
       this.input.requestRender()
     }
