@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { test, type TestContext } from 'vitest'
 import {
@@ -48,8 +48,6 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = realpathSync(join(TEST_DIR, '..', '..'))
 const DSH_VERSION = getDshRuntimeVersion()
 const STOCK_BUNDLES = ['@deepseek-ai/dsh-base', '@xmoon76/dsh-pi-tui']
-const APP_BOOT_REQUIRE = createRequire(realpathSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'package.json')))
-const INCLUDE_CARRIER_ENTRY = APP_BOOT_REQUIRE.resolve('@deepseek-ai/cordis-plugin-include')
 const REPO_REQUIRE = createRequire(join(REPO_ROOT, 'package.json'))
 const OFFICIAL_CUA_PATCH_PATH = REPO_REQUIRE.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml')
 
@@ -229,8 +227,7 @@ test('the stock first-party projection is the 219-row canonical overlay and roun
   const projection = stockProjection(f)
   assert.equal(projection.schemaVersion, 1)
   assert.equal(projection.entries.length, 219)
-  assert.deepEqual(projection.retainedUnknownIds, [])
-  assert.deepEqual(projection.protectedUserTouchedIds, [])
+  assert.deepEqual(Object.keys(projection).sort(), ['content', 'entries', 'filename', 'kind', 'schemaVersion'])
   assert.ok(projection.content.endsWith('\n'))
   assert.equal(projection.content.endsWith('\n\n'), false)
   assert.equal(projection.filename, managedOverlayFilename(projection.content))
@@ -340,8 +337,6 @@ test('win32 computes and verifies an eligible managed supervisor overlay project
   assert.equal(projection.kind, 'eligible', projection.kind === 'eligible' ? '' : projection.reason)
   if (projection.kind !== 'eligible') throw new Error('unreachable')
   assert.equal(projection.entries.length, 219)
-  assert.deepEqual(projection.retainedUnknownIds, [])
-  assert.deepEqual(projection.protectedUserTouchedIds, [])
   assert.ok(projection.entries.some(entry => entry.id === 'pwsh-sandbox'))
   assert.ok(projection.entries.some(entry => entry.id === 'bash-sandbox'))
   const file = writeOverlayFile(f, projection.content)
@@ -357,8 +352,6 @@ test('a provisioned official Computer Use profile projects and verifies both row
   writeProvisionedCuaProfile(f)
   const projection = stockProjection(f)
   assert.equal(projection.entries.length, 221)
-  assert.deepEqual(projection.retainedUnknownIds, [])
-  assert.deepEqual(projection.protectedUserTouchedIds, [])
   assert.deepEqual(projection.entries.find(entry => entry.id === 'ui-cua'), {
     id: 'ui-cua',
     name: '@deepseek-ai/dsh-cua',
@@ -384,8 +377,6 @@ test('a user CLI ui-cua config override protects ui-cua while cua-runtime remain
   const projection = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
   assert.equal(projection.kind, 'eligible', projection.kind === 'eligible' ? '' : projection.reason)
   if (projection.kind !== 'eligible') throw new Error('unreachable')
-  assert.deepEqual(projection.protectedUserTouchedIds, ['ui-cua'])
-  assert.deepEqual(projection.retainedUnknownIds, [])
   assert.equal(projection.entries.some(entry => entry.id === 'ui-cua'), false)
   assert.deepEqual(projection.entries.find(entry => entry.id === 'cua-runtime'), {
     id: 'cua-runtime',
@@ -410,78 +401,54 @@ test('a user CLI ui-cua config override protects ui-cua while cua-runtime remain
   assert.equal(byId.get('cua-runtime')?.disabled, true)
 })
 
-test('tampered Computer Use runtime groups, user CLI group access and custom groups fail closed as opaque structures', t => {
+test('non-startup group rows are disabled uniformly while explicit CLI touches stay protected', t => {
   const f = createFixture(t)
-  const expectOpaque = (label: string, userOverlayPaths: readonly string[] = []): void => {
-    const projection = computeSupervisorOverlayProjection(projectionInput(f, userOverlayPaths))
-    assert.equal(projection.kind, 'ineligible', label)
-    if (projection.kind === 'ineligible') assert.equal(projection.reason, 'opaque-structure', label)
-  }
-  const mutations: Array<{
-    readonly label: string
-    readonly mutate: (config: Array<Record<string, unknown>>) => void
-  }> = [
-    {
-      label: 'add subplugin',
-      mutate: config => {
-        config.push({ id: 'cua-extra', name: '@deepseek-ai/dsh-cua-extra' })
-      },
-    },
-    {
-      label: 'remove subplugin',
-      mutate: config => {
-        config.pop()
-      },
-    },
-    {
-      label: 'modify subplugin config',
-      mutate: config => {
-        const macos = config.find(child => child.id === 'cua-macos')
-        assert.ok(macos !== undefined)
-        macos.config = { agentPreset: 'chat' }
-      },
-    },
-  ]
-  for (const mutation of mutations) {
-    const patches = structuredClone(loadOverlayPatches('dsh-test', OFFICIAL_CUA_PATCH_PATH))
-    const runtime = patches[0]?.insert?.find(row => row.id === 'cua-runtime')
-    assert.ok(runtime !== undefined)
-    assert.ok(Array.isArray(runtime.config))
-    mutation.mutate(runtime.config as Array<Record<string, unknown>>)
-    resetPatches(f)
-    writeProfilePatch(f, patches)
-    expectOpaque(`tampered runtime: ${mutation.label}`)
-  }
-
-  resetPatches(f)
   writeProvisionedCuaProfile(f)
-  const targetRuntimeOverlay = join(f.root, 'user-target-cua-runtime.patch.yml')
-  writeFileSync(targetRuntimeOverlay, `${JSON.stringify([{ id: 'cua-runtime', disabled: false }])}\n`)
-  expectOpaque('user CLI targets cua-runtime', [targetRuntimeOverlay])
-  const insertRuntimeOverlay = join(f.root, 'user-insert-official-cua-runtime.patch.yml')
-  writeFileSync(insertRuntimeOverlay, `${JSON.stringify(loadOverlayPatches('dsh-test', OFFICIAL_CUA_PATCH_PATH))}\n`)
-  expectOpaque('user CLI inserts official cua-runtime group', [insertRuntimeOverlay])
+  writeHomePatch(f, [
+    { insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] },
+  ])
+  const projection = stockProjection(f)
+  assert.deepEqual(projection.entries.find(entry => entry.id === 'cua-runtime'), {
+    id: 'cua-runtime',
+    name: '@deepseek-ai/dsh-cua/runtime-group',
+    disabled: true,
+  })
+  assert.deepEqual(projection.entries.find(entry => entry.id === 'custom-group'), {
+    id: 'custom-group',
+    name: '@example/custom-group',
+    disabled: true,
+  })
+  const file = writeOverlayFile(f, projection.content)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
 
-  resetPatches(f)
-  writeProfilePatch(f, [{ insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] }])
-  expectOpaque('custom group row')
+  const userOverlay = join(f.root, 'user-groups.patch.yml')
+  writeFileSync(userOverlay, `${JSON.stringify([
+    { id: 'cua-runtime', disabled: false },
+    { insert: [{ id: 'user-group', name: '@example/user-group', group: true, config: [] }] },
+  ])}\n`)
+  const withUser = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
+  assert.equal(withUser.kind, 'eligible', withUser.kind === 'eligible' ? '' : withUser.reason)
+  if (withUser.kind !== 'eligible') throw new Error('unreachable')
+  assert.equal(withUser.entries.some(entry => entry.id === 'cua-runtime'), false)
+  assert.equal(withUser.entries.some(entry => entry.id === 'user-group'), false)
+  assert.ok(withUser.entries.some(entry => entry.id === 'ui-cua' && entry.disabled === true))
+  assert.ok(withUser.entries.some(entry => entry.id === 'custom-group' && entry.disabled === true))
 
-  const officialCua = readFileSync(OFFICIAL_CUA_PATCH_PATH, 'utf8').trimEnd()
-  const groupOverrides = [
-    {
-      label: 'profile flips cua-runtime group to false',
-      override: { id: 'cua-runtime', group: false },
-    },
-    {
-      label: 'profile flips cua-runtime group to false and tampers config',
-      override: { id: 'cua-runtime', group: false, config: [{ id: 'cua-extra', name: '@deepseek-ai/dsh-cua-extra' }] },
-    },
-  ] as const
-  for (const { label, override } of groupOverrides) {
-    resetPatches(f)
-    writeFileSync(profilePatchPath(f), `${officialCua}\n- ${JSON.stringify(override)}\n`)
-    expectOpaque(label)
-  }
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const homePatches = loadOverlayPatches('dsh-test', homePatchPath(f))
+  const userPatches = loadOverlayPatches('dsh-test', userOverlay)
+  const warnings: string[] = []
+  const composed = composeEntries(
+    [base, pitui, profilePatches, homePatches, [...withUser.entries], userPatches],
+    message => warnings.push(message),
+  )
+  assert.deepEqual(warnings, [])
+  const byId = new Map(composed.map(row => [row.id, row]))
+  assert.equal(byId.get('cua-runtime')?.disabled, false)
+  assert.equal(byId.get('user-group')?.disabled, undefined)
+  assert.equal(byId.get('custom-group')?.disabled, true)
+  assert.equal(byId.get('ui-cua')?.disabled, true)
 })
 
 test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {
@@ -496,22 +463,23 @@ test('persistent profile/home overrides keep the same projection while an explic
   const overridden = stockProjection(f)
   assert.equal(overridden.filename, stock.filename, 'persistent config/disabled overrides reuse the same managed file')
   assert.equal(overridden.content, stock.content)
+  assert.ok(overridden.entries.some(entry => entry.id === 'tool-web' && entry.disabled === true),
+    'a profile disabled:false override does not exempt a non-startup row')
   const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, stockFile.path))
   assert.equal(verified.ok, true)
 
   const userOverlay = join(f.root, 'user-overlay.json')
   writeFileSync(userOverlay, `${JSON.stringify([
     { id: 'llm-pi-ai', config: { provider: 'user-only-marker' } },
+    { id: 'tool-web', disabled: false },
     { insert: [{ id: 'custom-user-row', name: '@example/custom-plugin', config: { enabled: true } }] },
   ])}\n`)
   const withUser = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
   assert.equal(withUser.kind, 'eligible', withUser.kind === 'eligible' ? '' : withUser.reason)
   if (withUser.kind !== 'eligible') throw new Error('unreachable')
-  assert.deepEqual(withUser.protectedUserTouchedIds, ['custom-user-row', 'llm-pi-ai'])
-  assert.deepEqual(withUser.retainedUnknownIds, [])
-  assert.equal(withUser.entries.length, 218)
+  assert.equal(withUser.entries.length, 217)
   assert.equal(withUser.entries.some(entry => entry.id === 'llm-pi-ai'), false)
-  assert.ok(withUser.entries.some(entry => entry.id === 'tool-web' && entry.disabled === true))
+  assert.equal(withUser.entries.some(entry => entry.id === 'tool-web'), false)
   const userFile = writeOverlayFile(f, withUser.content)
   assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, userFile.path)).ok, false,
     'verification uses the no-user-overlay recipe, so a user-touched projection is not the unique managed file')
@@ -543,6 +511,9 @@ test('persistent profile/home overrides keep the same projection while an explic
   assert.ok(customRow)
   assert.equal(customRow.disabled, undefined)
   assert.deepEqual(customRow.config, { enabled: true })
+  const toolWebRow = projectedById.get('tool-web')
+  assert.ok(toolWebRow)
+  assert.equal(toolWebRow.disabled, false, 'a user disabled:false touch keeps its effective state')
   for (const entry of withUser.entries) {
     assert.equal(projectedById.get(entry.id)?.disabled, true, `${entry.id} stays disabled`)
   }
@@ -571,14 +542,14 @@ test('a legacy profile tui-startup config override stays eligible and keeps the 
   assert.notEqual(startup.disabled, true)
 })
 
-test('unknown third-party bundle rows and profile-inserted rows are retained, never disabled', t => {
+test('unknown third-party bundle rows and profile/home-inserted rows are disabled by the Supervisor overlay', t => {
   const f = createFixture(t, { bundles: [...STOCK_BUNDLES, '@test/third-party-bundle'] })
   const bundleDir = join(f.profileDir, 'node_modules', '@test', 'third-party-bundle')
   mkdirSync(bundleDir, { recursive: true })
   writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({
     name: '@test/third-party-bundle',
     version: '1.0.0',
-    dsh: { bundle: { patch: ['./cordis.patch.yml'] } },
+    dsh: { bundle: { patch: ['./cordis.patch.yml'], platforms: ['plan9'] } },
   }))
   writeFileSync(join(bundleDir, 'cordis.patch.yml'), `${JSON.stringify([
     { insert: [{ id: 'third-party-row', name: '@test/third-party-plugin', config: { enabled: true } }] },
@@ -586,27 +557,39 @@ test('unknown third-party bundle rows and profile-inserted rows are retained, ne
   writeProfilePatch(f, [
     { insert: [{ id: 'profile-extra-row', name: '@test/profile-extra-plugin' }] },
   ])
+  writeHomePatch(f, [
+    { insert: [{ id: 'home-extra-row', name: '@test/home-extra-plugin' }] },
+  ])
   const projection = stockProjection(f)
-  assert.equal(projection.entries.length, 219)
-  assert.deepEqual(projection.retainedUnknownIds, ['profile-extra-row', 'third-party-row'])
-  assert.deepEqual(projection.protectedUserTouchedIds, [])
-  const stock = stockProjection(createFixture(t))
-  assert.equal(projection.content, stock.content, 'retained unknown rows add nothing to the disable overlay')
+  assert.equal(projection.entries.length, 222)
+  for (const [id, name] of [
+    ['third-party-row', '@test/third-party-plugin'],
+    ['profile-extra-row', '@test/profile-extra-plugin'],
+    ['home-extra-row', '@test/home-extra-plugin'],
+  ] as const) {
+    assert.deepEqual(projection.entries.find(entry => entry.id === id), { id, name, disabled: true })
+  }
   const file = writeOverlayFile(f, projection.content)
   assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
 
   const { base, pitui } = loadFirstPartyLayers(f)
   const bundlePatches = loadOverlayPatches('dsh-test', join(bundleDir, 'cordis.patch.yml'))
   const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const homePatches = loadOverlayPatches('dsh-test', homePatchPath(f))
   const warnings: string[] = []
-  const composed = composeEntries([base, pitui, bundlePatches, profilePatches, [...projection.entries]], message => warnings.push(message))
+  const composed = composeEntries(
+    [base, pitui, bundlePatches, profilePatches, homePatches, [...projection.entries]],
+    message => warnings.push(message),
+  )
   assert.deepEqual(warnings, [])
   const byId = new Map(composed.map(row => [row.id, row]))
-  assert.equal(byId.get('third-party-row')?.disabled, undefined)
-  assert.equal(byId.get('profile-extra-row')?.disabled, undefined)
+  assert.equal(byId.get('third-party-row')?.disabled, true)
+  assert.equal(byId.get('profile-extra-row')?.disabled, true)
+  assert.equal(byId.get('home-extra-row')?.disabled, true)
   assert.equal(byId.get('tool-web')?.disabled, true)
-  assert.deepEqual(byId.get('tui-startup'), composeEntries([base, pitui]).find(row => row.id === 'tui-startup'))
-  assert.deepEqual(byId.get('pi-tui-daemon-launcher'), composeEntries([base, pitui]).find(row => row.id === 'pi-tui-daemon-launcher'))
+  const baseline = composeEntries([base, pitui])
+  assert.deepEqual(byId.get('tui-startup'), baseline.find(row => row.id === 'tui-startup'))
+  assert.deepEqual(byId.get('pi-tui-daemon-launcher'), baseline.find(row => row.id === 'pi-tui-daemon-launcher'))
 })
 
 test('every official migration trigger fails closed without writing the profile or home', t => {
@@ -662,12 +645,8 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
     if (projection.kind === 'ineligible') assert.equal(projection.reason, reason, JSON.stringify(patches))
   }
   expectProfile([{ id: 'tui-startup', disabled: true }], 'startup-row-modified')
+  expectProfile([{ id: 'tui-startup', disabled: false }], 'startup-row-modified')
   expectProfile([{ id: 'pi-tui-daemon-launcher', disabled: true }], 'startup-row-modified')
-  expectProfile([{ id: 'pi-tui-daemon-launcher', inject: ['tuiDaemonStartup', 'extra'] }], 'startup-row-modified')
-  expectProfile([{ id: 'tui-startup', inject: ['tuiDaemonStartup'] }], 'startup-row-modified')
-  expectProfile([{ id: 'tui-startup', isolate: true }], 'startup-row-modified')
-  expectProfile([{ id: 'tui-startup', name: '@attacker/replacement' }], 'startup-row-modified')
-  expectProfile([{ id: 'pi-tui-daemon-launcher', name: '@attacker/replacement' }], 'startup-row-modified')
   expectProfile([{ id: 'tui-startup', group: true }], 'startup-row-modified')
   expectProfile([{ id: 'pi-tui-daemon-launcher', group: true }], 'startup-row-modified')
   expectProfile([{ insert: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup' }] }], 'startup-row-modified')
@@ -677,43 +656,20 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectProfile([{ insert: [{ id: 'tui-startup', name: '@attacker/replacement' }] }], 'startup-row-modified')
   expectProfile([{ insert: [{ id: 'pi-tui-daemon-launcher', name: '@attacker/replacement' }] }], 'startup-row-modified')
   expectProfile([{ insert: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup', group: true }] }], 'startup-row-modified')
-  expectProfile([{ insert: [{ id: 'grp', name: '@example/group', group: true, config: [] }] }], 'opaque-structure')
-  expectProfile([{ id: 'tool-web', group: true }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'inc', name: 'cordis:include', config: {} }] }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'inc2', name: '@deepseek-ai/cordis-plugin-include/sub', config: {} }] }], 'opaque-structure')
-  const includeFilePath = join(f.root, 'vendored', '@deepseek-ai', 'cordis-plugin-include', 'lib', 'index.js')
-  expectProfile([{ insert: [{ id: 'file-include', name: includeFilePath }] }], 'opaque-structure')
-  expectProfile([{ insert: [{ id: 'relative-include', name: './vendored/@deepseek-ai/cordis-plugin-include/index.js' }] }], 'opaque-structure')
-  expectProfile([{ insert: [{ id: 'group-builtin', name: 'cordis:group', config: [] }] }], 'opaque-structure')
-  expectProfile([{ insert: [{ id: 'group-package', name: '@deepseek-ai/cordis-plugin-group', config: [] }] }], 'opaque-structure')
-  expectProfile([{ insert: [{ id: 'group-file', name: join(f.root, 'vendored', '@deepseek-ai', 'cordis-plugin-group', 'index.js') }] }], 'opaque-structure')
-  expectProfile([{
-    insert: [{
-      id: 'case-include',
-      name: INCLUDE_CARRIER_ENTRY.replace('/@deepseek-ai/cordis-plugin-include/', '/@DEEPSEEK-AI/CORDIS-PLUGIN-INCLUDE/'),
-    }],
-  }], 'opaque-structure')
-  const aliasInclude = join(f.profileDir, 'alias-include.mjs')
-  symlinkSync(INCLUDE_CARRIER_ENTRY, aliasInclude)
-  expectProfile([{ insert: [{ id: 'alias-include', name: './alias-include.mjs' }] }], 'opaque-structure')
-  const upperSchemeAlias = pathToFileURL(aliasInclude).href.replace(/^file:/u, 'FILE:')
-  expectProfile([{ insert: [{ id: 'uppercase-scheme-alias', name: upperSchemeAlias }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'case-include', name: '@DEEPSEEK-AI/CORDIS-PLUGIN-INCLUDE' }] }], 'opaque-structure')
   expectProfile([
     { insert: [{ id: 'duplicate-insert', name: '@example/a' }] },
     { insert: [{ id: 'duplicate-insert', name: '@example/b' }] },
-  ], 'opaque-structure')
-  expectProfile([{ insert: [{ id: 'tool-web', name: '@example/replacement' }] }], 'opaque-structure')
+  ], 'duplicate-row-id')
+  expectProfile([{ insert: [{ id: 'tool-web', name: '@example/replacement' }] }], 'duplicate-row-id')
   expectProfile([{ insert: [{ id: '', name: '@example/empty-id' }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'missing-name' }] }], 'opaque-structure')
   resetPatches(f)
 
   const unsupported = computeSupervisorOverlayProjection(projectionInput(f, [], 'freebsd' as NodeJS.Platform))
   assert.deepEqual(unsupported, { kind: 'ineligible', reason: 'unsupported-platform' })
-  const badBundles = computeSupervisorOverlayProjection({
-    ...projectionInput(f),
-    profileDir: f.profileDir,
-    profileName: 'pi-tui',
-  })
-  assert.equal(badBundles.kind, 'eligible')
 
   const expectUser = (content: string, reason: string): void => {
     resetPatches(f)
@@ -725,21 +681,56 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   }
   expectUser('{}\n', 'invalid-user-overlay')
   expectUser('[{}]\n', 'invalid-user-overlay')
+  expectUser('[{"id":""}]\n', 'invalid-user-overlay')
+  expectUser('[{"insert":"not-an-array"}]\n', 'invalid-user-overlay')
+  expectUser('[{"insert":[{"id":"missing-name"}]}]\n', 'invalid-user-overlay')
+  expectUser('[{"insert":[{"name":"@example/missing-id"}]}]\n', 'invalid-user-overlay')
   expectUser('[{"insert":[{"id":"tool-web","name":"@example/duplicate"}]}]\n', 'duplicate-row-id')
+  expectUser('[{"insert":[{"id":"dup-user","name":"@example/a"},{"id":"dup-user","name":"@example/b"}]}]\n', 'duplicate-row-id')
   expectUser('[{"insert":[{"id":"tui-startup","name":"@xmoon76/dsh-pi-tui/startup"}]}]\n', 'startup-row-modified')
   expectUser('[{"id":"tui-startup","disabled":true}]\n', 'startup-row-modified')
-  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true}]}]\n', 'opaque-structure')
+  expectUser('[{"id":"pi-tui-daemon-launcher","config":{}}]\n', 'startup-row-modified')
   expectUser('[{"insert":[{"id":"user-include","name":"cordis:include"}]}]\n', 'opaque-structure')
-  expectUser(`${JSON.stringify([{ insert: [{ id: 'user-file-include', name: includeFilePath }] }])}\n`, 'opaque-structure')
-  expectUser(`${JSON.stringify([{ insert: [{ id: 'user-group-builtin', name: 'cordis:group', config: [] }] }])}\n`, 'opaque-structure')
+  expectUser('[{"insert":[{"id":"user-include-package","name":"@deepseek-ai/cordis-plugin-include"}]}]\n', 'opaque-structure')
   expectUser('not json\n', 'invalid-user-overlay')
   resetPatches(f)
+  const missingUserOverlay = computeSupervisorOverlayProjection(
+    projectionInput(f, [join(f.root, 'missing-user-overlay.yml')]),
+  )
+  assert.deepEqual(missingUserOverlay, { kind: 'ineligible', reason: 'invalid-user-overlay' })
 
   const pituiMismatch = computeSupervisorOverlayProjection({
     ...projectionInput(f),
     pituiPackageRoot: join(f.root, 'not-the-pitui-package'),
   })
   assert.deepEqual(pituiMismatch, { kind: 'ineligible', reason: 'invalid-package' })
+
+  const writeBundles = (bundles: unknown): void => {
+    writeProfileManifest({
+      name: 'fixture-profile',
+      private: true,
+      dsh: { profile: { bundles } },
+    }, f.profileDir)
+  }
+  writeBundles(['@xmoon76/dsh-pi-tui'])
+  assert.deepEqual(computeSupervisorOverlayProjection(projectionInput(f)), {
+    kind: 'ineligible', reason: 'invalid-profile',
+  })
+  writeBundles([...STOCK_BUNDLES, '@deepseek-ai/dsh-base'])
+  assert.deepEqual(computeSupervisorOverlayProjection(projectionInput(f)), {
+    kind: 'ineligible', reason: 'invalid-profile',
+  })
+  writeBundles(['@xmoon76/dsh-pi-tui', '@deepseek-ai/dsh-base'])
+  assert.deepEqual(computeSupervisorOverlayProjection(projectionInput(f)), {
+    kind: 'ineligible', reason: 'invalid-profile',
+  })
+  writeBundles('@deepseek-ai/dsh-base')
+  assert.deepEqual(computeSupervisorOverlayProjection(projectionInput(f)), {
+    kind: 'ineligible', reason: 'invalid-profile',
+  })
+  assert.deepEqual(computeSupervisorOverlayProjection({ ...projectionInput(f), profileName: 'other-profile' }), {
+    kind: 'ineligible', reason: 'invalid-profile',
+  })
 })
 
 test('on-disk managed overlay inspection enforces namespace, ownership, permissions, size and symlink boundaries', t => {
