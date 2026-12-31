@@ -21,6 +21,7 @@ import {
   acquireWin32KernelSeat,
   ensureWin32PrivateDirectory,
   isWin32LocalFixedNtfs,
+  win32BridgeDiagnosticText,
   win32CurrentTokenSid,
   win32SeatName,
 } from '../../runtime/native-process/win32.ts'
@@ -782,7 +783,12 @@ function canonicalWin32Directory(pathValue: string, label: string, dshAnchor?: s
   // returned, so a case-sensitive directory is never merged with another.
   const canonical = real.slice(0, 1).toUpperCase() + real.slice(1)
   if (!isWin32LocalFixedNtfs(canonical, dshAnchor)) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be on a local fixed NTFS volume`)
+    const diagnostic = win32BridgeDiagnosticText()
+    throw new LocalScopeError(
+      'SCOPE_DIRECTORY_UNSAFE',
+      `local scope: ${label} must be on a local fixed NTFS volume${diagnostic === undefined ? '' : ` (${diagnostic})`}`,
+      diagnostic === undefined ? undefined : new Error(diagnostic),
+    )
   }
   if (!statSync(canonical).isDirectory()) {
     throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', `local scope: ${label} must be a directory`)
@@ -796,7 +802,12 @@ function inspectWin32ProfileScope(facts: Pick<InstalledProfileFacts, 'dshHome' |
   const profileRealpath = canonicalWin32Directory(facts.profileDir, 'profile directory', dshAnchor)
   const sid = win32CurrentTokenSid(dshAnchor)
   if (sid === undefined) {
-    throw new LocalScopeError('SCOPE_DIRECTORY_UNSAFE', 'local scope: the current token SID is unavailable')
+    const diagnostic = win32BridgeDiagnosticText()
+    throw new LocalScopeError(
+      'SCOPE_DIRECTORY_UNSAFE',
+      `local scope: the current token SID is unavailable${diagnostic === undefined ? '' : ` (${diagnostic})`}`,
+      diagnostic === undefined ? undefined : new Error(diagnostic),
+    )
   }
   const scopeId = createHash('sha256')
     .update(`dsh-pi-tui/local-scope/win32/1\0${sid}\0${profileRealpath}`)

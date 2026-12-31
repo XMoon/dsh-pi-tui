@@ -28,9 +28,11 @@
  */
 
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -642,7 +644,10 @@ export function installProfileUnit(options: {
     }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit could not be installed', error)
   }
+  let identity: { readonly dev: number; readonly ino: number } | undefined
   try {
+    const opened = fstatSync(fd)
+    identity = { dev: opened.dev, ino: opened.ino }
     const buffer = Buffer.from(options.content, 'utf8')
     let offset = 0
     while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset)
@@ -653,7 +658,16 @@ export function installProfileUnit(options: {
     if (fd !== undefined) {
       try { closeSync(fd) } catch { /* the write failure stays primary */ }
     }
-    try { unlinkSync(finalPath) } catch { /* remove only this call's partial file */ }
+    if (identity !== undefined) {
+      try {
+        const current = lstatSync(finalPath)
+        if (current.isFile() && current.dev === identity.dev && current.ino === identity.ino) {
+          unlinkSync(finalPath)
+        }
+      } catch {
+        // Preserve any replaced path; only this call's partial file is removed.
+      }
+    }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: the unit could not be installed', error)
   }
   return { created: true }
@@ -1156,7 +1170,7 @@ function requireLinuxUid(): number {
  * Install the ONE explicit systemd user unit for this profile. This is the only
  * path that writes a unit: it proves the user manager is reachable before any
  * write (an empty target directory is legitimately absent from `UnitPath`),
- * installs the rendered file atomically (never overwriting user content),
+ * installs the rendered file exclusively (never overwriting user content),
  * re-verifies the same-profile owner/scope identity and reloads/verifies the
  * manager's real `LoadState`/`FragmentPath`. It never starts, stops,
  * enables or restarts a unit and never creates a Client/Host.
@@ -1186,6 +1200,7 @@ export async function installProfileHostUnit(
   const unitName = buildUnitName(target.profile, target.scope.scopeId)
   let unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   let created = false
+  let freshDigest: string | undefined
   if (unit.kind === 'none') {
     // A FRESH unit launches the stable lexical Profile entry, never the frozen
     // physical store path the official resolution currently happens to expose.
@@ -1200,6 +1215,7 @@ export async function installProfileHostUnit(
     // runs from a lower-priority path; refuse that before any write/reload.
     await assertFreshUnitNameIsNotShadowed(unitName, unitDir, runtimeDir, systemctl)
     created = installProfileUnit({ unitDir, unitName, content }).created
+    if (created) freshDigest = createHash('sha256').update(content).digest('hex')
     unit = inspectOwnedProfileUnit(target.scope, target.profile, unitDir)
   }
   if (unit.kind !== 'owned') {
@@ -1216,7 +1232,7 @@ export async function installProfileHostUnit(
     const reload = await systemctl(['--user', '--no-pager', '--no-ask-password', 'daemon-reload'], runtimeDir)
     if (reload.kind !== 'exited' || reload.code !== 0) {
       const reloadFailure = new LocalScopeError('HOST_MANAGER_START_FAILED', 'managed Host: systemctl daemon-reload failed after the unit install')
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1235,7 +1251,7 @@ export async function installProfileHostUnit(
       // the committed state of this fresh file is unknown. Treat it exactly
       // like the other unverified outcomes and roll this install's file back;
       // an unreadable manager must not leave a poisoned unit behind.
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1252,7 +1268,7 @@ export async function installProfileHostUnit(
       // owned-but-unloadable: every later start would refuse instead of using
       // the basic daemon. Roll this install's own file back so the profile
       // returns to the no-unit state (a foreign file is never touched).
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_START_FAILED',
@@ -1269,7 +1285,7 @@ export async function installProfileHostUnit(
       // unverified, so remove exactly what this install created. The loaded
       // definition itself is the manager's/foreign service's and is never
       // modified here; a retry re-runs the fresh-install checks.
-      const rollbackFailure = rollbackFreshUnit(unit)
+      const rollbackFailure = rollbackFreshUnit(unit, freshDigest)
       if (rollbackFailure !== undefined) {
         throw new LocalScopeError(
           'HOST_MANAGER_UNIT_CONFLICT',
@@ -1302,9 +1318,16 @@ export async function installProfileHostUnit(
  * Remove only the unit file THIS install just created, after a failed load
  * request. A changed identity is left alone (the user won the race).
  */
-function rollbackFreshUnit(unit: OwnedProfileUnit): Error | undefined {
+function rollbackFreshUnit(unit: OwnedProfileUnit, expectedDigest: string | undefined): Error | undefined {
   try {
     assertUnitFileIdentity(unit)
+    if (expectedDigest === undefined) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the freshly installed unit identity is unavailable; preserving it')
+    }
+    const current = readUnitFileIdentity(unit.filePath)
+    if (createHash('sha256').update(current.content).digest('hex') !== expectedDigest) {
+      throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'managed Host: the freshly installed unit changed before rollback; preserving it')
+    }
     unlinkSync(unit.filePath)
     return undefined
   } catch (error) {

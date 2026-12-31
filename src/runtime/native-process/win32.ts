@@ -179,6 +179,38 @@ function bridgeUnavailableMessage(load: Extract<BridgeLoad, { readonly ok: false
   return `native win32: ${load.code} [stage=${load.stage}${errno}]`
 }
 
+/** Non-sensitive diagnostic of the most recent native bridge load failure.
+ * Never contains a path, anchor, SID, token or security descriptor. */
+export interface Win32BridgeFailureDiagnostic {
+  readonly code: Win32NativeFailure
+  readonly stage: string
+  readonly errno?: string
+}
+
+let lastBridgeFailure: Win32BridgeFailureDiagnostic | undefined
+
+function rememberBridgeFailure(load: Extract<BridgeLoad, { readonly ok: false }>): void {
+  lastBridgeFailure = {
+    code: load.code,
+    stage: load.stage,
+    ...(load.errno === undefined ? {} : { errno: load.errno }),
+  }
+}
+
+/** The last failed bridge load's safe stage/errno, or undefined after a
+ * successful load cleared it. */
+export function win32BridgeDiagnostic(): Win32BridgeFailureDiagnostic | undefined {
+  return lastBridgeFailure === undefined ? undefined : { ...lastBridgeFailure }
+}
+
+/** Format the last bridge failure without any caller path or secret. */
+export function win32BridgeDiagnosticText(): string | undefined {
+  const diagnostic = lastBridgeFailure
+  if (diagnostic === undefined) return undefined
+  const errno = diagnostic.errno === undefined ? '' : `, errno=${diagnostic.errno}`
+  return `${diagnostic.code} [stage=${diagnostic.stage}${errno}]`
+}
+
 let loaded: { readonly anchor: string | undefined; readonly result: BridgeLoad } | undefined
 
 type NativeCall = (...args: never[]) => unknown
@@ -189,8 +221,16 @@ function bind(context: BindingContext, library: ReturnType<typeof import('koffi'
 
 function loadBridge(dshAnchor?: string): BridgeLoad {
   const anchor = dshAnchor ?? installedDshAnchor()
-  if (anchor === undefined) return { ok: false, code: 'NATIVE_UNAVAILABLE', stage: 'anchor' }
-  if (loaded !== undefined && loaded.anchor === anchor) return loaded.result
+  if (anchor === undefined) {
+    const failure: Extract<BridgeLoad, { readonly ok: false }> = { ok: false, code: 'NATIVE_UNAVAILABLE', stage: 'anchor' }
+    rememberBridgeFailure(failure)
+    return failure
+  }
+  if (loaded !== undefined && loaded.anchor === anchor) {
+    if (loaded.result.ok) lastBridgeFailure = undefined
+    else rememberBridgeFailure(loaded.result)
+    return loaded.result
+  }
   let result: BridgeLoad
   let stage = 'resolve-koffi'
   try {
@@ -239,6 +279,8 @@ function loadBridge(dshAnchor?: string): BridgeLoad {
     const errno = bridgeErrorCode(error)
     result = { ok: false, code: 'NATIVE_UNAVAILABLE', stage, ...(errno === undefined ? {} : { errno }) }
   }
+  if (result.ok) lastBridgeFailure = undefined
+  else rememberBridgeFailure(result)
   loaded = { anchor, result }
   return result
 }
@@ -747,19 +789,33 @@ function openExistingPath(path: string, dshAnchor?: string): Win32Handle | undef
   return handle === null || handle === undefined ? undefined : handle
 }
 
-/** Verify one existing credential/secret product directory is a real,
- * non-reparse, private object. Ordinary user logs use plain Node fs. */
-export function win32PrivateDirectorySafe(path: string, dshAnchor?: string): boolean {
+/** Classify one existing credential/secret product directory. Ordinary user
+ * logs use plain Node fs. */
+export function win32PrivateDirectoryStatus(
+  path: string,
+  dshAnchor?: string,
+): 'private' | 'unsafe' | 'unavailable' {
+  const load = loadBridge(dshAnchor)
+  if (!load.ok) return 'unavailable'
   const attributes = win32FileAttributes(path, dshAnchor)
-  if (attributes === undefined || !attributes.directory || attributes.reparse) return false
+  if (attributes === undefined || !attributes.directory || attributes.reparse) return 'unsafe'
   const handle = openExistingPath(path, dshAnchor)
-  if (handle === undefined) return false
+  if (handle === undefined) return 'unsafe'
   try {
     const sid = win32CurrentTokenSid(dshAnchor)
-    return sid !== undefined && isOwnerPrivateDirectoryAcl(readSecurityInfo(handle, SE_FILE_OBJECT, dshAnchor), sid)
+    if (sid === undefined) return 'unavailable'
+    return isOwnerPrivateDirectoryAcl(readSecurityInfo(handle, SE_FILE_OBJECT, dshAnchor), sid)
+      ? 'private'
+      : 'unsafe'
   } finally {
     closeWin32Handle(handle, dshAnchor)
   }
+}
+
+/** Verify one existing credential/secret product directory is a real,
+ * non-reparse, private object. Ordinary user logs use plain Node fs. */
+export function win32PrivateDirectorySafe(path: string, dshAnchor?: string): boolean {
+  return win32PrivateDirectoryStatus(path, dshAnchor) === 'private'
 }
 
 /** Verify one existing credential/secret product file is a real, non-reparse,
@@ -781,12 +837,14 @@ export function win32PrivateFileSafe(path: string, dshAnchor?: string): boolean 
  * write/append/cleanup. Only a true missing path is `missing`; every other
  * lstat/open/type/ACL failure is `unsafe` so a caller cannot treat a dangling
  * link or unreadable target as absent. Ordinary user logs use plain Node fs. */
-export function win32PrivateFileStatus(path: string, dshAnchor?: string): 'missing' | 'private' | 'unsafe' {
+export function win32PrivateFileStatus(path: string, dshAnchor?: string): 'missing' | 'private' | 'unsafe' | 'unavailable' {
+  const load = loadBridge(dshAnchor)
+  if (!load.ok) return 'unavailable'
   let info
   try {
     info = lstatSync(path)
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unsafe'
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable'
   }
   if (info.isSymbolicLink() || !info.isFile()) return 'unsafe'
   return win32PrivateFileSafe(path, dshAnchor) ? 'private' : 'unsafe'
@@ -814,7 +872,11 @@ export function ensureWin32PrivateDirectory(path: string, dshAnchor?: string): v
   }
   if (created) return
   if (createError !== ERROR_ALREADY_EXISTS) throw new Error(`native win32: the private directory could not be created (${String(createError)})`)
-  if (!win32PrivateDirectorySafe(path, dshAnchor)) throw new Error('native win32: an existing private directory is not private')
+  const status = win32PrivateDirectoryStatus(path, dshAnchor)
+  if (status === 'unavailable') {
+    throw new Error(`native win32: the private directory check is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`)
+  }
+  if (status !== 'private') throw new Error('native win32: an existing private directory is not private')
 }
 
 /** A valid Win32 handle; `CreateNamedPipeW` reports failure as INVALID_HANDLE_VALUE. */

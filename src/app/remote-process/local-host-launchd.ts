@@ -24,10 +24,12 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -53,7 +55,7 @@ const LAUNCHCTL = '/bin/launchctl'
 const LAUNCHCTL_TIMEOUT_MS = 5_000
 /** Hard cap on captured stdout/stderr bytes per invocation. */
 const LAUNCHCTL_MAX_OUTPUT_BYTES = 64 * 1024
-/** The fixed private log file names below the profile scope directory. */
+/** The fixed log file names below the profile scope directory. */
 const LAUNCHD_STDOUT_NAME = 'launchd.stdout.log'
 const LAUNCHD_STDERR_NAME = 'launchd.stderr.log'
 /** Bound on the post-`bootout` job-removal re-query window. */
@@ -535,12 +537,17 @@ export function inspectOwnedLaunchdUnit(
   }
 }
 
+interface LaunchdFileObservation {
+  readonly content: string
+  readonly resolvedPath: string
+}
+
 /** Re-read the current plist and prove it still carries this profile's
  * owner/scope/Label identity. User runtime edits are admitted. */
-function assertLaunchdUnitOwnership(facts: LaunchdProfileFacts, unit: OwnedLaunchdUnit): string {
+function assertLaunchdUnitOwnership(facts: LaunchdProfileFacts, unit: OwnedLaunchdUnit): LaunchdFileObservation {
   const current = readLaunchdFileIdentity(unit.filePath)
   inspectLaunchdIdentity(current.content, facts, unit.label)
-  return current.content
+  return current
 }
 
 /**
@@ -776,9 +783,9 @@ export function ensureLaunchdLogFile(path: string): void {
 }
 
 /**
- * Prepare the two independent private launchd log sinks 0600 before a job
- * starts. An existing file is opened append-only and never chmodded/truncated;
- * a final symlink is refused (O_NOFOLLOW) and never followed.
+ * Prepare the two independent launchd log sinks 0600 before a job starts. An
+ * existing file (including a user symlink) is opened append-only and never
+ * chmodded or truncated.
  */
 function ensureLaunchdLogFiles(facts: LaunchdProfileFacts): void {
   const logs = launchdLogPaths(facts.scopeDir)
@@ -789,7 +796,19 @@ function ensureLaunchdLogFiles(facts: LaunchdProfileFacts): void {
 interface CreatedLaunchdFile {
   readonly created: boolean
   readonly filePath: string
-  readonly identity?: { readonly dev: number; readonly ino: number }
+  readonly identity?: { readonly dev: number; readonly ino: number; readonly digest: string }
+}
+
+function launchdFileStableAtPath(
+  path: string,
+  identity: { readonly dev: number; readonly ino: number },
+): boolean {
+  try {
+    const info = lstatSync(path)
+    return info.isFile() && info.dev === identity.dev && info.ino === identity.ino
+  } catch {
+    return false
+  }
 }
 
 /** Write one NEW plist with an exclusive create; an existing file or symlink is
@@ -809,7 +828,10 @@ function installLaunchdFile(options: {
     }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the plist could not be installed', error)
   }
+  let identity: { readonly dev: number; readonly ino: number } | undefined
   try {
+    const opened = fstatSync(fd)
+    identity = { dev: opened.dev, ino: opened.ino }
     const buffer = Buffer.from(options.content, 'utf8')
     let offset = 0
     while (offset < buffer.length) offset += writeSync(fd, buffer, offset, buffer.length - offset)
@@ -820,11 +842,20 @@ function installLaunchdFile(options: {
     if (fd !== undefined) {
       try { closeSync(fd) } catch { /* the write failure stays primary */ }
     }
-    try { unlinkSync(finalPath) } catch { /* remove only this call's partial file */ }
+    if (identity !== undefined && launchdFileStableAtPath(finalPath, identity)) {
+      try { unlinkSync(finalPath) } catch { /* remove only this call's partial file */ }
+    }
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the plist could not be installed', error)
   }
-  const stat = statSync(finalPath)
-  return { created: true, filePath: finalPath, identity: { dev: stat.dev, ino: stat.ino } }
+  return {
+    created: true,
+    filePath: finalPath,
+    identity: {
+      dev: identity!.dev,
+      ino: identity!.ino,
+      digest: createHash('sha256').update(options.content).digest('hex'),
+    },
+  }
 }
 
 /** Remove ONLY this call's newly published plist after a failed post-link
@@ -842,6 +873,15 @@ function rollbackNewLaunchdFile(installed: CreatedLaunchdFile, error: unknown): 
   if (!stat.isFile() || stat.dev !== installed.identity.dev || stat.ino !== installed.identity.ino) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: post-install verification failed but the new plist was replaced; preserving the replacement', error)
   }
+  let current: string
+  try {
+    current = readFileSync(installed.filePath, 'utf8')
+  } catch (readError) {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: post-install verification failed and the new plist could not be read; preserving it', readError)
+  }
+  if (createHash('sha256').update(current).digest('hex') !== installed.identity.digest) {
+    throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: post-install verification failed but the new plist content changed; preserving it', error)
+  }
   try {
     unlinkSync(installed.filePath)
   } catch (unlinkError) {
@@ -853,7 +893,7 @@ function rollbackNewLaunchdFile(installed: CreatedLaunchdFile, error: unknown): 
 /**
  * Install the ONE explicit user-level LaunchAgent for this profile. This path
  * verifies the GUI domain, the current owned file (if any) and the same-label
- * job source, then writes the plist atomically. A job loaded from our target
+ * job source, then exclusively writes the plist. A job loaded from our target
  * path with no owned file is an unprovable source and is refused rather than
  * conflated with a new file. It never bootstraps, kickstarts, enables, stops or
  * restarts a job and creates no profile runtime scope for a plain install; only
@@ -983,17 +1023,23 @@ export async function startLaunchdService(
   deps: LaunchdAdapterDeps = {},
 ): Promise<void> {
   const uid = effectiveUid(deps)
-  const currentContent = assertLaunchdUnitOwnership(facts, unit)
-  // Prove only the profile launch binding (`DSH_HOME` and
-  // `SPLIT_PROCESS_PROFILE`). Everything else in the plist is the user's
-  // launchd configuration and is executed by launchd exactly as written.
-  assertLaunchdProfileBinding(facts, currentContent)
-  let observed = await inspectLaunchdService(unit, deps)
+  // Every revalidation reads the current plist, proves the owner/scope/Label
+  // identity AND the profile binding (`DSH_HOME` and `SPLIT_PROCESS_PROFILE`),
+  // and returns the CURRENT canonical target for service matching. Everything
+  // else in the plist is the user's launchd configuration and is executed by
+  // launchd exactly as written.
+  const refreshUnit = (): OwnedLaunchdUnit => {
+    const current = assertLaunchdUnitOwnership(facts, unit)
+    assertLaunchdProfileBinding(facts, current.content)
+    return { ...unit, content: current.content, resolvedPath: current.resolvedPath }
+  }
+  let active = refreshUnit()
+  let observed = await inspectLaunchdService(active, deps)
   if (observed.kind === 'unknown') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job state is not recognizable; refusing to start')
   }
   if (observed.kind === 'loaded') {
-    if (!launchdServiceMatches(facts, unit, observed.service)) {
+    if (!launchdServiceMatches(facts, active, observed.service)) {
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the loaded job does not match this profile plist; run daemon uninstall before reinstalling')
     }
     // A launchd-confirmed spawn request is not idle: the caller waits for the
@@ -1005,39 +1051,41 @@ export async function startLaunchdService(
     if (observed.service.state !== 'not running') {
       throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the loaded job is in an unconfirmed state; refusing to start')
     }
-    await stopLaunchdService(facts, unit, deps)
+    await stopLaunchdService(facts, active, deps)
   }
   // Not loaded: prepare the private sinks BEFORE launchd opens them, then
   // bootstrap exactly once from the verified plist path.
   ensureLaunchdLogFiles(facts)
-  assertLaunchdUnitOwnership(facts, unit)
+  active = refreshUnit()
   const launchctl = deps.launchctl ?? runLaunchctl
-  const bootstrap = await launchctl(['bootstrap', `gui/${String(uid)}`, unit.filePath])
+  const bootstrap = await launchctl(['bootstrap', `gui/${String(uid)}`, active.filePath])
   if (bootstrap.kind !== 'exited' || bootstrap.code !== 0) {
     // A concurrent Client may have bootstrapped the same label first. Admit it
     // only when the current service is genuinely this profile's job.
-    const raced = await inspectLaunchdService(unit, deps)
-    if (raced.kind !== 'loaded' || !launchdServiceMatches(facts, unit, raced.service)) {
+    const raced = await inspectLaunchdService(active, deps)
+    active = refreshUnit()
+    if (raced.kind !== 'loaded' || !launchdServiceMatches(facts, active, raced.service)) {
       throw launchctlFailure(bootstrap, 'bootstrap')
     }
     if (launchdStartRequested(raced.service)) return
     if (raced.service.state !== 'not running') {
       throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the bootstrapped job is in an unconfirmed state; refusing to start')
     }
-    assertLaunchdUnitOwnership(facts, unit)
-    await kickstartLaunchdJob(unit, deps)
+    active = refreshUnit()
+    await kickstartLaunchdJob(active, deps)
     return
   }
-  observed = await inspectLaunchdService(unit, deps)
-  if (observed.kind !== 'loaded' || !launchdServiceMatches(facts, unit, observed.service)) {
+  observed = await inspectLaunchdService(active, deps)
+  active = refreshUnit()
+  if (observed.kind !== 'loaded' || !launchdServiceMatches(facts, active, observed.service)) {
     throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'launchd: the bootstrapped job is not this profile plist')
   }
   if (launchdStartRequested(observed.service)) return
   if (observed.service.state !== 'not running') {
     throw new LocalScopeError('HOST_MANAGER_START_FAILED', 'launchd: the bootstrapped job is in an unconfirmed state; refusing to start')
   }
-  assertLaunchdUnitOwnership(facts, unit)
-  await kickstartLaunchdJob(unit, deps)
+  active = refreshUnit()
+  await kickstartLaunchdJob(active, deps)
 }
 
 /** Bounded wait until a verified label is genuinely no longer loaded. */

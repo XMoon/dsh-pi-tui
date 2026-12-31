@@ -606,9 +606,7 @@ test('install preserves a changed replacement when post-install verification fai
   const path = plistPathOf(fx)
   const deps = depsOf(fx, {
     verifyInstalledUnit: () => {
-      const replacement = `${path}.replacement`
-      writeFileSync(replacement, 'foreign replacement\n', { mode: 0o600 })
-      renameSync(replacement, path)
+      writeFileSync(path, `${readFileSync(path, 'utf8')}\n<!-- user edit in place -->\n`, { mode: 0o600 })
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'forced post-install verification failure')
     },
   })
@@ -616,7 +614,7 @@ test('install preserves a changed replacement when post-install verification fai
     installLaunchdUnit(fx.facts, deps),
     (error: unknown) => error instanceof LocalScopeError && /preserving/u.test(error.message),
   )
-  assert.equal(readFileSync(path, 'utf8'), 'foreign replacement\n', 'a changed replacement is never unlinked')
+  assert.match(readFileSync(path, 'utf8'), /user edit in place/u, 'an in-place edited file is preserved on rollback')
 })
 
 test('symlinked log sinks are followed and existing content is never truncated', t => {
@@ -651,8 +649,8 @@ test('symlinked log sinks are followed and existing content is never truncated',
     writeFileSync(target, `keep ${name}\n`, { mode: 0o600 })
     symlinkSync(target, path)
     const result = probe(path)
-    assert.equal(result.timedOut, false, `the ${name} FIFO open must not block`)
-    assert.equal(result.status, 0, `the ${name} FIFO probe must complete: ${result.stderr}`)
+    assert.equal(result.timedOut, false, `the ${name} log open must complete promptly`)
+    assert.equal(result.status, 0, `the ${name} log probe must complete: ${result.stderr}`)
     assert.match(result.stdout, /^OK$/mu)
     assert.equal(readFileSync(target, 'utf8'), `keep ${name}\n`, `the ${name} target keeps its content`)
   }
@@ -871,6 +869,67 @@ test('start re-proves the plist identity after the async inspection and before b
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
   assert.equal(base.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart'), false, 'a plist that lost its owner identity is never bootstrapped')
+})
+
+test('start re-proves the profile binding after the async inspection and before bootstrap', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const base = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: base.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const unit = ownedUnitOf(fx, deps)
+  const changed = readFileSync(installed.filePath, 'utf8')
+    .replace(`<key>DSH_HOME</key>\n    <string>${fx.facts.dshHome}</string>`, '<key>DSH_HOME</key>\n    <string>/other-dsh-home</string>')
+  assert.notEqual(changed, readFileSync(installed.filePath, 'utf8'))
+  let changedNow = false
+  const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
+    if (args[0] === 'print' && !changedNow) {
+      changedNow = true
+      writeFileSync(installed.filePath, changed, { mode: 0o600 })
+    }
+    return result
+  }
+  base.calls.length = 0
+  await assert.rejects(
+    startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl })),
+    (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
+  )
+  assert.equal(base.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart'), false, 'a binding edit during the async inspection is never bootstrapped')
+})
+
+test('start uses the latest resolved plist target after an async symlink retarget', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const base = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: base.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const targetA = join(fx.root, 'stow-a', 'profile.plist')
+  const targetB = join(fx.root, 'stow-b', 'profile.plist')
+  mkdirSync(dirname(targetA), { recursive: true, mode: 0o700 })
+  mkdirSync(dirname(targetB), { recursive: true, mode: 0o700 })
+  renameSync(installed.filePath, targetA)
+  writeFileSync(targetB, `${readFileSync(targetA, 'utf8')}\n<!-- current target -->\n`, { mode: 0o600 })
+  symlinkSync(targetA, installed.filePath)
+  const unit = ownedUnitOf(fx, deps)
+  let retargeted = false
+  const launchctl: LaunchctlRunner = async args => {
+    const result = await base.run(args)
+    if (args[0] === 'print' && !retargeted) {
+      retargeted = true
+      unlinkSync(installed.filePath)
+      symlinkSync(targetB, installed.filePath)
+    }
+    return result
+  }
+  base.calls.length = 0
+  await startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl }))
+  assert.equal(lstatSync(installed.filePath).isSymbolicLink(), true)
+  assert.equal(realpathSync(installed.filePath), realpathSync(targetB))
+  assert.equal(base.calls.some(args => args[0] === 'bootstrap' && args[2] === installed.filePath), true)
+  assert.equal(base.calls.some(args => args[0] === 'kickstart'), true)
 })
 
 test('start allows a comment-only plist edit and never rewrites the user bytes', async t => {

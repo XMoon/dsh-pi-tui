@@ -1011,6 +1011,27 @@ test('install reports a failed daemon-reload instead of claiming the unit is loa
   assert.equal(existsSync(finalPath), false, 'the failed fresh install must remove its unverified unit file')
 })
 
+test('fresh unit rollback preserves an in-place user edit made before reload failure', async t => {
+  const reason = LINUX_MANAGER_ONLY.skip
+  if (reason) t.skip(reason)
+  const fx = managedFixture(t)
+  const unitDir = testLifecycle({ after: t.onTestFinished }).tempDir('m62b-install-reloadfail-edit-')
+  const finalPath = join(unitDir, buildUnitName('pi-tui', fx.scope.scopeId))
+  const base = fakeManager({ finalPath, unitPath: unitDir })
+  const systemctl = async (args: readonly string[]): Promise<SystemctlResult> => {
+    if (args.includes('daemon-reload')) {
+      writeFileSync(finalPath, `${readFileSync(finalPath, 'utf8')}# user edit in place\n`, { mode: 0o600 })
+      return exited(1, '', 'reload failed')
+    }
+    return await base.run(args)
+  }
+  await assert.rejects(
+    installProfileHostUnit(installTarget(fx), freshUnitInputs(fx), { unitDir: () => unitDir, systemctl }),
+    error => isCode(error, 'HOST_MANAGER_START_FAILED') && /could not be rolled back/u.test((error as Error).message),
+  )
+  assert.match(readFileSync(finalPath, 'utf8'), /# user edit in place/u, 'the user-edited fresh unit is preserved on rollback')
+})
+
 test('a public start with no installed unit spawns detached without any systemctl call', async t => {
   const reason = LINUX_MANAGER_ONLY.skip
   if (reason) t.skip(reason)
