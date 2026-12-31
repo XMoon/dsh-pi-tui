@@ -11654,3 +11654,43 @@ test('search context and status rows distinguish indexing, incomplete and load-m
   assert.ok(frame.some(line => line.includes('Indexing sessions… no matches yet')),
     `an indexing empty state is distinct:\n${frame.join('\n')}`)
 })
+
+test('browse keypresses and repaints reuse the cached workspace view until an input changes', async () => {
+  const h = harness({ columns: 100, rows: 30 })
+  let viewInputReads = 0
+  const trackedSnapshot = (listRevision = 1): SessionBrowserReadSnapshot => {
+    const snap = snapshot({
+      rows: [row(CURRENT, 3_000, { title: 'Current session' }), row(OTHER, 2_000, { title: 'Other session' })],
+      listRevision,
+    })
+    // `scheduledSessionIds` is consumed only by the workspace-view projection,
+    // so reads measure view builds without counting presentation lookups.
+    Object.defineProperty(snap, 'scheduledSessionIds', {
+      enumerable: true,
+      configurable: true,
+      get: () => { viewInputReads += 1; return undefined },
+    })
+    return snap
+  }
+  h.handle.setSnapshot(trackedSnapshot())
+  await h.paint()
+  const settledReads = viewInputReads
+  assert.ok(settledReads >= 1, 'the first render projects the snapshot')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  h.vt.sendInput('\x1b[A')
+  await h.paint()
+  assert.equal(viewInputReads, settledReads, 'selection moves and repaints reuse the cached view')
+
+  h.handle.setActivityFacts({ listRevision: 1, facts: [], answerEligibility: undefined })
+  await h.paint()
+  const afterActivity = viewInputReads
+  assert.ok(afterActivity > settledReads, 'an Activity publication invalidates the view')
+  h.vt.sendInput('\x1b[B')
+  await h.paint()
+  assert.equal(viewInputReads, afterActivity, 'the refreshed view is reused again')
+
+  h.handle.setSnapshot(trackedSnapshot(2))
+  await h.paint()
+  assert.ok(viewInputReads > afterActivity, 'a new snapshot invalidates the view')
+})

@@ -1040,6 +1040,9 @@ function setup(options: HarnessOptions = {}): Harness {
     // PR-A: the ONE semantic WebAccessPort the `Host · Web UI` page consumes.
     // It owns NO truth: every call answers from the live fake Host above and a
     // generation change really notifies its subscribers.
+    // This older-Host composition exposes no remote-access port; an explicit
+    // undefined keeps the Proxy from inventing a callable placeholder.
+    remoteAccess: undefined,
     webAccess: {
       getStatus: async () => {
         webStatusReads.count += 1

@@ -1424,6 +1424,7 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Unsaved'), `a failed save keeps the dirty selector open:\n${view}`)
   assert.ok(view.includes('Unsaved'), 'the draft stays dirty')
+  assert.ok(view.includes('Save failed: write failed'), `a failed save surfaces the rejection:\n${view}`)
   // The retry succeeds.
   fail = false
   vt.sendInput('s')

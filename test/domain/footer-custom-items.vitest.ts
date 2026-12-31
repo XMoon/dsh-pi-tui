@@ -14,6 +14,7 @@ import { FooterComposer } from '../../src/tui/footer/composer.ts'
 import { FooterCustomItemCatalog } from '../../src/tui/footer/custom-item-catalog.ts'
 import {
   DEFAULT_CUSTOM_COMMAND_REFRESH_MS,
+  customCommandConfigOf,
   effectiveCustomCommandRefreshMs,
   effectiveCustomCommandTimeoutMs,
   parseFooterCustomItem,
@@ -87,31 +88,26 @@ test('custom definitions use stable user:* ids and reject namespace collisions o
 test('invalid and duplicate custom definitions fail soft while valid definitions survive', () => {
   const catalog = new FooterCustomItemCatalog([VALID_ENVIRONMENT])
   assert.match(catalog.create('environment', 'SECOND', 'auto').error ?? '', /already exists/)
-  const hostile = {}
-  Object.defineProperty(hostile, 'schemaVersion', { get: () => { throw new Error('hostile getter') } })
   const result = parseFooterCustomItems([
     VALID_ENVIRONMENT,
     { ...VALID_ENVIRONMENT, text: 'SECOND' },
     { ...VALID_ENVIRONMENT, id: 'user:region', kind: 'command' },
     { ...VALID_ENVIRONMENT, id: 'user:empty', text: '' },
-    hostile,
     { ...VALID_ENVIRONMENT, id: 'user:stage', text: 'STAGE', tone: 'accent' },
   ])
   assert.deepEqual(result.items, [VALID_ENVIRONMENT, { ...VALID_ENVIRONMENT, id: 'user:stage', text: 'STAGE', tone: 'accent' }])
-  assert.equal(result.invalidCount, 4)
+  assert.equal(result.invalidCount, 3)
   assert.equal(parseFooterCustomItems(undefined).invalidCount, 0)
 })
 
-test('hostile custom-item collections fail soft without escaping startup', () => {
+test('internal parser failures propagate instead of discarding valid definitions', () => {
+  const hostile = {}
+  Object.defineProperty(hostile, 'schemaVersion', { get: () => { throw new Error('hostile getter') } })
+  assert.throws(() => parseFooterCustomItem(hostile), /hostile getter/u)
+  assert.throws(() => parseFooterCustomItems([VALID_ENVIRONMENT, hostile]), /hostile getter/u)
   const revoked = Proxy.revocable([], {})
   revoked.revoke()
-  assert.deepEqual(parseFooterCustomItems(revoked.proxy), { items: [], invalidCount: 1 })
-
-  const throwingIterator: unknown[] = [VALID_ENVIRONMENT]
-  Object.defineProperty(throwingIterator, Symbol.iterator, {
-    get: () => { throw new Error('hostile iterator getter') },
-  })
-  assert.deepEqual(parseFooterCustomItems(throwingIterator), { items: [], invalidCount: 1 })
+  assert.throws(() => parseFooterCustomItems(revoked.proxy))
 })
 
 test('the reserved user namespace cannot be shadowed by builtin or extension items', () => {
@@ -399,6 +395,14 @@ test('a valid command definition parses with the user:* id contract', () => {
   assert.equal(effectiveCustomCommandRefreshMs({ ...VALID_CLOCK, refreshIntervalMs: 5000 }), 5000)
   assert.equal(effectiveCustomCommandTimeoutMs(parsed!), 300)
   assert.equal(effectiveCustomCommandTimeoutMs({ ...VALID_CLOCK, timeoutMs: 300 }), 300)
+  assert.deepEqual(customCommandConfigOf(parsed!), {
+    command: VALID_CLOCK.command,
+    refreshIntervalMs: DEFAULT_CUSTOM_COMMAND_REFRESH_MS,
+    timeoutMs: 300,
+    maxRows: 1,
+  })
+  assert.deepEqual(customCommandConfigOf({ ...parsed! }), customCommandConfigOf(parsed!),
+    'a detached snapshot copy derives the same validated config')
   // Explicit values round-trip.
   const explicit = parseFooterCustomItem({ ...VALID_CLOCK, refreshIntervalMs: 10000, timeoutMs: 500 })
   assert.deepEqual(explicit, { ...VALID_CLOCK, refreshIntervalMs: 10000, timeoutMs: 500 })

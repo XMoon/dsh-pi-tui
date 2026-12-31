@@ -33,6 +33,8 @@ interface PageHarnessOptions {  readonly columns?: number
   readonly remoteStatus?: RemoteAccessStatus
   /** Older Host: the optional remote-access status read rejects. */
   readonly remoteFailure?: boolean
+  /** The rejection message of a non-legacy remote-access read failure. */
+  readonly remoteFailureMessage?: string
   readonly readFailure?: string
   readonly toggleFailure?: string
   readonly preference?: WebStartupPreferenceInput | undefined
@@ -149,7 +151,9 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     },
     ...(options.remoteStatus === undefined && options.remoteFailure !== true ? {} : {
       readRemoteStatus: async (): Promise<RemoteAccessStatus> => {
-        if (options.remoteFailure === true) throw new Error('piTuiRemoteAccess is not mounted')
+        if (options.remoteFailure === true) {
+          throw new Error(options.remoteFailureMessage ?? 'remote access: the piTuiRemoteAccess Remote namespace is not mounted')
+        }
         return options.remoteStatus!
       },
     }),
@@ -977,4 +981,40 @@ test('an older Host without piTuiRemoteAccess keeps the historical loopback acce
   const absent = await mount({ status: { state: 'enabled' } })
   assert.match(flat(absent.frame()), /Access This machine · 127\.0\.0\.1(?![:\d])/u)
   absent.close()
+})
+
+test('a real remote-access read failure paints an unavailable address and is diagnosed', async () => {
+  const failure = 'remote access status read timed out'
+  const h = await mount({
+    status: { state: 'enabled' },
+    remoteFailure: true,
+    remoteFailureMessage: failure,
+  })
+  const frame = flat(h.frame())
+  assert.match(frame, /Access Address unavailable/u)
+  assert.match(frame, new RegExp(`Remote access status could not be read: ${failure}`, 'u'))
+  assert.doesNotMatch(frame, /127\.0\.0\.1/u, 'a failed read never claims the Host is loopback-only')
+  assert.ok(h.diagnoses().some(entry =>
+    entry.label === 'web ui remote access status' && entry.detail.failure === failure))
+  h.close()
+})
+
+test('a failed remote-access re-read after enabling Web stays unavailable and diagnosed', async () => {
+  const failure = 'malformed RemoteAccessStatus payload'
+  const h = await mount({
+    status: { state: 'disabled' },
+    remoteFailure: true,
+    remoteFailureMessage: failure,
+  })
+  await h.key('\r') // Enable Web
+  h.releaseToggle()
+  await h.flush()
+  assert.match(h.frame(), /Status\s+Web enabled/u)
+  const frame = flat(h.frame())
+  assert.match(frame, /Access Address unavailable/u)
+  assert.match(frame, new RegExp(`Remote access status could not be read: ${failure}`, 'u'))
+  assert.doesNotMatch(frame, /127\.0\.0\.1/u)
+  assert.ok(h.diagnoses().some(entry =>
+    entry.label === 'web ui remote access status' && entry.detail.failure === failure))
+  h.close()
 })

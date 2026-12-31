@@ -9,7 +9,12 @@
  * @module @xmoon76/dsh-pi-tui/domain/footer/custom-items
  */
 
-import { DEFAULT_COMMAND_TIMEOUT_MS, type FooterCommandConfig } from './command-config.ts'
+import {
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  MAX_COMMAND_TIMEOUT_MS,
+  MIN_COMMAND_REFRESH_MS,
+  type FooterCommandConfig,
+} from './command-config.ts'
 import { parseFooterCommandConfig } from './command-trust.ts'
 import type { FooterLayoutV1, FooterTone } from './layout.ts'
 
@@ -77,24 +82,35 @@ export interface FooterCustomCommandItemSettings {
   readonly tone?: FooterTone | 'auto'
 }
 
+/** The custom-item default refresh (several items can coexist — the
+ * whole-footer 1s default would spawn a process per item per second). */
+function customRefreshMs(refreshIntervalMs: number | undefined): number {
+  return Math.max(MIN_COMMAND_REFRESH_MS, refreshIntervalMs ?? DEFAULT_CUSTOM_COMMAND_REFRESH_MS)
+}
+
+function customTimeoutMs(timeoutMs: number | undefined): number {
+  return Math.min(Math.max(1, timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS), MAX_COMMAND_TIMEOUT_MS)
+}
+
+/** The command config produced once by `parseFooterCustomItem`. Keyed weakly so
+ *  every parsed definition (and the runtime consuming it) reuses the already
+ *  validated bounds instead of re-running the shared parser on hot paths. */
+const validatedCommandConfigs = new WeakMap<FooterCustomCommandItemSettings, FooterCommandConfig>()
+
 /** The validated runner config for one command definition (maxRows is
  * always 1 — a custom command item is exactly one line; the composer owns
- * width/truncation). The custom-item DEFAULT refresh is 5s (several items
- * can coexist — the whole-footer 1s default would spawn a process per
- * item per second), so an ABSENT refreshIntervalMs is projected to the
- * custom default BEFORE the shared parser runs: an absent default and an
- * explicit 5s must produce the SAME cadence. The parser already validated
- * the definition, so this is defensive. This is the ONE projection both
- * the runtime and the effective-value helpers consume, so the UI, the
- * dirty comparator and the real execution can never drift apart. */
-export function customCommandConfigOf(item: FooterCustomCommandItemSettings): FooterCommandConfig | undefined {
-  return parseFooterCommandConfig({
-    schemaVersion: 1,
+ * width/truncation). Parsed definitions carry their parser-produced config;
+ * detached/manual typed definitions use the same clamped bounds without
+ * re-running that parser on every frame. */
+export function customCommandConfigOf(item: FooterCustomCommandItemSettings): FooterCommandConfig {
+  const validated = validatedCommandConfigs.get(item)
+  if (validated !== undefined) return validated
+  return {
     command: item.command,
-    timeoutMs: item.timeoutMs,
-    refreshIntervalMs: item.refreshIntervalMs ?? DEFAULT_CUSTOM_COMMAND_REFRESH_MS,
+    timeoutMs: customTimeoutMs(item.timeoutMs),
+    refreshIntervalMs: customRefreshMs(item.refreshIntervalMs),
     maxRows: 1,
-  })
+  }
 }
 
 /** The effective refresh interval of a command definition (absent = the
@@ -105,14 +121,14 @@ export function customCommandConfigOf(item: FooterCustomCommandItemSettings): Fo
  * preserved in storage for forward compatibility, but the UI and the
  * dirty comparator never lie about the real cadence. */
 export function effectiveCustomCommandRefreshMs(item: FooterCustomCommandItemSettings): number {
-  return customCommandConfigOf(item)?.refreshIntervalMs ?? DEFAULT_CUSTOM_COMMAND_REFRESH_MS
+  return validatedCommandConfigs.get(item)?.refreshIntervalMs ?? customRefreshMs(item.refreshIntervalMs)
 }
 
 /** The effective timeout of a command definition (absent = the whole-footer
  * 300ms default; the shared parser clamps to 1..1000ms — the UI reports
  * the same value the runner enforces). */
 export function effectiveCustomCommandTimeoutMs(item: FooterCustomCommandItemSettings): number {
-  return customCommandConfigOf(item)?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
+  return validatedCommandConfigs.get(item)?.timeoutMs ?? customTimeoutMs(item.timeoutMs)
 }
 
 /** A parser result that also lets the caller report invalid entries once
@@ -157,96 +173,82 @@ function isTone(value: unknown): value is FooterTone | 'auto' {
 /** Parse one persisted definition. Invalid definitions are rejected at this
  * boundary; callers can keep the rest of the collection. */
 export function parseFooterCustomItem(input: unknown): FooterCustomItemSettings | undefined {
-  try {
-    if (typeof input !== 'object' || input === null || Array.isArray(input)) return undefined
-    const raw = input as Record<string, unknown>
-    if (raw.schemaVersion !== 1) return undefined
-    if (typeof raw.id !== 'string' || customItemId(customItemName(raw.id)) !== raw.id) return undefined
-    if (raw.tone !== undefined && !isTone(raw.tone)) return undefined
-    // Preserve an explicit `auto` token for settings round-trips. Compilation
-    // treats it like an absent tone, but silently dropping a valid user field
-    // would make an unrelated get→replace cycle lossy.
-    const tone = raw.tone === undefined ? undefined : raw.tone
-    if (raw.kind === 'text') {
-      if (hasUnknownKeys(raw, TEXT_ITEM_KEYS)) return undefined
-      if (typeof raw.text !== 'string' || raw.text.trim() === '' || CONTROL_CHARS.test(raw.text)) return undefined
-      if (codePointLength(raw.text) > MAX_CUSTOM_ITEM_TEXT_LENGTH) return undefined
-      return {
-        schemaVersion: 1,
-        id: raw.id,
-        kind: 'text',
-        text: raw.text,
-        ...(tone === undefined ? {} : { tone }),
-      }
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return undefined
+  const raw = input as Record<string, unknown>
+  if (raw.schemaVersion !== 1) return undefined
+  if (typeof raw.id !== 'string' || customItemId(customItemName(raw.id)) !== raw.id) return undefined
+  if (raw.tone !== undefined && !isTone(raw.tone)) return undefined
+  // Preserve an explicit `auto` token for settings round-trips. Compilation
+  // treats it like an absent tone, but silently dropping a valid user field
+  // would make an unrelated get→replace cycle lossy.
+  const tone = raw.tone === undefined ? undefined : raw.tone
+  if (raw.kind === 'text') {
+    if (hasUnknownKeys(raw, TEXT_ITEM_KEYS)) return undefined
+    if (typeof raw.text !== 'string' || raw.text.trim() === '' || CONTROL_CHARS.test(raw.text)) return undefined
+    if (codePointLength(raw.text) > MAX_CUSTOM_ITEM_TEXT_LENGTH) return undefined
+    return {
+      schemaVersion: 1,
+      id: raw.id,
+      kind: 'text',
+      text: raw.text,
+      ...(tone === undefined ? {} : { tone }),
     }
-    if (raw.kind === 'command') {
-      if (hasUnknownKeys(raw, COMMAND_ITEM_KEYS)) return undefined
-      // The command/refresh/timeout bounds come from the whole-footer
-      // command parser (command-trust): one rule set for both surfaces.
-      // Non-finite numeric fields are DROPPED (treated as absent — the
-      // persisted item must never carry NaN/Infinity), finite out-of-range
-      // values are accepted and clamped by the runtime exactly like the
-      // whole-footer config.
-      const refresh = typeof raw.refreshIntervalMs === 'number' && Number.isFinite(raw.refreshIntervalMs)
-        ? raw.refreshIntervalMs
-        : undefined
-      const timeout = typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)
-        ? raw.timeoutMs
-        : undefined
-      const config = parseFooterCommandConfig({
-        schemaVersion: 1,
-        command: raw.command,
-        timeoutMs: timeout,
-        refreshIntervalMs: refresh,
-        maxRows: 1,
-      })
-      if (config === undefined) return undefined
-      // The parser proved `command` is a non-empty control-free string; the
-      // cast bridges the unknown raw slot (the config's own command field
-      // is the validated copy).
-      const command = config.command
-      return {
-        schemaVersion: 1,
-        id: raw.id,
-        kind: 'command',
-        command,
-        ...(refresh === undefined ? {} : { refreshIntervalMs: refresh }),
-        ...(timeout === undefined ? {} : { timeoutMs: timeout }),
-        ...(tone === undefined ? {} : { tone }),
-      }
-    }
-    return undefined
-  } catch {
-    // Settings are untrusted; a hostile getter/proxy is one invalid entry,
-    // not a reason to abort startup or discard the valid remainder.
-    return undefined
   }
+  if (raw.kind === 'command') {
+    if (hasUnknownKeys(raw, COMMAND_ITEM_KEYS)) return undefined
+    // The command/refresh/timeout bounds come from the whole-footer
+    // command parser (command-trust): one rule set for both surfaces.
+    // Non-finite numeric fields are DROPPED (treated as absent — the
+    // persisted item must never carry NaN/Infinity), finite out-of-range
+    // values are accepted and clamped by the runtime exactly like the
+    // whole-footer config.
+    const refresh = typeof raw.refreshIntervalMs === 'number' && Number.isFinite(raw.refreshIntervalMs)
+      ? raw.refreshIntervalMs
+      : undefined
+    const timeout = typeof raw.timeoutMs === 'number' && Number.isFinite(raw.timeoutMs)
+      ? raw.timeoutMs
+      : undefined
+    const config = parseFooterCommandConfig({
+      schemaVersion: 1,
+      command: raw.command,
+      timeoutMs: timeout,
+      refreshIntervalMs: refresh ?? DEFAULT_CUSTOM_COMMAND_REFRESH_MS,
+      maxRows: 1,
+    })
+    if (config === undefined) return undefined
+    const item: FooterCustomCommandItemSettings = {
+      schemaVersion: 1,
+      id: raw.id,
+      kind: 'command',
+      command: config.command,
+      ...(refresh === undefined ? {} : { refreshIntervalMs: refresh }),
+      ...(timeout === undefined ? {} : { timeoutMs: timeout }),
+      ...(tone === undefined ? {} : { tone }),
+    }
+    validatedCommandConfigs.set(item, config)
+    return item
+  }
+  return undefined
 }
 
 /** Parse the collection without letting one malformed or duplicate entry
- * break startup. The first definition for an id wins deterministically. A
- * hostile collection-level proxy/iterator fails closed as one invalid
- * collection instead of escaping into startup or reload. */
+ * break startup. The first definition for an id wins deterministically. */
 export function parseFooterCustomItems(input: unknown): FooterCustomItemsParseResult {
-  try {
-    if (input === undefined) return { items: [], invalidCount: 0 }
-    if (!Array.isArray(input)) return { items: [], invalidCount: 1 }
-    const items: FooterCustomItemSettings[] = []
-    const ids = new Set<string>()
-    let invalidCount = 0
-    for (const candidate of input) {
-      const item = parseFooterCustomItem(candidate)
-      if (item === undefined || ids.has(item.id)) {
-        invalidCount += 1
-        continue
-      }
-      ids.add(item.id)
-      items.push(item)
+  if (input === undefined) return { items: [], invalidCount: 0 }
+  if (!Array.isArray(input)) return { items: [], invalidCount: 1 }
+  const items: FooterCustomItemSettings[] = []
+  const ids = new Set<string>()
+  let invalidCount = 0
+  for (const candidate of input) {
+    const item = parseFooterCustomItem(candidate)
+    if (item === undefined || ids.has(item.id)) {
+      invalidCount += 1
+      continue
     }
-    return { items, invalidCount }
-  } catch {
-    return { items: [], invalidCount: 1 }
+    ids.add(item.id)
+    items.push(item)
   }
+  return { items, invalidCount }
 }
 
 

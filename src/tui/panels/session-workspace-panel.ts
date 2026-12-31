@@ -822,6 +822,28 @@ export class SessionWorkspacePanel implements Component {
   private readonly workspaceHistoryLimit = new Map<string, number>()
   /** The LAST projected PiTUI tree (renderer-local, rebuilt from official facts). */
   private treeRowsCache: readonly PiTuiWorkspaceTreeRow[] = []
+  private treeRowsCacheKey: {
+    readonly view: SessionWorkspaceView
+    readonly viewRevision: number
+    readonly treeInputVersion: number
+    readonly selectedBrowseRowId: PiTuiWorkspaceTreeRow['id'] | undefined
+    readonly selectedSessionId: string | undefined
+    readonly mode: 'choose-directory' | 'browse'
+    readonly canAddDirectory: boolean
+    readonly canNewSession: boolean
+    readonly currentSessionId: string | undefined
+  } | undefined
+  /** Monotonic changes of the view's owned inputs (snapshot/activity/workspace
+   *  projection/next-create id). Selection, expansion and history quota do not
+   *  rebuild the workspace view. */
+  private viewRevision = 0
+  private viewCache: {
+    readonly revision: number
+    readonly view: SessionWorkspaceView
+    readonly fromPrior: boolean
+  } | undefined
+  /** Monotonic changes of expand/history maps consumed by the tree projection. */
+  private treeInputVersion = 0
 
   /** The official Activity sample of ONE accepted roster revision. */
   private activity: readonly SessionActivityFact[] | undefined
@@ -1108,6 +1130,7 @@ export class SessionWorkspacePanel implements Component {
       // full-width page) may show this id's data — including a cleared/revoked
       // cut, so the previous id's numbers cannot linger on screen.
       this.snapshot = snapshot
+      this.viewRevision += 1
       if (this.focus === 'inspector' || this.lastPaintedInlineInspectorSessionId !== undefined) this.host.requestRender()
       return
     }
@@ -1154,6 +1177,7 @@ export class SessionWorkspacePanel implements Component {
     if (activitySnapshot !== undefined) this.answerEligibility = activitySnapshot.answerEligibility
     this.status = snapshot.status?.rows
     this.snapshot = snapshot
+    this.viewRevision += 1
     // An EMPTY seed is not a search: the bare `/sessions` command carries one
     // only because its command edge always passes a trimmed argument.
     if (options?.initialQuery !== undefined && options.initialQuery !== '' && !this.seedApplied && !this.userEdited) {
@@ -1186,6 +1210,7 @@ export class SessionWorkspacePanel implements Component {
     this.answerEligibility = input.answerEligibility
     this.activityError = undefined
     this.activitySampleRevision = input.listRevision
+    this.viewRevision += 1
     this.applyActivityChange()
   }
 
@@ -1196,6 +1221,7 @@ export class SessionWorkspacePanel implements Component {
     this.activity = undefined
     this.activityError = message
     this.activitySampleRevision = this.snapshot.listRevision
+    this.viewRevision += 1
     this.applyActivityChange()
   }
 
@@ -1205,6 +1231,7 @@ export class SessionWorkspacePanel implements Component {
     if (this.disposed) return
     this.workspaceError = message
     this.workspaces = EMPTY_PROJECTION
+    this.viewRevision += 1
     this.recomputeCurrentWorkspaceNotice()
     // The stream failure IS the current membership fact. A one-time missing/lost
     // Current notice that this same open set earlier is now superseded by
@@ -1271,7 +1298,12 @@ export class SessionWorkspacePanel implements Component {
   }
 
   private view(priorIdOrder?: readonly string[]): SessionWorkspaceView {
-    return buildSessionWorkspaceView({
+    const fromPrior = priorIdOrder !== undefined
+    const cached = this.viewCache
+    if (cached !== undefined && cached.revision === this.viewRevision && (!fromPrior || cached.fromPrior)) {
+      return cached.view
+    }
+    const view = buildSessionWorkspaceView({
       rows: this.snapshot.rows,
       archiveFilter: this.snapshot.archiveFilter,
       groupMode: this.effectiveGroupMode(),
@@ -1291,6 +1323,8 @@ export class SessionWorkspacePanel implements Component {
         : {}),
       ...(priorIdOrder === undefined ? {} : { priorIdOrder }),
     })
+    this.viewCache = { revision: this.viewRevision, view, fromPrior }
+    return view
   }
 
   /** The real eligible corpus count of the current mode. Flat has no Folder
@@ -1338,17 +1372,44 @@ export class SessionWorkspacePanel implements Component {
   private treeRows(view: SessionWorkspaceView = this.view()): readonly PiTuiWorkspaceTreeRow[] {
     const selected = this.treeRowsCache.find(row => row.id === this.selectedBrowseRowId)
     const selectedSessionId = selected?.kind === 'session' ? selected.sessionId : undefined
+    const mode = this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse'
+    const canAddDirectory = this.host.onAddDirectory !== undefined
+    const canNewSession = this.host.onNewSession !== undefined
+    const cached = this.treeRowsCacheKey
+    if (cached !== undefined
+      && cached.view === view
+      && cached.viewRevision === this.viewRevision
+      && cached.treeInputVersion === this.treeInputVersion
+      && cached.selectedBrowseRowId === this.selectedBrowseRowId
+      && cached.selectedSessionId === selectedSessionId
+      && cached.mode === mode
+      && cached.canAddDirectory === canAddDirectory
+      && cached.canNewSession === canNewSession
+      && cached.currentSessionId === this.options.currentSessionId) {
+      return this.treeRowsCache
+    }
     const base = visibleWorkspaceBrowserRows(view, {
       expanded: this.workspaceExpanded,
       historyLimit: this.workspaceHistoryLimit,
     }, selectedSessionId, this.options.currentSessionId)
     const rows = projectPiTuiWorkspaceTree(base, this.officialWorkspaceIds(), {
-      mode: this.options.initialDirectoryChooser === true ? 'choose-directory' : 'browse',
-      canAddDirectory: this.host.onAddDirectory !== undefined,
-      canNewSession: this.host.onNewSession !== undefined,
+      mode,
+      canAddDirectory,
+      canNewSession,
       currentQuietBlankWorkspaceId: view.currentQuietBlankWorkspaceId,
     })
     this.treeRowsCache = rows
+    this.treeRowsCacheKey = {
+      view,
+      viewRevision: this.viewRevision,
+      treeInputVersion: this.treeInputVersion,
+      selectedBrowseRowId: this.selectedBrowseRowId,
+      selectedSessionId,
+      mode,
+      canAddDirectory,
+      canNewSession,
+      currentSessionId: this.options.currentSessionId,
+    }
     return rows
   }
 
@@ -3717,6 +3778,7 @@ export class SessionWorkspacePanel implements Component {
       this.directorySubmitting = false
       if (outcome.kind === 'registered') {
         this.nextCreateWorkspaceId = outcome.workspaceId
+        this.viewRevision += 1
         if (this.options.initialDirectoryChooser === true) {
           this.closeDirectoryChooser(false)
           this.host.onClose()
@@ -4046,10 +4108,12 @@ export class SessionWorkspacePanel implements Component {
     if (folder?.kind !== 'folder') return
     const expanded = !folder.expanded
     this.workspaceExpanded.set(workspaceId, expanded)
+    this.treeInputVersion += 1
     if (expanded && !this.workspaceHistoryLimit.has(workspaceId)) {
       const view = this.view()
       const isPriority = workspaceId === view.currentWorkspaceId || workspaceId === view.nextCreateWorkspaceId
       this.workspaceHistoryLimit.set(workspaceId, isPriority ? 8 : 5)
+      this.treeInputVersion += 1
     }
     this.selectedBrowseRowId = folder.id
     this.host.requestRender()
@@ -4060,11 +4124,13 @@ export class SessionWorkspacePanel implements Component {
     const folder = this.treeRows().find(row => row.kind === 'folder' && row.workspaceId === workspaceId)
     const wasExpanded = folder?.kind === 'folder' && folder.expanded
     this.workspaceExpanded.set(workspaceId, true)
+    this.treeInputVersion += 1
     if (!wasExpanded) {
       // Not reachable from the painted tree (Show more only exists on an
       // expanded Folder), but keep the historical one-shot expansion semantics
       // for a direct caller: reveal the shared manual five and stay on More.
       this.workspaceHistoryLimit.set(workspaceId, 5)
+      this.treeInputVersion += 1
       this.selectedBrowseRowId = `more:${workspaceId}`
       this.ensureSelection()
       this.host.requestRender()
@@ -4085,6 +4151,7 @@ export class SessionWorkspacePanel implements Component {
     const target = Math.min(orderedRecentIds.length, old + batch)
     const oldTreeIds = new Set(this.treeRows(view).map(row => row.id))
     this.workspaceHistoryLimit.set(workspaceId, target)
+    this.treeInputVersion += 1
     // `Show more` reveals a whole painted list page. Put the typed cursor on the
     // FIRST Session this activation really added: a row the old tree already
     // forced visible (Current/selected) is not a new reveal.
@@ -5145,6 +5212,7 @@ export class SessionWorkspacePanel implements Component {
     for (const [workspaceId, limit] of trial) {
       this.workspaceHistoryLimit.set(workspaceId, Math.max(this.workspaceHistoryLimit.get(workspaceId) ?? 0, limit))
     }
+    this.treeInputVersion += 1
     // A growth can exhaust the very `Show more` row the cursor sits on. Re-anchor
     // in THIS frame through the existing fallback (its parent Folder, then the
     // nearest survivor) instead of leaving a selection no painted row can own.

@@ -532,14 +532,7 @@ export class FooterComposer {
     for (const ref of refs) {
       const def = this.registry.get(ref.id)
       if (def === undefined) continue
-      const renderAt = (density: FooterDensity): string => {
-        let segment: FooterSegment | null
-        try {
-          segment = def.render(snapshot, ref, density, context)
-        } catch {
-          segment = null
-        }
-        if (segment === null) return ''
+      const formatSegment = (segment: FooterSegment): string => {
         const override = ref.tone === undefined || ref.tone === 'auto' ? undefined : ref.tone
         const rendered = renderSpans(segment.spans, override)
         return `${ref.prefix ?? ''}${rendered}${ref.suffix ?? ''}`
@@ -551,8 +544,18 @@ export class FooterComposer {
         segment = null
       }
       if (segment === null) continue
-      const text = renderAt('preferred')
+      const text = formatSegment(segment)
       if (text === '') continue
+      const renderAt = (density: FooterDensity): string => {
+        if (density === 'preferred') return text
+        let next: FooterSegment | null
+        try {
+          next = def.render(snapshot, ref, density, context)
+        } catch {
+          next = null
+        }
+        return next === null ? '' : formatSegment(next)
+      }
       const index = items.length
       items.push({
         ref,

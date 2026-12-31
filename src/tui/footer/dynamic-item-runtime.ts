@@ -103,7 +103,6 @@ export class FooterDynamicItemRuntime {
     }
     for (const [id, item] of wanted) {
       const config = customCommandConfigOf(item)
-      if (config === undefined) continue
       const existing = this.active.get(id)
       if (existing === undefined) {
         const runner = new FooterCommandRunner({

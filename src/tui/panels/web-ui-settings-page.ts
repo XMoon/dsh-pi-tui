@@ -77,6 +77,16 @@ export type WebUiPagePhase =
   | 'settled'
 
 /**
+ * The live address observation. `legacy` is the explicit older-Host fallback
+ * (no `piTuiRemoteAccess` capability/route); `unavailable` is a real read
+ * failure and never claims the Host is loopback-only.
+ */
+type RemoteAccessObservation =
+  | { readonly kind: 'legacy' }
+  | { readonly kind: 'status'; readonly status: RemoteAccessStatus }
+  | { readonly kind: 'unavailable'; readonly message: string }
+
+/**
  * The CURRENT Host observation. `split-host-only` is a capability fact (the
  * Direct process owns no Web frontend) and never becomes an action; `checking`
  * is the honest state while a read is in flight or a generation change has
@@ -89,9 +99,8 @@ type HostObservation =
       readonly kind: 'current'
       readonly status: WebAccessStatus
       readonly generation: unknown
-      /** The live address/reachability facts when the Host serves the private
-       *  `piTuiRemoteAccess` status; absent on an older Host. */
-      readonly remoteAccessStatus?: RemoteAccessStatus
+      /** The live address/reachability observation for an enabled Host. */
+      readonly remoteAccess?: RemoteAccessObservation
     }
   | { readonly kind: 'unreadable'; readonly message: string }
 
@@ -198,19 +207,36 @@ function hostPort(bindHost: string, port: number): string {
   return bindHost.includes(':') ? `[${bindHost}]:${port}` : `${bindHost}:${port}`
 }
 
+/** Whether an address-read failure is the explicit older-Host capability
+ *  absence (no remote-access namespace/route) rather than a real read
+ *  failure. The semantic adapter currently exposes this only as its typed
+ *  absence messages or the gateway unsupported-method codes. */
+function isUnsupportedRemoteAccessError(error: unknown, message: string): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { readonly code?: unknown }).code
+    if (code === 'gateway/method-unavailable' || code === 'gateway/invocation-unavailable') return true
+  }
+  return message.includes('piTuiRemoteAccess')
+    && (message.includes('is not mounted')
+      || message.includes('namespace is not mounted')
+      || message.includes('does not provide'))
+}
+
 /** The access fact of the CURRENT Host. Never a guessed address: only an
  *  enabled listener is stated with its real binding. */
 function accessWord(
   status: WebAccessStatus,
-  remoteAccessStatus?: RemoteAccessStatus,
+  remoteAccess?: RemoteAccessObservation,
 ): { readonly text: string; readonly tone: 'text' | 'dim' | 'error' } {
   switch (status.state) {
     case 'enabled': {
-      if (remoteAccessStatus === undefined) return { text: 'This machine · 127.0.0.1', tone: 'text' }
-      switch (remoteAccessStatus.reachability) {
-        case 'public-url': return { text: `Public · ${remoteAccessStatus.publicUrl}`, tone: 'text' }
-        case 'lan-direct': return { text: `LAN · ${hostPort(remoteAccessStatus.bindHost, remoteAccessStatus.port)}`, tone: 'text' }
-        case 'local-only': return { text: `This machine · ${hostPort(remoteAccessStatus.bindHost, remoteAccessStatus.port)}`, tone: 'text' }
+      if (remoteAccess === undefined || remoteAccess.kind === 'legacy') return { text: 'This machine · 127.0.0.1', tone: 'text' }
+      if (remoteAccess.kind === 'unavailable') return { text: 'Address unavailable', tone: 'error' }
+      const status = remoteAccess.status
+      switch (status.reachability) {
+        case 'public-url': return { text: `Public · ${status.publicUrl}`, tone: 'text' }
+        case 'lan-direct': return { text: `LAN · ${hostPort(status.bindHost, status.port)}`, tone: 'text' }
+        case 'local-only': return { text: `This machine · ${hostPort(status.bindHost, status.port)}`, tone: 'text' }
       }
     }
     case 'disabled': return { text: 'Not serving', tone: 'dim' }
@@ -458,28 +484,34 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
       } catch (error) {
         failure = safeErrorMessage(error)
       }
-      let remoteAccessStatus: RemoteAccessStatus | undefined
-      if (failure === undefined && status?.state === 'enabled' && this.intents.readRemoteStatus !== undefined) {
-        try {
-          remoteAccessStatus = await this.intents.readRemoteStatus()
-        } catch {
-          // An older Host has no piTuiRemoteAccess status: the access word
-          // safely falls back to its historical loopback fact.
-        }
-      }
+      const remoteAccess = failure === undefined && status?.state === 'enabled'
+        ? await this.observeRemoteAccess()
+        : undefined
       if (this.disposed || serial !== this.readSerial) return
-      this.commitStatusRead(generation, status, failure, remoteAccessStatus)
+      this.commitStatusRead(generation, status, failure, remoteAccess)
     }, (error) => {
       if (this.disposed || serial !== this.readSerial) return
       this.commitStatusRead(generation, undefined, safeErrorMessage(error), undefined)
     })
   }
 
+  private async observeRemoteAccess(): Promise<RemoteAccessObservation> {
+    const readRemoteStatus = this.intents.readRemoteStatus
+    if (readRemoteStatus === undefined) return { kind: 'legacy' }
+    try {
+      return { kind: 'status', status: await readRemoteStatus() }
+    } catch (error) {
+      const message = safeErrorMessage(error)
+      if (isUnsupportedRemoteAccessError(error, message)) return { kind: 'legacy' }
+      return { kind: 'unavailable', message }
+    }
+  }
+
   private commitStatusRead(
     generation: unknown,
     status: WebAccessStatus | undefined,
     failure: string | undefined,
-    remoteAccessStatus: RemoteAccessStatus | undefined,
+    remoteAccess: RemoteAccessObservation | undefined,
   ): void {
     const live = this.intents.currentGeneration()
     if (generation === undefined && live === undefined) {
@@ -503,7 +535,10 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
     }
     this.host = failure !== undefined || status === undefined
       ? { kind: 'unreadable', message: failure ?? 'the Host Web state could not be read' }
-      : { kind: 'current', status, generation, ...(remoteAccessStatus === undefined ? {} : { remoteAccessStatus }) }
+      : { kind: 'current', status, generation, ...(remoteAccess === undefined ? {} : { remoteAccess }) }
+    if (remoteAccess?.kind === 'unavailable') {
+      this.intents.diagnose('web ui remote access status', { failure: remoteAccess.message })
+    }
     this.retireStaleSuccess()
     this.settleReadPhase()
   }
@@ -667,7 +702,7 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
   private hostCurrent(): {
     readonly status: WebAccessStatus
     readonly generation: unknown
-    readonly remoteAccessStatus?: RemoteAccessStatus
+    readonly remoteAccess?: RemoteAccessObservation
   } | undefined {
     return this.host.kind === 'current' ? this.host : undefined
   }
@@ -956,14 +991,9 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
       } catch (error) {
         readFailure = safeErrorMessage(error)
       }
-      let remoteAccessStatus: RemoteAccessStatus | undefined
-      if (status?.state === 'enabled' && this.intents.readRemoteStatus !== undefined) {
-        try {
-          remoteAccessStatus = await this.intents.readRemoteStatus()
-        } catch {
-          remoteAccessStatus = undefined
-        }
-      }
+      const remoteAccess = status?.state === 'enabled'
+        ? await this.observeRemoteAccess()
+        : undefined
       const stillCurrent = sameGeneration && Object.is(generation, this.intents.currentGeneration())
       if (this.disposed || serial !== this.writeSerial) {
         // The page that started the write is gone: the WRITE OWNER still
@@ -975,10 +1005,11 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
           ...(failure === undefined ? {} : { failure }),
           settled: stillCurrent ? (status?.state ?? 'unknown') : 'host-changed',
           ...(readFailure === undefined ? {} : { readFailure }),
+          ...(remoteAccess?.kind === 'unavailable' ? { remoteAccessFailure: remoteAccess.message } : {}),
         })
         return
       }
-      this.commitRuntimeSettlement(target, generation, failure, status, readFailure, stillCurrent, remoteAccessStatus)
+      this.commitRuntimeSettlement(target, generation, failure, status, readFailure, stillCurrent, remoteAccess)
     }, (error) => {
       if (this.disposed || serial !== this.writeSerial) return
       this.runtimeOutcome = unconfirmedChange(safeErrorMessage(error))
@@ -996,7 +1027,7 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
     status: WebAccessStatus | undefined,
     readFailure: string | undefined,
     stillCurrent: boolean,
-    remoteAccessStatus?: RemoteAccessStatus,
+    remoteAccess?: RemoteAccessObservation,
   ): void {
     if (!stillCurrent) {
       this.host = { kind: 'checking' }
@@ -1012,7 +1043,10 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
         ? unconfirmedChange('The request was sent, but the Host state could not be re-read.')
         : unconfirmedChange(`${failure}; the Host state could not be re-read either.`)
     } else {
-      this.host = { kind: 'current', status, generation, ...(remoteAccessStatus === undefined ? {} : { remoteAccessStatus }) }
+      this.host = { kind: 'current', status, generation, ...(remoteAccess === undefined ? {} : { remoteAccess }) }
+      if (remoteAccess?.kind === 'unavailable') {
+        this.intents.diagnose('web ui remote access status', { failure: remoteAccess.message })
+      }
       if (failure !== undefined) {
         // A thrown request may still have been applied by the Host. The fresh
         // read refreshes the fact; it never proves this request's outcome.
@@ -1507,12 +1541,15 @@ export class WebUiSettingsPage implements EmbeddedSpecialistPage {
     }
     const serving = servingWord(host.status)
     lines.push(...this.factLines('Serving', statusInk(serving.tone, serving.text), width))
-    const access = accessWord(host.status, host.remoteAccessStatus)
+    const access = accessWord(host.status, host.remoteAccess)
     lines.push(...this.factLines(
       'Access',
       valueInk(access.tone === 'dim' ? 'dim' : access.tone === 'error' ? 'error' : 'text', sanitizedPhysicalLine(access.text)),
       width,
     ))
+    if (host.remoteAccess?.kind === 'unavailable') {
+      lines.push(...this.wrapped(`Remote access status could not be read: ${host.remoteAccess.message}`, 'error', width))
+    }
     if (host.status.state === 'unavailable') lines.push(...this.wrapped(host.status.reason, 'error', width))
     return lines
   }
@@ -1759,8 +1796,9 @@ export interface WebUiSettingsPageIntents {
   /** ONE Host status read (the command owner's read authority). */
   readonly readStatus: () => Promise<WebAccessStatus>
   /** The live address/reachability facts from the optional
-   *  `RemoteAccessPort.getStatus()`; absent where no remote-access port
-   *  exists, and a rejected read (older Host) keeps the historical fallback. */
+   *  `RemoteAccessPort.getStatus()`. Absent or an explicitly unsupported
+   *  older Host keeps the historical loopback fallback; a real read failure
+   *  is painted and diagnosed as unavailable, never as loopback. */
   readonly readRemoteStatus?: () => Promise<RemoteAccessStatus>
   /** ONE Host toggle, fenced to the generation the user's action was read
    *  under (a replaced Host never receives the old choice). */
