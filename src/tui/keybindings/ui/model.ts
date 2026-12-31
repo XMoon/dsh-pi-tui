@@ -124,6 +124,8 @@ const LABELS: Readonly<Partial<Record<AppKeybindingId, string>>> = {
   'question.pageDown': 'Page question list down',
   'question.toggleExpand': 'Expand question details',
   'question.toggleSelection': 'Toggle multi-select option',
+  'interaction.togglePeek': 'Peek transcript (collapse/restore prompt)',
+  'interaction.copyMarkdown': 'Copy prompt as Markdown',
   'tasks.confirm': 'Confirm selected task',
   'tasks.cancel': 'Close task browser',
   'tasks.cursorUp': 'Move task selection up',

@@ -149,15 +149,23 @@ test('the wheel scrolls the question body only and never the transcript behind i
   const scrolled = lines.join('\n')
   const currentBounds = frameBounds(lines)
   assert.ok(currentBounds !== undefined)
-  // Tab strip, action bar and the transcript area outside the frame are all
-  // inert: the outcome never leaves the Question frame's paint.
+  // The tab strip and pinned chrome below the frame stay inert.
   wheel(vt, 'down', { x: 10, y: currentBounds.top + 2 })
   wheel(vt, 'down', { x: 10, y: currentBounds.bottom + 1 })
+  lines = await view(vt)
+  assert.equal(lines.join('\n'), scrolled, 'a wheel on modal chrome must not repaint anything')
+  assert.equal(app.fullscreenScrollForTest()!.scrollTop, transcriptBefore.scrollTop,
+    'a wheel on modal chrome must not move the transcript')
+
+  // Fullscreen hover over the transcript above the modal scrolls the transcript
+  // natively through the alt-screen viewport while the modal stays mounted.
+  const transcriptBeforeHover = app.fullscreenScrollForTest()!.scrollTop
   wheel(vt, 'down', { x: 10, y: 3 })
   lines = await view(vt)
-  assert.equal(lines.join('\n'), scrolled, 'a wheel outside the painted body must not repaint anything')
-  assert.equal(app.fullscreenScrollForTest()!.scrollTop, transcriptBefore.scrollTop,
-    'a wheel outside the painted body must not move the transcript')
+  assert.ok(app.fullscreenScrollForTest()!.scrollTop > transcriptBeforeHover,
+    'a wheel above the Question frame must scroll the transcript')
+  assert.ok(frameBounds(lines) !== undefined,
+    'the Question remains mounted while the transcript scrolls')
 })
 
 test('a tab press cannot survive a terminal resize', async () => {

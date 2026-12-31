@@ -14,6 +14,7 @@
 import { decodeKittyPrintable, getKeybindings, Input, matchesKey, type KeyId, type Keybinding } from '@xmoon76/pi-tui'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
+import { renderModalPeekBar } from '../presentation/interaction-markdown.ts'
 import type { Component, Focusable } from '@xmoon76/pi-tui'
 import { getGraphemeSegmenter, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@xmoon76/pi-tui'
 import { Frame } from '../components/frame.ts'
@@ -471,7 +472,7 @@ interface PlanInspectionSeam {
  * or the question-detail full-text fallback. */
 type PlanReviewStep = 'decision' | 'reading' | 'feedback' | 'fallback'
 
-type QuestionPointerAction = 'back' | 'progress' | 'edit' | 'leave-edit' | 'cancel' | 'submit'
+type QuestionPointerAction = 'back' | 'progress' | 'edit' | 'leave-edit' | 'cancel' | 'submit' | 'peek' | 'copy-md'
 
 type QuestionMouseHitKind = 'action' | 'tab' | 'option' | 'other' | 'marker' | 'inert'
 
@@ -797,6 +798,35 @@ export class QuestionFlow implements Component, Focusable {
   /** Whether this flow renders the official plan-review branch. */
   isPlanReviewFlow(): boolean {
     return this.planReview !== undefined
+  }
+
+  /** The live question inputs for the Markdown copy projection. */
+  questionsForMarkdown(): readonly QuestionFlowQuestion[] {
+    return this.questions
+  }
+
+  /** A single physical-line summary for the collapsed Peek bar. */
+  peekSummary(): string {
+    if (this.tab >= this.questions.length) {
+      return `Review (${this.questions.length}/${this.questions.length})`
+    }
+    const question = this.questions[this.tab]
+    const label = question === undefined
+      ? ''
+      : sanitizedPhysicalLine(question.header ?? question.question)
+    return `(${this.tab + 1}/${this.questions.length}) ${label}`
+  }
+
+  /** Drop all painted pointer geometry before painting the Peek bar. */
+  clearPointerProjection(): void {
+    this.hitMap.clear()
+    this.paintedActionHits = []
+    this.paintedTabHits = []
+    this.lastMarkerRow = -1
+    this.pinnedOtherRow = -1
+    this.lastScrollportStart = -1
+    this.lastScrollportEnd = -1
+    this.mousePressGesture = undefined
   }
 
   /** The official plan-review question DTO, for the HOST's read-only
@@ -1245,6 +1275,12 @@ export class QuestionFlow implements Component, Focusable {
       case 'submit':
         this.submit()
         return
+      case 'peek':
+        this.onTogglePeek?.()
+        return
+      case 'copy-md':
+        this.onCopyMarkdown?.()
+        return
     }
   }
 
@@ -1252,6 +1288,10 @@ export class QuestionFlow implements Component, Focusable {
    * verb it really performs; the generic question verbs are never reused
    * (submit never fires from a reading Back row). */
   private applyPlanPointerAction(action: QuestionPointerAction): void {
+    if (action === 'copy-md') {
+      this.onCopyMarkdown?.()
+      return
+    }
     if (this.planStep === 'decision') {
       if (action === 'edit') {
         this.executePlanRow('keep')
@@ -2103,6 +2143,10 @@ export class QuestionFlow implements Component, Focusable {
   /** Host hook for the reading step's Home/End jumps: the host owns the
    * ScrollView's start/end positions (the flow owns no geometry). */
   onPlanReadingEdge: ((edge: 'start' | 'end') => void) | undefined
+  /** Host hook toggling the collapsed Peek bar for this Question. */
+  onTogglePeek: (() => void) | undefined
+  /** Host hook copying this Question and its current drafts as Markdown. */
+  onCopyMarkdown: (() => void) | undefined
 
   handleInput(data: string): void {
     if (data === '\u0000') return
@@ -2324,7 +2368,7 @@ export class QuestionFlow implements Component, Focusable {
     this.mousePressGesture = undefined
   }
 
-  private pointerActionSegments(): {
+  private pointerActionSegments(width: number): {
     segments: ActionBarSegment[]
     actionByInputIndex: Map<number, { action: QuestionPointerAction; role: ActionInkRole }>
   } {
@@ -2333,7 +2377,8 @@ export class QuestionFlow implements Component, Focusable {
     const add = (
       action: QuestionPointerAction,
       label: string,
-      key: 'question.previous' | 'question.next' | 'question.confirm' | 'question.cancel' | undefined,
+      key: 'question.previous' | 'question.next' | 'question.confirm' | 'question.cancel'
+        | 'interaction.togglePeek' | 'interaction.copyMarkdown' | undefined,
       priority: number,
       role: ActionInkRole,
     ): void => {
@@ -2359,21 +2404,50 @@ export class QuestionFlow implements Component, Focusable {
     const browse = this.status?.navigationEligible === true && noAnswerNavigationUsable()
       ? `${componentKeymap.keyHint('interaction.navigateWorkspace')} browse`
       : ''
+    const finish = (): {
+      segments: ActionBarSegment[]
+      actionByInputIndex: Map<number, { action: QuestionPointerAction; role: ActionInkRole }>
+    } => {
+      const drop = (target: QuestionPointerAction): void => {
+        const index = segments.findIndex((_, entryIndex) =>
+          actionByInputIndex.get(entryIndex)?.action === target)
+        if (index < 0) return
+        segments.splice(index, 1)
+        const entries = [...actionByInputIndex.entries()]
+          .filter(([entryIndex]) => entryIndex !== index)
+          .map(([entryIndex, value]) => [entryIndex > index ? entryIndex - 1 : entryIndex, value] as const)
+        actionByInputIndex.clear()
+        for (const [entryIndex, value] of entries) actionByInputIndex.set(entryIndex, value)
+      }
+      const totalWidth = (): number =>
+        segments.reduce((sum, segment) => sum + visibleWidth(segment.text), 0)
+        + Math.max(0, segments.length - 1) * visibleWidth(ACTION_BAR_SEPARATOR)
+      // Keep the optional Peek/Copy MD actions from pushing the established
+      // action-bar labels into premature keycap compaction. They are the first
+      // segments dropped when the row is tight, matching their low priority.
+      if (totalWidth() > width) drop('copy-md')
+      if (totalWidth() > width) drop('peek')
+      return { segments, actionByInputIndex }
+    }
 
     if (this.editingOther) {
       add('progress', isLast ? 'Review' : 'Next', 'question.confirm', 95, 'primary')
+      add('peek', 'Peek', 'interaction.togglePeek', 3, 'secondary')
+      add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
       add('cancel', 'Cancel flow', undefined, 90, 'secondary')
       if (this.lastExpandable) addHint('PgUp/PgDn scroll', 10)
       if (browse !== '') addHint(browse, 1)
       add('leave-edit', 'Leave edit', 'question.cancel', 1000, 'secondary')
-      return { segments, actionByInputIndex }
+      return finish()
     }
 
     if (this.tab >= this.questions.length) {
       add('submit', 'Submit', 'question.confirm', 95, 'primary')
       addBack()
+      add('peek', 'Peek', 'interaction.togglePeek', 3, 'secondary')
+      add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
       add('cancel', 'Cancel', 'question.cancel', 1000, 'secondary')
-      return { segments, actionByInputIndex }
+      return finish()
     }
 
     // Skip is navigation, not the primary forward action; Continue/Review is.
@@ -2398,14 +2472,16 @@ export class QuestionFlow implements Component, Focusable {
         addHint(`${label} ${this.bodyExpanded ? 'collapse' : 'expand'}`, 5)
       }
     }
+    add('peek', 'Peek', 'interaction.togglePeek', 3, 'secondary')
+    add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
     if (browse !== '') addHint(browse, 1)
     add('cancel', 'Cancel', 'question.cancel', 1000, 'secondary')
-    return { segments, actionByInputIndex }
+    return finish()
   }
 
   private appendPointerActionRow(lines: string[], width: number): void {
     if (!this.mouseActionsEnabled) return
-    const { segments, actionByInputIndex } = this.pointerActionSegments()
+    const { segments, actionByInputIndex } = this.pointerActionSegments(width)
     const layout = layoutActionBarRow(segments, width)
     const row = lines.length
     if (layout.truncated || layout.spans.length === 0) {
@@ -2578,16 +2654,17 @@ export class QuestionFlow implements Component, Focusable {
    * shared paintedActionHits fence). */
   private appendPlanPointerActionRow(lines: string[], width: number): void {
     const segments: ActionBarSegment[] = []
-    const actionByIndex = new Map<number, QuestionPointerAction>()
+    const actionByIndex = new Map<number, { action: QuestionPointerAction; role: ActionInkRole }>()
     const add = (
       action: QuestionPointerAction,
       label: string,
-      key: 'question.confirm' | 'question.cancel' | undefined,
+      key: 'question.confirm' | 'question.cancel' | 'interaction.copyMarkdown' | undefined,
       priority: number,
+      role: ActionInkRole,
     ): void => {
       const primaryKey = key === undefined ? undefined : componentKeymap.keysFor(key)[0]
       const keycap = primaryKey === undefined ? '' : formatKeyId(primaryKey)
-      actionByIndex.set(segments.length, action)
+      actionByIndex.set(segments.length, { action, role })
       segments.push({ text: keycap === '' ? label : `${label} [${keycap}]`, short: label, priority })
     }
     const addHint = (text: string, priority: number): void => {
@@ -2601,13 +2678,20 @@ export class QuestionFlow implements Component, Focusable {
       // clickable — a painted hint never invents a second click route.
       addHint('↑↓ select', 25)
       addHint('Enter choose', 20)
-      add('cancel', 'Discuss', 'question.cancel', 1000)
+      add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
+      add('cancel', 'Discuss', 'question.cancel', 1000, 'primary')
     } else if (this.planStep === 'feedback') {
-      add('submit', 'Send revision', 'question.confirm', 95)
-      add('back', 'Back', 'question.cancel', 90)
+      add('submit', 'Send revision', 'question.confirm', 95, 'primary')
+      add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
+      add('back', 'Back', 'question.cancel', 90, 'primary')
+    } else if (this.planStep === 'fallback') {
+      // Only the fallback text page adds a Copy MD control; Back keeps its Esc
+      // semantics on both reading and fallback.
+      add('copy-md', 'Copy MD', 'interaction.copyMarkdown', 2, 'secondary')
+      add('back', 'Back', 'question.cancel', 95, 'primary')
     } else {
-      // reading + fallback share the Back verb (Esc semantics).
-      add('back', 'Back', 'question.cancel', 95)
+      // Reading keeps only the Back verb (Esc semantics).
+      add('back', 'Back', 'question.cancel', 95, 'primary')
     }
     const layout = layoutActionBarRow(segments, width)
     if (layout.truncated || layout.spans.length === 0) {
@@ -2615,11 +2699,11 @@ export class QuestionFlow implements Component, Focusable {
       return
     }
     const painted = layout.spans.map(span => {
-      const action = actionByIndex.get(span.inputIndex)
-      if (action === undefined) return color.textMuted(span.text)
+      const entry = actionByIndex.get(span.inputIndex)
+      if (entry === undefined) return color.textMuted(span.text)
       this.paintedActionHits.push({
         row: lines.length,
-        action,
+        action: entry.action,
         startCol: span.startCol,
         endCol: span.endCol,
         tab: 0,
@@ -2627,7 +2711,7 @@ export class QuestionFlow implements Component, Focusable {
         editingOther: false,
         width,
       })
-      return paintActionSpan(span.text, 'primary')
+      return paintActionSpan(span.text, entry.role)
     })
     const segmentWidth = layout.spans.reduce((sum, span) => sum + visibleWidth(span.text), 0)
       + Math.max(0, layout.spans.length - 1) * visibleWidth(ACTION_BAR_SEPARATOR)
@@ -2894,11 +2978,13 @@ export class QuestionFlow implements Component, Focusable {
     const browseVerb = this.status?.navigationEligible === true && noAnswerNavigationUsable()
       ? `${componentKeymap.keyHint('interaction.navigateWorkspace')} browse`
       : ''
+    const copyMdVerb = `${componentKeymap.keyHint('interaction.copyMarkdown')} copy md`
     if (this.editingOther) {
       const editParts = [
         '←→ edit',
         continueVerb,
         scrollable ? 'pgup/pgdn scroll' : '',
+        copyMdVerb,
         browseVerb,
       ].filter(part => part !== '')
       const cancel = 'esc back'
@@ -2917,6 +3003,7 @@ export class QuestionFlow implements Component, Focusable {
       const navParts = [
         '↵ edit',
         this.questions.length > 1 || this.tab > 0 ? '← back · → skip' : '→ skip',
+        copyMdVerb,
         browseVerb,
       ].filter(part => part !== '')
       const cancel = 'esc cancel'
@@ -2938,6 +3025,7 @@ export class QuestionFlow implements Component, Focusable {
       scrollable ? 'pgup/pgdn scroll' : '',
       this.bodyExpanded ? 'e collapse' : scrollable ? 'e expand' : '',
       this.questions.length > 1 ? '← back · → skip' : '→ skip',
+      copyMdVerb,
       browseVerb,
       'esc cancel',
     ].filter(part => part !== '')
@@ -2967,22 +3055,40 @@ export class QuestionFrame extends Frame implements Focusable {
   private readonly flow: QuestionFlow
   private readonly heightOf: () => number
   private readonly mouseEnabled: () => boolean
+  private readonly isPeekMode: () => boolean
   /** Rendered height of the last frame (fullscreen click hit-testing). */
   private lastRows = 0
   /** Terminal height the last render used (click staleness guard). */
   private lastTermRows = 0
 
-  constructor(flow: QuestionFlow, heightOf: () => number, mouseEnabled: () => boolean) {
+  constructor(
+    flow: QuestionFlow,
+    heightOf: () => number,
+    mouseEnabled: () => boolean,
+    isPeekMode: () => boolean = () => false,
+  ) {
     super(flow, true)
     this.flow = flow
     this.heightOf = heightOf
     this.mouseEnabled = mouseEnabled
+    this.isPeekMode = isPeekMode
   }
 
   render(width: number): string[] {
     const rows = Math.max(1, this.heightOf())
     this.lastTermRows = rows
     this.lastTermColumns = width
+    if (this.isPeekMode() && !this.flow.isPlanReviewFlow()) {
+      this.flow.clearPointerProjection()
+      const line = renderModalPeekBar({
+        kind: 'question',
+        summary: this.flow.peekSummary(),
+        width: Math.max(1, Math.floor(width)),
+        peekKeyLabel: componentKeymap.keyHint('interaction.togglePeek'),
+      })
+      this.lastRows = 1
+      return [line]
+    }
     this.flow.setMouseActionsEnabled(this.mouseEnabled())
     // The 60% cap is the DEFAULT (keeps the transcript visible); an explicit
     // body expand ('e' or a click on the scroll marker) grows the frame

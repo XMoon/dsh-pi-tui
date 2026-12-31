@@ -184,6 +184,8 @@ export class AppActionDispatcher {
       case 'question.toggleExpand':
       case 'question.toggleSelection':
       case 'interaction.navigateWorkspace':
+      case 'interaction.togglePeek':
+      case 'interaction.copyMarkdown':
       case 'tasks.open':
       case 'tasks.open.fullscreen':
       case 'tasks.search.enter':

@@ -175,3 +175,19 @@ test('tasks.scope.toggle is reserved with no default key (Finished replaces the 
   assert.deepEqual(definition.defaultKeys, [])
   assert.equal(definition.configurable, false)
 })
+
+test('modal Peek and Copy Markdown are non-configurable overlay actions with semantic hints', () => {
+  for (const [id, key, hint] of [
+    ['interaction.togglePeek', 'alt+p', 'Alt+P'],
+    ['interaction.copyMarkdown', 'alt+m', 'Alt+M'],
+  ] as const) {
+    const definition = APP_KEYBINDINGS[id]
+    assert.equal(definition.id, id)
+    assert.deepEqual(definition.defaultKeys, [key])
+    assert.equal(definition.category, 'Question')
+    assert.equal(definition.scope, 'overlay')
+    assert.equal(definition.configurable, false)
+    assert.ok(NON_CONFIGURABLE_ACTIONS.has(id))
+    assert.equal(componentKeymap.keyHint(id), hint)
+  }
+})

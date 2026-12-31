@@ -80,6 +80,12 @@ export interface ApprovalRuntimeHost {
   approvalMouseEnabled(): boolean
   /** Deliver the exact received argument bytes through the Client clipboard. */
   copyApprovalArguments(text: string): void
+  /** Whether the active approval frame currently paints as the Peek bar. */
+  isApprovalPeekMode?(): boolean
+  /** Collapse/restore the active approval frame to one line. */
+  toggleApprovalPeek?(): void
+  /** Copy the active approval prompt as Markdown. */
+  copyApprovalMarkdown?(): void
   /**
    * Phase 3A / PR-B: the optional editor-seat tenant must be PARKED before the
    * mount can run a synchronous focus/blur callback. Called AFTER the pending
@@ -147,6 +153,11 @@ export class ApprovalRuntime {
   /** The live action sheet of the active prompt, if it has been built. */
   activeFrame(): ApprovalSheetFrame | undefined {
     return this.active?.frame
+  }
+
+  /** The active approval request, if any. */
+  activeRequest(): ApprovalPromptRequest | undefined {
+    return this.active?.request
   }
 
   /** The active prompt's overlay suspension view (the broker's modal seam). */
@@ -446,6 +457,9 @@ export class ApprovalRuntime {
         }
       },
       onCopy: (text) => this.host.copyApprovalArguments(text),
+      isPeekMode: () => this.host.isApprovalPeekMode?.() === true,
+      onTogglePeek: () => this.host.toggleApprovalPeek?.(),
+      onCopyMarkdown: () => this.host.copyApprovalMarkdown?.(),
     })
     pending.frame = frame
     // The seat projection is a synchronous focus transition: it may settle or

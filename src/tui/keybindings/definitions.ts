@@ -458,6 +458,22 @@ export const APP_KEYBINDINGS: Record<AppKeybindingId, AppKeybindingDefinition> =
     scope: 'overlay',
     configurable: false,
   },
+  'interaction.togglePeek': {
+    id: 'interaction.togglePeek',
+    defaultKeys: ['alt+p'],
+    description: 'Collapse or restore the active question or approval prompt to read the transcript',
+    category: 'Question',
+    scope: 'overlay',
+    configurable: false,
+  },
+  'interaction.copyMarkdown': {
+    id: 'interaction.copyMarkdown',
+    defaultKeys: ['alt+m'],
+    description: 'Copy the active question or approval prompt as Markdown',
+    category: 'Question',
+    scope: 'overlay',
+    configurable: false,
+  },
 
   // ── Focused component: Task Center (plan §3.3/§29) ──────────────────────
   'tasks.open': {
