@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
+### Compatibility and upgrade
+
+0.8.1 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.4.0-rc.1 <0.4.1-0`. The recommended exact pairing is DSH **0.4.0-rc.2** (the exact qualification target for this release). Within the same DSH runtime and compatible wire protocol, an existing Host can keep serving after the plugin update; run `daemon restart` explicitly to adopt new Host code. Crossing DSH runtimes still requires stopping the old Host first and then installing the matched new DSH and TUI; see the [compatibility guide](docs/user/dsh-compatibility.md).
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.2
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.1
+dsh --profile pi-tui
+```
+
+The companion CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) can also install, upgrade or launch PiTUI:
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.2.1
+dsh-pi-ctl install 0.8.1
+dsh-pi-ctl tui
+```
+
+With an existing PiTUI installation:
+
+```sh
+dsh-pi-ctl upgrade 0.8.1 --check
+dsh-pi-ctl upgrade 0.8.1
+```
+
+CTL does not upgrade DSH or start, stop or restart the Host automatically. PiTUI 0.8.1 recommends launching through the companion `dsh-pi-ctl@0.2.1` to enable managed fast startup; running `dsh --profile pi-tui` directly still uses full official startup and does not enable fast startup. Version 0.2.1 keeps Native API 1/2 compatibility; its default fast startup requires PiTUI to expose the managed-overlay capability (available from 0.8.1), and older PiTUI falls back to full startup automatically. Historical compatible pairings: `@deepseek-ai/dsh@0.3.0-rc.5` + `@xmoon76/dsh-pi-tui@0.7.1`; `@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`.
+
+### Added
+
+- **Managed fast startup (headline launch mode; requires `dsh-pi-ctl`):** `dsh-pi-ctl@0.2.1` enables managed fast startup by default in interactive local terminals on macOS, Linux and Windows, while running `dsh --profile pi-tui` directly still uses full startup. PiTUI 0.8.1 computes an immutable managed overlay through its read-only `./supervisor-overlay` projection; the Supervisor keeps only startup rows and rows touched by an explicit CLI prefix `--patch`, while Host/Client still load all plugins. Ineligible environments or arguments fall back silently to full startup; `dsh-pi-ctl --no-fast tui ...` forces full startup. Measured on Node 24.22.3 / DSH 0.4.0-rc.2, warm startup is about **40%–45%** faster and cold startup about **16%–22%** faster. OSC 7577 cold-start resume (POSIX) supports one verified managed-overlay target (Windows supports fast startup but does not use OSC 7577). Requires `dsh-pi-ctl` 0.2.1+; older PiTUI falls back to full startup automatically.
+- **Timeline and Worktree:** with the optional official `@deepseek-ai/dsh-timeline` plugin enabled, PiTUI provides a Timeline dock/overlay (Tasks, Reports, optional read-only Todo, `/timeline` and `Ctrl+T` when an active tree exists, priority/pause-resume/discussion actions and historical receipts); when the Host proves the `worktreeUi` capability, the Main Session provides a Worktree dock/overlay, default `Alt+G` and `/worktree` (create/name, missing-checkout recovery, archived cleanup and Session Inspector facts). The Timeline plugin is not installed by default, and neither surface has a TSP-native UI.
+- **Queues, `/copy [n]` and terminal hand-back:** the Dock queue preview shows at most 3 items and converges with available height, yielding during active Question/Approval; interactive direct-child continuable viewers can open the read-only Queue Inspector from `Alt+I`, `Inspect` or `/queue` (one-shot/nested viewers cannot; no TSP/Native queue surface). `/copy [n]` copies the Nth-latest assistant reply (`1..50`, default 1, on Main/Side; invalid arguments fail before reading a Session). Attached terminals use the `Ctrl+]` prefix: `Ctrl+] d` or double `Ctrl+]` detaches, and `Ctrl+] h` confirms a hand-back to the Agent while staying attached.
+
+### Changed
+
+- **Layout and settings:** Session Hub uses a centered responsive window (two columns on wide screens, stacked list and Preview when space allows, list-first on narrow screens), and Terminals / Side / Team share single-line presentation; working status is embedded in the editor top border while reclaiming a row, and fullscreen `↓ Latest` gets a themed pill style; header title yield atomically gives up `default`/`info` badges while protecting `warning`/`error`/`success`; Settings dual-pane specialist pages (Plugins, MCP, Computer Use, Web Search/Fetch) distribute width elastically and fix the Web detail hit region.
+- **Streaming and startup performance:** pure-text Assistant Markdown streaming reuses the component in place, Companion/Side/Viewer live input coalesces into fewer paints and reuses transcript projections, and Plugin Manager reads are narrowed to what each consumer needs, reducing startup and extension-refresh requests.
+- **Vendored pi-tui upgraded to v1.12.0:** adopts upstream behavior (HTML comments hidden by default, link styling only for openable URLs, programmatic input fill placing the cursor at the end with one undo step, main-screen iTerm2 overlay hiding delegated upstream) and fixes stale Job Inspector chrome after scrolling, Markdown image-line copy, nested containers and Kitty repaint issues; selection copy preserves leading whitespace.
+
+### Fixed
+
+- **Lost draft on immediate submit after recovery:** a fresh Client resuming a Session on a replacement Host could restore the draft without dispatch while the Agent was still activating; submission now waits for the official session resolver and rechecks Session/Agent, Peer and remote lease before committing, while avoiding blind cold resume of Sides/Subagents.
+- **UI hints and guidance:** ordinary foldable cards in fullscreen Focus now hint clicking instead of the ineffective `(ctrl+o to expand)`, and no generic expand hint is shown when the expand key is unavailable; the sessionless Welcome shows truthful guidance for all six Host Workspace states and removes fake interactive copy. TSP/Native surfaces remain unchanged.
+- **Exclusive terminal handoff safety:** focus reporting is disabled before launching an external editor or child; teardown is prevented from writing reset sequences into a PTY still owned by the child, and fullscreen switching is refused during an active handoff or stopped state.
+- **Dependency security:** updates `ws` to 8.23.4, addressing published high-severity DoS advisories.
+
 ## [0.8.0] - 2026-12-28
 
 ### Compatibility and upgrade
@@ -2664,7 +2716,8 @@ Users who must keep DSH `0.1.1-rc.2` should use `@xmoon76/dsh-pi-tui@0.3`.
 - Fullscreen layout, Ctrl+F transcript search, theme system.
 - Single-package release model.
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0

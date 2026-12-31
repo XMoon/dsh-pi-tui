@@ -7,6 +7,58 @@
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
+### 兼容性与升级
+
+0.8.1 要求 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.4.0-rc.1 <0.4.1-0`，推荐固定使用 DSH **0.4.0-rc.2**（本版本的精确验证目标）。同一 DSH Runtime 且协议兼容时，更新插件后旧 Host 可继续服务；需要采用新 Host 代码时请显式执行 `daemon restart`。跨 DSH Runtime 仍须先停止旧 Host 再安装匹配的新 DSH 与 TUI，详见[兼容性指南](docs/user/dsh-compatibility.md)。
+
+```sh
+dsh --profile pi-tui daemon stop
+```
+
+```sh
+npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.2
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.1
+dsh --profile pi-tui
+```
+
+也可使用配套 CLI [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 安装、升级或启动：
+
+```sh
+npm install -g @xmoon76/dsh-pi-ctl@0.2.1
+dsh-pi-ctl install 0.8.1
+dsh-pi-ctl tui
+```
+
+已有 PiTUI 时可改用：
+
+```sh
+dsh-pi-ctl upgrade 0.8.1 --check
+dsh-pi-ctl upgrade 0.8.1
+```
+
+CTL 不会自动升级 DSH，也不会自动启停或重启 Host。0.8.1 推荐通过配套 `dsh-pi-ctl@0.2.1` 启动以启用受管快速启动；直接运行 `dsh --profile pi-tui` 仍使用完整官方启动，不启用快速启动。0.2.1 保持 Native API 1/2 兼容；其默认快速启动需 PiTUI 提供受管 overlay 能力（0.8.1 起），旧版 PiTUI 自动回退完整启动。历史兼容配对：`@deepseek-ai/dsh@0.3.0-rc.5` + `@xmoon76/dsh-pi-tui@0.7.1`；`@deepseek-ai/dsh@0.2.2-rc.5` + `@xmoon76/dsh-pi-tui@0.6.0`。
+
+### 新增
+
+- **受管快速启动（主推启动方式，需配合 `dsh-pi-ctl` 启动）**：`dsh-pi-ctl@0.2.1` 在 macOS、Linux 与 Windows 的本地交互终端中默认启用受管快速启动，直接运行 `dsh --profile pi-tui` 仍走完整官方启动。PiTUI 0.8.1 通过只读 `./supervisor-overlay` 投影生成不可变受管 overlay，Supervisor 仅保留启动行与显式 CLI 前缀 `--patch` 触及行，Host/Client 仍完整加载全部插件；不适用时静默回退完整启动，`dsh-pi-ctl --no-fast tui ...` 强制完整启动。实测（Node 24.22.3 / DSH 0.4.0-rc.2）warm 启动快约 **40%–45%**、cold 启动快约 **16%–22%**。OSC 7577 冷启动恢复（POSIX）支持单个已验证受管 overlay 目标（Windows 支持快速启动但不使用 OSC 7577）。需配合 `dsh-pi-ctl` 0.2.1+；旧版 PiTUI 自动回退完整启动。
+- **Timeline 与 Worktree**：启用官方可选插件 `@deepseek-ai/dsh-timeline` 后提供 Timeline Dock/覆盖层（Tasks、Reports、按需只读 Todo、`/timeline` 与活动树时 `Ctrl+T`、优先级/暂停恢复/讨论及历史回执）；Host 证明提供 `worktreeUi` 能力时，主会话提供 Worktree Dock/覆盖层、默认 `Alt+G` 与 `/worktree`（创建/命名、缺失检出恢复、归档清理及 Session Inspector 事实）。Timeline 插件默认未安装，两者均暂不提供 TSP 原生界面。
+- **队列、`/copy [n]` 与终端回手**：Dock 队列预览最多 3 项并按可用高度收敛，Question/Approval 期间让位；交互式直系可续聊 Viewer 可通过 `Alt+I`、`Inspect` 或 `/queue` 打开只读 Queue Inspector（一次性/嵌套不可用，无 TSP/Native 队列界面）。`/copy [n]` 复制第 n 条最近助手回复（`1..50`，默认 1，Main/Side，非法参数提前报错）。附加终端改用 `Ctrl+]` 前缀：`Ctrl+] d` 或双击脱离，`Ctrl+] h` 确认后把手动控制交还 Agent 并保持观察。
+
+### 改进
+
+- **界面布局与设置**：Session Hub 采用居中自适应窗口（宽屏双栏、空间足够时堆叠列表与 Preview、窄屏列表优先），Terminals / Side / Team 统一单行呈现；工作状态内嵌编辑器上边框并回收一行，全屏 `↓ Latest` 改为主题胶囊；页眉为标题让位时先原子让出 `default`/`info` 徽章并保护 `warning`/`error`/`success`；Settings 双栏专家页（Plugins、MCP、Computer Use、Web Search/Fetch）按可用宽度弹性分配并修复 Web 详情命中区域。
+- **流式与启动性能**：Assistant 纯文本 Markdown 流式更新原地复用组件，Companion/Side/Viewer 实时输入合并绘制并复用 transcript 投影；插件管理读取收窄为实际所需范围，减少启动与扩展刷新请求。
+- **内置 pi-tui 升级至 v1.12.0**：同步上游行为（默认隐藏 HTML 注释、仅对可打开 URL 应用链接样式、程序回填输入将光标置尾并形成一次撤销、主屏 iTerm2 图像覆盖隐藏交由上游），并修复 Job Inspector 滚动后状态栏不刷新、Markdown 图片行复制、嵌套容器与 Kitty 重绘等问题；选区复制保留行首空格。
+
+### 修复
+
+- **恢复后立即提交丢稿**：修复新 Client 在 Host 替换恢复后立即提交时，因 Agent 尚未完成激活而恢复草稿但未派发的问题；现在等待官方会话解析完成并在提交前复核 Session/Agent、Peer 与远程 lease，同时避免对 Side/Subagent 盲目冷恢复。
+- **界面提示与引导**：全屏 Focus 下普通可折叠卡片改为提示点击而非无效的 `(ctrl+o to expand)`，展开键不可用时不再显示泛化提示；无会话 Welcome 按六种 Host Workspace 状态给出真实引导并移除伪交互文案。TSP/Native 对应界面保持原状。
+- **独占终端交接安全**：启动外部编辑器/子进程前关闭焦点上报；交接仍持有时阻止清理向子进程仍持有的 PTY 写入重置序列，并在交接中或已停止状态拒绝切换全屏。
+- **依赖安全**：升级 `ws` 至 8.23.4，修复已披露的高危 DoS 安全公告。
+
 ## [0.8.0] - 2026-12-28
 
 ### 兼容性与升级
@@ -2201,7 +2253,8 @@ dsh --profile pi-tui
 - 全屏布局、Ctrl+F 搜索、主题系统。
 - 单包发布模型。
 
-[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/XMoon/dsh-pi-tui/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/XMoon/dsh-pi-tui/compare/v0.6.0...v0.7.0
