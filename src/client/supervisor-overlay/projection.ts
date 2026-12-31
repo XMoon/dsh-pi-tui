@@ -241,8 +241,12 @@ function isOpaqueCarrierRow(
   opaqueCarrierRoots: readonly string[],
   officialProvisionedById: ReadonlyMap<string, LooseRecord>,
 ): boolean {
-  if (value.group === true) return !isOfficialProvisionedGroupRow(value, officialProvisionedById)
   const rowName = value.name
+  if (value.id === OFFICIAL_CUA_RUNTIME_ID
+    || rowName === OFFICIAL_CUA_RUNTIME_NAME
+    || value.group === true) {
+    return !isOfficialProvisionedGroupRow(value, officialProvisionedById)
+  }
   if (typeof rowName !== 'string') return false
   if (BUILTIN_OPAQUE_NAMES.has(rowName.toLowerCase())) return true
   if (pathNamesPackage(rowName, INCLUDE_PACKAGE_LOWER) || pathNamesPackage(rowName, GROUP_PACKAGE_LOWER)) return true

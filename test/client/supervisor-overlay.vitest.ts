@@ -461,6 +461,23 @@ test('tampered Computer Use runtime groups, user CLI group access and custom gro
   resetPatches(f)
   writeProfilePatch(f, [{ insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] }])
   expectOpaque('custom group row')
+
+  const officialCua = readFileSync(OFFICIAL_CUA_PATCH_PATH, 'utf8').trimEnd()
+  const groupOverrides = [
+    {
+      label: 'profile flips cua-runtime group to false',
+      override: { id: 'cua-runtime', group: false },
+    },
+    {
+      label: 'profile flips cua-runtime group to false and tampers config',
+      override: { id: 'cua-runtime', group: false, config: [{ id: 'cua-extra', name: '@deepseek-ai/dsh-cua-extra' }] },
+    },
+  ] as const
+  for (const { label, override } of groupOverrides) {
+    resetPatches(f)
+    writeFileSync(profilePatchPath(f), `${officialCua}\n- ${JSON.stringify(override)}\n`)
+    expectOpaque(label)
+  }
 })
 
 test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {
