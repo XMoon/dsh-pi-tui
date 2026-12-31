@@ -17,7 +17,7 @@ import { accessSync, constants, readFileSync, realpathSync, statSync } from 'nod
 import { dirname, isAbsolute, join, sep } from 'node:path'
 import { canonicalFullSessionId } from '../../domain/session/browser.ts'
 import {
-  inspectManagedSupervisorOverlayFile,
+  isSafeManagedOverlayPath,
   verifyManagedSupervisorOverlayFile,
 } from '../supervisor-overlay/index.ts'
 import { isProgramResumeToken } from './codec.ts'
@@ -252,7 +252,7 @@ export function daemonProgramResumeCapability(input: {
     readonly profileDir: string
     readonly pituiPackageRoot: string
     readonly platform: NodeJS.Platform
-  }) => { readonly ok: true; readonly path: string; readonly sha256: string }
+  }) => { readonly ok: true; readonly path: string }
     | { readonly ok: false; readonly looksManaged: boolean; readonly reason: string }
   readonly onManagedOverlayRejected?: (reason: string) => void
 }): ProgramResumeCapability | undefined {
@@ -318,7 +318,7 @@ export function daemonProgramResumeCapability(input: {
       cwd: base.facts.cwd,
       nodePath: base.facts.nodePath,
       cliPath: base.facts.cliPath,
-      managedOverlay: { path: verified.path, sha256: verified.sha256 },
+      managedOverlayPath: verified.path,
     },
   }
 }
@@ -380,11 +380,9 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
   if (!directory(profileDir)) return undefined
   if (!directory(facts.cwd) || !executableFile(ENV) || !executableFile(facts.nodePath) || !regularFile(facts.cliPath)) return undefined
   if (facts.version === 2) {
-    if (!pathTextAdmitted(facts.managedOverlay.path)) return undefined
-    const inspected = inspectManagedSupervisorOverlayFile(facts.managedOverlay.path, {
-      sha256: facts.managedOverlay.sha256,
-    })
-    if (!inspected.ok) return undefined
+    if (!pathTextAdmitted(facts.managedOverlayPath) || !isSafeManagedOverlayPath(facts.managedOverlayPath)) {
+      return undefined
+    }
     return { ...facts, home }
   }
   return { ...facts, home }
@@ -429,7 +427,7 @@ export function programResumeTarget(
         '--profile',
         facts.profile,
         '--patch',
-        facts.managedOverlay.path,
+        facts.managedOverlayPath,
         '--session',
         sessionId,
       ]

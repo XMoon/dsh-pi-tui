@@ -22,22 +22,11 @@ export interface ManagedSupervisorOverlayEntry {
   readonly disabled: true
 }
 
-export interface ParsedManagedOverlayFilename {
-  readonly schemaVersion: 1
-  readonly dshVersion: string
-  readonly pituiVersion: string
-  readonly sha256: string
-}
-
 export type ManagedOverlayFileInspection =
   | {
       readonly ok: true
       readonly path: string
-      readonly dshVersion: string
-      readonly pituiVersion: string
-      readonly sha256: string
       readonly content: string
-      readonly entries: readonly ManagedSupervisorOverlayEntry[]
     }
   | {
       readonly ok: false
@@ -46,51 +35,28 @@ export type ManagedOverlayFileInspection =
         | 'invalid-path'
         | 'not-managed-namespace'
         | 'invalid-filename'
-        | 'version-mismatch'
         | 'unsafe-permissions'
         | 'symlink-or-non-regular'
         | 'read-failed'
+        | 'empty'
         | 'oversize'
-        | 'invalid-canonical-content'
-        | 'digest-mismatch'
     }
 
-const VERSION_SEGMENT = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?'
-const VERSION_TOKEN = new RegExp(`^${VERSION_SEGMENT}$`, 'u')
-const FILENAME_PATTERN = new RegExp(
-  `^v1-dsh-(${VERSION_SEGMENT})-pitui-(${VERSION_SEGMENT})-([0-9a-f]{64})\\.json$`,
-  'u',
-)
-const SHA256_PATTERN = /^[0-9a-f]{64}$/u
+const FILENAME_PATTERN = /^overlay-[0-9a-f]{16}\.json$/u
 const CONTROL_TEXT = /[\u0000-\u001F\u007F-\u009F]/u
-const MAX_VERSION_LENGTH = 64
-
-function versionTokenAdmitted(value: string): boolean {
-  return value.length > 0 && value.length <= MAX_VERSION_LENGTH && VERSION_TOKEN.test(value)
-}
 
 function controlFreeAbsolutePath(filePath: string): boolean {
   return isAbsolute(filePath) && !CONTROL_TEXT.test(filePath)
 }
 
-/** Build the rigid managed overlay filename from its exact identities. */
-export function formatManagedOverlayFilename(dshVersion: string, pituiVersion: string, sha256: string): string {
-  if (!versionTokenAdmitted(dshVersion)) throw new Error(`invalid managed overlay dsh version: ${JSON.stringify(dshVersion)}`)
-  if (!versionTokenAdmitted(pituiVersion)) throw new Error(`invalid managed overlay pitui version: ${JSON.stringify(pituiVersion)}`)
-  if (!SHA256_PATTERN.test(sha256)) throw new Error('invalid managed overlay sha256 digest')
-  return `v1-dsh-${dshVersion}-pitui-${pituiVersion}-${sha256}.json`
+/** Build the content-addressed managed overlay filename. */
+export function managedOverlayFilename(content: string): string {
+  return `overlay-${createHash('sha256').update(content).digest('hex').slice(0, 16)}.json`
 }
 
-/** Parse the exact managed overlay filename, or undefined for any other name. */
-export function parseManagedOverlayFilename(filename: string): ParsedManagedOverlayFilename | undefined {
-  const match = FILENAME_PATTERN.exec(filename)
-  if (match === null) return undefined
-  const dshVersion = match[1]
-  const pituiVersion = match[2]
-  const sha256 = match[3]
-  if (dshVersion === undefined || pituiVersion === undefined || sha256 === undefined) return undefined
-  if (!versionTokenAdmitted(dshVersion) || !versionTokenAdmitted(pituiVersion)) return undefined
-  return { schemaVersion: 1, dshVersion, pituiVersion, sha256 }
+/** Whether a filename is the managed overlay form. */
+export function isManagedOverlayFilename(filename: string): boolean {
+  return FILENAME_PATTERN.test(filename)
 }
 
 /** Whether a path sits directly inside the private managed overlay namespace. */
@@ -125,46 +91,6 @@ export function serializeCanonicalManagedOverlay(entries: readonly ManagedSuperv
   return `${JSON.stringify(normalized)}\n`
 }
 
-/** Lowercase 64-hex SHA-256 over the exact bytes. */
-export function sha256Hex(content: string | Buffer): string {
-  return createHash('sha256').update(content).digest('hex')
-}
-
-/**
- * Parse and validate the exact canonical managed overlay JSON. Any whitespace,
- * key-order, extra-field, duplicate-id or sort-order drift is rejected.
- */
-export function parseCanonicalManagedOverlay(rawText: string): readonly ManagedSupervisorOverlayEntry[] | undefined {
-  if (Buffer.byteLength(rawText, 'utf8') > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return undefined
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawText)
-  } catch {
-    return undefined
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0) return undefined
-  const entries: ManagedSupervisorOverlayEntry[] = []
-  let previousId: string | undefined
-  for (const item of parsed) {
-    if (item === null || typeof item !== 'object' || Array.isArray(item)) return undefined
-    const record = item as Record<string, unknown>
-    const keys = Object.keys(record)
-    if (keys.length !== 3
-      || !Object.hasOwn(record, 'id') || !Object.hasOwn(record, 'name') || !Object.hasOwn(record, 'disabled')) {
-      return undefined
-    }
-    const { id, name, disabled } = record
-    if (typeof id !== 'string' || id === '') return undefined
-    if (typeof name !== 'string' || name === '') return undefined
-    if (disabled !== true) return undefined
-    if (previousId !== undefined && !(previousId < id)) return undefined
-    previousId = id
-    entries.push({ id, name, disabled: true })
-  }
-  if (rawText !== serializeCanonicalManagedOverlay(entries)) return undefined
-  return entries
-}
-
 function failure(
   looksManaged: boolean,
   reason: Extract<ManagedOverlayFileInspection, { readonly ok: false }>['reason'],
@@ -172,27 +98,17 @@ function failure(
   return { ok: false, looksManaged, reason }
 }
 
-/**
- * Inspect one managed overlay path without writing anything. Every failure
- * mode of the on-disk security contract is rejected fail-closed.
- */
-export function inspectManagedSupervisorOverlayFile(
+function checkOwnerAndMode(stat: { readonly uid: number; readonly mode: number }, forbiddenBits: number): boolean {
+  if (process.platform === 'win32' || typeof process.getuid !== 'function') return true
+  return stat.uid === process.getuid() && (stat.mode & forbiddenBits) === 0
+}
+
+function inspectManagedOverlayPath(
   filePath: string,
-  expected?: { readonly dshVersion?: string; readonly pituiVersion?: string; readonly sha256?: string },
-): ManagedOverlayFileInspection {
+): { readonly ok: true } | Extract<ManagedOverlayFileInspection, { readonly ok: false }> {
   if (!controlFreeAbsolutePath(filePath)) return failure(false, 'invalid-path')
   if (!hasManagedOverlayNamespace(filePath)) return failure(false, 'not-managed-namespace')
-  const parsed = parseManagedOverlayFilename(basename(filePath))
-  if (parsed === undefined) return failure(true, 'invalid-filename')
-  if (expected?.dshVersion !== undefined && parsed.dshVersion !== expected.dshVersion) {
-    return failure(true, 'version-mismatch')
-  }
-  if (expected?.pituiVersion !== undefined && parsed.pituiVersion !== expected.pituiVersion) {
-    return failure(true, 'version-mismatch')
-  }
-  if (expected?.sha256 !== undefined && parsed.sha256 !== expected.sha256) {
-    return failure(true, 'digest-mismatch')
-  }
+  if (!isManagedOverlayFilename(basename(filePath))) return failure(true, 'invalid-filename')
   const v1Dir = dirname(filePath)
   const overlaysDir = dirname(v1Dir)
   const ctlDir = dirname(overlaysDir)
@@ -217,22 +133,41 @@ export function inspectManagedSupervisorOverlayFile(
   } catch {
     return failure(true, 'read-failed')
   }
-  const checkOwnerAndMode = (stat: { readonly uid: number; readonly mode: number }): boolean => {
-    if (process.platform === 'win32' || typeof process.getuid !== 'function') return true
-    return stat.uid === process.getuid() && (stat.mode & 0o077) === 0
-  }
-  if (!checkOwnerAndMode(fileStat) || !checkOwnerAndMode(v1DirStat)
-    || !checkOwnerAndMode(overlaysDirStat) || !checkOwnerAndMode(ctlDirStat)) {
+  if (!checkOwnerAndMode(fileStat, 0o077)
+    || !checkOwnerAndMode(v1DirStat, 0o077)
+    || !checkOwnerAndMode(overlaysDirStat, 0o077)
+    || !checkOwnerAndMode(ctlDirStat, 0o022)) {
     return failure(true, 'unsafe-permissions')
   }
+  if (fileStat.size === 0) return failure(true, 'empty')
   if (fileStat.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
+  return { ok: true }
+}
+
+/**
+ * Whether a path satisfies the managed overlay namespace, filename, directory
+ * and file metadata contract without reading or hashing the file content.
+ */
+export function isSafeManagedOverlayPath(filePath: string): boolean {
+  return inspectManagedOverlayPath(filePath).ok
+}
+
+/**
+ * Inspect one managed overlay path without writing anything. Every failure
+ * mode of the on-disk security contract is rejected fail-closed. Content is
+ * returned raw; the verifier compares it directly with the live projection.
+ */
+export function inspectManagedSupervisorOverlayFile(filePath: string): ManagedOverlayFileInspection {
+  const checked = inspectManagedOverlayPath(filePath)
+  if (!checked.ok) return checked
   let fd: number | undefined
   let rawBytes: Buffer
   try {
     fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
     const opened = fstatSync(fd)
     if (!opened.isFile()) return failure(true, 'symlink-or-non-regular')
-    if (!checkOwnerAndMode(opened)) return failure(true, 'unsafe-permissions')
+    if (!checkOwnerAndMode(opened, 0o077)) return failure(true, 'unsafe-permissions')
+    if (opened.size === 0) return failure(true, 'empty')
     if (opened.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
     rawBytes = readFileSync(fd)
   } catch (error) {
@@ -242,18 +177,7 @@ export function inspectManagedSupervisorOverlayFile(
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
+  if (rawBytes.length === 0) return failure(true, 'empty')
   if (rawBytes.length > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
-  if (sha256Hex(rawBytes) !== parsed.sha256) return failure(true, 'digest-mismatch')
-  const rawText = rawBytes.toString('utf8')
-  const entries = parseCanonicalManagedOverlay(rawText)
-  if (entries === undefined) return failure(true, 'invalid-canonical-content')
-  return {
-    ok: true,
-    path: filePath,
-    dshVersion: parsed.dshVersion,
-    pituiVersion: parsed.pituiVersion,
-    sha256: parsed.sha256,
-    content: rawText,
-    entries,
-  }
+  return { ok: true, path: filePath, content: rawBytes.toString('utf8') }
 }

@@ -15,17 +15,11 @@ export const PROGRAM_RESUME_TOKEN_ENV = 'OSC7577_TOKEN'
 /** The private, versioned supervisor -> foreground Client fact channel. */
 export const PROGRAM_RESUME_HANDOFF_ENV = 'SPLIT_PROCESS_OSC7577_V1'
 
-/** The v2 fact channel carrying one verified managed overlay identity. */
+/** The v2 fact channel carrying one verified managed overlay path. */
 export const PROGRAM_RESUME_HANDOFF_V2_ENV = 'SPLIT_PROCESS_OSC7577_V2'
 
 /** A hard ceiling on the decoded handoff (it carries paths, not payloads). */
 const MAX_HANDOFF_BYTES = 16 * 1024
-
-/** The verified managed fast-startup overlay carried by a v2 handoff. */
-export interface ProgramResumeManagedOverlay {
-  readonly path: string
-  readonly sha256: string
-}
 
 /** The v1 non-secret launch facts one OSC 7577 sender may use. */
 export interface ProgramResumeLaunchFactsV1 {
@@ -56,7 +50,7 @@ export interface ProgramResumeLaunchFactsV2 {
   readonly cwd: string
   readonly nodePath: string
   readonly cliPath: string
-  readonly managedOverlay: ProgramResumeManagedOverlay
+  readonly managedOverlayPath: string
 }
 
 /** The non-secret launch facts one OSC 7577 sender may use. */
@@ -103,10 +97,7 @@ export function encodeProgramResumeHandoff(facts: ProgramResumeLaunchFacts): str
       cwd: facts.cwd,
       nodePath: facts.nodePath,
       cliPath: facts.cliPath,
-      managedOverlay: {
-        path: facts.managedOverlay.path,
-        sha256: facts.managedOverlay.sha256,
-      },
+      managedOverlayPath: facts.managedOverlayPath,
     })
   }
   return JSON.stringify({
@@ -140,7 +131,7 @@ export function decodeProgramResumeHandoff(raw: string, expectedVersion?: 1 | 2)
   if (expectedVersion !== undefined && parsed.version !== expectedVersion) return undefined
   const keys = Object.keys(parsed).sort()
   const expected = parsed.version === 2
-    ? ['backend', 'cliPath', 'cwd', 'home', 'managedOverlay', 'nodePath', 'ownerPid', 'profile', 'version']
+    ? ['backend', 'cliPath', 'cwd', 'home', 'managedOverlayPath', 'nodePath', 'ownerPid', 'profile', 'version']
     : ['backend', 'cliPath', 'cwd', 'home', 'nodePath', 'ownerPid', 'profile', 'version']
   if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) return undefined
   if (typeof parsed.ownerPid !== 'number' || !Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0) return undefined
@@ -156,13 +147,8 @@ export function decodeProgramResumeHandoff(raw: string, expectedVersion?: 1 | 2)
   if (typeof cliPath !== 'string' || cliPath === '') return undefined
   if (parsed.backend !== 'daemon') return undefined
   if (parsed.version === 2) {
-    if (!isRecord(parsed.managedOverlay)) return undefined
-    const managedKeys = Object.keys(parsed.managedOverlay).sort()
-    if (managedKeys.length !== 2 || managedKeys[0] !== 'path' || managedKeys[1] !== 'sha256') return undefined
-    const managedPath = parsed.managedOverlay.path
-    const managedSha = parsed.managedOverlay.sha256
-    if (typeof managedPath !== 'string' || managedPath === '') return undefined
-    if (typeof managedSha !== 'string' || !/^[0-9a-f]{64}$/u.test(managedSha)) return undefined
+    const managedOverlayPath = parsed.managedOverlayPath
+    if (typeof managedOverlayPath !== 'string' || managedOverlayPath === '') return undefined
     return {
       version: 2,
       ownerPid: parsed.ownerPid,
@@ -172,7 +158,7 @@ export function decodeProgramResumeHandoff(raw: string, expectedVersion?: 1 | 2)
       cwd,
       nodePath,
       cliPath,
-      managedOverlay: { path: managedPath, sha256: managedSha },
+      managedOverlayPath,
     }
   }
   return {
