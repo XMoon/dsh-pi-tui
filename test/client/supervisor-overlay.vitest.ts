@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { test, type TestContext } from 'vitest'
 import {
@@ -518,6 +518,8 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   const aliasInclude = join(f.profileDir, 'alias-include.mjs')
   symlinkSync(INCLUDE_CARRIER_ENTRY, aliasInclude)
   expectProfile([{ insert: [{ id: 'alias-include', name: './alias-include.mjs' }] }], 'opaque-structure')
+  const upperSchemeAlias = pathToFileURL(aliasInclude).href.replace(/^file:/u, 'FILE:')
+  expectProfile([{ insert: [{ id: 'uppercase-scheme-alias', name: upperSchemeAlias }] }], 'opaque-structure')
   expectProfile([
     { insert: [{ id: 'duplicate-insert', name: '@example/a' }] },
     { insert: [{ id: 'duplicate-insert', name: '@example/b' }] },

@@ -171,7 +171,7 @@ function compareIds(left: string, right: string): number {
 }
 
 function specifierPath(specifier: string): string | undefined {
-  if (specifier.startsWith('file:')) {
+  if (specifier.toLowerCase().startsWith('file:')) {
     try {
       return fileURLToPath(specifier)
     } catch {
