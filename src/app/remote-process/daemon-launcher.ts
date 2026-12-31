@@ -24,7 +24,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { installedPackageRootFromEntry, readInstalledDshVersion } from './local-scope.ts'
+import { installedPackageRootFromEntry, readBundleVersion, readInstalledDshVersion } from './local-scope.ts'
 import type { Diag } from '../../runtime/process/diagnostics.ts'
 import { createEntryDiag } from './entry-control.ts'
 import type {
@@ -40,6 +40,7 @@ import type {
 } from '../../startup.ts'
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { daemonProgramResumeCapability } from '../../client/program-resume/target.ts'
+import { inspectManagedSupervisorOverlayFile, MANAGED_FAST_RETRY_HINT } from '../../client/supervisor-overlay/index.ts'
 import { admitProgramResume } from '../program-resume-admission.ts'
 import { applyProgramResumeChildEnvironment } from './program-resume-child.ts'
 import {
@@ -894,12 +895,16 @@ export function apply(ctx: Context): void {
 
   const packageRoot = resolveProfilePackageRoot(profileContext.dir)
   const entry = resolveClientEntry(packageRoot)
+  // The daemon supervisor paints nothing: keep its diagnostics off the terminal.
+  const diag = createEntryDiag('host', () => {})
+  const reportFatal = (line: string): void => { try { process.stderr.write(`${line}\n`) } catch { /* best effort */ } }
   const launchEnvironment = ctx.get('launchEnvironment') as LaunchEnvironmentLike | undefined
   const programResume = admitProgramResume(process.env, () => launchEnvironment === undefined
     ? undefined
     : daemonProgramResumeCapability({
         profileContext: {
           name: profileContext.name,
+          dir: profileContext.dir,
           home: profileContext.home,
           cwd: profileContext.cwd,
           installAnchor: profileContext.installAnchor,
@@ -915,12 +920,27 @@ export function apply(ctx: Context): void {
         stdinIsTTY: process.stdin.isTTY === true,
         stdoutIsTTY: process.stdout.isTTY === true,
         platform: process.platform,
+        pituiPackageRoot: packageRoot,
+        onManagedOverlayRejected: () => {
+          reportFatal(`dsh-pi-tui: program resume was disabled because the managed fast overlay could not be verified. ${MANAGED_FAST_RETRY_HINT}`)
+        },
       }))
   const env = buildChildEnvironment(profileContext, encodeLaunchEnvelope(startup), process.env)
   if (programResume !== undefined) applyProgramResumeChildEnvironment(env, programResume)
-  // The daemon supervisor paints nothing: keep its diagnostics off the terminal.
-  const diag = createEntryDiag('host', () => {})
-  const reportFatal = (line: string): void => { try { process.stderr.write(`${line}\n`) } catch { /* best effort */ } }
+  let managedFastOverlay = false
+  if (profileContext.overlayPaths.length >= 1) {
+    try {
+      const overlayPath = profileContext.overlayPaths[0]
+      if (overlayPath !== undefined) {
+        managedFastOverlay = inspectManagedSupervisorOverlayFile(overlayPath, {
+          dshVersion: readInstalledDshVersion(profileContext.installAnchor),
+          pituiVersion: readBundleVersion(packageRoot),
+        }).ok
+      }
+    } catch {
+      managedFastOverlay = false
+    }
+  }
   // Qualification-only (env-gated) runtime Loader-state dump: writes every entry's
   // EVALUATED `disabled` + fiber state from the real supervisor Context, so the
   // isolation proof reads real admission state, not composed config strings.
@@ -943,7 +963,20 @@ export function apply(ctx: Context): void {
     scheduler.schedule(4000)
     ctx.effect(() => () => { cancelReady?.(); scheduler.dispose() }, 'm62a-loader-dump lifecycle')
   }
-  const coordinator = new DaemonCoordinator({ spawnImpl: spawn, entry, env, appExit, diag, reportFatal })
+  const coordinator = new DaemonCoordinator({
+    spawnImpl: spawn,
+    entry,
+    env,
+    appExit,
+    diag,
+    reportFatal,
+    ...(managedFastOverlay
+      ? {
+          failureLine: (safeErrno: string) =>
+            `dsh-pi-tui: could not start the daemon Client process${safeErrno}; the Host was not started. Reinstall the profile and re-run: ${daemonClientRerunCommand(profileContext.name)} ${MANAGED_FAST_RETRY_HINT}`,
+        }
+      : {}),
+  })
 
   // The launcher row is successfully assembled: report it to the startup row's
   // cold-ready handshake. Setting this synchronously (during mount, before the

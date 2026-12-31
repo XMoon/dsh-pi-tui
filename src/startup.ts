@@ -7,8 +7,9 @@
  */
 
 import { Command, Option } from 'commander'
-import { readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { parseCmdline } from '@deepseek-ai/dsh-cmdline'
 import compatMatrix from './dsh-compat-matrix.json' with { type: 'json' }
@@ -230,11 +231,17 @@ export function harnessCompatEntryFor(installed: string): HarnessCompatEntry | u
  * package.json at runtime (never hardcoded). Falls back to the release
  * line that first imposed the requirement when unreadable. */
 export function bundleVersionLabel(since: string): string {
+  const version = ownPackageVersion()
+  return version === undefined ? `>= ${since}` : `v${version}`
+}
+
+/** The installed bundle version, read from the package manifest at runtime. */
+function ownPackageVersion(): string | undefined {
   try {
-    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { version?: string }
-    return pkg.version === undefined || pkg.version === '' ? `>= ${since}` : `v${pkg.version}`
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { readonly version?: unknown }
+    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : undefined
   } catch {
-    return `>= ${since}`
+    return undefined
   }
 }
 
@@ -554,12 +561,102 @@ function resolveDaemonStartupDecision(): { kind: 'ok' } | StartupDecisionError {
  *  mounted. The launcher row is missing, failed or still pending on
  *  `tuiDaemonStartup`; DSH treats that as an optional plugin failure, so the
  *  explicitly requested launch owns the verdict. */
-function coordinatorNotMountedMessage(profile: string): string {
-  return [
+function coordinatorNotMountedMessage(profile: string, managedFast: boolean): string {
+  const lines = [
     `dsh-pi-tui ${bundleVersionLabel(CURRENT_DSH_REQUIREMENT.since)} could not start because the daemon launcher row did not mount.`,
     'The pi-tui-daemon-launcher row failed to import/apply or stayed pending on tuiDaemonStartup (see the loader warnings above); DSH app-boot treats that as an optional plugin failure.',
     `This installation cannot start the terminal UI; reinstall the profile or fix its composition, then re-run: dsh --profile ${shellQuoteProfileFor(profile, process.platform)}`,
-  ].join('\n')
+  ]
+  if (managedFast) {
+    lines.push('If this launch used fast startup, retry with: dsh-pi-ctl --no-fast (keeping your original arguments).')
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Inline read-only check for the managed fast-startup overlay. It stays inside
+ * the zero-dependency startup island and runs only on the missing-launcher
+ * diagnostic path, never on a normal startup.
+ */
+function hasVerifiedManagedFastOverlay(ctx: Context): boolean {
+  try {
+    const profileContext = ctx.get('profileContext') as { readonly overlayPaths?: unknown } | undefined
+    const overlayPaths = profileContext?.overlayPaths
+    if (!Array.isArray(overlayPaths) || overlayPaths.length === 0) return false
+    const filePath = overlayPaths[0]
+    if (typeof filePath !== 'string') return false
+    if (!isAbsolute(filePath) || /[\u0000-\u001F\u007F-\u009F]/u.test(filePath)) return false
+    const v1Dir = dirname(filePath)
+    const overlaysDir = dirname(v1Dir)
+    const ctlDir = dirname(overlaysDir)
+    if (basename(v1Dir) !== 'v1' || basename(overlaysDir) !== 'startup-overlays' || basename(ctlDir) !== 'dsh-pi-ctl') {
+      return false
+    }
+    const versionSegment = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?'
+    const match = new RegExp(`^v1-dsh-(${versionSegment})-pitui-(${versionSegment})-([0-9a-f]{64})\\.json$`, 'u')
+      .exec(basename(filePath))
+    if (match === null) return false
+    const dshVersion = match[1]
+    const pituiVersion = match[2]
+    const expectedSha = match[3]
+    if (dshVersion === undefined || pituiVersion === undefined || expectedSha === undefined) return false
+    if (dshVersion.length > 64 || pituiVersion.length > 64) return false
+    if (installedDshVersion() !== dshVersion || ownPackageVersion() !== pituiVersion) return false
+    const fileStat = lstatSync(filePath)
+    const v1DirStat = lstatSync(v1Dir)
+    const overlaysDirStat = lstatSync(overlaysDir)
+    const ctlDirStat = lstatSync(ctlDir)
+    if (!fileStat.isFile() || fileStat.isSymbolicLink()) return false
+    if (!v1DirStat.isDirectory() || v1DirStat.isSymbolicLink()) return false
+    if (!overlaysDirStat.isDirectory() || overlaysDirStat.isSymbolicLink()) return false
+    if (!ctlDirStat.isDirectory() || ctlDirStat.isSymbolicLink()) return false
+    if (realpathSync(filePath) !== filePath) return false
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    const privateStat = (stat: { readonly uid: number; readonly mode: number }): boolean => {
+      if (process.platform === 'win32' || uid === undefined) return true
+      return stat.uid === uid && (stat.mode & 0o077) === 0
+    }
+    if (!privateStat(fileStat) || !privateStat(v1DirStat)
+      || !privateStat(overlaysDirStat) || !privateStat(ctlDirStat)) {
+      return false
+    }
+    if (fileStat.size <= 0 || fileStat.size > 512 * 1024) return false
+    let fd: number | undefined
+    let rawBytes: Buffer
+    try {
+      fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const opened = fstatSync(fd)
+      if (!opened.isFile() || !privateStat(opened) || opened.size > 512 * 1024) return false
+      rawBytes = readFileSync(fd)
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+    if (rawBytes.length > 512 * 1024) return false
+    const digest = createHash('sha256').update(rawBytes).digest('hex')
+    if (digest !== expectedSha) return false
+    const rawText = rawBytes.toString('utf8')
+    const parsed: unknown = JSON.parse(rawText)
+    if (!Array.isArray(parsed) || parsed.length === 0) return false
+    const normalized: Array<{ id: string; name: string; disabled: true }> = []
+    let previousId: string | undefined
+    for (const item of parsed) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return false
+      const record = item as Record<string, unknown>
+      if (Object.keys(record).length !== 3
+        || !Object.hasOwn(record, 'id') || !Object.hasOwn(record, 'name') || !Object.hasOwn(record, 'disabled')) {
+        return false
+      }
+      const { id, name, disabled } = record
+      if (typeof id !== 'string' || id === '' || typeof name !== 'string' || name === '') return false
+      if (disabled !== true) return false
+      if (previousId !== undefined && !(previousId < id)) return false
+      previousId = id
+      normalized.push({ id, name, disabled: true })
+    }
+    return rawText === `${JSON.stringify(normalized)}\n`
+  } catch {
+    return false
+  }
 }
 
 /** Force every Commander usage rejection below `command` onto the fixed
@@ -943,8 +1040,8 @@ Examples:
  */
 export function apply(ctx: Context): void {
   // OSC 7577 capability: the inherited/`.env` value has already been captured
-  // by the official launch snapshot. Remove BOTH the protocol token and the
-  // private supervisor handoff from the ambient environment as the FIRST
+  // by the official launch snapshot. Remove the protocol token and BOTH
+  // private supervisor handoffs from the ambient environment as the FIRST
   // synchronous step, before any parse, publish or PiTUI child spawn. This is
   // the one early withdrawal that keeps Helpers (`$EDITOR`, footer, clipboard,
   // compgen, Herdr, URL opener, ...) from inheriting the capability. The
@@ -952,6 +1049,7 @@ export function apply(ctx: Context): void {
   // provenance source.
   delete process.env.OSC7577_TOKEN
   delete process.env.SPLIT_PROCESS_OSC7577_V1
+  delete process.env.SPLIT_PROCESS_OSC7577_V2
   const program = tuiCommand(ctx)
   program.action(() => {
     // The CLI grammar is read and validated FIRST: a conflicting Session
@@ -1114,7 +1212,7 @@ function publishDaemonService(ctx: Context, values: TuiDaemonStartupValues): voi
                   ? remoteLogoutNotMountedMessage(runningProfileName(ctx))
                   : values.kind === 'remote-control'
                     ? remoteControlNotMountedMessage(runningProfileName(ctx), values.control.verb)
-                    : coordinatorNotMountedMessage(runningProfileName(ctx))
+                    : coordinatorNotMountedMessage(runningProfileName(ctx), hasVerifiedManagedFastOverlay(ctx))
       process.stderr.write(`\n${message}\n\n`)
       ctx.get('appExit')?.(1)
     })

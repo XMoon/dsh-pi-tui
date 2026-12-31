@@ -11,7 +11,8 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'vitest'
 import { EventEmitter } from 'node:events'
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AcpStdioRunner,
@@ -29,7 +30,16 @@ import {
 import { ensureInstalledProfileScopeDirectory, inspectProfileScope } from '../../src/app/remote-process/local-scope.ts'
 import type { Diag } from '../../src/runtime/process/diagnostics.ts'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
-import { PROGRAM_RESUME_HANDOFF_ENV, PROGRAM_RESUME_TOKEN_ENV } from '../../src/client/program-resume/handoff.ts'
+import {
+  PROGRAM_RESUME_HANDOFF_ENV,
+  PROGRAM_RESUME_HANDOFF_V2_ENV,
+  PROGRAM_RESUME_TOKEN_ENV,
+} from '../../src/client/program-resume/handoff.ts'
+import {
+  formatManagedOverlayFilename,
+  MANAGED_FAST_RETRY_HINT,
+  serializeCanonicalManagedOverlay,
+} from '../../src/client/supervisor-overlay/index.ts'
 
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
@@ -90,20 +100,23 @@ test('the public child builder strips both OSC 7577 fields; ACP does too', () =>
     PATH: '/bin',
     [PROGRAM_RESUME_TOKEN_ENV]: 'inherited-token',
     [PROGRAM_RESUME_HANDOFF_ENV]: '{"stale":true}',
+    [PROGRAM_RESUME_HANDOFF_V2_ENV]: '{"stale":true}',
   }
   const plain = buildChildEnvironment(PROFILE, 'ENVELOPE', source)
   assert.equal(plain[PROGRAM_RESUME_TOKEN_ENV], undefined)
   assert.equal(plain[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.equal(plain[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
   assert.equal(source[PROGRAM_RESUME_TOKEN_ENV], 'inherited-token', 'the source environment is not mutated')
 
   const acp = buildAcpStdioEnvironment('/private/acp.sock', source)
   assert.equal(acp[PROGRAM_RESUME_TOKEN_ENV], undefined)
   assert.equal(acp[PROGRAM_RESUME_HANDOFF_ENV], undefined)
+  assert.equal(acp[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
 })
 
 test('resolveClientEntry keeps the named dist entry for legal shared-store and symlinked layouts', (t: TestContext) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('m62a-pkg-')
+  const root = realpathSync(life.tempDir('m62a-pkg-'))
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.4' }))
   const entry = join(root, 'dist', 'local-client.mjs')
@@ -121,9 +134,9 @@ test('resolveClientEntry keeps the named dist entry for legal shared-store and s
 
   // A shared build directory outside the package is a legal installed layout:
   // the named entry under <root>/dist still resolves <root>/package.json.
-  const externalRoot = life.tempDir('m62a-external-root-')
+  const externalRoot = realpathSync(life.tempDir('m62a-external-root-'))
   writeFileSync(join(externalRoot, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.4' }))
-  const externalDist = life.tempDir('m62a-shared-dist-')
+  const externalDist = realpathSync(life.tempDir('m62a-shared-dist-'))
   writeFileSync(join(externalDist, 'local-client.mjs'), 'export {}\n')
   symlinkSync(externalDist, join(externalRoot, 'dist'))
   assert.equal(resolveClientEntry(externalRoot), join(externalRoot, 'dist', 'local-client.mjs'))
@@ -136,7 +149,7 @@ test('resolveClientEntry keeps the named dist entry for legal shared-store and s
 
 test('resolveAcpStdioEntry resolves only the installed internal acp-stdio artifact', (t: TestContext) => {
   const life = testLifecycle({ after: t.onTestFinished })
-  const root = life.tempDir('m62a-acp-pkg-')
+  const root = realpathSync(life.tempDir('m62a-acp-pkg-'))
   mkdirSync(join(root, 'dist'), { recursive: true })
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@xmoon76/dsh-pi-tui', version: '0.5.8' }))
   assert.throws(() => resolveAcpStdioEntry(root), /ACP stdio entry .* missing/u)
@@ -892,5 +905,162 @@ test('apply resolves packageRoot/dshVersion lazily for control while sibling ent
       /package\.json|ENOENT|does not resolve/iu,
       `${sibling.kind} must keep eager profile packageRoot/dshVersion validation`,
     )
+  }
+})
+
+test('the daemon launcher appends the --no-fast hint only when the launch carried a verified managed fast overlay', async (t: TestContext) => {
+  const reason = process.platform === 'win32' ? 'POSIX deleted-cwd spawn failure' : false
+  if (reason) {
+    t.skip(reason)
+    return
+  }
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = realpathSync(life.tempDir('m62a-managed-fast-'))
+  const dshVersion = '0.4.0-rc.2'
+  const pituiVersion = (JSON.parse(readFileSync(join(import.meta.dirname, '..', '..', 'package.json'), 'utf8')) as { version: string }).version
+  const packageRoot = join(root, 'pkg')
+  mkdirSync(join(packageRoot, 'dist'), { recursive: true })
+  writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({
+    name: '@xmoon76/dsh-pi-tui',
+    version: pituiVersion,
+  }))
+  writeFileSync(join(packageRoot, 'dist', 'local-client.mjs'), 'export {}\n')
+  const installAnchor = join(root, 'dsh-install', 'package.json')
+  mkdirSync(join(root, 'dsh-install'), { recursive: true })
+  writeFileSync(installAnchor, JSON.stringify({ name: '@deepseek-ai/dsh', version: dshVersion }))
+  const content = serializeCanonicalManagedOverlay([
+    { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', disabled: true },
+  ])
+  const digest = createHash('sha256').update(content).digest('hex')
+  const managedFilename = formatManagedOverlayFilename(dshVersion, pituiVersion, digest)
+
+  interface Scenario {
+    readonly name: string
+    readonly expectHint: boolean
+    readonly overlayPaths: (profileDir: string) => readonly string[]
+  }
+  function writeManagedFile(name: string, mode: number): string {
+    const dir = join(root, name, 'dsh-pi-ctl', 'startup-overlays', 'v1')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+    const path = join(dir, managedFilename)
+    writeFileSync(path, content)
+    chmodSync(path, mode)
+    return path
+  }
+  const scenarios: Scenario[] = [
+    {
+      name: 'verified managed fast overlay',
+      expectHint: true,
+      overlayPaths: () => [writeManagedFile('managed', 0o600)],
+    },
+    {
+      name: 'normal launch',
+      expectHint: false,
+      overlayPaths: () => [],
+    },
+    {
+      name: 'user overlay',
+      expectHint: false,
+      overlayPaths: () => {
+        const path = join(root, 'user-overlay.patch.yml')
+        writeFileSync(path, '[]\n')
+        return [path]
+      },
+    },
+    {
+      name: 'damaged managed overlay',
+      expectHint: false,
+      overlayPaths: () => [writeManagedFile('damaged', 0o644)],
+    },
+  ]
+
+  const originalCwd = process.cwd()
+  const originalToken = process.env[PROGRAM_RESUME_TOKEN_ENV]
+  const originalV1 = process.env[PROGRAM_RESUME_HANDOFF_ENV]
+  const originalV2 = process.env[PROGRAM_RESUME_HANDOFF_V2_ENV]
+  try {
+    delete process.env[PROGRAM_RESUME_TOKEN_ENV]
+    delete process.env[PROGRAM_RESUME_HANDOFF_ENV]
+    delete process.env[PROGRAM_RESUME_HANDOFF_V2_ENV]
+    for (const [index, scenario] of scenarios.entries()) {
+      const profileDir = join(root, `profile-${index}`)
+      mkdirSync(join(profileDir, 'node_modules', '@xmoon76'), { recursive: true })
+      writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'fixture-profile', private: true }))
+      symlinkSync(packageRoot, join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui'), 'dir')
+      const overlayPaths = scenario.overlayPaths(profileDir)
+      process.env[PROGRAM_RESUME_TOKEN_ENV] = 'dummy-token-replace-me'
+      const disposers: Array<() => unknown> = []
+      let exitCode: number | undefined
+      let exited!: () => void
+      const done = new Promise<void>(resolve => { exited = resolve })
+      const fakeCtx = {
+        get(key: string): unknown {
+          if (key === 'tuiDaemonStartup') return { kind: 'client' }
+          if (key === 'appExit') return (code: number) => { exitCode = code; exited() }
+          if (key === 'profileContext') {
+            return {
+              name: 'pi-tui',
+              dir: profileDir,
+              home: root,
+              installAnchor,
+              overlayPaths,
+              cwd: root,
+            }
+          }
+          return undefined
+        },
+        effect(fn: () => () => unknown): void {
+          disposers.push(fn())
+        },
+      }
+      const stderrChunks: string[] = []
+      const realStderrWrite = process.stderr.write.bind(process.stderr)
+      const deletedCwd = realpathSync(life.tempDir('m62a-deleted-cwd-'))
+      try {
+        process.stderr.write = ((chunk: unknown): boolean => {
+          stderrChunks.push(String(chunk))
+          return true
+        }) as typeof process.stderr.write
+        process.chdir(deletedCwd)
+        rmSync(deletedCwd, { recursive: true })
+        apply(fakeCtx as never)
+        await done
+      } finally {
+        process.chdir(originalCwd)
+        process.stderr.write = realStderrWrite
+        delete process.env[PROGRAM_RESUME_TOKEN_ENV]
+        for (const dispose of disposers) await dispose()
+      }
+      const lines = stderrChunks.join('').split('\n').filter(line => line !== '')
+      assert.equal(exitCode, 1, scenario.name)
+      assert.equal(lines.length, 1, `${scenario.name}: one sanitized fatal line`)
+      const line = lines[0] as string
+      assert.match(line, /^dsh-pi-tui: could not start the daemon Client process \(ENOENT\); the Host was not started\./u, scenario.name)
+      assert.match(line, /dsh --profile pi-tui/u, scenario.name)
+      assert.equal(line.includes(root), false, `${scenario.name}: no path leaks`)
+      if (scenario.expectHint) {
+        assert.equal(
+          line,
+          `dsh-pi-tui: could not start the daemon Client process (ENOENT); the Host was not started. Reinstall the profile and re-run: dsh --profile pi-tui ${MANAGED_FAST_RETRY_HINT}`,
+          scenario.name,
+        )
+      } else {
+        assert.equal(
+          line,
+          'dsh-pi-tui: could not start the daemon Client process (ENOENT); the Host was not started. Reinstall the profile and re-run: dsh --profile pi-tui',
+          scenario.name,
+        )
+        assert.equal(line.includes('--no-fast'), false, `${scenario.name}: no fast hint`)
+      }
+    }
+  } finally {
+    process.chdir(originalCwd)
+    if (originalToken === undefined) delete process.env[PROGRAM_RESUME_TOKEN_ENV]
+    else process.env[PROGRAM_RESUME_TOKEN_ENV] = originalToken
+    if (originalV1 === undefined) delete process.env[PROGRAM_RESUME_HANDOFF_ENV]
+    else process.env[PROGRAM_RESUME_HANDOFF_ENV] = originalV1
+    if (originalV2 === undefined) delete process.env[PROGRAM_RESUME_HANDOFF_V2_ENV]
+    else process.env[PROGRAM_RESUME_HANDOFF_V2_ENV] = originalV2
   }
 })

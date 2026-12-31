@@ -52,6 +52,9 @@ const bundleConfig = defineConfig({
     // R8-E PR-1: the ONE trusted Config-only carrier row third-party bundles
     // name from their own per-package profile rows. Same precedent.
     { 'extension-config': './src/app/host/extension-config-carrier.ts' },
+    // D7-A S1: the controlled internal supervisor-overlay schema and read-only
+    // first-party projection authority. Same flat-entry precedent.
+    { 'supervisor-overlay': './src/client/supervisor-overlay/index.ts' },
   ],
   format: ['esm'],
   outDir: 'dist',
