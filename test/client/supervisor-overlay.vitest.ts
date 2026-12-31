@@ -51,6 +51,8 @@ const PITUI_VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 
 const STOCK_BUNDLES = ['@deepseek-ai/dsh-base', '@xmoon76/dsh-pi-tui']
 const APP_BOOT_REQUIRE = createRequire(realpathSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'package.json')))
 const INCLUDE_CARRIER_ENTRY = APP_BOOT_REQUIRE.resolve('@deepseek-ai/cordis-plugin-include')
+const REPO_REQUIRE = createRequire(join(REPO_ROOT, 'package.json'))
+const OFFICIAL_CUA_PATCH_PATH = REPO_REQUIRE.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml')
 
 function sha256(content: string): string {
   return createHash('sha256').update(content).digest('hex')
@@ -145,6 +147,11 @@ function homePatchPath(f: OverlayFixture): string {
 
 function writeProfilePatch(f: OverlayFixture, patches: unknown): void {
   writeFileSync(profilePatchPath(f), `${JSON.stringify(patches)}\n`)
+}
+
+function writeProvisionedCuaProfile(f: OverlayFixture): void {
+  const official = readFileSync(OFFICIAL_CUA_PATCH_PATH, 'utf8').trimEnd()
+  writeFileSync(profilePatchPath(f), `${official}\n- id: ui-cua\n  config:\n    enabled: true\n`)
 }
 
 function writeHomePatch(f: OverlayFixture, patches: unknown): void {
@@ -339,6 +346,138 @@ test('the stock first-party projection is the 219-row canonical overlay and roun
   }
   assert.deepEqual(snapshotTree(f.profileDir), before.profile, 'the projection never writes the profile')
   assert.deepEqual(snapshotTree(f.dshHome), before.home, 'the projection never writes the home layer')
+})
+
+test('a provisioned official Computer Use profile projects and verifies both rows as disabled first-party entries', t => {
+  const f = createFixture(t)
+  writeProvisionedCuaProfile(f)
+  const projection = stockProjection(f)
+  assert.equal(projection.entries.length, 221)
+  assert.deepEqual(projection.retainedUnknownIds, [])
+  assert.deepEqual(projection.protectedUserTouchedIds, [])
+  assert.deepEqual(projection.entries.find(entry => entry.id === 'ui-cua'), {
+    id: 'ui-cua',
+    name: '@deepseek-ai/dsh-cua',
+    disabled: true,
+  })
+  assert.deepEqual(projection.entries.find(entry => entry.id === 'cua-runtime'), {
+    id: 'cua-runtime',
+    name: '@deepseek-ai/dsh-cua/runtime-group',
+    disabled: true,
+  })
+  const file = writeOverlayFile(f, projection.content)
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path))
+  assert.equal(verified.ok, true)
+  if (!verified.ok) throw new Error('unreachable')
+  assert.deepEqual(verified.entries, projection.entries)
+})
+
+test('a user CLI ui-cua config override protects ui-cua while cua-runtime remains disabled', t => {
+  const f = createFixture(t)
+  writeProvisionedCuaProfile(f)
+  const userOverlay = join(f.root, 'user-ui-cua.patch.yml')
+  writeFileSync(userOverlay, `${JSON.stringify([{ id: 'ui-cua', config: { enabled: false } }])}\n`)
+  const projection = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
+  assert.equal(projection.kind, 'eligible', projection.kind === 'eligible' ? '' : projection.reason)
+  if (projection.kind !== 'eligible') throw new Error('unreachable')
+  assert.deepEqual(projection.protectedUserTouchedIds, ['ui-cua'])
+  assert.deepEqual(projection.retainedUnknownIds, [])
+  assert.equal(projection.entries.some(entry => entry.id === 'ui-cua'), false)
+  assert.deepEqual(projection.entries.find(entry => entry.id === 'cua-runtime'), {
+    id: 'cua-runtime',
+    name: '@deepseek-ai/dsh-cua/runtime-group',
+    disabled: true,
+  })
+
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
+  const userPatches = loadOverlayPatches('dsh-test', userOverlay)
+  const warnings: string[] = []
+  const composed = composeEntries(
+    [base, pitui, profilePatches, [...projection.entries], userPatches],
+    message => warnings.push(message),
+  )
+  assert.deepEqual(warnings, [])
+  const byId = new Map(composed.map(row => [row.id, row]))
+  const uiCua = byId.get('ui-cua')
+  assert.ok(uiCua)
+  assert.notEqual(uiCua.disabled, true)
+  assert.deepEqual(uiCua.config, { enabled: false })
+  assert.equal(byId.get('cua-runtime')?.disabled, true)
+})
+
+test('tampered Computer Use runtime groups, user CLI group access and custom groups fail closed as opaque structures', t => {
+  const f = createFixture(t)
+  const expectOpaque = (label: string, userOverlayPaths: readonly string[] = []): void => {
+    const projection = computeSupervisorOverlayProjection(projectionInput(f, userOverlayPaths))
+    assert.equal(projection.kind, 'ineligible', label)
+    if (projection.kind === 'ineligible') assert.equal(projection.reason, 'opaque-structure', label)
+  }
+  const mutations: Array<{
+    readonly label: string
+    readonly mutate: (config: Array<Record<string, unknown>>) => void
+  }> = [
+    {
+      label: 'add subplugin',
+      mutate: config => {
+        config.push({ id: 'cua-extra', name: '@deepseek-ai/dsh-cua-extra' })
+      },
+    },
+    {
+      label: 'remove subplugin',
+      mutate: config => {
+        config.pop()
+      },
+    },
+    {
+      label: 'modify subplugin config',
+      mutate: config => {
+        const macos = config.find(child => child.id === 'cua-macos')
+        assert.ok(macos !== undefined)
+        macos.config = { agentPreset: 'chat' }
+      },
+    },
+  ]
+  for (const mutation of mutations) {
+    const patches = structuredClone(loadOverlayPatches('dsh-test', OFFICIAL_CUA_PATCH_PATH))
+    const runtime = patches[0]?.insert?.find(row => row.id === 'cua-runtime')
+    assert.ok(runtime !== undefined)
+    assert.ok(Array.isArray(runtime.config))
+    mutation.mutate(runtime.config as Array<Record<string, unknown>>)
+    resetPatches(f)
+    writeProfilePatch(f, patches)
+    expectOpaque(`tampered runtime: ${mutation.label}`)
+  }
+
+  resetPatches(f)
+  writeProvisionedCuaProfile(f)
+  const targetRuntimeOverlay = join(f.root, 'user-target-cua-runtime.patch.yml')
+  writeFileSync(targetRuntimeOverlay, `${JSON.stringify([{ id: 'cua-runtime', disabled: false }])}\n`)
+  expectOpaque('user CLI targets cua-runtime', [targetRuntimeOverlay])
+  const insertRuntimeOverlay = join(f.root, 'user-insert-official-cua-runtime.patch.yml')
+  writeFileSync(insertRuntimeOverlay, `${JSON.stringify(loadOverlayPatches('dsh-test', OFFICIAL_CUA_PATCH_PATH))}\n`)
+  expectOpaque('user CLI inserts official cua-runtime group', [insertRuntimeOverlay])
+
+  resetPatches(f)
+  writeProfilePatch(f, [{ insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] }])
+  expectOpaque('custom group row')
+
+  const officialCua = readFileSync(OFFICIAL_CUA_PATCH_PATH, 'utf8').trimEnd()
+  const groupOverrides = [
+    {
+      label: 'profile flips cua-runtime group to false',
+      override: { id: 'cua-runtime', group: false },
+    },
+    {
+      label: 'profile flips cua-runtime group to false and tampers config',
+      override: { id: 'cua-runtime', group: false, config: [{ id: 'cua-extra', name: '@deepseek-ai/dsh-cua-extra' }] },
+    },
+  ] as const
+  for (const { label, override } of groupOverrides) {
+    resetPatches(f)
+    writeFileSync(profilePatchPath(f), `${officialCua}\n- ${JSON.stringify(override)}\n`)
+    expectOpaque(label)
+  }
 })
 
 test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {

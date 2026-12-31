@@ -32,6 +32,10 @@ export const EXPECTED_STARTUP_NAMES: Readonly<Record<string, string>> = {
   'tui-startup': '@xmoon76/dsh-pi-tui/startup',
   'pi-tui-daemon-launcher': '@xmoon76/dsh-pi-tui/daemon-launcher',
 }
+const OFFICIAL_CUA_SETTINGS_ID = 'ui-cua'
+const OFFICIAL_CUA_SETTINGS_NAME = '@deepseek-ai/dsh-cua'
+const OFFICIAL_CUA_RUNTIME_ID = 'cua-runtime'
+const OFFICIAL_CUA_RUNTIME_NAME = '@deepseek-ai/dsh-cua/runtime-group'
 
 type LooseRecord = Record<string, unknown>
 
@@ -143,6 +147,7 @@ interface LoadedOfficialApi {
   readonly appBoot: OfficialAppBootReadOnly
   readonly officialBundles: OfficialBundlesReadOnly
   readonly opaqueCarrierRoots: readonly string[]
+  readonly officialProvisionedById: ReadonlyMap<string, LooseRecord>
 }
 
 interface UnavailableOfficialApi {
@@ -202,10 +207,48 @@ function pathWithinRoot(candidate: string, root: string): boolean {
   return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}/`)
 }
 
-function isOpaqueCarrierRow(value: LooseRecord, opaqueCarrierRoots: readonly string[]): boolean {
+function sameOfficialCuaGroupRow(actual: LooseRecord, baseline: LooseRecord): boolean {
+  if (actual.id !== baseline.id || actual.name !== baseline.name
+    || actual.group !== true || baseline.group !== true) return false
+  const keys = new Set([...Object.keys(actual), ...Object.keys(baseline)])
+  for (const key of keys) {
+    if (key === 'disabled') continue
+    const inActual = Object.hasOwn(actual, key)
+    if (inActual !== Object.hasOwn(baseline, key)) return false
+    if (inActual && !isDeepStrictEqual(actual[key], baseline[key])) return false
+  }
+  return true
+}
+
+function isOfficialProvisionedGroupRow(
+  value: LooseRecord,
+  officialProvisionedById: ReadonlyMap<string, LooseRecord>,
+): boolean {
+  if (value.id !== OFFICIAL_CUA_RUNTIME_ID || value.name !== OFFICIAL_CUA_RUNTIME_NAME || value.group !== true) {
+    return false
+  }
+  const baseline = officialProvisionedById.get(OFFICIAL_CUA_RUNTIME_ID)
+  return baseline !== undefined
+    && baseline.id === OFFICIAL_CUA_RUNTIME_ID
+    && baseline.name === OFFICIAL_CUA_RUNTIME_NAME
+    && baseline.group === true
+    && Array.isArray(baseline.config)
+    && sameOfficialCuaGroupRow(value, baseline)
+}
+
+function isOpaqueCarrierRow(
+  value: LooseRecord,
+  opaqueCarrierRoots: readonly string[],
+  officialProvisionedById: ReadonlyMap<string, LooseRecord>,
+): boolean {
   const rowName = value.name
+  if (value.id === OFFICIAL_CUA_RUNTIME_ID
+    || rowName === OFFICIAL_CUA_RUNTIME_NAME
+    || value.group === true) {
+    return !isOfficialProvisionedGroupRow(value, officialProvisionedById)
+  }
   if (typeof rowName !== 'string') return false
-  if (value.group === true || BUILTIN_OPAQUE_NAMES.has(rowName.toLowerCase())) return true
+  if (BUILTIN_OPAQUE_NAMES.has(rowName.toLowerCase())) return true
   if (pathNamesPackage(rowName, INCLUDE_PACKAGE_LOWER) || pathNamesPackage(rowName, GROUP_PACKAGE_LOWER)) return true
   const targetPath = specifierPath(rowName)
   if (targetPath === undefined) return false
@@ -307,6 +350,32 @@ function loadOfficialReadOnlyAppBoot(installAnchor: string): LoadedOfficialApi |
       || !isLooseRecord(officialBundlesModule.INSTALLATION_OWNED_PROFILE_TUPLES)) {
       return { ok: false, reason: 'official-api-unavailable' }
     }
+    const appBoot = appBootModule as unknown as OfficialAppBootReadOnly
+    const officialProvisionedById = new Map<string, LooseRecord>()
+    let cuaPatchPath: string | undefined
+    try {
+      cuaPatchPath = reqAnchor.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'MODULE_NOT_FOUND') throw error
+    }
+    if (cuaPatchPath !== undefined && existsSync(cuaPatchPath)) {
+      const loadedCuaPatches = appBoot.loadOverlayPatches(DIAGNOSTIC_BIN, cuaPatchPath)
+      if (!Array.isArray(loadedCuaPatches)) throw new Error('official Computer Use patch list is invalid')
+      const cuaWarnings: string[] = []
+      const cuaRows = appBoot.composeEntries([loadedCuaPatches], message => cuaWarnings.push(message))
+      if (cuaWarnings.length > 0) throw new Error('official Computer Use patches produced warnings')
+      const uiCuaRows = cuaRows.filter(row => isLooseRecord(row) && row.id === OFFICIAL_CUA_SETTINGS_ID)
+      const cuaRuntimeRows = cuaRows.filter(row => isLooseRecord(row) && row.id === OFFICIAL_CUA_RUNTIME_ID)
+      const uiCua = uiCuaRows.length === 1 ? uiCuaRows[0] : undefined
+      const cuaRuntime = cuaRuntimeRows.length === 1 ? cuaRuntimeRows[0] : undefined
+      if (!isLooseRecord(uiCua) || uiCua.name !== OFFICIAL_CUA_SETTINGS_NAME || uiCua.group === true
+        || !isLooseRecord(cuaRuntime) || cuaRuntime.name !== OFFICIAL_CUA_RUNTIME_NAME
+        || cuaRuntime.group !== true || !Array.isArray(cuaRuntime.config)) {
+        throw new Error('official Computer Use patch declarations are invalid')
+      }
+      officialProvisionedById.set(OFFICIAL_CUA_SETTINGS_ID, uiCua)
+      officialProvisionedById.set(OFFICIAL_CUA_RUNTIME_ID, cuaRuntime)
+    }
     const opaqueCarrierRoots: string[] = []
     for (const packageName of [INCLUDE_PACKAGE, GROUP_PACKAGE]) {
       const root = resolveOpaqueCarrierRoot(appBootRequire, packageName)
@@ -315,9 +384,10 @@ function loadOfficialReadOnlyAppBoot(installAnchor: string): LoadedOfficialApi |
     return {
       ok: true,
       dshVersion: manifest.version,
-      appBoot: appBootModule as unknown as OfficialAppBootReadOnly,
+      appBoot,
       officialBundles: officialBundlesModule as unknown as OfficialBundlesReadOnly,
       opaqueCarrierRoots,
+      officialProvisionedById,
     }
   } catch {
     return { ok: false, reason: 'official-api-unavailable' }
@@ -333,6 +403,7 @@ function inspectComposedRows(
   entries: unknown,
   baselineById?: ReadonlyMap<string, LooseRecord>,
   opaqueCarrierRoots: readonly string[] = [],
+  officialProvisionedById: ReadonlyMap<string, LooseRecord> = new Map(),
 ): { readonly ok: true; readonly value: InspectedRows } | { readonly ok: false; readonly reason: SupervisorOverlayProjectionIneligibleReason } {
   if (!Array.isArray(entries)) return { ok: false, reason: 'opaque-structure' }
   const rows: LooseRecord[] = []
@@ -342,8 +413,9 @@ function inspectComposedRows(
     if (typeof entry.id !== 'string' || entry.id === '' || typeof entry.name !== 'string' || entry.name === '') {
       return { ok: false, reason: 'opaque-structure' }
     }
-    if (entry.group === true) return { ok: false, reason: 'opaque-structure' }
-    if (isOpaqueCarrierRow(entry, opaqueCarrierRoots)) return { ok: false, reason: 'opaque-structure' }
+    if (isOpaqueCarrierRow(entry, opaqueCarrierRoots, officialProvisionedById)) {
+      return { ok: false, reason: 'opaque-structure' }
+    }
     const id = entry.id
     if (byId.has(id)) {
       return { ok: false, reason: STARTUP_ROW_IDS.has(id) ? 'startup-row-modified' : 'duplicate-row-id' }
@@ -363,8 +435,12 @@ function inspectComposedRows(
   return { ok: true, value: { rows, byId } }
 }
 
-function inspectBaselineRows(entries: unknown, opaqueCarrierRoots: readonly string[]): InspectedRows | undefined {
-  const inspected = inspectComposedRows(entries, undefined, opaqueCarrierRoots)
+function inspectBaselineRows(
+  entries: unknown,
+  opaqueCarrierRoots: readonly string[],
+  officialProvisionedById: ReadonlyMap<string, LooseRecord>,
+): InspectedRows | undefined {
+  const inspected = inspectComposedRows(entries, undefined, opaqueCarrierRoots, officialProvisionedById)
   if (!inspected.ok) return undefined
   const { rows, byId } = inspected.value
   if (rows.length === 0) return undefined
@@ -380,6 +456,7 @@ function validateRawPatches(
   baselineById: ReadonlyMap<string, LooseRecord>,
   checkDuplicates: boolean,
   opaqueCarrierRoots: readonly string[],
+  officialProvisionedById: ReadonlyMap<string, LooseRecord>,
 ): SupervisorOverlayProjectionIneligibleReason | undefined {
   const insertedIds = new Set<string>()
   for (const patch of patches) {
@@ -394,8 +471,7 @@ function validateRawPatches(
     if (!Array.isArray(patch.insert)) return 'opaque-structure'
     for (const inserted of patch.insert) {
       if (!isLooseRecord(inserted)) return 'opaque-structure'
-      if (inserted.group === true) return 'opaque-structure'
-      if (isOpaqueCarrierRow(inserted, opaqueCarrierRoots)) return 'opaque-structure'
+      if (isOpaqueCarrierRow(inserted, opaqueCarrierRoots, officialProvisionedById)) return 'opaque-structure'
       if (typeof inserted.id !== 'string' || inserted.id === '') return 'opaque-structure'
       if (checkDuplicates) {
         if (insertedIds.has(inserted.id)) return 'opaque-structure'
@@ -407,6 +483,15 @@ function validateRawPatches(
 }
 
 function sameFirstPartyRowStructure(actual: LooseRecord, baseline: LooseRecord): boolean {
+  if (actual.group === true || baseline.group === true) {
+    return actual.group === true
+      && baseline.group === true
+      && actual.id === OFFICIAL_CUA_RUNTIME_ID
+      && baseline.id === OFFICIAL_CUA_RUNTIME_ID
+      && actual.name === OFFICIAL_CUA_RUNTIME_NAME
+      && baseline.name === OFFICIAL_CUA_RUNTIME_NAME
+      && sameOfficialCuaGroupRow(actual, baseline)
+  }
   if (actual.id !== baseline.id || actual.name !== baseline.name) return false
   const keys = new Set([...Object.keys(actual), ...Object.keys(baseline)])
   for (const key of keys) {
@@ -446,7 +531,7 @@ export function computeSupervisorOverlayProjection(
   if (platform !== 'linux' && platform !== 'darwin') return { kind: 'ineligible', reason: 'unsupported-platform' }
   const official = loadOfficialReadOnlyAppBoot(input.installAnchor)
   if (!official.ok) return { kind: 'ineligible', reason: official.reason }
-  const { appBoot, officialBundles, opaqueCarrierRoots } = official
+  const { appBoot, officialBundles, opaqueCarrierRoots, officialProvisionedById } = official
   const dshVersion = official.dshVersion
   const pituiVersion = readPituiVersion(input.pituiPackageRoot)
   if (pituiVersion === undefined) return { kind: 'ineligible', reason: 'invalid-package' }
@@ -585,7 +670,7 @@ export function computeSupervisorOverlayProjection(
     return { kind: 'ineligible', reason: 'baseline-invalid' }
   }
   if (baselineWarnings.length > 0) return { kind: 'ineligible', reason: 'baseline-invalid' }
-  const baseline = inspectBaselineRows(baselineRaw, opaqueCarrierRoots)
+  const baseline = inspectBaselineRows(baselineRaw, opaqueCarrierRoots, officialProvisionedById)
   if (baseline === undefined) return { kind: 'ineligible', reason: 'baseline-invalid' }
 
   let profilePatches: LooseRecord[]
@@ -630,9 +715,9 @@ export function computeSupervisorOverlayProjection(
 
   const allBundleLayers = bundleLayers.map(layer => layer.patches)
   const nonUserRawPatches: LooseRecord[] = [...allBundleLayers.flat(), ...profilePatches, ...homePatches]
-  const rawReason = validateRawPatches(nonUserRawPatches, baseline.byId, true, opaqueCarrierRoots)
+  const rawReason = validateRawPatches(nonUserRawPatches, baseline.byId, true, opaqueCarrierRoots, officialProvisionedById)
   if (rawReason !== undefined) return { kind: 'ineligible', reason: rawReason }
-  const userRawReason = validateRawPatches(userOverlayLayers.flat(), baseline.byId, false, opaqueCarrierRoots)
+  const userRawReason = validateRawPatches(userOverlayLayers.flat(), baseline.byId, false, opaqueCarrierRoots, new Map())
   if (userRawReason !== undefined) return { kind: 'ineligible', reason: userRawReason }
 
   const preUserWarnings: string[] = []
@@ -642,7 +727,7 @@ export function computeSupervisorOverlayProjection(
   } catch {
     return { kind: 'ineligible', reason: 'invalid-profile' }
   }
-  const preUser = inspectComposedRows(preUserRaw, baseline.byId, opaqueCarrierRoots)
+  const preUser = inspectComposedRows(preUserRaw, baseline.byId, opaqueCarrierRoots, officialProvisionedById)
   if (!preUser.ok) return { kind: 'ineligible', reason: preUser.reason }
   const knownIds = new Set<string>([...baseline.byId.keys(), ...preUser.value.byId.keys()])
   const protectedUserTouchedIds = new Set<string>()
@@ -656,7 +741,7 @@ export function computeSupervisorOverlayProjection(
       if (!hasId && !hasInsert) return { kind: 'ineligible', reason: 'invalid-user-overlay' }
       if (hasId) {
         protectedUserTouchedIds.add(patchId)
-        if (hasInsert && preUser.value.byId.get(patchId)?.group === true) {
+        if (preUser.value.byId.get(patchId)?.group === true) {
           return { kind: 'ineligible', reason: 'opaque-structure' }
         }
       }
@@ -689,7 +774,7 @@ export function computeSupervisorOverlayProjection(
   } catch {
     return { kind: 'ineligible', reason: 'invalid-user-overlay' }
   }
-  const actual = inspectComposedRows(actualRaw, baseline.byId, opaqueCarrierRoots)
+  const actual = inspectComposedRows(actualRaw, baseline.byId, opaqueCarrierRoots, officialProvisionedById)
   if (!actual.ok) return { kind: 'ineligible', reason: actual.reason }
 
   const disableEntries: ManagedSupervisorOverlayEntry[] = []
@@ -698,7 +783,7 @@ export function computeSupervisorOverlayProjection(
     const id = row.id as string
     if (STARTUP_ROW_IDS.has(id)) continue
     if (protectedUserTouchedIds.has(id)) continue
-    const baselineRow = baseline.byId.get(id)
+    const baselineRow = baseline.byId.get(id) ?? officialProvisionedById.get(id)
     if (baselineRow !== undefined && sameFirstPartyRowStructure(row, baselineRow)) {
       disableEntries.push({ id, name: row.name as string, disabled: true })
     } else {
@@ -730,7 +815,7 @@ export function computeSupervisorOverlayProjection(
     || projectedWarnings.some((warning, index) => warning !== actualWarnings[index])) {
     return { kind: 'ineligible', reason: 'verification-failed' }
   }
-  const projected = inspectComposedRows(projectedRaw, baseline.byId, opaqueCarrierRoots)
+  const projected = inspectComposedRows(projectedRaw, baseline.byId, opaqueCarrierRoots, officialProvisionedById)
   if (!projected.ok) return { kind: 'ineligible', reason: 'verification-failed' }
   if (projected.value.rows.length !== actual.value.rows.length) {
     return { kind: 'ineligible', reason: 'verification-failed' }
@@ -739,7 +824,7 @@ export function computeSupervisorOverlayProjection(
   for (const row of projected.value.rows) {
     const id = row.id as string
     if (disableIdSet.has(id)) {
-      const baselineRow = baseline.byId.get(id)
+      const baselineRow = baseline.byId.get(id) ?? officialProvisionedById.get(id)
       if (row.disabled !== true || baselineRow === undefined || !sameFirstPartyRowStructure(row, baselineRow)) {
         return { kind: 'ineligible', reason: 'verification-failed' }
       }
