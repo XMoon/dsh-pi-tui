@@ -27,25 +27,25 @@ dsh --profile pi-tui daemon stop
 
 If the TUI was already updated, follow the controlled stop/restart procedure in the [Daemon guide](docs/user/daemon.md).
 
-### Exact version pairing (0.8.0)
+### Exact version pairing (0.8.1)
 
-**0.8.0 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.4.0-rc.1 <0.4.1-0`. DSH 0.4.0-rc.2 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
+**0.8.1 requires Node.js `^24.22.3 || >=26.13.1` and DSH `>=0.4.0-rc.1 <0.4.1-0`. DSH 0.4.0-rc.2 is recommended** (the exact qualification target for this release). For a reproducible installation, pin both package versions:
 
 ~~~sh
 npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty @deepseek-ai/dsh@0.4.0-rc.2
-dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.0
+dsh plugin --profile pi-tui -- add @xmoon76/dsh-pi-tui@0.8.1
 dsh --profile pi-tui
 ~~~
 
 | TUI | DSH | Status |
 |---|---|---|
-| `0.8.0` | `>=0.4.0-rc.1 <0.4.1-0`; recommended `0.4.0-rc.2` | **This release** |
+| `0.8.1` | `>=0.4.0-rc.1 <0.4.1-0`; recommended `0.4.0-rc.2` | **This release** |
 | `0.7.1` | `>=0.3.0-rc.2 <0.3.1-0`; recommended `0.3.0-rc.5` | Historical compatible release |
 | `0.6.0` | `>=0.2.2-rc.3 <0.2.3-0`; recommended `0.2.2-rc.5` | Historical compatible release |
 
 **Fresh install:** The DSH plugin command above installs the TUI without manually adding `@deepseek-ai/dsh-client-store`, `zustand` or `immer`. A failed Daemon Client startup reports its own `$DSH_HOME/logs/pi-tui-client/startup-*.log` file; `daemon logs` covers Host logs only.
 
-The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.8.0 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
+The npm `@latest` tag follows the published stable line; use the exact pairing above for reproducible 0.8.1 installations. See the [compatibility guide](docs/user/dsh-compatibility.md) for historical pairings.
 
 ### Install and upgrade with dsh-pi-ctl
 
@@ -66,7 +66,26 @@ dsh-pi-ctl upgrade --check
 dsh-pi-ctl upgrade
 ~~~
 
-To pin installation or upgrade to 0.8.0, use `dsh-pi-ctl install 0.8.0` or `dsh-pi-ctl upgrade 0.8.0` (with a compatible DSH installed). CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+To pin installation or upgrade to 0.8.1, use `dsh-pi-ctl install 0.8.1` or `dsh-pi-ctl upgrade 0.8.1` (with a compatible DSH installed). CTL does not automatically upgrade DSH or start, stop or restart the Host during installation or upgrade.
+
+### Fast startup (recommended; launch through dsh-pi-ctl)
+
+Launch through the companion [dsh-pi-ctl](https://github.com/XMoon/dsh-pi-ctl) 0.2.1:
+
+~~~sh
+npm install -g @xmoon76/dsh-pi-ctl@0.2.1
+dsh-pi-ctl tui
+~~~
+
+`dsh-pi-ctl tui` enables managed fast startup by default in local interactive terminals on macOS, Linux and Windows; running `dsh --profile pi-tui` directly still uses full startup. PiTUI 0.8.1 computes an immutable managed overlay through its read-only `./supervisor-overlay` projection (cached under `$XDG_CONFIG_HOME/dsh-pi-ctl/startup-overlays/v1/`, default `~/.config/dsh-pi-ctl/startup-overlays/v1/`); the Supervisor keeps only startup rows and rows touched by an explicit CLI prefix `--patch`, while Host/Client still load all plugins. Ineligible environments or arguments fall back silently to full startup; `dsh-pi-ctl --no-fast tui ...` forces full startup. Requires PiTUI 0.8.1+ and `dsh-pi-ctl` 0.2.1+; the managed cache is required by OSC 7577 Program Resume and should be removed manually only when no resume depends on it. Windows supports fast startup but does not use OSC 7577.
+
+Measured on Node 24.22.3 / DSH 0.4.0-rc.2, alternating-pair medians:
+
+| Platform | Warm: fast vs full | Cold: fast vs full |
+|---|---|---|
+| macOS arm64 | 698 ms vs 1159 ms (39.8% faster) | 2.02 s vs 2.49 s (18.9% faster) |
+| Linux x64 | 3.80 s vs 6.87 s (44.7% faster) | 11.25 s vs 14.38 s (21.7% faster) |
+| Windows x64 | 1.99 s vs 3.48 s (42.8% faster) | 6.13 s vs 7.31 s (16.2% faster) |
 
 ### Next / npm line (validation)
 
@@ -84,7 +103,7 @@ dsh --profile pi-tui
 It supports launching, installing and upgrading PiTUI, Daemon management, Session queries/fork/deliverables, prompt submission, live observation, explicit live Question / Approval interaction, Host Schedule / MCP management and agent automation.
 Native commands attach to an existing same-user local Daemon Host or an authenticated Remote Host and share Sessions with the TUI without installing another Agent Runtime.
 
-Supports Linux, macOS and Windows x64. `dsh-pi-ctl` 0.2.0 is compatible with both Native API 1 and 2, supports Remote Host access, and can use the Workspace Environment, Queue resume, search options and other SDK capabilities added in PiTUI 0.8.0 (those 0.8.0 capabilities require PiTUI 0.8.0). The installed SDK decides DSH runtime and Host wire compatibility, and missing capabilities return `CTL_SDK_CAPABILITY`. See the companion project for compatibility details and usage.
+Supports Linux, macOS and Windows x64. `dsh-pi-ctl` 0.2.1 is compatible with both Native API 1 and 2, supports Remote Host access and enables managed fast startup by default (requiring PiTUI 0.8.1+), and can use the Workspace Environment, Queue resume, search options and other SDK capabilities available since PiTUI 0.8.0 (those 0.8.0 capabilities require PiTUI 0.8.0+). The installed SDK decides DSH runtime and Host wire compatibility, and missing capabilities return `CTL_SDK_CAPABILITY`. See the companion project for compatibility details and usage.
 
 See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for available commands.
 
@@ -94,7 +113,9 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 
 - **Agent and tools:** streamed Markdown, Thinking / Tool / Context disclosure, approvals and Questions, model/reasoning-effort selection, Plan, Goal and Todo; `apply_patch` multi-file diffs, `web_search` / `web_fetch` metadata and semantic-tone model badges are shown.
 - **Session Browser and workspaces:** `/sessions` offers Workspace/Tree/Flat views, Activity/Updated sorting, archive filters, pin/unpin, rename and fork. `F2` opens Details; `Space` reads the committed Transcript without switching Sessions. Select a registered Workspace and press `F3` to rename, reorder, remove its registration, edit its folder environment (`Edit folders`: add/remove/reorder the main and additional folders, with passive availability checks and `[unavailable]` markers), or archive all of its Sessions (`Archive all sessions [A]`, with a second confirmation; files and Sessions are not deleted). Supports `/new`, `/resume`, `/fork`, `/rewind`, `--session` and `--continue`. Automatic new Sessions may reuse eligible unclaimed blanks, while explicit resume permits intentional sharing.
-- **Session Hub, terminals and Side:** `/tasks`, `/side list` and `/terminals` (`/term`) share Work / Side / Terminals / Team tabs; Work keeps the stable DSH order, shows tasks on compact single lines and folds finished terminal branches into `Finished`, while Side offers search, rename, archive/undo and Session ID copy. Task Quick projects Work, active Sides and running Terminals. `/terminals` supports creating a terminal (`n`), Agent/user-control markers and fullscreen attach, with a status bar showing `Ctrl+]` detach. Team is read-only; Subagents are expanded by default and retained Job history is optionally disclosed. The Queue Manager offers `Resume [R]` for a resumable stopped queue to wake the pending inbox through the official `resumeQueue` (a native `Resume` action in TSP).
+- **Session Hub, terminals and Side:** `/tasks`, `/side list` and `/terminals` (`/term`) share Work / Side / Terminals / Team tabs; Session Hub uses a centered responsive window (two columns on wide screens, stacked list and Preview when space allows, list-first on narrow screens), and Terminals / Side / Team share single-line presentation. `/terminals` supports creating a terminal (`n`), Agent/user-control markers, fullscreen attach, `Ctrl+] d`/double-press detach, and `Ctrl+] h` for a confirmed hand-back to the Agent while staying attached. Team is read-only; Subagents are expanded by default and retained Job history is optionally disclosed. The Queue Manager offers `Resume [R]` for a resumable stopped queue to wake the pending inbox through the official `resumeQueue` (a native `Resume` action in TSP).
+- **Timeline and Worktree:** with the optional official `@deepseek-ai/dsh-timeline` plugin enabled, PiTUI provides a Timeline dock/overlay (Tasks, Reports, optional read-only Todo, `/timeline` and `Ctrl+T` when an active tree exists, priority/pause-resume/discussion actions and historical receipts; the plugin is not installed by default and there is no TSP-native UI). When the Host proves the `worktreeUi` capability, the Main Session provides a Worktree dock/overlay, default `Alt+G` and `/worktree` (create/name, missing-checkout recovery, archived cleanup and Session Inspector facts; no TSP-native UI).
+- **Queues and `/copy [n]`:** the Dock queue preview shows at most 3 items and converges with available height, yielding during active Question/Approval; interactive direct-child continuable viewers can open the read-only Queue Inspector from `Alt+I`, Dock `Inspect` or bare `/queue` (one-shot/nested viewers cannot; no TSP/Native queue surface). `/copy [n]` copies the Nth-latest assistant reply (`1..50`, default `1`, on Main Direct/Remote and Side; invalid arguments fail early).
 - **Side conversations:** `/side [prompt]` starts, `/side list` lists, `/side quote` quotes a reply; `/back` (alias `/main`) and `Alt+S` return to the main conversation or switch back to the latest Side. A Side has its own model, draft, queue, permission and approval context; inherited parent history is folded by default (`Alt+H` toggles it). Sides cannot nest, and `/preset`, `/fork`, `/rewind` and `Ctrl+R` are unavailable inside a Side.
 - **Companion panes:** `/settings → Input & Terminal → Companion pane…` configures the split open mode, host adapter (tmux, zellij, wezterm, tern, rex, herdr-app), minimum column threshold, split width percentage and built-in `terminal` / `job` / `subagent` / `side` toggles. Session Hub rows can open in a right-hand split or fullscreen with `Shift+F`. Plugins can register and open custom Companion panels through the Advanced `advanced.companion.panel` capability (see the [Advanced guide](docs/extensions/advanced.md)).
 - **Subagent:** `Settings → Agent → Subagent settings` supports a default model and reset; in an interactive continuable Subagent viewer, `/model` switches the child model, `Ctrl+V` pastes images into the child draft, and `Ctrl+F` / `Ctrl+Shift+F`, `Ctrl+T`, `Alt+T` and published visual actions remain available. Only interactive direct children allow `$EDITOR`; one-shot and read-only nested viewers stay read-only.
@@ -102,9 +123,9 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 - **Auto-resume:** with the official optional `@deepseek-ai/dsh-session-auto-resume` plugin enabled, `/auto-resume` reviews and handles interrupted Sessions. The command is hidden from completions while unavailable, and actionable state changes only produce a non-intrusive notice.
 - **Presets:** bare `/preset` opens a two-page Catalog + Details surface — search, Built-in/Custom groups and state chips; browsing and reading Details never write. Only the explicit bottom actions `Use next` / `Use session` and `Set default` apply a preset or save the new-session default. `/preset status`, `/preset default [<id>]` and `/preset <id>` remain available; the official built-in catalog includes the `chat` preset.
 - **Action Cards:** completed root-Session answers can surface official proposals, with `/card` for Details, approval, dismissal or enabling; `Settings → Conversation → Action cards` controls the Host switch.
-- **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. On Windows, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
+- **Input and shell:** `@file` completion, image and file attachments, `Ctrl+V` image paste, `!` / `!!` Host Shell, external editor, customizable Footer. Working status is embedded in the editor top border with no row jump between idle and busy, and fullscreen `↓ Latest` uses a themed pill style. On Windows, `!` / `!!` run on the Host with the official PowerShell shell; the sandbox uses DSH's ACL backend with partial enforcement, and native command/variable/git completion is unavailable (ordinary path completion remains).
 - **Reading and search:** `/display` switches Full / Focus / Compact (Compact by default when unset; explicit preferences are preserved), with Transcript View / Full search, folding and `Ctrl+R` prompt history search. Daemon uses Host history with cross-Client search, progressive results and automatic paging; Up/Down recalls the current Session, and an unused blank Session can temporarily borrow same-directory history. Session content search in `/sessions` streams results with truthful index status, bounded automatic retries while indexing, explicit `Load more matches` paging, and sanitized highlighted matches with smart excerpts; search in `/sessions`, `/tasks`, `/schedule`, pickers, keybindings, model settings and plugin lists uses the official text-search index; archived Sessions are excluded from history search.
-- **Settings and plugins:** unified adaptive Settings layouts, grouped configuration editing, Web Search / Fetch and MCP workbenches (including OAuth diagnostics), Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading. `Settings → Agent` adds `Default Team mode` (synced to the Host default when a root-session `/model` Team mode change commits) and `Auxiliary models` (shared default auxiliary model plus per-active-task-slot model/reasoning-effort overrides); TUI-eligible turns dedupe the official `behavior:progress-updates` prompt section. Plugin Manager supports read-only batch Registry update checks with uppercase `U` and an explicit retry for pending build approvals on the Update result; `/settings → Host` adds Remote access and a status-first Daemon setup page.
+- **Settings and plugins:** unified adaptive Settings layouts (dual-pane specialist pages Plugins, MCP, Computer Use and Web Search/Fetch distribute width elastically on medium/wide screens and fix the Web detail hit region), grouped configuration editing, Web Search / Fetch and MCP workbenches (including OAuth diagnostics), Computer Use application management, provider authorization and credentials, approvals, Plugin Manager, dynamic Extension Settings and Client-local `./tui` plugin loading. `Settings → Agent` adds `Default Team mode` (synced to the Host default when a root-session `/model` Team mode change commits) and `Auxiliary models` (shared default auxiliary model plus per-active-task-slot model/reasoning-effort overrides); TUI-eligible turns dedupe the official `behavior:progress-updates` prompt section. Plugin Manager supports read-only batch Registry update checks with uppercase `U` and an explicit retry for pending build approvals on the Update result; `/settings → Host` adds Remote access and a status-first Daemon setup page.
 - **Images and delivery:** terminal-gated image/static SVG/charts, `/view-image`, `/deliverables`, `/export`; Kitty, SIXEL and supported iTerm2 paths.
 
 ### Useful commands and default keys
@@ -115,6 +136,11 @@ See the installation and upgrade instructions above; run `dsh-pi-ctl --help` for
 | `/side` · `/side list` · `/back` (`/main`) | Side sessions and return; `Alt+S` toggles, `Alt+H` folds inherited history |
 | `/model` · `/tasks` · `/plan` · `/goal` | Models, jobs and Agent modes |
 | `/terminals` (`/term`) · `/schedule` · `/auto-resume` | Session terminals, Host schedules and interrupted-session recovery |
+| `/worktree` · `Alt+G` | Main Session Worktree controls (when Host supports `worktreeUi`) |
+| `/timeline` · `Ctrl+T` | Timeline overlay (`Ctrl+T` opens it when an active Timeline exists, otherwise toggles Todo) |
+| `/copy [n]` | Copy the Nth-latest assistant reply (`1..50`, default `1`) |
+| `Alt+I` | Queue management; read-only Queue Inspector in interactive viewers |
+| `Ctrl+] d` · `Ctrl+] h` (attached terminal) | Detach / confirmed hand-back to the Agent |
 | `/preset` | Browse/apply a session preset or save the new-session default |
 | `/card` | View, approve, enable or dismiss Action Cards |
 | `/settings` · `/plugins` · `/keybindings` | Configuration and extensions |
