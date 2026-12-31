@@ -443,6 +443,7 @@ function readStoreTextIfPresent(filePath: string, dshAnchor: string): string | u
       }
       return text
     } catch (error) {
+      if (error instanceof RemoteCredentialStoreError) throw error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the cache is not readable', error)
     }
   }
@@ -471,6 +472,7 @@ function readStoreTextIfPresent(filePath: string, dshAnchor: string): string | u
       }
       return text
     } catch (error) {
+      if (error instanceof RemoteCredentialStoreError) throw error
       throw new RemoteCredentialStoreError('REMOTE_CREDENTIALS_UNSAFE', 'remote credential store: the cache is not readable', error)
     }
   } finally {

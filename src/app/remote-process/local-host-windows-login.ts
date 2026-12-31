@@ -22,8 +22,8 @@
 
 import { execFile } from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
-import { isAbsolute, dirname, join, posix, sep } from 'node:path'
-import { installedDshManifest, readManifestObject } from '../../runtime/native-process/installed-dsh.ts'
+import { isAbsolute, dirname, join } from 'node:path'
+import { readInstalledDshManifest } from '../../runtime/native-process/installed-dsh.ts'
 import { win32CurrentTokenSid, win32SystemDirectory } from '../../runtime/native-process/win32.ts'
 import { LocalScopeError, type ProfileScopeIdentity } from './local-scope.ts'
 
@@ -40,8 +40,6 @@ const TASK_STATE_DISABLED = 1
 const TASK_STATE_READY = 3
 /** The exact Task Scheduler COM not-found HRESULT. */
 const TASK_NOT_FOUND_HRESULT = '0x80070002'
-/** The only supported official DSH CLI entry inside the installed package. */
-const OFFICIAL_DSH_BIN = 'lib/bin.js'
 /** Safe operator hint for a possibly-committed uninstall. */
 const WINDOWS_UNINSTALL_UNCERTAIN = 'the Task Scheduler uninstall may already be committed; inspect the native Task Scheduler task before deciding'
 
@@ -394,12 +392,12 @@ interface WindowsLoginFreshFacts {
 /** Validate the current installed Node/official-CLI/Profile facts for a FRESH task. */
 function freshFacts(profile: WindowsLoginProfile, scope: ProfileScopeIdentity, deps: WindowsLoginAdapterDeps): WindowsLoginFreshFacts {
   const node = absoluteRegularFile(deps.nodePath ?? process.execPath, 'Node executable')
-  const anchor = installedDshManifest(profile.installAnchor)
-  if (anchor === undefined) {
+  const installed = readInstalledDshManifest(profile.installAnchor)
+  if (installed === undefined) {
     throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH anchor is not an @deepseek-ai/dsh manifest')
   }
-  const manifest = readManifestObject(anchor)
-  if (manifest === undefined || manifest.version !== profile.dshVersion) {
+  const manifest = installed.manifest
+  if (manifest.version !== profile.dshVersion) {
     throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH version does not match the profile')
   }
   const binField = manifest.bin
@@ -409,19 +407,16 @@ function freshFacts(profile: WindowsLoginProfile, scope: ProfileScopeIdentity, d
         && typeof (binField as Record<string, unknown>).dsh === 'string'
       ? (binField as Record<string, string>).dsh
       : undefined)
-  if (declaredBin === undefined || posix.normalize(declaredBin) !== OFFICIAL_DSH_BIN) {
-    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH manifest does not declare the supported official dsh bin')
+  if (declaredBin === undefined || declaredBin === '') {
+    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH manifest does not declare a dsh bin')
   }
   let packageDir: string
   try {
-    packageDir = realpathSync.native(dirname(anchor))
+    packageDir = realpathSync.native(dirname(installed.realPath))
   } catch (error) {
     throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the installed DSH package directory is unavailable', error)
   }
-  const cli = absoluteRegularFile(join(packageDir, OFFICIAL_DSH_BIN), 'official dsh bin')
-  if (!cli.startsWith(`${packageDir}${sep}`)) {
-    throw new LocalScopeError('HOST_MANAGER_ERROR', 'windows login: the official dsh bin escapes its package')
-  }
+  const cli = absoluteRegularFile(join(packageDir, declaredBin), 'official dsh bin')
   const systemPowerShell = absoluteRegularFile(deps.systemPowerShell ?? defaultSystemPowerShell(), 'system Windows PowerShell')
   const action = {
     path: systemPowerShell,

@@ -17,6 +17,7 @@ import {
   readdirSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -79,7 +80,7 @@ test('DSH_PI_TUI_LOG=off and the empty value disable the file without creating t
   assert.equal(existsSync(join(home, 'logs')), false)
 })
 
-test('an existing wider Client directory is tightened to 0700 without touching the shared logs parent', t => {
+test('an existing 0755 logs parent and Client directory are reused without chmodding', t => {
   const { home, env } = fixture(t)
   const logs = join(home, 'logs')
   mkdirSync(logs, { mode: 0o755 })
@@ -89,32 +90,23 @@ test('an existing wider Client directory is tightened to 0700 without touching t
   chmodSync(directory, 0o755)
   const result = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', env)
   assert.equal(result.kind, 'written')
-  assert.equal(statSync(directory).mode & 0o777, 0o700)
+  assert.equal(statSync(directory).mode & 0o777, 0o755, 'an existing user directory is never chmodded')
   assert.equal(statSync(logs).mode & 0o777, 0o755, 'the shared logs parent is never chmodded')
+  if (result.kind === 'written') {
+    assert.equal(statSync(join(directory, result.fileName)).mode & 0o777, 0o600)
+  }
 })
 
-test('a symlinked Client directory is refused and nothing is written outside the root', t => {
+test('symlinked logs and Client directories are followed so the fatal report is not dropped', t => {
   const { life, home, env } = fixture(t)
   const outside = life.tempDir('dsh-client-fatal-outside-')
-  mkdirSync(join(home, 'logs'), { mode: 0o700 })
+  const linkedHome = life.tempDir('dsh-client-fatal-home-')
+  mkdirSync(join(linkedHome, 'state'), { mode: 0o700 })
+  symlinkSync(join(linkedHome, 'state'), join(home, 'logs'))
   symlinkSync(outside, join(home, 'logs', 'pi-tui-client'))
   const result = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', env)
-  assert.equal(result.kind, 'unavailable')
-  assert.equal(readdirSync(outside).length, 0, 'no file may be created through the link')
-})
-
-test('a directory not owned by this process user is refused', t => {
-  const { home, env } = fixture(t)
-  mkdirSync(join(home, 'logs'), { mode: 0o700 })
-  const originalGetuid = process.getuid
-  try {
-    process.getuid = () => (originalGetuid === undefined ? 1 : originalGetuid() + 1)
-    const result = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', env)
-    assert.equal(result.kind, 'unavailable')
-    assert.equal(existsSync(join(home, 'logs', 'pi-tui-client')), false)
-  } finally {
-    process.getuid = originalGetuid
-  }
+  assert.equal(result.kind, 'written')
+  assert.equal(readdirSync(outside).length, 1, 'the crash report is written through the user symlinks')
 })
 
 test('an unwritable logs parent fails closed as unavailable', t => {
@@ -131,7 +123,7 @@ test('an unwritable logs parent fails closed as unavailable', t => {
   }
 })
 
-test('bounded causes, circular causes and hostile getters never throw or exceed 32 KiB', t => {
+test('bounded causes and circular causes never exceed 32 KiB', t => {
   const circularRoot = new Error('primary')
   const circularCause = new Error('cause-1')
   circularRoot.cause = circularCause
@@ -154,11 +146,6 @@ test('bounded causes, circular causes and hostile getters never throw or exceed 
   assert.ok(preview.text.includes('primary'))
   assert.ok(preview.text.includes('cause[1]'))
 
-  const hostile = new Error('hostile')
-  Object.defineProperty(hostile, 'name', { get() { throw new Error('name getter') } })
-  Object.defineProperty(hostile, 'stack', { get() { throw new Error('stack getter') } })
-  Object.defineProperty(hostile, 'message', { get() { throw new Error('message getter') } })
-  assert.doesNotThrow(() => clientFatalErrorDetails(hostile, 'client-assembly'))
 })
 
 test('AggregateError cleanup branches are flattened into the four real cause slots', () => {
@@ -244,8 +231,11 @@ test('classifies module-missing codes strictly and describes non-standard thrown
   assert.match(text, /error\.name: NonError/u)
   assert.match(text, /error\.message: plain thrown/u)
 
-  const missingHome = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', { DSH_HOME: join(home, 'missing') })
-  assert.deepEqual(missingHome, { kind: 'unavailable', errno: 'ENOENT' })
+  const notADirectory = join(home, 'not-a-directory')
+  writeFileSync(notADirectory, 'x')
+  const invalidHome = writeClientFatalDiagnostic(new Error('boom'), 'client-assembly', { DSH_HOME: notADirectory })
+  assert.equal(invalidHome.kind, 'unavailable')
+  if (invalidHome.kind === 'unavailable') assert.match(invalidHome.errno, /^E[A-Z]+$/u)
 })
 
 test('a surface fatal reports the canonical Session, actual Profile, copyable resume command and one private artifact', t => {

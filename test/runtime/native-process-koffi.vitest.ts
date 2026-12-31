@@ -72,8 +72,22 @@ function fixture(t: TestContext, options: { subprocess?: boolean; koffi?: boolea
   const nodeModules = join(root, 'node_modules')
   const dshDir = join(nodeModules, '@deepseek-ai', 'dsh')
   writeDsh(dshDir)
-  if (subprocess) writeKoffiOwner(join(nodeModules, '@deepseek-ai', 'dsh-subprocess-local'), declaredVersion)
-  if (subprocess && koffi) copyKoffiPackage(nodeModules)
+  if (subprocess) {
+    writeKoffiOwner(join(nodeModules, '@deepseek-ai', 'dsh-subprocess-local'), declaredVersion)
+    if (koffi) {
+      copyKoffiPackage(nodeModules)
+    } else {
+      writeManifest(join(nodeModules, 'koffi'), { name: 'koffi', version: '0.0.0', exports: {} })
+    }
+  } else {
+    // Shadow any workspace-ancestor copy: this fixture's own node_modules must
+    // decide resolution without climbing into the repository's dependencies.
+    writeManifest(join(nodeModules, '@deepseek-ai', 'dsh-subprocess-local'), {
+      name: '@deepseek-ai/dsh-subprocess-local',
+      version: '0.0.0',
+      exports: {},
+    })
+  }
   let marker: string | undefined
   if (wrapped) {
     marker = join(root, 'koffi-loaded.txt')
@@ -170,11 +184,24 @@ test('a DSH installation without the subprocess-local owner or Koffi fails close
   assert.throws(() => resolveDshKoffi(withoutKoffi.anchor))
 })
 
-test('a nested DSH closure resolves its own dependency and rejects an outer hoist', t => {
+test('a nested DSH installation resolves Koffi through Node resolution without a handwritten closure', t => {
   const nested = nestedFixture(t)
   assert.equal(koffiPackageName(resolveDshKoffi(nested.anchor)), 'koffi')
   const polluted = nestedFixture(t, { pollutedAncestor: true })
-  assert.throws(() => resolveDshKoffi(polluted.anchor), /outside the installed DSH module tree|does not declare/u)
+  assert.equal(koffiPackageName(resolveDshKoffi(polluted.anchor)), 'koffi',
+    'an ancestor node_modules selected by Node resolution is not rejected by a fake closure rule')
+})
+
+test('Koffi resolution trusts package identity over a textual dependency declaration', t => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-koffi-no-declaration-')
+  const nodeModules = join(root, 'node_modules')
+  const dshDir = join(nodeModules, '@deepseek-ai', 'dsh')
+  const subprocessDir = join(nodeModules, '@deepseek-ai', 'dsh-subprocess-local')
+  writeDsh(dshDir)
+  writeManifest(subprocessDir, { name: '@deepseek-ai/dsh-subprocess-local', version: '0.2.2-rc.5' })
+  copyKoffiPackage(nodeModules)
+  const entry = resolveDshKoffi(join(dshDir, 'package.json'))
+  assert.equal(koffiPackageName(entry), 'koffi')
 })
 
 test('a pnpm virtual-store DSH closure resolves through its .mise store', t => {

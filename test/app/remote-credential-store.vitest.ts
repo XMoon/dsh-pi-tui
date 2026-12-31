@@ -220,6 +220,24 @@ test('symlink, oversized, malformed and bad-mode cache files fail closed without
   }
 })
 
+test('a cache file whose UTF-8 decode exceeds the byte cap keeps REMOTE_CREDENTIALS_LIMIT', async t => {
+  const reason = process.platform === 'win32' ? 'POSIX mode/decoding fixture' : false
+  if (reason) t.skip(reason)
+  const life = testLifecycle({ after: t.onTestFinished })
+  const home = life.tempDir('remote-cred-decode-limit-')
+  const dir = join(home, REMOTE_CREDENTIALS_DIRECTORY)
+  mkdirSync(dir, { mode: 0o700 })
+  chmodSync(dir, 0o700)
+  const path = join(dir, REMOTE_CREDENTIALS_FILE)
+  writeFileSync(path, Buffer.alloc(64 * 1024, 0xff), { mode: 0o600 })
+  chmodSync(path, 0o600)
+  const store = await createRemoteCredentialStore({ dshAnchor: ANCHOR, dshHome: home })
+  await assert.rejects(
+    store.read(URL_A),
+    (error: unknown) => error instanceof RemoteCredentialStoreError && error.code === 'REMOTE_CREDENTIALS_LIMIT',
+  )
+})
+
 test('two real processes commit disjoint URLs and out-of-order same-URL renewals serialize on the official lock', async t => {
   const life = testLifecycle({ after: t.onTestFinished })
   const root = life.tempDir('remote-cred-multiproc-')

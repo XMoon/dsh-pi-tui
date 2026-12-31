@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'vitest'
 import { testLifecycle, type TestLifecycle } from '../support/temp-lifecycle.ts'
@@ -472,7 +472,26 @@ test('install is idempotent and never rewrites a same-identity user plist', asyn
   assert.equal(readFileSync(first.filePath, 'utf8'), edited, 'an existing same-owner plist is never rewritten')
 })
 
-test('install refuses a foreign file and a symlink without overwriting', async t => {
+test('start executes a symlinked owned plist through launchd', async t => {
+  const reason = NATIVE_PLIST_DECODER_SKIP
+  if (reason) t.skip(reason)
+  const fx = fixture(t)
+  const launchctl = fakeLaunchctl(fx, { loaded: false })
+  const deps = depsOf(fx, { launchctl: launchctl.run })
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  const target = join(fx.root, 'stow', 'profile.plist')
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+  renameSync(installed.filePath, target)
+  symlinkSync(target, installed.filePath)
+  const unit = ownedUnitOf(fx, deps)
+  assert.equal(unit.resolvedPath, realpathSync(target))
+  await startLaunchdService(fx.facts, unit, deps)
+  assert.equal(launchctl.calls.some(args => args[0] === 'bootstrap' && args[2] === installed.filePath), true)
+  assert.equal(lstatSync(installed.filePath).isSymbolicLink(), true, 'the user plist symlink is preserved')
+  assert.equal(readFileSync(target, 'utf8'), renderLaunchdPlist({ ...fx.facts, hostEntryPath: namedEntryOf(fx) }))
+})
+
+test('install refuses a foreign file and reuses a same-identity symlinked plist without overwriting', async t => {
   const reason = NATIVE_PLIST_DECODER_SKIP
   if (reason) t.skip(reason)
   const fx = fixture(t)
@@ -491,8 +510,10 @@ test('install refuses a foreign file and a symlink without overwriting', async t
   const target = join(fx.root, 'real.plist')
   writeFileSync(target, renderLaunchdPlist(fx.facts), { mode: 0o600 })
   symlinkSync(target, path)
-  await assert.rejects(installLaunchdUnit(fx.facts, deps), (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT')
-  assert.equal(existsSync(path), true, 'a symlink at the profile path is preserved')
+  const installed = await installLaunchdUnit(fx.facts, deps)
+  assert.equal(installed.created, false, 'an existing owned symlinked plist is reused, never rewritten')
+  assert.equal(lstatSync(path).isSymbolicLink(), true, 'the user symlink is preserved')
+  assert.equal(readFileSync(target, 'utf8'), renderLaunchdPlist(fx.facts))
   unlinkSync(path)
 })
 
@@ -585,7 +606,9 @@ test('install preserves a changed replacement when post-install verification fai
   const path = plistPathOf(fx)
   const deps = depsOf(fx, {
     verifyInstalledUnit: () => {
-      writeFileSync(path, 'foreign replacement\n', { mode: 0o600 })
+      const replacement = `${path}.replacement`
+      writeFileSync(replacement, 'foreign replacement\n', { mode: 0o600 })
+      renameSync(replacement, path)
       throw new LocalScopeError('HOST_MANAGER_UNIT_CONFLICT', 'forced post-install verification failure')
     },
   })
@@ -596,7 +619,7 @@ test('install preserves a changed replacement when post-install verification fai
   assert.equal(readFileSync(path, 'utf8'), 'foreign replacement\n', 'a changed replacement is never unlinked')
 })
 
-test('existing FIFO log sinks are refused promptly with bounded evidence', t => {
+test('symlinked log sinks are followed and existing content is never truncated', t => {
   const reason = NATIVE_PLIST_DECODER_SKIP
   if (reason) t.skip(reason)
   const moduleUrl = new URL('../../src/app/remote-process/local-host-launchd.ts', import.meta.url).href
@@ -620,22 +643,19 @@ test('existing FIFO log sinks are refused promptly with bounded evidence', t => 
   }
   const fx = fixture(t)
   const logs = launchdLogPaths(fx.facts.scopeDir)
+  const targetDir = join(fx.root, 'rotated-logs')
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 })
   for (const [name, path] of [['stdout', logs.stdout], ['stderr', logs.stderr]] as const) {
     if (existsSync(path)) unlinkSync(path)
-    const made = spawnSync('mkfifo', [path])
-    assert.equal(made.status, 0, `could not create the ${name} FIFO`)
+    const target = join(targetDir, `${name}.log`)
+    writeFileSync(target, `keep ${name}\n`, { mode: 0o600 })
+    symlinkSync(target, path)
     const result = probe(path)
     assert.equal(result.timedOut, false, `the ${name} FIFO open must not block`)
     assert.equal(result.status, 0, `the ${name} FIFO probe must complete: ${result.stderr}`)
-    assert.match(result.stdout, /HOST_MANAGER_START_FAILED/u, `the ${name} FIFO must be refused as a non-regular sink`)
+    assert.match(result.stdout, /^OK$/mu)
+    assert.equal(readFileSync(target, 'utf8'), `keep ${name}\n`, `the ${name} target keeps its content`)
   }
-  const regular = launchdLogPaths(fixture(t).facts.scopeDir)
-  writeFileSync(regular.stdout, 'keep me\n', { mode: 0o600 })
-  const result = probe(regular.stdout)
-  assert.equal(result.timedOut, false)
-  assert.equal(result.status, 0)
-  assert.match(result.stdout, /^OK$/mu)
-  assert.equal(readFileSync(regular.stdout, 'utf8'), 'keep me\n', 'an existing regular log is never truncated')
 })
 
 test('start bootstraps then kickstarts exactly once and prepares private 0600 logs', async t => {
@@ -834,7 +854,8 @@ test('start re-proves the plist identity after the async inspection and before b
   const deps = depsOf(fx, { launchctl: base.run })
   const installed = await installLaunchdUnit(fx.facts, deps)
   const unit = ownedUnitOf(fx, deps)
-  const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during start inspection -->\n`
+  const changed = readFileSync(installed.filePath, 'utf8').replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>')
+  assert.notEqual(changed, readFileSync(installed.filePath, 'utf8'))
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
     const result = await base.run(args)
@@ -849,7 +870,7 @@ test('start re-proves the plist identity after the async inspection and before b
     startLaunchdService(fx.facts, unit, depsOf(fx, { launchctl })),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
-  assert.equal(base.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart'), false, 'a plist changed after inspection is never bootstrapped')
+  assert.equal(base.calls.some(args => args[0] === 'bootstrap' || args[0] === 'kickstart'), false, 'a plist that lost its owner identity is never bootstrapped')
 })
 
 test('start allows a comment-only plist edit and never rewrites the user bytes', async t => {
@@ -1112,7 +1133,8 @@ test('stop re-proves the plist identity after the async inspection and before bo
   base.job.state = 'running'
   base.job.pid = 4242
   const unit = ownedUnitOf(fx, deps)
-  const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during stop inspection -->\n`
+  const changed = readFileSync(installed.filePath, 'utf8').replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>')
+  assert.notEqual(changed, readFileSync(installed.filePath, 'utf8'))
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
     const result = await base.run(args)
@@ -1127,7 +1149,7 @@ test('stop re-proves the plist identity after the async inspection and before bo
     stopLaunchdService(fx.facts, unit, depsOf(fx, { launchctl, sleep: async () => {}, now: () => 0 }), () => async () => {}),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
-  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist changed after inspection is never booted out')
+  assert.equal(base.calls.some(args => args[0] === 'bootout'), false, 'a plist that lost its owner identity is never booted out')
 })
 
 test('uninstall awaits capture terminal proof before unlinking plist and keeps plist on terminal failure', async t => {
@@ -1181,7 +1203,7 @@ test('uninstall awaits capture terminal proof before unlinking plist and keeps p
   assert.equal(existsSync(installed2.filePath), true, 'terminal verification failure must preserve the plist')
 })
 
-test('uninstall refuses a plist whose captured identity changed and keeps the file', async t => {
+test('uninstall allows user runtime edits and refuses a plist whose owner identity changed', async t => {
   const reason = NATIVE_PLIST_DECODER_SKIP
   if (reason) t.skip(reason)
   const fx = fixture(t)
@@ -1189,12 +1211,20 @@ test('uninstall refuses a plist whose captured identity changed and keeps the fi
   const deps = depsOf(fx, { launchctl: launchctl.run })
   const installed = await installLaunchdUnit(fx.facts, deps)
   const unit = ownedUnitOf(fx, deps)
-  writeFileSync(installed.filePath, `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed -->\n`, { mode: 0o600 })
+  const edited = readFileSync(installed.filePath, 'utf8').replace('<key>RunAtLoad</key>\n  <false/>', '<key>RunAtLoad</key>\n  <true/>')
+  writeFileSync(installed.filePath, edited, { mode: 0o600 })
+  const editedUnit = ownedUnitOf(fx, deps)
+  await uninstallLaunchdUnit(fx.facts, editedUnit, deps, () => async () => {})
+  assert.equal(existsSync(installed.filePath), false, 'a user-edited runtime directive is uninstalled normally')
+
+  const installed2 = await installLaunchdUnit(fx.facts, deps)
+  const unit2 = ownedUnitOf(fx, deps)
+  writeFileSync(installed2.filePath, readFileSync(installed2.filePath, 'utf8').replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>'), { mode: 0o600 })
   await assert.rejects(
-    uninstallLaunchdUnit(fx.facts, unit, deps, () => async () => {}),
+    uninstallLaunchdUnit(fx.facts, unit2, deps, () => async () => {}),
     (error: unknown) => error instanceof LocalScopeError && error.code === 'HOST_MANAGER_UNIT_CONFLICT',
   )
-  assert.equal(existsSync(installed.filePath), true, 'a changed plist is never removed')
+  assert.equal(existsSync(installed2.filePath), true, 'a plist with foreign owner metadata is never removed')
 })
 
 test('uninstall re-proves the plist identity after inspection and before any bootout', async t => {
@@ -1208,7 +1238,8 @@ test('uninstall re-proves the plist identity after inspection and before any boo
   base.job.state = 'running'
   base.job.pid = 4242
   const unit = ownedUnitOf(fx, deps)
-  const changed = `${readFileSync(installed.filePath, 'utf8')}\n<!-- changed during uninstall inspection -->\n`
+  const changed = readFileSync(installed.filePath, 'utf8').replace('<string>local-host-launchd-v1</string>', '<string>someone-else</string>')
+  assert.notEqual(changed, readFileSync(installed.filePath, 'utf8'))
   let changedNow = false
   const launchctl: LaunchctlRunner = async args => {
     const result = await base.run(args)

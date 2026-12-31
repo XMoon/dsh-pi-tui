@@ -7,11 +7,10 @@
  * module is located through the running official DSH installation only: the
  * real DSH anchor (an explicit profile install anchor, the Direct launcher, or
  * the launcher-verified Split anchor) resolves the official
- * `@deepseek-ai/dsh-pwsh-sandbox` manifest, which declares `dsh-pwsh-local` as
- * a peer; the public ESM entry is resolved from that sandbox manifest's own
- * module context and proved inside the same installed closure. The immutable
- * module (its public constants) is cached by install identity; the service and
- * its `pwshPath` value are never cached.
+ * `@deepseek-ai/dsh-pwsh-sandbox` manifest; the public ESM entry is resolved
+ * from that sandbox manifest's own module context. The immutable module (its
+ * public constants) is cached by install identity; the service and its
+ * `pwshPath` value are never cached.
  *
  * POSIX hosts never load this module: the shared execution core keeps the
  * existing Bash dialect.
@@ -20,13 +19,9 @@
 
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { HostShellLocal } from './host-user-shell-execution.ts'
 import {
-  assertDeclaredDependency,
-  assertDeclaredPeerDependency,
-  assertInstallClosure,
   installedDshAnchor,
   readManifestObject,
 } from './native-process/installed-dsh.ts'
@@ -74,23 +69,15 @@ async function resolvePwshHostShellModule(explicitAnchor?: string): Promise<Pwsh
 }
 
 async function loadPwshHostShellModule(anchor: string): Promise<PwshHostShellModule> {
-  const anchorManifest = readManifestObject(anchor)
-  if (anchorManifest?.name !== '@deepseek-ai/dsh') {
-    throw new Error('the DSH anchor is not an installed @deepseek-ai/dsh manifest')
-  }
-  assertDeclaredDependency(anchorManifest, '@deepseek-ai/dsh-pwsh-sandbox', '@deepseek-ai/dsh')
-
   const anchorRequire = createRequire(anchor)
   const sandboxManifestPath = realpathSync(anchorRequire.resolve('@deepseek-ai/dsh-pwsh-sandbox/package.json'))
   const sandboxManifest = readManifestObject(sandboxManifestPath)
   if (sandboxManifest?.name !== '@deepseek-ai/dsh-pwsh-sandbox') {
     throw new Error('the resolved sandbox manifest is not @deepseek-ai/dsh-pwsh-sandbox')
   }
-  assertDeclaredPeerDependency(sandboxManifest, '@deepseek-ai/dsh-pwsh-local', '@deepseek-ai/dsh-pwsh-sandbox')
 
   const sandboxRequire = createRequire(sandboxManifestPath)
   const localEntry = realpathSync(sandboxRequire.resolve('@deepseek-ai/dsh-pwsh-local'))
-  assertInstallClosure(dirname(anchor), dirname(localEntry), '@deepseek-ai/dsh-pwsh-local')
 
   const imported = await import(pathToFileURL(localEntry).href) as {
     readonly ENCODING_PREAMBLE?: unknown

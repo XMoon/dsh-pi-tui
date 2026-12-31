@@ -66,10 +66,9 @@ import {
   readLocalRecord,
 } from './local-discovery.ts'
 import {
-  installedPackageRootFromEntry,
+  installedPackageFromEntry,
   inspectInstalledProfileScope,
   LocalScopeError,
-  readInstalledDshVersion,
 } from './local-scope.ts'
 import {
   canonicalRemoteBaseUrl,
@@ -1327,8 +1326,11 @@ interface NativeClientState {
   notifyHandles(): void
 }
 
-function nativeError(code: string, message: string): Error {
-  return Object.assign(new Error(`native-client: ${message}`), { code })
+function nativeError(code: string, message: string, cause?: unknown): Error {
+  return Object.assign(
+    new Error(`native-client: ${message}`, cause === undefined ? undefined : { cause }),
+    { code },
+  )
 }
 
 function requireNonEmpty(value: string, label: string): string {
@@ -1415,52 +1417,50 @@ function validateNodeAndPlatform(): void {
   }
 }
 
-function validateDshAnchor(value: string): { readonly anchor: string; readonly version: string } {
+function validateDshAnchor(value: string): {
+  readonly anchor: string
+  readonly version: string
+  readonly manifest: Record<string, unknown>
+} {
   requireNonEmpty(value, 'dshAnchor')
   if (!isAbsolute(value)) throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor must be an absolute package.json path')
   const anchor = realpathSync(value)
   let manifest: unknown
   try {
     manifest = JSON.parse(readFileSync(anchor, 'utf8'))
-  } catch {
-    throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor is not a readable DSH package manifest')
+  } catch (error) {
+    throw nativeError('NATIVE_CLIENT_INVALID_DSH_ANCHOR', 'dshAnchor is not a readable DSH package manifest', error)
   }
   const record = recordOf(manifest, 'dshAnchor manifest')
   const version = record.version
   if (record.name !== '@deepseek-ai/dsh' || typeof version !== 'string' || version === '') {
     throw nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', 'Native Client requires a valid @deepseek-ai/dsh installation')
   }
-  return { anchor, version }
+  return { anchor, version, manifest: record }
 }
 
 async function validateNativeClientDshCompatibility(
-  packageRoot: string,
+  ownManifest: Record<string, unknown>,
   dshAnchor: string,
   dshVersion: string,
   profile: string,
 ): Promise<void> {
-  const ownManifest = recordOf(JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')), 'package manifest')
   const requiredDsh = typeof (ownManifest.engines as { readonly dsh?: unknown } | undefined)?.dsh === 'string'
     ? (ownManifest.engines as { readonly dsh: string }).dsh
     : 'compatible runtime'
-  const unsupported = (): Error =>
-    nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${requiredDsh}`)
+  const unsupported = (cause?: unknown): Error =>
+    nativeError('NATIVE_CLIENT_UNSUPPORTED_DSH', `Native Client requires @deepseek-ai/dsh ${requiredDsh}`, cause)
 
-  let appBoot: Record<string, unknown> | undefined
-  let homePaths: Record<string, unknown> | undefined
+  let appBoot: Record<string, unknown>
+  let homePaths: Record<string, unknown>
   try {
     const requireFromDsh = createRequire(dshAnchor)
     appBoot = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-app-boot')).href) as Record<string, unknown>
     homePaths = await import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/dsh-home-paths')).href) as Record<string, unknown>
-  } catch {
-    try {
-      const requireFromSelf = createRequire(import.meta.url)
-      appBoot = await import(pathToFileURL(requireFromSelf.resolve('@deepseek-ai/dsh-app-boot')).href) as Record<string, unknown>
-    } catch {
-      appBoot = undefined
-    }
+  } catch (error) {
+    throw unsupported(error)
   }
-  const evaluatePluginCompatibility = appBoot?.evaluatePluginCompatibility as ((
+  const evaluatePluginCompatibility = appBoot.evaluatePluginCompatibility as ((
     manifest: object,
     exemptions?: Readonly<Record<string, readonly string[]>>,
     runtimeVersion?: string,
@@ -1468,7 +1468,7 @@ async function validateNativeClientDshCompatibility(
   if (typeof evaluatePluginCompatibility !== 'function') throw unsupported()
 
   let exemptions: Readonly<Record<string, readonly string[]>> = {}
-  const readProfileVersionExemptions = appBoot?.readProfileVersionExemptions as ((profileDir: string) => Readonly<Record<string, readonly string[]>>) | undefined
+  const readProfileVersionExemptions = appBoot.readProfileVersionExemptions as ((profileDir: string) => Readonly<Record<string, readonly string[]>>) | undefined
   const resolveDshHome = homePaths?.resolveDshHome as (() => string) | undefined
   const resolveProfileDir = appBoot?.resolveProfileDir as ((name: string, home?: string) => string) | undefined
   if (typeof readProfileVersionExemptions === 'function'
@@ -1476,7 +1476,8 @@ async function validateNativeClientDshCompatibility(
     && typeof resolveProfileDir === 'function') {
     try {
       exemptions = readProfileVersionExemptions(resolveProfileDir(profile, resolveDshHome()))
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null | undefined)?.code !== 'ENOENT') throw unsupported(error)
       exemptions = {}
     }
   }
@@ -1484,8 +1485,8 @@ async function validateNativeClientDshCompatibility(
   let issue: { readonly exempted: boolean } | undefined
   try {
     issue = evaluatePluginCompatibility(ownManifest, exemptions, dshVersion)
-  } catch {
-    throw unsupported()
+  } catch (error) {
+    throw unsupported(error)
   }
   if (issue !== undefined && issue.exempted !== true) throw unsupported()
 }
@@ -6386,10 +6387,10 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
   validateNodeAndPlatform()
   const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
   const readKernel = (pid: number) => readKernelProcess(pid, dshAnchor)
-  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const { packageRoot, manifest: ownManifest } = installedPackageFromEntry(import.meta.url)
   const profile = requireNonEmpty(options.profile, 'profile')
   validateProfileName(profile)
-  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  await validateNativeClientDshCompatibility(ownManifest, dshAnchor, dshVersion, profile)
   if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
   if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
   options.signal?.throwIfAborted()
@@ -6409,7 +6410,8 @@ export async function attachNativeClient(options: NativeAttachOptions): Promise<
       dshHome,
       profileDir,
       packageRoot,
-      dshVersion: readInstalledDshVersion(dshAnchor),
+      dshVersion,
+      ...(typeof ownManifest.version === 'string' && ownManifest.version !== '' ? { bundleVersion: ownManifest.version } : {}),
     }, dshAnchor)
     if (options.expectedScopeId !== undefined && scope.scopeId !== options.expectedScopeId) {
       throw nativeError('NATIVE_CLIENT_SCOPE_MISMATCH', 'the resolved profile scope does not match expectedScopeId')
@@ -6474,10 +6476,10 @@ export async function attachRemoteNativeClient(options: NativeRemoteAttachOption
   const interactionMode = validateNativeInteractionOptions(options)
   validateNodeAndPlatform()
   const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
-  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const { manifest: ownManifest } = installedPackageFromEntry(import.meta.url)
   const profile = requireNonEmpty(options.profile, 'profile')
   validateProfileName(profile)
-  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  await validateNativeClientDshCompatibility(ownManifest, dshAnchor, dshVersion, profile)
   if (options.expectedScopeId !== undefined) requireNonEmpty(options.expectedScopeId, 'expectedScopeId')
   if (options.expectedInstanceId !== undefined) requireNonEmpty(options.expectedInstanceId, 'expectedInstanceId')
   const baseUrl = canonicalRemoteBaseUrl(options.baseUrl)
@@ -6566,10 +6568,10 @@ export async function loginNativeRemote(options: {
   if (signalAborted()) throw new RemoteLoginCancelledError()
   validateNodeAndPlatform()
   const { anchor: dshAnchor, version: dshVersion } = validateDshAnchor(options.dshAnchor)
-  const packageRoot = realpathSync(installedPackageRootFromEntry(import.meta.url))
+  const { manifest: ownManifest } = installedPackageFromEntry(import.meta.url)
   const profile = requireNonEmpty(options.profile, 'profile')
   validateProfileName(profile)
-  await validateNativeClientDshCompatibility(packageRoot, dshAnchor, dshVersion, profile)
+  await validateNativeClientDshCompatibility(ownManifest, dshAnchor, dshVersion, profile)
   const baseUrl = canonicalRemoteBaseUrl(options.baseUrl)
   if (signalAborted()) throw new RemoteLoginCancelledError()
   const hostModules = await loadOfficialClientHost(dshAnchor)

@@ -1156,6 +1156,21 @@ test('a detached Host entry under an external dist symlink locates its package r
   assert.equal(realpathSync(proof.root), realpathSync(packageRoot), 'the Host must locate THIS package root')
 })
 
+test('a detached Host opens a symlinked host.log without refusing or truncating its target', async t => {
+  const fx = managedFixture(t)
+  const target = join(dirname(fx.scope.dir), 'rotated-host.log')
+  writeFileSync(target, 'prior host output\n', { mode: 0o600 })
+  symlinkSync(target, join(fx.scope.dir, 'host.log'))
+  const observation = spawnHostCandidate(hostOptions(fx))
+  assert.equal(observation(), undefined)
+  const deadline = Date.now() + 10_000
+  while (!existsSync(fx.markerPath) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.equal(existsSync(fx.markerPath), true, 'the Host still spawns with a symlinked log')
+  assert.equal(readFileSync(target, 'utf8'), 'prior host output\n', 'the rotated log target keeps its prior content')
+})
+
 test('macOS public-managed start uses the detached fallback without a user manager', async t => {
   const reason = process.platform !== 'darwin' ? 'the real Darwin detached fallback requires macOS' : false
   if (reason) t.skip(reason)
@@ -1270,17 +1285,41 @@ test('user runtime directives, 0644 units and linked configuration retain Profil
   assert.equal(readFileSync(source, 'utf8'), content, 'uninstall removes only the link, never its configuration source')
 })
 
-test('a named unit changed after inspection is refused before stop or unlink', async t => {
+test('a user runtime edit after inspection is admitted while foreign owner metadata is refused', async t => {
   const fx = controlledUnitFixture(t)
   const unit = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
   if (unit.kind !== 'owned') return assert.fail('expected owned unit')
+  writeFileSync(fx.unitPath, fx.content.replace('Restart=on-failure', 'Restart=no') + 'RestartSec=9\n', { mode: 0o600 })
+  const edited = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
+  if (edited.kind !== 'owned') return assert.fail('expected edited owned unit')
+  let active = true
+  let mainPid = 4242
+  const runtimeCalls: string[][] = []
+  const runtimeRun = async (args: readonly string[]): Promise<SystemctlResult> => {
+    runtimeCalls.push([...args])
+    if (args.includes('stop')) {
+      active = false
+      mainPid = 0
+      return exited(0)
+    }
+    return exited(0, ['LoadState=loaded', `ActiveState=${active ? 'active' : 'inactive'}`, `FragmentPath=${fx.unitPath}`, 'DropInPaths=', `MainPID=${String(mainPid)}`, 'UnitFileState=disabled', ''].join('\n'))
+  }
+  const stopped = await stopOwnedProfileUnit(edited, undefined, runtimeRun, undefined, () => async () => {})
+  assert.equal(stopped.stopped, true, 'an edited runtime directive still stops through the manager')
+  assert.equal(runtimeCalls.some(args => args.includes('stop')), true)
+  uninstallOwnedProfileUnit(edited)
+  assert.equal(existsSync(fx.unitPath), false)
+
+  writeFileSync(fx.unitPath, fx.content, { mode: 0o600 })
+  const inspected = inspectOwnedProfileUnit(fx.scope, 'pi-tui', fx.unitDir)
+  if (inspected.kind !== 'owned') return assert.fail('expected owned unit')
   const replacement = `${fx.unitPath}.replacement`
-  writeFileSync(replacement, fx.content, { mode: 0o644 })
+  writeFileSync(replacement, fx.content.replace('X-DshPiTuiOwner=local-host-manager-v1', 'X-DshPiTuiOwner=someone-else'), { mode: 0o644 })
   renameSync(replacement, fx.unitPath)
   const manager = managerState(fx.unitPath, 'active', 4242)
-  await assert.rejects(() => stopOwnedProfileUnit(unit, undefined, manager.run, undefined, () => async () => {}), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
+  await assert.rejects(() => stopOwnedProfileUnit(inspected, undefined, manager.run, undefined, () => async () => {}), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(manager.calls.some(args => args.includes('stop')), false)
-  assert.throws(() => uninstallOwnedProfileUnit(unit), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
+  assert.throws(() => uninstallOwnedProfileUnit(inspected), error => isCode(error, 'HOST_MANAGER_UNIT_CONFLICT'))
   assert.equal(existsSync(fx.unitPath), true)
 })
 
