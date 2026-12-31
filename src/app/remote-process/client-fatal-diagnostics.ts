@@ -73,10 +73,15 @@ class DiagnosticWriteRefusal extends Error {
   }
 }
 
-/** Read one error-like field from an ordinary thrown value. */
+/** Read one error-like field without letting a hostile getter or proxy escape
+ * the fatal fallback boundary. */
 function readField(value: unknown, field: 'name' | 'message' | 'stack' | 'code' | 'cause' | 'errors'): unknown {
-  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined
-  return (value as Record<string, unknown>)[field]
+  try {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined
+    return (value as Record<string, unknown>)[field]
+  } catch {
+    return undefined
+  }
 }
 
 /** The controlled errno name of a thrown IO/policy failure, or `UNKNOWN`. */
@@ -150,17 +155,29 @@ function singleLine(text: string, maxBytes: number): string {
 }
 
 function isErrorLike(value: unknown): boolean {
-  return value instanceof Error
+  try {
+    return value instanceof Error
+  } catch {
+    return false
+  }
 }
 
 function isAggregateErrorLike(value: unknown): boolean {
-  return value instanceof AggregateError
+  try {
+    return value instanceof AggregateError
+  } catch {
+    return false
+  }
 }
 
 /** The error branches of one AggregateError, without the wrapper itself. */
 function aggregateBranches(value: unknown): unknown[] {
   const errors = readField(value, 'errors')
-  return Array.isArray(errors) ? [...errors] : []
+  try {
+    return Array.isArray(errors) ? [...errors] : []
+  } catch {
+    return []
+  }
 }
 
 /** The direct cause branches of one error layer, including an AggregateError's
