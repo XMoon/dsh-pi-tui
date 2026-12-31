@@ -519,6 +519,101 @@ test('a disabled projected group row is not imported or mounted as an enabled gr
   }
 })
 
+test('user CLI config replacement and row-to-group conversion validate nested entry lists', t => {
+  const f = createFixture(t)
+  writeHomePatch(f, [{
+    insert: [{
+      id: 'custom-group',
+      name: '@example/custom-group',
+      group: true,
+      config: [{ id: 'custom-child', name: '@example/custom-child' }],
+    }],
+  }])
+  const expectUserPatches = (name: string, content: string, reason: string): void => {
+    const overlay = join(f.root, `user-${name}.yml`)
+    writeFileSync(overlay, content)
+    const projection = computeSupervisorOverlayProjection(projectionInput(f, [overlay]))
+    assert.equal(projection.kind, 'ineligible', name)
+    if (projection.kind === 'ineligible') assert.equal(projection.reason, reason, name)
+  }
+  const json = (patches: unknown): string => `${JSON.stringify(patches)}\n`
+  expectUserPatches('replace-include', json([
+    { id: 'custom-group', config: [{ id: 'nested-include', name: 'cordis:include' }] },
+  ]), 'opaque-structure')
+  expectUserPatches('replace-startup', json([
+    { id: 'custom-group', config: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup' }] },
+  ]), 'startup-row-modified')
+  expectUserPatches('replace-duplicate', json([
+    { id: 'custom-group', config: [{ id: 'tool-web', name: '@example/duplicate' }] },
+  ]), 'duplicate-row-id')
+  expectUserPatches('replace-malformed', json([
+    { id: 'custom-group', config: [{ id: 'missing-name' }] },
+  ]), 'invalid-user-overlay')
+  expectUserPatches('replace-non-array', json([
+    { id: 'custom-group', config: {} },
+  ]), 'invalid-user-overlay')
+  expectUserPatches('replace-cycle', [
+    '- id: custom-group',
+    '  config: &loop',
+    '    - id: loop-child',
+    "      name: '@example/loop'",
+    '      group: true',
+    '      config: *loop',
+    '',
+  ].join('\n'), 'invalid-user-overlay')
+  expectUserPatches('convert-include', json([
+    { id: 'tool-web', group: true, config: [{ id: 'tool-group-include', name: 'cordis:include' }] },
+  ]), 'opaque-structure')
+  expectUserPatches('convert-startup', json([
+    { id: 'tool-web', group: true, config: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup' }] },
+  ]), 'startup-row-modified')
+  expectUserPatches('convert-duplicate', json([
+    { id: 'tool-web', group: true, config: [{ id: 'tool-web', name: '@example/duplicate' }] },
+  ]), 'duplicate-row-id')
+  expectUserPatches('convert-malformed', json([
+    { id: 'tool-web', group: true, config: [{ id: 'convert-child' }] },
+  ]), 'invalid-user-overlay')
+  expectUserPatches('convert-non-array', json([
+    { id: 'tool-web', group: true, config: {} },
+  ]), 'invalid-user-overlay')
+  expectUserPatches('convert-no-config', json([
+    { id: 'tool-web', group: true },
+  ]), 'invalid-user-overlay')
+  expectUserPatches('insert-then-replace', json([
+    { insert: [{ id: 'user-new-group', name: '@example/new-group', group: true, config: [] }] },
+    { id: 'user-new-group', config: [{ id: 'nested-include', name: 'cordis:include' }] },
+  ]), 'opaque-structure')
+
+  const validOverlay = join(f.root, 'user-valid-replace.yml')
+  writeFileSync(validOverlay, json([{
+    id: 'custom-group',
+    config: [
+      { id: 'custom-child', name: '@example/custom-child', config: { changed: true } },
+      { id: 'new-child', name: '@example/new-child' },
+    ],
+  }]))
+  const valid = computeSupervisorOverlayProjection(projectionInput(f, [validOverlay]))
+  assert.equal(valid.kind, 'eligible', valid.kind === 'eligible' ? '' : valid.reason)
+  if (valid.kind !== 'eligible') throw new Error('unreachable')
+  assert.equal(valid.entries.some(entry => entry.id === 'custom-group'), false)
+  const { base, pitui } = loadFirstPartyLayers(f)
+  const homePatches = loadOverlayPatches('dsh-test', homePatchPath(f))
+  const userPatches = loadOverlayPatches('dsh-test', validOverlay)
+  const warnings: string[] = []
+  const composed = composeEntries(
+    [base, pitui, homePatches, [...valid.entries], userPatches],
+    message => warnings.push(message),
+  )
+  assert.deepEqual(warnings, [])
+  const group = composed.find(row => row.id === 'custom-group')
+  assert.ok(group)
+  assert.equal(group.disabled, undefined)
+  assert.deepEqual(
+    (group.config as Array<{ id?: string }>).map(child => child.id),
+    ['custom-child', 'new-child'],
+  )
+})
+
 test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {
   const f = createFixture(t)
   const stock = stockProjection(f)

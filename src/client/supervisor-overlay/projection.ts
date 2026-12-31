@@ -263,23 +263,43 @@ export function computeSupervisorOverlayProjection(
 
   const knownIds = new Set(rowById.keys())
   const protectedUserTouchedIds = new Set<string>()
-  const inspectInserted = (entries: readonly unknown[]): SupervisorOverlayProjectionIneligibleReason | undefined => {
-    for (const inserted of entries) {
-      if (!isLooseRecord(inserted)) return 'invalid-user-overlay'
-      const { id: insertedId, name: insertedName } = inserted
-      if (typeof insertedId !== 'string' || insertedId === ''
-        || typeof insertedName !== 'string' || insertedName === '') return 'invalid-user-overlay'
-      if (STARTUP_ROW_IDS.has(insertedId)) return 'startup-row-modified'
-      if (isIncludeName(insertedName)) return 'opaque-structure'
-      if (knownIds.has(insertedId)) return 'duplicate-row-id'
-      knownIds.add(insertedId)
-      protectedUserTouchedIds.add(insertedId)
-      if (inserted.group === true && Array.isArray(inserted.config)) {
-        const reason = inspectInserted(inserted.config)
-        if (reason !== undefined) return reason
-      }
+  const collectEntryIds = (entries: readonly unknown[], seen = new WeakSet<object>()): string[] => {
+    if (seen.has(entries)) return []
+    seen.add(entries)
+    const ids: string[] = []
+    for (const entry of entries) {
+      if (!isLooseRecord(entry) || typeof entry.id !== 'string' || entry.id === '') continue
+      ids.push(entry.id)
+      if (entry.group === true && Array.isArray(entry.config)) ids.push(...collectEntryIds(entry.config, seen))
     }
-    return undefined
+    return ids
+  }
+  const inspectInserted = (
+    entries: readonly unknown[], seen = new WeakSet<object>(),
+  ): SupervisorOverlayProjectionIneligibleReason | undefined => {
+    if (seen.has(entries)) return 'invalid-user-overlay'
+    seen.add(entries)
+    try {
+      for (const inserted of entries) {
+        if (!isLooseRecord(inserted)) return 'invalid-user-overlay'
+        const { id: insertedId, name: insertedName } = inserted
+        if (typeof insertedId !== 'string' || insertedId === ''
+          || typeof insertedName !== 'string' || insertedName === '') return 'invalid-user-overlay'
+        if (STARTUP_ROW_IDS.has(insertedId)) return 'startup-row-modified'
+        if (isIncludeName(insertedName)) return 'opaque-structure'
+        if (knownIds.has(insertedId)) return 'duplicate-row-id'
+        knownIds.add(insertedId)
+        rowById.set(insertedId, inserted)
+        protectedUserTouchedIds.add(insertedId)
+        if (inserted.group === true && Array.isArray(inserted.config)) {
+          const reason = inspectInserted(inserted.config, seen)
+          if (reason !== undefined) return reason
+        }
+      }
+      return undefined
+    } finally {
+      seen.delete(entries)
+    }
   }
   for (const overlayPath of input.userOverlayPaths) {
     let patches: unknown[]
@@ -299,10 +319,48 @@ export function computeSupervisorOverlayProjection(
         if (STARTUP_ROW_IDS.has(patchId)) return ineligible('startup-row-modified')
         protectedUserTouchedIds.add(patchId)
       }
-      if (!hasInsert) continue
-      if (!Array.isArray(patch.insert)) return ineligible('invalid-user-overlay')
-      const reason = inspectInserted(patch.insert)
-      if (reason !== undefined) return ineligible(reason)
+      if (hasInsert) {
+        if (!Array.isArray(patch.insert)) return ineligible('invalid-user-overlay')
+        const reason = inspectInserted(patch.insert)
+        if (reason !== undefined) return ineligible(reason)
+        if (hasId) {
+          const target = rowById.get(patchId)
+          if (target?.group === true && Array.isArray(target.config)) {
+            rowById.set(patchId, { ...target, config: [...target.config, ...patch.insert] })
+          }
+        }
+        continue
+      }
+      const target = hasId ? rowById.get(patchId) : undefined
+      const wasGroup = target?.group === true
+      if (Object.hasOwn(patch, 'group') && patch.group !== undefined && patch.group !== null
+        && typeof patch.group !== 'boolean') return ineligible('invalid-user-overlay')
+      const hasConfig = Object.hasOwn(patch, 'config')
+      const groupOverride = patch.group
+      const groupAfter = groupOverride === undefined ? wasGroup : groupOverride === true
+      const targetConfig = target?.config
+      if (wasGroup && hasConfig && Array.isArray(targetConfig)) {
+        for (const id of collectEntryIds(targetConfig)) {
+          knownIds.delete(id)
+          rowById.delete(id)
+        }
+      }
+      if ((wasGroup || groupOverride === true) && hasConfig && groupAfter) {
+        if (!Array.isArray(patch.config)) return ineligible('invalid-user-overlay')
+        const reason = inspectInserted(patch.config)
+        if (reason !== undefined) return ineligible(reason)
+      } else if (groupOverride === true && !wasGroup && !hasConfig) {
+        if (!Array.isArray(targetConfig)) return ineligible('invalid-user-overlay')
+        const reason = inspectInserted(targetConfig)
+        if (reason !== undefined) return ineligible(reason)
+      }
+      if (target !== undefined && (Object.hasOwn(patch, 'group') || hasConfig)) {
+        rowById.set(patchId as string, {
+          ...target,
+          ...(Object.hasOwn(patch, 'group') ? { group: patch.group } : {}),
+          ...(hasConfig ? { config: patch.config } : {}),
+        })
+      }
     }
   }
 
