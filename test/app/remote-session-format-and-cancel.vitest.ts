@@ -320,7 +320,14 @@ test('the Remote owner cancel reaches the real official Host and settles committ
     generation: runtime.client.connection.generation,
   })
   life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    sessions,
+    runtime.client.connection.generation,
+    runtime.client.remote.workspace,
+    runtime.client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)

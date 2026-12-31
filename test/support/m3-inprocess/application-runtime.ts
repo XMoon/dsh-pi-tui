@@ -51,6 +51,9 @@ export interface RemoteApplicationRuntimeOptions {
    *  two roots with distinct real helper-process identities). Production
    *  builds its own in the split Client process root. */
   readonly allocation?: SessionAllocationClientPort
+  /** Test composition archive fact; defaults to current for the historical
+   *  non-archive suites so open is not refused by the fail-closed default. */
+  readonly archiveEligibility?: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility
 }
 
 /** The M3 Remote application runtime: the selected core plus its parts. */
@@ -95,6 +98,7 @@ export async function createRemoteApplicationRuntime(
       fetch: wire.host.carrier.fetch,
       ...(promptSerializer === undefined ? {} : { promptSerializer }),
       ...(options.hostShellPathLiteralDialect === undefined ? {} : { hostShellPathLiteralDialect: options.hostShellPathLiteralDialect }),
+      archiveEligibility: options.archiveEligibility ?? (() => 'current'),
       allocation,
     })
   } catch (error) {

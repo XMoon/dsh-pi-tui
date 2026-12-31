@@ -1219,6 +1219,7 @@ test('the official workspace namespace creates, authorizes, follows and attaches
       remote as never,
       composed.client.remote.session as never,
       allocation,
+      () => 'current',
     )
     const capture = lifecycle.captureWorkspaceNewConversation()
     assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
