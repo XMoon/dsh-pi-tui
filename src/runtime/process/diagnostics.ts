@@ -18,7 +18,7 @@
  * The file sink is LAZY: constructing a channel never creates a directory or
  * file; the first record that passes the file threshold opens it in append
  * mode (`0o600` for the role default, the platform default for an explicit
- * path). A failed write terminates that sink for the rest of the channel.
+ * path). A failed open or write terminates that sink for the rest of the channel.
  *
  * Interactive terminal protection: `acquireDiagnosticScope()` claims the ONE
  * process-level scope (shared across HMR module generations through a
@@ -30,8 +30,8 @@
  * real owner releases the terminal. When fd 2 is legitimately redirected the
  * scope does not intercept anything.
  *
- * Writes are best-effort and never throw; a failed file sink is disabled
- * silently so diagnostics can never take the TUI down.
+ * Writes are best-effort and never throw; a failed file open/write disables
+ * the sink and reports one sanitized sink-loss record with its errno code.
  * @module @xmoon76/dsh-pi-tui/runtime/process/diagnostics
  */
 
@@ -148,37 +148,45 @@ export function diagFromEnv(env: NodeJS.ProcessEnv, role: DiagRole): Diag {
   })
 }
 
+type FileSinkWriteResult =
+  | { readonly outcome: 'written' }
+  | { readonly outcome: 'unavailable' }
+  | { readonly outcome: 'failed'; readonly code: string }
+
 /** One lazy append file. Never throws; failures are terminal for the sink. */
 interface FileSink {
-  /** `written` = complete; `unavailable` = open failed/closed; `failed` = a
-   *  write failed after an open (the owner reports sink loss once). */
-  write(line: string): 'written' | 'unavailable' | 'failed'
+  write(line: string): FileSinkWriteResult
   close(): void
+}
+
+function errnoCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/u.test(code) ? code : 'UNKNOWN'
 }
 
 function createFileSink(path: string, fileMode: number | undefined): FileSink {
   let handle: number | undefined
   let terminal = false
   return {
-    write(line: string): 'written' | 'unavailable' | 'failed' {
-      if (terminal) return 'unavailable'
+    write(line: string): FileSinkWriteResult {
+      if (terminal) return { outcome: 'unavailable' }
       if (handle === undefined) {
         try {
           mkdirSync(dirname(path), { recursive: true })
           handle = openSync(path, 'a', fileMode)
-        } catch {
-          // Open failure is silent by contract: no invented "log disabled"
-          // terminal noise, and no retry. Disabling the sink is the record.
+        } catch (error) {
+          // Disable the sink without retrying; the owner reports one loss
+          // record carrying only the sanitized errno code.
           terminal = true
-          return 'unavailable'
+          return { outcome: 'failed', code: errnoCode(error) }
         }
       }
       try {
         const bytes = Buffer.byteLength(line, 'utf8')
         const written = writeSync(handle, line)
         if (written !== bytes) throw new Error('short diagnostics write')
-        return 'written'
-      } catch {
+        return { outcome: 'written' }
+      } catch (error) {
         try {
           closeSync(handle)
         } catch {
@@ -186,7 +194,7 @@ function createFileSink(path: string, fileMode: number | undefined): FileSink {
         }
         handle = undefined
         terminal = true
-        return 'failed'
+        return { outcome: 'failed', code: errnoCode(error) }
       }
     },
     close(): void {
@@ -343,8 +351,8 @@ function flushPending(scope: DiagnosticScope): void {
   }
 }
 
-function sinkLossRecord(): string {
-  return `[tui] ${formatDiagTime(new Date())} WARN diag file sink disabled\n`
+function sinkLossRecord(code: string): string {
+  return `[tui] ${formatDiagTime(new Date())} WARN diag file sink disabled (${code})\n`
 }
 
 /** Append one record to the scope's role file. `level` is the ordinary file
@@ -355,10 +363,10 @@ function writeScopeRecord(scope: DiagnosticScope, line: string, level?: DiagLeve
   if (scope.sink === undefined) return false
   if (level !== undefined && LEVEL_RANK[level] < LEVEL_RANK[scope.fileLevel]) return false
   const result = scope.sink.write(line)
-  if (result === 'written') return true
-  if (result === 'failed' && !scope.sinkLossReported) {
+  if (result.outcome === 'written') return true
+  if (result.outcome === 'failed' && !scope.sinkLossReported) {
     scope.sinkLossReported = true
-    if (!scope.abandoned) queuePending(scope, 2, projectDiagnostic(sinkLossRecord()), false)
+    if (!scope.abandoned) queuePending(scope, 2, projectDiagnostic(sinkLossRecord(result.code)), false)
   }
   return false
 }
@@ -545,8 +553,8 @@ export function createDiag(options: DiagOptions = {}): Diag {
   const sink = typeof options.filePath === 'string' ? createFileSink(options.filePath, options.fileMode) : undefined
   let lossReported = false
 
-  const reportSinkLoss = (): void => {
-    const line = sinkLossRecord()
+  const reportSinkLoss = (code: string): void => {
+    const line = sinkLossRecord(code)
     const scope = activeScope()
     if (scope !== undefined && scope.stderrTty) {
       if (scope.abandoned) return
@@ -570,10 +578,10 @@ export function createDiag(options: DiagOptions = {}): Diag {
     let fileWritten = false
     if (sink !== undefined && LEVEL_RANK[level] >= LEVEL_RANK[fileLevel]) {
       const result = sink.write(line)
-      fileWritten = result === 'written'
-      if (result === 'failed' && !lossReported) {
+      fileWritten = result.outcome === 'written'
+      if (result.outcome === 'failed' && !lossReported) {
         lossReported = true
-        reportSinkLoss()
+        reportSinkLoss(result.code)
       }
     }
     const needsStderr = stderrLevel !== 'off' && LEVEL_RANK[level] >= LEVEL_RANK[stderrLevel]

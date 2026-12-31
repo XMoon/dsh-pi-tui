@@ -35,6 +35,7 @@ import {
   isManagedOverlayFilename,
   isSafeManagedOverlayPath,
   managedOverlayFilename,
+  parseCanonicalManagedOverlay,
   serializeCanonicalManagedOverlay,
   verifyManagedSupervisorOverlayFile,
   type ComputeSupervisorOverlayProjectionInput,
@@ -65,7 +66,6 @@ interface OverlayFixture {
   readonly dshHome: string
   readonly profileName: string
   readonly profileDir: string
-  readonly pituiRoot: string
   readonly ctlRoot: string
 }
 
@@ -104,8 +104,7 @@ function createFixture(t: TestContext, options: {
     dshHome,
     profileName,
     profileDir,
-    pituiRoot: REPO_ROOT,
-    ctlRoot: join(root, 'ctl', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+    ctlRoot: join(root, 'overlays'),
   }
 }
 
@@ -119,22 +118,13 @@ function projectionInput(f: OverlayFixture, userOverlayPaths: readonly string[] 
     dshHome: f.dshHome,
     profileName: f.profileName,
     profileDir: f.profileDir,
-    pituiPackageRoot: f.pituiRoot,
     userOverlayPaths,
     platform: platform as NodeJS.Platform,
   }
 }
 
-function verifyInput(f: OverlayFixture, overlayPath: string, platform: NodeJS.Platform = process.platform) {
-  return {
-    overlayPath,
-    installAnchor: f.installAnchor,
-    dshHome: f.dshHome,
-    profileName: f.profileName,
-    profileDir: f.profileDir,
-    pituiPackageRoot: f.pituiRoot,
-    platform,
-  }
+function verifyInput(overlayPath: string) {
+  return { overlayPath }
 }
 
 function profilePatchPath(f: OverlayFixture): string {
@@ -264,7 +254,7 @@ test('the stock first-party projection is the 219-row canonical overlay and roun
   const file = writeOverlayFile(f, projection.content)
   assert.equal(statSync(file.path).mode & 0o777, 0o600)
   assert.equal(statSync(f.ctlRoot).mode & 0o777, 0o700)
-  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path))
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(file.path))
   assert.equal(verified.ok, true)
   if (!verified.ok) throw new Error('unreachable')
   assert.equal(verified.path, file.path)
@@ -297,7 +287,6 @@ test('the stock first-party projection is the 219-row canonical overlay and roun
     stdinIsTTY: true,
     stdoutIsTTY: true,
     platform: process.platform,
-    pituiPackageRoot: f.pituiRoot,
   })
   assert.ok(realCapability)
   assert.equal(realCapability.facts.version, 2)
@@ -343,7 +332,7 @@ test('win32 computes and verifies an eligible managed supervisor overlay project
   assert.ok(projection.entries.some(entry => entry.id === 'pwsh-sandbox'))
   assert.ok(projection.entries.some(entry => entry.id === 'bash-sandbox'))
   const file = writeOverlayFile(f, projection.content)
-  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path, 'win32'))
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(file.path))
   assert.equal(verified.ok, true)
   if (!verified.ok) throw new Error('unreachable')
   assert.equal(verified.path, file.path)
@@ -367,7 +356,7 @@ test('a provisioned official Computer Use profile projects and verifies both row
     group: false,
   })
   const file = writeOverlayFile(f, projection.content)
-  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path))
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(file.path))
   assert.equal(verified.ok, true)
   if (!verified.ok) throw new Error('unreachable')
   assert.deepEqual(verified.entries, projection.entries)
@@ -433,7 +422,7 @@ test('non-startup group rows are disabled uniformly while explicit CLI touches s
     group: false,
   })
   const file = writeOverlayFile(f, projection.content)
-  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(file.path)).ok, true)
 
   const userOverlay = join(f.root, 'user-groups.patch.yml')
   writeFileSync(userOverlay, `${JSON.stringify([
@@ -628,7 +617,7 @@ test('persistent profile/home overrides keep the same projection while an explic
   assert.equal(overridden.content, stock.content)
   assert.ok(overridden.entries.some(entry => entry.id === 'tool-web' && entry.disabled === true),
     'a profile disabled:false override does not exempt a non-startup row')
-  const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, stockFile.path))
+  const verified = verifyManagedSupervisorOverlayFile(verifyInput(stockFile.path))
   assert.equal(verified.ok, true)
 
   const userOverlay = join(f.root, 'user-overlay.json')
@@ -644,13 +633,9 @@ test('persistent profile/home overrides keep the same projection while an explic
   assert.equal(withUser.entries.some(entry => entry.id === 'llm-pi-ai'), false)
   assert.equal(withUser.entries.some(entry => entry.id === 'tool-web'), false)
   const userFile = writeOverlayFile(f, withUser.content)
-  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, userFile.path)).ok, false,
-    'verification uses the no-user-overlay recipe, so a user-touched projection is not the unique managed file')
-  const verifiedUser = verifyManagedSupervisorOverlayFile(verifyInput(f, userFile.path))
-  assert.equal(verifiedUser.ok, false)
-  // The managed file for a user-overlay launch remains invalid by design; a fresh
-  // no-user overlay compute with no user paths is the stock file, which still verifies.
-  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, stockFile.path)).ok, true)
+  const verifiedUser = verifyManagedSupervisorOverlayFile(verifyInput(userFile.path))
+  assert.equal(verifiedUser.ok, true, 'verification checks the single disabled-only canonical file contract')
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(stockFile.path)).ok, true)
 
   const { base, pitui } = loadFirstPartyLayers(f)
   const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
@@ -688,7 +673,7 @@ test('a legacy profile tui-startup config override stays eligible and keeps the 
   const projection = stockProjection(f)
   assert.equal(projection.entries.some(entry => entry.id === 'tui-startup'), false)
   const file = writeOverlayFile(f, projection.content)
-  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(file.path)).ok, true)
 
   const { base, pitui } = loadFirstPartyLayers(f)
   const profilePatches = loadOverlayPatches('dsh-test', profilePatchPath(f))
@@ -733,7 +718,7 @@ test('unknown third-party bundle rows and profile/home-inserted rows are disable
     assert.deepEqual(projection.entries.find(entry => entry.id === id), { id, name, disabled: true })
   }
   const file = writeOverlayFile(f, projection.content)
-  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(file.path)).ok, true)
 
   const { base, pitui } = loadFirstPartyLayers(f)
   const bundlePatches = loadOverlayPatches('dsh-test', join(bundleDir, 'cordis.patch.yml'))
@@ -898,12 +883,6 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   )
   assert.deepEqual(missingUserOverlay, { kind: 'ineligible', reason: 'invalid-user-overlay' })
 
-  const pituiMismatch = computeSupervisorOverlayProjection({
-    ...projectionInput(f),
-    pituiPackageRoot: join(f.root, 'not-the-pitui-package'),
-  })
-  assert.deepEqual(pituiMismatch, { kind: 'ineligible', reason: 'invalid-package' })
-
   const writeBundles = (bundles: unknown): void => {
     writeProfileManifest({
       name: 'fixture-profile',
@@ -932,23 +911,21 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   })
 })
 
-test('on-disk managed overlay inspection enforces namespace, ownership, permissions, size and symlink boundaries', t => {
+test('on-disk managed overlay inspection enforces path, permissions, size, canonical disabled-only content and allows symlinks', t => {
   const f = createFixture(t)
   const projection = stockProjection(f)
   const valid = writeOverlayFile(f, projection.content)
   const inspect = inspectManagedSupervisorOverlayFile
 
-  const relative = inspect('dsh-pi-ctl/startup-overlays/v1/x.json')
-  assert.deepEqual(relative, { ok: false, looksManaged: false, reason: 'invalid-path' })
-  const otherNamespace = inspect(join(f.root, 'ctl', 'other', 'startup-overlays', 'v1', valid.filename))
-  assert.deepEqual(otherNamespace, { ok: false, looksManaged: false, reason: 'not-managed-namespace' })
-  const badName = inspect(join(f.ctlRoot, 'not-managed.json'))
-  assert.deepEqual(badName, { ok: false, looksManaged: true, reason: 'invalid-filename' })
-  const legacyName = inspect(join(f.ctlRoot, `v1-dsh-${DSH_VERSION}-pitui-0.0.0-${'a'.repeat(64)}.json`))
-  assert.deepEqual(legacyName, { ok: false, looksManaged: true, reason: 'invalid-filename' })
-  const missing = inspect(join(f.ctlRoot, managedOverlayFilename('not-written')))
-  assert.deepEqual(missing, { ok: false, looksManaged: true, reason: 'read-failed' })
-  assert.deepEqual(inspect(valid.path), { ok: true, path: valid.path, content: projection.content })
+  assert.deepEqual(inspect('dsh-pi-ctl/startup-overlays/v1/x.json'), { ok: false, looksManaged: false, reason: 'invalid-path' })
+  assert.deepEqual(inspect(join(f.ctlRoot, 'not-managed.json')), { ok: false, looksManaged: false, reason: 'invalid-filename' })
+  assert.deepEqual(inspect(join(f.ctlRoot, `v1-dsh-${DSH_VERSION}-pitui-0.0.0-${'a'.repeat(64)}.json`)), {
+    ok: false, looksManaged: false, reason: 'invalid-filename',
+  })
+  assert.deepEqual(inspect(join(f.ctlRoot, managedOverlayFilename('not-written'))), {
+    ok: false, looksManaged: true, reason: 'read-failed',
+  })
+  assert.deepEqual(inspect(valid.path), { ok: true, path: valid.path, content: projection.content, entries: projection.entries })
 
   const symlinkTarget = join(f.root, 'symlink-target.json')
   writeFileSync(symlinkTarget, projection.content)
@@ -956,118 +933,139 @@ test('on-disk managed overlay inspection enforces namespace, ownership, permissi
   const symlinkPath = join(f.ctlRoot, valid.filename)
   rmSync(symlinkPath)
   symlinkSync(symlinkTarget, symlinkPath)
-  assert.deepEqual(inspect(symlinkPath), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+  assert.deepEqual(inspect(symlinkPath), {
+    ok: true, path: symlinkPath, content: projection.content, entries: projection.entries,
+  })
+  assert.equal(isSafeManagedOverlayPath(symlinkPath), true, 'dotfiles symlinks are allowed')
   rmSync(symlinkPath)
   writeOverlayFile(f, projection.content)
 
-  const realDir = join(f.root, 'real-managed', 'v1')
-  mkdirSync(realDir, { recursive: true, mode: 0o700 })
-  chmodSync(realDir, 0o700)
+  const realDir = join(f.root, 'real-themes')
+  mkdirSync(realDir, { recursive: true, mode: 0o755 })
   const realFile = join(realDir, valid.filename)
   writeFileSync(realFile, projection.content)
   chmodSync(realFile, 0o600)
-  const linkRoot = join(f.root, 'link-managed', 'dsh-pi-ctl')
-  mkdirSync(linkRoot, { recursive: true })
-  symlinkSync(join(f.root, 'real-managed'), join(linkRoot, 'startup-overlays'), 'dir')
-  const viaSymlinkParent = join(linkRoot, 'startup-overlays', 'v1', valid.filename)
-  assert.deepEqual(inspect(viaSymlinkParent), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+  const linkRoot = join(f.root, 'stow')
+  symlinkSync(realDir, linkRoot, 'dir')
+  const viaSymlinkParent = join(linkRoot, valid.filename)
+  assert.deepEqual(inspect(viaSymlinkParent), {
+    ok: true, path: viaSymlinkParent, content: projection.content, entries: projection.entries,
+  })
+  assert.equal(isSafeManagedOverlayPath(viaSymlinkParent), true)
 
-  const permFile = writeOverlayFile(f, projection.content, { directory: join(f.root, 'perm-file', 'dsh-pi-ctl', 'startup-overlays', 'v1'), mode: 0o644 })
-  assert.deepEqual(inspect(permFile.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
-  const permDir = writeOverlayFile(f, projection.content, { directory: join(f.root, 'perm-dir', 'dsh-pi-ctl', 'startup-overlays', 'v1'), dirMode: 0o755 })
-  assert.deepEqual(inspect(permDir.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
-  const permOverlays = writeOverlayFile(f, projection.content, {
-    directory: join(f.root, 'perm-overlays', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+  const groupReadable = writeOverlayFile(f, projection.content, {
+    directory: join(f.root, 'group-readable'), mode: 0o644, dirMode: 0o755,
   })
-  chmodSync(join(f.root, 'perm-overlays', 'dsh-pi-ctl', 'startup-overlays'), 0o755)
-  assert.deepEqual(inspect(permOverlays.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
-  const ctlAllowed = writeOverlayFile(f, projection.content, {
-    directory: join(f.root, 'perm-ctl-allowed', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+  assert.deepEqual(inspect(groupReadable.path), {
+    ok: true, path: groupReadable.path, content: projection.content, entries: projection.entries,
   })
-  chmodSync(join(f.root, 'perm-ctl-allowed', 'dsh-pi-ctl'), 0o755)
-  assert.deepEqual(inspect(ctlAllowed.path), { ok: true, path: ctlAllowed.path, content: projection.content })
-  assert.equal(isSafeManagedOverlayPath(ctlAllowed.path), true)
-  const ctlRejected = writeOverlayFile(f, projection.content, {
-    directory: join(f.root, 'perm-ctl-rejected', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
-  })
-  chmodSync(join(f.root, 'perm-ctl-rejected', 'dsh-pi-ctl'), 0o775)
-  assert.deepEqual(inspect(ctlRejected.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
-  assert.equal(isSafeManagedOverlayPath(ctlRejected.path), false)
-
-  const oversizeDir = join(f.root, 'oversize', 'dsh-pi-ctl', 'startup-overlays', 'v1')
-  const oversizeFile = writeOverlayFile(f, 'x'.repeat(512 * 1024 + 1), { directory: oversizeDir })
-  assert.deepEqual(inspect(oversizeFile.path), { ok: false, looksManaged: true, reason: 'oversize' })
-  const emptyFile = writeOverlayFile(f, '', {
-    directory: join(f.root, 'empty', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
-  })
-  assert.deepEqual(inspect(emptyFile.path), { ok: false, looksManaged: true, reason: 'empty' })
+  assert.equal(isSafeManagedOverlayPath(groupReadable.path), true, '0644 and 0755 are allowed')
+  const looseDir = writeOverlayFile(f, projection.content, { directory: join(f.root, 'loose-dir'), dirMode: 0o777 })
+  assert.equal(inspect(looseDir.path).ok, true, 'only the file metadata is checked')
   if (process.platform !== 'win32') {
-    const fifoV1 = join(f.root, 'fifo', 'dsh-pi-ctl', 'startup-overlays', 'v1')
-    mkdirSync(fifoV1, { recursive: true, mode: 0o700 })
-    chmodSync(fifoV1, 0o700)
-    chmodSync(dirname(fifoV1), 0o700)
-    chmodSync(dirname(dirname(fifoV1)), 0o700)
-    const fifoPath = join(fifoV1, managedOverlayFilename('fifo'))
+    for (const mode of [0o664, 0o666, 0o602]) {
+      const unsafe = writeOverlayFile(f, projection.content, {
+        directory: join(f.root, `perm-${mode.toString(8)}`), mode,
+      })
+      assert.deepEqual(inspect(unsafe.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' }, mode.toString(8))
+      assert.equal(isSafeManagedOverlayPath(unsafe.path), false)
+    }
+  }
+
+  const oversize = writeOverlayFile(f, 'x'.repeat(512 * 1024 + 1), { directory: join(f.root, 'oversize') })
+  assert.deepEqual(inspect(oversize.path), { ok: false, looksManaged: true, reason: 'oversize' })
+  const empty = writeOverlayFile(f, '', { directory: join(f.root, 'empty') })
+  assert.deepEqual(inspect(empty.path), { ok: false, looksManaged: true, reason: 'empty' })
+  const directoryNamed = join(f.root, 'directory-named')
+  mkdirSync(join(directoryNamed, valid.filename), { recursive: true })
+  assert.deepEqual(inspect(join(directoryNamed, valid.filename)), {
+    ok: false, looksManaged: true, reason: 'not-regular-file',
+  })
+  assert.equal(isSafeManagedOverlayPath(join(directoryNamed, valid.filename)), false)
+  if (process.platform !== 'win32') {
+    const fifoDir = join(f.root, 'fifo')
+    mkdirSync(fifoDir, { recursive: true, mode: 0o755 })
+    const fifoPath = join(fifoDir, managedOverlayFilename('fifo'))
     execFileSync('mkfifo', [fifoPath])
     chmodSync(fifoPath, 0o600)
-    assert.deepEqual(inspect(fifoPath), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+    assert.deepEqual(inspect(fifoPath), { ok: false, looksManaged: true, reason: 'not-regular-file' })
     assert.equal(isSafeManagedOverlayPath(fifoPath), false)
     rmSync(fifoPath)
   }
 
-  const rawFile = writeOverlayFile(f, '[]\n', {
-    directory: join(f.root, 'raw-content', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
-  })
-  assert.deepEqual(inspect(rawFile.path), { ok: true, path: rawFile.path, content: '[]\n' })
+  const invalidContents = [
+    '[]\n',
+    '[{"id":"a","name":"x","disabled":false}]\n',
+    '[{"id":"a","name":"x","disabled":true,"config":{}}]\n',
+    '[{"id":"a","name":"x","disabled":true,"insert":[]}]\n',
+    '[{"id":"a","name":"x","disabled":true,"extra":1}]\n',
+    '[{"id":"tui-startup","name":"x","disabled":true}]\n',
+    '[{"id":"pi-tui-daemon-launcher","name":"x","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":true,"group":true}]\n',
+    '[{"id":"b","name":"x","disabled":true},{"id":"a","name":"y","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":true},{"id":"a","name":"y","disabled":true}]\n',
+    '  [{"id":"a","name":"x","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":true}]',
+    'not json\n',
+  ]
+  for (const content of invalidContents) {
+    const invalid = writeOverlayFile(f, content, { directory: join(f.root, `invalid-${sha256(content).slice(0, 8)}`) })
+    assert.deepEqual(inspect(invalid.path), { ok: false, looksManaged: true, reason: 'invalid-content' }, content)
+    assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(invalid.path)), {
+      ok: false, looksManaged: true, reason: 'invalid-content',
+    }, content)
+  }
 
+  const rawContent = writeOverlayFile(f, '[]\n', { directory: join(f.root, 'raw-content') })
+  assert.equal(isSafeManagedOverlayPath(rawContent.path), true, 'the path check never reads file content')
   assert.equal(isSafeManagedOverlayPath(valid.path), true)
   assert.equal(isSafeManagedOverlayPath('dsh-pi-ctl/startup-overlays/v1/x.json'), false)
-  assert.equal(isSafeManagedOverlayPath(join(f.root, 'ctl', 'other', 'startup-overlays', 'v1', valid.filename)), false)
-  assert.equal(isSafeManagedOverlayPath(join(f.ctlRoot, 'not-managed.json')), false)
   assert.equal(isSafeManagedOverlayPath(join(f.ctlRoot, managedOverlayFilename('not-written'))), false)
-  assert.equal(isSafeManagedOverlayPath(permFile.path), false)
-  assert.equal(isSafeManagedOverlayPath(permDir.path), false)
-  assert.equal(isSafeManagedOverlayPath(permOverlays.path), false)
-  assert.equal(isSafeManagedOverlayPath(oversizeFile.path), false)
-  assert.equal(isSafeManagedOverlayPath(emptyFile.path), false)
-  assert.equal(isSafeManagedOverlayPath(rawFile.path), true)
+  assert.equal(isSafeManagedOverlayPath(oversize.path), false)
+  assert.equal(isSafeManagedOverlayPath(empty.path), false)
 
-  const unreadable = writeOverlayFile(f, projection.content, {
-    directory: join(f.root, 'unreadable', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
-  })
-  chmodSync(unreadable.path, 0o000)
-  assert.equal(isSafeManagedOverlayPath(unreadable.path), true, 'the path check never reads file content')
-  chmodSync(unreadable.path, 0o600)
+  const unreadable = writeOverlayFile(f, projection.content, { directory: join(f.root, 'unreadable') })
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    chmodSync(unreadable.path, 0o000)
+    assert.equal(isSafeManagedOverlayPath(unreadable.path), true, 'the path check never reads file content')
+    assert.deepEqual(inspect(unreadable.path), { ok: false, looksManaged: true, reason: 'read-failed' })
+    chmodSync(unreadable.path, 0o600)
+  }
 
   const driftContent = serializeCanonicalManagedOverlay([{ id: 'a', name: 'x', disabled: true }])
-  const driftDir = join(f.root, 'drift', 'dsh-pi-ctl', 'startup-overlays', 'v1')
-  const drift = writeOverlayFile(f, driftContent, { directory: driftDir })
-  const driftVerified = verifyManagedSupervisorOverlayFile(verifyInput(f, drift.path))
-  assert.deepEqual(driftVerified, { ok: false, looksManaged: true, reason: 'projection-mismatch' })
-  const renamedDir = join(f.root, 'renamed', 'dsh-pi-ctl', 'startup-overlays', 'v1')
-  mkdirSync(renamedDir, { recursive: true, mode: 0o700 })
-  chmodSync(renamedDir, 0o700)
+  const drift = writeOverlayFile(f, driftContent, { directory: join(f.root, 'drift') })
+  const driftVerified = verifyManagedSupervisorOverlayFile(verifyInput(drift.path))
+  assert.equal(driftVerified.ok, true, 'verification checks only the single disabled-only canonical file and hash')
+  if (driftVerified.ok) assert.deepEqual(driftVerified.entries, [{ id: 'a', name: 'x', disabled: true }])
+
+  const renamedDir = join(f.root, 'renamed')
+  mkdirSync(renamedDir, { recursive: true })
   const renamedPath = join(renamedDir, `overlay-${'b'.repeat(16)}.json`)
   writeFileSync(renamedPath, projection.content)
   chmodSync(renamedPath, 0o600)
-  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(f, renamedPath)), {
-    ok: false, looksManaged: true, reason: 'projection-mismatch',
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(renamedPath)), {
+    ok: false, looksManaged: true, reason: 'filename-mismatch',
   })
 
-  const restoredValid = writeOverlayFile(f, projection.content)
+  const restoredValid = writeOverlayFile(f, projection.content, { directory: join(f.root, 'restored') })
   writeProfilePatch(f, [{ id: 'tui-startup', disabled: true }])
-  const ineligibleVerified = verifyManagedSupervisorOverlayFile(verifyInput(f, restoredValid.path))
-  assert.equal(ineligibleVerified.ok, false)
-  if (!ineligibleVerified.ok) {
-    assert.equal(ineligibleVerified.looksManaged, true)
-    assert.equal(ineligibleVerified.reason, 'projection-ineligible')
-    assert.equal(ineligibleVerified.detail, 'startup-row-modified')
-  }
+  assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(restoredValid.path)).ok, true,
+    'verification never re-reads the profile')
   resetPatches(f)
 
-  const nonManaged = join(f.root, 'not-managed.json')
-  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(f, nonManaged)), {
-    ok: false, looksManaged: false, reason: 'not-managed-namespace',
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(join(f.root, 'not-managed.json'))), {
+    ok: false, looksManaged: false, reason: 'invalid-filename',
+  })
+  const userYaml = join(f.root, 'user.patch.yml')
+  writeFileSync(userYaml, '- id: tool-web\n  config: {}\n')
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(userYaml)), {
+    ok: false, looksManaged: false, reason: 'invalid-filename',
+  })
+  const userManagedName = join(renamedDir, `overlay-${'c'.repeat(16)}.json`)
+  writeFileSync(userManagedName, '[{"id":"tool-web","name":"@deepseek-ai/dsh-tool-web","disabled":true,"config":{}}]\n')
+  chmodSync(userManagedName, 0o600)
+  assert.deepEqual(verifyManagedSupervisorOverlayFile(verifyInput(userManagedName)), {
+    ok: false, looksManaged: true, reason: 'invalid-content',
   })
 })
 
@@ -1093,6 +1091,32 @@ test('managed overlay schema helpers derive content-addressed filenames and sort
   assert.throws(() => serializeCanonicalManagedOverlay([
     { id: 'g', name: '@example/group', disabled: true, group: true as never },
   ]), /group must be false/u)
+  assert.throws(() => serializeCanonicalManagedOverlay([
+    { id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup', disabled: true },
+  ]), /startup row/u)
+  assert.throws(() => serializeCanonicalManagedOverlay([
+    { id: 'a', name: 'alpha', disabled: true, config: {} } as never,
+  ]), /only id, name, disabled/u)
+  assert.deepEqual(parseCanonicalManagedOverlay(serialized), [
+    { id: 'a', name: 'alpha', disabled: true },
+    { id: 'b', name: 'beta', disabled: true },
+  ])
+  assert.deepEqual(parseCanonicalManagedOverlay(groupSerialized), [
+    { id: 'a', name: '@example/plugin', disabled: true },
+    { id: 'z', name: '@example/group', disabled: true, group: false },
+  ])
+  for (const content of [
+    '[]\n',
+    '[{"id":"a","name":"x","disabled":false}]\n',
+    '[{"id":"a","name":"x","disabled":true,"config":{}}]\n',
+    '[{"id":"tui-startup","name":"x","disabled":true}]\n',
+    '[{"id":"b","name":"x","disabled":true},{"id":"a","name":"y","disabled":true}]\n',
+    ' [{"id":"a","name":"x","disabled":true}]\n',
+    '[{"id":"a","name":"x","disabled":true}]',
+    'not json\n',
+  ]) {
+    assert.throws(() => parseCanonicalManagedOverlay(content), content)
+  }
   const filename = managedOverlayFilename(serialized)
   assert.equal(filename, `overlay-${sha256(serialized).slice(0, 16)}.json`)
   assert.equal(isManagedOverlayFilename(filename), true)
@@ -1134,20 +1158,28 @@ test('the real supervisor capability rejects a damaged managed overlay and repor
     stdinIsTTY: true,
     stdoutIsTTY: true,
     platform: process.platform,
-    pituiPackageRoot: f.pituiRoot,
     onManagedOverlayRejected: (reason: string) => { rejected.push(reason) },
   }
   assert.ok(daemonProgramResumeCapability(input))
 
-  chmodSync(file.path, 0o644)
-  assert.equal(daemonProgramResumeCapability(input), undefined)
-  assert.deepEqual(rejected, ['unsafe-permissions'])
-  chmodSync(file.path, 0o600)
-  rejected.length = 0
+  if (process.platform !== 'win32') {
+    chmodSync(file.path, 0o644)
+    assert.ok(daemonProgramResumeCapability(input), 'group-readable 0644 is allowed')
+    chmodSync(file.path, 0o664)
+    assert.equal(daemonProgramResumeCapability(input), undefined)
+    assert.deepEqual(rejected, ['unsafe-permissions'])
+    chmodSync(file.path, 0o600)
+    rejected.length = 0
+  }
 
   writeFileSync(file.path, '[{"id":"tampered","name":"y","disabled":true}]\n')
   assert.equal(daemonProgramResumeCapability(input), undefined)
-  assert.deepEqual(rejected, ['projection-mismatch'])
+  assert.deepEqual(rejected, ['filename-mismatch'])
+  rejected.length = 0
+
+  writeFileSync(file.path, '[{"id":"tui-startup","name":"y","disabled":true}]\n')
+  assert.equal(daemonProgramResumeCapability(input), undefined)
+  assert.deepEqual(rejected, ['invalid-content'])
   writeFileSync(file.path, projection.content)
   rejected.length = 0
 
@@ -1156,11 +1188,21 @@ test('the real supervisor capability rejects a damaged managed overlay and repor
   chmodSync(outside, 0o600)
   rmSync(file.path)
   symlinkSync(outside, file.path)
-  assert.equal(daemonProgramResumeCapability(input), undefined)
-  assert.deepEqual(rejected, ['symlink-or-non-regular'])
+  assert.ok(daemonProgramResumeCapability(input), 'a dotfiles symlink to a valid managed overlay is accepted')
   rmSync(file.path)
   writeOverlayFile(f, projection.content)
   rejected.length = 0
+
+  const userManagedName = join(f.root, 'overlays', `overlay-${'d'.repeat(16)}.json`)
+  writeFileSync(userManagedName, '[{"id":"tool-web","name":"@deepseek-ai/dsh-tool-web","disabled":true,"config":{}}]\n')
+  chmodSync(userManagedName, 0o600)
+  assert.equal(daemonProgramResumeCapability({
+    ...input,
+    profileContext: { ...input.profileContext, overlayPaths: [userManagedName] },
+  }), undefined)
+  assert.deepEqual(rejected, ['invalid-content'])
+  rejected.length = 0
+  chmodSync(file.path, 0o600)
 
   const userOverlay = join(f.root, 'user.patch.yml')
   writeFileSync(userOverlay, '[]\n')

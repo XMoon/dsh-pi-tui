@@ -80,7 +80,7 @@ test('a retired plugin theme identity cannot resolve to a same-label replacement
   }
 })
 
-test('a persisted `file:` value cannot resolve a traversal or symlink outside the themes directory', (t) => {
+test('a persisted `file:` value cannot traverse outside themes but a dotfiles symlink resolves', (t) => {
   const dir = isolatedThemeHome(t)
   // Real valid files on both sides of the directory boundary: refusal must
   // not be caused by an absent or malformed target.
@@ -100,6 +100,6 @@ test('a persisted `file:` value cannot resolve a traversal or symlink outside th
   }
 
   symlinkSync(outside, join(dir, 'link.json'))
-  assert.equal(resolveThemeSelection('file:link', undefined), undefined,
-    'a symlink to the real valid file outside the themes directory must not resolve')
+  assert.equal(resolveThemeSelection('file:link', undefined)?.palette.primary, '#0a0b0c',
+    'a dotfiles symlink to a valid theme file resolves')
 })

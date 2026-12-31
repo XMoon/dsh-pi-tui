@@ -11,10 +11,11 @@
  * @module @xmoon76/dsh-pi-tui/client/theme/files
  */
 
-import { readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { darkColors, lightColors, withSearchCurrentTokens, type ColorPalette } from '../../domain/display/theme.ts'
+import { routeTerminalOutput } from '../../runtime/process/diagnostics.ts'
 
 /** One custom theme file: optional base palette plus color overrides. */
 export interface CustomThemeFile {
@@ -43,9 +44,30 @@ export function customThemeNames(): string[] {
     return readdirSync(customThemesDir())
       .filter(file => file.endsWith('.json'))
       .map(file => file.slice(0, -'.json'.length))
-  } catch {
+  } catch (error) {
+    if (isMissingThemePath(error)) return []
+    const code = errorCode(error)
+    reportThemeFailure(`themes directory:${code}`, `[tui] custom theme directory could not be read (${code})\n`)
     return []
   }
+}
+
+function isMissingThemePath(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function errorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/u.test(code) ? code : 'UNKNOWN'
+}
+
+const reportedThemeFailures = new Set<string>()
+
+function reportThemeFailure(key: string, line: string): void {
+  if (reportedThemeFailures.has(key)) return
+  reportedThemeFailures.add(key)
+  routeTerminalOutput(2, line, text => { process.stderr.write(text) })
 }
 
 /** Hex colour format: `#rgb`, `#rrggbb`, or `#rrggbbaa`. */
@@ -109,24 +131,35 @@ export function isSafeCustomThemeName(name: string): boolean {
   return true
 }
 
-/** Load and resolve one custom theme file, or undefined when
- * missing/broken/UNSAFE (a name that is not a directory-local basename is
- * rejected before any path is constructed — a corrupted or hand-edited
- * persisted `file:../../x` value must not read outside the themes
- * directory). */
+/** Load and resolve one custom theme file, or undefined when missing/broken/UNSAFE.
+ * A name that is not a directory-local basename is rejected before any path is
+ * constructed (a corrupted persisted `file:../../x` value never reads outside
+ * the themes directory). Dotfiles symlinks stay allowed; a non-ENOENT read or
+ * JSON/schema failure is reported once instead of being silently conflated
+ * with absence. */
 export function loadCustomTheme(name: string): ColorPalette | undefined {
   if (!isSafeCustomThemeName(name)) return undefined
+  const path = join(customThemesDir(), `${name}.json`)
+  let raw: string
   try {
-    const dir = customThemesDir()
-    const path = join(dir, `${name}.json`)
-    // Belt: a symlink inside the themes directory pointing OUTSIDE it is
-    // not honored (the themes directory is the trust boundary). A missing
-    // file (realpath ENOENT) keeps the ordinary undefined fallback.
-    if (realpathSync(dir) !== dirname(realpathSync(path))) return undefined
-    const raw = readFileSync(path, 'utf8')
-    const file = validateCustomTheme(JSON.parse(raw))
-    return file === undefined ? undefined : resolveCustomTheme(file)
-  } catch {
+    raw = readFileSync(path, 'utf8')
+  } catch (error) {
+    if (isMissingThemePath(error)) return undefined
+    const code = errorCode(error)
+    reportThemeFailure(`${path}:read:${code}`, `[tui] custom theme "${name}" could not be read (${code})\n`)
     return undefined
   }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    reportThemeFailure(`${path}:json`, `[tui] custom theme "${name}" is not valid JSON\n`)
+    return undefined
+  }
+  const file = validateCustomTheme(parsed)
+  if (file === undefined) {
+    reportThemeFailure(`${path}:schema`, `[tui] custom theme "${name}" has an invalid schema\n`)
+    return undefined
+  }
+  return resolveCustomTheme(file)
 }

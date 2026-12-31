@@ -8,13 +8,15 @@
  */
 
 import { createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
+import { basename, isAbsolute } from 'node:path'
 
 export const SUPERVISOR_OVERLAY_SCHEMA_VERSION = 1 as const
-export const SUPERVISOR_OVERLAY_NAMESPACE_SEGMENTS = ['dsh-pi-ctl', 'startup-overlays', 'v1'] as const
 export const MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES = 512 * 1024
 export const MANAGED_FAST_RETRY_HINT = 'If this launch used fast startup, retry with: dsh-pi-ctl --no-fast (keeping your original arguments).'
+
+/** Rows a managed disabled-only overlay may never touch. */
+export const STARTUP_ROW_IDS: ReadonlySet<string> = new Set(['tui-startup', 'pi-tui-daemon-launcher'])
 
 export interface ManagedSupervisorOverlayEntry {
   readonly id: string
@@ -24,28 +26,32 @@ export interface ManagedSupervisorOverlayEntry {
   readonly group?: false
 }
 
+export type ManagedOverlayFileFailureReason =
+  | 'invalid-path'
+  | 'invalid-filename'
+  | 'unsafe-permissions'
+  | 'not-regular-file'
+  | 'read-failed'
+  | 'empty'
+  | 'oversize'
+  | 'invalid-content'
+
 export type ManagedOverlayFileInspection =
   | {
       readonly ok: true
       readonly path: string
       readonly content: string
+      readonly entries: readonly ManagedSupervisorOverlayEntry[]
     }
   | {
       readonly ok: false
       readonly looksManaged: boolean
-      readonly reason:
-        | 'invalid-path'
-        | 'not-managed-namespace'
-        | 'invalid-filename'
-        | 'unsafe-permissions'
-        | 'symlink-or-non-regular'
-        | 'read-failed'
-        | 'empty'
-        | 'oversize'
+      readonly reason: ManagedOverlayFileFailureReason
     }
 
 const FILENAME_PATTERN = /^overlay-[0-9a-f]{16}\.json$/u
 const CONTROL_TEXT = /[\u0000-\u001F\u007F-\u009F]/u
+const ENTRY_KEYS = new Set(['id', 'name', 'disabled', 'group'])
 
 function controlFreeAbsolutePath(filePath: string): boolean {
   return isAbsolute(filePath) && !CONTROL_TEXT.test(filePath)
@@ -61,19 +67,9 @@ export function isManagedOverlayFilename(filename: string): boolean {
   return FILENAME_PATTERN.test(filename)
 }
 
-/** Whether a path sits directly inside the private managed overlay namespace. */
-export function hasManagedOverlayNamespace(filePath: string): boolean {
-  if (!controlFreeAbsolutePath(filePath)) return false
-  const v1Dir = dirname(filePath)
-  const overlaysDir = dirname(v1Dir)
-  const ctlDir = dirname(overlaysDir)
-  return basename(v1Dir) === 'v1'
-    && basename(overlaysDir) === 'startup-overlays'
-    && basename(ctlDir) === 'dsh-pi-ctl'
-}
-
-/** Serialize the canonical disabled-only overlay bytes. */
-export function serializeCanonicalManagedOverlay(entries: readonly ManagedSupervisorOverlayEntry[]): string {
+function normalizeManagedOverlayEntries(
+  entries: readonly ManagedSupervisorOverlayEntry[],
+): ManagedSupervisorOverlayEntry[] {
   if (!Array.isArray(entries) || entries.length === 0) throw new Error('managed overlay entries must be a non-empty array')
   const seen = new Set<string>()
   const normalized: ManagedSupervisorOverlayEntry[] = []
@@ -81,10 +77,13 @@ export function serializeCanonicalManagedOverlay(entries: readonly ManagedSuperv
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error('managed overlay entry must be an object')
     }
-    const { id, name, disabled, group } = entry as {
-      readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown; readonly group?: unknown
+    const record = entry as unknown as Record<string, unknown>
+    if (Object.keys(record).some(key => !ENTRY_KEYS.has(key))) {
+      throw new Error('managed overlay entry must contain only id, name, disabled and optional group')
     }
+    const { id, name, disabled, group } = record
     if (typeof id !== 'string' || id === '') throw new Error('managed overlay entry id must be a non-empty string')
+    if (STARTUP_ROW_IDS.has(id)) throw new Error(`managed overlay must not touch startup row: ${id}`)
     if (typeof name !== 'string' || name === '') throw new Error('managed overlay entry name must be a non-empty string')
     if (disabled !== true) throw new Error('managed overlay entry disabled must be true')
     if (group !== undefined && group !== false) throw new Error('managed overlay entry group must be false')
@@ -93,99 +92,97 @@ export function serializeCanonicalManagedOverlay(entries: readonly ManagedSuperv
     normalized.push(group === false ? { id, name, disabled: true, group: false } : { id, name, disabled: true })
   }
   normalized.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-  return `${JSON.stringify(normalized)}\n`
+  return normalized
+}
+
+/** Serialize the canonical disabled-only overlay bytes. */
+export function serializeCanonicalManagedOverlay(entries: readonly ManagedSupervisorOverlayEntry[]): string {
+  return `${JSON.stringify(normalizeManagedOverlayEntries(entries))}\n`
+}
+
+/**
+ * Parse and validate one strict disabled-only canonical overlay document.
+ * Any non-canonical ordering/keying/whitespace, extra field, enabling row,
+ * duplicate id or startup-row touch is rejected.
+ */
+export function parseCanonicalManagedOverlay(content: string): readonly ManagedSupervisorOverlayEntry[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(content)
+  } catch {
+    throw new Error('managed overlay must be valid canonical JSON')
+  }
+  if (!Array.isArray(parsed)) throw new Error('managed overlay entries must be a non-empty array')
+  const normalized = normalizeManagedOverlayEntries(parsed as readonly ManagedSupervisorOverlayEntry[])
+  if (`${JSON.stringify(normalized)}\n` !== content) {
+    throw new Error('managed overlay content must use canonical serialization')
+  }
+  return normalized
 }
 
 function failure(
   looksManaged: boolean,
-  reason: Extract<ManagedOverlayFileInspection, { readonly ok: false }>['reason'],
+  reason: ManagedOverlayFileFailureReason,
 ): Extract<ManagedOverlayFileInspection, { readonly ok: false }> {
   return { ok: false, looksManaged, reason }
 }
 
-function checkOwnerAndMode(stat: { readonly uid: number; readonly mode: number }, forbiddenBits: number): boolean {
-  if (process.platform === 'win32' || typeof process.getuid !== 'function') return true
-  return stat.uid === process.getuid() && (stat.mode & forbiddenBits) === 0
-}
-
-function inspectManagedDirectories(
-  filePath: string,
-): { readonly ok: true } | Extract<ManagedOverlayFileInspection, { readonly ok: false }> {
-  if (!controlFreeAbsolutePath(filePath)) return failure(false, 'invalid-path')
-  if (!hasManagedOverlayNamespace(filePath)) return failure(false, 'not-managed-namespace')
-  if (!isManagedOverlayFilename(basename(filePath))) return failure(true, 'invalid-filename')
-  const v1Dir = dirname(filePath)
-  const overlaysDir = dirname(v1Dir)
-  const ctlDir = dirname(overlaysDir)
-  let v1DirStat
-  let overlaysDirStat
-  let ctlDirStat
-  try {
-    v1DirStat = lstatSync(v1Dir)
-    overlaysDirStat = lstatSync(overlaysDir)
-    ctlDirStat = lstatSync(ctlDir)
-  } catch {
-    return failure(true, 'read-failed')
-  }
-  if (!v1DirStat.isDirectory() || v1DirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
-  if (!overlaysDirStat.isDirectory() || overlaysDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
-  if (!ctlDirStat.isDirectory() || ctlDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
-  if (!checkOwnerAndMode(v1DirStat, 0o077)
-    || !checkOwnerAndMode(overlaysDirStat, 0o077)
-    || !checkOwnerAndMode(ctlDirStat, 0o022)) {
-    return failure(true, 'unsafe-permissions')
-  }
-  return { ok: true }
+function writableByGroupOrOther(stat: { readonly mode: number }): boolean {
+  if (process.platform === 'win32' || typeof process.getuid !== 'function') return false
+  return (stat.mode & 0o022) !== 0
 }
 
 /**
- * Whether a path satisfies the managed overlay namespace, filename, directory
- * and file metadata contract without reading or hashing the file content.
+ * Whether a path is an absolute control-free managed-filename path naming a
+ * regular file that no POSIX group/other user may write, with a bounded size.
+ * It never reads file content, so symlinked dotfiles and group-readable
+ * files are allowed.
  */
 export function isSafeManagedOverlayPath(filePath: string): boolean {
-  if (!inspectManagedDirectories(filePath).ok) return false
+  if (!controlFreeAbsolutePath(filePath) || !isManagedOverlayFilename(basename(filePath))) return false
   let fileStat
   try {
-    fileStat = lstatSync(filePath)
+    fileStat = statSync(filePath)
   } catch {
     return false
   }
-  if (!fileStat.isFile() || fileStat.isSymbolicLink()) return false
-  try {
-    if (realpathSync(filePath) !== filePath) return false
-  } catch {
-    return false
-  }
-  if (!checkOwnerAndMode(fileStat, 0o077)) return false
+  if (!fileStat.isFile() || writableByGroupOrOther(fileStat)) return false
   return fileStat.size > 0 && fileStat.size <= MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES
 }
 
 /**
- * Inspect one managed overlay path without writing anything. Every failure
- * mode of the on-disk security contract is rejected fail-closed. Content is
- * returned raw; the verifier compares it directly with the live projection.
+ * Inspect one managed overlay path without writing anything. The file is a
+ * control-free absolute managed-filename path, a regular readable file, not
+ * group/world-writable on POSIX, bounded in size, and strictly canonical
+ * disabled-only JSON that never touches a startup row.
  */
 export function inspectManagedSupervisorOverlayFile(filePath: string): ManagedOverlayFileInspection {
-  const directories = inspectManagedDirectories(filePath)
-  if (!directories.ok) return directories
-  let fd: number | undefined
+  if (!controlFreeAbsolutePath(filePath)) return failure(false, 'invalid-path')
+  if (!isManagedOverlayFilename(basename(filePath))) return failure(false, 'invalid-filename')
+  let fileStat
+  try {
+    fileStat = statSync(filePath)
+  } catch {
+    return failure(true, 'read-failed')
+  }
+  if (!fileStat.isFile()) return failure(true, 'not-regular-file')
+  if (writableByGroupOrOther(fileStat)) return failure(true, 'unsafe-permissions')
+  if (fileStat.size === 0) return failure(true, 'empty')
+  if (fileStat.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
   let rawBytes: Buffer
   try {
-    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-    const opened = fstatSync(fd)
-    if (!opened.isFile()) return failure(true, 'symlink-or-non-regular')
-    if (!checkOwnerAndMode(opened, 0o077)) return failure(true, 'unsafe-permissions')
-    if (!(opened.size > 0 && opened.size <= MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES)) {
-      return failure(true, opened.size === 0 ? 'empty' : 'oversize')
-    }
-    if (realpathSync(filePath) !== filePath) return failure(true, 'symlink-or-non-regular')
-    rawBytes = readFileSync(fd)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code
-    if (code === 'ELOOP') return failure(true, 'symlink-or-non-regular')
+    rawBytes = readFileSync(filePath)
+  } catch {
     return failure(true, 'read-failed')
-  } finally {
-    if (fd !== undefined) closeSync(fd)
   }
-  return { ok: true, path: filePath, content: rawBytes.toString('utf8') }
+  if (rawBytes.byteLength === 0) return failure(true, 'empty')
+  if (rawBytes.byteLength > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
+  const content = rawBytes.toString('utf8')
+  let entries: readonly ManagedSupervisorOverlayEntry[]
+  try {
+    entries = parseCanonicalManagedOverlay(content)
+  } catch {
+    return failure(true, 'invalid-content')
+  }
+  return { ok: true, path: filePath, content, entries }
 }

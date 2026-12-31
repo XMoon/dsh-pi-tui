@@ -243,15 +243,8 @@ export function daemonProgramResumeCapability(input: {
   readonly stdinIsTTY: boolean
   readonly stdoutIsTTY: boolean
   readonly platform: NodeJS.Platform
-  readonly pituiPackageRoot?: string
   readonly verifyManagedOverlay?: (input: {
     readonly overlayPath: string
-    readonly installAnchor: string
-    readonly dshHome: string
-    readonly profileName: string
-    readonly profileDir: string
-    readonly pituiPackageRoot: string
-    readonly platform: NodeJS.Platform
   }) => { readonly ok: true; readonly path: string }
     | { readonly ok: false; readonly looksManaged: boolean; readonly reason: string }
   readonly onManagedOverlayRejected?: (reason: string) => void
@@ -264,17 +257,6 @@ export function daemonProgramResumeCapability(input: {
   const cli = resolveOfficialCliEntry(input.profileContext.installAnchor, argv1)
   if (cli === undefined) return undefined
   const overlays = input.profileContext.overlayPaths
-  if (overlays.length === 0) {
-    return capabilityOf({
-      profileContext: input.profileContext,
-      launch: input.launch,
-      token,
-      backend: 'daemon',
-      ownerPid: process.pid,
-      nodePath: input.execPath,
-      cliPath: cli,
-    })
-  }
   const base = capabilityOf({
     profileContext: input.profileContext,
     launch: input.launch,
@@ -285,28 +267,14 @@ export function daemonProgramResumeCapability(input: {
     cliPath: cli,
   })
   if (base === undefined) return undefined
+  if (overlays.length === 0) return base
   const overlayPath = overlays[0]
-  if (overlayPath === undefined) return undefined
-  const profileDir = input.profileContext.dir
-  const pituiPackageRoot = input.pituiPackageRoot
-  if (profileDir === undefined || profileDir === '' || pituiPackageRoot === undefined || pituiPackageRoot === '') {
-    return undefined
-  }
   const verify = input.verifyManagedOverlay ?? verifyManagedSupervisorOverlayFile
-  const verified = verify({
-    overlayPath,
-    installAnchor: input.profileContext.installAnchor,
-    dshHome: input.profileContext.home,
-    profileName: input.profileContext.name,
-    profileDir,
-    pituiPackageRoot,
-    platform: input.platform,
-  })
+  const verified = verify({ overlayPath })
   if (!verified.ok) {
     if (verified.looksManaged) input.onManagedOverlayRejected?.(verified.reason)
     return undefined
   }
-  if (!pathTextAdmitted(verified.path)) return undefined
   return {
     token: base.token,
     facts: {
@@ -362,7 +330,7 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
   const facts = decodeProgramResumeHandoff(input.handoff, input.handoffVersion)
   if (facts === undefined) return undefined
   if (facts.profile !== input.expectedProfile) return undefined
-  if (facts.profile === '' || facts.profile.startsWith('-') || FORBIDDEN_PATH_TEXT.test(facts.profile)) return undefined
+  if (facts.profile.startsWith('-') || FORBIDDEN_PATH_TEXT.test(facts.profile)) return undefined
   if (!pathTextAdmitted(facts.home) || !pathTextAdmitted(facts.cwd)) return undefined
   if (!pathTextAdmitted(facts.nodePath) || !pathTextAdmitted(facts.cliPath)) return undefined
   if (facts.ownerPid === process.pid) return undefined
@@ -380,9 +348,7 @@ function clientProgramResumeFacts(input: ClientProgramResumeHandoffInput): Progr
   if (!directory(profileDir)) return undefined
   if (!directory(facts.cwd) || !executableFile(ENV) || !executableFile(facts.nodePath) || !regularFile(facts.cliPath)) return undefined
   if (facts.version === 2) {
-    if (!pathTextAdmitted(facts.managedOverlayPath) || !isSafeManagedOverlayPath(facts.managedOverlayPath)) {
-      return undefined
-    }
+    if (!isSafeManagedOverlayPath(facts.managedOverlayPath)) return undefined
     return { ...facts, home }
   }
   return { ...facts, home }

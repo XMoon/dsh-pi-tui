@@ -111,21 +111,34 @@ test('a file write failure disables the sink without throwing', (t) => {
   assert.equal(result.status, 0, `a failed file sink must never escape: ${result.stderr}`)
   assert.equal((result.stderr.match(/diag file sink disabled/g) ?? []).length, 1,
     'the sink-loss record is written exactly once, then the sink stays disabled')
+  assert.match(result.stderr, /diag file sink disabled \(ENOSPC\)/u, 'the write errno is preserved')
   assert.ok(!result.stderr.includes('after-the-failure'), 'stderrLevel off keeps the lines off fd 2')
 })
 
-test('a file open failure disables the sink without throwing', (t) => {
+test('a file open failure disables the sink, preserves the errno and reports loss once', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('diag-open-failure-')
   const blocker = join(dir, 'blocker')
   writeFileSync(blocker, 'not a directory')
   const filePath = join(blocker, 'tui.log')
-  const { lines, sink } = collector()
-  const diag = createDiag({ fileLevel: 'debug', stderrLevel: 'off', filePath, sinks: [sink] })
-  assert.doesNotThrow(() => diag.info('still recording', {}))
-  assert.equal(lines.length, 1, 'the diagnostics channel keeps working after the sink is disabled')
+  const script = [
+    `import { createDiag } from ${JSON.stringify(DIAG_MODULE_PATH)}`,
+    "import { existsSync } from 'node:fs'",
+    `const filePath = ${JSON.stringify(filePath)}`,
+    "const diag = createDiag({ fileLevel: 'debug', stderrLevel: 'off', filePath })",
+    "diag.info('first')",
+    "diag.info('second')",
+    'diag.dispose()',
+    "process.stdout.write('OBSERVED:' + String(existsSync(filePath)))",
+  ].join('\n')
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' })
+  assert.equal(result.status, 0, `a failed open must never escape: ${result.stderr}`)
+  assert.equal(result.stdout, 'OBSERVED:false')
+  assert.equal((result.stderr.match(/diag file sink disabled/g) ?? []).length, 1,
+    'the initial mkdir/open failure triggers sink-loss reporting exactly once')
+  assert.match(result.stderr, /diag file sink disabled \([A-Z][A-Z0-9_]+\)\n$/u, 'the open errno is preserved')
+  assert.equal(result.stderr.includes(dir), false, 'the sink-loss record never leaks paths')
   assert.equal(existsSync(filePath), false)
-  diag.dispose()
 })
 
 test('dispose is idempotent and no line is written after it', (t) => {

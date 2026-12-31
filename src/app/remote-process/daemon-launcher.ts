@@ -41,7 +41,6 @@ import type {
 import { scrubProgramResumeEnvironment } from '../../client/program-resume/handoff.ts'
 import { daemonProgramResumeCapability } from '../../client/program-resume/target.ts'
 import {
-  hasManagedOverlayNamespace,
   isManagedOverlayFilename,
   MANAGED_FAST_RETRY_HINT,
 } from '../../client/supervisor-overlay/index.ts'
@@ -703,6 +702,27 @@ export interface DaemonManagementResult {
  *  module; a structural test supplies its own. */
 export type DaemonManagementExecutor = () => Promise<DaemonManagementResult>
 
+const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,31}$/u
+const SAFE_ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
+
+/** Extract only safe errno/error-type tokens from an error and its cause chain. */
+function safeErrorDetail(error: unknown): string {
+  const tokens: string[] = []
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  while (current !== null && typeof current === 'object' && !seen.has(current) && tokens.length < 4) {
+    seen.add(current)
+    const record = current as { readonly code?: unknown; readonly name?: unknown; readonly cause?: unknown }
+    let token: string | undefined
+    if (typeof record.code === 'string' && SAFE_ERROR_CODE.test(record.code)) token = record.code
+    else if (typeof record.name === 'string' && record.name !== 'Error' && record.name !== 'PortControlFailure'
+      && SAFE_ERROR_NAME.test(record.name)) token = record.name
+    if (token !== undefined && !tokens.includes(token)) tokens.push(token)
+    current = record.cause
+  }
+  return tokens.length === 0 ? '' : ` (${tokens.join(' <- ')})`
+}
+
 /**
  * The ONE management operation lifecycle. It runs at most once, writes its
  * output and requests `appExit` exactly once, and a fiber disposal before the
@@ -758,11 +778,18 @@ export class DaemonControlRunner {
       let result: DaemonManagementResult
       try {
         result = await this.run()
-      } catch {
+      } catch (error) {
         // The control module maps every known failure itself; this arm exists
         // only so a hostile unexpected throw cannot escape as an unhandled
-        // rejection or look successful.
-        result = this.fallback
+        // rejection or look successful. Safe errno/error-type tokens survive.
+        const detail = safeErrorDetail(error)
+        const base = this.fallback
+        result = detail === ''
+          ? base
+          : {
+              ...base,
+              stderr: `${base.stderr.endsWith('\n') ? base.stderr.slice(0, -1) : base.stderr}${detail}\n`,
+            }
       }
       if (this.disposed || this.settled) return
       this.settled = true
@@ -924,7 +951,6 @@ export function apply(ctx: Context): void {
         stdinIsTTY: process.stdin.isTTY === true,
         stdoutIsTTY: process.stdout.isTTY === true,
         platform: process.platform,
-        pituiPackageRoot: packageRoot,
         onManagedOverlayRejected: () => {
           reportFatal(`dsh-pi-tui: program resume was disabled because the managed fast overlay could not be verified. ${MANAGED_FAST_RETRY_HINT}`)
         },
@@ -933,7 +959,6 @@ export function apply(ctx: Context): void {
   if (programResume !== undefined) applyProgramResumeChildEnvironment(env, programResume)
   const managedFastOverlayPath = profileContext.overlayPaths[0]
   const managedFastOverlay = managedFastOverlayPath !== undefined
-    && hasManagedOverlayNamespace(managedFastOverlayPath)
     && isManagedOverlayFilename(basename(managedFastOverlayPath))
   // Qualification-only (env-gated) runtime Loader-state dump: writes every entry's
   // EVALUATED `disabled` + fiber state from the real supervisor Context, so the
@@ -1125,18 +1150,19 @@ function mountManagementRunner(
 
 class PortControlFailure extends Error {
   readonly uncertain: boolean
-  constructor(message: string, uncertain = false) {
-    super(message)
+  constructor(message: string, uncertain = false, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause })
     this.name = 'PortControlFailure'
     this.uncertain = uncertain
   }
 }
 
 function portControlResult(error: PortControlFailure): DaemonManagementResult {
+  const detail = safeErrorDetail(error)
   if (error.uncertain) {
-    return { code: 5, stdout: '', stderr: `dsh-pi-tui daemon: TRANSITION_UNCERTAIN: ${error.message}\n` }
+    return { code: 5, stdout: '', stderr: `dsh-pi-tui daemon: TRANSITION_UNCERTAIN: ${error.message}${detail}\n` }
   }
-  return { code: 4, stdout: '', stderr: `dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: ${error.message}\n` }
+  return { code: 4, stdout: '', stderr: `dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: ${error.message}${detail}\n` }
 }
 
 async function loadOfficialAppBootForPort(anchor: string): Promise<OfficialAppBootForPort> {
@@ -1278,15 +1304,20 @@ async function runDaemonPortControl(
       if (error instanceof PortControlFailure) throw error
       if (error instanceof HostPortConfigurationError) throw new PortControlFailure(error.message)
       if (!editCallbackCompleted || policyAlreadyPresent) {
-        throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
+        throw new PortControlFailure(
+          'the profile Host port policy could not be saved; fix the profile configuration and retry',
+          false,
+          error,
+        )
       }
       let outcome: ReturnType<typeof analyzeHostPortStack>
       try {
         outcome = readPersistentPolicy()
-      } catch {
+      } catch (readError) {
         throw new PortControlFailure(
           'the configuration editor failed and its write outcome could not be confirmed; run daemon port to inspect it',
           true,
+          readError,
         )
       }
       if (outcome.kind === 'policy' && outcome.policy === policy) {
@@ -1295,15 +1326,20 @@ async function runDaemonPortControl(
           true,
         )
       }
-      throw new PortControlFailure('the profile Host port policy could not be saved; fix the profile configuration and retry')
+      throw new PortControlFailure(
+        'the profile Host port policy could not be saved; fix the profile configuration and retry',
+        false,
+        error,
+      )
     }
     let readback: ReturnType<typeof analyzeHostPortStack>
     try {
       readback = readPersistentPolicy()
-    } catch {
+    } catch (error) {
       throw new PortControlFailure(
         'the configuration write settled but the next Host start policy could not be confirmed; run daemon port to inspect it',
         true,
+        error,
       )
     }
     if (readback.kind !== 'policy' || readback.policy !== policy) {
@@ -1316,7 +1352,7 @@ async function runDaemonPortControl(
   } catch (error) {
     if (error instanceof PortControlFailure) return portControlResult(error)
     if (error instanceof HostPortConfigurationError) return portControlResult(new PortControlFailure(error.message))
-    return portControlResult(new PortControlFailure(fallback))
+    return portControlResult(new PortControlFailure(fallback, false, error))
   }
 }
 

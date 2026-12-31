@@ -6,18 +6,20 @@
  * never touches the filesystem; this module never touches the Host.
  *
  * Commit model: the temp file lives in the selected final directory under a
- * collision-resistant exclusive name; the commit is an ATOMIC operation —
- * WITHOUT overwrite consent a hard link is created at the target
- * (`link()` fails with EEXIST if the target appeared, closing the
- * stat→rename race; filesystems that refuse hard links fail closed), and a
- * confirmed overwrite uses the safest platform-appropriate replacement
- * (POSIX rename replaces atomically; Windows falls back to unlink + rename
- * once — the temp file is complete, so the final artifact is never partial).
+ * collision-resistant exclusive name. WITHOUT overwrite consent a hard link
+ * is created at the target as the atomic no-replace commit (`link()`
+ * fails with EEXIST if the target appeared, closing the race); filesystems
+ * that refuse hard links fall back to an exclusive-create (`wx`) copy of the
+ * complete temp file, so an existing target is still never overwritten and
+ * the real errno is preserved. A confirmed overwrite uses the safest
+ * platform-appropriate replacement (POSIX rename replaces atomically; Windows
+ * falls back to unlink + rename once — the temp file is complete, so the final
+ * artifact is never partial).
  * @module @xmoon76/dsh-pi-tui/client/artifact/save
  */
 
 import { randomUUID } from 'node:crypto'
-import { lstatSync, statSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { link, open, rename, rm, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, win32 } from 'node:path'
@@ -56,48 +58,78 @@ function isReplaceError(error: unknown): boolean {
   return code === 'EEXIST' || code === 'EPERM'
 }
 
+/** Filesystem errors that mean hard links are unavailable on this volume. */
+function hardlinkUnsupported(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'EPERM' || code === 'EXDEV'
+}
+
+/** Exclusive-create fallback for hardlink-less filesystems: copy the already
+ *  complete temp file into a target created with O_CREAT|O_EXCL (`wx`), so an
+ *  existing file or symlink is never replaced and write errors keep their real
+ *  errno. A failed copy removes the partial target. */
+async function copyToExclusiveTarget(tempPath: string, target: string): Promise<void> {
+  let source: FileHandle | undefined
+  let destination: FileHandle | undefined
+  let targetCreated = false
+  try {
+    source = await open(tempPath, 'r')
+    try {
+      destination = await open(target, 'wx')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST') {
+        throw new Error(`artifact save: target appeared after the collision check: ${target}`, { cause: error })
+      }
+      throw error
+    }
+    targetCreated = true
+    const buffer = new Uint8Array(64 * 1024)
+    for (;;) {
+      const { bytesRead } = await source.read(buffer, 0, buffer.byteLength, null)
+      if (bytesRead === 0) break
+      await writeAll(destination, buffer.subarray(0, bytesRead))
+    }
+    await destination.close()
+    destination = undefined
+    targetCreated = false
+  } catch (error) {
+    if (destination !== undefined) {
+      try { await destination.close() } catch { /* best-effort */ }
+    }
+    if (targetCreated) {
+      try { await unlink(target) } catch { /* best-effort */ }
+    }
+    throw error
+  } finally {
+    if (source !== undefined) {
+      try { await source.close() } catch { /* best-effort */ }
+    }
+  }
+}
+
 /** Commit the complete temp file onto the final target. WITHOUT explicit
  * overwrite consent the target must not exist at commit time — a file (or a
- * symlink, DANGLING or not: `lstatSync` never follows) that appeared after
- * the prompt's collision check is a real conflict, never a silent overwrite.
- * The no-overwrite commit is ATOMIC: `link()` fails with EEXIST if the
- * target appeared between the check and the commit, closing the
- * stat→rename race. A filesystem that refuses hard links FAILS CLOSED (the
- * save reports the unsupported commit instead of risking a silent
- * overwrite). With consent, POSIX rename replaces atomically; on Windows a
- * rename onto an existing file fails, so the old target is removed and the
- * rename retried once (the temp file is complete — the final artifact is
- * never partial). */
+ * symlink, DANGLING or not) that appeared is a real conflict, never a silent
+ * overwrite. `link()` is the atomic no-replace commit (EEXIST closes the
+ * race); volumes without hard links (exFAT/FAT/FUSE/SMB) fall back to the
+ * exclusive-create copy of the complete temp file, which still cannot
+ * overwrite an existing target. With consent, POSIX rename replaces
+ * atomically; on Windows a rename onto an existing file fails, so the old
+ * target is removed and the rename retried once (the temp file is complete —
+ * the final artifact is never partial). */
 async function commitRename(tempPath: string, target: string, overwrite: boolean): Promise<void> {
   if (!overwrite) {
-    // lstatSync: a dangling symlink is a real directory entry — never
-    // follow it into ENOENT (a symlink target must not be silently
-    // replaced either).
-    try {
-      lstatSync(target)
-      throw new Error(`artifact save: target appeared after the collision check: ${target}`)
-    } catch (error) {
-      // ENOENT is the expected no-collision case; anything else is a real
-      // conflict or a stat failure — never a silent overwrite.
-      if ((error as { code?: unknown }).code !== 'ENOENT') throw error
-    }
-    // Atomic no-replace commit: link() fails with EEXIST if the target
-    // appeared between the check and the commit — the stat→rename race is
-    // closed. The fail-closed mapping applies to the LINK operation ONLY.
     try {
       await link(tempPath, target)
     } catch (error) {
-      const code = (error as { code?: unknown }).code
+      const code = (error as NodeJS.ErrnoException | null)?.code
       if (code === 'EEXIST') {
-        throw new Error(`artifact save: target appeared after the collision check: ${target}`)
+        throw new Error(`artifact save: target appeared after the collision check: ${target}`, { cause: error })
       }
-      // FAIL-CLOSED: a filesystem without hard links (or a directory that
-      // refuses new entries) cannot commit without the replace race — never
-      // fall back to an unchecked rename (a silent overwrite would violate
-      // the no-overwrite consent). The user re-runs with explicit overwrite
-      // consent instead.
-      if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP' || code === 'EOPNOTSUPP') {
-        throw new Error(`artifact save: filesystem does not support atomic no-replace commit: ${target}`)
+      if (hardlinkUnsupported(error)) {
+        await copyToExclusiveTarget(tempPath, target)
+        try { await unlink(tempPath) } catch { /* best-effort: the artifact is committed */ }
+        return
       }
       throw error
     }
@@ -160,12 +192,15 @@ export function resolveClientDirectory(input: string, cwd: string): string {
   return join(cwd, process.platform === 'win32' ? expanded : expanded.replace(/\\/g, '/'))
 }
 
-/** Whether the resolved path exists and is a directory (never throws). */
+/** Whether the resolved path exists and is a directory. Missing paths are
+ *  false; other filesystem failures keep their real errno. */
 export function isDirectoryPath(path: string): boolean {
   try {
     return statSync(path).isDirectory()
-  } catch {
-    return false
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    throw error
   }
 }
 

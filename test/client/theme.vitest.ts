@@ -8,8 +8,11 @@
  */
 
 import assert from 'node:assert/strict'
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'vitest'
 import { VirtualTerminal } from '../support/virtual-terminal.ts'
+import { testLifecycle } from '../support/temp-lifecycle.ts'
 import {
   darkColors,
   detectThemeFromBackground,
@@ -17,6 +20,8 @@ import {
   withSearchCurrentTokens,
 } from '../../src/domain/display/theme.ts'
 import {
+  customThemesDir,
+  loadCustomTheme,
   resolveCustomTheme,
   validateCustomTheme,
 } from '../../src/client/theme/files.ts'
@@ -206,4 +211,52 @@ test('validateCustomTheme accepts a well-formed file and rejects malformed ones'
   assert.equal(validateCustomTheme('nord'), undefined)
   assert.equal(validateCustomTheme(null), undefined)
   assert.equal(validateCustomTheme({ name: 'x', colors: [] }), undefined)
+})
+
+test('loadCustomTheme follows dotfiles symlinks and distinguishes missing, invalid and unreadable files', (t) => {
+  const home = testLifecycle({ after: t.onTestFinished }).tempDir('dsh-pi-tui-theme-files-')
+  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+  t.onTestFinished(() => {
+    for (const name of ['HOME', 'USERPROFILE'] as const) {
+      if (previous[name] === undefined) delete process.env[name]
+      else process.env[name] = previous[name]
+    }
+  })
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  const dir = customThemesDir()
+  mkdirSync(dir, { recursive: true })
+  const dotfiles = join(home, 'dotfiles')
+  mkdirSync(dotfiles, { recursive: true })
+  const linked = join(dotfiles, 'nord.json')
+  writeFileSync(linked, JSON.stringify({ name: 'nord', colors: { primary: '#112233' } }))
+  symlinkSync(linked, join(dir, 'nord.json'))
+  assert.equal(loadCustomTheme('nord')?.primary, '#112233', 'a dotfiles symlink theme loads')
+  assert.equal(loadCustomTheme('missing'), undefined, 'a missing theme is silently absent')
+
+  const lines: string[] = []
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    lines.push(String(chunk))
+    return true
+  }) as typeof process.stderr.write
+  try {
+    writeFileSync(join(dir, 'broken.json'), '{not json')
+    assert.equal(loadCustomTheme('broken'), undefined)
+    assert.equal(loadCustomTheme('broken'), undefined)
+    assert.equal((lines.join('').match(/custom theme "broken" is not valid JSON/gu) ?? []).length, 1,
+      'a corrupt theme is reported once')
+    writeFileSync(join(dir, 'schema.json'), JSON.stringify({ name: 'bad', colors: { primary: 'red' } }))
+    assert.equal(loadCustomTheme('schema'), undefined)
+    assert.match(lines.join(''), /custom theme "schema" has an invalid schema/u)
+    if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+      writeFileSync(join(dir, 'unreadable.json'), JSON.stringify({ name: 'unreadable' }))
+      chmodSync(join(dir, 'unreadable.json'), 0o000)
+      assert.equal(loadCustomTheme('unreadable'), undefined)
+      assert.match(lines.join(''), /custom theme "unreadable" could not be read \(EACCES\)/u)
+      chmodSync(join(dir, 'unreadable.json'), 0o600)
+    }
+  } finally {
+    process.stderr.write = originalWrite
+  }
 })

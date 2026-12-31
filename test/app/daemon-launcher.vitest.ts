@@ -520,6 +520,32 @@ test('an unexpected management throw is a sanitized non-zero failure', async () 
   assert.doesNotMatch(stderr.join(''), /raw secret|\/home\/u/u)
 })
 
+test('an unexpected management throw preserves safe errno and cause tokens', async () => {
+  const exitCodes: number[] = []
+  const stderr: string[] = []
+  let exited: (() => void) | undefined
+  const settled = new Promise<void>(resolve => { exited = resolve })
+  const runner = new DaemonControlRunner({
+    run: async () => {
+      throw Object.assign(new Error('raw secret at /home/u/.dsh'), {
+        code: 'EACCES',
+        cause: Object.assign(new Error('inner failure at /private/secret'), { code: 'ENOENT' }),
+      })
+    },
+    appExit: code => { exitCodes.push(code); exited?.() },
+    writeStdout: () => {},
+    writeStderr: text => { stderr.push(text) },
+  })
+  runner.start()
+  await settled
+  assert.deepEqual(exitCodes, [4])
+  assert.equal(
+    stderr.join(''),
+    'dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: an unexpected local management failure occurred (EACCES <- ENOENT)\n',
+  )
+  assert.doesNotMatch(stderr.join(''), /raw secret|inner failure|\/home\/u|\/private/u)
+})
+
 test('the web-control runner uses its fixed WEB prefix for an unexpected throw', async () => {
   const exitCodes: number[] = []
   const stderr: string[] = []
@@ -835,6 +861,10 @@ test('apply resolves packageRoot/dshVersion lazily for control while sibling ent
   const missingAnchor = join(root, 'missing-dsh', 'package.json')
   mkdirSync(home, { recursive: true, mode: 0o700 })
   mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+  // An unrelated profile manifest prevents Node's package self-reference from
+  // resolving @xmoon76/dsh-pi-tui through the checkout when the temp root is
+  // located inside the worktree.
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'fixture-profile', private: true }))
 
   const scope = ensureInstalledProfileScopeDirectory(inspectProfileScope({ dshHome: home, profileDir }))
   writeFileSync(join(scope.dir, 'host.log'), 'host booted cleanly\n', { mode: 0o600 })
@@ -967,6 +997,18 @@ test('the daemon launcher appends the --no-fast hint only when the launch carrie
       expectHint: false,
       overlayPaths: () => [join(root, 'bad-name', 'dsh-pi-ctl', 'startup-overlays', 'v1', 'file.json')],
     },
+    {
+      name: 'managed filename outside the former namespace',
+      expectHint: true,
+      overlayPaths: profileDir => {
+        const dir = join(profileDir, 'flat-overlays')
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const path = join(dir, managedFilename)
+        writeFileSync(path, content)
+        chmodSync(path, 0o600)
+        return [path]
+      },
+    },
   ]
 
   const originalCwd = process.cwd()
@@ -1057,4 +1099,60 @@ test('the daemon launcher appends the --no-fast hint only when the launch carrie
     if (originalV2 === undefined) delete process.env[PROGRAM_RESUME_HANDOFF_V2_ENV]
     else process.env[PROGRAM_RESUME_HANDOFF_V2_ENV] = originalV2
   }
+})
+
+test('daemon port failure preserves sanitized errno without leaking paths', async (t: TestContext) => {
+  const root = testLifecycle({ after: t.onTestFinished }).tempDir('m62a-port-errno-')
+  const missingAnchor = join(root, 'missing-dsh', 'package.json')
+  const disposers: Array<() => unknown> = []
+  let exitCode: number | undefined
+  let exited!: () => void
+  const done = new Promise<void>(resolve => { exited = resolve })
+  const fakeCtx = {
+    get(key: string): unknown {
+      if (key === 'tuiDaemonStartup') return { kind: 'control', control: { verb: 'port' } }
+      if (key === 'appExit') return (code: number) => { exitCode = code; exited() }
+      if (key === 'profileContext') {
+        return {
+          name: 'pi-tui',
+          dir: join(root, 'profile'),
+          home: root,
+          installAnchor: missingAnchor,
+          overlayPaths: [],
+          cwd: root,
+        }
+      }
+      return undefined
+    },
+    effect(fn: () => () => unknown): void {
+      disposers.push(fn())
+    },
+  }
+  const stdoutChunks: string[] = []
+  const stderrChunks: string[] = []
+  const realStdoutWrite = process.stdout.write.bind(process.stdout)
+  const realStderrWrite = process.stderr.write.bind(process.stderr)
+  process.stdout.write = ((chunk: unknown): boolean => {
+    stdoutChunks.push(String(chunk))
+    return true
+  }) as typeof process.stdout.write
+  process.stderr.write = ((chunk: unknown): boolean => {
+    stderrChunks.push(String(chunk))
+    return true
+  }) as typeof process.stderr.write
+  try {
+    apply(fakeCtx as never)
+    await done
+    for (const dispose of disposers) await dispose()
+  } finally {
+    process.stdout.write = realStdoutWrite
+    process.stderr.write = realStderrWrite
+  }
+  assert.equal(exitCode, 4)
+  assert.equal(stdoutChunks.join(''), '')
+  assert.equal(
+    stderrChunks.join(''),
+    'dsh-pi-tui daemon: MANAGER_OR_OS_FAILURE: the profile Host port policy could not be read (ENOENT)\n',
+  )
+  assert.equal(stderrChunks.join('').includes(root), false, 'the fallback never leaks the profile path')
 })

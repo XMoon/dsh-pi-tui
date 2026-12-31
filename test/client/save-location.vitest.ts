@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDirectoryPath, resolveClientDirectory } from '../../src/client/artifact/save.ts'
 import { SaveLocationPrompt, type SaveLocationDeps, type SaveLocationResult } from '../../src/tui/interaction/save-location.ts'
@@ -139,6 +139,22 @@ test('initial directory is ./ and the filename row is fixed', (t) => {
   assert.ok(lines.some(line => line.includes('dsh-session-session-abc.zip')))
   assert.ok(lines.some(line => line.includes('Directory:')))
   assert.equal(result, undefined)
+})
+
+test('isDirectoryPath treats only missing paths as non-directories and preserves other errors', (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-is-directory-')
+  mkdirSync(join(dir, 'sub'))
+  writeFileSync(join(dir, 'file'), 'x')
+  assert.equal(isDirectoryPath(join(dir, 'sub')), true)
+  assert.equal(isDirectoryPath(join(dir, 'missing')), false)
+  assert.equal(isDirectoryPath(join(dir, 'file')), false)
+  assert.equal(isDirectoryPath(join(dir, 'file', 'child')), false, 'ENOTDIR is a missing path')
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    const loop = join(dir, 'loop')
+    symlinkSync(loop, loop)
+    assert.throws(() => isDirectoryPath(loop), (error: NodeJS.ErrnoException) => error.code === 'ELOOP')
+  }
 })
 
 test('suggestions are directory-only and Tab accepts one', async (t) => {

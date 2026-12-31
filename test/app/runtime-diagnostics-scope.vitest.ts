@@ -479,7 +479,7 @@ test('an editor whose draft cleanup throws still releases the scope and flushes 
     'the safe release flush happens before the calling operation reports settlement')
 })
 
-test('a log file that cannot be opened stays silent and never reopens', (t) => {
+test('a log file that cannot be opened reports the errno once and never reopens', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const home = life.tempDir('runtime-diagnostics-open-failure-')
   mkdirSync(home, { recursive: true })
@@ -489,6 +489,7 @@ const m = await import(${JSON.stringify(DIAG_MODULE_URL)})
 const release = m.acquireDiagnosticScope('direct', process.env)
 const diag = m.diagFromEnv(process.env, 'direct')
 diag.warn('open-failure-warn')
+diag.warn('after-open-failure')
 release()
 diag.dispose()
 `
@@ -496,6 +497,10 @@ diag.dispose()
   assert.equal(result.status, 0, `the piped probe failed:\n${result.stdout}\n${result.stderr}`)
   assert.match(result.stderr, / WARN open-failure-warn\n/u,
     'a redirect keeps the original stderr writer when the role file cannot be opened')
-  assert.ok(!result.stderr.includes('diag file sink disabled'),
-    'an OPEN failure adds no invented sink-loss line')
+  assert.match(result.stderr, / WARN after-open-failure\n/u)
+  assert.equal((result.stderr.match(/diag file sink disabled/g) ?? []).length, 1,
+    'the initial open failure reports sink loss exactly once')
+  assert.match(result.stderr, /diag file sink disabled \([A-Z][A-Z0-9_]+\)/u,
+    'the sink-loss record preserves the sanitized errno')
+  assert.equal(result.stderr.includes(home), false, 'the sink-loss record never leaks the log path')
 })
