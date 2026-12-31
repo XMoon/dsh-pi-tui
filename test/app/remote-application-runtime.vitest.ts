@@ -56,6 +56,7 @@ async function mountApplication(t: TestContext) {
     // Controlled authenticated-Host dialect input: the application must
     // preserve it even on this POSIX test runner.
     hostShellPathLiteralDialect: 'powershell',
+    archiveEligibility: () => 'current',
   })
   life.defer(() => runtime.selected.disposeTransport())
   return { host, domains, runtime, clientUi }

@@ -105,7 +105,14 @@ test('released migration-required history refuses implicit fork and failed expli
     generation: runtime.client.connection.generation,
   })
   life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    sessions,
+    runtime.client.connection.generation,
+    runtime.client.remote.workspace,
+    runtime.client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const forked = await lifecycle.fork({ sourceSessionId: String(migrationId) })
   assert.equal(forked.outcome.kind, 'rejected')
   if (forked.outcome.kind !== 'rejected') assert.fail('implicit migration through fork')
@@ -313,7 +320,14 @@ test('the Remote owner cancel reaches the real official Host and settles committ
     generation: runtime.client.connection.generation,
   })
   life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    sessions,
+    runtime.client.connection.generation,
+    runtime.client.remote.workspace,
+    runtime.client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)

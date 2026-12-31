@@ -26105,6 +26105,7 @@ export class TuiApp {
         undefined,
         this.graphics,
         this.imageProtocolPreference,
+        authorization.admission,
       ))
     }
     if (explicitlyExpanded) {
@@ -26169,6 +26170,7 @@ export class TuiApp {
             MAX_IMAGE_ROWS + 1,
             this.graphics,
             this.imageProtocolPreference,
+            authorization.admission,
           )
           thumbnailRows = thumbnail.render(width).length
         }

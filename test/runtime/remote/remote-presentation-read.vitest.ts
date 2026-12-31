@@ -210,18 +210,21 @@ test('reconstructs one synthetic start per live tuple and preserves each plane s
   assert.equal(snapshot?.liveInputs.some(input => input.kind === 'end'), false)
 })
 
-test('replace snapshots rebuild transient inputs and detach nested event data', async () => {
+test('replace snapshots rebuild transient inputs and return shallow in-process views', async () => {
   const payload = { nested: { value: 1 } }
-  const fixture = harness({ entries: [durable(0, 'custom/event', payload)] })
+  const sourceEvent = durable(0, 'custom/event', payload)
+  const fixture = harness({ entries: [sourceEvent] })
   const generations = createSnapshotGenerationHarness()
   const reader = new RemotePresentationReader(fixture.source, generations.source)
   const first = await reader.read('session')
   assert.ok(first)
   assert.equal(Object.hasOwn(first, 'binding'), false)
   assert.equal(Object.hasOwn(first, 'session'), false)
-  payload.nested.value = 2
-  assert.equal((first?.durableEvents[0]?.data as { nested: { value: number } }).nested.value, 1)
-  assert.equal(Object.isFrozen((first?.durableEvents[0]?.data as { nested: object }).nested), true)
+  assert.equal(first.durableEvents[0] === sourceEvent.event, true,
+    'the durable event is the already-materialized in-process object, not a deep clone')
+  assert.equal(Object.isFrozen(first.durableEvents), true)
+  assert.equal(Object.isFrozen(first.durableEvents[0]?.data as object), false,
+    'nested event data is not recursively frozen')
 
   fixture.setEntries([live('attempt-a', 0, 0, 10, 'fresh')])
   const active = await reader.read('session')

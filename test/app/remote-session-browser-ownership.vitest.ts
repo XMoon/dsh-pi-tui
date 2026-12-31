@@ -451,7 +451,14 @@ test('selected Rename commits exact bound and cold targets, fences retired inten
     maxTitleBytes: 80,
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
-  const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    client.sessions,
+    client.connection.generation,
+    client.remote.workspace,
+    client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
@@ -924,7 +931,14 @@ test('a selected Rename of cold B leaves the running A turn, its queued input an
     fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 80,
   } as never)
   const { RemoteSessionLifecycle } = await import('../../src/runtime/remote/session-lifecycle-remote.ts')
-  const lifecycle = new RemoteSessionLifecycle(client.sessions, client.connection.generation, client.remote.workspace, client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    client.sessions,
+    client.connection.generation,
+    client.remote.workspace,
+    client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)
   const workspace = await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)
@@ -1117,6 +1131,7 @@ test('selected Remote Fork at the real Workspace attach failure boundary reports
     client.remote.workspace,
     client.remote.session,
     allocation,
+    () => 'current',
   )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined)

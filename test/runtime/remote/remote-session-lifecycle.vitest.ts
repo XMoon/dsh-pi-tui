@@ -32,7 +32,7 @@ interface RetainCall {
 /** A faithful model of the rc.2 Client reference lifetime: a binding
  * generation exists only while at least one reference is retained, and a
  * same-id re-retain after full release yields a NEW binding object. */
-function harness() {
+function harness(options: { readonly archiveEligibility?: 'omitted' } = {}) {
   const calls = {
     /** Every private allocation intent the lifecycle dispatched. */
     allocations: [] as SessionAllocationIntent[],
@@ -109,6 +109,7 @@ function harness() {
   let catalogueMode: 'immediate' | 'on-refresh' = 'immediate'
   let refreshesBeforeReveal = 0
   let refreshCount = 0
+  let refreshError: unknown
   const pendingCatalogue = new Set<string>()
   let claimSequence = 0
   let allocationHook: (() => void) | undefined
@@ -122,6 +123,7 @@ function harness() {
     refresh: async () => {
       calls.refreshes += 1
       refreshCount += 1
+      if (refreshError !== undefined) throw refreshError
       if (refreshCount > refreshesBeforeReveal) {
         for (const id of pendingCatalogue) catalogued.add(id)
         pendingCatalogue.clear()
@@ -332,13 +334,21 @@ function harness() {
     endRevisionGap: () => {},
     dispose: async () => {},
   }
-  const lifecycle = new RemoteSessionLifecycle(sessions, {
-    getSnapshot: () => generation,
-    subscribe: () => () => {},
-  }, workspace, sessionList, allocation, sessionId => archiveState(sessionId), listener => {
-    archiveListeners.add(listener)
-    return () => { archiveListeners.delete(listener) }
-  }, () => archiveTerminal)
+  const lifecycle = options.archiveEligibility === 'omitted'
+    ? new RemoteSessionLifecycle(
+        sessions,
+        { getSnapshot: () => generation, subscribe: () => () => {} },
+        workspace,
+        sessionList,
+        allocation,
+      )
+    : new RemoteSessionLifecycle(sessions, {
+        getSnapshot: () => generation,
+        subscribe: () => () => {},
+      }, workspace, sessionList, allocation, sessionId => archiveState(sessionId), listener => {
+        archiveListeners.add(listener)
+        return () => { archiveListeners.delete(listener) }
+      }, () => archiveTerminal)
   return {
     lifecycle,
     calls,
@@ -386,6 +396,7 @@ function harness() {
       if (present) catalogued.add(id)
       else catalogued.delete(id)
     },
+    setRefreshError: (error: unknown) => { refreshError = error },
     setWorkspaceRows: (rows: RemoteWorkspaceViewLike[]) => { workspaceRows = rows },
     ensureWorkspaceRow: (workspaceId: string) => {
       if (!workspaceRows.some(row => row.workspaceId === workspaceId)) {
@@ -732,6 +743,22 @@ test('create keeps a bounded two-refresh admission and reports published-with-er
   assert.deepEqual(h.calls.retains, [], 'a missing catalogue row never retains the published id')
 })
 
+test('create preserves the catalogue refresh failure reason instead of reporting a missing row', async () => {
+  const h = harness()
+  h.setCreateResult('session-a')
+  h.setCatalogueMode('on-refresh')
+  h.setRefreshError(new Error('catalogue pull failed'))
+  const capture = await captureWorkspace(h, 'ws-a')
+  const result = await h.lifecycle.create({ workspaceId: 'ws-a', capture })
+  assert.equal(result.outcome.kind, 'published-with-error')
+  if (result.outcome.kind !== 'published-with-error') throw new Error('expected published-with-error')
+  assert.equal(result.outcome.sessionId, 'session-a')
+  assert.equal(result.outcome.error.code, 'session/reconcile-failed')
+  assert.match(result.outcome.error.message, /catalogue pull failed/u)
+  assert.equal(h.calls.refreshes, 1, 'a refresh failure ends the bounded admission immediately')
+  assert.deepEqual(h.calls.retains, [])
+})
+
 test('create success superseded by a reconnect is a real child without Client ownership', async () => {
   const h = harness()
   h.setCreateResult('session-a')
@@ -965,6 +992,15 @@ test('open refuses a proven archived target before any acquisition', async () =>
   assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archived/u)
   assert.deepEqual(h.calls.retains, [], 'an archived target is never retained')
   assert.equal(h.calls.follows, 0, 'a READY archive view needs no follow')
+})
+
+test('open fails closed as unknown when no archiveEligibility capability was supplied', async () => {
+  const h = harness({ archiveEligibility: 'omitted' })
+  h.setCatalogued('session-a', true)
+  const result = await h.lifecycle.open({ sessionId: 'session-a' })
+  assert.equal(result.outcome.kind, 'unavailable')
+  assert.match(result.outcome.kind === 'unavailable' ? result.outcome.message : '', /archive state is unknown/u)
+  assert.deepEqual(h.calls.retains, [], 'an unprovable archive state never acquires the target')
 })
 
 test('an unknown archive view waits on the SAME root subscription and refuses an archived target', async () => {

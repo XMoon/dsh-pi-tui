@@ -14,6 +14,7 @@ import { resetCapabilitiesCache, setCapabilities } from '@xmoon76/pi-tui'
 import { SvgRasterLoader } from '../../src/client/media/svg/raster-loader.ts'
 import type { ChartFact } from '../../src/domain/visual/chart.ts'
 import type { PublishedVisual } from '../../src/domain/visual/publication.ts'
+import { admitSvg, type SvgAdmissionOk } from '../../src/domain/visual/svg-admission.ts'
 import { VisualFigureComponent } from '../../src/tui/components/transcript/visual-figure.ts'
 import { color } from '../../src/tui/theme/runtime.ts'
 
@@ -62,6 +63,8 @@ function chartPublication(): PublishedVisual {
 }
 
 function svgPublication(): PublishedVisual {
+  const admission = admitSvg(SVG_SOURCE)
+  if (!admission.ok) throw new Error('fixture SVG must be admissible')
   return {
     ref: REF,
     turn: 0,
@@ -91,6 +94,7 @@ function svgPublication(): PublishedVisual {
       },
       svgSource: SVG_SOURCE,
       svgAdmissionWidth: 64,
+      svgAdmission: admission,
     },
   }
 }
@@ -132,12 +136,16 @@ test('the chart figure keeps the exact values and appends one full Copy Data act
 test('the SVG figure keeps description + actions, and only an ACTUAL pixel body becomes a View cell', async () => {
   setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: false })
   try {
-    const loader = new SvgRasterLoader(async () => ({
-      png: PNG,
-      base64: PNG.toString('base64'),
-      widthPx: 640,
-      heightPx: 320,
-    }))
+    const seenAdmissions: Array<SvgAdmissionOk | undefined> = []
+    const loader = new SvgRasterLoader(async (_source, options) => {
+      seenAdmissions.push(options.admission)
+      return {
+        png: PNG,
+        base64: PNG.toString('base64'),
+        widthPx: 640,
+        heightPx: 320,
+      }
+    })
     let views = 0
     const figure = figureOf(svgPublication(), {
       onView: () => { views += 1 },
@@ -158,6 +166,8 @@ test('the SVG figure keeps description + actions, and only an ACTUAL pixel body 
 
     let ready: string[] = []
     await vi.waitFor(() => { ready = figure.render(100); assert.ok(figure.paintedHitMap(100)?.thumbnailBody) })
+    assert.deepEqual(seenAdmissions, [admitSvg(SVG_SOURCE)],
+      'the figure/thumbnail chain forwards the publication admission to the rasterizer')
     const readyHits = figure.paintedHitMap(100)
     assert.ok(readyHits !== undefined && readyHits.thumbnailBody !== undefined,
       'the ready Kitty render registers its real pixel body')

@@ -221,7 +221,14 @@ async function prepareTimeContextHost(
     generation: runtime.client.connection.generation,
   })
   life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    sessions,
+    runtime.client.connection.generation,
+    runtime.client.remote.workspace,
+    runtime.client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const capture = lifecycle.captureWorkspaceNewConversation()
   assert.ok(capture !== undefined, 'connected lifecycle must capture workspace-new')
   const workspaceId = (await lifecycle.resolveWorkspace({ kind: 'host-path', path: host.anchorDir }, undefined, capture)).workspaceId

@@ -82,29 +82,6 @@ function generationMatches(
   return Object.is(captured, generation.getSnapshot())
 }
 
-/** Clone wire data before freezing so Client-owned nested values never escape. */
-function detachedClone<T>(value: T): T {
-  const clone = structuredClone(value)
-  return freezePlainTree(clone)
-}
-
-/** Freeze JSON-shaped event data without assuming anything about host classes. */
-function freezePlainTree<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value
-  if (Array.isArray(value)) {
-    for (const item of value) freezePlainTree(item)
-    return Object.freeze(value)
-  }
-  const prototype = Object.getPrototypeOf(value)
-  if (prototype !== Object.prototype && prototype !== null) return value
-  for (const child of Object.values(value as Record<string, unknown>)) freezePlainTree(child)
-  return Object.freeze(value)
-}
-
-function durableEventOf(value: unknown): PresentationDurableEvent {
-  return detachedClone(value as PresentationDurableEvent)
-}
-
 /**
  * Partition one eventSource window while retaining source order within each
  * plane. Cross-plane chronology is deliberately not exported: the shared
@@ -123,7 +100,7 @@ function liveInputsOf(
 
   for (const entry of entries) {
     if (entry.type === 'event') {
-      durableEvents.push(durableEventOf(entry.event))
+      durableEvents.push(entry.event as PresentationDurableEvent)
       continue
     }
 
@@ -147,7 +124,7 @@ function liveInputsOf(
       turn,
       step,
       time: entry.event.time,
-      chunk: detachedClone(chunk as AssistantLiveChunk),
+      chunk: chunk as AssistantLiveChunk,
     })
     liveInputs.push(liveChunk)
   }

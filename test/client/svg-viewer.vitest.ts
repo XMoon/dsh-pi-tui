@@ -14,6 +14,7 @@ import { test } from 'vitest'
 import { resetCapabilitiesCache, setCapabilities, visibleWidth } from '@xmoon76/pi-tui'
 import { SvgRasterLoader } from '../../src/client/media/svg/raster-loader.ts'
 import { SvgRasterFailure } from '../../src/client/media/svg/rasterize.ts'
+import { admitSvg, type SvgAdmissionOk } from '../../src/domain/visual/svg-admission.ts'
 import { ImageWorkspacePanel } from '../../src/tui/components/media/image-workspace.ts'
 import { SvgViewerPanel, type SvgViewerSource } from '../../src/tui/components/media/svg-viewer.ts'
 import type { ImageGraphics } from '../../src/tui/graphics/native-image.ts'
@@ -43,16 +44,16 @@ function capabilities(images: 'kitty' | 'iterm2' | null): void {
 /** A loader that records each `(source, width)` and settles on demand. */
 function pendingLoader(): {
   loader: SvgRasterLoader
-  calls: Array<{ readonly source: string; readonly width: number }>
+  calls: Array<{ readonly source: string; readonly width: number; readonly admission: SvgAdmissionOk | undefined }>
   releaseNext(): void
   settleAll(): Promise<void>
   activeCount(): number
 } {
-  const calls: Array<{ readonly source: string; readonly width: number }> = []
+  const calls: Array<{ readonly source: string; readonly width: number; readonly admission: SvgAdmissionOk | undefined }> = []
   const releases: Array<() => void> = []
   let pending = 0
   const loader = new SvgRasterLoader(async (source, options) => {
-    calls.push({ source, width: options.targetWidth })
+    calls.push({ source, width: options.targetWidth, admission: options.admission })
     pending += 1
     return await new Promise((resolve, reject) => {
       let settled = false
@@ -260,6 +261,8 @@ test('a width change re-subscribes the exact new variant and releases the old un
     panel.setMaxRows(40)
     panel.render(120)
     assert.deepEqual(recorder.calls.map(call => call.width), [1920])
+    assert.deepEqual(recorder.calls[0]?.admission, admitSvg(WIDE_SVG),
+      'the viewer hands its verified admission to the raster request')
     await recorder.settleAll()
     await drain()
     // The same grant never re-requests (the exact variant key is stable).
@@ -595,15 +598,15 @@ test('Direct iTerm2 paints the SVG Preview through OSC 1337 and keeps Source usa
 /** A loader whose raster settles with a caller-chosen failure or result. */
 function failingLoader(): {
   loader: SvgRasterLoader
-  calls: Array<{ readonly source: string; readonly width: number }>
+  calls: Array<{ readonly source: string; readonly width: number; readonly admission: SvgAdmissionOk | undefined }>
   /** Fail the CURRENT request with this error (or resolve with this result). */
   settleNext(outcome: { error: Error } | { base64?: string }): void
   activeCount(): number
 } {
-  const calls: Array<{ readonly source: string; readonly width: number }> = []
+  const calls: Array<{ readonly source: string; readonly width: number; readonly admission: SvgAdmissionOk | undefined }> = []
   const pending: Array<(outcome: { error: Error } | { base64?: string }) => void> = []
   const loader = new SvgRasterLoader(async (source, options) => {
-    calls.push({ source, width: options.targetWidth })
+    calls.push({ source, width: options.targetWidth, admission: options.admission })
     return await new Promise((resolve, reject) => {
       pending.push((outcome) => {
         if ('error' in outcome) reject(outcome.error)
@@ -651,6 +654,8 @@ test('a recoverable error paints the r retry segment, r rebuilds the variant exa
     assert.equal(recorder.activeCount(), 1, 'one r issues exactly one new request')
     assert.equal(recorder.calls.length, 2, 'the retry rebuilds the variant through load')
     assert.equal(recorder.calls[1]!.width, recorder.calls[0]!.width, 'the retry keeps the SAME subscribed width')
+    assert.deepEqual(recorder.calls[1]!.admission, admitSvg(WIDE_SVG),
+      'the retry carries the same-source verified admission')
     // The rebuilt request shows the loading line first, then the ready image.
     const loading = panel.render(80)
     assert.ok(stripSgr(loading[1] ?? '').includes('Rendering preview'), loading[1] ?? '')

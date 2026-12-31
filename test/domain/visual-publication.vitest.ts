@@ -18,6 +18,7 @@ import { test } from 'vitest'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { chartArgsProblem, chartContentBlocks, chartFactFromArgs, type ChartArgs } from '../../src/domain/visual/chart.ts'
 import { svgArgsProblem, svgContentBlocks, svgDigest, svgFactFromArgs } from '../../src/domain/visual/svg.ts'
+import { admitSvg } from '../../src/domain/visual/svg-admission.ts'
 import { visualReference, visualReferenceLine } from '../../src/domain/visual/reference.ts'
 import { CHART_TOOL_NAME, PRESENT_VISUAL_TOOL_NAME, SVG_TOOL_NAME } from '../../src/domain/visual/tools.ts'
 import {
@@ -219,6 +220,8 @@ test('a successful chart/SVG result with its projected reference becomes a sourc
   assert.ok(svgSource !== undefined)
   assert.equal(svgSource.svgSource, SVG_SOURCE, 'the admitted durable call source is carried')
   assert.equal(svgSource.svg?.digest, svgDigest(SVG_SOURCE))
+  assert.deepEqual(svgSource.svgAdmission, admitSvg(SVG_SOURCE),
+    'the verified admission is carried with the same source for rasterizers to reuse')
 })
 
 test('a missing, mismatched or malformed reference block never becomes a source', () => {

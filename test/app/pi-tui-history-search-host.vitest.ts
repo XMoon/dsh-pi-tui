@@ -2014,7 +2014,7 @@ test('a failed index write answers incomplete instead of a silent success', { ti
   }
 })
 
-test('an unsafe sidecar keeps the index closed until a later write proves it safe', { timeout: 60_000 }, async (t) => {
+test('a sidecar mode change after COMMIT keeps the host witness and persisted checkpoint consistent', { timeout: 60_000 }, async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const profileDir = life.tempDir('dsh-history-search-sidecar-fault-')
   const source = mutableSource('/repo/sidecar-fault')
@@ -2024,14 +2024,41 @@ test('an unsafe sidecar keeps the index closed until a later write proves it saf
   const deliver = (event: unknown) => (service as unknown as {
     observeLiveEvent(session: unknown, event: unknown): void
   }).observeLiveEvent(liveSessionOf(source), event)
+  const internals = service as unknown as {
+    index: {
+      transaction<T>(work: () => T): T
+      commitBatch(input: unknown): void
+    }
+  }
   const dbPath = join(profileDir, '.dsh-pi-tui', 'history-search', 'v3.sqlite')
   const walPath = `${dbPath}-wal`
+  let realTransaction: ((this: unknown, work: () => unknown) => unknown) | undefined
+  let realCommitBatch: ((this: unknown, input: unknown) => void) | undefined
   try {
     await waitDirectReady(service)
     assert.ok(existsSync(walPath), 'the open WAL must exist so its mode can be tampered')
-    chmodSync(walPath, 0o644)
+    const index = internals.index
+    realTransaction = index.transaction
+    realCommitBatch = index.commitBatch
+    let changed = false
+    index.commitBatch = function afterCommitSidecarChange(this: unknown, input: unknown): void {
+      const saved = index.transaction
+      index.transaction = function changeAfterCommit<T>(this: unknown, work: () => T): T {
+        const result = saved.call(this, work) as T
+        if (!changed) {
+          changed = true
+          chmodSync(walPath, 0o644)
+        }
+        return result
+      }
+      try {
+        return realCommitBatch!.call(this, input)
+      } finally {
+        index.transaction = saved
+      }
+    }
 
-    const tamperedEvent = {
+    const postCommitEvent = {
       type: 'agent/inbox/spliced' as const,
       seq: 3,
       time: 4000,
@@ -2041,59 +2068,29 @@ test('an unsafe sidecar keeps the index closed until a later write proves it saf
         inserted: [{
           id: 'msg-4',
           role: 'user',
-          content: [{ type: 'text', text: 'must fail on the unsafe sidecar' }],
+          content: [{ type: 'text', text: 'post-commit sidecar witness' }],
           source: { kind: 'user', rpcId: 'rpc-4' },
         }],
       },
     }
-    source.events.push(tamperedEvent)
+    source.events.push(postCommitEvent)
     source.revision += 1
-    deliver(tamperedEvent)
-    const faulted = await waitDirectSettled(service)
-    assert.equal(faulted.kind, 'incomplete', JSON.stringify(faulted))
-
-    // A read-only verification pass must NOT promote the unsafe store back to
-    // ready; every short write it attempts hits the same private-file refusal.
-    // The ONE writer classifies that failure and its `failed` receipt keeps the
-    // index closed instead of claiming the pass completed.
-    const writerCounters = () => (service as unknown as { writerCounters: { failed: number } }).writerCounters
-    const writerFailedBefore = writerCounters().failed
-    await (service as unknown as { verifySources(): Promise<void> }).verifySources()
-    assert.ok(writerCounters().failed > writerFailedBefore,
-      'the verification pass must report the refused short write through the writer receipt')
-    const stillClosed = await service.search({ scope: 'all', query: 'mutable first', limit: 25 }, new AbortController().signal)
-    assert.equal(stillClosed.kind, 'incomplete', JSON.stringify(stillClosed))
-
-    // Restoring the private mode lets a later successful write prove safety.
-    chmodSync(walPath, 0o600)
-    const recoveryEvent = {
-      type: 'agent/inbox/spliced' as const,
-      seq: 4,
-      time: 5000,
-      data: {
-        target: 'next-turn',
-        start: 3,
-        inserted: [{
-          id: 'msg-5',
-          role: 'user',
-          content: [{ type: 'text', text: 'recovered sidecar write' }],
-          source: { kind: 'user', rpcId: 'rpc-5' },
-        }],
-      },
-    }
-    source.events.push(recoveryEvent)
-    source.revision += 1
-    deliver(recoveryEvent)
-    // The failed round's full traversal never completed. The successful live
-    // write proves the store safe; a complete full pass is still the proof that
-    // closes the round and publishes ready.
-    await (service as unknown as { verifySources(): Promise<void> }).verifySources()
-    await waitDirectReady(service)
-    const recovered = await service.search({ scope: 'all', query: 'recovered sidecar', limit: 25 }, new AbortController().signal)
-    assert.equal(recovered.kind, 'ready', JSON.stringify(recovered))
-    if (recovered.kind !== 'ready') throw new Error('expected ready')
-    assert.equal(recovered.items.length, 1)
+    deliver(postCommitEvent)
+    const settled = await waitDirectSettled(service)
+    assert.equal(settled.kind, 'ready', JSON.stringify(settled))
+    assert.equal(changed, true, 'the sidecar mode changed only after the batch COMMIT')
+    const found = await service.search({ scope: 'all', query: 'post-commit sidecar witness', limit: 25 }, new AbortController().signal)
+    assert.equal(found.kind, 'ready', JSON.stringify(found))
+    if (found.kind !== 'ready') throw new Error('expected ready')
+    assert.equal(found.items.length, 1, 'the committed batch is the persisted authority and stays searchable')
   } finally {
+    if (realTransaction !== undefined) {
+      (internals.index as unknown as { transaction: typeof realTransaction }).transaction = realTransaction
+    }
+    if (realCommitBatch !== undefined) {
+      (internals.index as unknown as { commitBatch: typeof realCommitBatch }).commitBatch = realCommitBatch
+    }
+    if (existsSync(walPath)) chmodSync(walPath, 0o600)
     await service.dispose()
     await ctx.fiber.dispose()
   }

@@ -28,7 +28,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, vi } from 'vitest'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -120,6 +120,7 @@ interface AuthorityFixture {
   readonly ctx: Context
   readonly persistence: object
   readonly entry: { readonly fiber?: { restart(): Promise<void> } }
+  readonly anchorManifestPath: string
   dispose(): Promise<void>
 }
 
@@ -136,7 +137,8 @@ async function mountAuthorityFixture(
   const workRoot = life.tempDir('dsh-history-q-')
   const anchorDir = join(workRoot, 'anchor')
   mkdirSync(anchorDir, { recursive: true, mode: 0o700 })
-  writeFileSync(join(anchorDir, 'package.json'), JSON.stringify({
+  const anchorManifestPath = join(anchorDir, 'package.json')
+  writeFileSync(anchorManifestPath, JSON.stringify({
     name: '@deepseek-ai/dsh',
     version: options.anchorVersion ?? compatMatrix.current.upgradeDsh,
   }), { mode: 0o600 })
@@ -190,6 +192,7 @@ async function mountAuthorityFixture(
     ctx,
     persistence,
     entry: entry as unknown as AuthorityFixture['entry'],
+    anchorManifestPath,
     dispose,
   }
 }
@@ -235,6 +238,62 @@ test('a mismatched app version, a relative root and a non-official provider are 
     assert.equal(await capture(wrongOwner), undefined)
   } finally {
     await wrongOwner.dispose()
+  }
+})
+
+test('static install facts are cached per anchor while a malformed manifest surfaces SyntaxError', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const cachedFixture = await mountAuthorityFixture(life, {
+    root: life.tempDir('dsh-history-q-cache-root-'),
+    provider: 'real',
+  })
+  try {
+    const first = await capture(cachedFixture)
+    assert.ok(first, 'the official fixture qualifies before its manifest changes')
+    // Static installation facts are process/anchor-cached, so the same anchor
+    // keeps the already-verified release identity across passes.
+    writeFileSync(cachedFixture.anchorManifestPath, JSON.stringify({
+      name: '@deepseek-ai/dsh',
+      version: '9.9.9-cache-witness',
+    }), { mode: 0o600 })
+    const second = await capture(cachedFixture)
+    assert.ok(second)
+    assert.equal(second.scopeKey, first.scopeKey)
+  } finally {
+    await cachedFixture.dispose()
+  }
+
+  const malformedFixture = await mountAuthorityFixture(life, {
+    root: life.tempDir('dsh-history-q-malformed-root-'),
+    provider: 'real',
+  })
+  try {
+    writeFileSync(malformedFixture.anchorManifestPath, '{ not valid json', { mode: 0o600 })
+    await assert.rejects(capture(malformedFixture), SyntaxError)
+  } finally {
+    await malformedFixture.dispose()
+  }
+})
+
+test('an unreadable static manifest surfaces EACCES instead of an ineligible verdict', async (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) {
+    t.skip('requires POSIX non-root permission enforcement')
+    return
+  }
+  const life = testLifecycle({ after: t.onTestFinished })
+  const fixture = await mountAuthorityFixture(life, {
+    root: life.tempDir('dsh-history-q-eacces-root-'),
+    provider: 'real',
+  })
+  try {
+    chmodSync(fixture.anchorManifestPath, 0o000)
+    await assert.rejects(
+      capture(fixture),
+      (error: unknown) => (error as NodeJS.ErrnoException).code === 'EACCES',
+    )
+  } finally {
+    chmodSync(fixture.anchorManifestPath, 0o600)
+    await fixture.dispose()
   }
 })
 

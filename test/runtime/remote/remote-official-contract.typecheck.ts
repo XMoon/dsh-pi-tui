@@ -74,7 +74,7 @@ function officialSessionLifecycle(
   workspace: ClientRemote['workspace'],
   session: ClientRemote['session'],
 ): RemoteSessionLifecycle {
-  return new RemoteSessionLifecycle(sessions, generation, workspace, session, passthroughSessionAllocation)
+  return new RemoteSessionLifecycle(sessions, generation, workspace, session, passthroughSessionAllocation, () => 'current')
 }
 
 /** WS-2: the official generated `workspace` namespace satisfies the
@@ -122,7 +122,7 @@ function officialSubagentPort(
   // The official generated namespace must assign directly, including the new
   // `selectModelByUser` Remote method — no structural re-declaration or cast.
   const source: RemoteSubagentSource = subagents
-  return new RemoteSubagentPort(source, undefined, generation)
+  return new RemoteSubagentPort(source, () => 'current', generation)
 }
 
 function officialTaskReader(

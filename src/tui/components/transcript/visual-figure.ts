@@ -197,6 +197,7 @@ export class VisualFigureComponent implements Component {
             undefined,
             options.graphics,
             options.imageProtocolPreference,
+            source.svgAdmission,
           )
         : undefined
       this.actions = [

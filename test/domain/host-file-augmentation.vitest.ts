@@ -446,6 +446,19 @@ test('a cancellation rejects at entry and outranks every route', async (t) => {
   assert.deepEqual(h.driverCalls, [], 'an aborted scoped request never reaches the scanner')
 })
 
+test('an explicit query without a Session working directory is unavailable instead of using process.cwd()', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const h = harness(life, { 'src/utility.ts': 'x' })
+  const agentWithoutCwd: LiveAgentLike = { session: { header: {} } }
+  const result = await listPiTuiHostFileReferences(agentWithoutCwd, 'src/uti', abort, h.deps)
+  assert.deepEqual(result, {
+    kind: 'unavailable',
+    reason: 'the Session working directory is unavailable',
+  })
+  assert.deepEqual(h.driverCalls, [], 'no Host discovery may run against the Host process cwd')
+  assert.deepEqual(h.officialCalls, [], 'the explicit route never falls back to the official provider')
+})
+
 test('the Windows Host classifier treats backslashes and drive/UNC paths as explicit scopes', async (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   for (const query of ['foo\\bar', 'dir\\name/foo', 'C:\\work\\x', '\\\\server\\share\\y']) {

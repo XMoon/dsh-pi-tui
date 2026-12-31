@@ -32,6 +32,7 @@ import type { ImageProtocolPreference } from '../../graphics/image-protocol-pref
 import type { ImageThumbnailTheme } from './image-thumbnail.ts'
 import { MAX_IMAGE_ROWS, MAX_IMAGE_WIDTH } from './image-thumbnail.ts'
 import type { SvgRasterLoader } from '../../../client/media/svg/raster-loader.ts'
+import type { SvgAdmissionOk } from '../../../domain/visual/svg-admission.ts'
 
 /** The image theme surface reused from the PR-C thumbnail. */
 export type SvgThumbnailTheme = ImageThumbnailTheme
@@ -64,6 +65,8 @@ export class SvgThumbnail implements Component {
   private readonly source: string
   private readonly targetWidth: number
   private readonly loader: SvgRasterLoader
+  /** The verified admission of this exact source, when its owner supplied it. */
+  private readonly admission: SvgAdmissionOk | undefined
   private readonly theme: SvgThumbnailTheme
   private readonly requestRender: () => void
   /** When set, the component always occupies exactly this many rows. */
@@ -97,11 +100,13 @@ export class SvgThumbnail implements Component {
     fixedRows?: number,
     graphics?: ImageGraphics,
     imageProtocolPreference?: ImageProtocolPreference,
+    admission?: SvgAdmissionOk,
   ) {
     this.digest = digest
     this.source = source
     this.targetWidth = targetWidth
     this.loader = loader
+    this.admission = admission
     this.theme = theme
     this.requestRender = requestRender
     this.fixedRows = fixedRows
@@ -320,7 +325,7 @@ export class SvgThumbnail implements Component {
       return ['', ...body]
     }
     if (state.state === 'idle') {
-      this.loader.load(this.digest, this.source, this.targetWidth)
+      this.loader.load(this.digest, this.source, this.targetWidth, this.admission)
       return this.bindFallbackRows([this.theme.fallbackColor('  Rendering SVG image…')], width)
     }
     if (state.state === 'loading') {

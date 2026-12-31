@@ -297,7 +297,11 @@ export class RemoteSidechatPort implements SidechatPort {
     }
     if (raced === ABORTED) return { kind: 'cancelled' }
     if (raced.ok) {
-      return raced.value?.archived === true ? { kind: 'archived' } : { kind: 'kept' }
+      const value = raced.value as { readonly archived?: unknown } | null | undefined
+      if (typeof value?.archived !== 'boolean') {
+        return { kind: 'indeterminate', message: 'sidechat archive returned an invalid archived flag' }
+      }
+      return value.archived ? { kind: 'archived' } : { kind: 'kept' }
     }
     const error = raced.error
     const message = remoteFailureMessage(error)
