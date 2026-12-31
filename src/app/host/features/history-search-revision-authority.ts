@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import {
@@ -99,18 +99,9 @@ interface ProviderEntryLike {
   readonly options: { readonly name: string }
   readonly fiber?: Fiber
   readonly disabled: boolean
+  readonly ctx: Context
   readonly parent: { readonly tree: { readonly ctx: { readonly baseUrl?: string } } }
 }
-
-/** One service registration row in the Cordis reflection store. */
-interface ImplLike {
-  readonly name: string
-  readonly value: unknown
-  readonly ctx: Context
-}
-
-/** A fiber with the Loader entry augmentation applied structurally. */
-type FiberWithEntry = Fiber & { readonly entry?: ProviderEntryLike }
 
 /** The effective JSONL provider config the authority is proven against. */
 interface JsonlConfigLike {
@@ -118,34 +109,20 @@ interface JsonlConfigLike {
   readonly compression: 'none' | 'zstd'
 }
 
-/**
- * The REAL activation fiber of one Loader entry.
- *
- * `Entry.fiber` stores the PromiseLike wrapper returned by
- * `registry.plugin()`; that wrapper inherits from the real fiber
- * (`Object.create(fiber)` in the declared Cordis release). The provider fiber's
- * own ancestry names the real activation fiber, so the two are compared by
- * object reference and a raw (non-wrapper) assignment is accepted as-is.
- */
-function activationFiberOf(providerFiber: FiberWithEntry, entry: ProviderEntryLike): FiberWithEntry | undefined {
-  let top: FiberWithEntry | undefined
-  let cursor: FiberWithEntry | undefined = providerFiber
-  const visited = new Set<Fiber>()
-  while (cursor !== undefined && cursor.entry === entry) {
-    if (visited.has(cursor)) return undefined
-    visited.add(cursor)
-    top = cursor
-    cursor = cursor.parent?.fiber as FiberWithEntry | undefined
-  }
-  if (top === undefined) return undefined
-  const exposed = entry.fiber as FiberWithEntry | undefined
-  if (exposed === undefined) return undefined
-  const prototype = Object.getPrototypeOf(exposed) as FiberWithEntry | null
-  const real = prototype !== null && prototype !== exposed && (prototype as { readonly uid?: unknown }).uid !== undefined
-    ? prototype
-    : exposed
-  return real === top ? top : undefined
+interface StaticInstallFacts {
+  readonly qualified: true
+  readonly canonicalAnchorPath: string
+  readonly appVersion: string
+  readonly providerManifestPath: string
+  readonly providerSeamManifestPath: string
+  readonly anchorSeamManifestPath: string
+  readonly sessionManifestPath: string
+  readonly sessionFormatManifestPath: string
 }
+
+type StaticInstallState = StaticInstallFacts | { readonly qualified: false }
+
+const staticInstallCache = new Map<string, Promise<StaticInstallState>>()
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
@@ -160,14 +137,11 @@ function isDirectoryStat(value: { isDirectory(): boolean }): boolean {
   return value.isDirectory()
 }
 
-function readJsonObject(bytes: Buffer): Record<string, unknown> | undefined {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(bytes.toString('utf8'))
-  } catch {
-    return undefined
+function readJsonObject(bytes: Buffer, label: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(bytes.toString('utf8'))
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`history revision authority: ${label} is not a JSON object`)
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
   return parsed as Record<string, unknown>
 }
 
@@ -185,16 +159,14 @@ class QualificationBoundaryError extends Error {
  * silently converted into an unqualified runtime.
  */
 function isQualificationFailure(error: unknown): boolean {
-  if (error instanceof QualificationBoundaryError || error instanceof SyntaxError) return true
+  if (error instanceof QualificationBoundaryError) return true
   const code = (error as { readonly code?: unknown } | undefined)?.code
   if (typeof code !== 'string') return false
   return code === 'MODULE_NOT_FOUND'
     || code === 'ERR_MODULE_NOT_FOUND'
+    || code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'
     || code === 'ENOENT'
-    || code === 'EACCES'
-    || code === 'EPERM'
     || code === 'ENOTDIR'
-    || code === 'ELOOP'
 }
 
 /** The canonical absolute path of a resolved file, refusing a directory. */
@@ -205,11 +177,59 @@ async function canonicalFile(path: string): Promise<string> {
   return canonical
 }
 
-/** Whether `child` is inside `parent` by whole path segments. */
-function isInside(parent: string, child: string): boolean {
-  const relativePath = relative(parent, child)
-  return relativePath !== '' && !isAbsolute(relativePath) && relativePath !== '..'
-    && !relativePath.startsWith(`..${sep}`)
+async function matchingManifest(
+  requireFrom: ReturnType<typeof createRequire>,
+  packageName: string,
+  appVersion: string,
+): Promise<string | undefined> {
+  const manifestPath = await canonicalFile(requireFrom.resolve(`${packageName}/package.json`))
+  const manifest = readJsonObject(await readFile(manifestPath), `${packageName} manifest`)
+  if (manifest.name !== packageName || manifest.version !== appVersion) return undefined
+  return manifestPath
+}
+
+async function readStaticInstallFacts(installAnchor: string): Promise<StaticInstallState> {
+  const canonicalAnchorPath = await canonicalFile(installAnchor)
+  const appManifest = readJsonObject(await readFile(canonicalAnchorPath), 'application manifest')
+  if (appManifest.name !== APP_PACKAGE) return { qualified: false }
+  const appVersion = appManifest.version
+  if (typeof appVersion !== 'string' || appVersion === '') return { qualified: false }
+
+  const anchorRequire = createRequire(canonicalAnchorPath)
+  const providerManifestPath = await matchingManifest(anchorRequire, PROVIDER_PACKAGE, appVersion)
+  if (providerManifestPath === undefined) return { qualified: false }
+  const providerRequire = createRequire(providerManifestPath)
+  const providerSeamManifestPath = await matchingManifest(providerRequire, SEAM_PACKAGE, appVersion)
+  if (providerSeamManifestPath === undefined) return { qualified: false }
+  const anchorSeamManifestPath = await matchingManifest(anchorRequire, SEAM_PACKAGE, appVersion)
+  if (anchorSeamManifestPath === undefined) return { qualified: false }
+  const sessionManifestPath = await matchingManifest(providerRequire, SESSION_PACKAGE, appVersion)
+  if (sessionManifestPath === undefined) return { qualified: false }
+  const sessionFormatManifestPath = await matchingManifest(providerRequire, SESSION_FORMAT_PACKAGE, appVersion)
+  if (sessionFormatManifestPath === undefined) return { qualified: false }
+  return {
+    qualified: true,
+    canonicalAnchorPath,
+    appVersion,
+    providerManifestPath,
+    providerSeamManifestPath,
+    anchorSeamManifestPath,
+    sessionManifestPath,
+    sessionFormatManifestPath,
+  }
+}
+
+async function loadStaticInstallState(installAnchor: string): Promise<StaticInstallState> {
+  const existing = staticInstallCache.get(installAnchor)
+  if (existing !== undefined) return existing
+  const pending = readStaticInstallFacts(installAnchor)
+  staticInstallCache.set(installAnchor, pending)
+  try {
+    return await pending
+  } catch (error) {
+    if (staticInstallCache.get(installAnchor) === pending) staticInstallCache.delete(installAnchor)
+    throw error
+  }
 }
 
 /**
@@ -245,67 +265,15 @@ async function capture(
   const identity = (persistence as { readonly identity?: unknown }).identity
   if (typeof identity !== 'symbol') return undefined
   const rawPersistence = serviceIdentity(persistence)
+  if ((rawPersistence as { readonly identity?: unknown }).identity !== identity) return undefined
 
-  // 1. The consumer Context must resolve the SAME raw service, and the store
-  // must hold exactly ONE registration of that service, whose value is that
-  // same raw object.
+  // 1. The consumer Context must resolve the SAME raw persistence service.
   const resolved = ctx.reflect.get('sessionPersistence') as object | undefined
   if (resolved === undefined || serviceIdentity(resolved) !== rawPersistence) return undefined
   signal.throwIfAborted()
-  const store = ctx.reflect.store as Record<symbol, ImplLike | undefined>
-  const registrations: Array<{ readonly key: symbol; readonly impl: ImplLike }> = []
-  for (const key of Object.getOwnPropertySymbols(store)) {
-    const impl = store[key]
-    if (impl?.name !== 'sessionPersistence') continue
-    registrations.push({ key, impl })
-  }
-  if (registrations.length !== 1) return undefined
-  const registration = registrations[0]!
-  if (registration.impl.value !== rawPersistence) return undefined
-  const providerFiber = registration.impl.ctx.fiber as FiberWithEntry
-  if (providerFiber.state !== FIBER_ACTIVE) return undefined
 
-  // 2. Walk to the nearest real Loader entry and prove it is the ACTIVE,
-  // enabled official JSONL provider whose activation fiber is in the provider
-  // fiber's own ancestry (by object identity, never by uid/name guessing).
-  let cursor: FiberWithEntry | undefined = providerFiber
-  let entry: ProviderEntryLike | undefined
-  const seenFibers = new Set<Fiber>()
-  while (cursor !== undefined && entry === undefined) {
-    // The root fiber's parent context resolves to itself; stop on a real cycle.
-    if (seenFibers.has(cursor)) break
-    seenFibers.add(cursor)
-    entry = cursor.entry
-    cursor = cursor.parent?.fiber as FiberWithEntry | undefined
-  }
-  if (entry === undefined || entry.options.name !== PROVIDER_PACKAGE) return undefined
-  const loader = ctx.reflect.get('loader') as LoaderLike | undefined
-  if (loader === undefined) return undefined
-  const liveEntries = [...loader.entries()]
-  if (!liveEntries.includes(entry)) return undefined
-  const activationFiber = activationFiberOf(providerFiber, entry)
-  if (activationFiber === undefined || activationFiber.state !== FIBER_ACTIVE) return undefined
-  if (entry.disabled) return undefined
-
-  // 3. The ACTUAL effective config of that activation fiber: a non-empty
-  // absolute root and the official codec. The real root must resolve to an
-  // existing directory; nothing here creates or reads a Session file.
-  const effectiveConfig = activationFiber.effectiveConfig
-  if (effectiveConfig === null || typeof effectiveConfig !== 'object') return undefined
-  const configRoot = (effectiveConfig as { readonly root?: unknown }).root
-  const compression = (effectiveConfig as { readonly compression?: unknown }).compression
-  if (typeof configRoot !== 'string' || configRoot === '' || !isAbsolute(configRoot)) return undefined
-  if (compression !== 'none' && compression !== 'zstd') return undefined
-  signal.throwIfAborted()
-  const normalizedRoot = resolve(configRoot)
-  const canonicalRoot = await realpath(normalizedRoot)
-  signal.throwIfAborted()
-  if (!isDirectoryStat(await stat(canonicalRoot))) return undefined
-  signal.throwIfAborted()
-
-  // 4. The app anchor must be the official `@deepseek-ai/dsh` manifest with a
-  // non-empty version, and the profile directory is the canonical one the
-  // index uses.
+  // 2. Static installation facts (official release identity) are cached per
+  // process/anchor; only the live binding facts are re-proven per pass.
   const resolvedProfileContext = ctx.reflect.get('profileContext') as ProfileContextLike | undefined
   if (resolvedProfileContext === undefined
     || typeof resolvedProfileContext.dir !== 'string'
@@ -313,19 +281,49 @@ async function capture(
     return undefined
   }
   const profileContext = serviceIdentity(resolvedProfileContext) as unknown as ProfileContextLike
+  const staticState = await loadStaticInstallState(profileContext.installAnchor)
+  signal.throwIfAborted()
+  if (!staticState.qualified) return undefined
+  const facts = staticState
+
+  // 3. The official Loader must have exactly ONE active, enabled JSONL
+  // provider entry whose own context resolves this exact persistence instance.
+  const loader = ctx.reflect.get('loader') as LoaderLike | undefined
+  if (loader === undefined) return undefined
+  const liveEntries = [...loader.entries()]
+  const providerEntries = liveEntries.filter(candidate =>
+    candidate.options.name === PROVIDER_PACKAGE
+    && !candidate.disabled
+    && candidate.fiber !== undefined
+    && candidate.fiber.state === FIBER_ACTIVE)
+  if (providerEntries.length !== 1) return undefined
+  const entry = providerEntries[0]!
+  const providerFiber = entry.fiber!
+  const entryPersistence = entry.ctx.reflect.get('sessionPersistence') as object | undefined
+  if (entryPersistence === undefined || serviceIdentity(entryPersistence) !== rawPersistence) return undefined
+
+  // 4. The ACTUAL effective config of that provider entry: a non-empty
+  // absolute root and the official codec, matching this persistence instance.
+  const effectiveConfig = providerFiber.effectiveConfig
+  if (effectiveConfig === null || typeof effectiveConfig !== 'object') return undefined
+  const configRoot = (effectiveConfig as { readonly root?: unknown }).root
+  const compression = (effectiveConfig as { readonly compression?: unknown }).compression
+  if (typeof configRoot !== 'string' || configRoot === '' || !isAbsolute(configRoot)) return undefined
+  if (compression !== 'none' && compression !== 'zstd') return undefined
+  signal.throwIfAborted()
+  const normalizedRoot = resolve(configRoot)
+  const persistenceId = (rawPersistence as { readonly persistenceId?: unknown }).persistenceId
+  if (persistenceId !== JSON.stringify(['jsonl', normalizedRoot])) return undefined
+  const canonicalRoot = await realpath(normalizedRoot)
+  signal.throwIfAborted()
+  if (!isDirectoryStat(await stat(canonicalRoot))) return undefined
+  signal.throwIfAborted()
+
   const realProfileDir = await realpath(profileContext.dir)
   signal.throwIfAborted()
-  const canonicalAnchorPath = await canonicalFile(profileContext.installAnchor)
-  signal.throwIfAborted()
-  const appManifestBytes = await readFile(canonicalAnchorPath)
-  signal.throwIfAborted()
-  const appManifest = readJsonObject(appManifestBytes)
-  if (appManifest?.name !== APP_PACKAGE) return undefined
-  const appVersion = appManifest.version
-  if (typeof appVersion !== 'string' || appVersion === '') return undefined
 
-  // 5. The Loader's OWN package resolution must identify the actual provider
-  // entry's package, and the provider manifest must be the exact same release.
+  // 5. The Loader's OWN package resolution must identify the provider entry's
+  // package at the exact same official release.
   const pluginPackages = ctx.get('pluginPackages') as PluginPackagesLike | undefined
   if (pluginPackages === undefined) return undefined
   const pluginPackagesRaw = serviceIdentity(pluginPackages) as PluginPackagesLike
@@ -333,58 +331,11 @@ async function capture(
   const baseUrl = entry.parent?.tree?.ctx?.baseUrl
   if (typeof baseUrl !== 'string') return undefined
   const providerPackage = pluginPackagesRaw.packageOf(entry.options.name, baseUrl)
-  if (providerPackage === undefined || providerPackage.name !== PROVIDER_PACKAGE) return undefined
-  signal.throwIfAborted()
-  const canonicalProviderManifestPath = await canonicalFile(providerPackage.manifestPath)
-  signal.throwIfAborted()
-  const providerManifest = readJsonObject(await readFile(canonicalProviderManifestPath))
-  signal.throwIfAborted()
-  const providerVersion = providerManifest?.version
-  if (providerManifest?.name !== PROVIDER_PACKAGE || providerVersion !== appVersion) return undefined
-  const canonicalProviderDir = await realpath(providerPackage.dir)
-  signal.throwIfAborted()
-  if (dirname(canonicalProviderManifestPath) !== canonicalProviderDir) return undefined
+  if (providerPackage === undefined
+    || providerPackage.name !== PROVIDER_PACKAGE
+    || providerPackage.version !== facts.appVersion) return undefined
 
-  const providerRequire = createRequire(canonicalProviderManifestPath)
-  const canonicalProviderEntry = await canonicalFile(providerRequire.resolve(PROVIDER_PACKAGE))
-  signal.throwIfAborted()
-  if (!isInside(canonicalProviderDir, canonicalProviderEntry)) return undefined
-
-  // 6. The persistence seam must resolve from BOTH the provider and the app
-  // anchor at the same official release.
-  const providerSeamManifestPath = await canonicalFile(providerRequire.resolve(`${SEAM_PACKAGE}/package.json`))
-  signal.throwIfAborted()
-  const anchorRequire = createRequire(canonicalAnchorPath)
-  const anchorSeamManifestPath = await canonicalFile(anchorRequire.resolve(`${SEAM_PACKAGE}/package.json`))
-  signal.throwIfAborted()
-  const providerSeamManifest = readJsonObject(await readFile(providerSeamManifestPath))
-  signal.throwIfAborted()
-  const anchorSeamManifest = readJsonObject(await readFile(anchorSeamManifestPath))
-  signal.throwIfAborted()
-  if (providerSeamManifest?.name !== SEAM_PACKAGE || providerSeamManifest.version !== appVersion) return undefined
-  if (anchorSeamManifest?.name !== SEAM_PACKAGE || anchorSeamManifest.version !== appVersion) return undefined
-  const canonicalSeamDir = await realpath(dirname(providerSeamManifestPath))
-  signal.throwIfAborted()
-  const canonicalSeamEntry = await canonicalFile(providerRequire.resolve(SEAM_PACKAGE))
-  signal.throwIfAborted()
-  if (!isInside(canonicalSeamDir, canonicalSeamEntry)) return undefined
-
-  // 7. The projection's actual dependency boundary: the provider resolves the
-  // official Session/format packages at the same release (no mixed generation).
-  const sessionManifestPath = await canonicalFile(providerRequire.resolve(`${SESSION_PACKAGE}/package.json`))
-  signal.throwIfAborted()
-  const sessionFormatManifestPath = await canonicalFile(providerRequire.resolve(`${SESSION_FORMAT_PACKAGE}/package.json`))
-  signal.throwIfAborted()
-  for (const [name, manifestPath] of [
-    [SESSION_PACKAGE, sessionManifestPath],
-    [SESSION_FORMAT_PACKAGE, sessionFormatManifestPath],
-  ] as const) {
-    const manifest = readJsonObject(await readFile(manifestPath))
-    signal.throwIfAborted()
-    if (manifest?.name !== name || manifest.version !== appVersion) return undefined
-  }
-
-  // 8. The scope digest binds every captured fact that can change projection
+  // 6. The scope digest binds every captured fact that can change projection
   // semantics. Identical content under a different install path or Node
   // version conservatively misses and rebuilds once.
   const scopeKey = sha256(Buffer.from(stableJson([
@@ -395,42 +346,37 @@ async function capture(
     canonicalRoot,
     compression,
     APP_PACKAGE,
-    appVersion,
-    canonicalAnchorPath,
-    providerManifest.name,
-    providerVersion,
-    canonicalProviderManifestPath,
-    providerSeamManifest.name,
-    providerSeamManifest.version,
-    providerSeamManifestPath,
-    anchorSeamManifestPath,
-    sessionManifestPath,
-    sessionFormatManifestPath,
+    facts.appVersion,
+    facts.canonicalAnchorPath,
+    PROVIDER_PACKAGE,
+    facts.appVersion,
+    facts.providerManifestPath,
+    SEAM_PACKAGE,
+    facts.appVersion,
+    facts.providerSeamManifestPath,
+    facts.anchorSeamManifestPath,
+    facts.sessionManifestPath,
+    facts.sessionFormatManifestPath,
     process.platform,
     process.arch,
     process.versions.node,
   ]), 'utf8'))
 
-  // 9. Final synchronous recheck after every async boundary: the captured
+  // 7. Final synchronous recheck after every async boundary: the captured
   // runtime facts must still be the live ones before this pass may use them.
   const isCurrent = (): boolean => {
-    if (ctx.reflect.get('sessionPersistence') !== undefined) {
-      const current = ctx.reflect.get('sessionPersistence') as object
-      if (serviceIdentity(current) !== rawPersistence) return false
-      if ((current as { readonly identity?: unknown }).identity !== identity) return false
-    } else {
-      return false
-    }
-    if (ctx.reflect.store[registration.key] !== registration.impl) return false
-    if (registration.impl.value !== rawPersistence) return false
-    if (providerFiber.state !== FIBER_ACTIVE) return false
-    if (providerFiber.entry !== entry) return false
-    if (activationFiberOf(providerFiber, entry) !== activationFiber) return false
-    if (activationFiber.state !== FIBER_ACTIVE) return false
-    if (entry.disabled) return false
-    const currentConfig = activationFiber.effectiveConfig as Partial<JsonlConfigLike> | undefined
+    const current = ctx.reflect.get('sessionPersistence') as object | undefined
+    if (current === undefined || serviceIdentity(current) !== rawPersistence) return false
+    if ((current as { readonly identity?: unknown }).identity !== identity) return false
+    const entryService = entry.ctx.reflect.get('sessionPersistence') as object | undefined
+    if (entryService === undefined || serviceIdentity(entryService) !== rawPersistence) return false
+    if (![...loader.entries()].includes(entry)) return false
+    if (entry.fiber !== providerFiber) return false
+    if (entry.disabled || providerFiber.state !== FIBER_ACTIVE) return false
+    const currentConfig = providerFiber.effectiveConfig as Partial<JsonlConfigLike> | undefined
     if (currentConfig === null || typeof currentConfig !== 'object') return false
     if (currentConfig.root !== configRoot || currentConfig.compression !== compression) return false
+    if ((rawPersistence as { readonly persistenceId?: unknown }).persistenceId !== persistenceId) return false
     const currentProfileContext = ctx.reflect.get('profileContext') as ProfileContextLike | undefined
     if (currentProfileContext === undefined) return false
     if (serviceIdentity(currentProfileContext) !== profileContext) return false

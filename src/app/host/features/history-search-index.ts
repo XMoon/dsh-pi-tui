@@ -113,8 +113,8 @@ const PROOF_COLUMNS = [
 
 /** The index path cannot be opened or is not safe to use; the Host stays up. */
 export class HistorySearchIndexUnavailableError extends Error {
-  constructor(message: string) {
-    super(message)
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'HistorySearchIndexUnavailableError'
   }
 }
@@ -317,9 +317,10 @@ function ensurePrivateDirectory(path: string, label: string): void {
   const existing = lstatIfExists(path)
   if (existing !== undefined) {
     if (existing.isSymbolicLink()) throw new HistorySearchIndexUnavailableError(`${label} is a symbolic link`)
-    assertOwnedDirectory(path, label)
-    const mode = existing.mode & 0o777
-    if ((mode & 0o077) !== 0) throw new HistorySearchIndexUnavailableError(`${label} is not private`)
+    if (!existing.isDirectory()) throw new HistorySearchIndexUnavailableError(`${label} is not a directory`)
+    if (existing.uid !== process.getuid?.()) {
+      throw new HistorySearchIndexUnavailableError(`${label} is not owned by the current user`)
+    }
     return
   }
   mkdirSync(path, { mode: 0o700 })
@@ -557,20 +558,9 @@ export class HistorySearchIndex {
   }
 
   /**
-   * The files a proof-only transaction depends on: the main database and its
-   * materialized WAL/SHM sidecars must all be private, owned regular files.
+   * Perform one proof-only transaction. No fallible validation runs after
+   * COMMIT, so a committed proof is never reported as a failed write.
    */
-  private assertProofFileSet(): void {
-    assertPrivateDatabaseFile(this.path)
-    assertPrivateSidecars(this.path)
-    for (const suffix of ['-wal', '-shm'] as const) {
-      if (lstatIfExists(`${this.path}${suffix}`) === undefined) {
-        throw new Error(`history search index: the ${suffix} sidecar is not materialized`)
-      }
-    }
-  }
-
-  /** Perform one proof-only transaction with a final in-transaction file check. */
   private commitSourceProofRow(sessionId: string, basis: HistorySourceProofBasis, checkpointHash: string): void {
     this.db.prepare(
       `INSERT INTO history_source_proofs (
@@ -590,9 +580,6 @@ export class HistorySearchIndex {
       basis.sourceRevision,
       checkpointHash,
     )
-    // No fallible validation is allowed after COMMIT: the last one runs here,
-    // while a failure still rolls the whole proof insert back.
-    this.assertProofFileSet()
   }
 
   /**
@@ -612,117 +599,136 @@ export class HistorySearchIndex {
     const historyDir = join(privateDir, HISTORY_DIRECTORY)
     ensurePrivateDirectory(historyDir, 'the history search directory')
     const dbPath = join(historyDir, DATABASE_FILE)
-    let created = lstatIfExists(dbPath) === undefined
-    if (!created) assertPrivateDatabaseFile(dbPath)
-    assertPrivateSidecars(dbPath)
+    let quarantined = false
 
-    // Inspect an existing file READ-ONLY first: a foreign database must be
-    // refused without any write (no journal-mode flag, no schema change).
-    if (!created) {
-      let probe: DatabaseSync | undefined
-      let state: SchemaState | undefined
-      try {
-        probe = new DatabaseSync(dbPath, { readOnly: true })
-        state = inspectSchema(probe)
-      } catch (error) {
-        // A WAL that needs recovery can refuse a read-only open; that is not a
-        // corruption verdict — fall through to the read-write validation below.
-        state = isCorruptionError(error) ? 'corrupt' : undefined
-      } finally {
-        probe?.close()
-      }
-      if (state === 'foreign') {
-        throw new HistorySearchIndexUnavailableError('the derived history index path holds a foreign database')
-      }
-      // An EXISTING empty database carries no PITH identity. Adopting it would
-      // rewrite a pre-existing non-application database in place, so it is
-      // refused untouched; only a file THIS open created may be initialized.
-      if (state === 'fresh') {
-        throw new HistorySearchIndexUnavailableError(
-          'the derived history index path holds an existing database without the application identity',
-        )
-      }
-      if (state === 'corrupt') {
-        // Our own disposable projection with a corrupt/older schema (including
-        // a pre-release file missing the new columns): preserve the bytes under
-        // a quarantine name and rebuild from the official log.
-        quarantineDatabaseFile(dbPath)
-        created = true
-      }
-    }
+    for (;;) {
+      options.signal?.throwIfAborted()
+      const created = lstatIfExists(dbPath) === undefined
+      if (!created) assertPrivateDatabaseFile(dbPath)
+      assertPrivateSidecars(dbPath)
 
-    let db: DatabaseSync
-    try {
-      db = new DatabaseSync(dbPath)
-      // Secure the main file BEFORE WAL/schema writes: SQLite copies the main
-      // file's mode onto the materialized -wal/-shm sidecars, so a 0644 file
-      // here would create 0644 sidecars before any later chmod could help.
-      if (created) chmodSync(dbPath, 0o600)
-    } catch (error) {
-      if (isCorruptionError(error)) {
-        quarantineDatabaseFile(dbPath)
-        db = new DatabaseSync(dbPath)
-        created = true
-      } else {
-        throw new HistorySearchIndexUnavailableError('the derived history index could not be opened')
-      }
-    }
-    try {
-      db.exec('PRAGMA journal_mode = WAL')
-      db.exec('PRAGMA synchronous = NORMAL')
-      db.exec('PRAGMA busy_timeout = 1000')
-      db.exec('PRAGMA foreign_keys = ON')
-      const schema = inspectSchema(db)
-      if (schema === 'foreign') {
-        db.close()
-        throw new HistorySearchIndexUnavailableError('the derived history index path holds a foreign database')
-      }
-      if (schema === 'fresh' && !created) {
-        db.close()
-        throw new HistorySearchIndexUnavailableError(
-          'the derived history index path holds an existing database without the application identity',
-        )
-      }
-      if (schema === 'corrupt' || (created && schema !== 'fresh')) {
-        db.close()
-        quarantineDatabaseFile(dbPath)
-        return HistorySearchIndex.open({ profileDir: realProfile, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-      }
-      if (schema === 'fresh') {
-        db.exec('BEGIN IMMEDIATE')
+      // Inspect an existing file READ-ONLY first: a foreign database must be
+      // refused without any write (no journal-mode flag, no schema change).
+      let inspected: SchemaState | undefined
+      if (!created) {
+        let probe: DatabaseSync | undefined
         try {
-          db.exec(CREATE_SCHEMA_SQL)
-          db.exec(`PRAGMA application_id = ${String(HISTORY_SEARCH_SQLITE_APPLICATION_ID)}`)
-          db.exec(`PRAGMA user_version = ${String(HISTORY_SEARCH_SQLITE_USER_VERSION)}`)
-          db.exec('COMMIT')
+          probe = new DatabaseSync(dbPath, { readOnly: true })
+          inspected = inspectSchema(probe)
         } catch (error) {
-          try {
-            db.exec('ROLLBACK')
-          } catch {
-            // The primary failure below is the only error that matters.
+          // A WAL that needs recovery can refuse a read-only open; that is not
+          // a corruption verdict. Corruption is quarantined here; any other
+          // failure falls through to the bounded read-write validation once.
+          if (isCorruptionError(error)) {
+            if (quarantined) {
+              throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine', { cause: error })
+            }
+            quarantineDatabaseFile(dbPath)
+            quarantined = true
+            continue
           }
-          db.close()
-          throw error
+        } finally {
+          probe?.close()
+        }
+        if (inspected === 'foreign') {
+          throw new HistorySearchIndexUnavailableError('the derived history index path holds a foreign database')
+        }
+        // An EXISTING empty database carries no PITH identity. Adopting it would
+        // rewrite a pre-existing non-application database in place, so it is
+        // refused untouched; only a file THIS open created may be initialized.
+        if (inspected === 'fresh') {
+          throw new HistorySearchIndexUnavailableError(
+            'the derived history index path holds an existing database without the application identity',
+          )
+        }
+        if (inspected === 'corrupt') {
+          if (quarantined) {
+            throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine')
+          }
+          // Our own disposable projection with a corrupt/older schema (including
+          // a pre-release file missing the new columns): preserve the bytes under
+          // a quarantine name and rebuild from the official log.
+          quarantineDatabaseFile(dbPath)
+          quarantined = true
+          continue
         }
       }
-    } catch (error) {
-      if (error instanceof HistorySearchIndexUnavailableError) throw error
+
+      let db: DatabaseSync | undefined
       try {
-        db.close()
-      } catch {
-        // Already closed by a validation branch above.
+        db = new DatabaseSync(dbPath)
+        // Secure the main file BEFORE WAL/schema writes: SQLite copies the main
+        // file's mode onto the materialized -wal/-shm sidecars, so a 0644 file
+        // here would create 0644 sidecars before any later chmod could help.
+        if (created) chmodSync(dbPath, 0o600)
+        db.exec('PRAGMA journal_mode = WAL')
+        db.exec('PRAGMA synchronous = NORMAL')
+        db.exec('PRAGMA busy_timeout = 1000')
+        db.exec('PRAGMA foreign_keys = ON')
+        if (inspected !== 'ok') {
+          const schema = inspectSchema(db)
+          if (schema === 'foreign') {
+            db.close()
+            db = undefined
+            throw new HistorySearchIndexUnavailableError('the derived history index path holds a foreign database')
+          }
+          if (schema === 'fresh' && !created) {
+            db.close()
+            db = undefined
+            throw new HistorySearchIndexUnavailableError(
+              'the derived history index path holds an existing database without the application identity',
+            )
+          }
+          if (schema === 'corrupt' || (created && schema !== 'fresh')) {
+            db.close()
+            db = undefined
+            if (quarantined) {
+              throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine')
+            }
+            quarantineDatabaseFile(dbPath)
+            quarantined = true
+            continue
+          }
+          if (schema === 'fresh') {
+            db.exec('BEGIN IMMEDIATE')
+            try {
+              db.exec(CREATE_SCHEMA_SQL)
+              db.exec(`PRAGMA application_id = ${String(HISTORY_SEARCH_SQLITE_APPLICATION_ID)}`)
+              db.exec(`PRAGMA user_version = ${String(HISTORY_SEARCH_SQLITE_USER_VERSION)}`)
+              db.exec('COMMIT')
+            } catch (error) {
+              try {
+                db.exec('ROLLBACK')
+              } catch {
+                // The primary failure below is the only error that matters.
+              }
+              throw error
+            }
+          }
+        }
+        // Enabling WAL/schema creation may have materialized sidecars in this
+        // open; they are part of the private file set and must prove it here.
+        assertPrivateSidecars(dbPath)
+        options.signal?.throwIfAborted()
+        return new HistorySearchIndex(dbPath, db)
+      } catch (error) {
+        try {
+          db?.close()
+        } catch {
+          // Already closed by a validation branch above.
+        }
+        if (error instanceof HistorySearchIndexUnavailableError) throw error
+        if (isCorruptionError(error)) {
+          if (quarantined) {
+            throw new HistorySearchIndexUnavailableError('the derived history index is corrupt after quarantine', { cause: error })
+          }
+          quarantineDatabaseFile(dbPath)
+          quarantined = true
+          continue
+        }
+        throw new HistorySearchIndexUnavailableError('the derived history index could not be opened', { cause: error })
       }
-      if (isCorruptionError(error)) {
-        quarantineDatabaseFile(dbPath)
-        return HistorySearchIndex.open({ profileDir: realProfile, ...(options.signal === undefined ? {} : { signal: options.signal }) })
-      }
-      throw new HistorySearchIndexUnavailableError('the derived history index could not be initialized')
     }
-    // Enabling WAL/schema creation may have materialized sidecars in this
-    // open; they are part of the private file set and must prove it here too.
-    assertPrivateSidecars(dbPath)
-    options.signal?.throwIfAborted()
-    return new HistorySearchIndex(dbPath, db)
   }
 
   close(): void {
@@ -807,15 +813,13 @@ export class HistorySearchIndex {
    * Persist the durable source proof of ONE complete cold replay. The stored
    * checkpoint must still hash to exactly the caller's expected terminal
    * checkpoint and must itself be a clean, persisted, fully counted row; the
-   * proof-only transaction additionally proves the private file set at its
-   * start and immediately before COMMIT.
+   * proof-only transaction performs no fallible validation after COMMIT.
    *
    * This function is a durability primitive, not a replay authority: the Host
    * service may only call it from the terminal of a verified complete replay.
    */
   commitSourceProof(expected: HistorySessionCheckpointRow, basis: HistorySourceProofBasis): void {
     this.assertOpen()
-    this.assertProofFileSet()
     this.transaction(() => {
       const row = this.db.prepare('SELECT * FROM history_sessions WHERE session_id = ?')
         .get(expected.sessionId) as unknown as RawSessionRow | undefined
@@ -872,10 +876,6 @@ export class HistorySearchIndex {
     }
     let insertedOccurrences = 0
     let revokedProofs = 0
-    // Fail the batch BEFORE it commits when a sidecar is already unsafe. The
-    // post-commit re-check below remains a second window; a Host that observes
-    // either failure keeps the index closed until a later write proves safety.
-    assertPrivateSidecars(this.path)
     this.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM history_sessions WHERE session_id = ?')
         .get(input.sessionId) as unknown as RawSessionRow | undefined
@@ -948,10 +948,6 @@ export class HistorySearchIndex {
     })
     if (insertedOccurrences > 0) this.contentRevision += 1
     if (revokedProofs > 0) this.proofRevocationCount += revokedProofs
-    // SQLite materializes -wal/-shm on the first write. They inherit the main
-    // file's mode, but the policy is proven here, not assumed: an unsafe sidecar
-    // fails the batch (and therefore the authoritative answer) closed.
-    assertPrivateSidecars(this.path)
   }
 
   /** Update one Session's completeness markers without touching its rows. */

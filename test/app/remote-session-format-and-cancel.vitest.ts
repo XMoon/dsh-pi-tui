@@ -105,7 +105,14 @@ test('released migration-required history refuses implicit fork and failed expli
     generation: runtime.client.connection.generation,
   })
   life.defer(() => allocation.dispose())
-  const lifecycle = new RemoteSessionLifecycle(sessions, runtime.client.connection.generation, runtime.client.remote.workspace, runtime.client.remote.session, allocation)
+  const lifecycle = new RemoteSessionLifecycle(
+    sessions,
+    runtime.client.connection.generation,
+    runtime.client.remote.workspace,
+    runtime.client.remote.session,
+    allocation,
+    () => 'current',
+  )
   const forked = await lifecycle.fork({ sourceSessionId: String(migrationId) })
   assert.equal(forked.outcome.kind, 'rejected')
   if (forked.outcome.kind !== 'rejected') assert.fail('implicit migration through fork')

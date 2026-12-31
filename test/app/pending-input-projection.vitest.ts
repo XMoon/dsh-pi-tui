@@ -56,7 +56,7 @@ test('both readers preserve official placement, order and user correlation indep
   }
 })
 
-test('Remote snapshots detach and freeze Client-owned nested content', () => {
+test('Remote snapshots shallow-freeze the content array without deep-cloning nested items', () => {
   const generation = createObservableGenerationHarness()
   const content = text('original')
   const reader = new RemotePendingInputReader(source(face({
@@ -66,10 +66,13 @@ test('Remote snapshots detach and freeze Client-owned nested content', () => {
   assert.ok(snapshot)
   assert.deepEqual(snapshot.items[0]?.content, text('original'))
   assert.ok(Object.isFrozen(snapshot.items[0]?.content))
-  assert.ok(Object.isFrozen(snapshot.items[0]?.content[0]))
-  content[0]!.text = 'changed'
-  assert.deepEqual(snapshot.items[0]?.content, text('original'))
-  assert.deepEqual(reader.snapshot('session-a')?.items[0]?.content, text('changed'))
+  assert.ok(Object.isFrozen(snapshot.items))
+  assert.notEqual(snapshot.items[0]?.content, content, 'the top-level content array is a separate view')
+  assert.equal(snapshot.items[0]?.content[0], content[0],
+    'already-materialized nested items are shared, not structured-cloned')
+  assert.equal(Object.isFrozen(content[0]), false, 'nested source items are not recursively frozen')
+  content.push({ type: 'text', text: 'appended' })
+  assert.equal(snapshot.items[0]?.content.length, 1, 'the frozen content view keeps its original length')
 })
 
 test('Remote absence of a projection baseline is empty, not an unavailable Session', () => {

@@ -429,6 +429,29 @@ test('archiveUnused maps Host archived, kept and explicit failure outcomes', asy
   }
 })
 
+test('archiveUnused refuses malformed or unknown archived flags as indeterminate', async () => {
+  for (const value of [
+    null,
+    undefined,
+    {},
+    { archived: 'true' },
+    { archived: 1 },
+    { archived: null },
+  ]) {
+    const h = createHarness({
+      namespace: createNamespace(undefined, async () => ({
+        ok: true,
+        value: value as never,
+      })).namespace,
+    })
+    const outcome = await h.port.archiveUnused('side-1')
+    assert.equal(outcome.kind, 'indeterminate', JSON.stringify(value))
+    if (outcome.kind === 'indeterminate') {
+      assert.match(outcome.message, /invalid archived flag/u)
+    }
+  }
+})
+
 test('archiveUnused respects preconditions, cancellation, thrown errors and indeterminate outcomes', async () => {
   const requests: unknown[] = []
   let resolveArchive!: (result: ArchiveResult) => void

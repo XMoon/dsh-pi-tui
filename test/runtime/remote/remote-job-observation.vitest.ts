@@ -354,6 +354,27 @@ test('stop keeps every UNPROVEN settlement indeterminate (unknown != proven refu
   }
 })
 
+test('stop maps malformed or unknown successful outcome values to indeterminate', async () => {
+  for (const value of [
+    null,
+    undefined,
+    {},
+    { outcome: 'stopped' },
+    { outcome: true },
+    { outcome: null },
+  ]) {
+    const jobs = jobsFixture()
+    const port = new RemoteJobObservationPort(jobs)
+    jobs.setKill({ ok: true, value: value as never })
+    const outcome = await port.stop('s1', 'job-1')
+    assert.equal(outcome.kind, 'indeterminate', JSON.stringify(value))
+    if (outcome.kind === 'indeterminate') {
+      assert.match(outcome.message, /invalid outcome/u)
+    }
+    assert.equal(jobs.killCalls.length, 1, 'a malformed settlement is never replayed')
+  }
+})
+
 test('a late re-release of a closed observer cannot tear down its successor', () => {
   const jobs = jobsFixture()
   jobs.setRows('s1', [row()])

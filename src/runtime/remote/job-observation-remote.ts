@@ -190,7 +190,10 @@ export class RemoteJobObservationPort implements JobObservationPort {
   async stop(sessionId: string, jobId: string): Promise<JobStopOutcome> {
     const result = await this.jobs.kill(sessionId, jobId)
     if (result.ok) {
-      return result.value.outcome === 'requested' ? { kind: 'requested' } : { kind: 'already-finished' }
+      const value = result.value as { readonly outcome?: unknown } | null | undefined
+      if (value?.outcome === 'requested') return { kind: 'requested' }
+      if (value?.outcome === 'already-finished') return { kind: 'already-finished' }
+      return { kind: 'indeterminate', message: 'job kill returned an invalid outcome' }
     }
     return classifyJobStopFailure(result.error)
   }

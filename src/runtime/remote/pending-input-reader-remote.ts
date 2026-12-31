@@ -80,25 +80,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Freeze JSON-shaped wire data so Client-owned nested values never escape. */
-function freezePlainTree<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value
-  if (Array.isArray(value)) {
-    for (const item of value) freezePlainTree(item)
-    return Object.freeze(value)
-  }
-  const prototype = Object.getPrototypeOf(value)
-  if (prototype !== Object.prototype && prototype !== null) return value
-  for (const child of Object.values(value as Record<string, unknown>)) freezePlainTree(child)
-  return Object.freeze(value)
-}
-
-/** Detach one inbox message's content before it crosses the port. */
-function detachedContent(content: readonly unknown[]): readonly unknown[] {
-  const clone = structuredClone(content) as unknown[]
-  return freezePlainTree(clone)
-}
-
 /** Read the `source` field off one structurally-read inbox message. */
 function messageSource(message: unknown): unknown {
   return typeof message === 'object' && message !== null
@@ -138,7 +119,7 @@ function itemOf(message: unknown, placement: PendingInputPlacement): PendingInpu
   return {
     id: message.id,
     placement,
-    content: detachedContent(message.content),
+    content: Object.freeze([...message.content]),
     ...(rpcId === undefined ? {} : { rpcId }),
   }
 }
@@ -204,6 +185,6 @@ export class RemotePendingInputReader implements PendingInputReader {
     for (const message of nextStep) {
       items.push(itemOf(message, isUserSource(messageSource(message)) ? 'steering' : 'context'))
     }
-    return { running, items }
+    return { running, items: Object.freeze(items) }
   }
 }

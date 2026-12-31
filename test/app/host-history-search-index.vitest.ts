@@ -151,7 +151,7 @@ test('a corrupt own database is quarantined instead of deleted and a fresh index
   }
 })
 
-test('a symlinked index file or a non-private directory refuses the derived index', (t) => {
+test('a symlinked index file refuses the derived index while an existing 0755 parent directory is accepted', (t) => {
   const dir = profileDir(t)
   const target = join(dir, 'elsewhere.sqlite')
   writeFileSync(target, '', { mode: 0o600 })
@@ -168,10 +168,16 @@ test('a symlinked index file or a non-private directory refuses the derived inde
   const second = profileDir(t)
   mkdirSync(join(second, '.dsh-pi-tui'), { recursive: true, mode: 0o755 })
   chmodSync(join(second, '.dsh-pi-tui'), 0o755)
-  assert.throws(
-    () => HistorySearchIndex.open({ profileDir: second }),
-    (error: unknown) => error instanceof HistorySearchIndexUnavailableError,
-  )
+  const accepted = HistorySearchIndex.open({ profileDir: second })
+  try {
+    seed(accepted, 's1', [occurrence('m1', 'private files below a 0755 parent', 1000, '/repo/a')])
+    assert.equal(lstatSync(join(second, '.dsh-pi-tui', 'history-search')).mode & 0o077, 0)
+    for (const path of [accepted.path, accepted.path + '-wal', accepted.path + '-shm']) {
+      assert.equal(lstatSync(path).mode & 0o077, 0)
+    }
+  } finally {
+    accepted.close()
+  }
 })
 
 test('the checkpoint + occurrence rows commit atomically and refuse a moved base seq', (t) => {
@@ -902,65 +908,55 @@ test('a proof requires the exact clean persisted checkpoint and exact contract v
   }
 })
 
-test('proof-only transactions fail closed on unsafe or unmaterialized sidecars', (t) => {
+test('a sidecar mode change after COMMIT never turns a committed batch into an error', (t) => {
   const dir = profileDir(t)
   const index = HistorySearchIndex.open({ profileDir: dir })
   const { wal, dbPath } = historyPaths(dir)
   try {
     seed(index, 's-a', [occurrence('m1', 'body', 1000, '/repo/a')], { nextSeq: 10, lastEventHash: 'tail' })
-    const checkpoint = index.checkpointOf('s-a')!
     assert.ok(existsSync(wal), 'the WAL is materialized by the previous write')
 
-    // Pre-transaction safety check: an unsafe sidecar refuses the proof.
-    chmodSync(wal, 0o644)
-    assert.throws(() => index.commitSourceProof(checkpoint, sourceBasis()), /not private/u)
-    assert.equal(index.sourceProofOf('s-a'), undefined)
-    chmodSync(wal, 0o600)
-    index.commitSourceProof(checkpoint, sourceBasis())
-    assert.ok(index.sourceProofOf('s-a') !== undefined)
-
-    // A successful proof commit is durable: closing and reopening the index
-    // reads the SAME row (there is no fallible post-COMMIT validation window).
+    // Simulate the sidecar mode changing only AFTER the SQLite transaction has
+    // committed. The commit must stay reported as committed so the caller's
+    // in-memory witness matches the persisted checkpoint.
+    const internals = index as unknown as { transaction<T>(work: () => T): T }
+    const original = internals.transaction
+    let changed = false
+    internals.transaction = function afterCommitSidecarChange<T>(work: () => T): T {
+      const result = original.call(index, work) as T
+      if (!changed) {
+        changed = true
+        chmodSync(wal, 0o644)
+      }
+      return result
+    }
+    try {
+      index.commitBatch({
+        sessionId: 's-a',
+        headerHash: sessionHeaderHash({ id: 's-a' }),
+        inheritedCut: 0,
+        baseNextSeq: 10,
+        nextSeq: 11,
+        headerCwd: '/repo/a',
+        effectiveCwd: '/repo/a',
+        lastEventHash: 'next-tail',
+        sourceState: 'persisted',
+        uncertainSourcesDelta: 0,
+        occurrences: [occurrence('m2', 'next prompt', 2000, '/repo/a', 10)],
+      })
+    } finally {
+      internals.transaction = original
+      chmodSync(wal, 0o600)
+    }
+    assert.equal(changed, true)
+    assert.equal(index.checkpointOf('s-a')?.nextSeq, 11)
+    assert.equal(index.occurrence('s-a', 'm2')?.content, 'next prompt')
     index.close()
     const reopened = HistorySearchIndex.open({ profileDir: dir })
     try {
-      assert.equal(reopened.sourceProofOf('s-a')?.sourceRevision, 'rev-1')
-      // In-transaction safety failure: make the sidecar unsafe only after the
-      // pre-check. The transaction must roll the proof insert back.
-      reopened.resetSession('s-a')
-      seed(reopened, 's-a', [occurrence('m1', 'body', 1000, '/repo/a')], { nextSeq: 10, lastEventHash: 'tail' })
-      const second = reopened.checkpointOf('s-a')!
-      const internals = reopened as unknown as {
-        transaction<T>(work: () => T): T
-      }
-      const original = internals.transaction
-      let injected = false
-      internals.transaction = function injectUnsafeSidecar<T>(work: () => T): T {
-        return original.call(reopened, () => {
-          if (!injected) {
-            injected = true
-            chmodSync(wal, 0o644)
-          }
-          return work()
-        }) as T
-      }
-      try {
-        assert.throws(() => reopened.commitSourceProof(second, sourceBasis('d'.repeat(64), 'rev-2')), /not private/u)
-      } finally {
-        internals.transaction = original
-        chmodSync(wal, 0o600)
-      }
-      assert.equal(injected, true)
-      assert.equal(reopened.sourceProofOf('s-a'), undefined, 'the in-transaction failure must roll the proof back')
+      assert.equal(reopened.checkpointOf('s-a')?.nextSeq, 11)
     } finally {
       reopened.close()
-    }
-    // The partial insert is never reused after a reopen.
-    const final = HistorySearchIndex.open({ profileDir: dir })
-    try {
-      assert.equal(final.sourceProofOf('s-a'), undefined)
-    } finally {
-      final.close()
     }
   } finally {
     if (existsSync(wal)) chmodSync(wal, 0o600)

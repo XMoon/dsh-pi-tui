@@ -243,6 +243,7 @@ async function mountWindow(
     client.remote.workspace,
     client.remote.session,
     allocation,
+    () => 'current',
   )
   return { client, lifecycle, allocation }
 }

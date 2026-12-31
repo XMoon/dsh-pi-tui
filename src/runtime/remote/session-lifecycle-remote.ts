@@ -354,8 +354,8 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
   private readonly generation: RemoteConnectionGenerationSource
   private readonly workspace: RemoteWorkspaceNamespaceLike
   private readonly sessionList: RemoteSessionListSourceLike
-  /** SB-3: the Client-root archive fact. The split Client always supplies it;
-   *  an omitted capability admits (no archive feature exists without it). */
+  /** SB-3: the Client-root archive fact. An omitted capability cannot prove
+   *  the target is current, so it fails closed as `unknown`. */
   private readonly archiveEligibility: (sessionId: string) => SessionArchiveEligibility
   /** The ONE root observation change subscription for an UNKNOWN archive
    *  view. The open admission waits on this SAME root, never a second follow. */
@@ -386,7 +386,7 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     this.workspace = workspace
     this.sessionList = sessionList
     this.allocation = allocation
-    this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.archiveEligibility = archiveEligibility ?? (() => 'unknown')
     this.archiveSubscribe = archiveSubscribe
     this.archiveTerminal = archiveTerminal
   }
@@ -755,9 +755,9 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       // admit it through the public official catalogue (at most two sequential
       // refreshes, never polling, never a second create).
       const admission = await this.admitCatalogue(actualId, captured, request.signal)
-      if (admission !== 'admitted') {
+      if (admission.kind !== 'admitted') {
         scope.abort(grant)
-        if (admission === 'superseded') {
+        if (admission.kind === 'superseded') {
           return { ownership: 'superseded', outcome: { kind: 'created', handle: { session: { id: actualId } } } }
         }
         return {
@@ -767,7 +767,9 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
             sessionId: actualId,
             error: {
               code: 'session/reconcile-failed',
-              message: 'the published Session could not be admitted into Client state: the official catalogue does not list it',
+              message: admission.reason === undefined
+                ? 'the published Session could not be admitted into Client state: the official catalogue does not list it'
+                : `the published Session could not be admitted into Client state: the official catalogue refresh failed: ${admission.reason}`,
             },
           },
         }
@@ -875,21 +877,25 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
     sessionId: string,
     captured: unknown,
     signal: AbortSignal | undefined,
-  ): Promise<'admitted' | 'superseded' | 'failed'> {
+  ): Promise<
+    | { readonly kind: 'admitted' }
+    | { readonly kind: 'superseded' }
+    | { readonly kind: 'failed'; readonly reason?: string }
+  > {
     const member = (): boolean => this.sessions.list.getSnapshot().ids.some(id => String(id) === sessionId)
-    if (member()) return 'admitted'
+    if (member()) return { kind: 'admitted' }
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
+      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return { kind: 'superseded' }
       try {
         await this.sessions.refresh()
-      } catch {
-        if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
-        return 'failed'
+      } catch (error) {
+        if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return { kind: 'superseded' }
+        return { kind: 'failed', reason: remoteFailureMessage(error) }
       }
-      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return 'superseded'
-      if (member()) return 'admitted'
+      if (isAborted(signal) || !Object.is(captured, this.generation.getSnapshot())) return { kind: 'superseded' }
+      if (member()) return { kind: 'admitted' }
     }
-    return 'failed'
+    return { kind: 'failed' }
   }
 
   async open(request: OpenSessionRequest): Promise<OpenResult> {
@@ -912,8 +918,8 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       if (!Object.is(captured, this.generation.getSnapshot())) {
         return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
       }
-      if (archiveCurrent()) return undefined
       const state = this.archiveEligibility(request.sessionId)
+      if (state === 'current') return undefined
       return {
         ownership: 'current',
         outcome: {
@@ -1063,30 +1069,6 @@ export class RemoteSessionLifecycle implements SessionLifecycle {
       return {
         ownership: 'current',
         outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, knownAfter, true) },
-      }
-    }
-    // Final opened cut: read the SAME root fact after the last acquire await
-    // and before the opened result is handed to the caller's publication.
-    // Unknown is not an archive proof, so it refuses exactly like archived.
-    // A lost generation/abort keeps the EXISTING opened-indeterminate
-    // classification (the official open may already have reached `open`).
-    if (isAborted(request.signal) || !Object.is(captured, this.generation.getSnapshot())) {
-      const stateAtLoss = owner.openState()
-      this.releaseThenAbort(owner, abandonGrant, 'open currentness loss')
-      if (stateAtLoss.openState === 'open') {
-        return {
-          ownership: 'superseded',
-          outcome: { kind: 'opened', handle: { session: { id: request.sessionId } } },
-        }
-      }
-      return { ownership: 'superseded', outcome: { kind: 'cancelled' } }
-    }
-    const finalState = this.archiveEligibility(request.sessionId)
-    if (finalState !== 'current') {
-      this.releaseThenAbort(owner, abandonGrant, 'open final archive refusal')
-      return {
-        ownership: 'current',
-        outcome: { kind: 'unavailable', message: archiveOpenRefusal(request.sessionId, finalState, true) },
       }
     }
     const opened = owner.openState()

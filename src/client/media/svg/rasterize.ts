@@ -26,7 +26,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { admitSvg } from '../../../domain/visual/svg-admission.ts'
+import { admitSvg, type SvgAdmissionOk } from '../../../domain/visual/svg-admission.ts'
 import { createRequire } from 'node:module'
 import { performance } from 'node:perf_hooks'
 import {
@@ -88,7 +88,12 @@ export function isRetryableRasterFailure(error: unknown): boolean {
 /** The injectable rasterizer seam (the loader owns dedupe and stale fences). */
 export type SvgRasterize = (
   source: string,
-  options: { readonly targetWidth: number; readonly signal: AbortSignal },
+  options: {
+    readonly targetWidth: number
+    readonly signal: AbortSignal
+    /** The verified admission already carried by an admitted SVG source. */
+    readonly admission?: SvgAdmissionOk
+  },
 ) => Promise<SvgRasterResult>
 
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024
@@ -231,10 +236,11 @@ export function createSvgRasterizer(spawnProcess: SpawnProcess = spawn): SvgRast
     if (!isolatedSvgRasterSupported()) {
       throw new SvgRasterFailure('unavailable', 'SVG rasterization requires a supported isolated child platform; this platform uses the text/source fallback')
     }
-    // Re-run the bounded admission to obtain the EXACT source-declared
-    // viewport, then refuse an over-budget canvas BEFORE spawning the native
-    // child (the post-render IHDR check remains the last line of defense).
-    const admission = admitSvg(source)
+    // Use a carried verified admission instead of re-running the full SAX
+    // security/budget parse; otherwise admit to obtain the exact viewport.
+    // Refuse an over-budget canvas BEFORE spawning the native child (the
+    // post-render IHDR check remains the last line of defense).
+    const admission = options.admission ?? admitSvg(source)
     if (!admission.ok) {
       throw new SvgRasterFailure('rejected', `SVG rasterizer rejected the document: ${admission.reason}`)
     }

@@ -48,7 +48,10 @@ interface Harness {
 
 function harness(
   archiveEligibility?: (sessionId: string) => import('../../../src/runtime/session-workspace-facts-port.ts').SessionArchiveEligibility,
-  options: { readonly selectModelByUser?: RemoteSubagentSource['selectModelByUser'] } = {},
+  options: {
+    readonly selectModelByUser?: RemoteSubagentSource['selectModelByUser']
+    readonly omitArchiveEligibility?: boolean
+  } = {},
 ): Harness {
   const promptCalls: PromptCall[] = []
   const interruptCalls: { child: string }[] = []
@@ -89,7 +92,11 @@ function harness(
     subscribe: () => () => {},
   }
   return {
-    port: new RemoteSubagentPort(source, archiveEligibility, generationSource),
+    port: new RemoteSubagentPort(
+      source,
+      options.omitArchiveEligibility === true ? undefined : (archiveEligibility ?? (() => 'current')),
+      generationSource,
+    ),
     promptCalls,
     interruptCalls,
     selectModelCalls,
@@ -151,6 +158,16 @@ test('an archived child or its real ancestor is rejected before the official pro
     { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
     context(),
   )).kind, 'ok')
+})
+
+test('a missing archiveEligibility capability fails closed as unknown before prompt dispatch', async () => {
+  const h = harness(undefined, { omitArchiveEligibility: true })
+  const outcome = await h.port.prompt(
+    { parentSessionId: 'parent-1', childSessionId: 'child-1', delivery: 'queue', content: [{ type: 'text', text: 'hello' }] },
+    context(),
+  )
+  assert.deepEqual(outcome, { kind: 'rejected', reason: { kind: 'archived', reason: 'unknown' } })
+  assert.deepEqual(h.promptCalls, [], 'a missing archive fact never reaches the official child inbox')
 })
 
 test('each human submit mints a fresh pre-call request identity', async () => {

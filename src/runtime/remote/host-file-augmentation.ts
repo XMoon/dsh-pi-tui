@@ -314,6 +314,9 @@ export async function listPiTuiHostFileReferences(
   // Session's EFFECTIVE working directory ON THE HOST (never a Client cwd, and
   // never the immutable header once `working_directory` moved the Session) and
   // discover inside that scope with the shared TS8-A path/query machinery.
-  const workspaceCwd = effectiveAgentCwd(deps.workingDirectory, agent) ?? process.cwd()
+  const workspaceCwd = effectiveAgentCwd(deps.workingDirectory, agent)
+  if (workspaceCwd === undefined || workspaceCwd === '') {
+    return { kind: 'unavailable', reason: 'the Session working directory is unavailable' }
+  }
   return listPiTuiExplicitHostFileReferences(workspaceCwd, query, signal, deps)
 }

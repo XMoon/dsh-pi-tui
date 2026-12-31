@@ -138,7 +138,7 @@ export class RemoteSubagentPort implements SubagentPort {
     generation: RemoteConnectionGenerationSource,
   ) {
     this.subagents = subagents
-    this.archiveEligibility = archiveEligibility ?? (() => 'current')
+    this.archiveEligibility = archiveEligibility ?? (() => 'unknown')
     this.generation = generation
   }
 

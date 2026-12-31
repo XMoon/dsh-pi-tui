@@ -21,6 +21,11 @@ import { admitSvg } from '../../src/domain/visual/svg-admission.ts'
 import { SvgThumbnail } from '../../src/tui/components/media/svg-thumbnail.ts'
 import type { ImageGraphics, PixelBody } from '../../src/tui/graphics/native-image.ts'
 
+vi.mock('../../src/domain/visual/svg-admission.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/domain/visual/svg-admission.ts')>()
+  return { ...actual, admitSvg: vi.fn(actual.admitSvg) }
+})
+
 const SVG_SOURCE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32">'
   + '<rect width="64" height="32" fill="#3b82f6"/>'
   + '<text x="4" y="20" font-size="12" fill="#ffffff">Gateway</text></svg>'
@@ -354,6 +359,44 @@ function scriptedRasterChild(tick: (ms: number) => void): {
     },
   }
 }
+
+test('a carried verified SVG admission skips the rasterizer\'s second SAX parse', async () => {
+  const admission = admitSvg(SVG_SOURCE)
+  assert.equal(admission.ok, true)
+  if (!admission.ok) return
+  vi.mocked(admitSvg).mockClear()
+
+  const stdout = new PassThrough()
+  const stderr = new PassThrough()
+  const stdin = new PassThrough()
+  const listeners = new EventEmitter()
+  const child = {
+    stdout,
+    stderr,
+    stdin,
+    kill: () => true,
+    on: (event: string, listener: (...args: unknown[]) => void): void => {
+      listeners.on(event, listener)
+    },
+  }
+  const rasterize = createSvgRasterizer((() => child) as unknown as typeof spawn)
+  const pending = rasterize(SVG_SOURCE, {
+    targetWidth: 1,
+    signal: new AbortController().signal,
+    admission,
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  stdout.write(JSON.stringify({ ok: true, png: TINY_PNG_BASE64 }))
+  stdout.end()
+  stderr.end()
+  await new Promise(resolve => setImmediate(resolve))
+  listeners.emit('exit', 0, null)
+  listeners.emit('close', 0, null)
+  const result = await pending
+  assert.equal(result.base64, TINY_PNG_BASE64)
+  assert.equal(vi.mocked(admitSvg).mock.calls.length, 0,
+    'a carried admission avoids the second full SAX security/budget parse')
+})
 
 test('the raster timeout renders the worker milestones in the order the parent observed them', { skip: nativeRasterSkip, timeout: 25000 }, async (t) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
