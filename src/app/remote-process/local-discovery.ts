@@ -45,7 +45,11 @@ import {
   type KernelProcessIdentity,
   type Win32KernelProcessIdentity,
 } from '../../runtime/native-process/identity.ts'
-import { win32PrivateFileStatus } from '../../runtime/native-process/win32.ts'
+import {
+  win32BridgeDiagnostic,
+  win32BridgeDiagnosticText,
+  win32PrivateFileStatus,
+} from '../../runtime/native-process/win32.ts'
 import { spawnHostCandidate, startManagedHostCandidate, type HostStartOptions } from './local-host-manager.ts'
 import { parseLocalBindOrigin } from '../../runtime/remote/network-policy.ts'
 
@@ -590,6 +594,16 @@ export function assertHostPublicationIdentity(record: LocalInstanceRecord, scope
   }
 }
 
+/** The native bridge could not classify a managed scope file; this is not
+ *  evidence that the file is missing or unsafe. */
+function win32FileAvailabilityError(label: string): LocalScopeError {
+  return new LocalScopeError(
+    'LOCAL_FILE_UNAVAILABLE',
+    `local discovery: ${label} is unavailable (${win32BridgeDiagnosticText() ?? 'NATIVE_UNAVAILABLE'})`,
+    win32BridgeDiagnostic(),
+  )
+}
+
 /**
  * Read one managed scope file with `O_NOFOLLOW`, a regular-file/type check and a
  * hard byte cap. The user's existing owner/mode is NOT a read policy; the
@@ -601,6 +615,7 @@ function readPrivateJsonFile(path: string, maxBytes: number, label: string, dshA
   if (process.platform === 'win32') {
     const status = win32PrivateFileStatus(path, dshAnchor)
     if (status === 'missing') return undefined
+    if (status === 'unavailable') throw win32FileAvailabilityError(label)
     if (status !== 'private') {
       throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: ${label} must be a private regular file`)
     }
@@ -1108,13 +1123,17 @@ function writePrivateJsonFile(path: string, value: unknown): void {
   const text = `${JSON.stringify(value)}\n`
   const temp = join(dirname(path), `.${basename(path)}.${String(process.pid)}.${randomUUID()}.tmp`)
   if (process.platform === 'win32') {
-    if (win32PrivateFileStatus(path) === 'unsafe') {
+    const targetStatus = win32PrivateFileStatus(path)
+    if (targetStatus === 'unavailable') throw win32FileAvailabilityError(basename(path))
+    if (targetStatus === 'unsafe') {
       throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: ${basename(path)} has a foreign or non-private existing target`)
     }
     let fd: number | undefined
     try {
       fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600)
-      if (win32PrivateFileStatus(temp) !== 'private') {
+      const tempStatus = win32PrivateFileStatus(temp)
+      if (tempStatus === 'unavailable') throw win32FileAvailabilityError(basename(path))
+      if (tempStatus !== 'private') {
         throw new LocalScopeError('LOCAL_FILE_UNSAFE', `local discovery: ${basename(path)} cannot inherit a private file boundary`)
       }
       writeFileSync(fd, text, 'utf8')
@@ -1178,7 +1197,13 @@ export function cleanupOwnedFiles(scope: LocalScope, instanceId: string): void {
   for (const file of [REGISTRY_FILE, LAUNCH_FILE]) {
     const path = join(scope.dir, file)
     try {
-      if (process.platform === 'win32' && win32PrivateFileStatus(path) !== 'private') continue
+      if (process.platform === 'win32') {
+        const status = win32PrivateFileStatus(path)
+        // `unavailable` is a bridge-load failure, not a file classification:
+        // fall through to the exact instanceId ownership check below instead of
+        // silently treating the path as absent or foreign.
+        if (status === 'missing' || status === 'unsafe') continue
+      }
       const value = JSON.parse(readFileSync(path, 'utf8')) as { readonly instanceId?: unknown }
       if (value.instanceId === instanceId) unlinkSync(path)
     } catch {

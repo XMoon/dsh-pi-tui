@@ -461,6 +461,7 @@ export class FooterConfiguratorPanel implements Component {
     void Promise.resolve() // allowlist: the panel is the chain's terminal sink — .then closes on success, .catch keeps the editor open (never rejects unhandled)
       .then(() => this.onSave(layout, customItems))
       .then(() => {
+        if (this.disposed) return
         // Success: the host wrapper has already closed the overlay after
         // the persistence resolved (PR E §9). Reset the flag for the
         // disposed-panel edge (a close() that did not dispose us).
@@ -468,6 +469,7 @@ export class FooterConfiguratorPanel implements Component {
         this.saveError = undefined
       })
       .catch((error: unknown) => {
+        if (this.disposed) return
         // Failure: the overlay stays open, the draft is untouched, dirty stays
         // true, and the rejection is surfaced here because not every
         // integration path notifies before rejecting.

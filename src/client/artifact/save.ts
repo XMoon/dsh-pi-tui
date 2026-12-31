@@ -72,13 +72,19 @@ function hardlinkUnsupported(error: unknown): boolean {
  *  complete temp file into a target created with O_CREAT|O_EXCL (`wx`), so an
  *  existing file or symlink is never replaced and write errors keep their real
  *  errno. A caught failure removes the partial target; a process crash during
- *  the copy is not crash-atomic because this volume has no hard links. */
-async function copyToExclusiveTarget(tempPath: string, target: string): Promise<void> {
+ *  the copy is not crash-atomic because this volume has no hard links.
+ *  Cancellation before or during the copy removes the partial target. */
+async function copyToExclusiveTarget(tempPath: string, target: string, signal: AbortSignal): Promise<void> {
+  const abortIfCancelled = (): void => {
+    if (signal.aborted) throw cancellationError('artifact save aborted')
+  }
   let source: FileHandle | undefined
   let destination: FileHandle | undefined
   let targetCreated = false
   try {
+    abortIfCancelled()
     source = await open(tempPath, 'r')
+    abortIfCancelled()
     try {
       destination = await open(target, 'wx')
     } catch (error) {
@@ -90,12 +96,15 @@ async function copyToExclusiveTarget(tempPath: string, target: string): Promise<
     targetCreated = true
     const buffer = new Uint8Array(64 * 1024)
     for (;;) {
+      abortIfCancelled()
       const { bytesRead } = await source.read(buffer, 0, buffer.byteLength, null)
       if (bytesRead === 0) break
       await writeAll(destination, buffer.subarray(0, bytesRead))
     }
+    abortIfCancelled()
     await destination.close()
     destination = undefined
+    abortIfCancelled()
     targetCreated = false
   } catch (error) {
     if (destination !== undefined) {
@@ -123,7 +132,7 @@ async function copyToExclusiveTarget(tempPath: string, target: string): Promise<
  * atomically; on Windows a rename onto an existing file fails, so the old
  * target is removed and the rename retried once (the temp file is complete —
  * the final artifact is never partial). */
-async function commitRename(tempPath: string, target: string, overwrite: boolean): Promise<void> {
+async function commitRename(tempPath: string, target: string, overwrite: boolean, signal: AbortSignal): Promise<void> {
   if (!overwrite) {
     try {
       await link(tempPath, target)
@@ -133,7 +142,7 @@ async function commitRename(tempPath: string, target: string, overwrite: boolean
         throw new Error(`artifact save: target appeared after the collision check: ${target}`, { cause: error })
       }
       if (hardlinkUnsupported(error)) {
-        await copyToExclusiveTarget(tempPath, target)
+        await copyToExclusiveTarget(tempPath, target, signal)
         try { await unlink(tempPath) } catch { /* best-effort: the artifact is committed */ }
         return
       }
@@ -271,7 +280,7 @@ export async function streamToFile(
     // A cancellation that landed after the last chunk must still prevent
     // the commit (the final artifact is never written for a cancelled save).
     if (signal.aborted) throw cancellationError('artifact save aborted')
-    await commitRename(tempPath, target, overwrite)
+    await commitRename(tempPath, target, overwrite, signal)
     return target
   } catch (error) {
     // An open failure leaves the producer unconsumed (the lock is still
@@ -321,7 +330,7 @@ export async function writeTextAtomically(
     await handle.close()
     handle = undefined
     if (signal.aborted) throw cancellationError('artifact save aborted')
-    await commitRename(tempPath, target, overwrite)
+    await commitRename(tempPath, target, overwrite, signal)
     return target
   } catch (error) {
     if (handle !== undefined) {
