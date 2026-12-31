@@ -1603,7 +1603,7 @@ test('a bar-only Footer grant refuses ← inside a sub-page (it is not the root)
   app.stop()
 })
 
-test('closing during an in-flight save is safe (no unhandled rejection)', async () => {
+test('closing during an in-flight save leaves the disposed page untouched (no unhandled rejection)', async () => {
   const { vt, app } = startApp(100, 30)
   let attempts = 0
   let release: (() => void) | undefined
@@ -1620,8 +1620,42 @@ test('closing during an in-flight save is safe (no unhandled rejection)', async 
   await vi.waitFor(() => assert.equal(attempts, 1))
   page.close() // e.g. a session switch disposes the page mid-write
   release?.()
-  await vi.waitFor(() => assert.equal(page.model.state().saving, false))
+  // One event-loop turn drains the save promise's reaction microtasks.
+  await new Promise<void>(resolve => { setImmediate(resolve) })
   assert.equal(page.panel.isDisposed(), true)
+  assert.equal(page.model.state().saving, true, 'a late success settlement does not mutate the disposed page model')
+  app.stop()
+})
+
+test('a save rejection settling after disposal writes no error and requests no repaint', async () => {
+  const { vt, app } = startApp(100, 30)
+  let attempts = 0
+  let rejectSave!: (error: Error) => void
+  const gate = new Promise<void>((_, reject) => { rejectSave = reject })
+  const page = openPage(vt, app, {
+    model: new FooterConfiguratorModel(DEFAULT_FOOTER_LAYOUT, app.getFooterItemRegistry()),
+    registry: app.getFooterItemRegistry(),
+    onSave: () => { attempts += 1; return gate },
+    onCancel: () => {},
+  })
+  await vt.waitForRender()
+  await makeDirty(vt)
+  vt.sendInput('s')
+  await vi.waitFor(() => assert.equal(attempts, 1))
+  page.close()
+  const originalRequestRender = app.requestRender
+  let repaints = 0
+  app.requestRender = () => { repaints += 1 }
+  try {
+    rejectSave(new Error('write failed'))
+    // One event-loop turn drains the save promise's reaction microtasks.
+    await new Promise<void>(resolve => { setImmediate(resolve) })
+    assert.equal(page.panel.isDisposed(), true)
+    assert.equal(page.model.state().saving, true, 'a late failure does not mutate the disposed page model')
+    assert.equal(repaints, 0, 'a late failure never requests a repaint')
+  } finally {
+    app.requestRender = originalRequestRender
+  }
   app.stop()
 })
 

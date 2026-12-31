@@ -37,7 +37,10 @@ process.env.NO_COLOR = ''
 process.env.FORCE_COLOR = ''
 process.env.CI = ''
 
-const linkState = vi.hoisted(() => ({ failure: undefined as NodeJS.ErrnoException | undefined }))
+const linkState = vi.hoisted(() => ({
+  failure: undefined as NodeJS.ErrnoException | undefined,
+  onSourceRead: undefined as (() => void) | undefined,
+}))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   return {
@@ -46,6 +49,20 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (linkState.failure !== undefined) throw linkState.failure
       return await actual.link(existingPath, newPath)
     },
+    open: (async (...args: unknown[]) => {
+      const handle = await (actual.open as unknown as (...openArgs: unknown[]) => Promise<import('node:fs/promises').FileHandle>)(...args)
+      if (args[1] === 'r' && linkState.onSourceRead !== undefined) {
+        const hook = linkState.onSourceRead
+        const originalRead = handle.read.bind(handle)
+        handle.read = (async (buffer: Uint8Array, offset: number, length: number, position: number | null) => {
+          const result = await originalRead(buffer, offset, length, position)
+          linkState.onSourceRead = undefined
+          hook()
+          return result
+        }) as typeof handle.read
+      }
+      return handle
+    }) as typeof actual.open,
   }
 })
 
@@ -54,6 +71,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 const { started: startedApps, disposeAll: disposeStartedApps } = createAppLifecycleGuard<TuiApp>()
 afterEach(() => {
   linkState.failure = undefined
+  linkState.onSourceRead = undefined
   disposeStartedApps()
 })
 
@@ -661,6 +679,32 @@ test('hardlink-less volumes commit through exclusive create without overwriting'
     } finally {
       linkState.failure = undefined
     }
+  }
+})
+
+test('hardlink-less fallback copy observes cancellation during the copy and removes the target', async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const dir = life.tempDir('dsh-sink-fallback-abort-')
+  const target = join(dir, 'out.zip')
+  const controller = new AbortController()
+  linkState.failure = Object.assign(new Error('hard links unavailable'), { code: 'EXDEV' })
+  linkState.onSourceRead = () => { controller.abort() }
+  try {
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(new Uint8Array([1, 2, 3]))
+        streamController.close()
+      },
+    })
+    await assert.rejects(
+      streamToFile(target, stream, controller.signal, false),
+      error => error instanceof Error && error.name === 'AbortError',
+    )
+    assert.equal(existsSync(target), false, 'an aborted fallback copy never commits the final target')
+    assert.deepEqual(readdirSync(dir), [], 'the partial target and temp file are cleaned')
+  } finally {
+    linkState.failure = undefined
+    linkState.onSourceRead = undefined
   }
 })
 
