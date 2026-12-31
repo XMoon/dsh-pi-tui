@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import {
   CuaAccessSettingsController,
   cuaActionAdmitted,
@@ -20,6 +20,8 @@ import {
 } from '../../src/app/command/cua-access-settings.ts'
 import type { CuaAccessPort, CuaApplicationState, CuaPtcConfiguration, CuaSystemStatus } from '../../src/runtime/cua-access-port.ts'
 import type { PluginManagerPort } from '../../src/runtime/plugin-manager-port.ts'
+import { RemotePluginManagerPort, type RemotePluginManagerSource } from '../../src/runtime/remote/plugin-manager-remote.ts'
+import type { BundleInfo, PluginEntryId, PluginInfo } from '@deepseek-ai/dsh-plugin-manager'
 import type { PresetDefaultConfig } from '../../src/runtime/config-port.ts'
 import { SupersededReadError } from '../../src/runtime/read-error.ts'
 
@@ -75,18 +77,87 @@ function computerUse(enabled = true) {
 }
 
 function pluginManager(bundle?: { enabled: boolean; version?: string }): PluginManagerPort {
+  const plugins = [
+    { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+    ...(bundle?.enabled ? [{ entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' }] : []),
+  ]
   return {
     snapshot: async () => ({
       bundles: [],
-      plugins: [
-        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
-        ...(bundle?.enabled ? [{ entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' }] : []),
-      ],
+      plugins,
       registries: {} as never,
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => plugins,
   } as unknown as PluginManagerPort
+}
+
+function cuaPluginRows(providerActive: boolean): PluginInfo[] {
+  return [
+    {
+      entryId: 'ui-cua' as PluginEntryId,
+      patchId: 'ui-cua',
+      moduleName: '@deepseek-ai/dsh-cua',
+      enabled: true,
+      fiberPhase: 'active' as const,
+    },
+    ...(providerActive
+      ? [{
+          entryId: 'cua-macos' as PluginEntryId,
+          patchId: 'cua-macos',
+          moduleName: '@deepseek-ai/dsh-cua-macos',
+          enabled: true,
+          fiberPhase: 'active' as const,
+        }]
+      : []),
+  ]
+}
+
+function cuaRemotePluginManager(): {
+  readonly port: PluginManagerPort
+  readonly calls: string[]
+  setRows(rows: PluginInfo[]): void
+  emitChanged(): void
+} {
+  let rows: PluginInfo[] = cuaPluginRows(true)
+  const calls: string[] = []
+  const changedListeners = new Set<() => void>()
+  const ok = <T>(value: T): { readonly ok: true; readonly value: T } => ({ ok: true, value })
+  const source = {
+    pluginManager: {
+      listBundles: async () => {
+        calls.push('listBundles')
+        return ok([] as BundleInfo[])
+      },
+      listPlugins: async () => {
+        calls.push('listPlugins')
+        return ok(rows)
+      },
+      registries: async () => {
+        calls.push('registries')
+        return ok({ registry: null, fallbackRegistries: [], resolved: null })
+      },
+      listVersionExemptions: async () => {
+        calls.push('listVersionExemptions')
+        return ok({ exemptions: {}, warnings: [] })
+      },
+    },
+    $on: (event: string, listener: (...args: unknown[]) => void) => {
+      if (event !== 'plugin-manager/changed') return () => {}
+      const typed = listener as () => void
+      changedListeners.add(typed)
+      return () => { changedListeners.delete(typed) }
+    },
+  } as unknown as RemotePluginManagerSource
+  const generationSnapshot = { id: 1 }
+  const generation = { getSnapshot: () => generationSnapshot, subscribe: () => () => {} }
+  return {
+    port: new RemotePluginManagerPort(source, generation),
+    calls,
+    setRows: (next) => { rows = next },
+    emitChanged: () => { for (const listener of [...changedListeners]) listener() },
+  }
 }
 
 function presetDefault(initial = 'default'): {
@@ -652,10 +723,10 @@ test('a roster read that crosses a silent replacement starts no downstream old-g
     cuaAccess: port.port,
     computerUse: computerUse(),
     pluginManager: {
-      snapshot: async () => {
+      readPluginRows: async () => {
         rosterCalls += 1
         if (rosterCalls === 1) { entered.resolve(); await heldRoster }
-        return (pluginManager({ enabled: true }).snapshot as () => Promise<unknown>)()
+        return pluginManager({ enabled: true }).readPluginRows()
       },
     } as unknown as PluginManagerPort,
     presetDefault: presetDefault().config,
@@ -836,4 +907,42 @@ test('dispose discards a late read and drops every listener', async () => {
   const afterDispose = updates
   await page.refresh()
   assert.equal(updates, afterDispose, 'a disposed page must not notify or mutate')
+})
+
+test('CUA roster reads over the real Remote adapter request only plugin rows and keep inactive fallbacks', async () => {
+  const remote = cuaRemotePluginManager()
+  const page = new CuaAccessSettingsController({
+    cuaAccess: cuaPort().port,
+    pluginManager: remote.port,
+    computerUse: computerUse(true),
+    presetDefault: presetDefault().config,
+    locale: () => 'zh',
+    diag: quietDiag,
+  })
+  try {
+    await page.refresh()
+    assert.deepEqual(remote.calls, ['listPlugins'])
+    assert.equal(page.getSnapshot().bundle.phase, 'ready', JSON.stringify(page.getSnapshot().bundle))
+    assert.equal(page.getSnapshot().bundle.providerReady, true)
+    assert.equal(page.getSnapshot().system.phase, 'ready')
+
+    remote.setRows(cuaPluginRows(false))
+    remote.emitChanged()
+    await vi.waitFor(() => {
+      assert.equal(remote.calls.length, 2)
+      assert.equal(page.getSnapshot().bundle.providerReady, false)
+      assert.equal(page.getSnapshot().bundle.reason, 'The configured Computer Use provider is not active.')
+    })
+
+    remote.setRows([])
+    remote.emitChanged()
+    await vi.waitFor(() => {
+      assert.equal(remote.calls.length, 3)
+      assert.equal(page.getSnapshot().bundle.reason, 'The Host Computer Use settings row is not active.')
+    })
+    assert.deepEqual(remote.calls, ['listPlugins', 'listPlugins', 'listPlugins'],
+      'initial read and both invalidation re-reads request only plugin rows')
+  } finally {
+    await page.dispose()
+  }
 })

@@ -76,8 +76,14 @@ function harness(): { controller: PluginManagerController; installCalls: unknown
   const listeners = new Set<(event: PluginInstallEvent) => void>()
   const installCalls: unknown[] = []
   const gate = deferred<PluginChangeFact>()
+  const snapshot = async () => emptySnapshot()
   const port: PluginManagerPort = {
-    snapshot: async () => emptySnapshot(),
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async () => ({ status: 'accepted', kind: 'registry', name: 'pkg', version: '1', bundle: true, registry: null }),
     setBundleEnabled: async () => change({ stage: 'enable' }),
     setPluginEnabled: async () => change({ stage: 'enable' }),
@@ -218,8 +224,14 @@ function recoveryHarness(options: {
   const waitCalls: string[] = []
   const cancelCalls: string[] = []
   const counters = { snapshotCalls: 0 }
+  const snapshot = async () => { counters.snapshotCalls += 1; return emptySnapshot() }
   const port: PluginManagerPort = {
-    snapshot: async () => { counters.snapshotCalls += 1; return emptySnapshot() },
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async () => ({ status: 'accepted', kind: 'registry', name: 'pkg', version: '1', bundle: true, registry: null }),
     setBundleEnabled: async () => change({ stage: 'enable' }),
     setPluginEnabled: async () => change({ stage: 'enable' }),
@@ -359,8 +371,14 @@ test('install inspection metadata and progress rows fold hostile values onto ONE
   const listeners = new Set<(event: PluginInstallEvent) => void>()
   const installCalls: unknown[] = []
   const gate = deferred<PluginChangeFact>()
+  const snapshot = async () => emptySnapshot()
   const port: PluginManagerPort = {
-    snapshot: async () => emptySnapshot(),
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async () => ({
       status: 'accepted',
       kind: hostile,
@@ -679,6 +697,11 @@ test('every pending package name must be fully visible before Approve is admitte
 test('an unknown install reopens with its request id and reconciliation action', async () => {
   const rejected = new PluginManagerController({
     snapshot: async () => emptySnapshot(),
+    readInventory: async () => {
+      const { bundles, plugins } = emptySnapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => emptySnapshot().plugins,
     inspect: async () => ({ status: 'accepted', kind: 'registry', name: 'pkg', version: '1', bundle: true, registry: null }),
     setBundleEnabled: async () => change({ stage: 'enable' }),
     setPluginEnabled: async () => change({ stage: 'enable' }),
@@ -888,6 +911,8 @@ test('the controller renders the real Host too-late response and the one install
       inner = remotePort
       const wrapper: PluginManagerPort = {
         snapshot: () => remotePort.snapshot(),
+        readInventory: () => remotePort.readInventory(),
+        readPluginRows: () => remotePort.readPluginRows(),
         inspect: (spec, registry, signal) => remotePort.inspect(spec, registry, signal),
         setBundleEnabled: (name, enabled) => remotePort.setBundleEnabled(name, enabled),
         setPluginEnabled: (id, enabled) => remotePort.setPluginEnabled(id, enabled),
@@ -995,14 +1020,20 @@ test('a superseding batch check aborts the previous read and authoritative reads
     gate: ReturnType<typeof deferred<PluginVersionListFact>>
     signal?: AbortSignal
   }> = []
+  const snapshot = async () => ({
+    bundles,
+    plugins: [],
+    registries: { registry: null, fallbackRegistries: [], resolved: null },
+    exemptions: [],
+    exemptionWarnings: [],
+  })
   const port: PluginManagerPort = {
-    snapshot: async () => ({
-      bundles,
-      plugins: [],
-      registries: { registry: null, fallbackRegistries: [], resolved: null },
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'not used by this fixture', attempts: [] }),
     setBundleEnabled: async () => change({ stage: 'enable' }),
     setPluginEnabled: async () => change({ stage: 'enable' }),
@@ -1153,14 +1184,20 @@ test('a batch check invalidated mid-run never reports all up to date', async () 
   ]
   const calls: string[] = []
   const pending = new Map<string, ReturnType<typeof deferred<PluginVersionListFact>>>()
+  const snapshot = async () => ({
+    bundles,
+    plugins: [],
+    registries: { registry: null, fallbackRegistries: [], resolved: null },
+    exemptions: [],
+    exemptionWarnings: [],
+  })
   const port: PluginManagerPort = {
-    snapshot: async () => ({
-      bundles,
-      plugins: [],
-      registries: { registry: null, fallbackRegistries: [], resolved: null },
-      exemptions: [],
-      exemptionWarnings: [],
-    }),
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async () => ({ status: 'refused', problem: 'unknown', reason: 'not used by this fixture', attempts: [] }),
     setBundleEnabled: async () => change({ stage: 'enable' }),
     setPluginEnabled: async () => change({ stage: 'enable' }),

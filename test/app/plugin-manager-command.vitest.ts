@@ -256,17 +256,23 @@ test('the real /plugins chain mounts the PRODUCTION page and reads the inventory
 
   let snapshotCalls = 0
   let pages = 0
+  const snapshot = async () => {
+    snapshotCalls += 1
+    return {
+      bundles: [bundle({ name: '@vendor/foo', source: 'file:/tmp/foo', enabled: false })],
+      plugins: [],
+      registries: { registry: null, fallbackRegistries: [], resolved: null },
+      exemptions: [],
+      exemptionWarnings: [],
+    }
+  }
   const port: PluginManagerPort = {
-    snapshot: async () => {
-      snapshotCalls += 1
-      return {
-        bundles: [bundle({ name: '@vendor/foo', source: 'file:/tmp/foo', enabled: false })],
-        plugins: [],
-        registries: { registry: null, fallbackRegistries: [], resolved: null },
-        exemptions: [],
-        exemptionWarnings: [],
-      }
+    snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshot()
+      return { bundles, plugins }
     },
+    readPluginRows: async () => (await snapshot()).plugins,
     inspect: async (spec: string) => ({ status: 'accepted', kind: 'registry', name: spec.split('@')[0] ?? spec, version: '1.0.0', bundle: true, registry: null }),
     setBundleEnabled: async () => ({ changed: true, application: 'applied', stage: 'enable', target: 'x' }),
     setPluginEnabled: async () => ({ changed: true, application: 'applied', stage: 'enable', target: 'x' }),

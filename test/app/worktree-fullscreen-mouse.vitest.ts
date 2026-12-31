@@ -212,19 +212,21 @@ async function startHarness(options: HarnessOptions = {}): Promise<WorktreeHarne
   let token = { session: mainSessionId }
   let scope = { sessionId: mainSessionId } as unknown as LiveSessionScope
   const bindingListeners = new Set<() => void>()
+  const pluginRows = [{
+    entryId: 'worktree-ui',
+    moduleName: WORKTREE_UI_MODULE,
+    enabled: true,
+    fiberPhase: 'active',
+  }]
   const pluginManager = {
     snapshot: async () => ({
       bundles: [],
-      plugins: [{
-        entryId: 'worktree-ui',
-        moduleName: WORKTREE_UI_MODULE,
-        enabled: true,
-        fiberPhase: 'active',
-      }],
+      plugins: pluginRows,
       registries: { registry: null, fallbackRegistries: [], resolved: null },
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => pluginRows,
     subscribeInvalidation: (listener: () => void) => {
       pluginListeners.add(listener)
       return () => { pluginListeners.delete(listener) }

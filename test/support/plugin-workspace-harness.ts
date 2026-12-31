@@ -224,8 +224,17 @@ export async function openWorkspace(options: WorkspaceHarnessOptions = {}): Prom
   const removeBundle: string[] = []
   /** Host `cancelInstall` calls (a WRITE-side operation on the port). */
   const cancelCalls: string[] = []
+  const snapshotImpl = async () => {
+    snapshotCalls += 1
+    return { ...snapshot, bundles: currentBundles }
+  }
   const fixturePort: PluginManagerPort = {
-    snapshot: async () => { snapshotCalls += 1; return { ...snapshot, bundles: currentBundles } },
+    snapshot: snapshotImpl,
+    readInventory: async () => {
+      const { bundles, plugins } = await snapshotImpl()
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => (await snapshotImpl()).plugins,
     inspect: options.inspectImpl ?? (async (spec: string) => ({
       status: 'accepted',
       kind: 'registry',

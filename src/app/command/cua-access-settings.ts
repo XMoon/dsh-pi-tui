@@ -579,13 +579,13 @@ export class CuaAccessSettingsController {
       if (decision === undefined) {
         return { phase: 'unknown', enabled: false, providerReady: false, reason: 'The Host does not expose the built-in Computer Use settings.' }
       }
-      const snapshot = await this.deps.pluginManager.snapshot()
+      const plugins = await this.deps.pluginManager.readPluginRows()
       if (!this.current(epoch, sequence)) return this.state.bundle
-      const settings = snapshot.plugins.find(row => row.patchId === CUA_SETTINGS_ROW && row.moduleName === '@deepseek-ai/dsh-cua')
+      const settings = plugins.find(row => row.patchId === CUA_SETTINGS_ROW && row.moduleName === '@deepseek-ai/dsh-cua')
       if (settings?.fiberPhase !== 'active') {
         return { phase: 'unknown', enabled: false, providerReady: false, reason: 'The Host Computer Use settings row is not active.' }
       }
-      const providerReady = decision.enabled && snapshot.plugins.some(row =>
+      const providerReady = decision.enabled && plugins.some(row =>
         ((row.patchId === 'cua-macos' && row.moduleName === '@deepseek-ai/dsh-cua-macos')
           || (row.patchId === 'cua-windows' && row.moduleName === '@deepseek-ai/dsh-cua-windows'))
         && row.enabled && row.fiberPhase === 'active')

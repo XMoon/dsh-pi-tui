@@ -19,7 +19,7 @@
  * @module @xmoon76/dsh-pi-tui/app/client-extensions/discovery
  */
 
-import type { PluginManagerSnapshot } from '../../runtime/plugin-manager-port.ts'
+import type { PluginManagerInventory } from '../../runtime/plugin-manager-port.ts'
 import {
   discoverClientExtension,
   type ClientExtensionRow,
@@ -61,7 +61,7 @@ export type CurrentClientExtension =
   | { readonly kind: 'unresolved'; readonly bundleName: string; readonly reason: string }
 
 /** The live profile Loader rows the official Host snapshot reports. */
-function effectiveRowsOf(snapshot: PluginManagerSnapshot): readonly ClientExtensionRow[] {
+function effectiveRowsOf(snapshot: PluginManagerInventory): readonly ClientExtensionRow[] {
   const rows: ClientExtensionRow[] = []
   for (const row of snapshot.plugins) {
     // Only a row the official Host considers effectively enabled AND live can
@@ -90,7 +90,7 @@ function effectiveRowsOf(snapshot: PluginManagerSnapshot): readonly ClientExtens
  * @returns one immutable outcome per enabled bundle, in snapshot order.
  */
 export function discoverCurrentClientExtensions(
-  snapshot: PluginManagerSnapshot,
+  snapshot: PluginManagerInventory,
   pluginPackages: CurrentClientPackageLookup,
   parentURL: string,
 ): readonly CurrentClientExtension[] {

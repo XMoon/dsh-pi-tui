@@ -123,17 +123,19 @@ function setup(options: {
       applications = { ...applications, blockedApps: applications.blockedApps.filter(app => app.id !== id) }
     },
   }
+  const pluginRows = [
+    { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+    { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
+  ]
   const pluginManager = {
     snapshot: async () => ({
       bundles: [],
-      plugins: [
-        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
-        { entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' },
-      ],
+      plugins: pluginRows,
       registries: {},
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => pluginRows,
     subscribeInvalidation: () => () => {},
   } as unknown as PluginManagerPort
   let presetValue = 'default'

@@ -40,9 +40,15 @@
 
 import assert from 'node:assert/strict'
 import { createAppLifecycleGuard } from '../../support/app-lifecycle-guard.ts'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, test } from 'vitest'
+import { symbols } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
+import ConfigEditor from '@deepseek-ai/dsh-config-editor'
+import SettingsForms from '@deepseek-ai/dsh-settings'
+import { loadProfileDirectory, mountRootInclude } from '@deepseek-ai/dsh-app-boot'
 import { Config as TuiConfigSchema } from '../../../src/index.ts'
 import { createInputMemoryRecall } from '../../../src/client/history/memory-recall.ts'
 import { TuiApp } from '../../../src/tui-app.ts'
@@ -52,6 +58,9 @@ import type { RemoteApplicationOverride } from '../../../src/app/application-run
 import { PI_TUI_EXTENSIONS_SERVICE } from '../../../src/extensions.ts'
 import { RemotePluginManagerPort } from '../../../src/runtime/remote/plugin-manager-remote.ts'
 import type { PluginInstallEvent } from '../../../src/runtime/plugin-manager-port.ts'
+import type { PluginManagerInventory } from '../../../src/runtime/plugin-manager-port.ts'
+import { observeSettled } from '../../../src/runtime/process/tasks.ts'
+import { extensionConfigRowId } from '../../../src/domain/extension-config/row-id.ts'
 import { waitFor } from '../../support/remote-application-fixture.ts'
 import { testLifecycle, type TestLifecycle } from '../../support/temp-lifecycle.ts'
 import { installVirtualProcessTerminal } from '../../support/runner-harness.ts'
@@ -118,6 +127,13 @@ async function mountPluginManagerRunner(
     /** Run REAL Host setup (for example a registry install) before the Remote
      *  application runtime and the runner mount. */
     readonly seed?: (host: Awaited<ReturnType<typeof import('../../support/remote-application-fixture.ts')['createRemoteApplicationHostFixture']>>) => Promise<void>
+    /** Observe/replace the Client revision's reconcile callback exactly where
+     *  the process composition supplies it. */
+    readonly reconcilePluginInventory?: RemoteApplicationOverride['reconcilePluginInventory']
+    readonly clientExtensionObservationSource?: RemoteApplicationOverride['clientExtensionObservationSource']
+    /** Prepare Client-local extension state after the Client UI runtime exists
+     *  and before the runner (and Settings UI) mounts. */
+    readonly beforeRunnerMount?: (aggregate: Awaited<ReturnType<typeof createRemoteApplicationRuntime>>) => Promise<void>
   } = {},
 ): Promise<Fixture> {
   const { createRemoteApplicationHostFixture, PLUGIN_MANAGER_FIXTURE_BUNDLE } =
@@ -174,6 +190,8 @@ async function mountPluginManagerRunner(
     hostService.register('chrome.header.badge', { id: badge.id }, { text: badge.text, tone: 'info' })
   }
 
+  if (options.beforeRunnerMount !== undefined) await options.beforeRunnerMount(aggregate)
+
   const vt = new VirtualTerminal(110, 32)
   const restoreTerminal = installVirtualProcessTerminal(vt)
   life.defer(restoreTerminal)
@@ -191,6 +209,12 @@ async function mountPluginManagerRunner(
     presentation: aggregate.presentation,
     extensionService: aggregate.clientUi.extensionService,
     inputRecall: createInputMemoryRecall(),
+    ...(options.reconcilePluginInventory === undefined
+      ? {}
+      : { reconcilePluginInventory: options.reconcilePluginInventory }),
+    ...(options.clientExtensionObservationSource === undefined
+      ? {}
+      : { clientExtensionObservationSource: options.clientExtensionObservationSource }),
   }
   const apps: unknown[] = []
   const originalStart = TuiApp.prototype.start
@@ -833,4 +857,368 @@ test('the forwarded plugin-manager/update-state reaches the Remote adapter over 
   await waitFor('the control listener receives the post-disposal event', () => control.length === 3, 20_000)
   assert.equal(received.length, 2, 'a disposed update subscription delivers nothing later')
   assert.deepEqual(control.at(-1), { requestId: 'pr6-update-2', step: 'installing' })
+})
+
+// ── D7-B: Settings verified-save → refreshClientExtensions → inventory read ──
+
+const D7B_EXTENSION_PACKAGE = '@r8-pr1-fixture/a'
+const D7B_EXTENSION_SETTING_ID = 'r8-a-label'
+const D7B_EXTENSION_ROW_ID = extensionConfigRowId(D7B_EXTENSION_PACKAGE)
+const D7B_CLIENT_EXTENSION_ENTRY = 'r8-client-extension-entry'
+
+interface HostRpcControl {
+  readonly counts: { listBundles: number; listPlugins: number; registries: number; listVersionExemptions: number }
+  readonly listBundlesArguments: unknown[]
+  failListBundles: boolean
+}
+
+function instrumentHostPluginManager(
+  host: Awaited<ReturnType<typeof import('../../support/remote-application-fixture.ts')['createRemoteApplicationHostFixture']>>,
+  life: TestLifecycle,
+): HostRpcControl {
+  const control: HostRpcControl = {
+    counts: { listBundles: 0, listPlugins: 0, registries: 0, listVersionExemptions: 0 },
+    listBundlesArguments: [],
+    failListBundles: false,
+  }
+  const proxy = host.ctx.get('pluginManager') as unknown as Record<symbol, unknown> & {
+    listBundles(options?: unknown): Promise<unknown>
+    listPlugins(): Promise<unknown>
+    registries(): Promise<unknown>
+    listVersionExemptions(): Promise<unknown>
+  }
+  const service = (proxy[symbols.original] ?? proxy) as typeof proxy
+  const originalBundles = service.listBundles
+  const originalPlugins = service.listPlugins
+  const originalRegistries = service.registries
+  const originalExemptions = service.listVersionExemptions
+  service.listBundles = function patchedListBundles(this: unknown, options?: unknown): Promise<unknown> {
+    control.counts.listBundles += 1
+    control.listBundlesArguments.push(options)
+    if (control.failListBundles) return Promise.reject(new Error('inventory unavailable'))
+    return originalBundles.call(this, options)
+  }
+  service.listPlugins = function patchedListPlugins(this: unknown): Promise<unknown> {
+    control.counts.listPlugins += 1
+    return originalPlugins.call(this)
+  }
+  service.registries = function patchedRegistries(this: unknown): Promise<unknown> {
+    control.counts.registries += 1
+    return originalRegistries.call(this)
+  }
+  service.listVersionExemptions = function patchedListVersionExemptions(this: unknown): Promise<unknown> {
+    control.counts.listVersionExemptions += 1
+    return originalExemptions.call(this)
+  }
+  life.defer(() => {
+    service.listBundles = originalBundles
+    service.listPlugins = originalPlugins
+    service.registries = originalRegistries
+    service.listVersionExemptions = originalExemptions
+  })
+  return control
+}
+
+async function mountHostExtensionConfigPlane(
+  host: Awaited<ReturnType<typeof import('../../support/remote-application-fixture.ts')['createRemoteApplicationHostFixture']>>,
+): Promise<void> {
+  const profileDir = host.pluginManager!.profileDir
+  const anchor = join(profileDir, 'package.json')
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  const installedPackage = join(profileDir, 'node_modules', '@xmoon76', 'dsh-pi-tui')
+  mkdirSync(installedPackage, { recursive: true })
+  writeFileSync(join(installedPackage, 'package.json'), JSON.stringify({
+    name: '@xmoon76/dsh-pi-tui',
+    version: '0.0.0',
+    private: true,
+    type: 'module',
+    exports: { './extension-config': './extension-config.mjs' },
+  }, null, 2))
+  writeFileSync(join(installedPackage, 'extension-config.mjs'), [
+    `export { name, Config, apply } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/app/host/extension-config-carrier.ts')).href)}`,
+    '',
+  ].join('\n'))
+  const bundleDir = join(profileDir, 'node_modules', '@r8-pr1-fixture', 'a')
+  mkdirSync(bundleDir, { recursive: true })
+  writeFileSync(join(bundleDir, 'package.json'), JSON.stringify({
+    name: D7B_EXTENSION_PACKAGE,
+    version: '1.0.0',
+    private: true,
+    type: 'module',
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }, null, 2))
+  writeFileSync(join(bundleDir, 'cordis.patch.yml'), [
+    '- insert:',
+    `    - id: ${D7B_EXTENSION_ROW_ID}`,
+    "      name: '@xmoon76/dsh-pi-tui/extension-config'",
+    '      config:',
+    '        data:',
+    '          label: alpha',
+    '          limit: 3',
+    '',
+  ].join('\n'))
+  const manifest = JSON.parse(readFileSync(anchor, 'utf8')) as {
+    dependencies?: Record<string, string>
+    dsh?: { profile?: Record<string, unknown> }
+  }
+  writeFileSync(anchor, `${JSON.stringify({
+    ...manifest,
+    dependencies: {
+      ...(manifest.dependencies ?? {}),
+      '@xmoon76/dsh-pi-tui': '0.0.0',
+      [D7B_EXTENSION_PACKAGE]: '1.0.0',
+    },
+    dsh: {
+      ...(manifest.dsh ?? {}),
+      profile: {
+        ...(manifest.dsh?.profile ?? {}),
+        bundles: [D7B_EXTENSION_PACKAGE],
+        patch: 'cordis.patch.yml',
+      },
+    },
+  }, null, 2)}\n`)
+  writeFileSync(patchPath, '[]\n')
+  await host.ctx.plugin(ConfigEditor)
+  await host.ctx.plugin(SettingsForms)
+  const profile = loadProfileDirectory('dsh', profileDir, anchor)
+  await mountRootInclude(
+    host.ctx,
+    patchPath,
+    [...profile.layers.flatMap(layer => layer.patches), ...profile.patches],
+    pathToFileURL(anchor).href,
+    'dsh',
+  )
+  await (host.ctx.get('loader') as { await(): Promise<void> }).await()
+}
+
+function writeClientPersistedSettingExtension(root: string): void {
+  const dir = join(root, 'node_modules', '@r8-pr1-fixture', 'a')
+  mkdirSync(join(dir, 'dist'), { recursive: true })
+  writeFileSync(join(root, 'package.json'), '{"name":"d7b-client-setting-root","private":true}\n')
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({
+    name: D7B_EXTENSION_PACKAGE,
+    version: '1.0.0',
+    type: 'module',
+    exports: { './tui': './dist/tui.mjs' },
+    dshPiTui: { manifestVersion: 1, entrypoints: { './tui': 'tui-local' } },
+  }, undefined, 2)}\n`)
+  writeFileSync(join(dir, 'dist', 'tui.mjs'), `export const name = 'r8-pr1-fixture-a-tui'
+export const inject = ['piTuiExtensions']
+export function apply(ctx) {
+  ctx.piTuiExtensions.registerSetting({
+    id: '${D7B_EXTENSION_SETTING_ID}',
+    label: 'R8 A label',
+    description: 'Fixture A persisted label',
+    currentValue: 'alpha',
+    persisted: {
+      path: ['label'],
+      choices: [
+        { id: 'alpha', op: 'set', value: 'alpha' },
+        { id: 'omega', label: 'Omega', op: 'set', value: 'omega' },
+        { id: 'inherit', label: 'Use inherited', op: 'unset' },
+      ],
+    },
+  })
+}
+`)
+}
+
+async function mountExtensionSettingRunner(life: TestLifecycle): Promise<{
+  readonly fixture: Fixture
+  readonly rpc: HostRpcControl
+  readonly reconciled: PluginManagerInventory[]
+  readonly ownerState: { mounted: boolean }
+  readonly observationSource: NonNullable<RemoteApplicationOverride['clientExtensionObservationSource']>
+}> {
+  let rpc: HostRpcControl | undefined
+  const reconciled: PluginManagerInventory[] = []
+  const ownerState = { mounted: true }
+  const observation = { packageName: D7B_EXTENSION_PACKAGE, phase: 'active' as const, entryId: D7B_CLIENT_EXTENSION_ENTRY }
+  // The M3 in-process aggregate mounts the Client UI runtime without the split
+  // process's clientExtensions source; this read-only source supplies the
+  // current revision's active-owner observation for persisted-setting saves.
+  const observationSource: NonNullable<RemoteApplicationOverride['clientExtensionObservationSource']> = () => ({
+    observation: () => [observation],
+    revision: () => 1,
+    subscribe: () => () => {},
+  })
+  const fixture = await mountPluginManagerRunner(life, {
+    seed: async (host) => {
+      await mountHostExtensionConfigPlane(host)
+      rpc = instrumentHostPluginManager(host, life)
+    },
+    beforeRunnerMount: async (aggregate) => {
+      const root = life.tempDir('d7b-client-setting-')
+      writeClientPersistedSettingExtension(root)
+      const context = aggregate.wire.client.context
+      const baseUrl = pathToFileURL(join(root, 'package.json')).href
+      await context.plugin(Loader, { baseUrl })
+      const loader = context.get('loader') as Loader
+      await (loader.create as (entry: {
+        readonly id: string
+        readonly name: string
+        readonly config?: unknown
+      }) => Promise<string>)({ id: D7B_CLIENT_EXTENSION_ENTRY, name: `${D7B_EXTENSION_PACKAGE}/tui`, config: {} })
+      const fiber = loader.resolve(D7B_CLIENT_EXTENSION_ENTRY).fiber
+      assert.ok(fiber !== undefined, 'the Client extension setting fiber mounted through the official Loader')
+      await fiber.await()
+      assert.equal(fiber.state, 2, 'the Client extension setting fiber is ACTIVE')
+    },
+    reconcilePluginInventory: async (inventory) => {
+      reconciled.push(inventory)
+      const eligible = inventory.bundles.some(bundle => bundle.name === D7B_EXTENSION_PACKAGE && bundle.enabled)
+        && inventory.plugins.some(row =>
+          row.patchId === D7B_EXTENSION_ROW_ID && row.enabled === true && row.fiberPhase === 'active')
+      if (!eligible) ownerState.mounted = false
+    },
+    clientExtensionObservationSource: observationSource,
+  })
+  assert.ok(rpc !== undefined)
+  return { fixture, rpc, reconciled, ownerState, observationSource }
+}
+
+async function savePersistedExtensionSettingToOmega(fixture: Fixture): Promise<void> {
+  const press = async (data: string): Promise<void> => {
+    fixture.vt.sendInput(data)
+    await fixture.vt.waitForRender()
+  }
+  submit(fixture, '/settings')
+  await waitFor('Settings opens on the category rail', () =>
+    /Settings · Categories/.test(plain(fixture.vt.getViewport())), 20_000)
+  // End jumps directly to the last category (Extensions), so the rail never
+  // selects the Plugins category and opens the management page on the way.
+  await press('\u001b[F')
+  await press('\r')
+  await waitFor('Extensions Rows paints the persisted setting row', () =>
+    /Settings · Extensions/.test(plain(fixture.vt.getViewport()))
+    && plain(fixture.vt.getViewport()).includes('R8 A label'), 20_000)
+  await press('\r')
+  await waitFor('the persisted setting Detail paints authoritative Host facts and its choice', () => {
+    const view = plain(fixture.vt.getViewport())
+    return view.includes('Inherited: alpha')
+      && view.includes('Choose value')
+      && view.includes('omega (Omega)')
+  }, 20_000)
+  await press('\u001b[A')
+  await press('\r')
+  await waitFor('the persisted setting commits as Verified', () =>
+    /\bVerified\b/.test(plain(fixture.vt.getViewport())), 20_000)
+}
+
+async function startupPluginManagerRpcBaseline(
+  fixture: Fixture,
+  rpc: HostRpcControl,
+): Promise<{ listBundles: number; listPlugins: number; registries: number; listVersionExemptions: number }> {
+  const worktreeAvailable = fixture.aggregate.selected.backend.worktree?.available() === true
+  if (worktreeAvailable) {
+    await waitFor('the runner startup Worktree capability probe settles', () =>
+      rpc.counts.listPlugins === 1, 20_000)
+  }
+  const baseline = { ...rpc.counts }
+  assert.deepEqual(baseline, {
+    listBundles: 0,
+    listPlugins: worktreeAvailable ? 1 : 0,
+    registries: 0,
+    listVersionExemptions: 0,
+  }, 'startup performs only the optional Worktree plugin-row probe')
+  return baseline
+}
+
+test('D7-B: Settings persisted extension save refreshes Client extensions through an inventory-only read', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const h = await mountExtensionSettingRunner(life)
+  const beforeSave = await startupPluginManagerRpcBaseline(h.fixture, h.rpc)
+  await savePersistedExtensionSettingToOmega(h.fixture)
+  await waitFor('the verified save reconciles the current Client revision', () => h.reconciled.length === 1, 20_000)
+
+  assert.deepEqual(h.rpc.counts, {
+    listBundles: beforeSave.listBundles + 1,
+    listPlugins: beforeSave.listPlugins + 1,
+    registries: beforeSave.registries,
+    listVersionExemptions: beforeSave.listVersionExemptions,
+  })
+  assert.deepEqual(h.rpc.listBundlesArguments, [{}])
+  const inventory = h.reconciled[0]!
+  assert.equal('registries' in inventory, false)
+  assert.equal('exemptions' in inventory, false)
+  assert.equal('exemptionWarnings' in inventory, false)
+  assert.equal(Object.isFrozen(inventory), true)
+  assert.equal(Object.isFrozen(inventory.bundles), true)
+  assert.equal(Object.isFrozen(inventory.plugins), true)
+  assert.ok(inventory.bundles.length > 0 && Object.isFrozen(inventory.bundles[0]))
+  assert.ok(inventory.plugins.length > 0 && Object.isFrozen(inventory.plugins[0]))
+  assert.ok(inventory.bundles.some(bundle => bundle.name === D7B_EXTENSION_PACKAGE && bundle.enabled))
+  assert.ok(inventory.plugins.some(row =>
+    row.patchId === D7B_EXTENSION_ROW_ID
+    && row.moduleName === '@xmoon76/dsh-pi-tui/extension-config'
+    && row.enabled === true
+    && row.fiberPhase === 'active'))
+  assert.equal(h.ownerState.mounted, true)
+})
+
+test('D7-B: a failed narrow inventory refresh forwards no fabricated inventory and keeps the mounted owner', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  const h = await mountExtensionSettingRunner(life)
+  const beforeFailure = await startupPluginManagerRpcBaseline(h.fixture, h.rpc)
+  h.rpc.failListBundles = true
+  const prototype = RemotePluginManagerPort.prototype
+  const originalReadInventory = prototype.readInventory
+  const settled = Promise.withResolvers<void>()
+  prototype.readInventory = function patchedReadInventory(this: RemotePluginManagerPort): Promise<PluginManagerInventory> {
+    const result = originalReadInventory.call(this)
+    observeSettled(result, () => { settled.resolve() })
+    return result
+  }
+  life.defer(() => { prototype.readInventory = originalReadInventory })
+
+  await savePersistedExtensionSettingToOmega(h.fixture)
+  await settled.promise
+  // The rejected narrow read settles in runDetached; one macrotask turn lets
+  // its rejection handler run before proving no reconcile callback fired.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(h.rpc.counts.listBundles, beforeFailure.listBundles + 1)
+  assert.equal(h.rpc.counts.listPlugins, beforeFailure.listPlugins + 1)
+  assert.equal(h.rpc.counts.registries, 0)
+  assert.equal(h.rpc.counts.listVersionExemptions, 0)
+  assert.deepEqual(h.reconciled, [], 'a failed narrow read never forwards fabricated empty inventory')
+  assert.equal(h.ownerState.mounted, true)
+  assert.equal(h.observationSource()?.observation()
+    .find(entry => entry.packageName === D7B_EXTENSION_PACKAGE)?.phase, 'active')
+})
+
+test('D7-B: a committed Plugin Manager page forwards its full snapshot with no second read', { timeout: 120_000 }, async (t) => {
+  const life = testLifecycle({ after: t.onTestFinished })
+  let rpc: HostRpcControl | undefined
+  const reconciled: PluginManagerInventory[] = []
+  const fixture = await mountPluginManagerRunner(life, {
+    seed: async (host) => {
+      rpc = instrumentHostPluginManager(host, life)
+    },
+    reconcilePluginInventory: async (inventory) => { reconciled.push(inventory) },
+  })
+  assert.ok(rpc !== undefined)
+  const beforePage = await startupPluginManagerRpcBaseline(fixture, rpc)
+  submit(fixture, '/plugins')
+  await waitFor('the Plugin Manager page commits and forwards its full snapshot', () =>
+    reconciled.length === 1, 20_000)
+  assert.deepEqual(rpc.counts, {
+    listBundles: beforePage.listBundles + 1,
+    listPlugins: beforePage.listPlugins + 1,
+    registries: beforePage.registries + 1,
+    listVersionExemptions: beforePage.listVersionExemptions + 1,
+  })
+  assert.deepEqual(rpc.listBundlesArguments, [{}])
+  const committed = reconciled[0]!
+  assert.equal('registries' in committed, true)
+  assert.equal('exemptions' in committed, true)
+  assert.equal('exemptionWarnings' in committed, true)
+  assert.equal(Object.isFrozen(committed), true)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(rpc.counts, {
+    listBundles: beforePage.listBundles + 1,
+    listPlugins: beforePage.listPlugins + 1,
+    registries: beforePage.registries + 1,
+    listVersionExemptions: beforePage.listVersionExemptions + 1,
+  },
+    'forwarding the committed snapshot performs zero additional reads')
 })

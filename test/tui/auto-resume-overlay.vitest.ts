@@ -650,6 +650,11 @@ function pluginManagerPort(): PluginManagerPort {
   }
   return {
     snapshot: async () => snapshot,
+    readInventory: async () => {
+      const { bundles, plugins } = snapshot
+      return { bundles, plugins }
+    },
+    readPluginRows: async () => snapshot.plugins,
     subscribeInstall: () => () => {},
     subscribeUpdate: () => () => {},
     subscribeInvalidation: () => () => {},

@@ -60,17 +60,19 @@ function fakeCua(overrides: Partial<CuaAccessPort> = {}): { port: CuaAccessPort;
 }
 
 function fakePluginManager(enabled: boolean): PluginManagerPort {
+  const plugins = [
+    { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
+    ...(enabled ? [{ entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' }] : []),
+  ]
   return {
     snapshot: async () => ({
       bundles: [],
-      plugins: [
-        { entryId: 'ui-cua', patchId: 'ui-cua', moduleName: '@deepseek-ai/dsh-cua', enabled: true, fiberPhase: 'active' },
-        ...(enabled ? [{ entryId: 'cua-macos', patchId: 'cua-macos', moduleName: '@deepseek-ai/dsh-cua-macos', enabled: true, fiberPhase: 'active' }] : []),
-      ],
+      plugins,
       registries: {} as never,
       exemptions: [],
       exemptionWarnings: [],
     }),
+    readPluginRows: async () => plugins,
   } as unknown as PluginManagerPort
 }
 

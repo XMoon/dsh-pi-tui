@@ -613,7 +613,7 @@ export interface RemoteApplicationOverride {
    * process-local method pointing at the CURRENT surface revision's own mount
    * owner; it is never a Gateway/RPC or a cross-process callback.
    */
-  readonly reconcilePluginInventory?: (snapshot: import('../runtime/plugin-manager-port.ts').PluginManagerSnapshot) => void | Promise<void>
+  readonly reconcilePluginInventory?: (snapshot: import('../runtime/plugin-manager-port.ts').PluginManagerInventory) => void | Promise<void>
   /**
    * Split-Client only: the CURRENT surface revision's read-only Client Loader
    * observation source (read + revision + subscribe). Process-local; never
