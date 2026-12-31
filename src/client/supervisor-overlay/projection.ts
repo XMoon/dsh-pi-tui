@@ -11,6 +11,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import {
   formatManagedOverlayFilename,
@@ -150,7 +151,9 @@ interface UnavailableOfficialApi {
 
 const DIAGNOSTIC_BIN = 'dsh-pi-tui'
 const VERSION_TOKEN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
-const INCLUDE_NAMES = new Set(['cordis:include', '@deepseek-ai/cordis-plugin-include'])
+const INCLUDE_PACKAGE = '@deepseek-ai/cordis-plugin-include'
+const GROUP_PACKAGE = '@deepseek-ai/cordis-plugin-group'
+const BUILTIN_OPAQUE_NAMES = new Set(['cordis:include', 'cordis:group'])
 
 function isLooseRecord(value: unknown): value is LooseRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -164,10 +167,32 @@ function compareIds(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0
 }
 
-function isOpaqueIncludeRow(value: LooseRecord): boolean {
+function specifierNamesPackage(specifier: string, packageName: string): boolean {
+  if (specifier === packageName || specifier.startsWith(`${packageName}/`)) return true
+  let candidate = specifier
+  if (specifier.startsWith('file:')) {
+    try {
+      candidate = fileURLToPath(specifier)
+    } catch {
+      try {
+        candidate = decodeURIComponent(new URL(specifier).pathname)
+      } catch {
+        return false
+      }
+    }
+  }
+  candidate = candidate.replace(/\\/gu, '/')
+  return candidate === packageName
+    || candidate.startsWith(`${packageName}/`)
+    || candidate.includes(`/${packageName}/`)
+    || candidate.endsWith(`/${packageName}`)
+}
+
+function isOpaqueCarrierRow(value: LooseRecord): boolean {
   const rowName = value.name
   if (typeof rowName !== 'string') return false
-  return INCLUDE_NAMES.has(rowName) || rowName.startsWith('@deepseek-ai/cordis-plugin-include/')
+  if (value.group === true || BUILTIN_OPAQUE_NAMES.has(rowName)) return true
+  return specifierNamesPackage(rowName, INCLUDE_PACKAGE) || specifierNamesPackage(rowName, GROUP_PACKAGE)
 }
 
 function readInstalledDshVersion(installAnchor: string): string | undefined {
@@ -257,7 +282,7 @@ function inspectComposedRows(
       return { ok: false, reason: 'opaque-structure' }
     }
     if (entry.group === true) return { ok: false, reason: 'opaque-structure' }
-    if (isOpaqueIncludeRow(entry)) return { ok: false, reason: 'opaque-structure' }
+    if (isOpaqueCarrierRow(entry)) return { ok: false, reason: 'opaque-structure' }
     const id = entry.id
     if (byId.has(id)) {
       return { ok: false, reason: STARTUP_ROW_IDS.has(id) ? 'startup-row-modified' : 'duplicate-row-id' }
@@ -308,7 +333,7 @@ function validateRawPatches(
     for (const inserted of patch.insert) {
       if (!isLooseRecord(inserted)) return 'opaque-structure'
       if (inserted.group === true) return 'opaque-structure'
-      if (isOpaqueIncludeRow(inserted)) return 'opaque-structure'
+      if (isOpaqueCarrierRow(inserted)) return 'opaque-structure'
       if (typeof inserted.id !== 'string' || inserted.id === '') return 'opaque-structure'
       if (checkDuplicates) {
         if (insertedIds.has(inserted.id)) return 'opaque-structure'

@@ -500,6 +500,12 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectProfile([{ id: 'tool-web', group: true }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'inc', name: 'cordis:include', config: {} }] }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'inc2', name: '@deepseek-ai/cordis-plugin-include/sub', config: {} }] }], 'opaque-structure')
+  const includeFilePath = join(f.root, 'vendored', '@deepseek-ai', 'cordis-plugin-include', 'lib', 'index.js')
+  expectProfile([{ insert: [{ id: 'file-include', name: includeFilePath }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'relative-include', name: './vendored/@deepseek-ai/cordis-plugin-include/index.js' }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'group-builtin', name: 'cordis:group', config: [] }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'group-package', name: '@deepseek-ai/cordis-plugin-group', config: [] }] }], 'opaque-structure')
+  expectProfile([{ insert: [{ id: 'group-file', name: join(f.root, 'vendored', '@deepseek-ai', 'cordis-plugin-group', 'index.js') }] }], 'opaque-structure')
   expectProfile([
     { insert: [{ id: 'duplicate-insert', name: '@example/a' }] },
     { insert: [{ id: 'duplicate-insert', name: '@example/b' }] },
@@ -531,6 +537,8 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectUser('[{"id":"tui-startup","disabled":true}]\n', 'startup-row-modified')
   expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true}]}]\n', 'opaque-structure')
   expectUser('[{"insert":[{"id":"user-include","name":"cordis:include"}]}]\n', 'opaque-structure')
+  expectUser(`${JSON.stringify([{ insert: [{ id: 'user-file-include', name: includeFilePath }] }])}\n`, 'opaque-structure')
+  expectUser(`${JSON.stringify([{ insert: [{ id: 'user-group-builtin', name: 'cordis:group', config: [] }] }])}\n`, 'opaque-structure')
   expectUser('not json\n', 'invalid-user-overlay')
   resetPatches(f)
 
@@ -588,6 +596,16 @@ test('on-disk managed overlay inspection rejects every unsafe or non-canonical f
   assert.deepEqual(inspect(permFile.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
   const permDir = writeOverlayFile(f, projection.content, { directory: join(f.root, 'perm-dir', 'dsh-pi-ctl', 'startup-overlays', 'v1'), dirMode: 0o755 })
   assert.deepEqual(inspect(permDir.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
+  const permOverlays = writeOverlayFile(f, projection.content, {
+    directory: join(f.root, 'perm-overlays', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+  })
+  chmodSync(join(f.root, 'perm-overlays', 'dsh-pi-ctl', 'startup-overlays'), 0o755)
+  assert.deepEqual(inspect(permOverlays.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
+  const permCtl = writeOverlayFile(f, projection.content, {
+    directory: join(f.root, 'perm-ctl', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
+  })
+  chmodSync(join(f.root, 'perm-ctl', 'dsh-pi-ctl'), 0o755)
+  assert.deepEqual(inspect(permCtl.path), { ok: false, looksManaged: true, reason: 'unsafe-permissions' })
 
   const digestFilename = formatManagedOverlayFilename(DSH_VERSION, PITUI_VERSION, 'b'.repeat(64))
   const digestDir = join(f.root, 'digest-drift', 'dsh-pi-ctl', 'startup-overlays', 'v1')

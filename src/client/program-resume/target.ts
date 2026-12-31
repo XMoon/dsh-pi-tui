@@ -275,6 +275,16 @@ export function daemonProgramResumeCapability(input: {
       cliPath: cli,
     })
   }
+  const base = capabilityOf({
+    profileContext: input.profileContext,
+    launch: input.launch,
+    token,
+    backend: 'daemon',
+    ownerPid: process.pid,
+    nodePath: input.execPath,
+    cliPath: cli,
+  })
+  if (base === undefined) return undefined
   const overlayPath = overlays[0]
   if (overlayPath === undefined) return undefined
   const profileDir = input.profileContext.dir
@@ -297,16 +307,6 @@ export function daemonProgramResumeCapability(input: {
     return undefined
   }
   if (!pathTextAdmitted(verified.path)) return undefined
-  const base = capabilityOf({
-    profileContext: input.profileContext,
-    launch: input.launch,
-    token,
-    backend: 'daemon',
-    ownerPid: process.pid,
-    nodePath: input.execPath,
-    cliPath: cli,
-  })
-  if (base === undefined) return undefined
   return {
     token: base.token,
     facts: {

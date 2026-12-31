@@ -964,6 +964,19 @@ export function targetSupportsProgramResume(
     : intent.targetProgramResumeHandoff === true
 }
 
+/** Retire the old supervisor record when an accepted reload target cannot
+ *  consume the current handoff version; never downgrade v2 to v1. */
+export function applyAcceptedReloadProgramResume(
+  accepted: ClientReexecIntent,
+  programResumeHandle: Pick<ProgramResumeClientHandle, 'forReexec' | 'unsupportedReloadAccepted'> | undefined,
+): void {
+  const currentProgramResume = programResumeHandle?.forReexec()
+  const supported = currentProgramResume !== undefined
+    ? targetSupportsProgramResume(accepted, currentProgramResume)
+    : accepted.targetProgramResumeHandoff === true
+  if (!supported) programResumeHandle?.unsupportedReloadAccepted()
+}
+
 export function createClientReexecChildEnvironment(
   intent: ClientReexecIntent,
   source: NodeJS.ProcessEnv = process.env,
@@ -974,7 +987,7 @@ export function createClientReexecChildEnvironment(
   for (const name of OLD_CLIENT_ENVIRONMENT) delete env[name]
   // The capability is process-private state, never inherited by a replacement
   // that cannot consume it. It is re-injected explicitly below only after the
-  // target manifest and the accepted reload both proved the v1 contract.
+  // target manifest and the accepted reload both proved the matching contract.
   scrubProgramResumeEnvironment(env)
   // A handoff never creates a fresh Session through a preset.
   delete env.SPLIT_PROCESS_CLIENT_PRESET
@@ -2947,15 +2960,11 @@ async function runLocalClientEntryBody(
           }
           handoffRecoveryContext = { target }
           reexecIntent = accepted
-          // A replacement that cannot consume v1 must not leave the old
-          // supervisor record pointing at a Session the old build can no
-          // longer report. This runs at ACCEPTANCE while the old surface still
-          // owns the TTY; refused/already-current reloads never clear.
-          const currentProgramResume = programResumeHandle?.forReexec()
-          const supported = currentProgramResume !== undefined
-            ? targetSupportsProgramResume(accepted, currentProgramResume)
-            : accepted.targetProgramResumeHandoff === true
-          if (!supported) programResumeHandle?.unsupportedReloadAccepted()
+          // A replacement that cannot consume the current handoff must not
+          // leave the old supervisor record pointing at a Session the old
+          // build can no longer report. This runs at ACCEPTANCE while the old
+          // surface still owns the TTY; refused/already-current reloads never clear.
+          applyAcceptedReloadProgramResume(accepted, programResumeHandle)
         },
       })
       // The qualification reexec trigger is POSIX-only; Windows never registers

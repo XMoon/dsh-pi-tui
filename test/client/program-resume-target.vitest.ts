@@ -392,6 +392,18 @@ test('multiple overlays, user overlays and rejected managed overlays fail closed
     verifyManagedOverlay: verifyOk,
     presetId: 'standard',
   })), undefined, 'existing preset guards still reject before verification')
+  let badTokenVerifyCalls = 0
+  assert.equal(daemonProgramResumeCapability(daemonInput(f, launchFrom({
+    OSC7577_TOKEN: { value: 'short', source: 'process' },
+  }), {
+    profileContext: { ...profileContext, overlayPaths: [managed.path] },
+    pituiPackageRoot: '/pitui/root',
+    verifyManagedOverlay: () => {
+      badTokenVerifyCalls += 1
+      return { ok: true, path: managed.path, sha256: managed.sha }
+    },
+  })), undefined, 'remaining existing guards reject before verification')
+  assert.equal(badTokenVerifyCalls, 0)
 })
 
 test('the v2 Client channel re-verifies the local managed overlay and rejects drift, permissions, symlinks and version mismatches', t => {

@@ -195,19 +195,23 @@ export function inspectManagedSupervisorOverlayFile(
   }
   const v1Dir = dirname(filePath)
   const overlaysDir = dirname(v1Dir)
+  const ctlDir = dirname(overlaysDir)
   let fileStat
   let v1DirStat
   let overlaysDirStat
+  let ctlDirStat
   try {
     fileStat = lstatSync(filePath)
     v1DirStat = lstatSync(v1Dir)
     overlaysDirStat = lstatSync(overlaysDir)
+    ctlDirStat = lstatSync(ctlDir)
   } catch {
     return failure(true, 'read-failed')
   }
   if (!fileStat.isFile() || fileStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   if (!v1DirStat.isDirectory() || v1DirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   if (!overlaysDirStat.isDirectory() || overlaysDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
+  if (!ctlDirStat.isDirectory() || ctlDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   try {
     if (realpathSync(filePath) !== filePath) return failure(true, 'symlink-or-non-regular')
   } catch {
@@ -217,7 +221,10 @@ export function inspectManagedSupervisorOverlayFile(
     if (process.platform === 'win32' || typeof process.getuid !== 'function') return true
     return stat.uid === process.getuid() && (stat.mode & 0o077) === 0
   }
-  if (!checkOwnerAndMode(fileStat) || !checkOwnerAndMode(v1DirStat)) return failure(true, 'unsafe-permissions')
+  if (!checkOwnerAndMode(fileStat) || !checkOwnerAndMode(v1DirStat)
+    || !checkOwnerAndMode(overlaysDirStat) || !checkOwnerAndMode(ctlDirStat)) {
+    return failure(true, 'unsafe-permissions')
+  }
   if (fileStat.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
   let fd: number | undefined
   let rawBytes: Buffer

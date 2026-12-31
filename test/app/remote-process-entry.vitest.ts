@@ -24,6 +24,7 @@ import { PI_TUI_EXTENSIONS_SERVICE } from '../../src/extensions.ts'
 import { hostShellPathLiteralDialectOf, startLocalClient, type LocalClientStatus } from '../../src/app/remote-process/client-bootstrap.ts'
 import { attachEntryControl, createControlDispatcher } from '../../src/app/remote-process/entry-control.ts'
 import {
+  applyAcceptedReloadProgramResume,
   surfaceStartupFacts,
   assertHandoffRestored,
   assertHandoffSignalExclusivity,
@@ -2364,4 +2365,76 @@ test('automatic Host replacement forwards a v2 managed-overlay handoff only to a
       assert.equal(spawnedEnv?.[PROGRAM_RESUME_HANDOFF_V2_ENV], undefined)
     }
   }
+})
+
+test('an accepted reload retires the supervisor record instead of downgrading a v2 handoff to v1', () => {
+  const baseIntent: ClientReexecIntent = {
+    expectedInstanceId: REEXEC_HOST_INSTANCE,
+    sessionId: 'session-s',
+    dshAnchor: '/dsh/package.json',
+    profile: 'pi-tui',
+    dshVersion: '0.2.1-rc.4',
+    targetPackageRoot: '/pkg',
+    targetEntry: '/pkg/dist/local-client.mjs',
+    targetBuildId: 'b'.repeat(64),
+    targetBundleVersion: '0.5.4',
+  }
+  const factsBase = {
+    ownerPid: 4242,
+    home: '/home/user/.dsh',
+    profile: 'pi-tui',
+    backend: 'daemon' as const,
+    cwd: '/home/user/project',
+    nodePath: '/usr/local/bin/node',
+    cliPath: '/opt/dsh/lib/bin.js',
+  }
+  const v1 = { token: 'dummy-token-replace-me', facts: { version: 1 as const, ...factsBase } }
+  const v2 = {
+    token: 'dummy-token-replace-me',
+    facts: {
+      version: 2 as const,
+      ...factsBase,
+      managedOverlay: {
+        path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
+        sha256: 'a'.repeat(64),
+      },
+    },
+  }
+  let clears = 0
+  const handle = (capability: typeof v1 | typeof v2 | undefined) => ({
+    forReexec: () => capability,
+    unsupportedReloadAccepted: () => { clears += 1 },
+  })
+  applyAcceptedReloadProgramResume({
+    ...baseIntent,
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: false,
+  }, handle(v2))
+  assert.equal(clears, 1, 'a v2 capability against a v1-only accepted target clears the old record')
+
+  clears = 0
+  applyAcceptedReloadProgramResume({
+    ...baseIntent,
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: true,
+  }, handle(v2))
+  assert.equal(clears, 0, 'a v2 capability against a v2-capable accepted target keeps the record')
+
+  clears = 0
+  applyAcceptedReloadProgramResume({ ...baseIntent, targetProgramResumeHandoff: true }, handle(v1))
+  assert.equal(clears, 0, 'a v1 capability against a v1 accepted target keeps the record')
+
+  clears = 0
+  applyAcceptedReloadProgramResume({
+    ...baseIntent,
+    targetProgramResumeHandoff: false,
+    targetProgramResumeManagedOverlayHandoff: true,
+  }, handle(v1))
+  assert.equal(clears, 1, 'a v1 capability against a target without the v1 handoff clears the record')
+
+  clears = 0
+  applyAcceptedReloadProgramResume({ ...baseIntent, targetProgramResumeHandoff: true }, handle(undefined))
+  assert.equal(clears, 0, 'a withdrawal handle keeps the record for a v1-capable accepted target')
+  applyAcceptedReloadProgramResume({ ...baseIntent, targetProgramResumeHandoff: false }, handle(undefined))
+  assert.equal(clears, 1, 'a withdrawal handle clears when the accepted target cannot consume the record')
 })

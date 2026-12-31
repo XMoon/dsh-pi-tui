@@ -605,16 +605,21 @@ function hasVerifiedManagedFastOverlay(ctx: Context): boolean {
     const fileStat = lstatSync(filePath)
     const v1DirStat = lstatSync(v1Dir)
     const overlaysDirStat = lstatSync(overlaysDir)
+    const ctlDirStat = lstatSync(ctlDir)
     if (!fileStat.isFile() || fileStat.isSymbolicLink()) return false
     if (!v1DirStat.isDirectory() || v1DirStat.isSymbolicLink()) return false
     if (!overlaysDirStat.isDirectory() || overlaysDirStat.isSymbolicLink()) return false
+    if (!ctlDirStat.isDirectory() || ctlDirStat.isSymbolicLink()) return false
     if (realpathSync(filePath) !== filePath) return false
     const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
     const privateStat = (stat: { readonly uid: number; readonly mode: number }): boolean => {
       if (process.platform === 'win32' || uid === undefined) return true
       return stat.uid === uid && (stat.mode & 0o077) === 0
     }
-    if (!privateStat(fileStat) || !privateStat(v1DirStat)) return false
+    if (!privateStat(fileStat) || !privateStat(v1DirStat)
+      || !privateStat(overlaysDirStat) || !privateStat(ctlDirStat)) {
+      return false
+    }
     if (fileStat.size <= 0 || fileStat.size > 512 * 1024) return false
     let fd: number | undefined
     let rawBytes: Buffer
