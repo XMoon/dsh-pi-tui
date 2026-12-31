@@ -519,7 +519,7 @@ export function computeSupervisorOverlayProjection(
   input: ComputeSupervisorOverlayProjectionInput,
 ): SupervisorOverlayProjection {
   const platform = input.platform ?? process.platform
-  if (platform !== 'linux' && platform !== 'darwin') return { kind: 'ineligible', reason: 'unsupported-platform' }
+  if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') return { kind: 'ineligible', reason: 'unsupported-platform' }
   const official = loadOfficialReadOnlyAppBoot(input.installAnchor)
   if (!official.ok) return { kind: 'ineligible', reason: official.reason }
   const { appBoot, officialBundles, opaqueCarrierRoots, officialProvisionedById } = official
