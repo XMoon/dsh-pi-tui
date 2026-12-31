@@ -27,6 +27,7 @@ import { noAnswerNavigationUsable } from '../interaction/question.ts'
 import { sanitizedPhysicalLine } from '../presentation/lines.ts'
 import { sanitizeDisplayText } from '../presentation/terminal-text.ts'
 import { approvalArgumentSections } from '../presentation/approval-arguments.ts'
+import { renderModalPeekBar } from '../presentation/interaction-markdown.ts'
 
 /** What an approval prompt shows; mirrors the approval/request payload. */
 export interface ApprovalPromptRequest {
@@ -50,7 +51,7 @@ export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled'
 
 /** One painted action target. `copy`/`expand` are presentation-only; the
  * three decision actions go through the runtime's one settlement path. */
-export type ApprovalAction = 'allow-once' | 'reject' | 'cancel' | 'copy' | 'expand'
+export type ApprovalAction = 'allow-once' | 'reject' | 'cancel' | 'copy' | 'copy-md' | 'peek' | 'expand'
 
 /**
  * The press-time semantic identity of one fullscreen approval click. The
@@ -103,6 +104,10 @@ interface ApprovalSheetOptions {
   onDecision: (outcome: ApprovalOutcome) => void
   /** Deliver the received argument bytes through the Client clipboard. */
   onCopy: (text: string) => void
+  /** Copy the active approval prompt as Markdown. */
+  onCopyMarkdown?: () => void
+  /** Collapse/restore the active approval prompt to one line. */
+  onTogglePeek?: () => void
 }
 
 /** The body row budget beyond which the sheet advertises a resize instead of
@@ -362,14 +367,19 @@ class ApprovalSheet implements Component {
 
   /** Candidate action-label sets, richest first. */
   private actionVariants(hasArguments: boolean): ActionLabel[][] {
+    const copyMdKey = componentKeymap.keyHint('interaction.copyMarkdown')
+    const peekKey = componentKeymap.keyHint('interaction.togglePeek')
     const full: ActionLabel[] = [
       { action: 'allow-once', text: '[y] Allow once' },
       { action: 'reject', text: '[n] Reject' },
       ...hasArguments ? [{ action: 'copy' as const, text: '[c] Copy args' }] : [],
+      { action: 'copy-md', text: `[${copyMdKey}] Copy MD` },
+      ...this.options.mouseEnabled() ? [{ action: 'peek' as const, text: `[${peekKey}] Peek` }] : [],
       { action: 'expand', text: this.expanded ? '[e] Collapse' : '[e] Expand' },
       { action: 'cancel', text: '[Esc] Cancel' },
     ]
-    const noExpand = full.filter(label => label.action !== 'expand')
+    const noPeekOrMd = full.filter(label => label.action !== 'peek' && label.action !== 'copy-md')
+    const noExpand = noPeekOrMd.filter(label => label.action !== 'expand')
     const decisionsOnly = noExpand.filter(label => label.action !== 'copy')
     const short: ActionLabel[] = [
       { action: 'allow-once', text: '[y] Allow' },
@@ -377,7 +387,8 @@ class ApprovalSheet implements Component {
       { action: 'cancel', text: '[Esc] Cancel' },
     ]
     const variants: ActionLabel[][] = [full]
-    if (noExpand.length !== full.length) variants.push(noExpand)
+    if (noPeekOrMd.length !== full.length) variants.push(noPeekOrMd)
+    if (noExpand.length !== noPeekOrMd.length) variants.push(noExpand)
     if (decisionsOnly.length !== noExpand.length) variants.push(decisionsOnly)
     variants.push(short)
     return variants
@@ -390,9 +401,20 @@ class ApprovalSheet implements Component {
     rowLimit: number,
   ): ActionLabel[][] {
     const variants = this.actionVariants(hasArguments)
+    let candidates = variants
+    if (this.maxRows <= TINY_BODY_BUDGET) {
+      // On short surfaces the optional Copy MD/Peek actions must not spend a
+      // second action row that would evict the compact reading fact/note.
+      const fullPacked = packActionRows(variants[0]!, width)
+      const basePacked = variants[1] === undefined ? undefined : packActionRows(variants[1], width)
+      if (fullPacked !== undefined && basePacked !== undefined
+        && fullPacked.length > basePacked.length) {
+        candidates = variants.slice(1)
+      }
+    }
     let limited: ActionLabel[][] | undefined
     let smallest: ActionLabel[][] | undefined
-    for (const variant of variants) {
+    for (const variant of candidates) {
       const packed = packActionRows(variant, width)
       if (packed === undefined) continue
       // The variants are ordered richest → shortest. Remember the LAST one
@@ -680,6 +702,8 @@ class ApprovalSheet implements Component {
       case 'cancel': this.options.onDecision('cancelled'); return true
       case 'expand': this.expanded = !this.expanded; return true
       case 'copy': this.options.onCopy(this.request.arguments ?? ''); return true
+      case 'copy-md': this.options.onCopyMarkdown?.(); return true
+      case 'peek': this.options.onTogglePeek?.(); return true
     }
   }
 
@@ -744,6 +768,12 @@ export interface ApprovalSheetFrameOptions {
   onDecision: (outcome: ApprovalOutcome) => void
   /** Deliver the received argument bytes through the Client clipboard. */
   onCopy: (text: string) => void
+  /** Copy the active approval prompt as Markdown. */
+  onCopyMarkdown?: () => void
+  /** Collapse/restore the active approval prompt to one line. */
+  onTogglePeek?: () => void
+  /** Whether the frame currently paints as the collapsed one-line Peek bar. */
+  isPeekMode?: () => boolean
 }
 
 /**
@@ -757,6 +787,7 @@ export class ApprovalSheetFrame extends Frame {
   private readonly sheet: ApprovalSheet
   private readonly options: ApprovalSheetFrameOptions
   private readonly danger: boolean
+  private readonly toolName: string
   private lastRows = 0
   private lastTermRows = 0
   private lastTermColumns = 0
@@ -767,11 +798,14 @@ export class ApprovalSheetFrame extends Frame {
       mouseEnabled: options.mouseEnabled,
       onDecision: options.onDecision,
       onCopy: options.onCopy,
+      onCopyMarkdown: options.onCopyMarkdown,
+      onTogglePeek: options.onTogglePeek,
     })
     super(sheet, true)
     this.sheet = sheet
     this.options = options
     this.danger = request.danger === true
+    this.toolName = request.toolName
   }
 
   /** The truthful one-row degradation; a dangerous request keeps its warning
@@ -786,6 +820,18 @@ export class ApprovalSheetFrame extends Frame {
     const grant = Math.max(1, Math.floor(this.options.rowsOf(this.sheet.isExpanded())))
     this.lastTermRows = this.options.terminalRows()
     this.lastTermColumns = width
+    if (this.options.isPeekMode?.() === true) {
+      this.sheet.clearProjection()
+      const line = renderModalPeekBar({
+        kind: 'approval',
+        summary: sanitizedPhysicalLine(this.toolName),
+        danger: this.danger,
+        width: Math.max(1, Math.floor(width)),
+        peekKeyLabel: componentKeymap.keyHint('interaction.togglePeek'),
+      })
+      this.lastRows = 1
+      return [line]
+    }
     if (grant < MIN_SHEET_FRAME_ROWS) {
       // The seat grant cannot host an honest action sheet without taking the
       // header/footer rows or hiding a decision. Paint the explicit resize fact

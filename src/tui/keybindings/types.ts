@@ -103,6 +103,10 @@ export type AppKeybindingId =
   /** Split-Client forwarded Question/Approval seat: open the existing Session
    *  Workspace without answering the pending interaction. */
   | 'interaction.navigateWorkspace'
+  /** Collapse/restore the active Question/Approval modal to one line. */
+  | 'interaction.togglePeek'
+  /** Copy the active Question/Approval modal as Markdown. */
+  | 'interaction.copyMarkdown'
   // Focused component: the Task Center (plan §3.3/§29)
   | 'tasks.open'
   | 'tasks.open.fullscreen'

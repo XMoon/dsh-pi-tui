@@ -256,6 +256,7 @@ import type {
 import type { RecommendationDetails } from '@deepseek-ai/dsh-plugin-recommendations/types'
 import { sanitizedPhysicalLine } from './tui/presentation/lines.ts'
 import { sanitizeDisplayLog, sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
+import { formatApprovalMarkdown, formatQuestionMarkdown } from './tui/presentation/interaction-markdown.ts'
 import { isDisplayPresetAvailable, isFocusDisplayPreset } from './domain/display/preset.ts'
 import type { AccessStatus, ActivityStatus, CompositionStatus, RunPhase, StatusPatch, StatusSnapshot, UsageStatus, WorkspaceStatus } from './domain/status/types.ts'
 import { deriveActivityStatus } from './domain/status/derive-activity.ts'
@@ -3532,6 +3533,17 @@ type ModalTranscriptGesture<T extends object> = TranscriptCellGesture & {
   target: 'transcript' | 'todo'
 }
 
+type ModalPeekState =
+  | { readonly kind: 'question'; readonly owner: QuestionState }
+  | { readonly kind: 'approval'; readonly owner: ApprovalSheetFrame }
+
+interface ModalPeekPressGesture {
+  readonly owner: QuestionState | ApprovalSheetFrame
+  readonly columns: number
+  readonly termRows: number
+  readonly row: number
+}
+
 /** One mounted transcript image OCCURRENCE (Image UX PR2): the source
  * ContentBlock position (message OBJECT + image ordinal) and the immutable
  * read source the thumbnail captured at construction. `imageIndex` is the
@@ -4237,7 +4249,7 @@ export class TuiApp {
    * host members below are the EXISTING TuiApp coordination primitives — the
    * runtime holds no duplicate overlay/editor/focus truth.
    */
-  private readonly approvals = new ApprovalRuntime({
+  private readonly approvals: ApprovalRuntime = new ApprovalRuntime({
     isDisposed: () => this.disposed,
     routeSettlementFailure: (label, error) => this.routeTerminalSettlementFailure(label, error),
     cancelActiveSaveLocation: () => this.cancelSaveLocationPrompt(),
@@ -4254,6 +4266,10 @@ export class TuiApp {
     approvalSeatRows: (expanded) => this.approvalSeatRows(expanded),
     approvalMouseEnabled: () => this.activeScreen.mode === 'fullscreen',
     copyApprovalArguments: (text) => this.copyWorkspaceText(text),
+    isApprovalPeekMode: (): boolean => this.modalPeek?.kind === 'approval'
+      && this.modalPeek.owner === this.approvals.activeFrame(),
+    toggleApprovalPeek: () => this.toggleModalPeek(),
+    copyApprovalMarkdown: () => this.copyActiveModalMarkdown(),
     // Phase 3A / PR-B: the approval is a BLOCKING owner for the optional seat
     // tenant. `beforeApprovalMount` runs AFTER the pending prompt was
     // logically committed as active and BEFORE any focus/mount callback, so
@@ -4278,6 +4294,10 @@ export class TuiApp {
   })
   /** The active user-questions flow, if any (one on screen at a time). */
   private activeQuestions: QuestionState | undefined
+  /** Fullscreen-only collapsed one-line Peek owner for a live Question/Approval. */
+  private modalPeek: ModalPeekState | undefined
+  /** Press-time owner/geometry fence for restoring from the one-line Peek bar. */
+  private modalPeekPressGesture: ModalPeekPressGesture | undefined
   /**
    * Split-Client only: the ONE modal-safe no-answer navigation entry (Alt+W),
    * installed by the composition root after the `/sessions` registration
@@ -4364,6 +4384,7 @@ export class TuiApp {
     this.questionTranscriptGesture = undefined
     this.approvalPressGesture = undefined
     this.approvalTranscriptGesture = undefined
+    this.modalPeekPressGesture = undefined
     this.worktreeDockPress = undefined
     this.worktreeDock?.clearPointerGesture()
   }
@@ -7365,6 +7386,7 @@ export class TuiApp {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.clearModalPeekState()
     // No automatic observation survives the surface: the running flight's
     // disposed check refuses every commit, and the tenure/pending facts retire.
     this.autoThemePresentationReady = false
@@ -8003,12 +8025,18 @@ export class TuiApp {
     const modalInspection = this.handleModalInspectionAction(data)
     if (modalInspection !== undefined) return modalInspection
     if (this.activeQuestions !== undefined) {
-      this.clearExitConfirmation()
-      return this.handleQuestionKey(data)
+      const frame = this.activeQuestions.frame
+      if (frame === undefined || this.ownsPhysicalKeyboard(frame)) {
+        this.clearExitConfirmation()
+        return this.handleQuestionKey(data)
+      }
     }
     if (this.approvals.isActive()) {
-      this.clearExitConfirmation()
-      return this.approvals.handleKey(data)
+      const frame = this.approvals.activeFrame()
+      if (frame === undefined || this.ownsPhysicalKeyboard(frame)) {
+        this.clearExitConfirmation()
+        return this.approvals.handleKey(data)
+      }
     }
     // Phase 3B / B3-A: while the History optional tenant owns the seat, physical
     // Escape and Ctrl+C are its OWN cancel — the plan's single narrow exception,
@@ -10001,7 +10029,8 @@ export class TuiApp {
     // painting a band that owns no keyboard. (Main-plan §5: "Main ↔
     // fullscreen swap → HIDDEN".)
     this.leaveTaskQuick()
-    this.clearFullscreenPointerGestures()
+    if (!enabled) this.exitModalPeek(false)
+    else this.clearFullscreenPointerGestures()
     this.worktreeDockPaint = undefined
     this.lastPaintWorktreeVersion = -1
     this.fullscreenPaintSnapshot = undefined
@@ -17984,6 +18013,114 @@ export class TuiApp {
     return { top: bottom - frame.rows, bottom }
   }
 
+  /** The live owner of the collapsed Peek bar, auto-clearing stale state. */
+  private activeModalPeek(): ModalPeekState | undefined {
+    const peek = this.modalPeek
+    if (peek === undefined) return undefined
+    const clearStale = (): undefined => {
+      this.clearModalPeekState()
+      return undefined
+    }
+    if (this.activeScreen.mode !== 'fullscreen' || this.fullscreenScroll === undefined) {
+      return clearStale()
+    }
+    if (peek.kind === 'question') {
+      const owner = peek.owner
+      if (this.activeQuestions !== owner || owner.flow.isPlanReviewFlow()
+        || owner.frame === undefined || this.seatFallbackComponent() !== owner.frame) {
+        return clearStale()
+      }
+      return peek
+    }
+    if (!this.approvals.isActive() || this.approvals.activeFrame() !== peek.owner
+      || this.seatFallbackComponent() !== peek.owner) {
+      return clearStale()
+    }
+    return peek
+  }
+
+  /** Enter the one-line Peek state for an owned, focused ordinary modal. */
+  private enterModalPeek(): void {
+    if (this.activeScreen.mode !== 'fullscreen' || this.fullscreenScroll === undefined) return
+    const question = this.activeQuestions
+    if (question !== undefined) {
+      if (question.flow.isPlanReviewFlow()) return
+      const frame = question.frame
+      if (frame === undefined) return
+      if (!this.ownsPhysicalKeyboard(frame) || this.overlayBlocksTranscriptPointer()) return
+      this.modalPeek = { kind: 'question', owner: question }
+    } else if (this.approvals.isActive()) {
+      const frame = this.approvals.activeFrame()
+      if (frame === undefined) return
+      if (!this.ownsPhysicalKeyboard(frame) || this.overlayBlocksTranscriptPointer()) return
+      this.modalPeek = { kind: 'approval', owner: frame }
+    } else {
+      return
+    }
+    this.clearFullscreenPointerGestures()
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
+    this.requestRender()
+  }
+
+  /** Leave Peek while keeping the same mounted modal and its state. */
+  private exitModalPeek(repaint: boolean): void {
+    this.clearModalPeekState()
+    this.clearFullscreenPointerGestures()
+    this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
+    if (repaint) this.requestRender()
+  }
+
+  /** Drop Peek ownership and its press latch without repainting. */
+  private clearModalPeekState(): void {
+    this.modalPeek = undefined
+    this.modalPeekPressGesture = undefined
+  }
+
+  /** Toggle Peek for a live ordinary modal in Fullscreen only. */
+  private toggleModalPeek(): void {
+    if (this.activeModalPeek() !== undefined) {
+      this.exitModalPeek(true)
+      return
+    }
+    this.enterModalPeek()
+  }
+
+  /** Copy the active Question or Approval as Markdown through the clipboard owner. */
+  private copyActiveModalMarkdown(): void {
+    const question = this.activeQuestions
+    if (question !== undefined) {
+      this.copyWorkspaceText(formatQuestionMarkdown(
+        question.flow.questionsForMarkdown(),
+        question.flow.draftSnapshot(),
+      ))
+      return
+    }
+    if (this.approvals.isActive()) {
+      const request = this.approvals.activeRequest()
+      if (request === undefined) return
+      this.copyWorkspaceText(formatApprovalMarkdown(request))
+    }
+  }
+
+  /** Move the fullscreen transcript viewport by a signed row delta. */
+  private scrollFullscreenTranscriptBy(delta: number): void {
+    const scroll = this.fullscreenScroll
+    if (scroll === undefined) return
+    scroll.updateLayout(this.transcriptContentHeight, scroll.viewportHeight, () => this.requestRender())
+    scroll.scrollBy(delta)
+    this.requestRender()
+  }
+
+  /** Jump the fullscreen transcript viewport to its start or end. */
+  private scrollFullscreenTranscriptEdge(edge: 'start' | 'end'): void {
+    const scroll = this.fullscreenScroll
+    if (scroll === undefined) return
+    scroll.updateLayout(this.transcriptContentHeight, scroll.viewportHeight, () => this.requestRender())
+    if (edge === 'start') scroll.scrollToStart()
+    else scroll.scrollToEnd()
+    this.requestRender()
+  }
+
   /**
    * Fullscreen Question wheel: a wheel while an ordinary Question frame owns
    * the visible seat belongs to the QUESTION, never to the transcript behind
@@ -18008,6 +18145,7 @@ export class TuiApp {
     // the modal owns its own pointer plane, so the Question must not swallow
     // its wheel (the fork's overlay dispatch handles it).
     if (this.seatFallbackComponent() !== frame || !this.ownsPhysicalKeyboard(frame)) return undefined
+    this.modalPeekPressGesture = undefined
     this.clearExitConfirmation()
     // A frame that has not rendered at the current terminal size has no
     // authoritative body geometry: consume the wheel here so it can never
@@ -18018,8 +18156,13 @@ export class TuiApp {
     const bounds = this.questionFrameBounds(state)
     if (bounds === undefined) return { consume: true }
     const width = Math.max(1, this.terminal.columns)
-    if (wheel.y < bounds.top || wheel.y >= bounds.bottom
-      || wheel.x < 2 || wheel.x >= width - 2) return { consume: true }
+    if (wheel.y < bounds.top) {
+      if (this.overlayBlocksTranscriptPointer()) return { consume: true }
+      this.questionTranscriptGesture = undefined
+      return undefined
+    }
+    if (this.activeModalPeek() !== undefined) return { consume: true }
+    if (wheel.y >= bounds.bottom || wheel.x < 2 || wheel.x >= width - 2) return { consume: true }
     if (state.flow.wheelBy(wheel.direction * this.wheelScrollLines, wheel.y - bounds.top - 1)) {
       this.requestRender()
     }
@@ -18036,20 +18179,26 @@ export class TuiApp {
     if (this.activeScreen.mode !== 'fullscreen' || !this.approvals.isActive()) return undefined
     const wheel = parseModalWheel(data)
     if (wheel === undefined) return undefined
-    this.clearExitConfirmation()
     const frame = this.approvals.activeFrame()
     if (frame === undefined) return { consume: true }
     // Only the CURRENT seat occupant may scroll: a Question/Save/newer blocker
     // can outrank an active-but-hidden Approval, and the wheel must stay on the
     // visible owner's existing path instead of mutating the hidden sheet.
-    if (this.seatFallbackComponent() !== frame) return undefined
+    if (this.seatFallbackComponent() !== frame || !this.ownsPhysicalKeyboard(frame)) return undefined
+    this.modalPeekPressGesture = undefined
+    this.clearExitConfirmation()
     const width = Math.max(1, this.terminal.columns)
     if (this.terminal.columns !== frame.termColumns || this.terminal.rows !== frame.termRows) {
       return { consume: true }
     }
     const bounds = this.seatFrameBounds(frame)
-    if (wheel.y < bounds.top || wheel.y >= bounds.bottom
-      || wheel.x < 2 || wheel.x >= width - 2) return { consume: true }
+    if (wheel.y < bounds.top) {
+      if (this.overlayBlocksTranscriptPointer()) return { consume: true }
+      this.approvalTranscriptGesture = undefined
+      return undefined
+    }
+    if (this.activeModalPeek() !== undefined) return { consume: true }
+    if (wheel.y >= bounds.bottom || wheel.x < 2 || wheel.x >= width - 2) return { consume: true }
     if (frame.wheelBy(wheel.direction * this.wheelScrollLines, wheel.y - bounds.top - 1, wheel.x - 2)) {
       this.requestRender()
     }
@@ -18401,6 +18550,12 @@ export class TuiApp {
       // A question being remounted has no authoritative frame yet; consume
       // the press rather than guessing background geometry.
       if (frame === undefined) return
+      if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
+        this.modalPeekPressGesture = undefined
+        this.questionPressGesture = undefined
+        this.questionTranscriptGesture = undefined
+        return
+      }
       // A stale-geometry press cannot name a valid target: consume any prior
       // gesture so a later release can never match it.
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) return
@@ -18408,6 +18563,15 @@ export class TuiApp {
       const bounds = this.questionFrameBounds(question)
       if (bounds === undefined) return
       if (y >= bounds.top && y < bounds.bottom) {
+        if (this.activeModalPeek()?.owner === question && x >= 0 && x < width) {
+          this.modalPeekPressGesture = {
+            owner: question,
+            columns: this.terminal.columns,
+            termRows: this.terminal.rows,
+            row: y,
+          }
+          return
+        }
         if (x >= 2 && x <= width - 3) {
           this.questionPressGesture = question.flow.beginMousePress(y - bounds.top - 1, x - 2)
         }
@@ -18424,10 +18588,25 @@ export class TuiApp {
       this.fullscreenCellGesture = undefined
       const frame = this.approvals.activeFrame()
       if (frame === undefined) return
+      if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
+        this.modalPeekPressGesture = undefined
+        this.approvalPressGesture = undefined
+        this.approvalTranscriptGesture = undefined
+        return
+      }
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) return
       const bounds = this.seatFrameBounds(frame)
       if (y >= bounds.top && y < bounds.bottom) {
         const width = this.terminal.columns
+        if (this.activeModalPeek()?.owner === frame && x >= 0 && x < width) {
+          this.modalPeekPressGesture = {
+            owner: frame,
+            columns: this.terminal.columns,
+            termRows: this.terminal.rows,
+            row: y,
+          }
+          return
+        }
         if (x >= 2 && x <= width - 3) {
           const gesture = frame.beginMousePress(y - bounds.top - 1, x - 2)
           if (gesture !== undefined) this.approvalPressGesture = { frame, gesture }
@@ -18630,6 +18809,13 @@ export class TuiApp {
       // A question being remounted has no authoritative frame yet; consume
       // the release rather than guessing background geometry.
       if (frame === undefined) {
+        this.modalPeekPressGesture = undefined
+        this.questionPressGesture = undefined
+        this.questionTranscriptGesture = undefined
+        return
+      }
+      if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
+        this.modalPeekPressGesture = undefined
         this.questionPressGesture = undefined
         this.questionTranscriptGesture = undefined
         return
@@ -18637,6 +18823,7 @@ export class TuiApp {
       // A stale-geometry release cannot act against either the question or
       // the background frame.
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) {
+        this.modalPeekPressGesture = undefined
         this.questionPressGesture = undefined
         this.questionTranscriptGesture = undefined
         return
@@ -18644,14 +18831,31 @@ export class TuiApp {
       const width = this.terminal.columns
       const bounds = this.questionFrameBounds(question)
       if (bounds === undefined) {
+        this.modalPeekPressGesture = undefined
         this.questionPressGesture = undefined
         this.questionTranscriptGesture = undefined
         return
       }
       if (y >= bounds.top && y < bounds.bottom) {
+        const peek = this.activeModalPeek()
+        if (peek?.kind === 'question' && peek.owner === question && x >= 0 && x < width) {
+          const peekPressed = this.modalPeekPressGesture
+          this.modalPeekPressGesture = undefined
+          this.questionPressGesture = undefined
+          this.questionTranscriptGesture = undefined
+          if (peekPressed !== undefined
+            && peekPressed.owner === question
+            && peekPressed.columns === this.terminal.columns
+            && peekPressed.termRows === this.terminal.rows
+            && peekPressed.row === y) {
+            this.exitModalPeek(true)
+          }
+          return
+        }
         // Inside the frame: its side borders + padding occupy columns 0-1
         // and the last two; content rows start below the top border.
         const gesture = this.questionPressGesture
+        this.modalPeekPressGesture = undefined
         this.questionPressGesture = undefined
         this.questionTranscriptGesture = undefined
         if (x >= 2 && x <= width - 3) {
@@ -18675,17 +18879,39 @@ export class TuiApp {
       const pressed = this.approvalPressGesture
       this.approvalPressGesture = undefined
       if (frame === undefined) {
+        this.modalPeekPressGesture = undefined
+        this.approvalTranscriptGesture = undefined
+        return
+      }
+      if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
+        this.modalPeekPressGesture = undefined
         this.approvalTranscriptGesture = undefined
         return
       }
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) {
+        this.modalPeekPressGesture = undefined
         this.approvalTranscriptGesture = undefined
         return
       }
       const bounds = this.seatFrameBounds(frame)
       const width = this.terminal.columns
       if (y >= bounds.top && y < bounds.bottom) {
-        const gesture = pressed?.frame === frame ? pressed.gesture : undefined
+        const peek = this.activeModalPeek()
+        if (peek?.kind === 'approval' && peek.owner === frame && x >= 0 && x < width) {
+          const peekPressed = this.modalPeekPressGesture
+          this.modalPeekPressGesture = undefined
+          this.approvalTranscriptGesture = undefined
+          if (peekPressed !== undefined
+            && peekPressed.owner === frame
+            && peekPressed.columns === this.terminal.columns
+            && peekPressed.termRows === this.terminal.rows
+            && peekPressed.row === y) {
+            this.exitModalPeek(true)
+          }
+          return
+        }
+        const gesture = pressed !== undefined && pressed.frame === frame ? pressed.gesture : undefined
+        this.modalPeekPressGesture = undefined
         this.approvalTranscriptGesture = undefined
         if (x >= 2 && x <= width - 3 && gesture !== undefined) {
           frame.completeMouseClick(gesture, y - bounds.top - 1, x - 2)
@@ -18698,6 +18924,7 @@ export class TuiApp {
     }
     this.approvalPressGesture = undefined
     this.approvalTranscriptGesture = undefined
+    this.modalPeekPressGesture = undefined
     this.questionPressGesture = undefined
     this.questionTranscriptGesture = undefined
     // Any OTHER managed overlay (search / settings / extension overlays) owns
@@ -21671,6 +21898,7 @@ export class TuiApp {
     const blockerLive = (): boolean =>
       this.activeQuestions !== undefined || this.activeSaveLocation !== undefined
     if (blockerLive()) return
+    this.clearModalPeekState()
     this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
     const focusRevision = this.overlayBroker.focusTransitionRevision()
     this.overlayBroker.suspendVisibleRoots(pending)
@@ -21706,12 +21934,18 @@ export class TuiApp {
    * prompts. `resumeApprovalSuspension` runs after that handover decision.
    */
   private releaseApprovalSeat(pending: PendingApproval): void {
+    if (this.modalPeek?.kind === 'approval' && this.modalPeek.owner === pending.frame) {
+      this.clearModalPeekState()
+    }
     this.unprojectApprovalSeat(pending, 'approval seat release')
   }
 
   /** Abandon a FAILED approval presentation with the same identity-fenced
    * seat obligation (the runtime has cleared the active slot). */
   private rollbackApprovalSeat(pending: PendingApproval): void {
+    if (this.modalPeek?.kind === 'approval' && this.modalPeek.owner === pending.frame) {
+      this.clearModalPeekState()
+    }
     this.unprojectApprovalSeat(pending, 'approval seat rollback')
   }
 
@@ -26947,6 +27181,7 @@ export class TuiApp {
       if (widthChanged || heightChanged) {
         this.worktreePointerGeometryRevision += 1
         this.worktreeDockPress = undefined
+        this.modalPeekPressGesture = undefined
         this.worktreeDock.clearPointerGesture()
       }
       if (widthChanged) {
@@ -34161,6 +34396,99 @@ export class TuiApp {
    */
   private handleModalInspectionAction(data: string): TuiInputListenerResult | undefined {
     if (this.activeQuestions === undefined && !this.approvals.isActive()) return undefined
+    this.modalPeekPressGesture = undefined
+    const activeFrame = this.activeQuestions !== undefined
+      ? this.activeQuestions.frame
+      : this.approvals.activeFrame()
+    if (activeFrame !== undefined && !this.ownsPhysicalKeyboard(activeFrame)) return undefined
+    const peek = this.activeModalPeek()
+    if (peek !== undefined) {
+      if (componentKeymap.matches(data, 'interaction.togglePeek')
+        || matchesKey(data, 'escape') || matchesKey(data, 'enter')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.exitModalPeek(true)
+        return { consume: true }
+      }
+      if (componentKeymap.matches(data, 'interaction.copyMarkdown')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.copyActiveModalMarkdown()
+        return { consume: true }
+      }
+      if (this.noAnswerNavigation !== undefined
+        && this.agentInputWaitActive()
+        && componentKeymap.matches(data, 'interaction.navigateWorkspace')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.exitModalPeek(false)
+        this.beginNoAnswerNavigation()
+        return { consume: true }
+      }
+      if (matchesKey(data, 'up') || matchesKey(data, 'k')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.scrollFullscreenTranscriptBy(-1)
+        return { consume: true }
+      }
+      if (matchesKey(data, 'down') || matchesKey(data, 'j')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.scrollFullscreenTranscriptBy(1)
+        return { consume: true }
+      }
+      if (componentKeymap.matches(data, 'question.pageUp')
+        || componentKeymap.matches(data, 'question.pageDown')) {
+        const page = Math.max(1, (this.fullscreenScroll?.viewportHeight ?? 1) - 1)
+        const direction = componentKeymap.matches(data, 'question.pageUp') ? -1 : 1
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.scrollFullscreenTranscriptBy(direction * page)
+        return { consume: true }
+      }
+      if (matchesKey(data, 'home')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.scrollFullscreenTranscriptEdge('start')
+        return { consume: true }
+      }
+      if (matchesKey(data, 'end')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.scrollFullscreenTranscriptEdge('end')
+        return { consume: true }
+      }
+      if (getKeybindings().matches(data, 'tui.altScreen.previousPrompt')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.events.onTranscriptTurnOlder?.()
+        return { consume: true }
+      }
+      if (getKeybindings().matches(data, 'tui.altScreen.nextPrompt')) {
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.events.onTranscriptTurnNewer?.()
+        return { consume: true }
+      }
+      for (const action of MODAL_INSPECTION_ACTIONS) {
+        if (!this.keybindings.matches(data, action)) continue
+        this.keybindings.cancelLeader()
+        this.clearExitConfirmation()
+        this.dispatchResolvedAction(action, data)
+        return { consume: true }
+      }
+      const peekLeader = this.keybindings.leaderMachine()
+      if (peekLeader !== undefined) {
+        this.modalInspectionLeader = true
+        try {
+          peekLeader.feed(data)
+        } finally {
+          this.modalInspectionLeader = false
+        }
+      }
+      this.clearExitConfirmation()
+      return { consume: true }
+    }
     const leader = this.keybindings.leaderMachine()
     if (this.activeQuestions?.flow.ownsFixedKey(data) === true
       || (this.approvals.isActive() && this.approvals.ownsFixedKey(data))) {
@@ -34168,6 +34496,21 @@ export class TuiApp {
       // completion, then continues through the component's normal handler.
       this.keybindings.cancelLeader()
       return undefined
+    }
+    if (componentKeymap.matches(data, 'interaction.togglePeek')) {
+      this.keybindings.cancelLeader()
+      this.clearExitConfirmation()
+      if (this.activeScreen.mode === 'fullscreen'
+        && this.activeQuestions?.flow.isPlanReviewFlow() !== true) {
+        this.toggleModalPeek()
+      }
+      return { consume: true }
+    }
+    if (componentKeymap.matches(data, 'interaction.copyMarkdown')) {
+      this.keybindings.cancelLeader()
+      this.clearExitConfirmation()
+      this.copyActiveModalMarkdown()
+      return { consume: true }
     }
     // The split Client's modal-safe no-answer navigation: an EXPLICIT
     // whitelist between the modal's fixed response keys above and the ordinary
@@ -34306,6 +34649,7 @@ export class TuiApp {
       this.notify('Session browsing is not available here; the dialog stays open.', 'error')
       return
     }
+    this.clearModalPeekState()
     let release: (() => void) | undefined
     try {
       release = navigation.begin()
@@ -34643,6 +34987,7 @@ export class TuiApp {
     // composition commit (main-plan §5), BEFORE the question claims the seat
     // — the band must not outlive its keyboard ownership.
     this.leaveTaskQuick()
+    this.clearModalPeekState()
     this.clearFullscreenPointerGestures()
     // Set the active flow BEFORE touching overlays: showOverlayOnHost and
     // the suspension bookkeeping branch on it — and the optional seat tenant
@@ -34712,7 +35057,14 @@ export class TuiApp {
     this.revealPlanReviewCardOnRegular(state)
     if (this.abandonIfDead(this.questionFlowIsLive(state), state)) return
     this.installPlanReviewSeam(state)
-    const frame = new QuestionFrame(state.flow, () => this.terminal.rows, () => this.fullscreen !== undefined)
+    state.flow.onTogglePeek = () => this.toggleModalPeek()
+    state.flow.onCopyMarkdown = () => this.copyActiveModalMarkdown()
+    const frame = new QuestionFrame(
+      state.flow,
+      () => this.terminal.rows,
+      () => this.fullscreen !== undefined,
+      () => this.modalPeek?.kind === 'question' && this.modalPeek.owner === state,
+    )
     state.frame = frame
     // Re-vendor lifecycle follow-up P1: the flow only PROJECTS into the
     // seat — the previous occupant (the editor's compiled component) stays
@@ -34805,21 +35157,13 @@ export class TuiApp {
       },
     })
     state.flow.onPlanReadingScroll = (direction, page) => {
-      const scroll = this.fullscreenScroll
-      if (scroll === undefined) return
-      scroll.updateLayout(this.transcriptContentHeight, scroll.viewportHeight, () => this.requestRender())
-      scroll.scrollBy(direction * (page ? Math.max(1, scroll.viewportHeight - 1) : 1))
-      this.requestRender()
+      const pageDelta = Math.max(1, (this.fullscreenScroll?.viewportHeight ?? 1) - 1)
+      this.scrollFullscreenTranscriptBy(direction * (page ? pageDelta : 1))
     }
     // Home/End use the existing ScrollView owners (never a second viewport or
     // a guessed row): the reading lease forwards the jump, the host clamps.
     state.flow.onPlanReadingEdge = (edge) => {
-      const scroll = this.fullscreenScroll
-      if (scroll === undefined) return
-      scroll.updateLayout(this.transcriptContentHeight, scroll.viewportHeight, () => this.requestRender())
-      if (edge === 'start') scroll.scrollToStart()
-      else scroll.scrollToEnd()
-      this.requestRender()
+      this.scrollFullscreenTranscriptEdge(edge)
     }
     state.flow.onPlanReadingEnd = () => this.releasePlanInspectionReveal()
   }
@@ -34903,6 +35247,7 @@ export class TuiApp {
       // are filtered by visibility (no re-suspension, no focus move), and a root a
       // callback re-showed while the modal owned the seat is hidden exactly like
       // at a fresh presentation.
+      () => this.clearModalPeekState(),
       () => {
         for (const handle of settled.suspendedOverlays) target.suspendedOverlays.add(handle)
         settled.suspendedOverlays = new Set()
@@ -34913,7 +35258,16 @@ export class TuiApp {
       // (the decision list would silently drop to Keep/Approve).
       () => this.installPlanReviewSeam(target),
       () => {
-        const frame = new QuestionFrame(target.flow, () => this.terminal.rows, () => this.fullscreen !== undefined)
+        target.flow.onTogglePeek = () => this.toggleModalPeek()
+        target.flow.onCopyMarkdown = () => this.copyActiveModalMarkdown()
+      },
+      () => {
+        const frame = new QuestionFrame(
+          target.flow,
+          () => this.terminal.rows,
+          () => this.fullscreen !== undefined,
+          () => this.modalPeek?.kind === 'question' && this.modalPeek.owner === target,
+        )
         target.frame = frame
         // Re-vendor lifecycle follow-up P1: the next flow only PROJECTS
         // into the seat — the settled flow's frame is simply unmounted
@@ -34983,6 +35337,7 @@ export class TuiApp {
       // user's answers, free text and current question exactly as they left them
       // (a mutation-time notification alone would miss tab/page moves).
       () => state.status?.onDraftChange?.(state.flow.draftSnapshot()),
+      () => this.clearModalPeekState(),
       () => this.clearFullscreenPointerGestures(),
       () => {
         if (state.onAbort !== undefined && state.signal !== undefined) {
@@ -35172,6 +35527,7 @@ export class TuiApp {
     // A prompt owns the seat now: any pending leader sequence is cancelled
     // (focus-transition cancellation).
     this.keybindings.cancelLeader()
+    this.clearModalPeekState()
     // B4-B: a blocking owner retires the on-demand Task Quick at its
     // composition commit (main-plan §5).
     this.leaveTaskQuick()
