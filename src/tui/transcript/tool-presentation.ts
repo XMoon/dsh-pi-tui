@@ -937,12 +937,24 @@ export function relativizeToCwd(text: string, cwd: string | undefined): string {
   return text
 }
 
+/** Parsed tool args are reused across the helpers of one card render (header,
+ *  compact row, call preview, folded preview) and treated as read-only
+ *  presentation input. One-entry reuse keeps only the current card's value
+ *  while treating invalid JSON as the same tolerant `undefined`. */
+let lastParsedArgsRaw: string | undefined
+let lastParsedArgsValue: unknown
+
 function parseArgs(argsRaw: string): unknown {
+  if (argsRaw === lastParsedArgsRaw) return lastParsedArgsValue
+  let parsed: unknown
   try {
-    return JSON.parse(argsRaw)
+    parsed = JSON.parse(argsRaw)
   } catch {
-    return undefined
+    parsed = undefined
   }
+  lastParsedArgsRaw = argsRaw
+  lastParsedArgsValue = parsed
+  return parsed
 }
 
 function pickString(args: Record<string, unknown>, keys: readonly string[]): string | undefined {
@@ -1123,8 +1135,7 @@ export function parseApplyPatchInput(input: string): ParsedApplyPatch | undefine
 
 /** The summary key preference for one row variant, falling back to the first
  * string arg value, then to the raw args text (Web deriveSummary). */
-function deriveSummary(name: string, argsRaw: string): string {
-  const parsed = parseArgs(argsRaw)
+function deriveSummary(name: string, parsed: unknown, argsRaw: string): string {
   if (typeof parsed !== 'object' || parsed === null) return firstLine(argsRaw)
   const args = parsed as Record<string, unknown>
   const picked = pickString(args, toolSummaryKeys(name))
@@ -1145,7 +1156,7 @@ function deriveSummary(name: string, argsRaw: string): string {
  * @param argsRaw - the raw arguments JSON.
  * @returns the tool-specific summary, or undefined when none applies.
  */
-function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string | undefined {
+function summarizeToolArgs(name: string, parsedArgs: unknown, argsRaw: string, cwd?: string): string | undefined {
   if (
     name === 'team_task_create'
     || name === 'team_task_list'
@@ -1157,7 +1168,6 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     // would leak a description, a prompt-shaped value or raw JSON). An absent,
     // mistyped or unparseable arguments value keeps the fixed title with an
     // empty summary.
-    const parsedArgs = parseArgs(argsRaw)
     if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
     const args = parsedArgs as Record<string, unknown>
     if (name === 'team_task_create') {
@@ -1196,7 +1206,6 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
   if (name === 'wait_agent') {
     // Only an explicit LEGAL timeout is identity; an omitted/invalid value
     // shows nothing (never the implied 30s default as a confirmed fact).
-    const parsedArgs = parseArgs(argsRaw)
     if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
     const timeoutMs = (parsedArgs as Record<string, unknown>).timeout_ms
     if (
@@ -1218,7 +1227,6 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
   ) {
     // These tools read only their documented identity fields; an empty or
     // structured argument object must never leak raw JSON into the header.
-    const parsedArgs = parseArgs(argsRaw)
     if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
     const args = parsedArgs as Record<string, unknown>
     if (name === 'job_list') return ''
@@ -1246,7 +1254,6 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     // never an arbitrary JSON key. An absent, mistyped or UNPARSEABLE
     // arguments value keeps the fixed card title with an empty summary
     // instead of falling through to the generic first-string derivation.
-    const parsedArgs = parseArgs(argsRaw)
     if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
     const args = parsedArgs as Record<string, unknown>
     if (name === 'schedule_list') return ''
@@ -1267,7 +1274,6 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
     // Only the documented identity fields are header material: an absent,
     // mistyped or unparseable argument object keeps the fixed title with an
     // empty summary instead of leaking raw JSON or unrelated request fields.
-    const parsedArgs = parseArgs(argsRaw)
     if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) return ''
     const args = parsedArgs as Record<string, unknown>
     if (name === 'terminal_list' || name === 'user_terminal_list') return ''
@@ -1290,7 +1296,7 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
       ...(openCwd === undefined ? [] : [relativizeToCwd(firstLine(openCwd), cwd)]),
     ].join(' · ')
   }
-  const parsed = parseArgs(argsRaw)
+  const parsed = parsedArgs
   if (typeof parsed !== 'object' || parsed === null) return undefined
   const args = parsed as Record<string, unknown>
   if (SUBAGENT_TOOL_NAMES.has(name)) {
@@ -1386,9 +1392,8 @@ function summarizeToolArgs(name: string, argsRaw: string, cwd?: string): string 
 
 /** The `schedule_edit` delete branch title; every other name has no dynamic
  *  fallback title (the fixed `TOOL_TITLES` entry applies). */
-function scheduleEditFallbackTitle(name: string, argsRaw: string): string | undefined {
+function scheduleEditFallbackTitle(name: string, parsed: unknown): string | undefined {
   if (name !== 'schedule_edit') return undefined
-  const parsed = parseArgs(argsRaw)
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
   return (parsed as Record<string, unknown>).action === 'delete' ? 'Delete scheduled task' : undefined
 }
@@ -1789,6 +1794,7 @@ export function readFoldedPreview(result: string): string {
  * @param cwd - workspace root for relativization; optional.
  */
 export function toolCardHeader(name: string, argsRaw: string, cwd?: string): ToolCardHeader {
+  const parsedArgs = parseArgs(argsRaw)
   // Action cards use a shape-level semantic title/identity instead of the
   // generic first-string rule (`agent_id`/`sessionId` is identity, not the
   // payload). Invalid or unknown shapes deliberately keep the old fallback.
@@ -1798,14 +1804,14 @@ export function toolCardHeader(name: string, argsRaw: string, cwd?: string): Too
   const variant = classifyTool(name)
   // `schedule_edit`'s delete action names the delete; every other Schedule
   // name keeps its fixed fallback title from TOOL_TITLES.
-  const toolTitle = scheduleEditFallbackTitle(name, argsRaw)
+  const toolTitle = scheduleEditFallbackTitle(name, parsedArgs)
     ?? (Object.prototype.hasOwnProperty.call(TOOL_TITLES, name) ? TOOL_TITLES[name] : undefined)
     ?? (Object.prototype.hasOwnProperty.call(TUI_TOOL_TITLES, name) ? TUI_TOOL_TITLES[name] : undefined)
   // Tool-specific summaries replace the args-derived base before the
   // generic derivation (Web TodoRow parity: `todo_write` reads
   // `2/3 done` instead of a raw args dump).
-  const toolSummary = summarizeToolArgs(name, argsRaw, cwd)
-  const base = argsRaw === '' ? '' : toolSummary ?? relativizeToCwd(deriveSummary(name, argsRaw), cwd)
+  const toolSummary = summarizeToolArgs(name, parsedArgs, argsRaw, cwd)
+  const base = argsRaw === '' ? '' : toolSummary ?? relativizeToCwd(deriveSummary(name, parsedArgs, argsRaw), cwd)
   const summary = variant === 'others' && toolTitle === undefined
     ? base === '' ? '' : name + ' · ' + base
     : base
@@ -2194,7 +2200,7 @@ export function foldedCallPreview(name: string, argsRaw: string): string {
   if (name === 'todo_write') {
     // The header already carries the tool-specific count; the folded row
     // only repeats it when the header lacks one (defensive: same derivation).
-    const summary = summarizeToolArgs(name, argsRaw)
+    const summary = summarizeToolArgs(name, parsed, argsRaw)
     return summary === undefined ? '' : ` — ${summary}`
   }
   if (name === 'web_search') {

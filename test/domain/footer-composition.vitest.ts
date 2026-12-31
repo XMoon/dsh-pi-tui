@@ -84,6 +84,52 @@ test('a throwing item is isolated (omitted, never crashes the composer)', () => 
   assert.ok(!actual.includes('boom'), `the throwing item must be omitted:\n${actual}`)
 })
 
+test('each footer item renders preferred once per frame and compact only when fitting demands it', () => {
+  const snap = mainSnapshot()
+  const registry = createBuiltinFooterRegistry()
+  let preferred = 0
+  let compact = 0
+  registry.register({
+    id: 'counter',
+    label: 'Counter',
+    defaultZone: 'left',
+    defaultImportance: 50,
+    formats: ['plain'],
+    defaultFormat: 'plain',
+    render: (_snapshot, _ref, density) => {
+      if (density === 'preferred') {
+        preferred += 1
+        return { spans: [{ text: 'LONG-PREFERRED' }] }
+      }
+      compact += 1
+      return { spans: [{ text: 'S' }] }
+    },
+  })
+  registry.register({
+    id: 'fixed-right',
+    label: 'Fixed',
+    defaultZone: 'right',
+    defaultImportance: 50,
+    formats: ['plain'],
+    defaultFormat: 'plain',
+    render: () => ({ spans: [{ text: 'RRRR' }] }),
+  })
+  const composer2 = new FooterComposer(registry)
+  const layout = {
+    schemaVersion: 1 as const,
+    rows: [{ left: [{ id: 'counter' }], right: [{ id: 'fixed-right' }] }],
+  }
+  const wide = composer2.render({ snapshot: snap, layout, width: 40, context: CONTEXT })
+  assert.ok(wide.includes('LONG-PREFERRED'))
+  assert.equal(preferred, 1, 'preferred renders once for the item')
+  assert.equal(compact, 0, 'wide frames never render compact')
+
+  const narrow = composer2.render({ snapshot: snap, layout, width: 8, context: CONTEXT })
+  assert.ok(narrow.includes('S'))
+  assert.equal(preferred, 2, 'the next frame still renders preferred once')
+  assert.equal(compact, 1, 'the compact fallback keeps working')
+})
+
 
 test('command footer replaces only the last granted row with the instruction and preserves a zero grant', () => {
   const instruction = { id: 'exit-confirm', text: [{ text: 'Press Ctrl+D again to exit' }], priority: 100 }

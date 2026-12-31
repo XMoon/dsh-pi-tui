@@ -33,6 +33,10 @@ interface PageHarnessOptions {  readonly columns?: number
   readonly remoteStatus?: RemoteAccessStatus
   /** Older Host: the optional remote-access status read rejects. */
   readonly remoteFailure?: boolean
+  /** The rejection message of a non-legacy remote-access read failure. */
+  readonly remoteFailureMessage?: string
+  /** The structured gateway error code attached to a remote-access rejection. */
+  readonly remoteFailureCode?: string
   readonly readFailure?: string
   readonly toggleFailure?: string
   readonly preference?: WebStartupPreferenceInput | undefined
@@ -149,7 +153,11 @@ async function mount(options: PageHarnessOptions = {}): Promise<PageHarness> {
     },
     ...(options.remoteStatus === undefined && options.remoteFailure !== true ? {} : {
       readRemoteStatus: async (): Promise<RemoteAccessStatus> => {
-        if (options.remoteFailure === true) throw new Error('piTuiRemoteAccess is not mounted')
+        if (options.remoteFailure === true) {
+          const error = new Error(options.remoteFailureMessage ?? 'remote access: the piTuiRemoteAccess Remote namespace is not mounted')
+          if (options.remoteFailureCode !== undefined) Object.assign(error, { code: options.remoteFailureCode })
+          throw error
+        }
         return options.remoteStatus!
       },
     }),
@@ -977,4 +985,60 @@ test('an older Host without piTuiRemoteAccess keeps the historical loopback acce
   const absent = await mount({ status: { state: 'enabled' } })
   assert.match(flat(absent.frame()), /Access This machine · 127\.0\.0\.1(?![:\d])/u)
   absent.close()
+})
+
+test('a real remote-access read failure paints an unavailable address and is diagnosed', async () => {
+  const failures = [
+    'remote access status read timed out',
+    'remote access: the Client is not connected to a Host',
+    'piTuiRemoteAccess: invalid bindHost',
+  ]
+  for (const failure of failures) {
+    const h = await mount({
+      status: { state: 'enabled' },
+      remoteFailure: true,
+      remoteFailureMessage: failure,
+    })
+    const frame = flat(h.frame())
+    assert.match(frame, /Access Address unavailable/u)
+    assert.match(frame, new RegExp(`Remote access status could not be read: ${failure}`, 'u'))
+    assert.doesNotMatch(frame, /127\.0\.0\.1/u, 'a failed read never claims the Host is loopback-only')
+    assert.ok(h.diagnoses().some(entry =>
+      entry.label === 'web ui remote access status' && entry.detail.failure === failure))
+    h.close()
+  }
+})
+
+test('structured gateway unsupported-method errors keep the older-Host loopback fallback', async () => {
+  for (const code of ['gateway/method-unavailable', 'gateway/invocation-unavailable']) {
+    const h = await mount({
+      status: { state: 'enabled' },
+      remoteFailure: true,
+      remoteFailureCode: code,
+      remoteFailureMessage: 'the requested gateway method is unavailable',
+    })
+    assert.match(flat(h.frame()), /Access This machine · 127\.0\.0\.1(?![:\d])/u)
+    assert.equal(h.diagnoses().length, 0, 'an explicit unsupported route is the documented legacy fallback')
+    h.close()
+  }
+})
+
+test('a failed remote-access re-read after enabling Web stays unavailable and diagnosed', async () => {
+  const failure = 'malformed RemoteAccessStatus payload'
+  const h = await mount({
+    status: { state: 'disabled' },
+    remoteFailure: true,
+    remoteFailureMessage: failure,
+  })
+  await h.key('\r') // Enable Web
+  h.releaseToggle()
+  await h.flush()
+  assert.match(h.frame(), /Status\s+Web enabled/u)
+  const frame = flat(h.frame())
+  assert.match(frame, /Access Address unavailable/u)
+  assert.match(frame, new RegExp(`Remote access status could not be read: ${failure}`, 'u'))
+  assert.doesNotMatch(frame, /127\.0\.0\.1/u)
+  assert.ok(h.diagnoses().some(entry =>
+    entry.label === 'web ui remote access status' && entry.detail.failure === failure))
+  h.close()
 })

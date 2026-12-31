@@ -11,12 +11,45 @@
  */
 
 import assert from 'node:assert/strict'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { createClientToolPresenter } from '../../src/tui/transcript/client-tool-presenter.ts'
 import { toolTargetKind } from '../../src/tui/transcript/tool-target-semantics.ts'
-import { classifyTool, genericRawInputLines, toolCardHeader } from '../../src/tui/transcript/tool-presentation.ts'
+import {
+  classifyTool,
+  compactToolPresentation,
+  foldedCallPreview,
+  genericRawInputLines,
+  parseCallPreview,
+  toolCardHeader,
+  toolPresenterFrom,
+} from '../../src/tui/transcript/tool-presentation.ts'
 
 const presenter = createClientToolPresenter()
+
+// Scope: the helpers exported by tool-presentation.ts. The production
+// `createClientToolPresenter` lives outside Track 5's exclusive production
+// files and still parses separately; that residual is recorded in the PR.
+test('tool-presentation helpers reuse one JSON.parse of argsRaw per card', () => {
+  const argsRaw = JSON.stringify({ command: 'echo hi', description: 'Run echo', workdir: '/ws' })
+  const parse = vi.spyOn(JSON, 'parse')
+  try {
+    const owned = toolPresenterFrom(() => ({
+      presentCall(args) {
+        assert.equal((args as { command: string }).command, 'echo hi')
+        return { card: 'terminal', title: 'Bash' }
+      },
+    }))
+    assert.deepEqual(toolCardHeader('bash', argsRaw, '/ws'), { title: 'Bash', summary: 'Run echo' })
+    assert.equal(compactToolPresentation('bash', argsRaw), undefined)
+    assert.deepEqual(parseCallPreview('bash', argsRaw), { kind: 'bash', command: 'echo hi', workdir: '/ws' })
+    assert.equal(foldedCallPreview('bash', argsRaw), '')
+    assert.ok(owned.call('bash', argsRaw))
+    const parsedSameRaw = parse.mock.calls.filter(call => call[0] === argsRaw).length
+    assert.equal(parsedSameRaw, 1, 'all helpers of one card share the single parsed args value')
+  } finally {
+    parse.mockRestore()
+  }
+})
 
 test('static tool classification maps both official program tools to the code variant', () => {
   assert.equal(classifyTool('run_code'), 'code')

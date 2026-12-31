@@ -46,6 +46,7 @@ import { color } from '../theme/runtime.ts'
 import { ACTION_BAR_SEPARATOR } from '../presentation/action-bar.ts'
 import { paintActionSpan } from '../presentation/action-ink.ts'
 import type { StatusSnapshot } from '../../domain/status/types.ts'
+import { safeErrorMessage } from '../../runtime/process/errors.ts'
 import { FooterComposer, renderSpans } from './composer.ts'
 import { sanitizeCommandOutput } from './ansi-sanitize.ts'
 import {
@@ -223,6 +224,9 @@ export class FooterConfiguratorPanel implements Component {
   private pasteStartTimer: ReturnType<typeof setTimeout> | undefined
   /** Recursive scanner replays bypass paste recognition exactly once. */
   private skipPasteOnce = false
+  /** The last save rejection, painted on the Row Selector so a failed
+   *  persistence attempt never looks like a silent page recovery. */
+  private saveError: string | undefined
   /** The fork dispatches input to the focused component's handleInput. */
   readonly handleInput: (data: string) => void
 
@@ -447,6 +451,7 @@ export class FooterConfiguratorPanel implements Component {
       this.onCancel()
       return
     }
+    this.saveError = undefined
     this.model.beginSave()
     this.requestRender()
     // The draft is captured BEFORE the await: the persistence layer must
@@ -460,11 +465,13 @@ export class FooterConfiguratorPanel implements Component {
         // the persistence resolved (PR E §9). Reset the flag for the
         // disposed-panel edge (a close() that did not dispose us).
         this.model.endSave()
+        this.saveError = undefined
       })
-      .catch(() => {
-        // Failure: the integration layer already notified (PR E §11).
-        // The overlay stays open, the draft is untouched, dirty stays
-        // true — the user can keep editing, retry, or Discard & Exit.
+      .catch((error: unknown) => {
+        // Failure: the overlay stays open, the draft is untouched, dirty stays
+        // true, and the rejection is surfaced here because not every
+        // integration path notifies before rejecting.
+        this.saveError = safeErrorMessage(error)
         this.model.endSave()
         this.requestRender()
       })
@@ -534,6 +541,7 @@ export class FooterConfiguratorPanel implements Component {
     this.mousePressedGrant = undefined
     this.wheelWindow = undefined
     this.wheelOverride = undefined
+    this.saveError = undefined
     this.paintedBodyRows = 0
     this.paintedSave = false
     this.paintedExitChoices = new Set()
@@ -1273,6 +1281,11 @@ export class FooterConfiguratorPanel implements Component {
         const pad = Math.max(1, width - 'Save changes'.length - status.length - 4)
         lines.push(`${saveActive ? color.primary('›') : ' '} ${saveActive ? color.textStrong('Save changes') : color.text('Save changes')}${' '.repeat(pad)}${statusPainted}`)
         hits.push({ kind: 'save' })
+        if (this.saveError !== undefined) {
+          const detail = stripControlChars(this.saveError)
+          lines.push(color.error(detail === '' ? 'Save failed.' : `Save failed: ${detail}`))
+          hits.push({ kind: 'inert' })
+        }
         return { lines, cursor: 1 + Math.min(state.homeCursor, state.layout.rows.length), hits }
       }
       case 'exit-confirm': {
@@ -1293,6 +1306,11 @@ export class FooterConfiguratorPanel implements Component {
           lines.push(line)
           hits.push({ kind: 'exit', choice: index === 0 ? 'save' : index === 1 ? 'discard' : 'keep' })
         })
+        if (this.saveError !== undefined) {
+          const detail = stripControlChars(this.saveError)
+          lines.push(color.error(detail === '' ? 'Save failed.' : `Save failed: ${detail}`))
+          hits.push({ kind: 'inert' })
+        }
         return { lines, cursor: 1 + activeIndex, hits }
       }
       case 'row':

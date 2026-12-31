@@ -1424,6 +1424,7 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   let view = vt.getViewport().join('\n')
   assert.ok(view.includes('Unsaved'), `a failed save keeps the dirty selector open:\n${view}`)
   assert.ok(view.includes('Unsaved'), 'the draft stays dirty')
+  assert.ok(view.includes('Save failed: write failed'), `a failed save surfaces the rejection:\n${view}`)
   // The retry succeeds.
   fail = false
   vt.sendInput('s')
@@ -1431,6 +1432,32 @@ test('a failed save keeps the configurator open with the draft dirty', async () 
   assert.equal(attempts, 2)
   assert.ok(vt.getViewport().join('\n').includes('PAGE CLOSED'), 'the successful retry closes')
   assert.equal(cancelled, 0)
+  app.stop()
+})
+
+test('a failed Save & Exit keeps the exit guard open with the error painted', async () => {
+  const { vt, app } = startApp()
+  let attempts = 0
+  let cancelled = 0
+  const model = openWith(vt, app, {
+    onSave: async () => {
+      attempts += 1
+      throw new Error('disk full')
+    },
+    onCancel: () => { cancelled += 1 },
+  })
+  await vt.waitForRender()
+  await makeDirty(vt)
+  vt.sendInput('\x1b')
+  await vt.waitForRender()
+  assert.ok(vt.getViewport().join('\n').includes('Save changes before exiting?'))
+  vt.sendInput('\r')
+  await vi.waitFor(() => { assert.equal(attempts, 1); assert.equal(model.state().saving, false) })
+  await vt.waitForRender()
+  const view = vt.getViewport().join('\n')
+  assert.ok(view.includes('Save changes before exiting?'), `the exit guard stays open:\n${view}`)
+  assert.ok(view.includes('Save failed: disk full'), `the rejection is visible in the guard:\n${view}`)
+  assert.equal(cancelled, 0, 'a rejected save never closes the page')
   app.stop()
 })
 
