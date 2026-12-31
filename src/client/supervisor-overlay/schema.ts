@@ -20,6 +20,8 @@ export interface ManagedSupervisorOverlayEntry {
   readonly id: string
   readonly name: string
   readonly disabled: true
+  /** Clears a group carrier flag so the Loader honors `disabled`. */
+  readonly group?: false
 }
 
 export type ManagedOverlayFileInspection =
@@ -79,13 +81,16 @@ export function serializeCanonicalManagedOverlay(entries: readonly ManagedSuperv
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error('managed overlay entry must be an object')
     }
-    const { id, name, disabled } = entry as { readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown }
+    const { id, name, disabled, group } = entry as {
+      readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown; readonly group?: unknown
+    }
     if (typeof id !== 'string' || id === '') throw new Error('managed overlay entry id must be a non-empty string')
     if (typeof name !== 'string' || name === '') throw new Error('managed overlay entry name must be a non-empty string')
     if (disabled !== true) throw new Error('managed overlay entry disabled must be true')
+    if (group !== undefined && group !== false) throw new Error('managed overlay entry group must be false')
     if (seen.has(id)) throw new Error(`duplicate managed overlay entry id: ${id}`)
     seen.add(id)
-    normalized.push({ id, name, disabled: true })
+    normalized.push(group === false ? { id, name, disabled: true, group: false } : { id, name, disabled: true })
   }
   normalized.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
   return `${JSON.stringify(normalized)}\n`
@@ -166,7 +171,7 @@ export function inspectManagedSupervisorOverlayFile(filePath: string): ManagedOv
   let fd: number | undefined
   let rawBytes: Buffer
   try {
-    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     const opened = fstatSync(fd)
     if (!opened.isFile()) return failure(true, 'symlink-or-non-regular')
     if (!checkOwnerAndMode(opened, 0o077)) return failure(true, 'unsafe-permissions')

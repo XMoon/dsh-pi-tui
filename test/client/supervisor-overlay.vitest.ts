@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -15,9 +16,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { test, type TestContext } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import Loader from '@deepseek-ai/cordis-plugin-loader'
 import {
   bundlePatchPaths,
   composeEntries,
@@ -361,6 +364,7 @@ test('a provisioned official Computer Use profile projects and verifies both row
     id: 'cua-runtime',
     name: '@deepseek-ai/dsh-cua/runtime-group',
     disabled: true,
+    group: false,
   })
   const file = writeOverlayFile(f, projection.content)
   const verified = verifyManagedSupervisorOverlayFile(verifyInput(f, file.path))
@@ -382,6 +386,7 @@ test('a user CLI ui-cua config override protects ui-cua while cua-runtime remain
     id: 'cua-runtime',
     name: '@deepseek-ai/dsh-cua/runtime-group',
     disabled: true,
+    group: false,
   })
 
   const { base, pitui } = loadFirstPartyLayers(f)
@@ -405,18 +410,27 @@ test('non-startup group rows are disabled uniformly while explicit CLI touches s
   const f = createFixture(t)
   writeProvisionedCuaProfile(f)
   writeHomePatch(f, [
-    { insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] },
+    {
+      insert: [{
+        id: 'custom-group',
+        name: '@example/custom-group',
+        group: true,
+        config: [{ id: 'custom-child', name: '@example/custom-child' }],
+      }],
+    },
   ])
   const projection = stockProjection(f)
   assert.deepEqual(projection.entries.find(entry => entry.id === 'cua-runtime'), {
     id: 'cua-runtime',
     name: '@deepseek-ai/dsh-cua/runtime-group',
     disabled: true,
+    group: false,
   })
   assert.deepEqual(projection.entries.find(entry => entry.id === 'custom-group'), {
     id: 'custom-group',
     name: '@example/custom-group',
     disabled: true,
+    group: false,
   })
   const file = writeOverlayFile(f, projection.content)
   assert.equal(verifyManagedSupervisorOverlayFile(verifyInput(f, file.path)).ok, true)
@@ -424,7 +438,14 @@ test('non-startup group rows are disabled uniformly while explicit CLI touches s
   const userOverlay = join(f.root, 'user-groups.patch.yml')
   writeFileSync(userOverlay, `${JSON.stringify([
     { id: 'cua-runtime', disabled: false },
-    { insert: [{ id: 'user-group', name: '@example/user-group', group: true, config: [] }] },
+    {
+      insert: [{
+        id: 'user-group',
+        name: '@example/user-group',
+        group: true,
+        config: [{ id: 'user-group-child', name: '@example/user-group-child' }],
+      }],
+    },
   ])}\n`)
   const withUser = computeSupervisorOverlayProjection(projectionInput(f, [userOverlay]))
   assert.equal(withUser.kind, 'eligible', withUser.kind === 'eligible' ? '' : withUser.reason)
@@ -446,9 +467,56 @@ test('non-startup group rows are disabled uniformly while explicit CLI touches s
   assert.deepEqual(warnings, [])
   const byId = new Map(composed.map(row => [row.id, row]))
   assert.equal(byId.get('cua-runtime')?.disabled, false)
+  assert.equal(byId.get('cua-runtime')?.group, true)
   assert.equal(byId.get('user-group')?.disabled, undefined)
   assert.equal(byId.get('custom-group')?.disabled, true)
+  assert.equal(byId.get('custom-group')?.group, false)
   assert.equal(byId.get('ui-cua')?.disabled, true)
+})
+
+test('a disabled projected group row is not imported or mounted as an enabled group by the real Loader', async t => {
+  const f = createFixture(t)
+  writeHomePatch(f, [
+    { insert: [{ id: 'custom-group', name: '@example/custom-group', group: true, config: [] }] },
+  ])
+  const projection = stockProjection(f)
+  const groupEntry = projection.entries.find(entry => entry.id === 'custom-group')
+  assert.deepEqual(groupEntry, {
+    id: 'custom-group',
+    name: '@example/custom-group',
+    disabled: true,
+    group: false,
+  })
+  const pluginPath = join(f.root, 'custom-group-plugin.mjs')
+  const markerPath = join(f.root, 'custom-group-imported.txt')
+  writeFileSync(pluginPath, [
+    `import { appendFileSync } from 'node:fs'`,
+    `appendFileSync(${JSON.stringify(markerPath)}, 'imported\\n')`,
+    `export default function apply() { appendFileSync(${JSON.stringify(markerPath)}, 'applied\\n') }`,
+    '',
+  ].join('\n'))
+
+  const ctx = new Context()
+  const loaderFiber = ctx.plugin(Loader)
+  await loaderFiber
+  try {
+    await ctx.loader.root.update([{
+      id: 'custom-group',
+      name: pathToFileURL(pluginPath).href,
+      disabled: true,
+      group: false,
+      config: [{ id: 'custom-child', name: '@example/custom-child' }],
+    }])
+    const entry = ctx.loader.store['custom-group']
+    assert.ok(entry)
+    assert.equal(entry.disabled, true)
+    assert.equal(entry.subgroup, undefined)
+    assert.equal(entry.fiber, undefined)
+    assert.equal(entry.moduleNamespace, undefined)
+    assert.equal(existsSync(markerPath), false, 'the disabled former group plugin module must not be imported')
+  } finally {
+    await loaderFiber.dispose()
+  }
 })
 
 test('persistent profile/home overrides keep the same projection while an explicit CLI overlay protects touched rows', t => {
@@ -666,6 +734,38 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectProfile([{ insert: [{ id: 'tool-web', name: '@example/replacement' }] }], 'duplicate-row-id')
   expectProfile([{ insert: [{ id: '', name: '@example/empty-id' }] }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'missing-name' }] }], 'opaque-structure')
+  expectProfile([{
+    insert: [{
+      id: 'nested-group',
+      name: '@example/group',
+      group: true,
+      config: [{ id: 'tui-startup', name: '@xmoon76/dsh-pi-tui/startup' }],
+    }],
+  }], 'startup-row-modified')
+  expectProfile([{
+    insert: [{
+      id: 'nested-group',
+      name: '@example/group',
+      group: true,
+      config: [{ id: 'tool-web', name: '@example/duplicate' }],
+    }],
+  }], 'duplicate-row-id')
+  expectProfile([{
+    insert: [{
+      id: 'nested-group',
+      name: '@example/group',
+      group: true,
+      config: [{ id: 'nested-include', name: 'cordis:include' }],
+    }],
+  }], 'opaque-structure')
+  expectProfile([{
+    insert: [{
+      id: 'nested-group',
+      name: '@example/group',
+      group: true,
+      config: [{ id: 'nested-child' }],
+    }],
+  }], 'opaque-structure')
   resetPatches(f)
 
   const unsupported = computeSupervisorOverlayProjection(projectionInput(f, [], 'freebsd' as NodeJS.Platform))
@@ -692,6 +792,10 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectUser('[{"id":"pi-tui-daemon-launcher","config":{}}]\n', 'startup-row-modified')
   expectUser('[{"insert":[{"id":"user-include","name":"cordis:include"}]}]\n', 'opaque-structure')
   expectUser('[{"insert":[{"id":"user-include-package","name":"@deepseek-ai/cordis-plugin-include"}]}]\n', 'opaque-structure')
+  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true,"config":[{"id":"tui-startup","name":"@xmoon76/dsh-pi-tui/startup"}]}]}]\n', 'startup-row-modified')
+  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true,"config":[{"id":"tool-web","name":"@example/duplicate"}]}]}]\n', 'duplicate-row-id')
+  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true,"config":[{"id":"nested-include","name":"cordis:include"}]}]}]\n', 'opaque-structure')
+  expectUser('[{"insert":[{"id":"user-group","name":"@example/group","group":true,"config":[{}]}]}]\n', 'invalid-user-overlay')
   expectUser('not json\n', 'invalid-user-overlay')
   resetPatches(f)
   const missingUserOverlay = computeSupervisorOverlayProjection(
@@ -802,6 +906,19 @@ test('on-disk managed overlay inspection enforces namespace, ownership, permissi
     directory: join(f.root, 'empty', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
   })
   assert.deepEqual(inspect(emptyFile.path), { ok: false, looksManaged: true, reason: 'empty' })
+  if (process.platform !== 'win32') {
+    const fifoV1 = join(f.root, 'fifo', 'dsh-pi-ctl', 'startup-overlays', 'v1')
+    mkdirSync(fifoV1, { recursive: true, mode: 0o700 })
+    chmodSync(fifoV1, 0o700)
+    chmodSync(dirname(fifoV1), 0o700)
+    chmodSync(dirname(dirname(fifoV1)), 0o700)
+    const fifoPath = join(fifoV1, managedOverlayFilename('fifo'))
+    execFileSync('mkfifo', [fifoPath])
+    chmodSync(fifoPath, 0o600)
+    assert.deepEqual(inspect(fifoPath), { ok: false, looksManaged: true, reason: 'symlink-or-non-regular' })
+    assert.equal(isSafeManagedOverlayPath(fifoPath), false)
+    rmSync(fifoPath)
+  }
 
   const rawFile = writeOverlayFile(f, '[]\n', {
     directory: join(f.root, 'raw-content', 'dsh-pi-ctl', 'startup-overlays', 'v1'),
@@ -870,6 +987,17 @@ test('managed overlay schema helpers derive content-addressed filenames and sort
     { id: 'a', name: 'alpha', disabled: true },
   ])
   assert.equal(serialized, '[{"id":"a","name":"alpha","disabled":true},{"id":"b","name":"beta","disabled":true}]\n')
+  const groupSerialized = serializeCanonicalManagedOverlay([
+    { id: 'z', name: '@example/group', disabled: true, group: false },
+    { id: 'a', name: '@example/plugin', disabled: true },
+  ])
+  assert.equal(
+    groupSerialized,
+    '[{"id":"a","name":"@example/plugin","disabled":true},{"id":"z","name":"@example/group","disabled":true,"group":false}]\n',
+  )
+  assert.throws(() => serializeCanonicalManagedOverlay([
+    { id: 'g', name: '@example/group', disabled: true, group: true as never },
+  ]), /group must be false/u)
   const filename = managedOverlayFilename(serialized)
   assert.equal(filename, `overlay-${sha256(serialized).slice(0, 16)}.json`)
   assert.equal(isManagedOverlayFilename(filename), true)

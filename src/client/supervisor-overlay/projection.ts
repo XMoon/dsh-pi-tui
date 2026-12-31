@@ -230,24 +230,57 @@ export function computeSupervisorOverlayProjection(
 
   const rows: LooseRecord[] = []
   const rowById = new Map<string, LooseRecord>()
-  for (const entry of composed) {
-    if (!isLooseRecord(entry) || typeof entry.id !== 'string' || entry.id === ''
-      || typeof entry.name !== 'string' || entry.name === '') return ineligible('opaque-structure')
-    if (isIncludeName(entry.name)) return ineligible('opaque-structure')
-    if (rowById.has(entry.id)) {
-      return ineligible(STARTUP_ROW_IDS.has(entry.id) ? 'startup-row-modified' : 'duplicate-row-id')
+  const topLevelById = new Map<string, LooseRecord>()
+  const inspectRows = (
+    entries: readonly unknown[], topLevel: boolean,
+  ): SupervisorOverlayProjectionIneligibleReason | undefined => {
+    for (const entry of entries) {
+      if (!isLooseRecord(entry) || typeof entry.id !== 'string' || entry.id === ''
+        || typeof entry.name !== 'string' || entry.name === '') return 'opaque-structure'
+      if (isIncludeName(entry.name)) return 'opaque-structure'
+      if (rowById.has(entry.id)) {
+        return STARTUP_ROW_IDS.has(entry.id) ? 'startup-row-modified' : 'duplicate-row-id'
+      }
+      rowById.set(entry.id, entry)
+      if (topLevel) {
+        rows.push(entry)
+        topLevelById.set(entry.id, entry)
+      }
+      if (entry.group === true && Array.isArray(entry.config)) {
+        const reason = inspectRows(entry.config, false)
+        if (reason !== undefined) return reason
+      }
     }
-    rowById.set(entry.id, entry)
-    rows.push(entry)
+    return undefined
   }
+  const rowReason = inspectRows(composed, true)
+  if (rowReason !== undefined) return ineligible(rowReason)
   for (const id of STARTUP_ROW_IDS) {
-    const row = rowById.get(id)
+    const row = topLevelById.get(id)
     if (row === undefined || row.group === true || row.name !== EXPECTED_STARTUP_NAMES[id]
       || row.disabled !== undefined) return ineligible('startup-row-modified')
   }
 
   const knownIds = new Set(rowById.keys())
   const protectedUserTouchedIds = new Set<string>()
+  const inspectInserted = (entries: readonly unknown[]): SupervisorOverlayProjectionIneligibleReason | undefined => {
+    for (const inserted of entries) {
+      if (!isLooseRecord(inserted)) return 'invalid-user-overlay'
+      const { id: insertedId, name: insertedName } = inserted
+      if (typeof insertedId !== 'string' || insertedId === ''
+        || typeof insertedName !== 'string' || insertedName === '') return 'invalid-user-overlay'
+      if (STARTUP_ROW_IDS.has(insertedId)) return 'startup-row-modified'
+      if (isIncludeName(insertedName)) return 'opaque-structure'
+      if (knownIds.has(insertedId)) return 'duplicate-row-id'
+      knownIds.add(insertedId)
+      protectedUserTouchedIds.add(insertedId)
+      if (inserted.group === true && Array.isArray(inserted.config)) {
+        const reason = inspectInserted(inserted.config)
+        if (reason !== undefined) return reason
+      }
+    }
+    return undefined
+  }
   for (const overlayPath of input.userOverlayPaths) {
     let patches: unknown[]
     try {
@@ -268,17 +301,8 @@ export function computeSupervisorOverlayProjection(
       }
       if (!hasInsert) continue
       if (!Array.isArray(patch.insert)) return ineligible('invalid-user-overlay')
-      for (const inserted of patch.insert) {
-        if (!isLooseRecord(inserted)) return ineligible('invalid-user-overlay')
-        const { id: insertedId, name: insertedName } = inserted
-        if (typeof insertedId !== 'string' || insertedId === ''
-          || typeof insertedName !== 'string' || insertedName === '') return ineligible('invalid-user-overlay')
-        if (STARTUP_ROW_IDS.has(insertedId)) return ineligible('startup-row-modified')
-        if (isIncludeName(insertedName)) return ineligible('opaque-structure')
-        if (knownIds.has(insertedId)) return ineligible('duplicate-row-id')
-        knownIds.add(insertedId)
-        protectedUserTouchedIds.add(insertedId)
-      }
+      const reason = inspectInserted(patch.insert)
+      if (reason !== undefined) return ineligible(reason)
     }
   }
 
@@ -286,7 +310,9 @@ export function computeSupervisorOverlayProjection(
   for (const row of rows) {
     const id = row.id as string
     if (STARTUP_ROW_IDS.has(id) || protectedUserTouchedIds.has(id)) continue
-    disableEntries.push({ id, name: row.name as string, disabled: true })
+    disableEntries.push(row.group === true
+      ? { id, name: row.name as string, disabled: true, group: false }
+      : { id, name: row.name as string, disabled: true })
   }
   if (disableEntries.length === 0) return ineligible('no-eligible-rows')
   disableEntries.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
