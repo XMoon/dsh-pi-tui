@@ -500,7 +500,7 @@ diag.dispose()
   assert.match(result.stderr, / WARN after-open-failure\n/u)
   assert.equal((result.stderr.match(/diag file sink disabled/g) ?? []).length, 1,
     'the initial open failure reports sink loss exactly once')
-  assert.match(result.stderr, /diag file sink disabled \([A-Z][A-Z0-9_]+\)/u,
+  assert.match(result.stderr, /diag file sink disabled \(ENOTDIR\)/u,
     'the sink-loss record preserves the sanitized errno')
   assert.equal(result.stderr.includes(home), false, 'the sink-loss record never leaks the log path')
 })

@@ -1,9 +1,13 @@
 /**
  * The Client-local safe file sink (Pre-Stage-D export convergence): narrow
  * local filesystem writing for the artifact save workflows. It owns temp
- * files, incremental streaming, atomic commit and best-effort cleanup — the
- * final artifact is NEVER exposed partially written. The Host/archive port
- * never touches the filesystem; this module never touches the Host.
+ * files, incremental streaming, atomic no-replace commit where hard links are
+ * available, an exclusive-create fallback on hardlink-less volumes, and
+ * best-effort cleanup. The hardlink path never exposes partial final bytes;
+ * the fallback preserves no-overwrite creation but cannot guarantee atomic
+ * visibility (a caught failure removes the partial target; a crash mid-copy
+ * can leave one). The Host/archive port never touches the filesystem; this
+ * module never touches the Host.
  *
  * Commit model: the temp file lives in the selected final directory under a
  * collision-resistant exclusive name. WITHOUT overwrite consent a hard link
@@ -67,7 +71,8 @@ function hardlinkUnsupported(error: unknown): boolean {
 /** Exclusive-create fallback for hardlink-less filesystems: copy the already
  *  complete temp file into a target created with O_CREAT|O_EXCL (`wx`), so an
  *  existing file or symlink is never replaced and write errors keep their real
- *  errno. A failed copy removes the partial target. */
+ *  errno. A caught failure removes the partial target; a process crash during
+ *  the copy is not crash-atomic because this volume has no hard links. */
 async function copyToExclusiveTarget(tempPath: string, target: string): Promise<void> {
   let source: FileHandle | undefined
   let destination: FileHandle | undefined
@@ -113,7 +118,8 @@ async function copyToExclusiveTarget(tempPath: string, target: string): Promise<
  * overwrite. `link()` is the atomic no-replace commit (EEXIST closes the
  * race); volumes without hard links (exFAT/FAT/FUSE/SMB) fall back to the
  * exclusive-create copy of the complete temp file, which still cannot
- * overwrite an existing target. With consent, POSIX rename replaces
+ * overwrite an existing target but does not guarantee atomic visibility. With
+ * consent, POSIX rename replaces
  * atomically; on Windows a rename onto an existing file fails, so the old
  * target is removed and the rename retried once (the temp file is complete —
  * the final artifact is never partial). */
@@ -192,15 +198,13 @@ export function resolveClientDirectory(input: string, cwd: string): string {
   return join(cwd, process.platform === 'win32' ? expanded : expanded.replace(/\\/g, '/'))
 }
 
-/** Whether the resolved path exists and is a directory. Missing paths are
- *  false; other filesystem failures keep their real errno. */
+/** Whether the resolved path exists and is a directory (never throws, because
+ *  the Save Location prompt consumes this as a total boolean predicate). */
 export function isDirectoryPath(path: string): boolean {
   try {
     return statSync(path).isDirectory()
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false
-    throw error
+  } catch {
+    return false
   }
 }
 
@@ -208,7 +212,7 @@ export function isDirectoryPath(path: string): boolean {
  * Stream one artifact byte stream into a temp file in the target's
  * directory and commit it onto the final target. The stream is consumed
  * incrementally (never concatenated); cancellation aborts the stream and
- * cleans the temp file; a failure never leaves a partial file under the
+ * cleans the temp file; a caught failure never leaves a partial file under the
  * final name. The producer is cancelled on ANY failure (a failed write must
  * not leave the upstream compressor blocked in backpressure), and a
  * cancellation that lands after the last chunk still prevents the commit.

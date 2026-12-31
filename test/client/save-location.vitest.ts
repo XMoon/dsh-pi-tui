@@ -141,7 +141,7 @@ test('initial directory is ./ and the filename row is fixed', (t) => {
   assert.equal(result, undefined)
 })
 
-test('isDirectoryPath treats only missing paths as non-directories and preserves other errors', (t) => {
+test('isDirectoryPath is a total boolean predicate for missing, file and looping paths', (t) => {
   const life = testLifecycle({ after: t.onTestFinished })
   const dir = life.tempDir('dsh-is-directory-')
   mkdirSync(join(dir, 'sub'))
@@ -153,7 +153,7 @@ test('isDirectoryPath treats only missing paths as non-directories and preserves
   if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
     const loop = join(dir, 'loop')
     symlinkSync(loop, loop)
-    assert.throws(() => isDirectoryPath(loop), (error: NodeJS.ErrnoException) => error.code === 'ELOOP')
+    assert.equal(isDirectoryPath(loop), false)
   }
 })
 
@@ -186,6 +186,25 @@ test('Enter validates: a file path is rejected', (t) => {
   // Type a path that resolves to the notes.txt file (not a directory).
   prompt.handleInput('notes.txt')
   prompt.handleInput('\r')
+  assert.equal(result, undefined)
+  assert.ok(prompt.getValidationError() !== undefined)
+})
+
+test('Enter on a looping directory path reports validation without throwing', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('requires POSIX symlink creation')
+    return
+  }
+  const { deps, cwd } = fixtureDeps(testLifecycle({ after: t.onTestFinished }))
+  symlinkSync(join(cwd, 'loop'), join(cwd, 'loop'))
+  let result: SaveLocationResult | undefined
+  const prompt = new SaveLocationPrompt(
+    { title: 'Save session archive', filename: 'dsh-session-session-abc.zip', initialDirectory: './' },
+    deps,
+    (value) => { result = value },
+  )
+  prompt.handleInput('loop')
+  assert.doesNotThrow(() => prompt.handleInput('\r'))
   assert.equal(result, undefined)
   assert.ok(prompt.getValidationError() !== undefined)
 })

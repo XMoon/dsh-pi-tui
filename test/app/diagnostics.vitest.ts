@@ -136,7 +136,7 @@ test('a file open failure disables the sink, preserves the errno and reports los
   assert.equal(result.stdout, 'OBSERVED:false')
   assert.equal((result.stderr.match(/diag file sink disabled/g) ?? []).length, 1,
     'the initial mkdir/open failure triggers sink-loss reporting exactly once')
-  assert.match(result.stderr, /diag file sink disabled \([A-Z][A-Z0-9_]+\)\n$/u, 'the open errno is preserved')
+  assert.match(result.stderr, /diag file sink disabled \(EEXIST\)\n$/u, 'the open errno is preserved')
   assert.equal(result.stderr.includes(dir), false, 'the sink-loss record never leaks paths')
   assert.equal(existsSync(filePath), false)
 })
