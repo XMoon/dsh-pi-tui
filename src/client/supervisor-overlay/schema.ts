@@ -20,6 +20,8 @@ export interface ManagedSupervisorOverlayEntry {
   readonly id: string
   readonly name: string
   readonly disabled: true
+  /** Clears a group carrier flag so the Loader honors `disabled`. */
+  readonly group?: false
 }
 
 export type ManagedOverlayFileInspection =
@@ -79,13 +81,16 @@ export function serializeCanonicalManagedOverlay(entries: readonly ManagedSuperv
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error('managed overlay entry must be an object')
     }
-    const { id, name, disabled } = entry as { readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown }
+    const { id, name, disabled, group } = entry as {
+      readonly id?: unknown; readonly name?: unknown; readonly disabled?: unknown; readonly group?: unknown
+    }
     if (typeof id !== 'string' || id === '') throw new Error('managed overlay entry id must be a non-empty string')
     if (typeof name !== 'string' || name === '') throw new Error('managed overlay entry name must be a non-empty string')
     if (disabled !== true) throw new Error('managed overlay entry disabled must be true')
+    if (group !== undefined && group !== false) throw new Error('managed overlay entry group must be false')
     if (seen.has(id)) throw new Error(`duplicate managed overlay entry id: ${id}`)
     seen.add(id)
-    normalized.push({ id, name, disabled: true })
+    normalized.push(group === false ? { id, name, disabled: true, group: false } : { id, name, disabled: true })
   }
   normalized.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
   return `${JSON.stringify(normalized)}\n`
@@ -103,7 +108,7 @@ function checkOwnerAndMode(stat: { readonly uid: number; readonly mode: number }
   return stat.uid === process.getuid() && (stat.mode & forbiddenBits) === 0
 }
 
-function inspectManagedOverlayPath(
+function inspectManagedDirectories(
   filePath: string,
 ): { readonly ok: true } | Extract<ManagedOverlayFileInspection, { readonly ok: false }> {
   if (!controlFreeAbsolutePath(filePath)) return failure(false, 'invalid-path')
@@ -112,35 +117,24 @@ function inspectManagedOverlayPath(
   const v1Dir = dirname(filePath)
   const overlaysDir = dirname(v1Dir)
   const ctlDir = dirname(overlaysDir)
-  let fileStat
   let v1DirStat
   let overlaysDirStat
   let ctlDirStat
   try {
-    fileStat = lstatSync(filePath)
     v1DirStat = lstatSync(v1Dir)
     overlaysDirStat = lstatSync(overlaysDir)
     ctlDirStat = lstatSync(ctlDir)
   } catch {
     return failure(true, 'read-failed')
   }
-  if (!fileStat.isFile() || fileStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   if (!v1DirStat.isDirectory() || v1DirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   if (!overlaysDirStat.isDirectory() || overlaysDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
   if (!ctlDirStat.isDirectory() || ctlDirStat.isSymbolicLink()) return failure(true, 'symlink-or-non-regular')
-  try {
-    if (realpathSync(filePath) !== filePath) return failure(true, 'symlink-or-non-regular')
-  } catch {
-    return failure(true, 'read-failed')
-  }
-  if (!checkOwnerAndMode(fileStat, 0o077)
-    || !checkOwnerAndMode(v1DirStat, 0o077)
+  if (!checkOwnerAndMode(v1DirStat, 0o077)
     || !checkOwnerAndMode(overlaysDirStat, 0o077)
     || !checkOwnerAndMode(ctlDirStat, 0o022)) {
     return failure(true, 'unsafe-permissions')
   }
-  if (fileStat.size === 0) return failure(true, 'empty')
-  if (fileStat.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
   return { ok: true }
 }
 
@@ -149,7 +143,21 @@ function inspectManagedOverlayPath(
  * and file metadata contract without reading or hashing the file content.
  */
 export function isSafeManagedOverlayPath(filePath: string): boolean {
-  return inspectManagedOverlayPath(filePath).ok
+  if (!inspectManagedDirectories(filePath).ok) return false
+  let fileStat
+  try {
+    fileStat = lstatSync(filePath)
+  } catch {
+    return false
+  }
+  if (!fileStat.isFile() || fileStat.isSymbolicLink()) return false
+  try {
+    if (realpathSync(filePath) !== filePath) return false
+  } catch {
+    return false
+  }
+  if (!checkOwnerAndMode(fileStat, 0o077)) return false
+  return fileStat.size > 0 && fileStat.size <= MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES
 }
 
 /**
@@ -158,17 +166,19 @@ export function isSafeManagedOverlayPath(filePath: string): boolean {
  * returned raw; the verifier compares it directly with the live projection.
  */
 export function inspectManagedSupervisorOverlayFile(filePath: string): ManagedOverlayFileInspection {
-  const checked = inspectManagedOverlayPath(filePath)
-  if (!checked.ok) return checked
+  const directories = inspectManagedDirectories(filePath)
+  if (!directories.ok) return directories
   let fd: number | undefined
   let rawBytes: Buffer
   try {
-    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     const opened = fstatSync(fd)
     if (!opened.isFile()) return failure(true, 'symlink-or-non-regular')
     if (!checkOwnerAndMode(opened, 0o077)) return failure(true, 'unsafe-permissions')
-    if (opened.size === 0) return failure(true, 'empty')
-    if (opened.size > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
+    if (!(opened.size > 0 && opened.size <= MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES)) {
+      return failure(true, opened.size === 0 ? 'empty' : 'oversize')
+    }
+    if (realpathSync(filePath) !== filePath) return failure(true, 'symlink-or-non-regular')
     rawBytes = readFileSync(fd)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code
@@ -177,7 +187,5 @@ export function inspectManagedSupervisorOverlayFile(filePath: string): ManagedOv
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
-  if (rawBytes.length === 0) return failure(true, 'empty')
-  if (rawBytes.length > MAX_MANAGED_SUPERVISOR_OVERLAY_BYTES) return failure(true, 'oversize')
   return { ok: true, path: filePath, content: rawBytes.toString('utf8') }
 }
