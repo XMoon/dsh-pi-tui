@@ -16920,7 +16920,6 @@ export class TuiApp {
   }
 
   private commitFullscreenPaintSnapshot(): void {
-    this.modalPeekPressGesture = undefined
     const snapshotStart = this.scrollProfiler.enabled ? performance.now() : 0
     const previousSnapshot = this.fullscreenPaintSnapshot
     const columns = this.terminal.columns
@@ -34398,7 +34397,9 @@ export class TuiApp {
   private handleModalInspectionAction(data: string): TuiInputListenerResult | undefined {
     if (this.activeQuestions === undefined && !this.approvals.isActive()) return undefined
     this.modalPeekPressGesture = undefined
-    const activeFrame = this.activeQuestions?.frame ?? this.approvals.activeFrame()
+    const activeFrame = this.activeQuestions !== undefined
+      ? this.activeQuestions.frame
+      : this.approvals.activeFrame()
     if (activeFrame !== undefined && !this.ownsPhysicalKeyboard(activeFrame)) return undefined
     const peek = this.activeModalPeek()
     if (peek !== undefined) {
@@ -34479,15 +34480,10 @@ export class TuiApp {
       const peekLeader = this.keybindings.leaderMachine()
       if (peekLeader !== undefined) {
         this.modalInspectionLeader = true
-        let outcome: ReturnType<typeof peekLeader.feed>
         try {
-          outcome = peekLeader.feed(data)
+          peekLeader.feed(data)
         } finally {
           this.modalInspectionLeader = false
-        }
-        if (outcome.kind === 'consumed' || outcome.kind === 'cancelled-consume'
-          || outcome.kind === 'activated' || outcome.kind === 'cancelled-pass') {
-          this.clearExitConfirmation()
         }
       }
       this.clearExitConfirmation()

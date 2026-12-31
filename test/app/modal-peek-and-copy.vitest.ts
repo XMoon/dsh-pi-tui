@@ -482,6 +482,34 @@ test('Question Peek preserves state, scrolls the transcript by keys, absorbs ine
   await assert.rejects(answers, /cancelled|aborted/u)
 })
 
+test('a non-resize fullscreen repaint does not invalidate a Peek bar press', async () => {
+  const h = startApp(100, 30)
+  h.app.setFullscreen(true)
+  await view(h.vt)
+  const controller = new AbortController()
+  const pending = h.app.askQuestions([{
+    id: 'repaint-peek',
+    header: 'REPAINT-PEEK',
+    question: 'REPAINT-PEEK?',
+    options: [{ label: 'ALPHA' }],
+  }], controller.signal)
+  pending.catch(() => {})
+  await view(h.vt)
+  h.vt.sendInput('\x1bp')
+  let lines = await view(h.vt)
+  const barRow = peekBarRow(lines)
+  press(h.vt, { x: 70, y: barRow + 1 })
+  h.app.requestRender()
+  await view(h.vt)
+  release(h.vt, { x: 70, y: barRow + 1 })
+  lines = await view(h.vt)
+  assert.ok(lines.join('\n').includes('REPAINT-PEEK?') && lines.some(line => line.includes('╭')),
+    'release after a non-resize repaint still restores the frame')
+  assert.equal(lines.some(line => line.includes('Esc return')), false)
+  controller.abort()
+  await assert.rejects(pending, /cancelled|aborted/u)
+})
+
 test('Approval Peek preserves expanded scrolled state, absorbs decisions and copies Markdown while keeping raw Copy args', async () => {
   const h = startApp(120, 36)
   seedTranscript(h.app)
