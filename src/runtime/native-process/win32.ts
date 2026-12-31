@@ -844,7 +844,7 @@ export function win32PrivateFileStatus(path: string, dshAnchor?: string): 'missi
   try {
     info = lstatSync(path)
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unavailable'
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unsafe'
   }
   if (info.isSymbolicLink() || !info.isFile()) return 'unsafe'
   return win32PrivateFileSafe(path, dshAnchor) ? 'private' : 'unsafe'
