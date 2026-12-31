@@ -16,6 +16,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { test, type TestContext } from 'vitest'
 import {
   bundlePatchPaths,
@@ -48,6 +49,8 @@ const REPO_ROOT = realpathSync(join(TEST_DIR, '..', '..'))
 const DSH_VERSION = getDshRuntimeVersion()
 const PITUI_VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }).version
 const STOCK_BUNDLES = ['@deepseek-ai/dsh-base', '@xmoon76/dsh-pi-tui']
+const APP_BOOT_REQUIRE = createRequire(realpathSync(join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'package.json')))
+const INCLUDE_CARRIER_ENTRY = APP_BOOT_REQUIRE.resolve('@deepseek-ai/cordis-plugin-include')
 
 function sha256(content: string): string {
   return createHash('sha256').update(content).digest('hex')
@@ -506,6 +509,15 @@ test('startup-row edits, opaque structures, duplicate ids and invalid overlays f
   expectProfile([{ insert: [{ id: 'group-builtin', name: 'cordis:group', config: [] }] }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'group-package', name: '@deepseek-ai/cordis-plugin-group', config: [] }] }], 'opaque-structure')
   expectProfile([{ insert: [{ id: 'group-file', name: join(f.root, 'vendored', '@deepseek-ai', 'cordis-plugin-group', 'index.js') }] }], 'opaque-structure')
+  expectProfile([{
+    insert: [{
+      id: 'case-include',
+      name: INCLUDE_CARRIER_ENTRY.replace('/@deepseek-ai/cordis-plugin-include/', '/@DEEPSEEK-AI/CORDIS-PLUGIN-INCLUDE/'),
+    }],
+  }], 'opaque-structure')
+  const aliasInclude = join(f.profileDir, 'alias-include.mjs')
+  symlinkSync(INCLUDE_CARRIER_ENTRY, aliasInclude)
+  expectProfile([{ insert: [{ id: 'alias-include', name: './alias-include.mjs' }] }], 'opaque-structure')
   expectProfile([
     { insert: [{ id: 'duplicate-insert', name: '@example/a' }] },
     { insert: [{ id: 'duplicate-insert', name: '@example/b' }] },

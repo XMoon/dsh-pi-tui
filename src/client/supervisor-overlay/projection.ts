@@ -10,7 +10,7 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -142,6 +142,7 @@ interface LoadedOfficialApi {
   readonly dshVersion: string
   readonly appBoot: OfficialAppBootReadOnly
   readonly officialBundles: OfficialBundlesReadOnly
+  readonly opaqueCarrierRoots: readonly string[]
 }
 
 interface UnavailableOfficialApi {
@@ -153,6 +154,8 @@ const DIAGNOSTIC_BIN = 'dsh-pi-tui'
 const VERSION_TOKEN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/u
 const INCLUDE_PACKAGE = '@deepseek-ai/cordis-plugin-include'
 const GROUP_PACKAGE = '@deepseek-ai/cordis-plugin-group'
+const INCLUDE_PACKAGE_LOWER = INCLUDE_PACKAGE.toLowerCase()
+const GROUP_PACKAGE_LOWER = GROUP_PACKAGE.toLowerCase()
 const BUILTIN_OPAQUE_NAMES = new Set(['cordis:include', 'cordis:group'])
 
 function isLooseRecord(value: unknown): value is LooseRecord {
@@ -167,32 +170,82 @@ function compareIds(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0
 }
 
-function specifierNamesPackage(specifier: string, packageName: string): boolean {
-  if (specifier === packageName || specifier.startsWith(`${packageName}/`)) return true
-  let candidate = specifier
+function specifierPath(specifier: string): string | undefined {
   if (specifier.startsWith('file:')) {
     try {
-      candidate = fileURLToPath(specifier)
+      return fileURLToPath(specifier)
     } catch {
       try {
-        candidate = decodeURIComponent(new URL(specifier).pathname)
+        return decodeURIComponent(new URL(specifier).pathname)
       } catch {
-        return false
+        return undefined
       }
     }
   }
-  candidate = candidate.replace(/\\/gu, '/')
-  return candidate === packageName
-    || candidate.startsWith(`${packageName}/`)
-    || candidate.includes(`/${packageName}/`)
-    || candidate.endsWith(`/${packageName}`)
+  if (specifier.startsWith('/') || specifier.startsWith('./') || specifier.startsWith('../') || /^[A-Za-z]:[\\/]/u.test(specifier)) {
+    return specifier
+  }
+  return undefined
 }
 
-function isOpaqueCarrierRow(value: LooseRecord): boolean {
+function pathNamesPackage(candidate: string, packageNameLower: string): boolean {
+  const normalized = candidate.replace(/\\/gu, '/').toLowerCase()
+  return normalized === packageNameLower
+    || normalized.startsWith(`${packageNameLower}/`)
+    || normalized.includes(`/${packageNameLower}/`)
+    || normalized.endsWith(`/${packageNameLower}`)
+}
+
+function pathWithinRoot(candidate: string, root: string): boolean {
+  const normalizedCandidate = candidate.replace(/\\/gu, '/').toLowerCase().replace(/\/+$/u, '')
+  const normalizedRoot = root.replace(/\\/gu, '/').toLowerCase().replace(/\/+$/u, '')
+  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(`${normalizedRoot}/`)
+}
+
+function isOpaqueCarrierRow(value: LooseRecord, opaqueCarrierRoots: readonly string[]): boolean {
   const rowName = value.name
   if (typeof rowName !== 'string') return false
-  if (value.group === true || BUILTIN_OPAQUE_NAMES.has(rowName)) return true
-  return specifierNamesPackage(rowName, INCLUDE_PACKAGE) || specifierNamesPackage(rowName, GROUP_PACKAGE)
+  if (value.group === true || BUILTIN_OPAQUE_NAMES.has(rowName.toLowerCase())) return true
+  if (pathNamesPackage(rowName, INCLUDE_PACKAGE_LOWER) || pathNamesPackage(rowName, GROUP_PACKAGE_LOWER)) return true
+  const targetPath = specifierPath(rowName)
+  if (targetPath === undefined) return false
+  if (pathNamesPackage(targetPath, INCLUDE_PACKAGE_LOWER) || pathNamesPackage(targetPath, GROUP_PACKAGE_LOWER)) return true
+  let resolved = targetPath
+  try {
+    resolved = realpathSync(targetPath)
+  } catch {
+    // A path that does not resolve is judged by its lexical value above.
+  }
+  if (pathNamesPackage(resolved, INCLUDE_PACKAGE_LOWER) || pathNamesPackage(resolved, GROUP_PACKAGE_LOWER)) return true
+  for (const root of opaqueCarrierRoots) {
+    if (pathWithinRoot(resolved, root) || pathWithinRoot(targetPath, root)) return true
+  }
+  return false
+}
+
+function resolveOpaqueCarrierRoot(appBootRequire: NodeRequire, packageName: string): string | undefined {
+  try {
+    return realpathSync(dirname(appBootRequire.resolve(`${packageName}/package.json`)))
+  } catch {
+    // Fall back to the resolved entry file's enclosing package directory.
+  }
+  try {
+    let dir = dirname(realpathSync(appBootRequire.resolve(packageName)))
+    for (let depth = 0; depth < 8; depth += 1) {
+      try {
+        const manifest: unknown = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+        if (isLooseRecord(manifest) && manifest.name === packageName) return dir
+      } catch {
+        // Keep walking to the package boundary.
+      }
+      const parent = dirname(dir)
+      if (parent === dir) return undefined
+      dir = parent
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
 }
 
 function readInstalledDshVersion(installAnchor: string): string | undefined {
@@ -227,7 +280,8 @@ function loadOfficialReadOnlyAppBoot(installAnchor: string): LoadedOfficialApi |
     const reqAnchor = createRequire(realAnchor)
     const appBootPkgPath = realpathSync(reqAnchor.resolve('@deepseek-ai/dsh-app-boot/package.json'))
     const appBootModule: unknown = reqAnchor('@deepseek-ai/dsh-app-boot')
-    const officialBundlesModule: unknown = createRequire(appBootPkgPath)('@deepseek-ai/dsh-official-bundles')
+    const appBootRequire = createRequire(appBootPkgPath)
+    const officialBundlesModule: unknown = appBootRequire('@deepseek-ai/dsh-official-bundles')
     if (!isLooseRecord(appBootModule) || !isLooseRecord(officialBundlesModule)) {
       return { ok: false, reason: 'official-api-unavailable' }
     }
@@ -253,11 +307,17 @@ function loadOfficialReadOnlyAppBoot(installAnchor: string): LoadedOfficialApi |
       || !isLooseRecord(officialBundlesModule.INSTALLATION_OWNED_PROFILE_TUPLES)) {
       return { ok: false, reason: 'official-api-unavailable' }
     }
+    const opaqueCarrierRoots: string[] = []
+    for (const packageName of [INCLUDE_PACKAGE, GROUP_PACKAGE]) {
+      const root = resolveOpaqueCarrierRoot(appBootRequire, packageName)
+      if (root !== undefined) opaqueCarrierRoots.push(root)
+    }
     return {
       ok: true,
       dshVersion: manifest.version,
       appBoot: appBootModule as unknown as OfficialAppBootReadOnly,
       officialBundles: officialBundlesModule as unknown as OfficialBundlesReadOnly,
+      opaqueCarrierRoots,
     }
   } catch {
     return { ok: false, reason: 'official-api-unavailable' }
@@ -272,6 +332,7 @@ interface InspectedRows {
 function inspectComposedRows(
   entries: unknown,
   baselineById?: ReadonlyMap<string, LooseRecord>,
+  opaqueCarrierRoots: readonly string[] = [],
 ): { readonly ok: true; readonly value: InspectedRows } | { readonly ok: false; readonly reason: SupervisorOverlayProjectionIneligibleReason } {
   if (!Array.isArray(entries)) return { ok: false, reason: 'opaque-structure' }
   const rows: LooseRecord[] = []
@@ -282,7 +343,7 @@ function inspectComposedRows(
       return { ok: false, reason: 'opaque-structure' }
     }
     if (entry.group === true) return { ok: false, reason: 'opaque-structure' }
-    if (isOpaqueCarrierRow(entry)) return { ok: false, reason: 'opaque-structure' }
+    if (isOpaqueCarrierRow(entry, opaqueCarrierRoots)) return { ok: false, reason: 'opaque-structure' }
     const id = entry.id
     if (byId.has(id)) {
       return { ok: false, reason: STARTUP_ROW_IDS.has(id) ? 'startup-row-modified' : 'duplicate-row-id' }
@@ -302,8 +363,8 @@ function inspectComposedRows(
   return { ok: true, value: { rows, byId } }
 }
 
-function inspectBaselineRows(entries: unknown): InspectedRows | undefined {
-  const inspected = inspectComposedRows(entries)
+function inspectBaselineRows(entries: unknown, opaqueCarrierRoots: readonly string[]): InspectedRows | undefined {
+  const inspected = inspectComposedRows(entries, undefined, opaqueCarrierRoots)
   if (!inspected.ok) return undefined
   const { rows, byId } = inspected.value
   if (rows.length === 0) return undefined
@@ -318,6 +379,7 @@ function validateRawPatches(
   patches: readonly LooseRecord[],
   baselineById: ReadonlyMap<string, LooseRecord>,
   checkDuplicates: boolean,
+  opaqueCarrierRoots: readonly string[],
 ): SupervisorOverlayProjectionIneligibleReason | undefined {
   const insertedIds = new Set<string>()
   for (const patch of patches) {
@@ -333,7 +395,7 @@ function validateRawPatches(
     for (const inserted of patch.insert) {
       if (!isLooseRecord(inserted)) return 'opaque-structure'
       if (inserted.group === true) return 'opaque-structure'
-      if (isOpaqueCarrierRow(inserted)) return 'opaque-structure'
+      if (isOpaqueCarrierRow(inserted, opaqueCarrierRoots)) return 'opaque-structure'
       if (typeof inserted.id !== 'string' || inserted.id === '') return 'opaque-structure'
       if (checkDuplicates) {
         if (insertedIds.has(inserted.id)) return 'opaque-structure'
@@ -384,7 +446,7 @@ export function computeSupervisorOverlayProjection(
   if (platform !== 'linux' && platform !== 'darwin') return { kind: 'ineligible', reason: 'unsupported-platform' }
   const official = loadOfficialReadOnlyAppBoot(input.installAnchor)
   if (!official.ok) return { kind: 'ineligible', reason: official.reason }
-  const { appBoot, officialBundles } = official
+  const { appBoot, officialBundles, opaqueCarrierRoots } = official
   const dshVersion = official.dshVersion
   const pituiVersion = readPituiVersion(input.pituiPackageRoot)
   if (pituiVersion === undefined) return { kind: 'ineligible', reason: 'invalid-package' }
@@ -523,7 +585,7 @@ export function computeSupervisorOverlayProjection(
     return { kind: 'ineligible', reason: 'baseline-invalid' }
   }
   if (baselineWarnings.length > 0) return { kind: 'ineligible', reason: 'baseline-invalid' }
-  const baseline = inspectBaselineRows(baselineRaw)
+  const baseline = inspectBaselineRows(baselineRaw, opaqueCarrierRoots)
   if (baseline === undefined) return { kind: 'ineligible', reason: 'baseline-invalid' }
 
   let profilePatches: LooseRecord[]
@@ -568,9 +630,9 @@ export function computeSupervisorOverlayProjection(
 
   const allBundleLayers = bundleLayers.map(layer => layer.patches)
   const nonUserRawPatches: LooseRecord[] = [...allBundleLayers.flat(), ...profilePatches, ...homePatches]
-  const rawReason = validateRawPatches(nonUserRawPatches, baseline.byId, true)
+  const rawReason = validateRawPatches(nonUserRawPatches, baseline.byId, true, opaqueCarrierRoots)
   if (rawReason !== undefined) return { kind: 'ineligible', reason: rawReason }
-  const userRawReason = validateRawPatches(userOverlayLayers.flat(), baseline.byId, false)
+  const userRawReason = validateRawPatches(userOverlayLayers.flat(), baseline.byId, false, opaqueCarrierRoots)
   if (userRawReason !== undefined) return { kind: 'ineligible', reason: userRawReason }
 
   const preUserWarnings: string[] = []
@@ -580,7 +642,7 @@ export function computeSupervisorOverlayProjection(
   } catch {
     return { kind: 'ineligible', reason: 'invalid-profile' }
   }
-  const preUser = inspectComposedRows(preUserRaw, baseline.byId)
+  const preUser = inspectComposedRows(preUserRaw, baseline.byId, opaqueCarrierRoots)
   if (!preUser.ok) return { kind: 'ineligible', reason: preUser.reason }
   const knownIds = new Set<string>([...baseline.byId.keys(), ...preUser.value.byId.keys()])
   const protectedUserTouchedIds = new Set<string>()
@@ -627,7 +689,7 @@ export function computeSupervisorOverlayProjection(
   } catch {
     return { kind: 'ineligible', reason: 'invalid-user-overlay' }
   }
-  const actual = inspectComposedRows(actualRaw, baseline.byId)
+  const actual = inspectComposedRows(actualRaw, baseline.byId, opaqueCarrierRoots)
   if (!actual.ok) return { kind: 'ineligible', reason: actual.reason }
 
   const disableEntries: ManagedSupervisorOverlayEntry[] = []
@@ -668,7 +730,7 @@ export function computeSupervisorOverlayProjection(
     || projectedWarnings.some((warning, index) => warning !== actualWarnings[index])) {
     return { kind: 'ineligible', reason: 'verification-failed' }
   }
-  const projected = inspectComposedRows(projectedRaw, baseline.byId)
+  const projected = inspectComposedRows(projectedRaw, baseline.byId, opaqueCarrierRoots)
   if (!projected.ok) return { kind: 'ineligible', reason: 'verification-failed' }
   if (projected.value.rows.length !== actual.value.rows.length) {
     return { kind: 'ineligible', reason: 'verification-failed' }

@@ -25,6 +25,7 @@ import { hostShellPathLiteralDialectOf, startLocalClient, type LocalClientStatus
 import { attachEntryControl, createControlDispatcher } from '../../src/app/remote-process/entry-control.ts'
 import {
   applyAcceptedReloadProgramResume,
+  createClientReexecAcceptedHandler,
   surfaceStartupFacts,
   assertHandoffRestored,
   assertHandoffSignalExclusivity,
@@ -2437,4 +2438,78 @@ test('an accepted reload retires the supervisor record instead of downgrading a 
   assert.equal(clears, 0, 'a withdrawal handle keeps the record for a v1-capable accepted target')
   applyAcceptedReloadProgramResume({ ...baseIntent, targetProgramResumeHandoff: false }, handle(undefined))
   assert.equal(clears, 1, 'a withdrawal handle clears when the accepted target cannot consume the record')
+})
+
+test('the production accepted-reload hook commits recovery facts and clears an incompatible v2 record', () => {
+  const sessionId = `session-${'c'.repeat(32)}`
+  const capabilityV2 = {
+    token: 'dummy-token-replace-me',
+    facts: {
+      version: 2 as const,
+      ownerPid: 4242,
+      home: '/home/user/.dsh',
+      profile: 'pi-tui',
+      backend: 'daemon' as const,
+      cwd: '/home/user/project',
+      nodePath: '/usr/local/bin/node',
+      cliPath: '/opt/dsh/lib/bin.js',
+      managedOverlay: {
+        path: '/home/user/.config/dsh-pi-ctl/startup-overlays/v1/file.json',
+        sha256: 'a'.repeat(64),
+      },
+    },
+  }
+  const acceptedBase: ClientReexecIntent = {
+    expectedInstanceId: REEXEC_HOST_INSTANCE,
+    sessionId,
+    dshAnchor: '/dsh/package.json',
+    profile: 'pi-tui',
+    dshVersion: '0.2.1-rc.4',
+    targetPackageRoot: '/pkg',
+    targetEntry: '/pkg/dist/local-client.mjs',
+    targetBuildId: 'b'.repeat(64),
+    targetBundleVersion: '0.5.4',
+    targetProgramResumeHandoff: true,
+    targetProgramResumeManagedOverlayHandoff: false,
+  }
+  const held: string[] = []
+  let acceptedIntent: ClientReexecIntent | undefined
+  let acceptedRecovery: { readonly target: { readonly kind: string; readonly title?: string } } | undefined
+  let clears = 0
+  const hook = createClientReexecAcceptedHandler({
+    captureRecoveryOnce: () => ({
+      target: { kind: 'committed', sessionId, title: 'Saved title' },
+      tspRendererActive: false,
+    }),
+    holdSessionForHandoff: id => {
+      held.push(id)
+      return true
+    },
+    accept: (intent, recovery) => {
+      acceptedIntent = intent
+      acceptedRecovery = recovery
+    },
+    programResumeHandle: {
+      forReexec: () => capabilityV2,
+      unsupportedReloadAccepted: () => { clears += 1 },
+    },
+  })
+  hook(acceptedBase)
+  assert.deepEqual(held, [sessionId], 'the accepted hook holds the main-view claim first')
+  assert.equal(acceptedIntent, acceptedBase)
+  assert.equal(acceptedRecovery?.target.kind, 'committed')
+  assert.equal(acceptedRecovery?.target.title, 'Saved title')
+  assert.equal(clears, 1, 'a v2 record against a v1-only accepted target is cleared')
+
+  const failing = createClientReexecAcceptedHandler({
+    captureRecoveryOnce: () => undefined,
+    holdSessionForHandoff: () => false,
+    accept: () => { throw new Error('must not accept after a lost claim') },
+    programResumeHandle: {
+      forReexec: () => capabilityV2,
+      unsupportedReloadAccepted: () => { clears += 1 },
+    },
+  })
+  assert.throws(() => failing(acceptedBase), /open Session claim disappeared/u)
+  assert.equal(clears, 1, 'a failed claim check neither accepts nor clears')
 })

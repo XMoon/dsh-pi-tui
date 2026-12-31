@@ -977,6 +977,50 @@ export function applyAcceptedReloadProgramResume(
   if (!supported) programResumeHandle?.unsupportedReloadAccepted()
 }
 
+/** The dependencies of the synchronous accepted-reload hook. */
+export interface ClientReexecAcceptedContext {
+  readonly captureRecoveryOnce: () => ClientRecoveryCapture | undefined
+  readonly holdSessionForHandoff: (sessionId: string) => boolean
+  readonly accept: (intent: ClientReexecIntent, recovery: ClientFatalReportContext) => void
+  readonly programResumeHandle?: Pick<ProgramResumeClientHandle, 'forReexec' | 'unsupportedReloadAccepted'>
+}
+
+/** Build the ONE accepted-reload hook: commit recovery facts, prove the main
+ *  Surface claim, and retire an incompatible program-resume record. */
+export function createClientReexecAcceptedHandler(
+  context: ClientReexecAcceptedContext,
+): (accepted: ClientReexecIntent) => void {
+  return (accepted: ClientReexecIntent): void => {
+    const captured = context.captureRecoveryOnce()
+    const target: ClientRecoveryTarget = accepted.sessionId === undefined
+      ? captured?.target.kind === 'sessionless' ? captured.target : { kind: 'sessionless' }
+      : !canonicalFullSessionId(accepted.sessionId)
+        ? { kind: 'unknown' }
+        : {
+            kind: 'committed',
+            sessionId: accepted.sessionId,
+            ...(captured?.target.kind === 'committed'
+              && captured.target.sessionId === accepted.sessionId
+              && captured.target.title !== undefined
+              ? { title: captured.target.title }
+              : {}),
+          }
+    // The synchronous accepted hook runs BEFORE the stop request: hold the
+    // exact main-view claims across the parent teardown so the child can prove
+    // the handoff transfer. The preflight read the same bound claim in the same
+    // synchronous call stack, so a failure here is an invariant break.
+    if (accepted.sessionId !== undefined && !context.holdSessionForHandoff(accepted.sessionId)) {
+      throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
+    }
+    context.accept(accepted, { target })
+    // A replacement that cannot consume the current handoff must not leave the
+    // old supervisor record pointing at a Session the old build can no longer
+    // report. This runs at ACCEPTANCE while the old surface still owns the TTY;
+    // refused/already-current reloads never clear.
+    applyAcceptedReloadProgramResume(accepted, context.programResumeHandle)
+  }
+}
+
 export function createClientReexecChildEnvironment(
   intent: ClientReexecIntent,
   source: NodeJS.ProcessEnv = process.env,
@@ -2935,37 +2979,15 @@ async function runLocalClientEntryBody(
         },
         emit,
         canRequest: () => stopping === undefined,
-        onAccepted: accepted => {
-          const captured = captureRecoveryOnce()
-          const target: ClientRecoveryTarget = accepted.sessionId === undefined
-            ? captured?.target.kind === 'sessionless' ? captured.target : { kind: 'sessionless' }
-            : !canonicalFullSessionId(accepted.sessionId)
-              ? { kind: 'unknown' }
-              : {
-                  kind: 'committed',
-                  sessionId: accepted.sessionId,
-                  ...(captured?.target.kind === 'committed'
-                    && captured.target.sessionId === accepted.sessionId
-                    && captured.target.title !== undefined
-                    ? { title: captured.target.title }
-                    : {}),
-                }
-          // The synchronous accepted hook runs BEFORE the stop request: hold
-          // the exact main-view claims across the parent teardown so the child
-          // can prove the handoff transfer. The preflight read the same bound
-          // claim in the same synchronous call stack, so a failure here is an
-          // invariant break, never a user-input outcome.
-          if (accepted.sessionId !== undefined && handle?.holdSessionForHandoff(accepted.sessionId) !== true) {
-            throw new Error('local client reexec: the open Session claim disappeared between preflight and acceptance')
-          }
-          handoffRecoveryContext = { target }
-          reexecIntent = accepted
-          // A replacement that cannot consume the current handoff must not
-          // leave the old supervisor record pointing at a Session the old
-          // build can no longer report. This runs at ACCEPTANCE while the old
-          // surface still owns the TTY; refused/already-current reloads never clear.
-          applyAcceptedReloadProgramResume(accepted, programResumeHandle)
-        },
+        onAccepted: createClientReexecAcceptedHandler({
+          captureRecoveryOnce,
+          holdSessionForHandoff: sessionId => handle?.holdSessionForHandoff(sessionId) === true,
+          accept: (intent, recovery) => {
+            handoffRecoveryContext = recovery
+            reexecIntent = intent
+          },
+          programResumeHandle,
+        }),
       })
       // The qualification reexec trigger is POSIX-only; Windows never registers
       // a signal that cannot fire. `/reload-client` is intentionally unavailable
