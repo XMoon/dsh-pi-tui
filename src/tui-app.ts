@@ -30,7 +30,6 @@ import {
   TuiMainScreen,
   VStack,
   Input,
-  getGraphemeSegmenter,
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
@@ -41,7 +40,6 @@ import {
   truncateToWidth,
   visibleWidth,
   type Component,
-  type Focusable,
   isFocusable,
   type OverlayHandle,
   type OverlayOptions,
@@ -121,7 +119,6 @@ import {
   TranscriptGutterComponent,
   UserBubbleComponent,
   transcriptContentWidth,
-  type UserBubbleCompactOptions,
 } from './tui/components/transcript-leaves.ts'
 // The stable transcript-leaf exports stay importable from this facade (TS4
 // plan §24); the concrete owner is the TUI component layer.
@@ -195,7 +192,7 @@ import type {
   SessionHubWorkOpenOptions,
 } from './app/surface/session-hub-presentation-port.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
-import { JobInspectorPanel, type JobCopyUnavailable } from './tui/panels/job-inspector-panel.ts'
+import { JobInspectorPanel } from './tui/panels/job-inspector-panel.ts'
 import {
   SettingsWorkspacePanel,
   type SettingsWorkspaceSource,
@@ -266,7 +263,6 @@ import type { FileDiff } from '@deepseek-ai/dsh-tools'
 import {
   firstLine,
   parseCallPreview,
-  parseApplyPatchInput,
   parseReadEnvelopes,
   parseWriteEnvelope,
   parseSkillEnvelope,
@@ -343,7 +339,7 @@ import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type Save
 export type { QuestionFlowDraft } from './tui/interaction/question.ts'
 export type { SaveLocationResult } from './tui/interaction/save-location.ts'
 import { createInstalledAutocompleteProvider } from './tui/interaction/autocomplete/installed-provider.ts'
-import { assistantPresentationRevision, PTC_MAX_DEPTH, recentTurnThreshold, textWithAttachmentMarkers, transcriptSearchMatchKey, transcriptSearchSourceKey, type AssistantDisplayBlock, subCallDisplayStatus, type PresentedFilePresentation, type TranscriptMessage, type TranscriptSearchMatch, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey, workflowReadablePhase } from './transcript.ts'
+import { assistantPresentationRevision, PTC_MAX_DEPTH, recentTurnThreshold, textWithAttachmentMarkers, transcriptSearchMatchKey, transcriptSearchSourceKey, type AssistantDisplayBlock, subCallDisplayStatus, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey, workflowReadablePhase } from './transcript.ts'
 import type { UserShellPresentationPlacement, UserShellSubmissionState } from './app/submission/user-shell.ts'
 import { eligibleFinalAssistant } from './domain/transcript/final-assistant.ts'
 import { isPtcImageContext } from './domain/transcript/context-semantics.ts'
@@ -403,7 +399,7 @@ import type { CompactActionSource, CompactActionStats } from './tui/transcript/p
 import { projectCompact } from './tui/transcript/compact-projection.ts'
 import { clusterByMemberOf, projectTranscriptStructure, workByMemberOf, workContextCarriageOf, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
 import { transcriptRevealAncestryFor, transcriptRevealPathFor } from './tui/transcript/reveal.ts'
-import { deepestCommonTranscriptContainer, sameTranscriptContainerOwner, sameTranscriptContainerPath, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
+import { deepestCommonTranscriptContainer, sameTranscriptContainerOwner, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
 import { CompactWorkComponent } from './tui/components/transcript/compact-work.ts'
 import { summarizeWorkSpan, type CompactWorkSummary } from './tui/transcript/work-summary.ts'
 import { activityClockOf, resolveWorkLifetimes, type ActivityClock } from './tui/transcript/activity-clock.ts'
@@ -424,7 +420,6 @@ import { FocusTimingStore } from './tui/transcript/focus-timing.ts'
 import { WorkingIndicator, workingFramesFor } from './tui/components/working-indicator.ts'
 import { iconFor, iconLead, iconPrefix } from './tui/icons.ts'
 import type { IconStyle } from './domain/display/icons.ts'
-import { indeterminateProgressFrames } from './tui/components/indeterminate-progress.ts'
 import { submitAckLabel, type SubmitPendingDetail } from './app/submission/ack.ts'
 import { cancellationError } from './runtime/process/tasks.ts'
 import { safeErrorMessage } from './runtime/process/errors.ts'
@@ -436,7 +431,7 @@ import { setNoAnswerNavigationInstalled } from './tui/interaction/question.ts'
 import { parseUserKeybindings } from './tui/keybindings/config.ts'
 import { deriveKeybindingContext } from './tui/keybindings/context.ts'
 import { APP_KEYBINDINGS, READONLY_VIEWER_ALLOWED_ACTIONS, VIEWER_BLOCKED_PARENT_ACTIONS } from './tui/keybindings/definitions.ts'
-import { JOB_LOCAL_KEYS, formatKeyId, formatLeaderSequence } from './tui/keybindings/hints.ts'
+import { formatKeyId, formatLeaderSequence } from './tui/keybindings/hints.ts'
 import type { LeaderStateMachine } from './tui/keybindings/leader.ts'
 import { applyHomeEndKeyMode, homeEndKeysModeOf } from './tui/keybindings/home-end-mode.ts'
 import { HostKeybindingManager, normalizedKeyToKeyId } from './tui/keybindings/manager.ts'
@@ -547,7 +542,6 @@ import type {
   TuiQuestion,
   TuiQuestionAnswer,
   TuiQuestionStatus,
-  UserDisclosureAction,
   UserDisclosureHit,
   UserDisclosureTarget,
   WorkPreparingOwner,
@@ -556,6 +550,83 @@ import type {
   WorkspaceLeasePanel,
   WorkspaceLeaseRecord,
 } from './tui/app/types.ts'
+
+import {
+  EXPAND_RECENT_TURNS,
+  isDeliveredFilesDisclosureCandidate,
+  isFocusSecondaryDisclosure,
+  isFoldableMessageDisclosure,
+  isStandaloneCompactionDisclosure,
+  isUserMessageDisclosureCandidate,
+  userDisclosureMountAction,
+} from './tui/app/disclosure.ts'
+import {
+  MOUSE_SEQUENCE,
+  VIEWER_BACK_HIT,
+  isProtocolInputChunk,
+  mouseChunkKind,
+  parseModalWheel,
+  retiresPointerGesture,
+  viewerBackOwnerId,
+} from './tui/app/pointer-gesture.ts'
+import {
+  SNIPPET_MAX_SOURCE_LENGTH,
+  sameSearchTarget,
+  searchSourceLabel,
+  searchSourceSnippetTextIsSafe,
+  snippetEndAfter,
+  snippetStartBefore,
+  snippetTokenEnd,
+  snippetTokenStart,
+} from './tui/app/search-snippet.ts'
+import {
+  InheritedHistoryFoldComponent,
+  PendingUserComponent,
+  SessionHubOwnedContent,
+  expandedThinkingTextComponent,
+  userDisclosureComponentOf,
+} from './tui/app/transcript-components.ts'
+import {
+  COMPACTION_PROGRESS_FRAMES,
+  DIFF_PREVIEW_LINES,
+  FOCUS_ANCHOR_TOP_PADDING,
+  FOLDED_COMMAND_LINES,
+  FOLDED_DIFF_LINES,
+  JOB_COPY_UNAVAILABLE_NOTICE,
+  JOB_LOCAL_FIND_RESERVED_KEYS,
+  MAX_SETTLED_LOCAL_SHELL_CARDS,
+  MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS,
+  MODAL_INSPECTION_ACTIONS,
+  RENDERER_RECONCILE_ATTEMPTS,
+  RESULT_PREVIEW_LINES,
+  TERMINAL_RESULT_TOOLS,
+  TODO_CLICK_COALESCE_MS,
+  USER_MESSAGE_COMPACT_THRESHOLD_ROWS,
+  USER_MESSAGE_HEAD_ROWS,
+  USER_MESSAGE_TAIL_ROWS,
+  XML_ENVELOPE_RESULT_TOOLS,
+  minMeaningfulTitleWidth,
+  modelFromLabel,
+  preview,
+  subCallResultLines,
+  todoCompactLimit,
+  workflowMemberMark,
+  workflowStatusPill,
+} from './tui/app/transcript-format.ts'
+import {
+  applyPatchLocationsCount,
+  deepFreeze,
+  pendingTailRowKey,
+  pendingUserDisclosureKey,
+  plainSectionEqual,
+  safeParseArgs,
+  sameContextClusterShape,
+  samePendingTailRow,
+  sameSenderLabels,
+  sameStreamingToolPreviews,
+  sameTranscriptBlockShape,
+  sameWorkSpanShape,
+} from './tui/app/transcript-values.ts'
 
 export type {
   CompanionPanelFullscreenLease,
@@ -604,266 +675,24 @@ export type {
   TuiAppOptions,
 } from './tui/app/types.ts'
 
-/** How many most-recent turns Ctrl+O expands; mirrors pi's default. */
-export const EXPAND_RECENT_TURNS = 3
-
-/** Settled local shell cards kept in the current TUI mount. */
-const MAX_SETTLED_LOCAL_SHELL_CARDS = 32
-
-/** Physical Job-local keys always outrank transcript Find bindings on this screen. */
-const JOB_LOCAL_FIND_RESERVED_KEYS: ReadonlySet<KeyId> = new Set([
-  'home',
-  'end',
-  JOB_LOCAL_KEYS.switchPage,
-  JOB_LOCAL_KEYS.togglePreview,
-])
-
-/** Semantic inspection actions that may cross a response modal boundary. */
-const MODAL_INSPECTION_ACTIONS: readonly AppKeybindingId[] = [
-  'app.transcript.toggleExpand',
-  'app.transcript.toggleThinking',
-  'app.transcript.jumpLatest',
-  'app.todo.toggle',
-]
-
-/** Fullscreen Focus anchoring (plan §8.6): the collapsed Thought's header
- * lands one row below the viewport top so the previous context row stays
- * visible above it. Used on the COLLAPSE direction; the EXPAND direction
- * follows the end ONLY when the user was already following live output AND
- * the expanded Thought is running (plan 2026-08-25: never steal a
- * historical viewport). */
-export const FOCUS_ANCHOR_TOP_PADDING = 1
-
-/** Whether a message has a generic compact/full disclosure of its own.
- * Workflow is deliberately NOT in the set (PR2 plan §7.1/§12.3): the
- * Workflow card owns its own Run/Phase disclosure and must never be wrapped
- * in a second generic fold. Surfaced context remains generic-foldable so its
- * own click/search disclosure can survive independently of a Thought root.
- * A COMMAND row owns its own standalone disclosure the same way (a real
- * `kind: 'command'` node renders through the Command-owned host path). */
-function isFoldableMessageDisclosure(message: TranscriptMessage): boolean {
-  return message.kind === 'thinking'
-    || message.kind === 'tool'
-    || message.kind === 'system'
-    || message.kind === 'compaction'
-    || message.kind === 'command'
-}
-
-/** A compaction card WITHOUT an admitted numeric model turn: real standalone
- * control evidence whose disclosure is owned by the CARD itself. It must never
- * read a Thought/Work root action or follow the numeric Context route (the
- * fold's placement anchor is not semantic ownership). Numeric compaction keeps
- * the existing recent-turn Context rule. */
-function isStandaloneCompactionDisclosure(message: TranscriptMessage): boolean {
-  return message.kind === 'compaction' && transcriptTurnOf(message) === undefined
-}
-
-/** Whether a generic foldable message is a Thought-owned Focus secondary.
- * Surfaced context is persistent input/context, not process revealed by the
- * Thought, so root auto-reveal and secondary cleanup must exclude it. */
-function isFocusSecondaryDisclosure(message: TranscriptMessage): boolean {
-  // A COMMAND row is a turn-less standalone BOUNDARY, never Thought-owned
-  // process detail: its own fold must stay independent of the Focus root, so
-  // it is exempt exactly like a settled surfaced-interaction card (nor may a
-  // root collapse reset a command card the user opened).
-  return isFoldableMessageDisclosure(message) && !isSurfacedContext(message) && message.kind !== 'command'
-}
-
-/** Whether a message is a TEXT-ONLY durable user message — the only kind
- * eligible for the long-user-message disclosure. Mixed-content user bubbles
- * (attachment/image/file blocks) keep their existing presentation. The
- * width-dependent "long enough" decision stays in the render layer; this
- * helper only classifies the message. User messages are deliberately NOT
- * folded into {@link isFoldableMessageDisclosure}: they are turn
- * foundations, not process detail. */
-function isUserMessageDisclosureCandidate(message: TranscriptMessage): message is Extract<TranscriptMessage, { kind: 'user' }> {
-  return message.kind === 'user'
-    && !(message.content !== undefined && message.content.some(block => block.type !== 'text'))
-}
-
-
-/** Whether one assistant message owns a delivered-files disclosure with a
- * VISIBLE effect (more files than the folded limit). Deliberately narrow:
- * assistant messages are not generic foldable cards, so they are never folded
- * into {@link isFoldableMessageDisclosure}; only the capped tail gets a master
- * owner, and a short tail mints no override that would have no visual effect. */
-function isDeliveredFilesDisclosureCandidate(
-  message: TranscriptMessage,
-): message is Extract<TranscriptMessage, { kind: 'assistant' }> {
-  return message.kind === 'assistant'
-    && message.deliverables !== undefined
-    && message.deliverables.length > DELIVERED_FILES_FOLDED_LIMIT
-}
-
-/** The Workflow run header pill: the REAL status (plan §7.1 — the run's
- * state must be perceivable in the header). The old three-state
- * ok/error/running chrome is a generic-tool presentation; the Workflow card
- * is its own kind and never collapses cancelled/interrupted into error
- * (PR2 plan §8.2: failed → error, cancelled/interrupted → warning). */
-function workflowStatusPill(status: WorkflowRunStatus): string {
-  switch (status) {
-    case 'running': return color.primary('[running]')
-    case 'completed': return color.success('[completed]')
-    case 'failed': return color.error(`[${status}]`)
-    case 'cancelled':
-    case 'interrupted': return color.warning(`[${status}]`)
-  }
-
-}
-
-/** The Workflow member row mark: completed → success, running → primary,
- * failed → error, cancelled/interrupted → warning (PR2 plan §8.3 — the
- * warning category is no longer fused into error). */
-function workflowMemberMark(status: WorkflowRunStatus): string {
-  switch (status) {
-    case 'completed': return color.success('•')
-    case 'running': return color.primary('●')
-    case 'failed': return color.error('✗')
-    case 'cancelled':
-    case 'interrupted': return color.warning('!')
-  }
-}
-
-/** The static Source-only source-kind label of one semantic target. Never a
- * user string: the label only names the source vocabulary the match came
- * from. */
-function searchSourceLabel(source: TranscriptSearchMatch['source'], message: TranscriptMessage): string {
-  switch (source.kind) {
-    case 'message':
-      switch (message.kind) {
-        case 'assistant': return 'Assistant text'
-        case 'user': return 'User text'
-        case 'thinking': return 'Thinking text'
-        default: return 'Message source'
-      }
-    case 'tool-field':
-      return source.field === 'name' ? 'Tool name' : source.field === 'args' ? 'Tool arguments' : 'Tool result'
-    case 'command-field':
-      return source.field === 'name' ? 'Command name' : source.field === 'args' ? 'Command arguments' : 'Command outcome'
-    case 'subcall-field':
-      return source.field === 'name' ? 'Subcall name' : source.field === 'args' ? 'Subcall arguments' : 'Subcall result'
-    case 'workflow-run': return 'Workflow run'
-    case 'workflow-phase': return 'Workflow phase'
-    case 'workflow-member': return 'Workflow member'
-    case 'assistant-deliverable':
-      return source.field === 'path' ? 'Delivered file path' : 'Delivered file description'
-  }
-}
-
-/** A snippet may leak nothing the card did not paint. Control/escape bytes
- * (other than the whitespace a single display row folds) disqualify the whole
- * snippet, and so does URL/path shaped context: ANY path separator (POSIX `/`,
- * Windows `\`, UNC or a `C:relative` drive-qualified path), a URL authority
- * (host:port, `localhost`, a dotted host, IPv4/IPv6), `www.`, a dotted
- * file/domain-like token or HTML-ish markup.
- * Deliberately conservative — a twelve-grapheme window can split a
- * destination, so a partial match is never evidence that the rest is safe —
- * and the display boundary outranks showing a snippet on every row. */
-const UNSAFE_SOURCE_SNIPPET = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u
-const UNSAFE_SOURCE_SNIPPET_SHAPE =
-  /[\\/]|www\.|<[A-Za-z][^>]*>|\b[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{2,}\b|\b[A-Za-z][A-Za-z0-9.-]*:\d{1,5}\b|\blocalhost\b|\[[0-9A-Fa-f:]+\]|\b\d{1,3}(?:\.\d{1,3}){3}\b|::|\b[A-Za-z]:(?=[^\s])/u
-
-function searchSourceSnippetTextIsSafe(text: string): boolean {
-  if (text === '') return false
-  if (UNSAFE_SOURCE_SNIPPET.test(text)) return false
-  return !UNSAFE_SOURCE_SNIPPET_SHAPE.test(text)
-}
-
-/** Code-unit window used to locate the snippet's grapheme boundaries. The
- * context is at most `count` clusters, so a bounded window keeps the whole
- * message prefix/suffix out of memory; the loop only widens for pathological
- * giant clusters. */
-const SNIPPET_CONTEXT_WINDOW = 256
-
-/** Up to `count` grapheme clusters immediately before `offset`, so a snippet
- * never starts inside a combining/ZWJ cluster. */
-function snippetStartBefore(text: string, offset: number, count: number): number {
-  let window = SNIPPET_CONTEXT_WINDOW
-  while (true) {
-    const from = Math.max(0, offset - window)
-    const starts: number[] = []
-    for (const segment of getGraphemeSegmenter().segment(text.slice(from, offset))) starts.push(from + segment.index)
-    if (starts.length >= count + 1) return starts[starts.length - count]!
-    // A window cut can split the FIRST cluster, so a short window is not
-    // trusted; the document start is the only exact fallback.
-    if (from === 0) return 0
-    window *= 2
-  }
-}
-
-/** Up to `count` grapheme clusters immediately after `offset`. */
-function snippetEndAfter(text: string, offset: number, count: number): number {
-  let window = SNIPPET_CONTEXT_WINDOW
-  while (true) {
-    const to = Math.min(text.length, offset + window)
-    const starts: number[] = []
-    for (const segment of getGraphemeSegmenter().segment(text.slice(offset, to))) starts.push(offset + segment.index)
-    // A window cut can only truncate the LAST cluster's end; its start stays
-    // exact, so `starts[count]` is a real boundary whenever it exists.
-    if (starts.length >= count + 1) return starts[count]!
-    if (to === text.length) return text.length
-    window *= 2
-  }
-}
-
-/** The safety guard's token expansion is bounded: a longer unbroken token is
- * not a readable destination fragment, so the snippet is omitted instead of
- * slicing/regex-testing a message-length token. */
-const SNIPPET_GUARD_TOKEN_MAX = 512
-
-/** A snippet is a display nicety, never a reason to walk a huge source: above
- * this source length the notice stays label-only. */
-const SNIPPET_MAX_SOURCE_LENGTH = 200_000
-
-/** The start of the whitespace-delimited token that owns `offset`, or
- * `undefined` when the token exceeds {@link SNIPPET_GUARD_TOKEN_MAX}. The
- * DISPLAY stays a grapheme window, but the safety guard must see the complete
- * token: a twelve-grapheme window can split an address/URL/path into a
- * fragment (`127.0.0.1` -> `.0.0.1`) that no shape rule would recognize. */
-function snippetTokenStart(text: string, offset: number): number | undefined {
-  let start = offset
-  let walked = 0
-  while (start > 0 && !/\s/u.test(text[start - 1]!)) {
-    start -= 1
-    walked += 1
-    if (walked > SNIPPET_GUARD_TOKEN_MAX) return undefined
-  }
-  return start
-}
-
-/** The end (exclusive) of the whitespace-delimited token that owns `offset`,
- * or `undefined` when it exceeds {@link SNIPPET_GUARD_TOKEN_MAX}. */
-function snippetTokenEnd(text: string, offset: number): number | undefined {
-  let end = offset
-  let walked = 0
-  while (end < text.length && !/\s/u.test(text[end]!)) {
-    end += 1
-    walked += 1
-    if (walked > SNIPPET_GUARD_TOKEN_MAX) return undefined
-  }
-  return end
-}
-
-/** Whether two search targets denote the SAME semantic navigation: the query,
- * the stable match identity (id + ordinals + source key) and the resolved card
- * object. Object reference is deliberately NOT the authority — the runner
- * builds a fresh target per projection commit, and a reference compare would
- * re-grant a user-collapsed reveal on every passive repaint. */
-function sameSearchTarget(left: TranscriptSearchPresentationTarget | undefined, right: TranscriptSearchPresentationTarget | undefined): boolean {
-  if (left === right) return true
-  if (left === undefined || right === undefined) return false
-  if (left.query !== right.query || left.message !== right.message) return false
-  if (left.match.id !== right.match.id || left.match.turn !== right.match.turn) return false
-  if (left.match.occurrence !== right.match.occurrence || left.match.sourceOccurrence !== right.match.sourceOccurrence) return false
-  const leftRange = left.match.normalizedSourceRange
-  const rightRange = right.match.normalizedSourceRange
-  if (leftRange === undefined || rightRange === undefined) {
-    if (leftRange !== rightRange) return false
-  } else if (leftRange.start !== rightRange.start || leftRange.end !== rightRange.end) {
-    return false
-  }
-  return transcriptSearchSourceKey(left.match.source) === transcriptSearchSourceKey(right.match.source)
-}
+export {
+  EXPAND_RECENT_TURNS,
+} from './tui/app/disclosure.ts'
+export {
+  DIFF_PREVIEW_LINES,
+  FOCUS_ANCHOR_TOP_PADDING,
+  FOLDED_COMMAND_LINES,
+  FOLDED_DIFF_LINES,
+  RESULT_PREVIEW_LINES,
+  TERMINAL_RESULT_TOOLS,
+  TODO_COMPACT_LIMIT,
+  TODO_SHORT_COMPACT_LIMIT,
+  TODO_SHORT_SCREEN_MAX_ROWS,
+  XML_ENVELOPE_RESULT_TOOLS,
+  subCallResultLines,
+  todoCompactLimit,
+} from './tui/app/transcript-format.ts'
+export { plainSectionEqual } from './tui/app/transcript-values.ts'
 
 /** The compaction lifecycle phase the working row advertises: idle (no
  * compaction), summarizing (compaction/start seen, the summary is being
@@ -877,355 +706,6 @@ export type { CompactionPhase }
  * (TS8-F6); this stable root keeps the type re-export for source
  * compatibility, exactly like {@link CompactionPhase}. */
 export type { StreamingToolPreview } from './app/surface/streaming-tool-preparing.ts'
-
-/** The indeterminate progress-bar frames shown while a compaction runs:
- * width 12 / block 3, the same visual weight as the footer context bar. */
-const COMPACTION_PROGRESS_FRAMES = indeterminateProgressFrames()
-
-/** The compact todo panel cap: at most this many rows before the panel
- * gains a DISTINCT full state. With ≤ this many items the compact and
- * full lists are visually identical, so the state machine skips the
- * redundant full state entirely (summary ↔ list only). */
-export const TODO_COMPACT_LIMIT = 5
-/** The compact cap on a SHORT fullscreen: a 16-row terminal cannot afford
- * the five-row list plus its surroundings, so the first click opens three. */
-export const TODO_SHORT_COMPACT_LIMIT = 3
-/** The short-screen boundary in terminal ROWS: at or below this the compact
- * Todo panel uses {@link TODO_SHORT_COMPACT_LIMIT}. The policy is purely
- * vertical — terminal width never changes the item count. */
-export const TODO_SHORT_SCREEN_MAX_ROWS = 16
-
-/** The effective compact Todo cap for a terminal `rows` tall (the single
- * source of truth shared by the overflow check, the render slice and the
- * click state machine). */
-export function todoCompactLimit(rows: number): number {
-  return rows <= TODO_SHORT_SCREEN_MAX_ROWS ? TODO_SHORT_COMPACT_LIMIT : TODO_COMPACT_LIMIT
-}
-/** The todo click-coalescing window: rapid clicks on the todo SEMANTIC
- * target (dock summary + panel rows) within this window are treated as
- * ONE gesture. The fullscreen layout MUTATES between the clicks — the
- * first click on the dock summary opens the panel, the dock vanishes and
- * the panel takes its rows — so Pi's word-based double-click detection
- * (same row + same word range) cannot see the pair: the second click at
- * the same coordinate lands on a panel row and immediately undoes the
- * first (the todo "flashes and vanishes"). Matches Pi's
- * DOUBLE_CLICK_INTERVAL_MS. */
-const TODO_CLICK_COALESCE_MS = 500
-/** Folded preview lines for tool results; mirrors pi's RESULT_PREVIEW_LINES. */
-export const RESULT_PREVIEW_LINES = 3
-/** Diff-body cap for default-view tool cards; mirrors kimi COMMAND_PREVIEW_LINES. */
-export const DIFF_PREVIEW_LINES = 10
-/** Folded bash-command preview lines (kimi parity: the command stays visible). */
-export const FOLDED_COMMAND_LINES = 3
-/** Folded diff preview rows (header + cap + footer; kimi COMMAND_PREVIEW_LINES scale). */
-export const FOLDED_DIFF_LINES = 4
-/**
- * Tools whose result is a structured XML envelope (read/write/read_image/
- * skill). Each has its own parser branch in the folded-card logic; this
- * set is the DEFENSIVE backstop: if a future envelope tool is added
- * without its parser, its raw `<…>` result never leaks into the folded
- * preview. Register new envelope tools here AND add their parser branch.
- */
-export const XML_ENVELOPE_RESULT_TOOLS: ReadonlySet<string> = new Set(['read', 'write', 'read_image', 'skill'])
-
-/**
- * Tools whose result line is a CAPTURED TERMINAL STREAM (bash/pwsh commands
- * and the local `!`/`!!` shell card): their display projection keeps only
- * whitelisted SGR so log colors survive without a raw control escape.
- * Every other external result uses the plain projection.
- */
-export const TERMINAL_RESULT_TOOLS: ReadonlySet<string> = new Set(['bash', 'pwsh', 'shell'])
-
-/**
- * The result lines ONE legacy PTC sub-call body paints, in BLOCK ORDER.
- *
- * An image-bearing row renders its structured blocks in order, so a mixed
- * text+image result keeps its readable text AND gets the TSP's frozen
- * payload-free identity row (`[IMAGE] name · W×H · bytes`) for each image
- * block. Image BYTES never render on this surface; the native image node stays
- * the TSP pane's capability. A row without an image block keeps its exact
- * previous projection (terminal stdout keeps whitelisted SGR, every other
- * result is plain text).
- */
-export function subCallResultLines(child: Extract<TranscriptMessage, { kind: 'tool' }>): string[] {
-  const images = new Map(toolRowImageBlocks(child).map(block => [block.index, block.attachment]))
-  if (images.size === 0) {
-    return TERMINAL_RESULT_TOOLS.has(child.name)
-      ? sanitizeDisplayLog(child.result).split('\n')
-      : sanitizeDisplayText(child.result).split('\n')
-  }
-  const lines: string[] = []
-  ;(child.resultBlocks ?? []).forEach((block, index) => {
-    const attachment = images.get(index)
-    if (attachment !== undefined) {
-      lines.push(imageIdentityText(attachment))
-      return
-    }
-    if (block?.type === 'text' && typeof block.text === 'string') {
-      lines.push(...sanitizeDisplayText(block.text).split('\n'))
-    }
-  })
-  // A row whose blocks carry only images still states WHAT it holds.
-  if (lines.length === 0) for (const attachment of images.values()) lines.push(imageIdentityText(attachment))
-  return lines
-}
-
-/** First lines of a multi-line text, joined for folded previews. */
-function preview(text: string, lines: number): string {
-  const parts = text.split('\n')
-  // A final newline TERMINATES the last record; it is not a hidden record.
-  if (text.endsWith('\n') && parts[parts.length - 1] === '') parts.pop()
-  // A non-empty tail that the plain policy reduces to '' is only terminal
-  // style/control (e.g. an `ESC[0m` after the final newline): no visible
-  // record is hidden behind it. Genuinely blank records are NOT trimmed here
-  // (an empty segment is left in place), and a tail with visible whitespace
-  // stays a record.
-  while (parts.length > 0) {
-    const tail = parts[parts.length - 1]
-    if (tail === undefined || tail === '' || sanitizeDisplayText(tail) !== '') break
-    parts.pop()
-  }
-  const dropped = parts.length > lines
-  const first = parts.slice(0, lines).join(' ').trim()
-  // Width-based truncation, not code-unit slicing: a raw slice can split a
-  // surrogate pair / ZWJ emoji in the middle. The overflow marker rides in
-  // the ellipsis slot (it is the same '…' the rest-marker would add).
-  const clipped = truncateToWidth(first, dropped ? 119 : 120, '…')
-  // `truncateToWidth` paints the ellipsis only when the WIDTH overflows. A
-  // preview that dropped whole records must say so too, or the user reads the
-  // shown records as the complete output; the dropped case reserves the last
-  // cell for that marker, and a width-clipped result already ends in one.
-  return dropped && clipped === first ? `${clipped}…` : clipped
-}
-
-/** The ONE expanded-Host-Thinking text constructor: the dim `Thinking` title
- * plus the sanitized reasoning body, each logical body line indented two cells.
- * The live card and the disposable search-cell witness both build through it,
- * so a probe can never drift from the painted layout. `undefined` keeps the
- * original no-body shape for an empty reasoning source. */
-function expandedThinkingTextComponent(safeBodyText: string | undefined, iconStyle: IconStyle): Text {
-  const head = color.textDim(`${iconLead('thinking', iconStyle)}Thinking`)
-  const bodyLines = safeBodyText === undefined ? [] : safeBodyText.split('\n')
-  const plainLines = [head, ...bodyLines.map(line => `  ${line}`)]
-  const body = bodyLines.length === 0 ? '' : color.textDimItalic(plainLines.slice(1).join('\n'))
-  const text = body === '' ? head : `${head}\n${body}`
-  const prefixes = plainLines.map((_line, index) => (index === 0 ? 0 : 2))
-  return new Text(text, 0, 0, undefined, prefixedSelectionRows(plainLines, prefixes))
-}
-
-
-/** SGR mouse reports (press/drag/release/wheel) — the alt screen owns them. */
-const MOUSE_SEQUENCE = /^\x1b\[<\d+;\d+;\d+[Mm]$/
-
-/**
- * Decode one SGR/legacy mouse WHEEL report into a 0-based cell and the signed
- * wheel step. Shared by the Approval sheet and the active Question body;
- * `undefined` for every non-wheel mouse chunk, so press/release keep flowing
- * to the alt screen's own click machinery.
- */
-function parseModalWheel(data: string): { x: number; y: number; direction: -1 | 1 } | undefined {
-  const sgr = /^\x1b\[<(\d+);(\d+);(\d+)[Mm]$/.exec(data)
-  if (sgr !== null) {
-    const button = Number.parseInt(sgr[1]!, 10)
-    if ((button & 64) === 0) return undefined
-    const direction = button & 3
-    if (direction !== 0 && direction !== 1) return undefined
-    return {
-      x: Number.parseInt(sgr[2]!, 10) - 1,
-      y: Number.parseInt(sgr[3]!, 10) - 1,
-      direction: direction === 0 ? -1 : 1,
-    }
-  }
-  if (data.length === 6 && data.startsWith('\x1b[M')) {
-    const button = data.charCodeAt(3) - 32
-    if ((button & 64) === 0) return undefined
-    const direction = button & 3
-    if (direction !== 0 && direction !== 1) return undefined
-    return {
-      x: data.charCodeAt(4) - 33,
-      y: data.charCodeAt(5) - 33,
-      direction: direction === 0 ? -1 : 1,
-    }
-  }
-  return undefined
-}
-
-/**
- * Decode one SGR mouse report's button number and release flag — the SAME
- * grammar the fork's alt screen decodes (legacy X10 chunks are consumed by
- * the fork without ever being decoded, so they carry no gesture semantics
- * here and retire like any unknown protocol chunk); undefined for non-mouse
- * input.
- */
-function mouseChunkKind(data: string): {
-  readonly button: number
-  readonly release: boolean
-  readonly x: number
-  readonly y: number
-} | undefined {
-  const sgr = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data)
-  if (sgr === null) return undefined
-  return {
-    button: Number.parseInt(sgr[1]!, 10),
-    release: sgr[4] === 'm',
-    x: Number.parseInt(sgr[2]!, 10) - 1,
-    y: Number.parseInt(sgr[3]!, 10) - 1,
-  }
-}
-
-/**
- * Whether one mouse report retires a pending same-cell press gesture. The
- * fork's click synthesis accepts a primary release (button 0) AND the
- * release of the pressed button as encoded by several terminals (button 3)
- * — both must COMPLETE the pending gesture, never retire it (a narrower
- * classification would break the fork's own supported release path). Wheel
- * and drag/motion reports and any other button's press/release are
- * intervening input.
- */
-function retiresPointerGesture(chunk: { readonly button: number; readonly release: boolean }): boolean {
-  if ((chunk.button & 64) !== 0 || (chunk.button & 32) !== 0) return true
-  if (chunk.release) return chunk.button !== 0 && chunk.button !== 3
-  return chunk.button !== 0
-}
-
-/**
- * Whether one raw chunk is terminal PROTOCOL rather than user text: an SGR or
- * legacy mouse report, a terminal focus report (CSI ? 1004 `ESC[I` / `ESC[O`),
- * or a Kitty key release/repeat artifact. Bracketed PASTE is deliberately NOT
- * protocol here: it carries user text and the focused component keeps owning
- * its paste parsing exactly as before.
- *
- * Phase 3A / PR-B uses this to keep the optional seat tenant a KEY consumer:
- * the host's own protocol classification decides what a tenant never receives,
- * and a chunk the host does not classify is never withheld from it.
- */
-function isProtocolInputChunk(data: string): boolean {
-  return MOUSE_SEQUENCE.test(data)
-    || (data.length === 6 && data.startsWith('\x1b[M'))
-    || data === '\x1b[I' || data === '\x1b[O'
-    || isKeyRelease(data) || isKeyRepeat(data)
-}
-
-
-/** Long user-message disclosure constants (code constants — no setting in
- * the first version). The threshold and the kept head/tail are VISUAL ROWS
- * at the current inner width, so terminal wrapping, CJK and wide cells are
- * accounted for. */
-const USER_MESSAGE_COMPACT_THRESHOLD_ROWS = 10
-const USER_MESSAGE_HEAD_ROWS = 4
-const USER_MESSAGE_TAIL_ROWS = 3
-/** Bounded renderer-reconcile attempts: a renderer may mutate the registry
- * re-entrantly inside `render()`, so a single rebuild can still leave a stale
- * renderer selection. Shared by the global renderer-revision reconcile pass
- * and the long-user ownership helper. */
-const RENDERER_RECONCILE_ATTEMPTS = 3
-
-
-/**
- * The ephemeral pending user-input row: the SAME floating user bubble as a
- * durable human message, plus one dim pending-status line so it reads as
- * accepted-but-not-yet-materialized rather than as durable transcript content.
- * `PendingUserComponent` is presentation-only and is never inserted into the
- * transcript folder. It exposes the same disclosure geometry as the durable
- * bubble (the compact marker row, the expanded collapse-control eligibility,
- * and the bubble row count) so the row map shares ONE hit model for both —
- * with the pending status line explicitly OUTSIDE the bubble hit range.
- */
-class PendingUserComponent implements Component {
-  private readonly container: Container
-  private readonly bubble: UserBubbleComponent
-
-  constructor(row: PendingUserRow, running: boolean, compactOptions?: UserBubbleCompactOptions) {
-    this.bubble = new UserBubbleComponent(
-      new Text(sanitizeDisplayText(row.text), 0, 0),
-      `${color.roleUser('❯')} `,
-      color.roleUserBg,
-      compactOptions,
-    )
-    this.container = new Container()
-    this.container.addChild(this.bubble)
-    const status = `  ${pendingUserStatusText(row, running)}`
-    this.container.addChild(new Text(color.textDim(status), 0, 0, undefined, layoutSelectionRowsForText(status)))
-  }
-
-  render(width: number): readonly string[] {
-    return this.container.render(width)
-  }
-
-  invalidate(): void {
-    this.container.invalidate?.()
-  }
-
-  dispose(): void {
-    this.container.dispose?.()
-  }
-
-  compactMarkerRow(): number | undefined {
-    return this.bubble.compactMarkerRow()
-  }
-
-  expandedBodyCollapsible(): boolean {
-    return this.bubble.expandedBodyCollapsible()
-  }
-
-  disclosureBodyRowCount(): number {
-    return this.bubble.disclosureBodyRowCount()
-  }
-}
-
-/**
- * The presentation-only pending status label. An accepted steer whose subject
- * is RUNNING reads `steering…`. When an AUTHORITATIVE steering occurrence's
- * turn is no longer running (an Interrupted turn) the Host leaves it PARKED in
- * the inbox until the next wake, so `steering…` would misreport an active
- * turn: it reads `waiting for next turn…` instead. A client-local steering
- * echo is never parked — it has no Host occurrence yet — so it keeps
- * `steering…` while its submission is in flight. The semantic row itself is
- * never modified — only this label.
- */
-function pendingUserStatusText(row: PendingUserRow, running: boolean): string {
-  if (row.status === 'sending') return 'sending…'
-  if (!row.local && row.status === 'steering' && !running) return 'waiting for next turn…'
-  return 'steering…'
-}
-
-
-/** M1: parse the legacy model label (`provider/model @effort`) into the
- * structured composition model. `''` and the `no model` placeholder map
- * to undefined (no model fact). */
-function modelFromLabel(label: string): { provider?: string; id: string; displayName: string; reasoningEffort?: string } | undefined {
-  if (label === '' || label === 'no model') return undefined
-  const at = label.lastIndexOf(' @')
-  const base = at === -1 ? label : label.slice(0, at)
-  const effort = at === -1 ? undefined : label.slice(at + 2)
-  const slash = base.indexOf('/')
-  if (slash === -1) {
-    return { id: base, displayName: base, ...effort === undefined ? {} : { reasoningEffort: effort } }
-  }
-  return {
-    provider: base.slice(0, slash),
-    id: base.slice(slash + 1),
-    displayName: base.slice(slash + 1),
-    ...effort === undefined ? {} : { reasoningEffort: effort },
-  }
-}
-
-/** Structural equality for the status sections (plain JSON-safe data):
- * the projection only commits sections whose CONTENT changed — a
- * same-value setStatus must not churn the store's revision. Shared with
- * the runner's refreshStatus (same-value refreshes must not churn the
- * store's revision nor the command runner's refresh). */
-export function plainSectionEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
-  const aKeys = Object.keys(a)
-  const bKeys = Object.keys(b)
-  if (aKeys.length !== bKeys.length) return false
-  for (const key of aKeys) {
-    if (!plainSectionEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false
-  }
-  return true
-}
 
 // The submit-gesture contract stays on this facade (TS5 §11.3 packaging
 // constraint): `resolveSubmitDelivery` in `app/submission/command-policy.ts`
@@ -1524,317 +1004,12 @@ export type TuiAppEvents = TuiAppEventsBase & (
   | { openExternalEditor?: undefined; runOwned?: OwnedRunner }
 )
 
-/** Frame-owned content proxy: a suppressed geometry rebind disposes the old
- *  frame without releasing the shared overlay the new frame still owns. */
-class SessionHubOwnedContent implements Component, Focusable {
-  private disposed = false
-  private readonly overlay: SessionHubOverlay
-  private readonly token: { active: boolean }
-
-  constructor(overlay: SessionHubOverlay, token: { active: boolean }) {
-    this.overlay = overlay
-    this.token = token
-  }
-
-  dispose(): void {
-    if (!this.token.active || this.disposed) return
-    this.disposed = true
-    this.overlay.dispose()
-  }
-
-  render(width: number): string[] {
-    return this.overlay.render(width)
-  }
-
-  invalidate(): void {
-    this.overlay.invalidate()
-  }
-
-  handleInput(data: string): void {
-    this.overlay.handleInput(data)
-  }
-
-  handleMouse(event: Parameters<SessionHubOverlay['handleMouse']>[0]): ReturnType<SessionHubOverlay['handleMouse']> {
-    return this.overlay.handleMouse(event)
-  }
-
-  get focused(): boolean {
-    return this.overlay.focused
-  }
-
-  set focused(value: boolean) {
-    this.overlay.focused = value
-  }
-
-  get wantsKeyRelease(): boolean | undefined {
-    return undefined
-  }
-
-  get capturesViewportInput(): boolean | undefined {
-    return undefined
-  }
-}
-
-/** The ONE wording of each "nothing was copied" outcome (plan §3). The panel
- *  names the reason; the app owns the user-facing sentence, exactly like the
- *  Stop settlement does. */
-const JOB_COPY_UNAVAILABLE_NOTICE: Record<JobCopyUnavailable, string> = {
-  'output-empty': 'Nothing to copy',
-  'output-unavailable': 'Output unavailable',
-  'command-unavailable': 'Command unavailable',
-}
-
-
-/** The stable presentation identity of one pending-user row: the rpc
- * correlation when present (a local echo and its authoritative occurrence
- * share it), the occurrence/request id otherwise. Never text, and never the
- * entry index — a projection update must not transfer disclosure state (or a
- * stale click) to a different pending row. */
-function pendingUserDisclosureKey(row: PendingUserRow): string {
-  return row.rpcId !== undefined ? `rpc:${row.rpcId}` : `id:${row.id}`
-}
-
-/** The stable presentation identity of one pending tail row, in either lane
- * kind: the user form is the rpc correlation when present (a local echo and
- * its authoritative occurrence share it); the context form is the Host
- * occurrence id under its own namespace (it never correlates with a local
- * echo, and the namespace keeps a user `id:` key from ever colliding with a
- * context one). Never text, and never the entry index — a projection update
- * must not transfer disclosure state (or a stale click) to a different
- * pending row. */
-function pendingTailRowKey(item: PendingTailRow): string {
-  return item.kind === 'user'
-    ? (item.row.rpcId !== undefined ? `rpc:${item.row.rpcId}` : `id:${item.row.id}`)
-    : `ctx:${item.row.id}`
-}
-
 /**
  * The interactive surface: header, transcript, editor, footer. Owns the
  * TUI lifecycle, mode switching, folding, approval dialogs, and settings
  * overlay; input routing and rendering decisions live here so they are
  * testable without a real terminal.
  */
-/** Parse a tool args/result string as JSON for the semantic snapshot
- * (best-effort: an unparsable raw string is passed through as-is). */
-function safeParseArgs(raw: string): unknown {
-  try {
-    return JSON.parse(raw)
-  } catch {
-    return raw
-  }
-}
-
-/** The distinct touched-path count of an apply_patch call, for its diff header
- * mode. Invalid args return 0 and keep the generic card path. */
-function applyPatchLocationsCount(argsRaw: string): number {
-  const parsed = safeParseArgs(argsRaw)
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 0
-  const input = (parsed as Record<string, unknown>).input
-  return typeof input === 'string' ? parseApplyPatchInput(input)?.locations.length ?? 0 : 0
-}
-
-/** Deep-freeze a parsed JSON value (round-1 finding 4: the public
- * snapshot contract is deeply immutable — a renderer must never mutate
- * the arguments/result it received, and a mutation must never leak into
- * a later renderer in the same chain). */
-function deepFreeze(value: unknown): unknown {
-  if (typeof value !== 'object' || value === null) return value
-  if (Array.isArray(value)) {
-    for (const item of value) deepFreeze(item)
-    return Object.freeze(value)
-  }
-  for (const key of Object.keys(value as Record<string, unknown>)) {
-    deepFreeze((value as Record<string, unknown>)[key])
-  }
-  return Object.freeze(value)
-}
-
-/** The single-line inherited-history fold banner for the active Side. */
-class InheritedHistoryFoldComponent implements Component {
-  private readonly block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>
-  private readonly keyHint: () => string
-
-  constructor(
-    block: Extract<TranscriptRenderBlock, { kind: 'inherited-history-fold' }>,
-    keyHint: () => string,
-  ) {
-    this.block = block
-    this.keyHint = keyHint
-  }
-
-  invalidate(): void {}
-
-  render(width: number): string[] {
-    const parentLabel = sanitizedPhysicalLine(this.block.parentTitle?.trim() || 'main')
-    const base = this.block.folded
-      ? this.block.hasUnloadedOlder
-        ? `▸ Forked from ${parentLabel} · earlier history hidden`
-        : `▸ Forked from ${parentLabel} · ${this.block.inheritedCount} inherited ${this.block.inheritedCount === 1 ? 'message' : 'messages'} hidden`
-      : `▾ Forked from ${parentLabel} · inherited history shown`
-    // The transcript width contract already delivered the usable content width
-    // (terminal columns minus the single right gutter).
-    const maxWidth = Math.max(1, width)
-    const hint = this.keyHint()
-    let text = base
-    if (hint !== '') {
-      const withHint = `${base} · ${hint}`
-      if (visibleWidth(withHint) <= maxWidth) text = withHint
-    }
-    return [color.textDim(truncateToWidth(text, maxWidth, '…'))]
-  }
-}
-
-/** Compare the semantic container ancestry of two blocks (absent === absent). */
-function sameBlockContainerPath(left: TranscriptRenderBlock, right: TranscriptRenderBlock): boolean {
-  const leftPath = 'containerPath' in left ? left.containerPath : undefined
-  const rightPath = 'containerPath' in right ? right.containerPath : undefined
-  if (leftPath === undefined || rightPath === undefined) return leftPath === rightPath
-  return sameTranscriptContainerPath(leftPath, rightPath)
-}
-
-/** Compare one Work span's presentation TOPOLOGY: the stable owner identity
- * plus the raw member identity order. Content changes (thinking text, tool
- * status) keep both, so the collapsed header can refresh in place; a boundary
- * change or a member add/remove is structural. */
-function sameWorkSpanShape(left: TranscriptWorkSpan, right: TranscriptWorkSpan): boolean {
-  if (left.owner !== right.owner || left.members.length !== right.members.length) return false
-  for (let index = 0; index < left.members.length; index += 1) {
-    if (left.members[index] !== right.members[index]) return false
-  }
-  return true
-}
-
-/** The same topology comparison for one ambient Context cluster. */
-function sameContextClusterShape(left: ContextCluster, right: ContextCluster): boolean {
-  if (left.owner !== right.owner || left.members.length !== right.members.length) return false
-  for (let index = 0; index < left.members.length; index += 1) {
-    if (left.members[index] !== right.members[index]) return false
-  }
-  return true
-}
-
-/** Compare only the mounted block topology. Content and activity revisions are
- * deliberately excluded so they can use the in-place refresh path. */
-function sameTranscriptBlockShape(left: TranscriptRenderBlock, right: TranscriptRenderBlock): boolean {
-  if (left.kind !== right.kind || !sameBlockContainerPath(left, right)) return false
-  if (left.kind === 'message' && right.kind === 'message') {
-    if (left.message.kind === 'summary' || right.message.kind === 'summary') {
-      return left.message.kind === 'summary' && right.message.kind === 'summary'
-        && left.message.text === right.message.text
-    }
-    return left.message === right.message && left.truncated === right.truncated
-  }
-  if (left.kind === 'activity' && right.kind === 'activity') {
-    return left.activity === right.activity && left.owner === right.owner
-  }
-  if (left.kind === 'work' && right.kind === 'work') return sameWorkSpanShape(left.span, right.span)
-  if (left.kind === 'context-cluster' && right.kind === 'context-cluster') {
-    return left.expanded === right.expanded && sameContextClusterShape(left.cluster, right.cluster)
-  }
-  if (left.kind === 'streaming-tool-previews' && right.kind === 'streaming-tool-previews') {
-    return left.turn === right.turn
-      && sameStreamingToolPreviewShape(left.previews, right.previews)
-  }
-  if (left.kind === 'pending-tail' && right.kind === 'pending-tail') {
-    return pendingTailRowKey(left.item) === pendingTailRowKey(right.item)
-  }
-  if (left.kind === 'inherited-history-fold' && right.kind === 'inherited-history-fold') {
-    return left.sideSessionId === right.sideSessionId
-      && left.folded === right.folded
-      && left.inheritedCount === right.inheritedCount
-      && left.hasUnloadedOlder === right.hasUnloadedOlder
-      && left.parentTitle === right.parentTitle
-  }
-  return false
-}
-
-/** Compare preview slot identity; argument/name changes remain content-only. */
-function sameStreamingToolPreviewShape(left: readonly StreamingToolPreview[], right: readonly StreamingToolPreview[]): boolean {
-  if (left.length !== right.length) return false
-  for (let index = 0; index < left.length; index += 1) {
-    const a = left[index]!
-    const b = right[index]!
-    if (a.callId !== b.callId || a.turn !== b.turn || a.step !== b.step || a.index !== b.index) return false
-  }
-  return true
-}
-
-function sameStreamingToolPreviews(left: readonly StreamingToolPreview[], right: readonly StreamingToolPreview[]): boolean {
-  if (left === right) return true
-  if (left.length !== right.length) return false
-  for (let index = 0; index < left.length; index += 1) {
-    const a = left[index]!
-    const b = right[index]!
-    if (a.callId !== b.callId || a.turn !== b.turn || a.step !== b.step || a.index !== b.index
-      || a.name !== b.name || a.argumentBytes !== b.argumentBytes || a.summary !== b.summary || a.scanPrefix !== b.scanPrefix) return false
-  }
-  return true
-}
-
-function samePendingUserRow(left: PendingUserRow, right: PendingUserRow): boolean {
-  return left.id === right.id && left.rpcId === right.rpcId && left.text === right.text
-    && left.local === right.local && left.status === right.status && left.foldableText === right.foldableText
-}
-
-function samePendingContextRow(left: PendingContextRow, right: PendingContextRow): boolean {
-  return left.id === right.id && left.text === right.text
-}
-
-/** Whether one pending tail row's PRESENTATION is unchanged, so the content
- * refresh keeps the already-mounted component (per lane kind). */
-function samePendingTailRow(left: PendingTailRow, right: PendingTailRow): boolean {
-  return left.kind === right.kind
-    && (left.kind === 'user' && right.kind === 'user'
-      ? samePendingUserRow(left.row, right.row)
-      : left.kind === 'context' && right.kind === 'context'
-        ? samePendingContextRow(left.row, right.row)
-        : false)
-}
-
-/** Whether two sender-label snapshots denote the same resolved names. */
-function sameSenderLabels(left: SenderLabelLookup, right: SenderLabelLookup): boolean {
-  if (left === right) return true
-  if (left.size !== right.size) return false
-  for (const [id, name] of left) {
-    if (right.get(id) !== name) return false
-  }
-  return true
-}
-
-/** The gesture hit id of the pinned viewer subject bar's `‹ back` affordance. */
-const VIEWER_BACK_HIT = 'back'
-
-/** The stable owner identity of one PAINTED `‹ back` band: a child switch, a
- *  viewer reopen or an exit bumps the generation, so a press can never
- *  transfer to a different viewer (viewer UX plan §6.2). */
-function viewerBackOwnerId(back: { subjectId: string; generation: number }): string {
-  return `viewer-back:${back.subjectId}:${back.generation}`
-}
-
-/** The Host-owned long-user disclosure geometry. Only the two Host bubbles
- * implement it, and the row map never reaches into their children. The brand
- * is EXPLICIT (`instanceof`): a plugin renderer that happens to expose
- * same-named methods must never be mistaken for a Host disclosure component
- * (the M7 plugin-owned `kind: 'user'` contract). */
-function userDisclosureComponentOf(
-  component: Component,
-): UserBubbleComponent | PendingUserComponent | undefined {
-  if (component instanceof UserBubbleComponent || component instanceof PendingUserComponent) {
-    return component
-  }
-  return undefined
-}
-
-/** The mount-shape signature of one block's long-user disclosure hits: the
- * mounted tree differs between the collapsed marker render and the expanded
- * body render, so a change must take the structural rebuild path instead of
- * an in-place content refresh. */
-function userDisclosureMountAction(
-  hits: ReadonlyArray<UserDisclosureHit> | undefined,
-): UserDisclosureAction | undefined {
-  if (hits === undefined || hits.length === 0) return undefined
-  return hits.some(hit => hit.action === 'collapse') ? 'collapse' : 'expand'
-}
 
 /** The ONE SIXEL-backed trust port projection: Direct SIXEL or Zellij. */
 function sixelScreenPortOf(graphics: ImageGraphics | undefined): DirectSixelScreenPort | undefined {
@@ -1842,21 +1017,6 @@ function sixelScreenPortOf(graphics: ImageGraphics | undefined): DirectSixelScre
   if (graphics.mode === 'sixel') return graphics.screen
   if (graphics.mode === 'zellij-negotiated') return graphics.sixelScreen
   return undefined
-}
-
-/** Up to the separator + 8 content cells is the recognizable title target;
- * the hard floor is only the first grapheme + one more cell. */
-const MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS = 8
-
-/** The minimum header width at which `titleText` stays recognizable: the
- * `' · '` separator plus the first grapheme plus the ellipsis cell, capped
- * at the whole title width. A zero-width first grapheme still needs one
- * visible content cell so truncation never renders a bare `' · …'`. */
-function minMeaningfulTitleWidth(titleText: string, titleFullWidth: number): number {
-  for (const { segment } of getGraphemeSegmenter().segment(titleText)) {
-    return Math.min(titleFullWidth, 3 + Math.max(1, visibleWidth(segment)) + 1)
-  }
-  return 0
 }
 
 export class TuiApp {
@@ -33631,7 +32791,7 @@ export class TuiApp {
 }
 
 // Style helpers from the terminal theme runtime's token functions.
-import { imageIdentityText, toolRowImageBlocks, toolRowProjectsImages } from './tui/tsp/transcript-view.ts'
+import { toolRowProjectsImages } from './tui/tsp/transcript-view.ts'
 import { HostProcessTerminal } from './tui/terminal/process-terminal.ts'
 import { color } from './tui/theme/runtime.ts'
 
