@@ -320,7 +320,6 @@ import type { SvgRasterLoader } from './client/media/svg/raster-loader.ts'
 import { longMessageDisclosureWindow } from './tui/transcript/long-message-disclosure.ts'
 import { HistoryPanel } from './tui/panels/history-panel.ts'
 import { borrowDiagnosticScope, type Diag } from './runtime/process/diagnostics.ts'
-import type { InputMemoryRecall } from './client/history/memory-recall.ts'
 import { QuestionFlow, QuestionFrame } from './tui/interaction/question.ts'
 import { ApprovalRuntime, type PendingApproval } from './tui/interaction/approval-runtime.ts'
 import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type SaveLocationRequest, type SaveLocationResult } from './tui/interaction/save-location.ts'
@@ -620,6 +619,7 @@ import {
 } from './tui/app/transcript-values.ts'
 import { TerminalPresentationController } from './tui/app/terminal-presentation-controller.ts'
 import { ThemeAutoThemeController } from './tui/app/theme-auto-theme-controller.ts'
+import { InputHistoryController } from './tui/app/input-history-controller.ts'
 
 import {
   deliveredFilesOverlayOptions,
@@ -1071,6 +1071,10 @@ export class TuiApp {
   /** Theme selection/auto-theme state machine (owned state and logic were
    *  extracted from this class; palette install/repaint/env reads stay host). */
   private readonly themeController: ThemeAutoThemeController
+  /** Input-history recall mirror and History panel/lease owner (extracted
+   *  state/logic; the History transaction, chrome measurement and clipboard
+   *  settlement stay host-retained). */
+  private readonly inputHistory: InputHistoryController
   /**
    * The ONE managed graphics owner of this physical terminal (Image-7A native /
    * Image-7B-A tmux virtual / Image-8 Direct SIXEL / Image-8 I8-5 Zellij
@@ -1470,8 +1474,6 @@ export class TuiApp {
   private readonly localMessages: LocalShellEntry[] = []
   /** Monotonic display order captured at the accepted Shell gesture. */
   private localShellAcceptedOrder = 0
-  /** The Client root's process recall memory; the editor stack mirrors it. */
-  private readonly memoryRecall: InputMemoryRecall | undefined
   /** Ctrl+O master switch: expand the most recent turns' collapsible
    * entries (the ordinary fold) — and, in REGULAR Focus, the DERIVED
    * reveal of the recent Focus Thoughts (never written into
@@ -1768,12 +1770,11 @@ export class TuiApp {
   /** The pre-wrap `terminal.write` (diagnostic builds only): restored in
    * dispose() so the opt-in instrumentation never outlives the app. */
   private scrollProfileOriginalWrite: ((data: string) => void) | undefined
-  /** The Ctrl+R input-history panel, while one is open. Phase 3B / B3-A: it is
-   * the ONE optional editor-seat tenant (no overlay, no second screen). */
-  private historyPanel: HistoryPanel | undefined
-  /** The ONE lease `tryOpenOptionalSeatTenant` returned for the open History
-   * panel (the only close path; it owns the panel disposal). */
-  private historyLease: { close(): void } | undefined
+  /** Read-only facade: the live History panel is owned by InputHistoryController;
+   *  preserves the existing test cast reads of app.historyPanel without a field. */
+  private get historyPanel(): HistoryPanel | undefined {
+    return this.inputHistory.currentHistoryPanel()
+  }
   /** The `/model` picker component while one is open: retained across a
    *  fullscreen screen swap (the remountable overlay opts out of
    *  disposeOnHide, so the SAME component keeps its query/view/selection).
@@ -3332,10 +3333,19 @@ export class TuiApp {
     // The injected process memory is the ONE recall authority: this renderer
     // owns only the disposable editor mirror, so a same-PID HMR replacement
     // re-projects the SAME store through the new editor stack.
-    this.memoryRecall = options.inputRecall
-    if (this.memoryRecall !== undefined) {
+    this.inputHistory = new InputHistoryController({
+      isDisposed: () => this.disposed,
+      editor: () => this.editor,
+      rememberAllowed: (text) => this.events.shouldRememberInput?.(text) !== false,
+      optionalSeatIsLiveFor: (panel) => {
+        const record = this.optionalSeat
+        return record !== undefined && record.component === panel
+          && record.phase === 'active' && !record.finalized && record.isCurrent()
+      },
+    }, { memoryRecall: options.inputRecall })
+    if (this.inputHistory.hasMemoryRecall()) {
       // First projection happens before any deliverable input can arrive.
-      this.restoreEditorRecall(false)
+      this.inputHistory.restoreEditorRecall(false)
     }
     // The currentness capture is resolved at panel-open time: a session switch
     // must make the next history search the NEW session/Remote scope.
@@ -3424,7 +3434,7 @@ export class TuiApp {
             // main composer: its steer is rejected/restored by the business
             // owner, and its child-scoped text must never become a parent
             // recall entry (an ↑ in the parent would resend it).
-            if (this.memoryRecall !== undefined
+            if (this.inputHistory.hasMemoryRecall()
               && this.viewerMode === undefined
               && this.sideMode === undefined
               && serializedDraftHasPayload(serialized)) {
@@ -3674,11 +3684,11 @@ export class TuiApp {
     if (this.deferredAcceptedSettle !== undefined) {
       const deferred = this.deferredAcceptedSettle
       this.deferredAcceptedSettle = undefined
-      if (deferred.remember && this.memoryRecall !== undefined) {
+      if (deferred.remember && this.inputHistory.hasMemoryRecall()) {
         // The process memory was ALREADY committed at the logical settlement
         // (record-after-callback must not depend on the physical screen).
         // Re-presenting only re-projects that snapshot into the restarted mirror.
-        this.restoreEditorRecall(false)
+        this.inputHistory.restoreEditorRecall(false)
       }
       this.clearSubmittedDraft()
       this.resetEditorMode()
@@ -4073,7 +4083,7 @@ export class TuiApp {
     // Phase 3B / B3-A: the History panel is the optional seat tenant, so its
     // teardown below (`optionalSeat.close()`) is the ONE release path; the seat
     // identity is dropped with it.
-    this.historyLease = undefined
+    this.inputHistory.retireHistoryLease()
     const modelPickerComponent = this.modelPickerComponent
     this.modelPickerComponent = undefined
     this.modelPickerOverlay = undefined
@@ -5541,7 +5551,7 @@ export class TuiApp {
         // draft (an empty accelerated gesture sweeps the queue and delivers
         // nothing). A child viewer is never the main composer, so its steer is
         // not a parent recall input.
-        if (this.memoryRecall !== undefined
+        if (this.inputHistory.hasMemoryRecall()
           && this.viewerMode === undefined
           && this.sideMode === undefined
           && serializedDraftHasPayload(serialized)) {
@@ -6180,20 +6190,10 @@ export class TuiApp {
     }
   }
 
-  /** Record a submitted line into the injected process recall and mirror it
-   * into the editor stack. The host may REFUSE via `shouldRememberInput` (e.g.
-   * a multimodal draft whose placeholders die with their drafts — recalling it
-   * would re-send dead placeholders as plain text). */
+  /** Record a submitted line into the controller-owned process recall mirror;
+   *  admission and root presence live on the controller. */
   private rememberInput(text: string): void {
-    const trimmed = text.trim()
-    if (trimmed === '') return
-    if (this.events.shouldRememberInput?.(text) === false) return
-    if (this.memoryRecall === undefined) return
-    this.memoryRecall.remember(trimmed)
-    // The root may evict an older candidate when its bounded window is full;
-    // never unshift an independent editor row that the authoritative root no
-    // longer projects.
-    this.restoreEditorRecall(false)
+    this.inputHistory.rememberInput(text)
   }
 
   /**
@@ -6203,8 +6203,7 @@ export class TuiApp {
    * restores an active browse draft.
    */
   reseedInputRecall(): void {
-    if (this.memoryRecall === undefined || this.disposed) return
-    this.restoreEditorRecall(true)
+    this.inputHistory.reseedInputRecall()
   }
 
   /** A real recall-root scope change: replace the disposable editor mirror
@@ -6212,51 +6211,7 @@ export class TuiApp {
    *  bookmark. Unlike a same-scope seed reseat this never restores the old
    *  carrier's draft. */
   resetInputRecallScope(): void {
-    if (this.memoryRecall === undefined || this.disposed) return
-    this.restoreEditorRecall(false)
-  }
-
-  /** The injected process recall's newest-first projection. */
-  private recallSnapshot(): readonly string[] {
-    return this.memoryRecall?.snapshot() ?? []
-  }
-
-  /** Rebuild the editor's ↑/↓ stack from the injected process recall's
-   *  newest-first snapshot. `addToHistory` unshifts, so the snapshot is fed
-   *  oldest→newest; the authority already collapsed consecutive duplicates and
-   *  applied the cap, so the editor ends up holding exactly the projection it
-   *  owns. Called for a whole-context replacement (scope publish/reset) and for
-   *  a live accepted rpcId merge that can remove a previously projected Host
-   *  row; a non-browse settlement keeps the visible draft untouched. */
-  private restoreEditorRecall(restoreBrowseDraft: boolean): void {
-    // A cold hydration reseed may land while the user is browsing the
-    // provisional recall with their own non-empty draft. The base editor owns
-    // that draft bookmark privately (and clearHistory drops it), so take the
-    // host copy FIRST and restore it after the list replacement. A formal
-    // owner publication must always DROP it (never restore A's draft into B).
-    const browseDraft = this.editor.takeHistoryBrowseDraft()
-    this.editor.clearHistory()
-    const entries = this.recallSnapshot()
-    for (let index = entries.length - 1; index >= 0; index -= 1) {
-      this.editor.addToHistory(entries[index]!)
-    }
-    if (restoreBrowseDraft && browseDraft !== undefined) {
-      // Lossless document restore: the raw draft may contain registry-bound
-      // large-paste markers. setText() would clear the editor's paste registry
-      // (turning `[paste #N …]` into literal text); setTextAndCursor() keeps
-      // surviving registry entries and leaves undo/transient state alone.
-      // setTextAndCursor deliberately fires no onChange, so publish the one
-      // host document-change notification through the REAL onChange channel:
-      // seat subscribers, widget budget, edit epoch and undo leases must see
-      // the visible draft change. A mode change already fires that onChange.
-      const previousMode = this.editor.getInputMode()
-      this.editor.setTextAndCursor(browseDraft.text, browseDraft.cursor)
-      if (browseDraft.mode === previousMode) {
-        this.editor.onChange?.(this.editor.getText())
-      } else {
-        this.editor.setInputMode(browseDraft.mode)
-      }
-    }
+    this.inputHistory.resetInputRecallScope()
   }
 
   /**
@@ -6268,12 +6223,12 @@ export class TuiApp {
    * @param _owner - the published Session's id.
    */
   beginInputHistoryScope(_owner: string | undefined): void {
-    this.restoreEditorRecall(false)
+    this.inputHistory.beginInputHistoryScope(_owner)
   }
 
   /** The current recall snapshot (newest first). */
   getInputHistory(): readonly string[] {
-    return this.recallSnapshot()
+    return this.inputHistory.getInputHistory()
   }
 
   /** Capture the source row and accepted display order at the submit gesture. */
@@ -7393,16 +7348,13 @@ export class TuiApp {
       // record, so `isCurrent()` and the lease's own cleanup already see the
       // instance they belong to.
       createdPanel = created
-      this.historyPanel = created
+      this.inputHistory.setHistoryPanel(created)
       panel = created
       return {
         component: created,
         isCurrent,
         close: (closeOptions?: { readonly preserveScope?: boolean }) => {
-          if (this.historyPanel === created) {
-            this.historyPanel = undefined
-            this.historyLease = undefined
-          }
+          this.inputHistory.clearHistoryPanelIf(created)
           seat?.close(closeOptions)
           created.dispose()
         },
@@ -7413,16 +7365,14 @@ export class TuiApp {
       lease.close()
       return
     }
-    this.historyLease = lease
+    this.inputHistory.setHistoryLease(lease)
     panel.start()
   }
 
   /** Close the history panel (Esc/Ctrl+C, accept, surface dispose). The ONE
    *  optional-seat lease owns the panel disposal. */
   closeHistorySearch(): void {
-    const lease = this.historyLease
-    this.historyLease = undefined
-    lease?.close()
+    this.inputHistory.closeHistorySearch()
   }
 
   /**
@@ -7490,43 +7440,22 @@ export class TuiApp {
     const copy = this.copySelection
     const runner = this.events.runOwned
     if (copy === undefined || runner === undefined) {
-      if (this.historyTokenIsLive(panel)) this.notify('Copy failed', 'error')
+      if (this.inputHistory.historyTokenIsLive(panel)) this.notify('Copy failed', 'error')
       return
     }
     runner('history copy', () => copy(text), {
       onResult: (ok) => {
-        if (!this.historyTokenIsLive(panel)) return
+        if (!this.inputHistory.historyTokenIsLive(panel)) return
         // `true` only proves the strategy EMITTED the bytes (OSC52 has no
         // clipboard ACK), so the wording never claims the system clipboard
         // received them.
         this.notify(ok ? 'Copy sent' : 'Copy failed', ok ? 'info' : 'error')
       },
       onError: () => {
-        if (!this.historyTokenIsLive(panel)) return
+        if (!this.inputHistory.historyTokenIsLive(panel)) return
         this.notify('Copy failed', 'error')
       },
     })
-  }
-
-  /**
-   * Whether one History panel is still the LIVE, ACTIVE, VISIBLE seat tenant —
-   * the token a copy settlement must re-prove before it may notify. Two facts are
-   * required, and neither replaces the other: the LIFECYCLE state (unlike the
-   * Job/Settings workspaces, whose lease is CLOSED when a blocking owner preempts
-   * them, the Phase-3A optional tenant is deliberately PARKED, so the same panel
-   * keeps existing while it is not painted — `phase` is that authority, and
-   * physical focus is not consulted because a capturing overlay may hold the
-   * keyboard while the tenant stays the active projected seat) AND the caller
-   * SUBJECT (`record.isCurrent()`: the captured session identity is still the
-   * live one — a copy started before a session switch must not report its
-   * outcome over the new session).
-   */
-  private historyTokenIsLive(panel: HistoryPanel): boolean {
-    if (this.disposed || this.historyPanel !== panel) return false
-    const record = this.optionalSeat
-    if (record === undefined || record.component !== panel
-      || record.phase !== 'active' || record.finalized) return false
-    return record.isCurrent()
   }
 
   /** Publish the current match position for the overlay header (1-based, total). */
@@ -24291,31 +24220,31 @@ export class TuiApp {
       // a refusal keeps its retained draft as the live document across the
       // round trip.
       if (result === 'accepted') {
-        if (hostAccepted) this.memoryRecall?.revokeDirectory()
+        if (hostAccepted) this.inputHistory.revokeMemoryRecallDirectory()
         // Feature History PR2-A: the process memory is a LOGICAL owner, not a
         // physical effect, so its row commits now, in the same accepted
         // stack as a live settlement. The deferred record then carries only
         // the CLEAR that must wait for the re-presented screen.
-        if (hold.remember) this.memoryRecall?.remember(hold.text, officialRequestId)
+        if (hold.remember) this.inputHistory.rememberRootText(hold.text, officialRequestId)
         this.deferredAcceptedSettle = { text: hold.text, remember: hold.remember }
       }
       return
     }
     if (result === 'accepted') {
-      if (hostAccepted) this.memoryRecall?.revokeDirectory()
+      if (hostAccepted) this.inputHistory.revokeMemoryRecallDirectory()
       // The accepted occurrence is what the editor's ↑ recall records. Order:
       // remember FIRST (the text is still available), then the clear.
       if (hold.remember) {
-        if (this.memoryRecall !== undefined) {
+        if (this.inputHistory.hasMemoryRecall()) {
           // A root merge can REMOVE a previously projected Host row (the same
           // official rpcId). Rebuild the disposable editor mirror from the
           // authoritative root instead of independently unshifting the new
           // text, or ↑ would still consume the obsolete row.
-          this.memoryRecall.remember(hold.text, officialRequestId)
-          this.restoreEditorRecall(false)
+          this.inputHistory.rememberRootText(hold.text, officialRequestId)
+          this.inputHistory.restoreEditorRecall(false)
         }
-      } else if (hostAccepted && this.memoryRecall !== undefined) {
-        this.restoreEditorRecall(true)
+      } else if (hostAccepted && this.inputHistory.hasMemoryRecall()) {
+        this.inputHistory.restoreEditorRecall(true)
       }
       this.clearSubmittedDraft()
       this.resetEditorMode()
