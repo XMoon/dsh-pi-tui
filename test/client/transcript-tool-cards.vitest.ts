@@ -249,7 +249,7 @@ test('a settled write with no result metadata still paints its args diff', async
   assert.ok(view.includes('the-written-body'), `the settled write's args diff body is missing:\n${view}`)
 })
 
-test('fullscreen transcript click: a click that resolves to no cell consumes the stale latch (mouse parity)', async () => {
+test('fullscreen transcript click: a click that resolves to no cell is a no-op and leaves the next click clean (mouse parity)', async () => {
   const { vt, app } = startApp()
   app.setFullscreen(true)
   await vt.waitForRender()
@@ -264,18 +264,35 @@ test('fullscreen transcript click: a click that resolves to no cell consumes the
   // Press the tool message row (no release): the press-time identity is A.
   vt.sendInput(`\x1b[<0;5;${row + 1}M`)
   await vt.waitForRender()
-  const gesture = (app as unknown as { fullscreenCellGesture: unknown }).fullscreenCellGesture
-  assert.ok(gesture !== undefined, 'the press must record a gesture')
   // Remove the message: the release cell now resolves to no transcript
   // cell.
   app.setTranscript([])
   await vt.waitForRender()
+  const emptyView = vt.getViewport()
   // Release on the same cell: the click resolves to nothing and must
-  // consume the stale latch (the identity-fence invariant is literal).
+  // leave no viewport, selection, fold or action effect behind.
   vt.sendInput(`\x1b[<0;5;${row + 1}m`)
   await vt.waitForRender()
-  const after = (app as unknown as { fullscreenCellGesture: unknown }).fullscreenCellGesture
-  assert.equal(after, undefined, 'a click that resolves to no cell must consume the stale latch')
+  assert.deepEqual(vt.getViewport(), emptyView, 'an empty-cell release must not change the viewport')
+  // Subsequent input stays clean: a fresh press/release on a real target
+  // still acts exactly once (expands the tool card body).
+  app.setTranscript([
+    { kind: 'assistant', turn: 0, text: 'context before the fresh target' },
+    {
+      kind: 'tool', turn: 0, name: 'grep', args: '{"pattern":"AAA"}',
+      result: 'AAA', status: 'ok', resultBlocks: [],
+    },
+  ])
+  await vt.waitForRender()
+  const fresh = vt.getViewport()
+  const freshRow = fresh.findIndex(line => line.includes('AAA'))
+  assert.ok(freshRow >= 0 && freshRow !== row, `fresh tool row must be at a different cell:\n${fresh.join('\n')}`)
+  vt.sendInput(`\x1b[<0;5;${freshRow + 1}M`)
+  await vt.waitForRender()
+  vt.sendInput(`\x1b[<0;5;${freshRow + 1}m`)
+  await vt.waitForRender()
+  assert.notDeepEqual(vt.getViewport(), fresh,
+    `a fresh click after the empty-cell release must still act on the tool card:\n${vt.getViewport().join('\n')}`)
   app.stop()
 })
 

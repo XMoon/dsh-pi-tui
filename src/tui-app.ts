@@ -123,7 +123,6 @@ export {
 } from './tui/components/transcript-leaves.ts'
 import {
   ApprovalSheetFrame,
-  type ApprovalMouseGesture,
   type ApprovalOutcome,
   type ApprovalPromptRequest,
 } from './tui/panels/approval-dialog.ts'
@@ -472,7 +471,6 @@ import type {
   LeftWorkspaceArm,
   LocalShellEntry,
   MessageComponentEntry,
-  ModalPeekPressGesture,
   ModalPeekState,
   ModalTranscriptGesture,
   NoAnswerNavigationControl,
@@ -486,6 +484,8 @@ import type {
   PickerHandle,
   PickerItem,
   PickerOptions,
+  PointerGesture,
+  PointerGesturePayload,
   QuestionState,
   RenderedTranscriptBlock,
   RenderedViewSearchHit,
@@ -510,7 +510,6 @@ import type {
   TaskBrowserOptions,
   TodoItem,
   TranscriptActionCardHit,
-  TranscriptCellGesture,
   TranscriptDeliverableHit,
   TranscriptImageHit,
   TranscriptImageOccurrence,
@@ -1346,8 +1345,8 @@ export class TuiApp {
   private activeQuestions: QuestionState | undefined
   /** Fullscreen-only collapsed one-line Peek owner for a live Question/Approval. */
   private modalPeek: ModalPeekState | undefined
-  /** Press-time owner/geometry fence for restoring from the one-line Peek bar. */
-  private modalPeekPressGesture: ModalPeekPressGesture | undefined
+  /** The ONE active fullscreen press latch (idle = undefined). */
+  private pointerGesture: PointerGesture | undefined
   /**
    * Split-Client only: the ONE modal-safe no-answer navigation entry (Alt+W),
    * installed by the composition root after the `/sessions` registration
@@ -1376,43 +1375,6 @@ export class TuiApp {
    * the timeout, so the FINAL (possibly late) answers come from here.
    */
   private settledQuestionAnswers: ((callId: string) => readonly { id: string; selected: string[]; custom?: string }[] | undefined) | undefined
-  /** The press-time question gesture (mouse parity): the release click
-   * validates it before acting — a question advance / repaint between
-   * press and release must never transfer the click. */
-  private questionPressGesture: import('./tui/interaction/question.ts').QuestionMouseGesture | undefined
-  /** The Question-owned inspection press gesture. Kept separate from the
-   * normal fullscreen gesture so a Question cannot leak a background press
-   * into the normal click ladder after it settles. */
-  private questionTranscriptGesture: ModalTranscriptGesture<QuestionState> | undefined
-  /** The press-time approval action gesture: the release must name the SAME
-   * action cell of the SAME approval frame after the sheet's painted layout
-   * (scroll / expand / resize / A→B) is re-checked. */
-  private approvalPressGesture: { frame: ApprovalSheetFrame; gesture: ApprovalMouseGesture } | undefined
-  /** The Approval-owned modal-safe transcript inspection gesture. */
-  private approvalTranscriptGesture: ModalTranscriptGesture<ApprovalSheetFrame> | undefined
-  /** The press-time semantic identity of a fullscreen transcript/todo
-   * cell (mouse parity): the release click may only act on the EXACT
-   * identity that was pressed — an async transcript projection change
-   * between press and release must not transfer the click to whatever
-   * repainted onto the same cell. The press-time frame dimensions are
-   * recorded too: a resize + repaint between press and release changes
-   * the frame, and the release must not act against it (the press began
-   * on the OLD geometry). `hitId` is the pressed row's per-row SEMANTIC
-   * hit identity (the row's actual action target — card toggle / PTC
-   * sub-call / Workflow run-phase-member / attachment / Focus owner
-   * collapse): a repaint that reinterprets the row can never pass the
-   * fence even when the card object and the relative row are unchanged. */
-  private fullscreenCellGesture: TranscriptCellGesture | undefined
-  /** The press-time composer-preview `×` identity (image UX PR1). Kept
-   * apart from the transcript-cell gesture: the preview is pinned chrome,
-   * not a transcript row, and its release must re-prove the exact draft
-   * text/occurrence geometry it was pressed against. */
-  private draftPreviewGesture: {
-    remove: DraftPreviewRemoveHit
-    columns: number
-    termRows: number
-    viewerGeneration: number
-  } | undefined
   /** PR3: the transient footer click provenance. The pending projection is
    * the last COMPOSED footer (waiting for its frame commit); the painted
    * projection describes the frame the user actually saw; the press gesture
@@ -1421,21 +1383,26 @@ export class TuiApp {
   private footerProjectionKey: string | undefined
   private footerPendingProjection: PendingFooterProjection | undefined
   private footerPaintedProjection: PaintedFooterProjection | undefined
-  private footerPressGesture: FooterPressGesture | undefined
+
+  /** Read the active gesture payload for one kind without consuming it. */
+  private pointerGestureOf<K extends PointerGesture['kind']>(
+    kind: K,
+  ): PointerGesturePayload<K> | undefined {
+    const slot = this.pointerGesture
+    return slot?.kind === kind ? slot.gesture as PointerGesturePayload<K> : undefined
+  }
+
+  /** Clear the slot only when its active kind is one of `kinds`. */
+  private clearPointerGestureIf(...kinds: PointerGesture['kind'][]): void {
+    const slot = this.pointerGesture
+    if (slot !== undefined && kinds.includes(slot.kind)) this.pointerGesture = undefined
+  }
 
   /** Invalidate every fullscreen press/release latch at an ownership or
    * surface boundary. A gesture captured by one owner must never be
    * interpreted by a later modal, session, or screen. */
   private clearFullscreenPointerGestures(): void {
-    this.fullscreenCellGesture = undefined
-    this.draftPreviewGesture = undefined
-    this.footerPressGesture = undefined
-    this.questionPressGesture = undefined
-    this.questionTranscriptGesture = undefined
-    this.approvalPressGesture = undefined
-    this.approvalTranscriptGesture = undefined
-    this.modalPeekPressGesture = undefined
-    this.worktreeDockPress = undefined
+    this.pointerGesture = undefined
     this.worktreeDock?.clearPointerGesture()
   }
 
@@ -2104,15 +2071,6 @@ export class TuiApp {
         readonly columns: number
         readonly termRows: number
         readonly geometryRevision: number
-      }
-    | undefined
-  private worktreeDockPress:
-    | {
-        readonly version: number
-        readonly geometryRevision: number
-        readonly action: DockWorktreeAction
-        readonly columns: number
-        readonly termRows: number
       }
     | undefined
   private readonly openExternalUrl: ((url: string) => void) | undefined
@@ -2937,7 +2895,7 @@ export class TuiApp {
         if (this.footer !== undefined) this.renderFooter()
         if (this.worktreeDock !== undefined) this.renderWorktreePane()
         this.syncQueueLayout(this.terminal.columns, this.terminal.rows)
-        this.worktreeDockPress = undefined
+        this.clearPointerGestureIf('worktree-dock')
         this.worktreeDock?.clearPointerGesture()
         this.requestRender()
       },
@@ -4422,8 +4380,7 @@ export class TuiApp {
     // consumed keys are covered by the same placement).
     const mouseChunk = mouseChunkKind(data)
     if (mouseChunk === undefined || retiresPointerGesture(mouseChunk)) {
-      this.footerPressGesture = undefined
-      this.worktreeDockPress = undefined
+      this.clearPointerGestureIf('footer', 'worktree-dock')
       this.worktreeDock.clearPointerGesture()
     } else if (mouseChunk.release) {
       // A release at a DIFFERENT cell never synthesizes a click (the fork's
@@ -4431,10 +4388,10 @@ export class TuiApp {
       // fork's multi-click counter. Consume that history here so the next
       // valid same-cell click is a single click again — otherwise an aborted
       // footer gesture would silently poison the following navigation.
-      const pressed = this.footerPressGesture
+      const pressed = this.pointerGestureOf('footer')
       if (pressed !== undefined && (mouseChunk.x !== pressed.pressX || mouseChunk.y !== pressed.pressY)) {
         pressed.screen.resetTextSelection()
-        this.footerPressGesture = undefined
+        this.clearPointerGestureIf('footer')
       }
     }
     // Terminal focus reports (CSI ? 1004 — ESC[I/ESC[O) are HOST-RESERVED:
@@ -13434,7 +13391,8 @@ export class TuiApp {
    * inert and never falls through to the transcript/todo ladder. */
   private beginFooterPress(x: number, y: number): boolean {
     if (!this.isInertFooterClickCell(x, y)) return false
-    this.footerPressGesture = this.resolveFooterPress(x, y)
+    const gesture = this.resolveFooterPress(x, y)
+    this.pointerGesture = gesture === undefined ? undefined : { kind: 'footer', gesture }
     return true
   }
 
@@ -14108,7 +14066,7 @@ export class TuiApp {
   /** Drop Peek ownership and its press latch without repainting. */
   private clearModalPeekState(): void {
     this.modalPeek = undefined
-    this.modalPeekPressGesture = undefined
+    this.clearPointerGestureIf('modal-peek')
   }
 
   /** Toggle Peek for a live ordinary modal in Fullscreen only. */
@@ -14180,7 +14138,7 @@ export class TuiApp {
     // the modal owns its own pointer plane, so the Question must not swallow
     // its wheel (the fork's overlay dispatch handles it).
     if (this.seatFallbackComponent() !== frame || !this.ownsPhysicalKeyboard(frame)) return undefined
-    this.modalPeekPressGesture = undefined
+    this.clearPointerGestureIf('modal-peek')
     this.clearExitConfirmation()
     // A frame that has not rendered at the current terminal size has no
     // authoritative body geometry: consume the wheel here so it can never
@@ -14193,7 +14151,7 @@ export class TuiApp {
     const width = Math.max(1, this.terminal.columns)
     if (wheel.y < bounds.top) {
       if (this.overlayBlocksTranscriptPointer()) return { consume: true }
-      this.questionTranscriptGesture = undefined
+      this.clearPointerGestureIf('question-transcript')
       return undefined
     }
     if (this.activeModalPeek() !== undefined) return { consume: true }
@@ -14220,7 +14178,7 @@ export class TuiApp {
     // can outrank an active-but-hidden Approval, and the wheel must stay on the
     // visible owner's existing path instead of mutating the hidden sheet.
     if (this.seatFallbackComponent() !== frame || !this.ownsPhysicalKeyboard(frame)) return undefined
-    this.modalPeekPressGesture = undefined
+    this.clearPointerGestureIf('modal-peek')
     this.clearExitConfirmation()
     const width = Math.max(1, this.terminal.columns)
     if (this.terminal.columns !== frame.termColumns || this.terminal.rows !== frame.termRows) {
@@ -14229,7 +14187,7 @@ export class TuiApp {
     const bounds = this.seatFrameBounds(frame)
     if (wheel.y < bounds.top) {
       if (this.overlayBlocksTranscriptPointer()) return { consume: true }
-      this.approvalTranscriptGesture = undefined
+      this.clearPointerGestureIf('approval-transcript')
       return undefined
     }
     if (this.activeModalPeek() !== undefined) return { consume: true }
@@ -14466,23 +14424,25 @@ export class TuiApp {
   }
 
   private beginQuestionTranscriptInspection(question: QuestionState, y: number, x: number): void {
-    this.questionTranscriptGesture = this.beginModalTranscriptInspection(question, y, x)
+    const gesture = this.beginModalTranscriptInspection(question, y, x)
+    if (gesture !== undefined) this.pointerGesture = { kind: 'question-transcript', gesture }
   }
 
   private completeQuestionTranscriptInspection(question: QuestionState, y: number, x: number): void {
-    const pressed = this.questionTranscriptGesture
-    this.questionTranscriptGesture = undefined
+    const pressed = this.pointerGestureOf('question-transcript')
+    this.clearPointerGestureIf('question-transcript')
     if (pressed === undefined || pressed.owner !== question) return
     this.completeModalTranscriptInspection(pressed, y, x)
   }
 
   private beginApprovalTranscriptInspection(frame: ApprovalSheetFrame, y: number, x: number): void {
-    this.approvalTranscriptGesture = this.beginModalTranscriptInspection(frame, y, x)
+    const gesture = this.beginModalTranscriptInspection(frame, y, x)
+    if (gesture !== undefined) this.pointerGesture = { kind: 'approval-transcript', gesture }
   }
 
   private completeApprovalTranscriptInspection(frame: ApprovalSheetFrame, y: number, x: number): void {
-    const pressed = this.approvalTranscriptGesture
-    this.approvalTranscriptGesture = undefined
+    const pressed = this.pointerGestureOf('approval-transcript')
+    this.clearPointerGestureIf('approval-transcript')
     if (pressed === undefined || pressed.owner !== frame) return
     this.completeModalTranscriptInspection(pressed, y, x)
   }
@@ -14516,11 +14476,14 @@ export class TuiApp {
         candidate.row === row
         && x >= candidate.startCol && x < candidate.endCol)
       if (remove !== undefined) {
-        this.draftPreviewGesture = {
-          remove,
-          columns: preview.columns,
-          termRows: preview.termRows,
-          viewerGeneration: this.viewerGeneration,
+        this.pointerGesture = {
+          kind: 'draft-preview',
+          gesture: {
+            remove,
+            columns: preview.columns,
+            termRows: preview.termRows,
+            viewerGeneration: this.viewerGeneration,
+          },
         }
       }
       return
@@ -14540,9 +14503,6 @@ export class TuiApp {
       // the press rather than guessing background geometry.
       if (frame === undefined) return
       if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
         return
       }
       // A stale-geometry press cannot name a valid target: consume any prior
@@ -14553,16 +14513,20 @@ export class TuiApp {
       if (bounds === undefined) return
       if (y >= bounds.top && y < bounds.bottom) {
         if (this.activeModalPeek()?.owner === question && x >= 0 && x < width) {
-          this.modalPeekPressGesture = {
-            owner: question,
-            columns: this.terminal.columns,
-            termRows: this.terminal.rows,
-            row: y,
+          this.pointerGesture = {
+            kind: 'modal-peek',
+            gesture: {
+              owner: question,
+              columns: this.terminal.columns,
+              termRows: this.terminal.rows,
+              row: y,
+            },
           }
           return
         }
         if (x >= 2 && x <= width - 3) {
-          this.questionPressGesture = question.flow.beginMousePress(y - bounds.top - 1, x - 2)
+          const gesture = question.flow.beginMousePress(y - bounds.top - 1, x - 2)
+          if (gesture !== undefined) this.pointerGesture = { kind: 'question-press', gesture }
         }
         return
       }
@@ -14574,13 +14538,9 @@ export class TuiApp {
     // name only the modal-safe transcript inspection hit (never a workflow
     // action or an ordinary background click).
     if (this.approvals.isActive()) {
-      this.fullscreenCellGesture = undefined
       const frame = this.approvals.activeFrame()
       if (frame === undefined) return
       if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
-        this.modalPeekPressGesture = undefined
-        this.approvalPressGesture = undefined
-        this.approvalTranscriptGesture = undefined
         return
       }
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) return
@@ -14588,17 +14548,20 @@ export class TuiApp {
       if (y >= bounds.top && y < bounds.bottom) {
         const width = this.terminal.columns
         if (this.activeModalPeek()?.owner === frame && x >= 0 && x < width) {
-          this.modalPeekPressGesture = {
-            owner: frame,
-            columns: this.terminal.columns,
-            termRows: this.terminal.rows,
-            row: y,
+          this.pointerGesture = {
+            kind: 'modal-peek',
+            gesture: {
+              owner: frame,
+              columns: this.terminal.columns,
+              termRows: this.terminal.rows,
+              row: y,
+            },
           }
           return
         }
         if (x >= 2 && x <= width - 3) {
           const gesture = frame.beginMousePress(y - bounds.top - 1, x - 2)
-          if (gesture !== undefined) this.approvalPressGesture = { frame, gesture }
+          if (gesture !== undefined) this.pointerGesture = { kind: 'approval-press', gesture: { frame, gesture } }
         }
         return
       }
@@ -14609,11 +14572,9 @@ export class TuiApp {
     // todo identity below is reachable (the click is inert behind it). A
     // nonCapturing notice is non-modal, so background clicks still resolve.
     if (this.overlayBlocksTranscriptPointer()) {
-      this.fullscreenCellGesture = undefined
       return
     }
     if (this.activeSaveLocation !== undefined) {
-      this.fullscreenCellGesture = undefined
       return
     }
     if (this.handleWorktreeDockPress(x, y)) return
@@ -14629,7 +14590,6 @@ export class TuiApp {
     // mouseLayout cache and defeat the pre-repaint fence).
     const snapshot = this.fullscreenPaintSnapshot
     if (snapshot === undefined) {
-      this.fullscreenCellGesture = undefined
       return
     }
     // Stale-geometry guard: the snapshot is the LAST PAINTED frame; a
@@ -14637,7 +14597,6 @@ export class TuiApp {
     // name a target (the release would resolve a projection the user
     // never saw).
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) {
-      this.fullscreenCellGesture = undefined
       return
     }
     // The pinned viewer subject bar's `‹ back` glyph is the ONE navigable cell
@@ -14649,12 +14608,15 @@ export class TuiApp {
     const viewerBack = snapshot.viewerBack
     if (viewerBack !== undefined && y === viewerBack.top && x < viewerBack.cells
       && !this.searchOverlayCoversCell(x, y)) {
-      this.fullscreenCellGesture = {
-        ownerId: viewerBackOwnerId(viewerBack),
-        row: 0,
-        hitId: VIEWER_BACK_HIT,
-        columns: snapshot.columns,
-        termRows: snapshot.termRows,
+      this.pointerGesture = {
+        kind: 'fullscreen-cell',
+        gesture: {
+          ownerId: viewerBackOwnerId(viewerBack),
+          row: 0,
+          hitId: VIEWER_BACK_HIT,
+          columns: snapshot.columns,
+          termRows: snapshot.termRows,
+        },
       }
       return
     }
@@ -14672,12 +14634,15 @@ export class TuiApp {
         const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) return
       }
-      this.fullscreenCellGesture = {
-        ownerId: todoHit,
-        row: 0,
-        hitId: 'todo',
-        columns: snapshot.columns,
-        termRows: snapshot.termRows,
+      this.pointerGesture = {
+        kind: 'fullscreen-cell',
+        gesture: {
+          ownerId: todoHit,
+          row: 0,
+          hitId: 'todo',
+          columns: snapshot.columns,
+          termRows: snapshot.termRows,
+        },
       }
       return
     }
@@ -14695,23 +14660,24 @@ export class TuiApp {
       const deliverableHit = resolvePaintedDeliverableRowHit(painted.deliverableHits, cell.inMessage, x)
       const actionCardHit = resolvePaintedActionCardRowHit(painted.actionCardHits, cell.inMessage, x)
       if (actionCardHit !== undefined && this.activeSaveLocation !== undefined) {
-        this.fullscreenCellGesture = undefined
         return
       }
-      this.fullscreenCellGesture = {
-        ownerId: painted.ownerId,
-        row: cell.inMessage,
-        hitId: imageHit?.hitId ?? visualHit?.hitId ?? deliverableHit?.hitId ?? actionCardHit?.hitId ?? painted.hits[cell.inMessage] ?? 'inert',
-        columns: snapshot.columns,
-        termRows: snapshot.termRows,
-        ...(imageHit === undefined ? {} : { imageSpan: imageHit.span }),
-        ...(visualHit === undefined ? {} : { visualSpan: visualHit.span }),
-        ...(deliverableHit === undefined ? {} : { deliverableSpan: deliverableHit.span }),
-        ...(actionCardHit === undefined ? {} : { actionCardSpan: actionCardHit.span }),
+      this.pointerGesture = {
+        kind: 'fullscreen-cell',
+        gesture: {
+          ownerId: painted.ownerId,
+          row: cell.inMessage,
+          hitId: imageHit?.hitId ?? visualHit?.hitId ?? deliverableHit?.hitId ?? actionCardHit?.hitId ?? painted.hits[cell.inMessage] ?? 'inert',
+          columns: snapshot.columns,
+          termRows: snapshot.termRows,
+          ...(imageHit === undefined ? {} : { imageSpan: imageHit.span }),
+          ...(visualHit === undefined ? {} : { visualSpan: visualHit.span }),
+          ...(deliverableHit === undefined ? {} : { deliverableSpan: deliverableHit.span }),
+          ...(actionCardHit === undefined ? {} : { actionCardSpan: actionCardHit.span }),
+        },
       }
       return
     }
-    this.fullscreenCellGesture = undefined
   }
 
   /** Whether a visible modal overlay blocks fullscreen transcript pointer
@@ -14745,9 +14711,9 @@ export class TuiApp {
     // callback, and the release never falls into the modal/transcript
     // ladders — a modal that opened between press and release makes this
     // release inert, not a click on the modal.
-    const pressedFooter = this.footerPressGesture
+    const pressedFooter = this.pointerGestureOf('footer')
     if (pressedFooter !== undefined) {
-      this.footerPressGesture = undefined
+      this.clearPointerGestureIf('footer')
       // A completed footer release consumes the fork's same-word click
       // history: the navigation control must never inherit the text-selection
       // double-click window, or a close-and-reopen within 500 ms would be
@@ -14761,9 +14727,9 @@ export class TuiApp {
     // transcript/modal ladders. The pressed occurrence must still occupy the
     // exact same painted row/columns and draft text; a repaint, a draft edit
     // or a newly opened modal drops the gesture without acting.
-    const pressedPreview = this.draftPreviewGesture
+    const pressedPreview = this.pointerGestureOf('draft-preview')
     if (pressedPreview !== undefined) {
-      this.draftPreviewGesture = undefined
+      this.clearPointerGestureIf('draft-preview')
       if (pressedPreview.viewerGeneration !== this.viewerGeneration) return
       if (this.activeQuestions !== undefined || this.approvals.isActive()) return
       if (this.overlayBlocksTranscriptPointer() || this.searchOverlayCoversCell(x, y)) return
@@ -14793,45 +14759,35 @@ export class TuiApp {
       // The question owns the modal front. Its frame keeps the existing
       // editor-seat click behavior; outside the frame only the separately
       // fenced transcript disclosure gesture is eligible.
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       const frame = question.frame
       // A question being remounted has no authoritative frame yet; consume
       // the release rather than guessing background geometry.
       if (frame === undefined) {
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
         return
       }
       if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
         return
       }
       // A stale-geometry release cannot act against either the question or
       // the background frame.
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) {
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
         return
       }
       const width = this.terminal.columns
       const bounds = this.questionFrameBounds(question)
       if (bounds === undefined) {
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
         return
       }
       if (y >= bounds.top && y < bounds.bottom) {
         const peek = this.activeModalPeek()
         if (peek?.kind === 'question' && peek.owner === question && x >= 0 && x < width) {
-          const peekPressed = this.modalPeekPressGesture
-          this.modalPeekPressGesture = undefined
-          this.questionPressGesture = undefined
-          this.questionTranscriptGesture = undefined
+          const peekPressed = this.pointerGestureOf('modal-peek')
+          this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
           if (peekPressed !== undefined
             && peekPressed.owner === question
             && peekPressed.columns === this.terminal.columns
@@ -14843,10 +14799,8 @@ export class TuiApp {
         }
         // Inside the frame: its side borders + padding occupy columns 0-1
         // and the last two; content rows start below the top border.
-        const gesture = this.questionPressGesture
-        this.modalPeekPressGesture = undefined
-        this.questionPressGesture = undefined
-        this.questionTranscriptGesture = undefined
+        const gesture = this.pointerGestureOf('question-press')
+        this.clearPointerGestureIf('modal-peek', 'question-press', 'question-transcript')
         if (x >= 2 && x <= width - 3) {
           // The flow's content starts at seat column 2 (borders + padding);
           // the flow validates the exact press-time question identity.
@@ -14855,7 +14809,7 @@ export class TuiApp {
         }
         return
       }
-      this.questionPressGesture = undefined
+      this.clearPointerGestureIf('question-press')
       this.completeQuestionTranscriptInspection(question, y, x)
       return
     }
@@ -14863,23 +14817,20 @@ export class TuiApp {
     // only the action segment recorded at press time of THIS SAME frame; an
     // outside release may complete only the modal-safe inspection gesture.
     if (this.approvals.isActive()) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       const frame = this.approvals.activeFrame()
-      const pressed = this.approvalPressGesture
-      this.approvalPressGesture = undefined
+      const pressed = this.pointerGestureOf('approval-press')
+      this.clearPointerGestureIf('approval-press')
       if (frame === undefined) {
-        this.modalPeekPressGesture = undefined
-        this.approvalTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'approval-transcript')
         return
       }
       if (this.overlayBlocksTranscriptPointer() || !this.ownsPhysicalKeyboard(frame)) {
-        this.modalPeekPressGesture = undefined
-        this.approvalTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'approval-transcript')
         return
       }
       if (this.terminal.rows !== frame.termRows || this.terminal.columns !== frame.termColumns) {
-        this.modalPeekPressGesture = undefined
-        this.approvalTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'approval-transcript')
         return
       }
       const bounds = this.seatFrameBounds(frame)
@@ -14887,9 +14838,8 @@ export class TuiApp {
       if (y >= bounds.top && y < bounds.bottom) {
         const peek = this.activeModalPeek()
         if (peek?.kind === 'approval' && peek.owner === frame && x >= 0 && x < width) {
-          const peekPressed = this.modalPeekPressGesture
-          this.modalPeekPressGesture = undefined
-          this.approvalTranscriptGesture = undefined
+          const peekPressed = this.pointerGestureOf('modal-peek')
+          this.clearPointerGestureIf('modal-peek', 'approval-transcript')
           if (peekPressed !== undefined
             && peekPressed.owner === frame
             && peekPressed.columns === this.terminal.columns
@@ -14900,8 +14850,7 @@ export class TuiApp {
           return
         }
         const gesture = pressed !== undefined && pressed.frame === frame ? pressed.gesture : undefined
-        this.modalPeekPressGesture = undefined
-        this.approvalTranscriptGesture = undefined
+        this.clearPointerGestureIf('modal-peek', 'approval-transcript')
         if (x >= 2 && x <= width - 3 && gesture !== undefined) {
           frame.completeMouseClick(gesture, y - bounds.top - 1, x - 2)
           this.requestRender()
@@ -14911,11 +14860,7 @@ export class TuiApp {
       this.completeApprovalTranscriptInspection(frame, y, x)
       return
     }
-    this.approvalPressGesture = undefined
-    this.approvalTranscriptGesture = undefined
-    this.modalPeekPressGesture = undefined
-    this.questionPressGesture = undefined
-    this.questionTranscriptGesture = undefined
+    this.clearPointerGestureIf('approval-press', 'approval-transcript', 'modal-peek', 'question-press', 'question-transcript')
     // Any OTHER managed overlay (search / settings / extension overlays) owns
     // the click: with one up, NO transcript / dock / todo interaction below is
     // reachable — concrete rows AND the blank-row fallback stay inert behind it
@@ -14925,11 +14870,11 @@ export class TuiApp {
     // it on the background surface). A nonCapturing notice is non-modal and
     // does not own the release.
     if (this.overlayBlocksTranscriptPointer()) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     if (this.activeSaveLocation !== undefined) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     // PR3: a click inside the painted Footer box that did not begin with a
@@ -14938,7 +14883,7 @@ export class TuiApp {
     // history as well: its press armed the multi-click counter, and the
     // footer must never feed the text-selection double-click window.
     if (this.isInertFooterClickCell(x, y)) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       this.footerPaintedProjection?.screen.resetTextSelection()
       return
     }
@@ -14952,7 +14897,7 @@ export class TuiApp {
       // The identity-fence invariant is literal: every click consumes the
       // stale latch before any early return (a retained latch must never
       // survive a click that could not resolve it).
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     // Stale-geometry guard (mirrors the press path): the snapshot is the
@@ -14961,7 +14906,7 @@ export class TuiApp {
     // repaint) must not act against the stale frame. Consume any prior
     // gesture so it can never match a later click.
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     // Press-frame guard: the release may only act on the frame the press
@@ -14970,10 +14915,10 @@ export class TuiApp {
     // may sit on the release cell, but the press began on the OLD
     // geometry, so the gesture must not transfer to the new frame.
     if (
-      this.fullscreenCellGesture !== undefined &&
-      (snapshot.columns !== this.fullscreenCellGesture.columns || snapshot.termRows !== this.fullscreenCellGesture.termRows)
+      this.pointerGestureOf('fullscreen-cell') !== undefined &&
+      (snapshot.columns !== this.pointerGestureOf('fullscreen-cell')?.columns || snapshot.termRows !== this.pointerGestureOf('fullscreen-cell')?.termRows)
     ) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     if (this.completeWorktreeDockClick(x, y)) return
@@ -14986,9 +14931,9 @@ export class TuiApp {
     // (`exitView` → draft/ingress/anchor/focus restoration). The gesture is
     // dropped BEFORE the callback: a synchronous teardown/re-enter must never
     // see a stale latch or receive a second exit.
-    const pressedBack = this.fullscreenCellGesture
+    const pressedBack = this.pointerGestureOf('fullscreen-cell')
     if (pressedBack?.hitId === VIEWER_BACK_HIT) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       const viewerBack = snapshot.viewerBack
       if (viewerBack === undefined || y !== viewerBack.top) return
       if (pressedBack.ownerId !== viewerBackOwnerId(viewerBack)) return
@@ -15010,7 +14955,7 @@ export class TuiApp {
       if (this.timelineOwnsDock()) {
         const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) {
-          this.fullscreenCellGesture = undefined
+          this.clearPointerGestureIf('fullscreen-cell')
           return
         }
       }
@@ -15027,16 +14972,16 @@ export class TuiApp {
       // into the panel — the same cell must not run the panel action for
       // a dock press). The coalescing identity and the press semantic
       // identity are different concepts.
-      const pressed = this.fullscreenCellGesture
+      const pressed = this.pointerGestureOf('fullscreen-cell')
       if (pressed === undefined || (pressed.ownerId !== 'todo:dock' && pressed.ownerId !== 'todo:panel')) {
-        this.fullscreenCellGesture = undefined
+        this.clearPointerGestureIf('fullscreen-cell')
         return
       }
       if (pressed.ownerId !== todoHit) {
-        this.fullscreenCellGesture = undefined
+        this.clearPointerGestureIf('fullscreen-cell')
         return
       }
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       const now = Date.now()
       if (now < this.todoClickCoalesceUntil) return
       this.todoClickCoalesceUntil = now + TODO_CLICK_COALESCE_MS
@@ -15069,7 +15014,7 @@ export class TuiApp {
       // The identity-fence invariant is literal: a click that resolves to
       // no cell consumes the stale latch (a retained latch must never
       // survive a click that could not resolve it).
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
     const entry = this.messageRows[cell.entryIndex]!
@@ -15089,7 +15034,7 @@ export class TuiApp {
     const visualAction = this.visualRowActionAt(entry, inMessage, x)
     const deliverableAction = deliverableRowActionAt(entry, inMessage, x)
     const actionCardAction = actionCardRowActionAt(entry, inMessage, x)
-    const pressed = this.fullscreenCellGesture
+    const pressed = this.pointerGestureOf('fullscreen-cell')
     // A pressed image/visual hit must still resolve the SAME actionable column
     // span: a repaint/reflow that moved the control (or turned the pressed body
     // row into an info/action row) drops the gesture even if a same-shaped
@@ -15123,10 +15068,10 @@ export class TuiApp {
       !sameDeliverableSpan ||
       !sameActionCardSpan
     ) {
-      this.fullscreenCellGesture = undefined
+      this.clearPointerGestureIf('fullscreen-cell')
       return
     }
-    this.fullscreenCellGesture = undefined
+    this.clearPointerGestureIf('fullscreen-cell')
     {
       if (entry.inheritedFoldSideId !== undefined) {
         if (this.sideMode?.sideSessionId === entry.inheritedFoldSideId && this.shouldShowInheritedFoldBanner()) {
@@ -22888,8 +22833,7 @@ export class TuiApp {
       }
       if (widthChanged || heightChanged) {
         this.worktreePointerGeometryRevision += 1
-        this.worktreeDockPress = undefined
-        this.modalPeekPressGesture = undefined
+        this.clearPointerGestureIf('worktree-dock', 'modal-peek')
         this.worktreeDock.clearPointerGesture()
       }
       if (widthChanged) {
@@ -27018,7 +26962,7 @@ export class TuiApp {
     if (presentation === undefined || !presentation.visible) {
       const hidden: DockWorktreeModel = { visible: false, title: '', action: 'none', hint: '' }
       this.worktreeDock.setModel(hidden)
-      this.worktreeDockPress = undefined
+      this.clearPointerGestureIf('worktree-dock')
       return
     }
     const hint = this.keybindings.keyHint('app.worktree.open')
@@ -27033,7 +26977,7 @@ export class TuiApp {
       hint,
       ...(presentation.tone === undefined ? {} : { tone: presentation.tone }),
     }
-    this.worktreeDockPress = undefined
+    this.clearPointerGestureIf('worktree-dock')
     this.worktreeDock.setModel(model)
   }
 
@@ -27357,17 +27301,18 @@ export class TuiApp {
     if (paint.screen !== this.fullscreen) return false
     const box = paint.box
     if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
-    this.worktreeDockPress = undefined
     this.worktreeDock.clearPointerGesture()
-    this.fullscreenCellGesture = undefined
     if (!this.worktreeDockPaintAllowsPress(x, y)) return true
     this.worktreeDock.press(paint.action, paint.geometryRevision)
-    this.worktreeDockPress = {
-      version: paint.version,
-      geometryRevision: paint.geometryRevision,
-      action: paint.action,
-      columns: paint.columns,
-      termRows: paint.termRows,
+    this.pointerGesture = {
+      kind: 'worktree-dock',
+      gesture: {
+        version: paint.version,
+        geometryRevision: paint.geometryRevision,
+        action: paint.action,
+        columns: paint.columns,
+        termRows: paint.termRows,
+      },
     }
     return true
   }
@@ -27380,8 +27325,8 @@ export class TuiApp {
     if (paint.screen !== this.fullscreen) return false
     const box = paint.box
     if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
-    const pressed = this.worktreeDockPress
-    this.worktreeDockPress = undefined
+    const pressed = this.pointerGestureOf('worktree-dock')
+    this.clearPointerGestureIf('worktree-dock')
     if (pressed === undefined) {
       this.worktreeDock.clearPointerGesture()
       return true
@@ -29797,7 +29742,7 @@ export class TuiApp {
    */
   private handleModalInspectionAction(data: string): TuiInputListenerResult | undefined {
     if (this.activeQuestions === undefined && !this.approvals.isActive()) return undefined
-    this.modalPeekPressGesture = undefined
+    this.clearPointerGestureIf('modal-peek')
     const activeFrame = this.activeQuestions !== undefined
       ? this.activeQuestions.frame
       : this.approvals.activeFrame()
