@@ -168,7 +168,7 @@ import {
   selectListTheme,
   setTheme,
 } from './tui/theme/runtime.ts'
-import { darkColors, detectThemeFromBackground, lightColors, type ColorPalette } from './domain/display/theme.ts'
+import { darkColors, lightColors, type ColorPalette } from './domain/display/theme.ts'
 import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environment.ts'
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
 import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
@@ -619,6 +619,7 @@ import {
   sameWorkSpanShape,
 } from './tui/app/transcript-values.ts'
 import { TerminalPresentationController } from './tui/app/terminal-presentation-controller.ts'
+import { ThemeAutoThemeController } from './tui/app/theme-auto-theme-controller.ts'
 
 import {
   deliveredFilesOverlayOptions,
@@ -1067,6 +1068,9 @@ export class TuiApp {
   /** Terminal progress/cwd presentation owner (its state was extracted from
    *  this class by the controller extraction; `terminal` stays host-owned). */
   private readonly terminalPresentation: TerminalPresentationController
+  /** Theme selection/auto-theme state machine (owned state and logic were
+   *  extracted from this class; palette install/repaint/env reads stay host). */
+  private readonly themeController: ThemeAutoThemeController
   /**
    * The ONE managed graphics owner of this physical terminal (Image-7A native /
    * Image-7B-A tmux virtual / Image-8 Direct SIXEL / Image-8 I8-5 Zellij
@@ -1639,50 +1643,6 @@ export class TuiApp {
    * the next fullscreen re-entry (v1 semantics, never a private-field
    * hack on the live alt screen). */
   private wheelScrollLines = 1
-  /**
-   * The continuous `auto` tenure's reliable facts. `background` is the family
-   * of the last VALID OSC 11 observation (retained across an internal screen
-   * hand-off); `hint` is the latest live scheme report of the CURRENT
-   * presentation only. A manual selection retires the whole tenure.
-   */
-  private autoThemeTenure: { background?: 'dark' | 'light'; hint?: 'dark' | 'light' } | undefined
-  /**
-   * Presentation lifecycle epoch: bumped BEFORE every physical screen loss
-   * (surface stop, fullscreen swap, workspace lease, $EDITOR suspend). An
-   * observation captured under an older epoch is a CANCELLATION, never a
-   * timeout, so it may never fall back to the environment.
-   */
-  private autoThemePresentationEpoch = 0
-  /**
-   * Whether a live SCREEN presentation actually owns the terminal input now.
-   * A surface that is merely not `stop()`ed may still have handed the PTY to a
-   * child (`$EDITOR`), or be between two screens of a hand-off: an observation
-   * may neither start nor commit in that window. The flag is cleared at every
-   * physical-loss seam and re-armed only by the hand-off completion point.
-   */
-  private autoThemePresentationReady = false
-  /** The latest admitted observation demand (monotonic). Only the latest one
-   *  is kept; a superseded flight drains and never commits. */
-  private autoThemeDemandRevision = 0
-  /** The latest deliberate-selection revision. A detection request is a FRESH
-   *  demand only when a selection happened since the running flight started;
-   *  ordinary concurrent samples (same selection) merge. */
-  private themeSelectionRevision = 0
-  /** A demand whose observation has not started yet (or was superseded). */
-  private autoThemePending = false
-  private autoThemePendingTrigger: 'report' | 'demand' | undefined
-  /** The ONE app-owned in-flight observation, bound to the screen + lifecycle
-   *  epoch + demand it was issued for. */
-  private autoThemeFlight: {
-    readonly revision: number
-    readonly selectionRevision: number
-    readonly screen: TuiMainScreen | TuiAltScreen
-    readonly epoch: number
-    readonly drain: boolean
-  } | undefined
-  private autoThemeFlightPromise: Promise<void> | undefined
-  /** Whether the terminal's live scheme reports are being tracked. */
-  private followingTerminalTheme = false
   /** Per-screen scheme-report registrations, rebuilt on screen switches. */
   private schemeDisposers: (() => void)[] = []
   /** The mounted transcript-search overlay, while one is open. */
@@ -2843,6 +2803,23 @@ export class TuiApp {
         onProgramStatus: options.onProgramStatus,
       },
     )
+    // The theme/auto-theme controller owns the theme selection/observation
+    // state. Construction stores the host queries and field defaults only:
+    // every adapter below is a lazy live read, so nothing is queried, cached
+    // or written before the status store and screen exist.
+    this.themeController = new ThemeAutoThemeController({
+      isDisposed: () => this.disposed,
+      isSurfaceStopped: () => this.surfaceStopped,
+      activeScreen: () => this.activeScreen,
+      usesSharedBackgroundProbe: () => {
+        const graphics = this.graphics
+        return graphics !== undefined && (graphics.mode === 'sixel' || graphics.mode === 'zellij-negotiated')
+      },
+      startOwnedAutoThemeFlight: () => this.startOwnedAutoThemeFlight(),
+      applyDetectedTheme: (theme) => this.applyTheme(theme),
+      autoThemeEnvironment: () => ({ optOut: themeOptOut(), colorFgBgTheme: detectThemeFromColorFgBg() }),
+      installedTheme: () => currentPalette === darkColors ? 'dark' : currentPalette === lightColors ? 'light' : undefined,
+    })
     this.onTerminalOwnership = options.onTerminalOwnership
     this.restoreTerminalTitle = options.restoreTerminalTitle
     this.extensionHost = options.extensionHost
@@ -3746,7 +3723,7 @@ export class TuiApp {
     // A stop/start round trip is a screen hand-off on the SAME object: the shared completion
     // point re-samples a terminal observation that stop() released, so a restarted surface
     // cannot stay on a stale palette until some later report.
-    this.completeScreenHandoff()
+    this.themeController.completeScreenHandoff()
     // The screen is physically live again. This observation is read-only and
     // belongs to the same successful boundary as the presentation re-entry.
     this.onTerminalOwnership?.(true)
@@ -3844,7 +3821,7 @@ export class TuiApp {
     // only — never write (or keepalive) into the editor's terminal. The
     // observation the screen is running is invalidated BEFORE that physical loss,
     // so its `undefined` can never read as a timeout/fallback.
-    this.invalidateAutoThemeObservation()
+    this.themeController.invalidateAutoThemeObservation()
     this.terminalPresentation.leaveTerminalPresentation()
     if (this.disposed || this.surfaceStopped) return
     if (this.fullscreen !== undefined) {
@@ -3901,7 +3878,7 @@ export class TuiApp {
     // The suspend released the observation that screen owned; the resumed SAME screen
     // re-samples once when the latest intent still follows the terminal (the shared
     // hand-off completion point).
-    this.completeScreenHandoff()
+    this.themeController.completeScreenHandoff()
     // The screen is physically live again after the editor round-trip.
     this.onTerminalOwnership?.(true)
     if (this.disposed || this.surfaceStopped) return
@@ -3927,7 +3904,7 @@ export class TuiApp {
     // screen object: register the lifecycle invalidation BEFORE the physical
     // loss, so the released observation is a cancellation and the restarted
     // surface re-delivers the still-current demand once.
-    this.invalidateAutoThemeObservation()
+    this.themeController.invalidateAutoThemeObservation()
     this.temporarySearchReaderReturnToRegular = false
     this.temporarySearchReaderTransitionPermit = false
     this.workspaceLeaseFreezeDepth += 1
@@ -4072,12 +4049,7 @@ export class TuiApp {
     this.clearModalPeekState()
     // No automatic observation survives the surface: the running flight's
     // disposed check refuses every commit, and the tenure/pending facts retire.
-    this.autoThemePresentationReady = false
-    this.autoThemePresentationEpoch += 1
-    this.autoThemeDemandRevision += 1
-    this.autoThemePending = false
-    this.autoThemePendingTrigger = undefined
-    this.autoThemeTenure = undefined
+    this.themeController.retireForDispose()
     this.temporarySearchReaderReturnToRegular = false
     this.temporarySearchReaderTransitionPermit = false
     this.pasteRanges.retireAll()
@@ -6677,7 +6649,7 @@ export class TuiApp {
     // The swap is about to stop one screen and start the other: an observation
     // issued for the current owner is a cancellation from here on, and the
     // hand-off completion point re-delivers the still-current demand.
-    this.invalidateAutoThemeObservation()
+    this.themeController.invalidateAutoThemeObservation()
     if (this.temporarySearchReaderReturnToRegular && !temporarySearchReaderTransition) {
       this.temporarySearchReaderReturnToRegular = false
     }
@@ -6936,7 +6908,7 @@ export class TuiApp {
         // Mode 2031 is per screen: the freshly started alt screen syncs the
         // CURRENT tracking choice now that it owns the terminal (writing the mode
         // before start() would land on the stopped screen and be lost).
-        alt.setTerminalColorSchemeNotifications(this.followingTerminalTheme)
+        alt.setTerminalColorSchemeNotifications(this.themeController.isTrackingTerminalTheme())
         // The main screen's stop cleared the physical progress indicator;
         // re-assert the desired state on the new alt screen (plan §7).
         this.terminalPresentation.enterTerminalPresentation()
@@ -7024,7 +6996,7 @@ export class TuiApp {
       // The main screen owns the terminal input handler again.
       this.refreshSchemeRegistrations()
     }
-    this.completeScreenHandoff()
+    this.themeController.completeScreenHandoff()
     // A caller that already persisted this preference (the Settings
     // workspace's verified post-close hand-off) must not trigger a SECOND
     // detached document write from this transition.
@@ -10698,7 +10670,7 @@ export class TuiApp {
     const entry = this.focusActivityComponents.get(owner)
     if (entry !== undefined && entry.activity === activity
       && entry.revision === activity.revision
-      && entry.expanded === expanded && entry.themeRev === this.themeRevision
+      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
       && entry.iconStyle === this.iconStyle
       && entry.actionSignature === actionSignature
       && entry.statsSignature === statsSignature
@@ -10723,7 +10695,7 @@ export class TuiApp {
       component,
       revision: activity.revision,
       expanded,
-      themeRev: this.themeRevision,
+      themeRev: this.themeController.currentThemeRevision(),
       iconStyle: this.iconStyle,
       actionSignature,
       statsSignature,
@@ -10816,7 +10788,7 @@ export class TuiApp {
     const signature = compactWorkSignature(summary, action, preparingSummary, showPreview, clock, this.workTurnEpoch(span.turn))
     const entry = this.workComponents.get(span.owner)
     if (entry !== undefined && sameWorkSpanShape(entry.span, span)
-      && entry.expanded === expanded && entry.themeRev === this.themeRevision
+      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
       && entry.iconStyle === this.iconStyle && entry.signature === signature) {
       return entry.component
     }
@@ -10834,7 +10806,7 @@ export class TuiApp {
       component,
       span,
       expanded,
-      themeRev: this.themeRevision,
+      themeRev: this.themeController.currentThemeRevision(),
       iconStyle: this.iconStyle,
       signature,
     })
@@ -10846,7 +10818,7 @@ export class TuiApp {
     const signature = compactClusterSignature(cluster)
     const entry = this.contextClusterComponents.get(cluster.owner)
     if (entry !== undefined && sameContextClusterShape(entry.cluster, cluster)
-      && entry.expanded === expanded && entry.themeRev === this.themeRevision
+      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
       && entry.iconStyle === this.iconStyle && entry.signature === signature) {
       return entry.component
     }
@@ -10855,7 +10827,7 @@ export class TuiApp {
       component,
       cluster,
       expanded,
-      themeRev: this.themeRevision,
+      themeRev: this.themeController.currentThemeRevision(),
       iconStyle: this.iconStyle,
       signature,
     })
@@ -16862,20 +16834,6 @@ export class TuiApp {
 
 
 
-  /** Theme revision for render-cache invalidation; bumped on every switch. */
-  private themeRevision = 0
-  /** Live palette-switch observers. A component that PRE-PAINTS ANSI (a fork
-   *  list item's `valueParts`, whose strings are baked at item creation) must
-   *  rebuild them here: the theme contract is "read the palette at render
-   *  time", and a cached string is not a render (S2/PR-B §4A.2). */
-  private readonly themeChangeListeners = new Set<() => void>()
-  /** Phase 4: the current theme id ('dark' | 'light' | 'custom'), tracked
-   * by applyTheme/applyPalette (the advanced host-state getTheme). */
-  private currentThemeId: string = 'dark'
-  /** The plugin theme name currently applied (undefined when a builtin or
-   * custom-file theme is live) — the unload-fallback hook consults it. */
-  private activePluginThemeName: string | undefined
-
   /** Persistent components per transcript message (stage J cache). */
   private readonly messageComponents = new Map<TranscriptMessage, MessageComponentEntry>()
 
@@ -17667,7 +17625,7 @@ export class TuiApp {
   advancedHostState(): import('./extension/advanced-types.ts').AdvancedHostState {
     const app = this
     return {
-      getTheme: () => app.currentThemeId,
+      getTheme: () => app.currentTheme(),
       setTheme: (name) => {
         if (app.disposed) return
         if (name === 'dark' || name === 'light') {
@@ -19465,7 +19423,7 @@ export class TuiApp {
       || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardRevision
         && (entry.actionCardTail === true || hasActionCardTailNow))
       || (entry.builtWidth !== undefined && entry.builtWidth !== width)
-      || entry.themeRev !== this.themeRevision
+      || entry.themeRev !== this.themeController.currentThemeRevision()
       || entry.iconStyle !== this.iconStyle
       || entry.keymapRev !== this.keybindings.revision()
       // Only cards whose RENDERED ROWS depend on the search target (a Workflow
@@ -19607,7 +19565,7 @@ export class TuiApp {
       boundary,
       userBoundary,
       builtWidth: hostBuilt && bakesFoldedWidth(message, state.expanded) ? width : undefined,
-      themeRev: this.themeRevision,
+      themeRev: this.themeController.currentThemeRevision(),
       iconStyle: this.iconStyle,
       expanded: state.expanded,
       fullReveal: state.fullReveal,
@@ -28307,7 +28265,7 @@ export class TuiApp {
       // physical state.
       runSyncDisposalSteps('job workspace close', [
         finalizeOnce,
-        () => this.invalidateAutoThemeObservation(),
+        () => this.themeController.invalidateAutoThemeObservation(),
         () => screen.stop({ preserveScreen: true }),
         () => panel.dispose(),
         () => {
@@ -28331,7 +28289,7 @@ export class TuiApp {
     record = { token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
     this.jobWorkspace = record
     try {
-      this.invalidateAutoThemeObservation()
+      this.themeController.invalidateAutoThemeObservation()
       this.terminalPresentation.leaveTerminalPresentation()
       assertStillOpening()
       returnScreen.stop({ preserveScreen: true })
@@ -28340,14 +28298,14 @@ export class TuiApp {
       assertStillOpening()
       // Mode 2031 is per screen: the freshly started screen syncs the CURRENT
       // tracking choice now that it owns the terminal.
-      screen.setTerminalColorSchemeNotifications(this.followingTerminalTheme)
+      screen.setTerminalColorSchemeNotifications(this.themeController.isTrackingTerminalTheme())
       // The stopped screen cleared the physical progress indicator; re-assert
       // the desired state on the new owner and let it hear scheme reports.
       this.terminalPresentation.enterTerminalPresentation()
       assertStillOpening()
       this.refreshSchemeRegistrations()
       screen.setFocus(panel)
-      this.completeScreenHandoff()
+      this.themeController.completeScreenHandoff()
     } catch (error) {
       // A failed mount must never leave half a surface: latch/detach THIS record,
       // release its screen and panel, restore the surface that opened it, and
@@ -28948,7 +28906,7 @@ export class TuiApp {
       if (finalized) return
       runSyncDisposalSteps('workspace close', [
         finalizeOnce,
-        () => this.invalidateAutoThemeObservation(),
+        () => this.themeController.invalidateAutoThemeObservation(),
         () => screen.stop({ preserveScreen: true }),
         () => panel.dispose?.(),
         () => {
@@ -28976,19 +28934,19 @@ export class TuiApp {
     record = { kind, token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
     this.workspaceLease = record
     try {
-      this.invalidateAutoThemeObservation()
+      this.themeController.invalidateAutoThemeObservation()
       if (!preserveTerminalPresentation) this.terminalPresentation.leaveTerminalPresentation()
       assertStillOpening()
       returnScreen.stop({ preserveScreen: true })
       assertStillOpening()
       screen.start()
       assertStillOpening()
-      screen.setTerminalColorSchemeNotifications(this.followingTerminalTheme)
+      screen.setTerminalColorSchemeNotifications(this.themeController.isTrackingTerminalTheme())
       if (!preserveTerminalPresentation) this.terminalPresentation.enterTerminalPresentation()
       assertStillOpening()
       this.refreshSchemeRegistrations()
       screen.setFocus(panel)
-      this.completeScreenHandoff()
+      this.themeController.completeScreenHandoff()
     } catch (error) {
       const alreadyClosed = this.workspaceLease !== record
       runSyncDisposalStepsWithPrimary(`${kind} workspace open unwind`, error, [
@@ -29074,38 +29032,8 @@ export class TuiApp {
     // DELIBERATE selection still follows the terminal, the restored screen re-samples, so
     // the runtime palette cannot stay stale until some later report that a terminal may
     // never send.
-    this.completeScreenHandoff()
+    this.themeController.completeScreenHandoff()
     this.requestRender(true)
-  }
-
-  /**
-   * A screen hand-off has COMPLETED — a fullscreen swap, a workspace open/close,
-   * a surface stop/start or the external-editor resume. The observation that
-   * belonged to the released presentation was invalidated synchronously at the
-   * physical-loss seam (its epoch can never commit), so the surface that now
-   * owns the terminal delivers the ONE still-current demand. No unfinished
-   * demand means no lifecycle query.
-   */
-  private completeScreenHandoff(): void {
-    // The new presentation really owns the terminal again: only NOW may a parked
-    // observation be admitted/committed.
-    this.autoThemePresentationReady = true
-    if (!this.autoThemeEligible()) {
-      if (this.disposed || !this.themeFollowsTerminal() || themeOptOut()) {
-        this.autoThemePending = false
-        this.autoThemePendingTrigger = undefined
-      }
-      return
-    }
-    if (this.autoThemeFlight !== undefined) {
-      // The released presentation's observation is still settling; its settle
-      // point starts the ONE pending follow-up on the screen that owns input.
-      this.autoThemePending = true
-      this.autoThemePendingTrigger = 'demand'
-      return
-    }
-    if (!this.autoThemePending) return
-    this.startOwnedAutoThemeFlight()
   }
 
   /**
@@ -29656,129 +29584,14 @@ export class TuiApp {
     return requestClose
   }
 
-  /**
-   * The latest DELIBERATE theme selection — `auto` or an explicit selectable value.
-   * It answers exactly ONE question: may a pending terminal detection or a live scheme
-   * report still colour the surface? It is never a persistence truth, and the runtime
-   * owner keeps it because the persisted document lags a just-confirmed choice whose
-   * write is still in flight. Every SELECTION site records it (the boot restore, the
-   * `/settings` theme row, the Settings workspace, the reload re-apply and the
-   * advanced host-state `setTheme`); DERIVED applies never do (a detection's own answer,
-   * a scheme report, the plugin-unload fallback).
-   */
-  private themeIntent: string | undefined
-
-  /** Commit one deliberate selection. The intent and the tenure are ONE runtime
-   *  fact: leaving `auto` retires the tenure's background/hint evidence and any
-   *  uncommitted detection immediately; re-entering it starts a fresh tenure.
-   *  Repeated `auto` confirmations stay in the SAME tenure (the confirmed
-   *  background is a retention basis for a later timeout), while the selection
-   *  revision bump makes the next detection a fresh demand. */
-  private commitThemeSelection(value: string): void {
-    this.themeSelectionRevision += 1
-    const wasAuto = this.themeIntent === 'auto'
-    this.themeIntent = value
-    if (value === 'auto') {
-      if (!wasAuto || this.autoThemeTenure === undefined) this.autoThemeTenure = {}
-      return
-    }
-    this.autoThemeTenure = undefined
-    this.autoThemePending = false
-    this.autoThemePendingTrigger = undefined
-    // Any flight still running now belongs to a tenure that no longer exists.
-    this.autoThemeDemandRevision += 1
-  }
-
   /** Record one deliberate theme selection (see {@link themeFollowsTerminal}). */
   noteThemeSelection(value: string): void {
-    this.commitThemeSelection(value)
+    this.themeController.noteThemeSelection(value)
   }
 
   /** Whether the latest deliberate selection still follows the terminal (`auto`). */
   themeFollowsTerminal(): boolean {
-    return this.themeIntent === 'auto'
-  }
-
-  /** Whether an automatic observation may be admitted at all: the live selection
-   *  still follows the terminal, the environment did not opt out, and the surface
-   *  actually owns a live presentation. */
-  private autoThemeEligible(): boolean {
-    return !this.disposed && !this.surfaceStopped && this.autoThemePresentationReady
-      && this.themeFollowsTerminal() && !themeOptOut()
-  }
-
-  /** Register the ONE latest admitted demand. A superseded flight is detected by
-   *  the revision mismatch at its settle point; no per-event queue is kept. */
-  private registerAutoThemeDemand(trigger: 'report' | 'demand'): void {
-    if (!this.autoThemeEligible()) return
-    this.autoThemeDemandRevision += 1
-    if (trigger === 'report' || this.autoThemePendingTrigger === undefined) {
-      this.autoThemePendingTrigger = trigger
-    }
-    this.autoThemePending = true
-  }
-
-  /** Invalidate the observation that belonged to a presentation that is being
-   *  released. It can never commit (a newer epoch), while the still-current
-   *  demand is delivered at the hand-off completion point. */
-  private invalidateAutoThemeObservation(): void {
-    this.autoThemePresentationReady = false
-    this.autoThemePresentationEpoch += 1
-    if (this.autoThemeTenure !== undefined) this.autoThemeTenure.hint = undefined
-    if (this.autoThemeFlight !== undefined || this.autoThemePending) {
-      if (this.themeFollowsTerminal()) {
-        this.autoThemePending = true
-        this.autoThemePendingTrigger = 'demand'
-      }
-    }
-  }
-
-  /** Whether the managed graphics handle can hold the SAME per-screen OSC 11
-   *  probe (SIXEL / Zellij negotiated): a live report's first narrow call is then
-   *  only a drain of that possibly-shared old probe. */
-  private autoThemeUsesSharedBackgroundProbe(): boolean {
-    const graphics = this.graphics
-    return graphics !== undefined && (graphics.mode === 'sixel' || graphics.mode === 'zellij-negotiated')
-  }
-
-  private autoThemeObservationCurrent(flight: {
-    readonly revision: number
-    readonly screen: TuiMainScreen | TuiAltScreen
-    readonly epoch: number
-  }): boolean {
-    return !this.disposed
-      && this.themeFollowsTerminal()
-      && !themeOptOut()
-      && this.activeScreen === flight.screen
-      && this.autoThemePresentationEpoch === flight.epoch
-      && this.autoThemeDemandRevision === flight.revision
-  }
-
-  /** Start the ONE app-owned observation for the latest demand. The factory is
-   *  invoked synchronously so the owner slot is established before any await. */
-  private startAutoThemeFlight(): Promise<void> {
-    if (!this.autoThemeEligible()) {
-      // A temporary presentation loss parks the still-valid demand; only a
-      // retired intent (manual/opt-out/dispose) discards it.
-      if (this.disposed || !this.themeFollowsTerminal() || themeOptOut()) {
-        this.autoThemePending = false
-        this.autoThemePendingTrigger = undefined
-      }
-      return Promise.resolve()
-    }
-    const flight = {
-      revision: this.autoThemeDemandRevision,
-      selectionRevision: this.themeSelectionRevision,
-      screen: this.activeScreen,
-      epoch: this.autoThemePresentationEpoch,
-      drain: this.autoThemePendingTrigger === 'report' && this.autoThemeUsesSharedBackgroundProbe(),
-    }
-    this.autoThemePending = false
-    this.autoThemePendingTrigger = undefined
-    this.autoThemeFlight = flight
-    const promise = this.runAutoThemeFlight(flight)
-    if (this.autoThemeFlight === flight) this.autoThemeFlightPromise = promise
-    return promise
+    return this.themeController.themeFollowsTerminal()
   }
 
   /** Start a follow-up observation through the app-owned task entry (a report
@@ -29786,85 +29599,11 @@ export class TuiApp {
   private startOwnedAutoThemeFlight(): void {
     const owned = this.events.runOwned
     if (owned === undefined) return
-    owned('theme autodetect', () => this.startAutoThemeFlight(), {
+    owned('theme autodetect', () => this.themeController.startAutoThemeFlight(), {
       onError: (error) => {
         if (!this.disposed) this.notify(`theme detection failed: ${safeErrorMessage(error)}`, 'error')
       },
     })
-  }
-
-  private async runAutoThemeFlight(flight: {
-    readonly revision: number
-    readonly screen: TuiMainScreen | TuiAltScreen
-    readonly epoch: number
-    readonly drain: boolean
-  }): Promise<void> {
-    try {
-      // §4.4: on a live report the graphics owner may already hold the same
-      // per-screen probe; the first call only drains it and its colour is never
-      // a palette decision. The one committable sample follows on the now-
-      // current screen.
-      if (flight.drain) {
-        await flight.screen.queryTerminalBackgroundColor({ timeoutMs: 800 })
-        if (!this.autoThemeObservationCurrent(flight)) return
-      }
-      const background = await flight.screen.queryTerminalBackgroundColor({ timeoutMs: 800 })
-      if (!this.autoThemeObservationCurrent(flight)) return
-      this.commitAutoThemeObservation(background)
-    } finally {
-      if (this.autoThemeFlight === flight) {
-        this.autoThemeFlight = undefined
-        this.autoThemeFlightPromise = undefined
-        this.followUpAutoThemeObservation()
-      }
-    }
-  }
-
-  /** Apply the §4.2 decision table to ONE current observation. A cancelled or
-   *  superseded observation never reaches this method, so `undefined` here is a
-   *  real timeout. */
-  private commitAutoThemeObservation(background: { r: number; g: number; b: number } | undefined): void {
-    if (!this.autoThemeEligible()) return
-    const tenure = this.autoThemeTenure ?? (this.autoThemeTenure = {})
-    let family: 'dark' | 'light' | undefined
-    if (background !== undefined) {
-      family = detectThemeFromBackground(background)
-      tenure.background = family
-    } else {
-      // A confirmed background outranks a contradicting hint/environment; a
-      // scheme-only terminal falls back to its latest live report.
-      family = tenure.background ?? tenure.hint ?? detectThemeFromColorFgBg()
-    }
-    if (family === undefined) return
-    // The live palette owner is the REAL installed fact: a matching app id is
-    // not enough (another surface/test may have changed the process palette),
-    // and a custom palette must be replaced by the detected family.
-    const installed = currentPalette === darkColors ? 'dark' : currentPalette === lightColors ? 'light' : undefined
-    if (this.currentThemeId === family && installed === family) return
-    this.applyTheme(family)
-  }
-
-  /** Queue the ONE follow-up observation for a demand that arrived while a
-   *  flight was running (or whose flight was released). A microtask is a
-   *  scheduling boundary, not a retry timer: no new event means no new flight. */
-  private followUpAutoThemeObservation(): void {
-    if (!this.autoThemePending) return
-    queueMicrotask(() => {
-      if (!this.autoThemePending || this.autoThemeFlight !== undefined) return
-      if (!this.autoThemeEligible()) return
-      this.startOwnedAutoThemeFlight()
-    })
-  }
-
-  /** A live scheme report is a change HINT, never a palette decision. It records
-   *  the current presentation's hint and makes the latest demand supersede any
-   *  uncommitted observation. A fixed theme/opt-out admits nothing. */
-  private handleTerminalColorSchemeReport(scheme: 'dark' | 'light'): void {
-    if (!this.autoThemeEligible()) return
-    const tenure = this.autoThemeTenure ?? (this.autoThemeTenure = {})
-    tenure.hint = scheme
-    this.registerAutoThemeDemand('report')
-    if (this.autoThemeFlight === undefined) this.startOwnedAutoThemeFlight()
   }
 
   /** Push the runtime facts of an open Settings workspace back through its pull
@@ -29903,24 +29642,21 @@ export class TuiApp {
   ): void {
     setTheme(theme, custom)
     // Phase 4: track the current theme id (the advanced host-state
-    // facade's getTheme).
-    this.currentThemeId = theme
-    // Rendered ANSI is baked into cached components: bump the revision so
-    // the per-message render cache rebuilds on the next paint.
-    this.themeRevision += 1
+    // facade's getTheme); the controller also bumps the render-cache revision.
+    const revision = this.themeController.setCurrentTheme(theme)
     // Publish the theme into the surface slice BEFORE the repaint: the
     // outlet refresh reads the revision from the store, so the order
     // matters (F-14 — a theme switch must re-bake extension ANSI).
-    this.extensionHost?.updateSurface({ themeId: theme, themeRevision: this.themeRevision })
-    this.activePluginThemeName = pluginName
+    this.extensionHost?.updateSurface({ themeId: theme, themeRevision: revision })
+    this.themeController.setActivePluginThemeName(pluginName)
     if (selection !== undefined) {
-      this.commitThemeSelection(selection.value)
+      this.themeController.commitThemeSelection(selection.value)
       this.trackTerminalTheme(false)
     }
     // A throwing observer must not abort the switch: the repaint runs whatever
     // the observers did, and the first observer failure is reported afterwards.
     try {
-      this.notifyThemeChanged()
+      this.themeController.notifyThemeChanged()
     } finally {
       this.repaintAllSurfaces()
     }
@@ -29934,33 +29670,14 @@ export class TuiApp {
    *  theme is the settings document's, and the two are deliberately kept apart
    *  by the Settings workspace's Detail. */
   currentTheme(): string {
-    return this.currentThemeId
+    return this.themeController.currentTheme()
   }
 
   /** Observe a live palette switch. The returned release is idempotent; a
    *  listener runs AFTER the new palette is installed and BEFORE the repaint,
    *  so rebuilding pre-painted ANSI in it paints the new skin on this frame. */
   onThemeChanged(listener: () => void): () => void {
-    this.themeChangeListeners.add(listener)
-    return () => { this.themeChangeListeners.delete(listener) }
-  }
-
-  /** Run every live palette observer. A throwing observer must not abort the
-   *  switch itself: the first failure is reported after every observer ran. */
-  private notifyThemeChanged(): void {
-    let failure: unknown
-    let failed = false
-    for (const listener of [...this.themeChangeListeners]) {
-      try {
-        listener()
-      } catch (error) {
-        if (!failed) {
-          failed = true
-          failure = error
-        }
-      }
-    }
-    if (failed) throw failure
+    return this.themeController.onThemeChanged(listener)
   }
 
   /** Apply a resolved custom palette and repaint everything. */
@@ -29980,13 +29697,13 @@ export class TuiApp {
   /** Drop the plugin-theme selection (a builtin or custom-file theme is
    * being applied — no unload fallback applies). */
   clearActivePluginTheme(): void {
-    this.activePluginThemeName = undefined
+    this.themeController.setActivePluginThemeName(undefined)
     this.refreshSettingsWorkspaceFacts()
   }
 
   /** The plugin theme name currently applied, if any. */
   activePluginTheme(): string | undefined {
-    return this.activePluginThemeName
+    return this.themeController.activePluginTheme()
   }
 
   /** Re-render every palette-dependent surface from its semantic state. */
@@ -30040,30 +29757,8 @@ export class TuiApp {
    * callers keep their existing `runDetached`/`detach` boundary; report/hand-off
    * follow-ups use the app-owned task entry.
    */
-  async autoDetectTheme(): Promise<void> {
-    if (!this.autoThemeEligible()) {
-      // Park a real demand while the screen presentation is unavailable; the
-      // hand-off completion point delivers it exactly once. A retired intent is
-      // never revived.
-      if (!this.disposed && this.themeFollowsTerminal() && !themeOptOut()) {
-        this.autoThemeDemandRevision += 1
-        this.autoThemePendingTrigger = 'demand'
-        this.autoThemePending = true
-      }
-      return
-    }
-    const running = this.autoThemeFlight
-    if (running !== undefined && running.selectionRevision === this.themeSelectionRevision && !this.autoThemePending) {
-      await this.autoThemeFlightPromise ?? Promise.resolve()
-      return
-    }
-    this.registerAutoThemeDemand('demand')
-    if (running !== undefined) {
-      // A newer demand supersedes it; its settle starts the ONE follow-up.
-      await this.autoThemeFlightPromise ?? Promise.resolve()
-      return
-    }
-    await this.startAutoThemeFlight()
+  autoDetectTheme(): Promise<void> {
+    return this.themeController.autoDetectTheme()
   }
 
   /**
@@ -30078,8 +29773,7 @@ export class TuiApp {
    * @param following - whether reported scheme changes should keep arriving.
    */
   trackTerminalTheme(following: boolean): void {
-    if (following === this.followingTerminalTheme) return
-    this.followingTerminalTheme = following
+    if (!this.themeController.setSchemeTracking(following)) return
     this.tui.setTerminalColorSchemeNotifications(following)
     this.fullscreen?.setTerminalColorSchemeNotifications(following)
     // A LEASED workspace screen owns the physical terminal while it is open, so it joins
@@ -30113,7 +29807,7 @@ export class TuiApp {
         // composited: a semi-transparent picture must never keep blending over the
         // previous background. (No SIXEL handle: nothing to do.)
         (this.graphics?.mode === 'sixel' || this.graphics?.mode === 'zellij-negotiated') && this.graphics.resample()
-        this.handleTerminalColorSchemeReport(scheme)
+        this.themeController.handleTerminalColorSchemeReport(scheme)
       }))
     }
   }
