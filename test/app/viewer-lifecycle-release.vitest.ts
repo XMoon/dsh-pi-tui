@@ -163,9 +163,10 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
     'the SUBSCRIBER identity is scoped too, so a sibling scope\'s settle never wakes it')
   // The renderer samples the presentation scope ONCE per component construction
   // and the component keeps it: no ambient re-resolution on any read path.
-  const app = readFileSync(new URL('../../src/tui-app.ts', import.meta.url), 'utf8')
-  assert.ok(app.includes('imageScope?: () => unknown'),
+  const appTypes = readFileSync(new URL('../../src/tui/app/types.ts', import.meta.url), 'utf8')
+  assert.ok(appTypes.includes('imageScope?: () => unknown'),
     'the renderer receives the presentation-scope provider')
+  const app = readFileSync(new URL('../../src/tui-app.ts', import.meta.url), 'utf8')
   assert.ok(app.includes('this.imageScope?.(),'),
     'the scope is sampled where the thumbnail is CONSTRUCTED')
   const thumbnail = readFileSync(
