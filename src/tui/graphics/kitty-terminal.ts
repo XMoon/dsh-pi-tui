@@ -347,12 +347,12 @@ export class KittyTerminalFacade implements Terminal {
   /**
    * Optional terminal capabilities are delegated by RUNTIME presence, not
    * re-declared: a facade that always exposes `setProgressState` makes
-   * `TuiApp.writeTerminalProgress` take the stateful branch for a terminal
-   * that never implemented it, and the write silently disappears. Each access
-   * binds the live underlying method to the underlying terminal, so the
-   * implementation's own receiver is preserved. The current consumers probe
-   * existence and call immediately; no function identity is cached or relied
-   * on (a new binding per access is intended).
+   * `TerminalPresentationController.writeTerminalProgress` take the stateful
+   * branch for a terminal that never implemented it, and the write silently
+   * disappears. Each access binds the live underlying method to the underlying
+   * terminal, so the implementation's own receiver is preserved. The current
+   * consumers probe existence and call immediately; no function identity is
+   * cached or relied on (a new binding per access is intended).
    */
   get setProgressState(): Terminal['setProgressState'] {
     const method = this.inner.setProgressState

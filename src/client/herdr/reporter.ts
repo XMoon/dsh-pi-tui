@@ -4,8 +4,9 @@
  * ONE Client-local owner of the `pane report-agent` / `report-agent-session` /
  * `pane release-agent` external IO of the Pane this TUI Client really occupies.
  * It is fed ONLY with the already-derived main-Agent logical status
- * (`TuiApp.effectiveProgramStatus` through the read-only `onProgramStatus`
- * observation) and with the already-committed main Session projection
+ * (`TerminalPresentationController.effectiveProgramStatus` through the
+ * read-only `onProgramStatus` observation) and with the already-committed
+ * main Session projection
  * (`observeSession`, built by the Client composition from the official
  * ownership core). The status maps onto the closed Herdr three-state
  * vocabulary: `idle` / `working` / `blocked`. The non-running `done`/`error`
