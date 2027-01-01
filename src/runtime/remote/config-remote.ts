@@ -44,7 +44,6 @@
  * @module @xmoon76/dsh-pi-tui/runtime/remote/config-remote
  */
 
-import { getPath, providerOptionsFor, providerProfileProjectionOf, type ProviderCatalogEntry, type ProviderOption } from '../../domain/catalog/provider.ts'
 import { DEFAULT_DISPLAY_PRESET } from '../../domain/display/preset.ts'
 import {
   resolveTrustedFooterCommand,
@@ -74,17 +73,13 @@ import type {
   AuthorizationConfig,
   ConfigPort,
   CredentialConfig,
-  CredentialProviderOption,
   FooterCommandTrust,
   FooterCustomItemsConfig,
   FooterCustomItemsRaw,
   PermissionConfig,
   PresetDefaultConfig,
   PresetDefaultDecision,
-  ProviderConfigGuide,
-  ProviderCatalogSnapshot,
   ProviderProfileConfig,
-  ProviderProfileFacts,
   SubagentLimits,
   SubagentLimitsConfig,
   SubagentModelSelection,
@@ -157,19 +152,14 @@ import {
 } from '../host-settings-sections.ts'
 import { SupersededReadError } from '../read-error.ts'
 import { RemoteAccountConfig } from './config/account.ts'
+import { RemoteCredentialConfig } from './config/credential.ts'
 import { RemoteConfigMirror, mutateRemoteSection, projectRemoteView, readRemoteSection, readRemoteSnapshot } from './config/mirror.ts'
-import { plainRecord, settledResult, stableJson, validRemoteSettingsRevision } from './config/shared.ts'
-import type { RemoteConfigEventsSource, RemoteConfigReadiness, RemoteConfigRuntimeSource, RemoteCredentialsRemotes, RemoteSettingsNamespaceView, RemoteSettingsPathOp } from './config/shared.ts'
+import { RemoteProviderProfileConfig } from './config/provider.ts'
+import { plainRecord, stableJson, validRemoteSettingsRevision } from './config/shared.ts'
+import type { RemoteConfigEventsSource, RemoteConfigReadiness, RemoteConfigRuntimeSource, RemoteSettingsNamespaceView, RemoteSettingsPathOp } from './config/shared.ts'
 import { RemoteConfigWriteLifetime } from './config-write-lifetime.ts'
 import { RemoteAuthorizationConfig } from './authorization-remote.ts'
-import {
-  parsePiTuiCredentialRecordKey,
-  parsePiTuiCredentialRecordList,
-  type CredentialRecordMetadata,
-  type PiTuiCredentialRecordsNamespace,
-} from './pi-tui-credential-records-contract.ts'
 import type { RemoteCommandsSource } from './host-command-remote.ts'
-import type { RemoteConnectionGeneration, RemoteConnectionGenerationSource } from './session-reader-remote.ts'
 import { classifyRemoteWriteFailure, remoteFailureCode, remoteFailureMessage } from './write-failure.ts'
 import { GATEWAY_PRE_INVOCATION_CODES, isRemoteBusinessRefusalCode } from '../write-outcome.ts'
 import type { PermissionPresetApplyOutcome } from '../config-port.ts'
@@ -178,6 +168,7 @@ import type { TimelineSettingsConfig } from '../timeline/port.ts'
 import type { TimelineSettingsSnapshot } from '../../domain/timeline/types.ts'
 
 export type { RemoteAccountStreamHandle, RemoteAccountRemotes } from './config/account.ts'
+export { RECORD_DELETE_UNCONFIRMED_CODE, RecordDeleteUnconfirmedError } from './config/credential.ts'
 export type { RemoteConfigEventsSource, RemoteConfigReadiness, RemoteConfigRuntimeSource, RemoteCredentialInfoView, RemoteCredentialsRemotes, RemoteLlmDirectoryRemotes, RemotePermissionCatalogView, RemotePermissionPresetOption, RemotePermissionPresetRemotes, RemoteSettingsDescribeValue, RemoteSettingsNamespaceView, RemoteSettingsPathOp, RemoteSettingsRemotes } from './config/shared.ts'
 
 /* ------------------------------------------------------------------------- *
@@ -185,7 +176,6 @@ export type { RemoteConfigEventsSource, RemoteConfigReadiness, RemoteConfigRunti
  * ------------------------------------------------------------------------- */
 
 const TUI_SETTINGS_NS = 'pi-tui-preferences'
-const PROVIDER_SETTINGS_NS = 'llm-pi-ai'
 const PERMISSION_SETTINGS_NS = 'permission'
 const PRESET_REGISTRY_NS = 'agent-preset-registry'
 const SUBAGENT_LIMITS_NS = 'subagent'
@@ -197,38 +187,6 @@ const AGENT_TEAM_NS = 'agent-team'
 const AUXILIARY_MODEL_NS = 'auxiliary-model'
 const AUXILIARY_MODEL_SLOT_PREFIX = 'auxiliary-model-'
 const VISUAL_TOOLS_NS = 'pi-tui-visual-tools'
-
-/** The provider route grammar the adapter-owned profile-slot rule enforces
- *  (same rule the Direct adapter applies). */
-const PROVIDER_ROUTE_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
-
-/** THE ONE adapter-owned rule for where a route's profile slot may live: the
- *  conventional `llm-pi-ai` → `providers.<route>` slot, for a VALID route
- *  that is not the deepseek official builtin. Shared by the option DTO's
- *  `canProvisionProfile` flag and by both write paths, so the flag can never
- *  advertise a slot a write would refuse (and a hostile/malformed directory
- *  entry can never redirect a write). */
-function canProvisionKeylessProfile(ns: string, path: readonly string[], route: string): boolean {
-  return route !== 'deepseek-official'
-    && PROVIDER_ROUTE_PATTERN.test(route)
-    && ns === PROVIDER_SETTINGS_NS
-    && path.length === 2 && path[0] === 'providers' && path[1] === route
-}
-
-/** Map one adapter-internal merged provider option onto the port's CLIENT
- *  DTO: the Host schema facts collapse into `canProvisionProfile`. */
-function remoteCredentialOptionOf(option: ProviderOption): CredentialProviderOption {
-  return {
-    route: option.route,
-    label: option.label,
-    ref: option.ref,
-    configured: option.configured,
-    declared: option.declared,
-    namesCredential: option.namesCredential,
-    group: option.group,
-    canProvisionProfile: canProvisionKeylessProfile(option.settingsNs, option.settingsPath, option.route),
-  }
-}
 
 /* ------------------------------------------------------------------------- *
  * `tuiSettings` (the canonical `pi-tui-preferences` namespace).
@@ -543,449 +501,6 @@ class RemoteFooterCustomItems implements FooterCustomItemsConfig {
     } catch {
       return { kind: 'unavailable' }
     }
-  }
-}
-
-/* ------------------------------------------------------------------------- *
- * Providers.
- * ------------------------------------------------------------------------- */
-
-class RemoteProviderProfileConfig implements ProviderProfileConfig {
-  private readonly mirror: RemoteConfigMirror
-
-  constructor(mirror: RemoteConfigMirror) {
-    this.mirror = mirror
-  }
-
-  available(): boolean {
-    return this.mirror.usable()
-  }
-
-  /** The merged /login options: the mirrored configurable-provider directory
-   *  over its per-entry sections when present, the settings-only fallback
-   *  otherwise (the same merge the Direct adapter wires). */
-  listCredentialOptions(): readonly CredentialProviderOption[] {
-    // The routes' credential references come from the settings namespace. A
-    // failed directory read leaves the last-known ROUTES behind (after a
-    // reconnect they may belong to another Host), and a failed or stale
-    // settings read leaves the last-known REFERENCES behind. Neither may be
-    // offered as a route→reference authority: only the builtin (whose
-    // reference is a constant) stays addressable, and an explicitly typed
-    // reference still resolves. The Models page reports the failure instead.
-    if (this.mirror.providersFailure() !== undefined || this.mirror.readiness() !== 'ready') {
-      return providerOptionsFor([], () => undefined).map(option => remoteCredentialOptionOf(option))
-    }
-    const directory = this.mirror.providers()
-    if (directory !== undefined) {
-      return providerOptionsFor(directory, entry => providerProfileProjectionOf(this.remoteProfileOf(entry)))
-        .map(option => remoteCredentialOptionOf(option))
-    }
-    return this.settingsOnlyCatalog().options
-  }
-
-  /**
-   * The ONE provider snapshot the Models page reads. The Remote mirror is
-   * already ONE committed snapshot (one settings describe + one directory
-   * read per generation), so the projection reads the mirror and never
-   * dispatches a second wire fetch. A directory the mirror could not read
-   * degrades to the settings-only fallback (the same fail-soft rule the
-   * Direct adapter applies).
-   */
-  readCatalog(): ProviderCatalogSnapshot {
-    const directory = this.mirror.providers()
-    const failure = this.mirror.providersFailure()
-    if (failure !== undefined) {
-      // A FAILED directory read is not an empty directory: the catalog is
-      // not authoritative, and the page must show the failure instead of a
-      // "no providers" list.
-      return { options: [], profiles: [], failure: `the provider directory could not be read: ${failure}` }
-    }
-    if (directory === undefined) return this.settingsOnlyCatalog()
-    const rawProfiles = new Map<string, unknown>()
-    for (const entry of directory) {
-      if (entry.provider.length === 0 || entry.settingsNs.length === 0) continue
-      rawProfiles.set(entry.provider, this.remoteProfileOf(entry))
-    }
-    const options = providerOptionsFor(directory, entry => providerProfileProjectionOf(this.remoteProfileOf(entry)))
-      .map(option => remoteCredentialOptionOf(option))
-    const profiles = options.map(option => {
-      const raw = rawProfiles.get(option.route)
-      // The deepseek official builtin is always addressable (the same rule
-      // the Direct adapter applies).
-      if (option.route === 'deepseek-official' && raw === undefined) {
-        return { route: option.route, configured: true, displayName: option.label, models: [] }
-      }
-      return remoteProviderFactsOf(option.route, option.label, raw)
-    })
-    const readiness = this.mirror.readiness()
-    if (readiness === 'unavailable') {
-      return { options: [], profiles: [], failure: 'the configuration mirror is unavailable' }
-    }
-    if (readiness === 'stale') {
-      // The last known values: the directory and the settings may come from
-      // different generations, so the snapshot is explicitly NOT current.
-      return { options, profiles, stale: true }
-    }
-    return { options, profiles }
-  }
-
-  /**
-   * The settings-only fallback (no mirrored directory): the conventional
-   * llm-pi-ai `providers` slot is the only profile location. Every profile
-   * route stays a provider — a keyless profile is still a CONFIGURED
-   * provider; the presence of a key is not the membership authority.
-   */
-  private settingsOnlyCatalog(): ProviderCatalogSnapshot {
-    const section = this.mirror.namespace(PROVIDER_SETTINGS_NS)?.value
-    const declared = plainRecord(plainRecord(section)?.providers)
-    const entries: ProviderCatalogEntry[] = declared === undefined
-      ? []
-      : Object.keys(declared).map(route => ({
-          provider: route,
-          displayName: route,
-          settingsNs: PROVIDER_SETTINGS_NS,
-          settingsPath: ['providers', route],
-        }))
-    const options = providerOptionsFor(entries, entry => providerProfileProjectionOf(declared?.[entry.provider]))
-      .map(option => remoteCredentialOptionOf(option))
-    const profiles = options.map(option => {
-      const raw = declared?.[option.route]
-      // The deepseek official builtin is always addressable (the same rule
-      // the Direct adapter applies).
-      if (option.route === 'deepseek-official' && raw === undefined) {
-        return { route: option.route, configured: true, displayName: option.label, models: [] }
-      }
-      return remoteProviderFactsOf(option.route, option.label, raw)
-    })
-    return { options, profiles }
-  }
-
-  /** One directory entry's profile value, read from the mirror's ONE
-   *  committed snapshot (no wire dispatch). */
-  private remoteProfileOf(entry: ProviderCatalogEntry): unknown {
-    const section = this.mirror.namespace(entry.settingsNs)?.value
-    return entry.settingsPath.length === 0 ? section : getPath(section, entry.settingsPath)
-  }
-
-  readProfile(route: string): ProviderProfileFacts {
-    const directory = this.mirror.providers()
-    if (directory !== undefined) {
-      const entry = directory.find(candidate => candidate.provider === route)
-      if (entry !== undefined) {
-        const section = this.mirror.namespace(entry.settingsNs)?.value
-        const profile = entry.settingsPath.length === 0 ? section : getPath(section, entry.settingsPath)
-        return remoteProviderFactsOf(route, entry.displayName, profile)
-      }
-    }
-    const section = this.mirror.namespace(PROVIDER_SETTINGS_NS)?.value as
-      | { providers?: Record<string, unknown> }
-      | undefined
-    return remoteProviderFactsOf(route, route, section?.providers?.[route])
-  }
-
-  configGuide(): ProviderConfigGuide {
-    // The wire carries no profile-file path; the UI states that manual-edit
-    // guidance is unavailable on this backend instead of guessing one.
-    return {}
-  }
-
-  async writeProfile(route: string, profile: Record<string, unknown>): Promise<void> {
-    // The ONE profile-slot rule gates the write: the conventional
-    // llm-pi-ai `providers.<route>` slot, for a valid non-builtin route.
-    if (!canProvisionKeylessProfile(PROVIDER_SETTINGS_NS, ['providers', route], route)) {
-      throw new Error('invalid provider route')
-    }
-    // The create is CONDITIONAL (the same rule the Direct adapter applies):
-    // ONE CURRENT read decides both the route's absence and the revision the
-    // write is checked against. A profile configured in between is refused by
-    // the Host's revision guard instead of being overwritten.
-    await this.mirror.ensureCurrent()
-    const descriptor = this.mirror.namespace(PROVIDER_SETTINGS_NS)
-    if (getPath(descriptor?.value, ['providers', route]) !== undefined) {
-      throw new Error(`provider route "${route}" already exists`)
-    }
-    await this.mirror.mutate(PROVIDER_SETTINGS_NS, [
-      { op: 'set', path: ['providers', route], value: profile },
-    ], descriptor?.revision)
-  }
-
-  async writeKeylessProfile(route: string): Promise<{ kind: 'written' } | { kind: 'skipped'; reason: string }> {
-    if (route === 'deepseek-official') {
-      // The builtin has no provider-profile slot; refuse EXPLICITLY before
-      // any path resolution (the same reason string as Direct).
-      return { kind: 'skipped', reason: 'the deepseek official builtin has no provider-profile slot' }
-    }
-    if (!PROVIDER_ROUTE_PATTERN.test(route)) throw new Error('invalid provider route')
-    // Refresh first so the route's location is resolved from the CURRENT
-    // directory, never a stale one.
-    await this.mirror.ensureCurrent()
-    const directory = this.mirror.providers()
-    if (directory === undefined) {
-      // The directory is not mirrored (its read degraded): the conventional
-      // llm-pi-ai slot applies, exactly like Direct's settings-only fallback.
-      // ONE current read: the route's profile presence AND the revision the
-      // write is checked against. A profile that appeared in the meantime is
-      // NOT overwritten — the write is skipped and the caller re-reads.
-      const descriptor = this.mirror.namespace(PROVIDER_SETTINGS_NS)
-      if (getPath(descriptor?.value, ['providers', route]) !== undefined) {
-        return { kind: 'skipped', reason: `provider route "${route}" already has a profile` }
-      }
-      await this.mirror.mutate(PROVIDER_SETTINGS_NS, [
-        { op: 'set', path: ['providers', route], value: {} },
-      ], descriptor?.revision)
-      return { kind: 'written' }
-    }
-    const entry = directory.find(candidate => candidate.provider === route)
-    if (entry === undefined) {
-      // A directory race between the catalog read and the authorization
-      // completion must never fall back to a guessed slot — report the skip.
-      return { kind: 'skipped', reason: `no configurable-provider entry for ${route}` }
-    }
-    const path = [...entry.settingsPath]
-    // The directory metadata is validated against the SAME adapter-owned rule
-    // the option flag uses: a hostile/malformed entry can never redirect the
-    // write to an arbitrary namespace or path.
-    if (!canProvisionKeylessProfile(entry.settingsNs, path, route)) {
-      return { kind: 'skipped', reason: `hostile or malformed directory entry for ${route}` }
-    }
-    // ONE current read (see the conventional slot above): the write never
-    // overwrites a profile that exists now, and the revision fences a
-    // concurrent change between the check and the write.
-    const descriptor = this.mirror.namespace(entry.settingsNs)
-    if (getPath(descriptor?.value, path) !== undefined) {
-      return { kind: 'skipped', reason: `provider route "${route}" already has a profile` }
-    }
-    await this.mirror.mutate(entry.settingsNs, [
-      { op: 'set', path, value: {} },
-    ], descriptor?.revision)
-    return { kind: 'written' }
-  }
-}
-
-/* ------------------------------------------------------------------------- *
- * Credentials (references and stored records).
- * ------------------------------------------------------------------------- */
-
-/** The stable code of a record delete whose Host settlement the Client could
- *  not observe. The outcome is UNKNOWN: the Host may have committed the delete,
- *  so nothing may claim it failed and nothing may retry it automatically. */
-export const RECORD_DELETE_UNCONFIRMED_CODE = 'RECORD_DELETE_UNCONFIRMED'
-
-/** One record delete that was dispatched but never settled observably.
- *
- *  The UI reads the stable `code` structurally (never this class), so the
- *  presentation layer stays independent of the Remote adapter. */
-export class RecordDeleteUnconfirmedError extends Error {
-  readonly code = RECORD_DELETE_UNCONFIRMED_CODE
-
-  constructor(detail: string) {
-    super(`the stored credential record delete outcome is unconfirmed: ${detail}`)
-    this.name = 'RecordDeleteUnconfirmedError'
-  }
-}
-
-class RemoteCredentialConfig implements CredentialConfig {
-  private readonly credentials: RemoteCredentialsRemotes
-  private readonly records: PiTuiCredentialRecordsNamespace | undefined
-  private readonly generation: RemoteConnectionGenerationSource
-  private readonly on: RemoteConfigEventsSource['$on']
-  private readonly writeLifetime: RemoteConfigWriteLifetime
-  /** Every active listener subscription, so dispose() releases them once. */
-  private readonly active = new Set<() => void>()
-
-  constructor(
-    credentials: RemoteCredentialsRemotes,
-    records: PiTuiCredentialRecordsNamespace | undefined,
-    on: RemoteConfigEventsSource['$on'],
-    generation: RemoteConnectionGenerationSource,
-    writeLifetime: RemoteConfigWriteLifetime,
-  ) {
-    this.credentials = credentials
-    this.records = records
-    this.on = on
-    this.generation = generation
-    this.writeLifetime = writeLifetime
-  }
-
-  available(): boolean {
-    return this.generation.getSnapshot() !== undefined
-  }
-
-  /**
-   * The generation fence for READ results: a Remote async read must re-check
-   * the Connection generation before it can mutate visible state, so a
-   * describe that completed against a replaced Host is never presented as
-   * the current configuration.
-   *
-   * It is NOT applied to the credential WRITES: once `set`/`unset` has been
-   * dispatched, its settlement is a real Host fact classified from the Host
-   * result alone (frozen §9.1 "Host settlements stay real"; M3-6 PR2 §16.3
-   * "DO NOT reinterpret solely from B"). A generation replacement after
-   * dispatch loses only the old surface's presentation ownership.
-   */
-  private fence(captured: RemoteConnectionGeneration | undefined): void {
-    if (captured === undefined || !Object.is(captured, this.generation.getSnapshot())) {
-      throw new SupersededReadError('the credential result belongs to a replaced Connection generation')
-    }
-  }
-
-  /**
-   * The PRE-dispatch gate for the credential writes: with no current
-   * Connection generation the write provably never left (§9.3 pre-dispatch
-   * unavailable). Nothing is checked after dispatch.
-   */
-  private requireDispatchableGeneration(): void {
-    if (this.generation.getSnapshot() === undefined) {
-      throw new SupersededReadError('the credential write was not dispatched: no current Connection generation')
-    }
-  }
-
-  async setReference(ref: string, secret: string): Promise<void> {
-    this.requireDispatchableGeneration()
-    // Accepted-work lifetime: a dispatched credential write is persisted Host
-    // configuration too, so the Client reload gate must observe it.
-    const endWrite = this.writeLifetime.begin()
-    try {
-      const result = await settledResult(this.credentials.set(ref, secret))
-      // DISPATCHED: the Host result is the settlement authority — never
-      // reclassified because the transport generation rolled over.
-      if (!result.ok) throw new Error(`credentials.set(${ref}) failed: ${remoteFailureMessage(result.error)}`)
-    } finally {
-      endWrite()
-    }
-  }
-
-  async unsetReference(ref: string): Promise<void> {
-    this.requireDispatchableGeneration()
-    const endWrite = this.writeLifetime.begin()
-    try {
-      const result = await settledResult(this.credentials.unset(ref))
-      if (!result.ok) throw new Error(`credentials.unset(${ref}) failed: ${remoteFailureMessage(result.error)}`)
-    } finally {
-      endWrite()
-    }
-  }
-
-  async describeReference(ref: string): Promise<{ configured: boolean; source?: string }> {
-    const captured = this.generation.getSnapshot()
-    const result = await settledResult(this.credentials.describe([ref]))
-    // A read from a replaced Host must not be presented as the current
-    // configuration (the /logout picker degrades a throwing describe to
-    // "not configured" — fail closed, never a stale row).
-    this.fence(captured)
-    if (!result.ok) throw new Error(`credentials.describe(${ref}) failed: ${remoteFailureMessage(result.error)}`)
-    const info = result.value?.[ref]
-    if (info === undefined) return { configured: false }
-    return {
-      configured: info.configured === true,
-      ...typeof info.source === 'string' ? { source: info.source } : {},
-    }
-  }
-
-  /**
-   * The official generated reference Remote never enumerates or deletes stored
-   * RECORDS (`credentials/describe|set|unset` address REFERENCE names only, and
-   * the two key grammars are disjoint). M6-1 F7B adds the private
-   * `piTuiCredentialRecords` namespace for exactly those two operations: a
-   * mounted namespace is the CAPABILITY, and the Host's official
-   * `ctx.credentials` store remains the metadata/delete authority. Without the
-   * namespace this method still REJECTS with a truthful message rather than
-   * faking an empty list.
-   */
-  async listRecords(): Promise<readonly { key: string; kind?: string }[]> {
-    const records = this.requireRecordsNamespace()
-    // The read belongs to the Host that answers it: with no current Connection
-    // generation there is nothing to ask, and a result that completes after a
-    // replacement must never be presented as the current Host's list.
-    const captured = this.generation.getSnapshot()
-    if (captured === undefined) {
-      throw new SupersededReadError('the stored credential record list was not read: no current Connection generation')
-    }
-    const result = await settledResult(records.list())
-    // The fence runs BEFORE the result branch: an OLD empty list, an old
-    // failure and an old success are all equally superseded.
-    this.fence(captured)
-    if (!result.ok) {
-      throw new Error(`piTuiCredentialRecords.list failed: ${remoteFailureMessage(result.error)}`)
-    }
-    // Detached, exact metadata only: any extra field or invalid row fails the
-    // whole result instead of being filtered into a false "complete" list.
-    const metadata: readonly CredentialRecordMetadata[] = parsePiTuiCredentialRecordList(result.value)
-    return metadata
-  }
-
-  recordsSupported(): boolean {
-    // The mounted private namespace IS the capability. It is NOT a claim that
-    // the Host store has records, that the Host is online, or that a delete can
-    // succeed: a mounted namespace whose read fails stays SUPPORTED with a
-    // failed read (the UI must not turn that into "cannot list records").
-    return this.records !== undefined
-  }
-
-  /**
-   * Delete exactly one record through the official Host store.
-   *
-   * The key is validated against the official wire grammar BEFORE dispatch, so
-   * an invalid key is never sent. Once dispatched, the call is bracketed by the
-   * accepted-write lifetime (a Client reload must observe it), made EXACTLY
-   * once, and never replayed. Only a definite pre-invocation refusal
-   * (`gateway/bad-request`) may be reported as a normal failure; a lost ACK,
-   * `gateway/cancelled`, `gateway/internal`, a transport throw or a result
-   * rejection all leave the commit unproven and surface as
-   * `RECORD_DELETE_UNCONFIRMED`.
-   */
-  async deleteRecord(key: string): Promise<void> {
-    const records = this.requireRecordsNamespace()
-    const exact = parsePiTuiCredentialRecordKey(key)
-    this.requireDispatchableGeneration()
-    const endWrite = this.writeLifetime.begin()
-    try {
-      const result = await settledResult(records.delete(exact))
-      if (result.ok) return
-      const code = remoteFailureCode(result.error)
-      const message = remoteFailureMessage(result.error)
-      if (code === 'gateway/bad-request') {
-        throw new Error(`piTuiCredentialRecords.delete(${exact}) was rejected: ${message}`)
-      }
-      throw new RecordDeleteUnconfirmedError(message)
-    } finally {
-      // Every path — success, definite refusal, unconfirmed, throw — releases
-      // the accepted-write lifetime exactly once.
-      endWrite()
-    }
-  }
-
-  /** The mounted record namespace, or the truthful capability refusal. */
-  private requireRecordsNamespace(): PiTuiCredentialRecordsNamespace {
-    const records = this.records
-    if (records === undefined) {
-      throw new Error(
-        'the Remote credentials backend cannot address stored credential records: the private record namespace is not mounted',
-      )
-    }
-    return records
-  }
-
-  onChanged(listener: () => void): () => void {
-    let disposed = false
-    const offReference = this.on('credentials/reference-updated', () => { listener() })
-    const offRecord = this.on('credentials/record-updated', () => { listener() })
-    const unsubscribe = (): void => {
-      // Disposed EXACTLY once: the returned disposer and dispose() may both
-      // run (teardown plus a caller's own cleanup) and must not double-off.
-      if (disposed) return
-      disposed = true
-      offReference()
-      offRecord()
-      this.active.delete(unsubscribe)
-    }
-    this.active.add(unsubscribe)
-    return unsubscribe
-  }
-
-  /** Release every active listener subscription exactly once. */
-  dispose(): void {
-    for (const unsubscribe of [...this.active]) unsubscribe()
   }
 }
 
@@ -2344,33 +1859,6 @@ class RemoteWebProviderConfig implements WebProviderConfig {
       capture.authority.webRevision,
       (web) => { this.guardProviderRestore(web, capture, 'fetch') },
     )
-  }
-}
-
-/** Detached provider facts for the Remote Models detail (the same semantic
- * projection as Direct's adapter). */
-function remoteProviderFactsOf(route: string, fallbackLabel: string, profile: unknown): ProviderProfileFacts {
-  if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) {
-    return { route, configured: profile !== undefined, displayName: fallbackLabel, models: [] }
-  }
-  const record = profile as Record<string, unknown>
-  const models = Array.isArray(record.models)
-    ? record.models.flatMap(entry => {
-        if (typeof entry === 'string') return [entry]
-        if (typeof entry === 'object' && entry !== null && typeof (entry as { id?: unknown }).id === 'string') {
-          return [(entry as { id: string }).id]
-        }
-        return []
-      })
-    : []
-  return {
-    route,
-    configured: true,
-    ...(typeof record.api === 'string' && record.api !== '' ? { api: record.api } : {}),
-    ...(typeof record.baseURL === 'string' && record.baseURL !== '' ? { baseURL: record.baseURL } : {}),
-    displayName: typeof record.displayName === 'string' && record.displayName !== '' ? record.displayName : fallbackLabel,
-    models,
-    ...(typeof record.apiKeyEnv === 'string' && record.apiKeyEnv !== '' ? { apiKeyEnv: record.apiKeyEnv } : {}),
   }
 }
 
