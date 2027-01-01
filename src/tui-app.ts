@@ -628,6 +628,57 @@ import {
   sameWorkSpanShape,
 } from './tui/app/transcript-values.ts'
 
+import {
+  deliveredFilesOverlayOptions,
+  editorInputEventOf,
+  leaderHint,
+  localShellHasHiddenBody,
+  localShellOutcomeSummary,
+  overlayOptionsOf,
+  releaseAbortBinding,
+  rollbackBlockingPresentation,
+  settle,
+  shellPrompt,
+  terminalCommand,
+} from './tui/app/overlay-input-helpers.ts'
+import {
+  applyRevealOwners,
+  blankRowContainerCollapseOwner,
+  compactClusterSignature,
+  compactWorkSignature,
+  focusLiveTurnOf,
+  normalTranscriptBlockHeight,
+  paintedSegmentsForSelection,
+  projectFullSearchSourceSnippet,
+  rowContainerPath,
+  searchPresentationSensitive,
+  searchTargetRendersNoOccurrence,
+  semanticSnapshotOf,
+  viewportAnchorIdentity,
+} from './tui/app/search-reveal-helpers.ts'
+import {
+  actionCardMapFor,
+  actionCardRowActionAt,
+  addContiguousTextRows,
+  bakesFoldedWidth,
+  blockDisplayText,
+  deliverableFieldRegionsOf,
+  deliverableRowActionAt,
+  fullscreenActionCardRowHits,
+  fullscreenDeliverableRowHits,
+  fullscreenRowEntry,
+  fullscreenTodoTop,
+  isModalInspectionSafeHit,
+  nearestRowContainer,
+  pureActionCardFenceMessage,
+  resolveFullscreenTranscriptCell,
+  resolvePaintedActionCardRowHit,
+  resolvePaintedDeliverableRowHit,
+  resolvePaintedImageRowHit,
+  userDisclosureHitAt,
+  workflowHitIdentity,
+} from './tui/app/transcript-hit-geometry.ts'
+
 export type {
   CompanionPanelFullscreenLease,
   CompanionPanelFullscreenOverlaySpec,
@@ -4741,30 +4792,6 @@ export class TuiApp {
   }
 
   /**
-   * P1-5: normalize raw terminal input into a SEMANTIC editor input event
-   * (the ONLY input shape a plugin editor ever sees — never raw terminal
-   * bytes). Terminal protocol decoding (legacy + Kitty CSI-u +
-   * modifyOtherKeys encodings) happens HERE in the host; a plugin editor
-   * behaves identically on every terminal.
-   *
-   * Classification:
-   * - bracketed paste (`\x1b[200~...\x1b[201~`, the fork re-wraps pastes
-   *   this way) → `{ kind: 'paste', text }`;
-   * - one key press (parseKey resolves legacy/CSI-u/modifyOtherKeys) →
-   *   `{ kind: 'key', key: NormalizedKey }`;
-   * - a plain printable run (multi-char chunk that is not a single key) →
-   *   `{ kind: 'text', text }`;
-   * - anything else (unparseable control sequences) → undefined (the host
-   *   keeps it; a plugin editor never sees it).
-   */
-  private editorInputEventOf(data: string): import('./extension/public-types.ts').EditorInputEvent | undefined {
-    // Phase 2: ONE shared classification (extension/internal/input-events.ts)
-    // serves the editor channel, the advanced captures and the advanced
-    // interactive components — never two decoders that can drift.
-    return normalizeInputEvent(data)
-  }
-
-  /**
    * P1-5: route one raw input through a REPLACEMENT editor as a SEMANTIC
    * event. The replacement hook receives {@link EditorInputEvent} — never
    * raw terminal bytes (the host decoded the protocol in
@@ -4791,7 +4818,7 @@ export class TuiApp {
   ): TuiInputListenerResult {
     const replacement = this.seatEditor().handleInput
     if (replacement === undefined) return undefined
-    const event = this.editorInputEventOf(data)
+    const event = editorInputEventOf(data)
     if (event === undefined) return undefined
     // A replacement editor owns this fresh key/text event. It cannot be the
     // second half of the Host's exit confirmation because app.exit.request
@@ -8630,7 +8657,7 @@ export class TuiApp {
     const selectionStart = nextSelection?.scrollRange?.startRow
     this.currentSearchPaintedSegments = nextSelection === undefined || selectionStart === undefined
       ? undefined
-      : this.paintedSegmentsForSelection(nextSelection, nextHit.firstTranscriptRow - selectionStart)
+      : paintedSegmentsForSelection(nextSelection, nextHit.firstTranscriptRow - selectionStart)
         ?.map(segment => ({ ...segment, documentRow: this.transcriptWelcomeHeight + segment.documentRow }))
     this.scrollToSearchTarget()
     this.requestRender()
@@ -8977,13 +9004,6 @@ export class TuiApp {
       },
       message,
     })
-  }
-
-  /** Whether a card's RENDERED ROWS (not just its expansion) depend on the
-   * search presentation target: the Workflow card grows a search-only context
-   * row and the PTC root's sub-call bodies can be search-forced open. */
-  private searchPresentationSensitive(message: TranscriptMessage): boolean {
-    return message.kind === 'workflow' || (message.kind === 'tool' && (message.subCalls?.length ?? 0) > 0)
   }
 
   /** The current search target's owner turn, but ONLY when collapsed Focus
@@ -10188,7 +10208,7 @@ export class TuiApp {
       this.revealResolution = resolution
       const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
       const expandedWorkOwners = new Set(workOwners)
-      this.applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
+      applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
       const blocks: TranscriptRenderBlock[] = [
         ...projectCompact(this.messages, {
           expandedWorkOwners,
@@ -10218,7 +10238,7 @@ export class TuiApp {
       this.revealResolution = resolution
       const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
       const expandedWorkOwners = new Set(workOwners)
-      this.applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
+      applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
       const substituted = this.applyContextClusters(blocks, clusterByMemberOf(structure))
       const final = this.materializeFocusWork(substituted)
       this.publishProjectionFacts(final, true)
@@ -10229,19 +10249,6 @@ export class TuiApp {
     const final = this.materializeTranscriptStructure(structure)
     this.publishProjectionFacts(final, false)
     return final
-  }
-
-  /** Apply the current temporary reveal's Work/cluster owners to the projection
-   * sets. The paths were resolved once for both requests. */
-  private applyRevealOwners(
-    path: SearchRevealPath | undefined,
-    workOwners: Set<TranscriptMessage>,
-    clusterOwners: Set<TranscriptMessage>,
-  ): void {
-    for (const owner of path ?? []) {
-      if (owner.kind === 'work') workOwners.add(owner.owner)
-      else if (owner.kind === 'context-cluster') clusterOwners.add(owner.owner)
-    }
   }
 
   /**
@@ -10735,7 +10742,7 @@ export class TuiApp {
     // not a later turn). If the projection still carries a LATER turn, keep the
     // preview next to its own turn instead.
     const last = blocks.at(-1)
-    const trailingTurn = last === undefined ? undefined : this.focusLiveTurnOf(last)
+    const trailingTurn = last === undefined ? undefined : focusLiveTurnOf(last)
     if (trailingTurn === undefined || trailingTurn === turn) return blocks.length
     // A later OPEN turn keeps the preview next to its own turn. An independent
     // trailing boundary of a COMPLETED/replay turn is a hard fence: fail open
@@ -11084,22 +11091,6 @@ export class TuiApp {
     return { kind: 'trailing-run', span: trailing }
   }
 
-  /** The outer-to-inner semantic container ancestry of one rendered block.
-   * Message/preview rows carry the path from the projection; a Focus Thought
-   * header, a Work header and a cluster header synthesize their own container.
-   * The row map never infers ancestry from neighboring geometry. */
-  private rowContainerPath(block: TranscriptRenderBlock): TranscriptContainerPath | undefined {
-    if (block.kind === 'message' || block.kind === 'streaming-tool-previews') {
-      return block.containerPath
-    }
-    if (block.kind === 'activity') return [{ kind: 'focus-root', turn: block.activity.turn }]
-    if (block.kind === 'work') return block.containerPath ?? [{ kind: 'work', owner: block.span.owner }]
-    if (block.kind === 'context-cluster') {
-      return block.containerPath ?? [{ kind: 'context-cluster', owner: block.cluster.owner }]
-    }
-    return undefined
-  }
-
   /** Render live Preparing rows with the formal tool identity, early summary
    * and exact UTF-8 argument bytes. The bounded scan prefix never reaches the
    * presentation layer. */
@@ -11239,38 +11230,6 @@ export class TuiApp {
     return `${activity.completed ? '1' : '0'}\u0000${activity.endedAt ?? ''}`
   }
 
-  private compactWorkSignature(
-    summary: CompactWorkSummary,
-    action: CompactActionPresentation | undefined,
-    preparingSummary: string | undefined,
-    showPreview: boolean,
-    clock: ActivityClock | undefined,
-    turnEpoch: string,
-  ): string {
-    const timing = summary.timing
-    return [
-      compactActionStatsSignature(summary.actionStats),
-      summary.think?.text ?? '',
-      summary.think?.running === true ? '1' : '0',
-      compactActionSignature(action),
-      preparingSummary ?? '',
-      timing === undefined ? '' : `${timing.startedAt}\u0000${timing.endedAt ?? ''}\u0000${timing.running ? '1' : '0'}`,
-      showPreview ? '1' : '0',
-      // The finalized Activity clock's STRUCTURAL facts: the start/end, the
-      // open/closed state and the canonical-trailing fact. The live DECISION's
-      // volatile inputs (live tail / displayed-subject running) stay
-      // render-time and deliberately do not churn this signature — but every
-      // structural fact the cached clock's `isLive` reads MUST be here, or a
-      // cached card keeps a stale liveness (e.g. a synthetic/untimed boundary
-      // row appended after an open span flips `trailing` without touching
-      // start/end).
-      clock === undefined
-        ? ''
-        : `${clock.startedAt}\u0000${clock.endedAt ?? ''}\u0000${clock.open ? '1' : '0'}\u0000${clock.trailing ? '1' : '0'}`,
-      turnEpoch,
-    ].join('\u0000')
-  }
-
   /** Get (or rebuild) the CompactWorkComponent for one span. The span OWNER
    * is the cache key (stable across content updates and rebuilds); the
    * signature covers the span-local facts the card renders. The live
@@ -11318,7 +11277,7 @@ export class TuiApp {
       || blockPreparingSummary !== undefined
       || clock?.isLive() === true
       || isTrueLatestWork
-    const signature = this.compactWorkSignature(summary, action, preparingSummary, showPreview, clock, this.workTurnEpoch(span.turn))
+    const signature = compactWorkSignature(summary, action, preparingSummary, showPreview, clock, this.workTurnEpoch(span.turn))
     const entry = this.workComponents.get(span.owner)
     if (entry !== undefined && sameWorkSpanShape(entry.span, span)
       && entry.expanded === expanded && entry.themeRev === this.themeRevision
@@ -11346,19 +11305,9 @@ export class TuiApp {
     return component
   }
 
-  /** The content signature of one cluster card: the structured member names
-   * its summary renders (never payload text). */
-  private compactClusterSignature(cluster: ContextCluster): string {
-    return cluster.members
-      .map(member => member.kind === 'system'
-        ? `${member.label ?? ''}|${contextPresentationKind(member) ?? ''}`
-        : '')
-      .join('\u0000')
-  }
-
   /** Get (or rebuild) the ContextClusterComponent for one cluster. */
   private contextClusterComponentFor(cluster: ContextCluster, expanded: boolean): ContextClusterComponent {
-    const signature = this.compactClusterSignature(cluster)
+    const signature = compactClusterSignature(cluster)
     const entry = this.contextClusterComponents.get(cluster.owner)
     if (entry !== undefined && sameContextClusterShape(entry.cluster, cluster)
       && entry.expanded === expanded && entry.themeRev === this.themeRevision
@@ -11446,7 +11395,7 @@ export class TuiApp {
       let deliverableRegions: ReadonlyArray<SearchSourceRegion> | undefined
       let workflowHits: ReadonlyArray<{ top: number; height: number; hit: WorkflowHit }> | undefined
       let userDisclosureHits: readonly UserDisclosureHit[] | undefined
-      const containerPath = this.rowContainerPath(block)
+      const containerPath = rowContainerPath(block)
       if (block.kind === 'pending-tail' && block.item.kind === 'user') {
         userDisclosureHits = this.userDisclosureHitsFor(component, {
           kind: 'pending',
@@ -11477,7 +11426,7 @@ export class TuiApp {
             rowEnd: region.rowEnd + offset,
           }))
         }
-        deliverableRegions = this.deliverableFieldRegionsOf(component, width, block.message)
+        deliverableRegions = deliverableFieldRegionsOf(component, width, block.message)
         const workflowInfo = this.workflowHitsByMessage.get(block.message)
         workflowHits = workflowInfo === undefined
           ? undefined
@@ -11652,7 +11601,7 @@ export class TuiApp {
       const entry = renderedBlocks[blockIndex]!
       const matches = this.renderedViewMatchesFor(entry, previous.query)
       entry.renderedViewMatches = matches
-      const height = this.normalTranscriptBlockHeight(entry, blockIndex, renderedBlocks.length)
+      const height = normalTranscriptBlockHeight(entry, blockIndex, renderedBlocks.length)
       if (height > 0) {
         for (let localMatchIndex = 0; localMatchIndex < matches.length; localMatchIndex += 1) {
           const match = matches[localMatchIndex]!
@@ -11757,53 +11706,6 @@ export class TuiApp {
     }
     entry.searchSelector = selector
     entry.searchSelection = selection
-  }
-
-  /** Display-only suppression of a "void" search target: the semantic corpus
-   * still contains the hidden marker line, but no painted row does. Suppress
-   * the anchor wash for that exact case only; the N/M navigation count and the
-   * raw search authority are deliberately unchanged.
-   */
-  private searchTargetRendersNoOccurrence(message: TranscriptMessage, query: string): boolean {
-    if (message.kind !== 'assistant') return false
-    const presentation = assistantVisualPresentation(message)
-    if (presentation === undefined || presentation.publications.length === 0) return false
-    const plan = planVisualPlacement({
-      text: message.text,
-      ...(message.content === undefined ? {} : { content: message.content }),
-      publications: presentation.publications,
-    })
-    // Reconstruct the SAME raw search-corpus text the folder indexes: all text
-    // ContentBlocks concatenated WITHOUT a separator (a query may legitimately
-    // cross an image/file block), minus only the consumed marker spans. Also
-    // include the delivered-file chunks, whose cross-chunk hits keep the
-    // message as their first-chunk owner. Suppression then means "this query
-    // exists ONLY inside hidden marker text", not merely "not in one planner
-    // piece".
-    const blocks = message.content ?? [{ type: 'text' as const, text: message.text }]
-    const markersByBlock = new Map<number, { start: number; end: number }[]>()
-    for (const piece of plan.pieces) {
-      if (piece.kind !== 'visual' || piece.blockIndex === null
-        || piece.markerStart === undefined || piece.markerEnd === undefined) continue
-      const markers = markersByBlock.get(piece.blockIndex) ?? []
-      markers.push({ start: piece.markerStart, end: piece.markerEnd })
-      markersByBlock.set(piece.blockIndex, markers)
-    }
-    let residual = ''
-    for (const [blockIndex, block] of blocks.entries()) {
-      if (block.type !== 'text') continue
-      let cursor = 0
-      for (const marker of (markersByBlock.get(blockIndex) ?? []).sort((left, right) => left.start - right.start)) {
-        residual += block.text.slice(cursor, marker.start)
-        cursor = marker.end
-      }
-      residual += block.text.slice(cursor)
-    }
-    if (message.deliverables !== undefined) {
-      for (const file of message.deliverables) residual += ` ${file.path} ${file.description ?? ''}`
-    }
-    const normalize = (value: string): string => value.replace(/\s+/gu, ' ').trim().toLowerCase()
-    return !normalize(residual).includes(normalize(query))
   }
 
   /** Publish (or clear) the CURRENT render epoch's Source-only notice. The
@@ -11947,7 +11849,7 @@ export class TuiApp {
       && memo.query === target.query && memo.message === message && memo.text === message.text) {
       return memo.snippet
     }
-    const snippet = this.projectFullSearchSourceSnippet(target, message)
+    const snippet = projectFullSearchSourceSnippet(target, message)
     this.searchSourceSnippetMemo = {
       revision: this.searchPresentationRevision,
       query: target.query,
@@ -11956,38 +11858,6 @@ export class TuiApp {
       snippet,
     }
     return snippet
-  }
-
-  private projectFullSearchSourceSnippet(
-    target: TranscriptSearchPresentationTarget,
-    message: Extract<TranscriptMessage, { kind: 'user' | 'thinking' }>,
-  ): string | undefined {
-    const range = target.match.normalizedSourceRange
-    if (range === undefined) return undefined
-    if (message.text.length > SNIPPET_MAX_SOURCE_LENGTH) return undefined
-    const normalizedQuery = target.query.trim().toLowerCase()
-    if (normalizedQuery === '') return undefined
-    if (message.text.toLowerCase().slice(range.start, range.end) !== normalizedQuery) return undefined
-    const rawRange = rawSourceRangeForNormalizedMatch(message.text, range)
-    if (rawRange === undefined) return undefined
-    const displayStart = snippetStartBefore(message.text, rawRange.start, 12)
-    const displayEnd = snippetEndAfter(message.text, rawRange.end, 12)
-    // The guard is the displayed window EXPANDED to whole whitespace-delimited
-    // tokens: a twelve-grapheme window can split an address/URL/path into a
-    // fragment the classifier would miss, so the classifier must see the whole
-    // token that overlaps the displayed context.
-    const guardStart = snippetTokenStart(message.text, displayStart)
-    const guardEnd = snippetTokenEnd(message.text, displayEnd)
-    if (guardStart === undefined || guardEnd === undefined) return undefined
-    if (!searchSourceSnippetTextIsSafe(message.text.slice(guardStart, guardEnd))) return undefined
-    const rawSnippet = message.text.slice(displayStart, displayEnd)
-    // BOTH the raw display window and the projected single row must be safe:
-    // the raw one proves there is no escape/control span hiding in what would
-    // be displayed, the projected one proves the display row itself.
-    if (!searchSourceSnippetTextIsSafe(rawSnippet)) return undefined
-    const line = sanitizedPhysicalLine(rawSnippet)
-    if (!searchSourceSnippetTextIsSafe(line)) return undefined
-    return line
   }
 
   /** The rendered search presentation of ONE block while a search is active.
@@ -12037,7 +11907,7 @@ export class TuiApp {
       // path/description hit has no rendered occurrence when its folded tail is
       // collapsed but is a fully legitimate anchor target; never suppress it.
       && target.match.source.kind === 'message'
-      && this.searchTargetRendersNoOccurrence(block.message, target.query)) {
+      && searchTargetRendersNoOccurrence(block.message, target.query)) {
       // The source text IS consumed by the card's own Visual rendering: this is
       // the ONE non-Assistant NOT_PAINTED evidence, and the notice must reach it
       // even though the block owns no semantic occurrence. Only the REAL card
@@ -12370,7 +12240,7 @@ export class TuiApp {
       // so its result body starts at row 2. This is a position-only hint, never
       // an exact channel; the structural predicate avoids mistaking a result
       // line that merely STARTS with `$ ` for the call row.
-      const commandRow = isLocalShellCard(message) || this.terminalCommand(message.name, message.args) !== ''
+      const commandRow = isLocalShellCard(message) || terminalCommand(message.name, message.args) !== ''
       const rowStart = commandRow ? 2 : 1
       // PTC sub-call rows belong to their own cards/sources, not to the root
       // result body: clamp the position-only hint before the first sub-call.
@@ -12452,59 +12322,6 @@ export class TuiApp {
     }))
   }
 
-  /** The PROVEN path/description regions of an assistant card's delivered-files
-   * tail. The owning component records each field's row/column span on render;
-   * the walker only adds the component's block-relative offset (prior children
-   * heights), so the geometry belongs to the CURRENT render output. */
-  private deliverableFieldRegionsOf(
-    component: Component,
-    width: number,
-    message: TranscriptMessage,
-  ): ReadonlyArray<SearchSourceRegion> | undefined {
-    if (message.kind !== 'assistant' || message.deliverables === undefined || message.deliverables.length === 0) return undefined
-    if (!(component instanceof Container)) return undefined
-    let row = 0
-    for (const child of component.children) {
-      if (child instanceof DeliveredFilesComponent) {
-        child.render(width)
-        const regions: SearchSourceRegion[] = []
-        for (const span of child.lastFieldSpans) {
-          // The path is RELATIVIZED (a dropped raw prefix shifts every
-          // ordinal): position-only, anchor the path row.
-          if (span.pathEnd > span.pathStart) {
-            regions.push({
-              sourceKey: transcriptSearchSourceKey({ kind: 'assistant-deliverable', index: span.index, field: 'path' }),
-              anchorRow: row + span.pathRow,
-              rowStart: row + span.pathRow,
-              rowEnd: row + span.pathRow + 1,
-              columns: { startCol: span.pathStart, endCol: span.pathEnd },
-              enumerable: false,
-            })
-          }
-          // The description is rendered verbatim but WRAPPED: `wrapTextWithAnsi`
-          // hard-breaks over-wide tokens, and the rendered matcher turns every
-          // physical line boundary into a space — so a raw occurrence can
-          // disappear and a surviving one would be renumbered. Anchor at the
-          // first description row; never enumerate.
-          const first = span.descriptionRows[0]
-          const last = span.descriptionRows[span.descriptionRows.length - 1]
-          if (first !== undefined && last !== undefined) {
-            regions.push({
-              sourceKey: transcriptSearchSourceKey({ kind: 'assistant-deliverable', index: span.index, field: 'description' }),
-              anchorRow: row + first.row,
-              rowStart: row + first.row,
-              rowEnd: row + last.row + 1,
-              enumerable: false,
-            })
-          }
-        }
-        return regions
-      }
-      row += child.render(width).length
-    }
-    return undefined
-  }
-
   /** The visible long-user disclosure hit range of a long-user bubble
    * (durable or pending): the WHOLE bubble BODY is the local disclosure
    * surface in either state — a plain single click anywhere on a collapsed
@@ -12579,7 +12396,7 @@ export class TuiApp {
           rowStart: region.rowStart + (rendered.length - subCallInfo.total),
           rowEnd: region.rowEnd + (rendered.length - subCallInfo.total),
         }))
-      const deliverableRegions = this.deliverableFieldRegionsOf(entry.component, width, entry.block.message)
+      const deliverableRegions = deliverableFieldRegionsOf(entry.component, width, entry.block.message)
       const workflowInfo = this.workflowHitsByMessage.get(entry.block.message)
       const workflowHits = workflowInfo === undefined
         ? undefined
@@ -12600,31 +12417,6 @@ export class TuiApp {
         ...(userDisclosureHits === undefined ? { userDisclosureHits: undefined } : { userDisclosureHits }),
       }
     })
-  }
-
-  /** The semantic turn owner of a rendered block. Do not use the Focus
-   * collapse owner here: that marker is an interaction target, not turn
-   * membership, and final assistant rows deliberately have no marker. */
-  private focusLiveTurnOf(block: TranscriptRenderBlock): number | undefined {
-    if (block.kind === 'activity') return block.activity.turn
-    if (block.kind === 'streaming-tool-previews') return block.turn
-    if (block.kind === 'pending-tail') return undefined
-    if (block.kind === 'inherited-history-fold') return undefined
-    if (block.kind === 'work') return block.span.turn
-    if (block.kind === 'context-cluster') return block.cluster.turn
-    return 'turn' in block.message ? block.message.turn : undefined
-  }
-
-  /** The normal physical height charged to one rendered block, preserving the
-   * existing zero-row and original-index Spacer rules exactly. */
-  private normalTranscriptBlockHeight(
-    entry: RenderedTranscriptBlock,
-    index: number,
-    total: number,
-  ): number {
-    if (entry.rendered.length === 0 && !entry.truncatedMarker) return 0
-    const trailing = index < total - 1 ? 1 : 0
-    return entry.rendered.length + (entry.truncatedMarker ? 1 : 0) + trailing
   }
 
   /** Drop presentation floors and their measured padding. */
@@ -12657,10 +12449,10 @@ export class TuiApp {
     const scroll = this.fullscreenScroll
     if (!this.focusLivePaddingEnabled() || scroll === undefined) return this.focusLivePaddingRows
 
-    const heights = renderedBlocks.map((entry, index) => this.normalTranscriptBlockHeight(entry, index, renderedBlocks.length))
+    const heights = renderedBlocks.map((entry, index) => normalTranscriptBlockHeight(entry, index, renderedBlocks.length))
     const groups = new Map<number, { activity?: TurnActivity; indices: number[] }>()
     for (let index = 0; index < renderedBlocks.length; index += 1) {
-      const turn = this.focusLiveTurnOf(renderedBlocks[index]!.block)
+      const turn = focusLiveTurnOf(renderedBlocks[index]!.block)
       if (turn === undefined) continue
       let group = groups.get(turn)
       if (group === undefined) {
@@ -12714,34 +12506,6 @@ export class TuiApp {
     return this.focusLivePaddingRows
   }
 
-  /** Build one row-map entry from the shared rendered metadata. */
-  private fullscreenRowEntry(
-    entry: RenderedTranscriptBlock,
-    height: number,
-    hasTrailingSpacer: boolean,
-  ): FullscreenRowEntry {
-    const block = entry.block
-    return {
-      ...(block.kind === 'message' ? { message: block.message } : block.kind === 'activity' ? { activity: block.activity } : {}),
-      ...(block.kind === 'pending-tail' ? { pendingKey: pendingTailRowKey(block.item) } : {}),
-      ...(block.kind === 'work' ? { workOwner: block.span.owner } : {}),
-      ...(block.kind === 'context-cluster' ? { clusterOwner: block.cluster.owner } : {}),
-      ...(block.kind === 'inherited-history-fold'
-        ? { inheritedFoldSideId: block.sideSessionId, inheritedFolded: block.folded }
-        : {}),
-      ...(entry.containerPath === undefined ? {} : { containerPath: entry.containerPath }),
-      height,
-      attachments: entry.attachments,
-      visuals: entry.visuals,
-      deliverables: entry.deliverables,
-      actionCards: entry.actionCards,
-      ...(entry.subCallHits === undefined ? {} : { subCallHits: entry.subCallHits }),
-      ...(entry.workflowHits === undefined ? {} : { workflowHits: entry.workflowHits }),
-      ...(entry.userDisclosureHits === undefined ? {} : { userDisclosureHits: entry.userDisclosureHits }),
-      hasTrailingSpacer,
-    }
-  }
-
   /** Resolve the CURRENT target's search range against the live viewport. An
    * auxiliary target carries every eligible visible candidate; prefer one the
    * user can already see and that the Search overlay does not cover, then fall
@@ -12781,7 +12545,7 @@ export class TuiApp {
     const startRow = blockContentRow + (chosen?.row ?? fallback!.startRow)
     const endRow = blockContentRow + (chosen?.row ?? fallback!.endRow)
     const segments = chosen === undefined
-      ? this.paintedSegmentsForSelection(selection, blockContentRow)
+      ? paintedSegmentsForSelection(selection, blockContentRow)
       : [{ documentRow: blockContentRow + chosen.row, startCol: chosen.startCol, endCol: chosen.endCol }]
     return { range: { startRow, endRow }, segments }
   }
@@ -12802,12 +12566,12 @@ export class TuiApp {
     let transcriptRow = 0
     let pendingSelection: { selection: RenderedSearchSelection; blockContentRow: number } | undefined
     renderedBlocks.forEach((entry, index) => {
-      const height = this.normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
+      const height = normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
       if (entry.searchSelection?.scrollRange !== undefined) {
         pendingSelection = { selection: entry.searchSelection, blockContentRow: transcriptRow }
       }
       if (height === 0) {
-        rows.push(this.fullscreenRowEntry(entry, 0, false))
+        rows.push(fullscreenRowEntry(entry, 0, false))
       } else {
         if (mount) {
           const gutter = new TranscriptGutterComponent(entry.mountedComponent ?? entry.component)
@@ -12821,7 +12585,7 @@ export class TuiApp {
             this.messagesView.addChild(new Spacer())
           }
         }
-        rows.push(this.fullscreenRowEntry(entry, height, index < renderedBlocks.length - 1))
+        rows.push(fullscreenRowEntry(entry, height, index < renderedBlocks.length - 1))
       }
       const padding = paddingRows.get(index) ?? 0
       if (padding > 0) {
@@ -13208,11 +12972,11 @@ export class TuiApp {
     let pendingSelection: { selection: RenderedSearchSelection; blockContentRow: number } | undefined
     for (let index = 0; index < renderedBlocks.length; index += 1) {
       const entry = renderedBlocks[index]!
-      const height = this.normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
+      const height = normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
       if (entry.searchSelection?.scrollRange !== undefined) {
         pendingSelection = { selection: entry.searchSelection, blockContentRow: transcriptRow }
       }
-      rows.push(this.fullscreenRowEntry(entry, height, height > 0 && index < renderedBlocks.length - 1))
+      rows.push(fullscreenRowEntry(entry, height, height > 0 && index < renderedBlocks.length - 1))
       const padding = paddingRows.get(index) ?? 0
       if (padding > 0) rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], actionCards: [], hasTrailingSpacer: false })
       transcriptRow += height + padding
@@ -13240,25 +13004,6 @@ export class TuiApp {
     this.searchSourceNotice = undefined
     this.searchExactChannelAvailable = undefined
     this.searchSourceSnippetMemo = undefined
-  }
-
-  /** The proven cells of one current search selection, in block-relative
-   * DOCUMENT rows (the welcome offset is added by the caller). A selection with
-   * no proven cells returns `undefined`, which makes the occlusion solver fall
-   * back to the conservative full-width anchor rows — never to guessed columns. */
-  private paintedSegmentsForSelection(
-    selection: RenderedSearchSelection,
-    blockContentRow: number,
-  ): readonly PaintedTargetSegment[] | undefined {
-    const segments = (selection.exactPaintedSegments?.length ?? 0) > 0
-      ? selection.exactPaintedSegments
-      : selection.selectedIndex >= 0 ? selection.matches[selection.selectedIndex]?.segments : undefined
-    if (segments === undefined) return undefined
-    return segments.map(segment => ({
-      documentRow: blockContentRow + segment.row,
-      startCol: segment.startCol,
-      endCol: segment.endCol,
-    }))
   }
 
   /** The real overlay rectangle in the SAME 0-based screen units as
@@ -13663,7 +13408,7 @@ export class TuiApp {
       let rowTop = welcomeHeight
       let candidate: TranscriptViewportAnchorPoint | undefined
       for (const entry of this.messageRows) {
-        const identity = this.viewportAnchorIdentity(entry)
+        const identity = viewportAnchorIdentity(entry)
         const { rowKind, turn } = identity
         const occurrence = identity.occurrenceKey === undefined ? 0 : (occurrences.get(identity.occurrenceKey) ?? 0)
         if (identity.occurrenceKey !== undefined) occurrences.set(identity.occurrenceKey, occurrence + 1)
@@ -13700,31 +13445,6 @@ export class TuiApp {
     }
   }
 
-  /** The viewport-anchor identity of one row-map entry. Shared by the capture
-   * and the restore walk so both sides compute the EXACT same kind/turn/
-   * occurrence triple (a Compact Work span and a Context cluster are distinct
-   * kinds; several of them can share one turn). */
-  private viewportAnchorIdentity(entry: FullscreenRowEntry): {
-    rowKind: TranscriptViewportAnchorPoint['rowKind']
-    turn: number | undefined
-    occurrenceKey: string | undefined
-  } {
-    if (entry.pendingKey !== undefined) {
-      return { rowKind: 'pending-user', turn: undefined, occurrenceKey: `pending-user:${entry.pendingKey}` }
-    }
-    const rowKind: TranscriptViewportAnchorPoint['rowKind'] = entry.workOwner !== undefined
-      ? 'work'
-      : entry.clusterOwner !== undefined
-        ? 'context-cluster'
-        : entry.activity === undefined ? 'message' : 'activity'
-    const turn = entry.message !== undefined && 'turn' in entry.message
-      ? entry.message.turn
-      : entry.activity?.turn
-        ?? (entry.workOwner !== undefined && 'turn' in entry.workOwner ? entry.workOwner.turn : undefined)
-        ?? (entry.clusterOwner !== undefined && 'turn' in entry.clusterOwner ? entry.clusterOwner.turn : undefined)
-    return { rowKind, turn, occurrenceKey: turn === undefined ? undefined : `${rowKind}:${turn}` }
-  }
-
   /** Restore a previously captured visual position after the transcript
    * projection changes. Paging toward older turns keeps the old top edge;
    * paging toward newer turns keeps the old bottom edge. If the preferred
@@ -13746,7 +13466,7 @@ export class TuiApp {
       const occurrences = new Map<string, number>()
       let rowTop = welcomeHeight
       for (const entry of this.messageRows) {
-        const identity = this.viewportAnchorIdentity(entry)
+        const identity = viewportAnchorIdentity(entry)
         const { rowKind, turn } = identity
         const occurrence = identity.occurrenceKey === undefined ? 0 : (occurrences.get(identity.occurrenceKey) ?? 0)
         if (identity.occurrenceKey !== undefined) occurrences.set(identity.occurrenceKey, occurrence + 1)
@@ -14055,8 +13775,8 @@ export class TuiApp {
         hits: this.fullscreenRowHits(entry, index),
         ...(entry.attachments.length === 0 ? {} : { imageHits: this.fullscreenImageRowHits(entry) }),
         ...(entry.visuals.length === 0 ? {} : { visualHits: this.fullscreenVisualRowHits(entry) }),
-        ...(entry.deliverables.length === 0 ? {} : { deliverableHits: this.fullscreenDeliverableRowHits(entry) }),
-        ...(entry.actionCards.length === 0 ? {} : { actionCardHits: this.fullscreenActionCardRowHits(entry) }),
+        ...(entry.deliverables.length === 0 ? {} : { deliverableHits: fullscreenDeliverableRowHits(entry) }),
+        ...(entry.actionCards.length === 0 ? {} : { actionCardHits: fullscreenActionCardRowHits(entry) }),
       }))
       hitsEnd = this.scrollProfiler.enabled ? performance.now() : 0
     } else {
@@ -14468,69 +14188,6 @@ export class TuiApp {
     return rows
   }
 
-  /** The painted delivered-files action cells of one row-map entry (PR1):
-   * each painted `Details` / `Browse all` verb keeps its EXACT cell range and
-   * hit identity; the snapshot describes only what the user actually saw. */
-  private fullscreenDeliverableRowHits(entry: FullscreenRowEntry): ReadonlyArray<FullscreenDeliverableRowHit> {
-    const byRow = new Map<number, Array<{ startCol: number; endCol: number; hitId: string }>>()
-    for (const hit of entry.deliverables) {
-      const segments = byRow.get(hit.row) ?? []
-      segments.push({ startCol: hit.startCol, endCol: hit.endCol, hitId: hit.hitId })
-      byRow.set(hit.row, segments)
-    }
-    return [...byRow].map(([row, segments]) => ({ row, segments }))
-  }
-
-  /** Resolve ONE painted delivered-files descriptor against a press/release
-   * column. A row listed here NEVER falls through to the card/container
-   * ladder: a cell outside every painted verb resolves `inert`. `undefined`
-   * means the row carries no delivered-files descriptor. */
-  private resolvePaintedDeliverableRowHit(
-    hits: ReadonlyArray<FullscreenDeliverableRowHit> | undefined,
-    inMessage: number,
-    x: number,
-  ): { hitId: string; span: { startCol: number; endCol: number } } | undefined {
-    const hit = hits?.find(candidate => candidate.row === inMessage)
-    if (hit === undefined) return undefined
-    for (const segment of hit.segments) {
-      if (segment.endCol > segment.startCol && x >= segment.startCol && x < segment.endCol) {
-        return { hitId: segment.hitId, span: { startCol: segment.startCol, endCol: segment.endCol } }
-      }
-    }
-    const first = hit.segments[0]
-    return first === undefined
-      ? { hitId: 'inert', span: { startCol: 0, endCol: 0 } }
-      : { hitId: 'inert', span: { startCol: first.startCol, endCol: first.endCol } }
-  }
-
-  private fullscreenActionCardRowHits(entry: FullscreenRowEntry): ReadonlyArray<FullscreenActionCardRowHit> {
-    const byRow = new Map<number, Array<{ startCol: number; endCol: number; hitId: string }>>()
-    for (const hit of entry.actionCards) {
-      const segments = byRow.get(hit.row) ?? []
-      segments.push({ startCol: hit.startCol, endCol: hit.endCol, hitId: hit.hitId })
-      byRow.set(hit.row, segments)
-    }
-    return [...byRow].map(([row, segments]) => ({ row, segments }))
-  }
-
-  private resolvePaintedActionCardRowHit(
-    hits: ReadonlyArray<FullscreenActionCardRowHit> | undefined,
-    inMessage: number,
-    x: number,
-  ): { hitId: string; span: { startCol: number; endCol: number } } | undefined {
-    const hit = hits?.find(candidate => candidate.row === inMessage)
-    if (hit === undefined) return undefined
-    for (const segment of hit.segments) {
-      if (segment.endCol > segment.startCol && x >= segment.startCol && x < segment.endCol) {
-        return { hitId: segment.hitId, span: { startCol: segment.startCol, endCol: segment.endCol } }
-      }
-    }
-    const first = hit.segments[0]
-    return first === undefined
-      ? { hitId: 'inert', span: { startCol: 0, endCol: 0 } }
-      : { hitId: 'inert', span: { startCol: first.startCol, endCol: first.endCol } }
-  }
-
   private triggerActionCardAction(cardId: ActionCardId, action: ActionCardAction): void {
     if (this.disposed || this.viewerMode !== undefined || this.sideMode !== undefined) return
     const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
@@ -14563,29 +14220,6 @@ export class TuiApp {
       ? entry.viewModel.headerAction
       : entry.viewModel.actions.find(candidate => candidate.id === actionId)
     if (action !== undefined) this.triggerActionCardAction(cardId, action)
-  }
-
-  /** Resolve ONE painted image descriptor against a press/release column. A
-   * row listed in the image descriptors NEVER falls through to the card or
-   * container ladder: an info row outside its control span resolves `inert`
-   * (plan §6.2). `undefined` means the row carries no image descriptor. */
-  private resolvePaintedImageRowHit(
-    imageHits: ReadonlyArray<FullscreenImageRowHit> | undefined,
-    inMessage: number,
-    x: number,
-  ): { hitId: string; span: { startCol: number; endCol: number } } | undefined {
-    const hit = imageHits?.find(candidate => candidate.row === inMessage)
-    if (hit === undefined) return undefined
-    if (hit.kind === 'body') {
-      const bodySpan = { startCol: 0, endCol: hit.controlEndCol }
-      if (hit.controlEndCol <= 0 || x >= hit.controlEndCol) return { hitId: 'inert', span: bodySpan }
-      return { hitId: hit.hitId, span: bodySpan }
-    }
-    const span = { startCol: hit.controlStartCol, endCol: hit.controlEndCol }
-    if (span.endCol > span.startCol && x >= span.startCol && x < span.endCol) {
-      return { hitId: hit.hitId, span }
-    }
-    return { hitId: 'inert', span }
   }
 
   /** The painted published-visual cells of one row-map entry (PR2.5): each
@@ -14729,70 +14363,6 @@ export class TuiApp {
     return undefined
   }
 
-  /** Resolve one LIVE image row against a column (Image UX PR2): the info
-   * row only acts inside its painted control span (otherwise inert), every
-   * visible body row is the occurrence's view target. `undefined` means this
-   * row carries no image occurrence. */
-  /** The delivered-files action under one live cell: the card's painted verb,
-   * or `inert` when the row is a tail row but the cell is not a verb (the
-   * card's own disclosure ladder must not receive it). */
-  private deliverableRowActionAt(
-    entry: Readonly<{ deliverables: ReadonlyArray<TranscriptDeliverableHit> }>,
-    inMessage: number,
-    x: number,
-  ):
-    | {
-        readonly hitId: string
-        readonly kind: 'browse' | 'details' | 'inert'
-        readonly fileIndex?: number
-        readonly span: { startCol: number; endCol: number }
-      }
-    | undefined {
-    const hit = entry.deliverables.find(candidate => candidate.row === inMessage)
-    if (hit === undefined) return undefined
-    const span = { startCol: hit.startCol, endCol: hit.endCol }
-    if (span.endCol <= span.startCol || x < span.startCol || x >= span.endCol) {
-      return { hitId: 'inert', kind: 'inert', span }
-    }
-    return {
-      hitId: hit.hitId,
-      kind: hit.action,
-      ...(hit.fileIndex === undefined ? {} : { fileIndex: hit.fileIndex }),
-      span,
-    }
-  }
-
-  /** Resolve one LIVE Action Card tail row against a column. A row carrying a
-   * card descriptor never falls through to the card/container toggle ladder. */
-  private actionCardRowActionAt(
-    entry: Readonly<{ actionCards: ReadonlyArray<TranscriptActionCardHit> }>,
-    inMessage: number,
-    x: number,
-  ):
-    | {
-        readonly hitId: string
-        readonly kind: 'action' | 'inert'
-        readonly cardId?: ActionCardId
-        readonly actionId?: string
-        readonly span: { startCol: number; endCol: number }
-      }
-    | undefined {
-    const rowHits = entry.actionCards.filter(candidate => candidate.row === inMessage)
-    if (rowHits.length === 0) return undefined
-    for (const hit of rowHits) {
-      const span = { startCol: hit.startCol, endCol: hit.endCol }
-      if (span.endCol > span.startCol && x >= span.startCol && x < span.endCol) {
-        return { hitId: hit.hitId, kind: 'action', cardId: hit.cardId, actionId: hit.actionId, span }
-      }
-    }
-    const first = rowHits[0]!
-    return {
-      hitId: 'inert',
-      kind: 'inert',
-      span: { startCol: first.startCol, endCol: first.endCol },
-    }
-  }
-
   private imageRowActionAt(
     entry: Readonly<{ attachments: ReadonlyArray<TranscriptImageHit> }>,
     inMessage: number,
@@ -14875,7 +14445,7 @@ export class TuiApp {
     // entry (the pending status line) is INERT so chrome never becomes an
     // implicit button.
     if (entry.userDisclosureHits !== undefined) {
-      const hit = this.userDisclosureHitAt(entry, inMessage)
+      const hit = userDisclosureHitAt(entry, inMessage)
       return hit === undefined ? 'inert' : this.userDisclosureHitIdentity(hit)
     }
     if (entry.inheritedFoldSideId !== undefined) {
@@ -14885,7 +14455,7 @@ export class TuiApp {
     // semantic container of this row and the next VISIBLE row (the boundary
     // spacer is unclaimed → inert).
     if (entry.hasTrailingSpacer && inMessage === entry.height - 1) {
-      const owner = this.blankRowContainerCollapseOwner(entry, nextVisible)
+      const owner = blankRowContainerCollapseOwner(entry, nextVisible)
       return owner === undefined ? 'inert' : this.containerCollapseHitIdentity(owner)
     }
     // A Focus Thought block: the whole rendered block toggles the turn.
@@ -14911,7 +14481,7 @@ export class TuiApp {
     // owner/card branch).
     if (entry.workflowHits !== undefined) {
       const hit = entry.workflowHits.find(candidate => inMessage >= candidate.top && inMessage < candidate.top + candidate.height)
-      if (hit !== undefined) return this.workflowHitIdentity(hit.hit)
+      if (hit !== undefined) return workflowHitIdentity(hit.hit)
       return 'inert'
     }
     // Image occurrence rows: the info row's right-edge control folds THIS
@@ -14928,14 +14498,14 @@ export class TuiApp {
     // Delivered files (PR1): a painted `Details` / `Browse all` verb is its own
     // action surface; every other cell of a tail row is inert so it can never
     // fold the Assistant card.
-    const deliverableAction = this.deliverableRowActionAt(entry, inMessage, x)
+    const deliverableAction = deliverableRowActionAt(entry, inMessage, x)
     if (deliverableAction !== undefined) return deliverableAction.hitId
-    const actionCardAction = this.actionCardRowActionAt(entry, inMessage, x)
+    const actionCardAction = actionCardRowActionAt(entry, inMessage, x)
     if (actionCardAction !== undefined) return actionCardAction.hitId
     // Nearest semantic container from the PROJECTED ancestry: a foldable card
     // toggles ITSELF; every other process row collapses the nearest container
     // (nested Work beats the outer Thought).
-    const container = this.nearestRowContainer(entry)
+    const container = nearestRowContainer(entry)
     if (container !== undefined) {
       if (isFoldableMessageDisclosure(message)) return `message:disclosure:${token}`
       return this.containerCollapseHitIdentity(container)
@@ -14948,31 +14518,11 @@ export class TuiApp {
       : `message:toggle:${token}`
   }
 
-  /** The innermost projected container owner of one rendered row, or undefined
-   * when the row belongs to no container. */
-  private nearestRowContainer(entry: FullscreenRowEntry): TranscriptContainerOwner | undefined {
-    const path = entry.containerPath
-    return path === undefined || path.length === 0 ? undefined : path[path.length - 1]
-  }
-
   /** The per-row semantic hit identity of one container collapse target. */
   private containerCollapseHitIdentity(owner: TranscriptContainerOwner): string {
     if (owner.kind === 'focus-root') return `focus:collapse:${owner.turn}`
     if (owner.kind === 'work') return `work:collapse:${this.identityToken(owner.owner)}`
     return `cluster:collapse:${this.identityToken(owner.owner)}`
-  }
-
-  /** Resolve the long-user disclosure hit covering one entry-relative row,
-   * or undefined when that row is inert (the pending status line, the
-   * truncation marker row). The ONE resolver shared by the hit-identity map,
-   * the click path, and the modal inspection path. */
-  private userDisclosureHitAt(
-    entry: Readonly<{ userDisclosureHits?: ReadonlyArray<UserDisclosureHit> }>,
-    inMessage: number,
-  ): UserDisclosureHit | undefined {
-    const hits = entry.userDisclosureHits
-    if (hits === undefined) return undefined
-    return hits.find(hit => inMessage >= hit.startRow && inMessage < hit.endRow)
   }
 
   /** The press/release semantic identity of one long-user disclosure hit:
@@ -14985,23 +14535,6 @@ export class TuiApp {
       return `user:${hit.action}:${this.identityToken(hit.target.message)}`
     }
     return `pending-user:${hit.action}:${hit.target.key}`
-  }
-
-  /** The semantic identity of one Workflow card row hit (the durable
-   * run/phase/member/agents target the click acts on). */
-  private workflowHitIdentity(hit: WorkflowHit): string {
-    switch (hit.kind) {
-      case 'run':
-        return `workflow:run:${hit.runId}`
-      case 'phase':
-        return `workflow:phase:${hit.runId}:${hit.phaseKey}`
-      case 'member':
-        return `workflow:member:${hit.runId}:${hit.seq}:${hit.childId}`
-      case 'phase-agents':
-        return `workflow:phase-agents:${hit.runId}:${hit.phaseKey}`
-      case 'run-agents':
-        return `workflow:run-agents:${hit.runId}`
-    }
   }
 
   /** Stable per-object identity tokens for the fullscreen press-time
@@ -15049,36 +14582,6 @@ export class TuiApp {
               : entry.inheritedFoldSideId !== undefined
                 ? `inherited-fold:${entry.inheritedFoldSideId}`
                 : `entry:${entryIndex}`
-  }
-
-  /** Resolve a fullscreen physical row to a transcript cell (the entry
-   * index + its block-relative row) against a GIVEN projection — a pure
-   * map query over stable values (heights + scroll state), never a
-   * re-measure. The press path queries the committed paint snapshot; the
-   * release click refreshes the live projection first and queries that. */
-  private resolveFullscreenTranscriptCell(
-    y: number,
-    projection: {
-      headerHeight: number
-      welcomeHeight: number
-      scrollTop: number
-      viewportHeight: number
-      rows: ReadonlyArray<{ height: number }>
-    },
-  ): { entryIndex: number; inMessage: number } | undefined {
-    const rowInScroll = y - projection.headerHeight
-    if (rowInScroll < 0 || rowInScroll >= projection.viewportHeight) return undefined
-    const messageRow = rowInScroll + projection.scrollTop - projection.welcomeHeight
-    if (messageRow < 0) return undefined
-    let row = 0
-    for (let index = 0; index < projection.rows.length; index += 1) {
-      const entry = projection.rows[index]!
-      if (messageRow < row + entry.height) {
-        return { entryIndex: index, inMessage: messageRow - row }
-      }
-      row += entry.height
-    }
-    return undefined
   }
 
   /** The current Question frame's screen bounds, using the same footer and
@@ -15306,25 +14809,7 @@ export class TuiApp {
    * disclosure targets pass, while workflow viewers/actions and unknown hits
    * remain inert. */
   private isModalInspectionSafeHit(hitId: string): boolean {
-    return hitId.startsWith('user:')
-      || hitId.startsWith('pending-user:')
-      || hitId.startsWith('focus:toggle:')
-      || hitId.startsWith('focus:collapse:')
-      || hitId.startsWith('work:toggle:')
-      || hitId.startsWith('work:collapse:')
-      || hitId.startsWith('cluster:toggle:')
-      || hitId.startsWith('cluster:collapse:')
-      || hitId.startsWith('ptc:')
-      || hitId.startsWith('message:disclosure:')
-      || hitId.startsWith('message:toggle:')
-      // Image UX PR2: only the READ-ONLY occurrence fold is inspection-safe
-      // during a Question/Approval modal. `attachment:view:` opens the image
-      // Viewer and must never be reachable from the modal plane.
-      || hitId.startsWith('attachment:collapse:')
-      || hitId.startsWith('workflow:run:')
-      || hitId.startsWith('workflow:phase:')
-      || hitId === 'todo:dock'
-      || hitId === 'todo:panel'
+    return isModalInspectionSafeHit(hitId)
   }
 
   /** Apply one already-fenced modal inspection hit. The caller has checked
@@ -15333,12 +14818,12 @@ export class TuiApp {
   private applyModalInspectionHit(entry: FullscreenRowEntry, entryIndex: number, inMessage: number, x: number): void {
     const nextVisible = this.nextVisibleRowEntry(entryIndex)
     if (entry.userDisclosureHits !== undefined) {
-      const hit = this.userDisclosureHitAt(entry, inMessage)
+      const hit = userDisclosureHitAt(entry, inMessage)
       if (hit !== undefined) this.applyUserDisclosureHit(hit)
       return
     }
     if (entry.hasTrailingSpacer && inMessage === entry.height - 1) {
-      const owner = this.blankRowContainerCollapseOwner(entry, nextVisible)
+      const owner = blankRowContainerCollapseOwner(entry, nextVisible)
       if (owner !== undefined) this.collapseRowContainer(owner)
       return
     }
@@ -15382,41 +14867,13 @@ export class TuiApp {
       }
       return
     }
-    const container = this.nearestRowContainer(entry)
+    const container = nearestRowContainer(entry)
     if (container !== undefined) {
       if (isFoldableMessageDisclosure(message)) this.toggleMessageExpanded(message)
       else this.collapseRowContainer(container)
       return
     }
     this.toggleMessageExpanded(message)
-  }
-
-  /** Resolve a painted Todo dock/panel row to its presentation target. */
-  private fullscreenTodoTop(
-    snapshot: {
-      termRows: number
-      footerHeight: number
-      editorHeight: number
-      workingHeight: number
-      queueHeight: number
-      worktreeDockHeight: number
-      goalHeight: number
-      todoHeight: number
-      dockHeight: number
-      widgetAboveHeight: number
-      widgetBelowHeight: number
-      taskQuickHeight: number
-      draftPreviewHeight: number
-    },
-  ): number {
-    const todoBottom = Math.max(0, Math.min(snapshot.termRows,
-      snapshot.termRows - snapshot.taskQuickHeight - snapshot.footerHeight
-      - snapshot.widgetBelowHeight
-      - snapshot.editorHeight
-      - snapshot.draftPreviewHeight
-      - snapshot.widgetAboveHeight - snapshot.workingHeight
-      - snapshot.queueHeight - snapshot.goalHeight))
-    return Math.max(0, todoBottom - snapshot.todoHeight)
   }
 
   private fullscreenTodoHit(
@@ -15449,7 +14906,7 @@ export class TuiApp {
       - snapshot.draftPreviewHeight
       - snapshot.widgetAboveHeight - snapshot.workingHeight
       - snapshot.queueHeight - snapshot.goalHeight))
-    const todoTop = this.fullscreenTodoTop(snapshot)
+    const todoTop = fullscreenTodoTop(snapshot)
     if (snapshot.dockHeight > 0 && y >= todoTop - snapshot.dockHeight && y < todoTop) return 'todo:dock'
     if (todoTop < todoBottom && y >= todoTop && y < todoBottom) return 'todo:panel'
     return undefined
@@ -15478,10 +14935,10 @@ export class TuiApp {
         target: 'todo',
       }
     }
-    const cell = this.resolveFullscreenTranscriptCell(y, snapshot)
+    const cell = resolveFullscreenTranscriptCell(y, snapshot)
     if (cell === undefined) return undefined
     const painted = snapshot.rows[cell.entryIndex]!
-    const imageHit = this.resolvePaintedImageRowHit(painted.imageHits, cell.inMessage, x)
+    const imageHit = resolvePaintedImageRowHit(painted.imageHits, cell.inMessage, x)
     const hitId = imageHit?.hitId ?? painted.hits[cell.inMessage] ?? 'inert'
     if (!this.isModalInspectionSafeHit(hitId)) return undefined
     return {
@@ -15546,7 +15003,7 @@ export class TuiApp {
       return
     }
     this.refreshMessageRows()
-    const cell = this.resolveFullscreenTranscriptCell(y, {
+    const cell = resolveFullscreenTranscriptCell(y, {
       headerHeight: snapshot.headerHeight,
       welcomeHeight: snapshot.welcomeHeight,
       scrollTop: snapshot.scrollTop,
@@ -15776,7 +15233,7 @@ export class TuiApp {
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
       if (this.timelineOwnsDock()) {
-        const dockRow = this.fullscreenTodoTop(snapshot) - snapshot.dockHeight
+        const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) return
       }
       this.fullscreenCellGesture = {
@@ -15794,13 +15251,13 @@ export class TuiApp {
     // cannot activate whatever moved onto the cell. Image rows additionally
     // record the pressed COLUMN SPAN (the info control range or the body
     // row's full span) so a release can prove the same actionable segment.
-    const cell = this.resolveFullscreenTranscriptCell(y, snapshot)
+    const cell = resolveFullscreenTranscriptCell(y, snapshot)
     if (cell !== undefined) {
       const painted = snapshot.rows[cell.entryIndex]!
-      const imageHit = this.resolvePaintedImageRowHit(painted.imageHits, cell.inMessage, x)
+      const imageHit = resolvePaintedImageRowHit(painted.imageHits, cell.inMessage, x)
       const visualHit = this.resolvePaintedVisualRowHit(painted.visualHits, cell.inMessage, x)
-      const deliverableHit = this.resolvePaintedDeliverableRowHit(painted.deliverableHits, cell.inMessage, x)
-      const actionCardHit = this.resolvePaintedActionCardRowHit(painted.actionCardHits, cell.inMessage, x)
+      const deliverableHit = resolvePaintedDeliverableRowHit(painted.deliverableHits, cell.inMessage, x)
+      const actionCardHit = resolvePaintedActionCardRowHit(painted.actionCardHits, cell.inMessage, x)
       if (actionCardHit !== undefined && this.activeSaveLocation !== undefined) {
         this.fullscreenCellGesture = undefined
         return
@@ -16115,7 +15572,7 @@ export class TuiApp {
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
       if (this.timelineOwnsDock()) {
-        const dockRow = this.fullscreenTodoTop(snapshot) - snapshot.dockHeight
+        const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) {
           this.fullscreenCellGesture = undefined
           return
@@ -16165,7 +15622,7 @@ export class TuiApp {
     // identity, or the click is rejected (a repaint between press and
     // release must not transfer it to whatever moved onto the cell).
     this.refreshMessageRows()
-    const cell = this.resolveFullscreenTranscriptCell(y, {
+    const cell = resolveFullscreenTranscriptCell(y, {
       headerHeight: snapshot.headerHeight,
       welcomeHeight: snapshot.welcomeHeight,
       scrollTop: snapshot.scrollTop,
@@ -16194,8 +15651,8 @@ export class TuiApp {
     const hitId = this.fullscreenRowHitIdentity(entry, inMessage, this.nextVisibleRowEntry(cell.entryIndex), x)
     const imageAction = this.imageRowActionAt(entry, inMessage, x)
     const visualAction = this.visualRowActionAt(entry, inMessage, x)
-    const deliverableAction = this.deliverableRowActionAt(entry, inMessage, x)
-    const actionCardAction = this.actionCardRowActionAt(entry, inMessage, x)
+    const deliverableAction = deliverableRowActionAt(entry, inMessage, x)
+    const actionCardAction = actionCardRowActionAt(entry, inMessage, x)
     const pressed = this.fullscreenCellGesture
     // A pressed image/visual hit must still resolve the SAME actionable column
     // span: a repaint/reflow that moved the control (or turned the pressed body
@@ -16246,7 +15703,7 @@ export class TuiApp {
       // act — the bubble BODY; every other row of the entry has an inert
       // identity and never reaches this branch.
       if (entry.userDisclosureHits !== undefined) {
-        const hit = this.userDisclosureHitAt(entry, inMessage)
+        const hit = userDisclosureHitAt(entry, inMessage)
         if (hit !== undefined) this.applyUserDisclosureHit(hit)
         return
       }
@@ -16282,7 +15739,7 @@ export class TuiApp {
               break
             }
           }
-          const owner = this.blankRowContainerCollapseOwner(entry, next)
+          const owner = blankRowContainerCollapseOwner(entry, next)
           if (owner !== undefined) this.collapseRowContainer(owner)
           return
         }
@@ -16375,7 +15832,7 @@ export class TuiApp {
         // ancestry, plan §8.8/§41): the click routes to the NEAREST disclosure
         // owner (attachment > secondary card > nearest container). Rows with
         // no projected container keep the ordinary card toggle.
-        const container = this.nearestRowContainer(entry)
+        const container = nearestRowContainer(entry)
         if (container !== undefined) {
           // 2. nearest disclosure: a foldable card (thinking / tool / system /
           // compaction) toggles ITSELF — its container stays open.
@@ -16394,21 +15851,6 @@ export class TuiApp {
         return
       }
     }
-
-  /** The semantic container that OWNS a blank visual row (plan §9): the
-   * inter-block spacer charged to `entry` belongs to the DEEPEST container the
-   * entry and the FOLLOWING VISIBLE block share (zero-height blocks render
-   * nothing and are skipped by the caller). No shared container means the
-   * spacer is a boundary/global blank and stays inert — the rule never guesses
-   * a "nearest" owner from geometry. */
-  private blankRowContainerCollapseOwner(
-    entry: Readonly<{ containerPath?: TranscriptContainerPath }>,
-    next: Readonly<{ containerPath?: TranscriptContainerPath }> | undefined,
-  ): TranscriptContainerOwner | undefined {
-    const current = entry.containerPath
-    if (current === undefined || current.length === 0) return undefined
-    return deepestCommonTranscriptContainer(current, next?.containerPath ?? [])
-  }
 
   /** Collapse the container a blank-row/direct-row click resolved to, using a
    * semantic viewport anchor: the Focus root keeps its established anchor-turn
@@ -17952,7 +17394,7 @@ export class TuiApp {
     if (this.disposed) {
       return { close: () => {}, hide: () => {}, show: () => {} }
     }
-    const mountOptions = this.overlayOptionsOf(options)
+    const mountOptions = overlayOptionsOf(options)
     // The lease KEEPS the view + options so a fullscreen screen swap can
     // RE-MOUNT it on the new active screen (round-1 finding 2 — a plugin
     // overlay must survive a fullscreen toggle, not become a stale handle
@@ -18001,22 +17443,6 @@ export class TuiApp {
     return lease
   }
 
-  /** Map the public overlay options onto the host's mount options. */
-  private overlayOptionsOf(options: import('./extension/public-types.ts').TuiOverlayOptions): OverlayOptions {
-    return {
-      ...(options.width === undefined ? {} : { width: options.width }),
-      ...(options.minWidth === undefined ? {} : { minWidth: options.minWidth }),
-      ...(options.maxHeight === undefined ? {} : { maxHeight: options.maxHeight }),
-      ...(options.anchor === undefined ? {} : { anchor: options.anchor }),
-      ...(options.offsetX === undefined ? {} : { offsetX: options.offsetX }),
-      ...(options.offsetY === undefined ? {} : { offsetY: options.offsetY }),
-      ...(options.row === undefined ? {} : { row: options.row }),
-      ...(options.col === undefined ? {} : { col: options.col }),
-      ...(options.margin === undefined ? {} : { margin: options.margin }),
-      nonCapturing: options.nonCapturing === true,
-    }
-  }
-
   /** M8 test hook: the number of still-owned plugin overlay leases
    * (asserts a closed lease is dropped and dispose clears the set). */
   ownedExtensionOverlayLeasesForTest(): number {
@@ -18056,7 +17482,7 @@ export class TuiApp {
         show: () => {},
       }
     }
-    const mountOptions = this.overlayOptionsOf(options)
+    const mountOptions = overlayOptionsOf(options)
     const id = `adv-overlay-${++this.advancedOverlayCounter}`
     // The lease KEEPS the component + options so a fullscreen screen swap
     // can RE-MOUNT it on the new active screen (the raw handle dies with
@@ -18356,7 +17782,7 @@ export class TuiApp {
     // the default width responsive so a consumer such as pi2dsh receives a
     // fresh render(width) after a terminal resize; explicit plugin sizing
     // remains authoritative.
-    const mountOptions = this.overlayOptionsOf(
+    const mountOptions = overlayOptionsOf(
       options.width === undefined ? { ...options, width: '100%' } : options,
     )
     const id = `unstable-mount-${++this.unstableMountCounter}`
@@ -19197,25 +18623,6 @@ export class TuiApp {
   }
 
   /**
-   * Phase 3A / PR-B: roll back the blocking owner of a presentation whose
-   * optional-tenant park threw, then propagate the PRIMARY failure — the
-   * failure is aggregated with a rollback failure, the same contract
-   * `runSyncDisposalSteps` uses. The owner must never stay half-committed: a
-   * stale caller cleanup failure would otherwise leave an unpresented Question
-   * / Save / Approval blocking every later request.
-   * @param primary - the failure that truncated the park.
-   * @param steps - the owner's rollback obligations.
-   */
-  private rollbackBlockingPresentation(primary: unknown, steps: readonly (() => void)[]): never {
-    // Collect the rollback failures the SAME way every other disposal batch
-    // does — ONE entry per thrown value, in step order — and keep BOTH the
-    // primary failure and every rollback value by IDENTITY. A user-thrown
-    // `AggregateError` is a single thrown value and is never flattened into its
-    // `.errors` (that would replace what the caller actually threw).
-    runSyncDisposalStepsWithPrimary('blocking presentation rollback', primary, steps)
-  }
-
-  /**
    * Phase 3A / PR-B: park the optional tenant for a blocking owner whose intent
    * is ALREADY committed, rolling that intent back when the park's stale-tenant
    * retirement runs a throwing caller cleanup. The seat is re-projected to the
@@ -19240,26 +18647,13 @@ export class TuiApp {
       // painted/focused), the derived seat is re-published (a hostless TuiApp
       // only mirrors it through the render funnel's host branch) and the frame
       // repaints — all before the original failure propagates.
-      this.rollbackBlockingPresentation(error, [
+      rollbackBlockingPresentation(error, [
         ...steps,
         abandon,
         () => this.mountSeatChild(),
         () => this.publishFocusSeat(),
         () => this.requestRender(),
       ])
-    }
-  }
-
-  /**
-   * Phase 3A / PR-B: release one failed interactive state's `abort` binding.
-   * That state is about to leave every owner slot (its presentation never
-   * happened), so this rollback is the LAST chance to unbind the caller's
-   * signal: nothing else would ever settle it, and the final disposal must not
-   * inherit a live listener.
-   */
-  private releaseAbortBinding(state: { onAbort?: () => void; signal?: AbortSignal }): void {
-    if (state.onAbort !== undefined && state.signal !== undefined) {
-      state.signal.removeEventListener('abort', state.onAbort)
     }
   }
 
@@ -20143,59 +19537,6 @@ export class TuiApp {
     return this.messageComponents.get(message)
   }
 
-  /**
-   * M7: build the semantic presentation snapshot for one message (plan
-   * §12 — renderers receive ONLY semantic snapshots, never mutable
-   * messages or containers). Returns undefined for kinds a renderer
-   * cannot present.
-   */
-  private semanticSnapshotOf(message: TranscriptMessage): MessagePresentationSnapshot | undefined {
-    switch (message.kind) {
-      case 'user':
-      case 'assistant':
-        return { kind: message.kind, turn: message.turn, text: message.text }
-      case 'thinking':
-        return { kind: 'thinking', turn: message.turn, text: message.text, running: message.running }
-      case 'system':
-        return { kind: 'system', turn: message.turn, text: message.text, label: message.label, summary: message.summary }
-      case 'tool': {
-        // A TOOL_NOT_STARTED recovery diagnostic is Host-owned evidence:
-        // an extension tool renderer sees a `tool` snapshot as an
-        // executed/running lifecycle, which would contradict the recovery
-        // fact (the request never started). Returning undefined keeps the
-        // row out of both the keyed tool renderers and the message chain.
-        if (message.origin === 'tool-not-started') return undefined
-        return {
-          kind: 'tool',
-          turn: message.turn,
-          tool: Object.freeze({
-            callId: `${message.turn}:${message.name}:${message.args.slice(0, 32)}`,
-            toolName: message.name,
-            status: message.status,
-            arguments: message.args === '' ? undefined : deepFreeze(safeParseArgs(message.args)),
-            result: message.result === '' ? undefined : deepFreeze(safeParseArgs(message.result)),
-            expanded: message.turn >= 0,
-          }),
-        }
-      }
-      case 'summary':
-        return { kind: 'summary', turn: 0, text: message.text }
-      case 'command':
-        // Host-owned card: extension renderers never present command rows
-        // (the public message-renderer snapshot has no command shape yet —
-        // post-PR166 plan §12 keeps the extension boundary unchanged).
-        return undefined
-      case 'workflow':
-        // Host-owned card: extension renderers never present workflow
-        // records (the host fallback below renders them).
-        return undefined
-      case 'compaction':
-        // Host-owned card: extension renderers never present compaction
-        // records (the host fallback below renders them).
-        return undefined
-    }
-  }
-
   /** Whether a message currently sits inside an EXPANDED Focus Thought
    * (its turn's root disclosure is open — plan §33): a MANUAL disclosure
    * (focusExpandedTurns) or the regular Ctrl+O keyboard master's DERIVED
@@ -20598,7 +19939,7 @@ export class TuiApp {
       // every plugin renderer on each search jump. Every other card's search
       // reveal is already covered by `foldStateChanged` (the effective
       // expansion/full-reveal), and the highlight lives in the mount wrapper.
-      || (entry.searchPresentationRev !== this.searchPresentationRevision && this.searchPresentationSensitive(message))
+      || (entry.searchPresentationRev !== this.searchPresentationRevision && searchPresentationSensitive(message))
       || rendererRevisionChanged
     if (cacheIdentityChanged || this.componentStale(entry, message)) {
       // Streaming reuse: a pure single-text Host Assistant card keeps its
@@ -20617,7 +19958,7 @@ export class TuiApp {
         && entry.visualPresentationRevision === assistantVisualPresentationRevision(message)
         && entry.interrupted === (message.interrupted === true)
         && (assistantVisualPresentation(message)?.publications?.length ?? 0) === 0
-        && !this.pureActionCardFenceMessage(message)
+        && !pureActionCardFenceMessage(message)
         && message.displayBlocks === undefined
         && !(message.content !== undefined && message.content.some(block => block.type !== 'text'))
         && message.interrupted !== true
@@ -20664,53 +20005,6 @@ export class TuiApp {
       this.captureComponentState(entry, message)
     }
     return entry.component
-  }
-
-  /**
-   * Whether a HOST build bakes width-dependent truncation into the
-   * component at build time — the FOLDED system / compaction / legacy tool
-   * cards (their preview rows truncate to the content width once, so a
-   * terminal resize must rebuild them at the new width) and expanded Edit
-   * headers (their status-preserving single-line header is built at one
-   * width). Render-time width-aware builds (assistant/user markdown and
-   * bubbles, Thinking compact with its per-width cache, other expanded card
-   * bodies) re-derive every frame and are deliberately excluded: keying them by width
-   * would invalidate the whole message cache on every resize and re-run
-   * plugin renderers for unchanged content (the renderer-cache
-   * contract, plan §23).
-   */
-  private bakesFoldedWidth(message: TranscriptMessage, expanded: boolean): boolean {
-    // The Workflow card bakes EVERY row to the content width (run header,
-    // summary, phase/member rows) — a resize must rebuild it at the new
-    // width (PR2 plan §16.8).
-    if (message.kind === 'workflow') return true
-    // A TOOL_NOT_STARTED diagnostic truncates its title row at build time
-    // in BOTH the folded and expanded layouts — a resize must rebuild it
-    // or the old truncation survives the wider terminal.
-    if (message.kind === 'tool' && message.origin === 'tool-not-started') return true
-    if (expanded) {
-      // An expanded Edit bakes its diff; an expanded PTC root bakes its
-      // sub-call rows (truncateToWidth at build time) — both must rebuild
-      // on a resize.
-      return message.kind === 'tool' && (
-        message.name === 'edit'
-        || message.name === 'apply_patch'
-        || (message.subCalls?.length ?? 0) > 0
-      )
-    }
-    if (message.kind === 'system') {
-      // The form-aware standalone Context rows (notice summary, relay body,
-      // Session recall) wrap/truncate at RENDER time, so a resize must NOT
-      // rebuild them (plan §31.4). Every other folded system row still bakes
-      // its one-line width.
-      const kind = contextPresentationKind(message)
-      return kind !== 'notice' && kind !== 'relay' && kind !== 'recall'
-    }
-    return message.kind === 'compaction'
-      || (message.kind === 'tool' && !isCompactActionTool(message.name, message.args))
-      // A folded Command card bakes its one-line head + outcome preview at
-      // build time (the expanded outcome body is render-time markdown).
-      || (message.kind === 'command' && !expanded)
   }
 
   /**
@@ -20777,7 +20071,7 @@ export class TuiApp {
           ),
       boundary,
       userBoundary,
-      builtWidth: hostBuilt && this.bakesFoldedWidth(message, state.expanded) ? width : undefined,
+      builtWidth: hostBuilt && bakesFoldedWidth(message, state.expanded) ? width : undefined,
       themeRev: this.themeRevision,
       iconStyle: this.iconStyle,
       expanded: state.expanded,
@@ -21283,15 +20577,6 @@ export class TuiApp {
     return this.actionCardSessionId ?? this.mainSessionIdText
   }
 
-  private actionCardMapFor<T>(root: Map<string, Map<string, T>>, sessionId: string): Map<string, T> {
-    let map = root.get(sessionId)
-    if (map === undefined) {
-      map = new Map()
-      root.set(sessionId, map)
-    }
-    return map
-  }
-
   /** Set the official Action Card projection for the current root Session. */
   setActionCardView(view: ActionCardView | undefined, sessionId: string | undefined = this.mainSessionIdText): void {
     if (this.disposed) return
@@ -21353,7 +20638,7 @@ export class TuiApp {
     const rawName = proposal.details['name']
     if (typeof rawName !== 'string' || rawName.trim() === '') return
     const name = rawName.trim()
-    const map = this.actionCardMapFor(this.actionCardLookupCache, sessionId)
+    const map = actionCardMapFor(this.actionCardLookupCache, sessionId)
     if (map.has(proposal.cardId)) return
     map.set(proposal.cardId, undefined)
     const epoch = this.actionCardEpoch
@@ -21371,7 +20656,7 @@ export class TuiApp {
       if (current === undefined || !current.has(cardId)) return
       current.set(cardId, result)
       if (result !== null && result.status === 'available') {
-        this.actionCardMapFor(this.pluginRecommendationCatalog, sessionId).set(name, result)
+        actionCardMapFor(this.pluginRecommendationCatalog, sessionId).set(name, result)
       }
       this.applyActionCardStateChanged()
     })
@@ -21481,7 +20766,7 @@ export class TuiApp {
     const tail = new ActionCardTailComponent(viewModel, { pointerActions: this.fullscreen !== undefined })
     this.actionCardTailComponents.set(message, tail)
     const result = new Container()
-    if (!this.pureActionCardFenceMessage(message)) {
+    if (!pureActionCardFenceMessage(message)) {
       result.addChild(body)
       result.addChild(new Text('', 0, 0))
     }
@@ -21521,11 +20806,11 @@ export class TuiApp {
       return { ok: false, text: 'This action card is no longer available.' }
     }
     const proposal = view.proposals[cardId]!
-    const pendingMap = this.actionCardMapFor(this.actionCardPending, sessionId)
+    const pendingMap = actionCardMapFor(this.actionCardPending, sessionId)
     if (pendingMap.has(cardId)) {
       return { ok: false, text: 'An action is already in progress for this card.' }
     }
-    const errorMap = this.actionCardMapFor(this.actionCardError, sessionId)
+    const errorMap = actionCardMapFor(this.actionCardError, sessionId)
     const vm = projectActionCardState(
       proposal,
       Object.hasOwn(view.decisions, cardId) ? view.decisions[cardId] : undefined,
@@ -21587,7 +20872,7 @@ export class TuiApp {
     } else if (result.status === 'unconfirmed') {
       failure = 'Could not confirm whether the action completed. Check the card before retrying.'
     }
-    if (failure !== undefined) this.actionCardMapFor(this.actionCardError, sessionId).set(cardId, failure)
+    if (failure !== undefined) actionCardMapFor(this.actionCardError, sessionId).set(cardId, failure)
     else this.actionCardError.get(sessionId)?.delete(cardId)
     if (result !== undefined) {
       // Re-read the real catalog/state once after every settled act.
@@ -21948,44 +21233,6 @@ export class TuiApp {
     return agentContextSenderName(message, this.contextSenderLabels)
   }
 
-  /** Whether an Assistant answer carries only Action Card fence content after
-   * the display projection, with no other media, chart or deliverables of its
-   * own. Such an answer mounts only the card tail, without an empty bullet row.
-   */
-  private pureActionCardFenceMessage(message: Extract<TranscriptMessage, { kind: 'assistant' }>): boolean {
-    if (message.deliverables !== undefined && message.deliverables.length > 0) return false
-    const publications = assistantVisualPresentation(message)?.publications
-    if (publications !== undefined && publications.length > 0) return false
-    const ignored = new Set(['reasoning', 'tool-call'])
-    if (message.content !== undefined) {
-      let sawText = false
-      for (const block of message.content) {
-        if (block.type === 'text') {
-          if (block.text !== '') sawText = true
-          if (stripActionCardFences(block.text) !== '') return false
-        } else if (!ignored.has(block.type)) {
-          return false
-        }
-      }
-      return sawText
-    }
-    if (message.displayBlocks !== undefined) {
-      let sawText = false
-      for (const display of message.displayBlocks) {
-        if (display.kind === 'open-opaque') return false
-        const block = display.block
-        if (block.type === 'text') {
-          if (block.text !== '') sawText = true
-          if (stripActionCardFences(block.text) !== '') return false
-        } else if (!ignored.has(block.type)) {
-          return false
-        }
-      }
-      return sawText
-    }
-    return message.text !== '' && stripActionCardFences(message.text) === ''
-  }
-
   private renderMessage(message: TranscriptMessage, expanded: boolean, expandHint: ExpandHint, fullReveal: boolean, width: number): Component {
     if (message.kind === 'user') {
       // dsh-web parity: the user's own input is a floating BUBBLE (its
@@ -22064,7 +21311,7 @@ export class TuiApp {
         this.visualFigureHandles.delete(message)
         if (this.visualSelection?.message === message) this.visualSelection = undefined
       }
-      const body = visualBody ?? (this.pureActionCardFenceMessage(message)
+      const body = visualBody ?? (pureActionCardFenceMessage(message)
         ? new Container()
         : message.displayBlocks !== undefined
           ? this.renderAssistantDisplaySequence(message.displayBlocks, makeAssistantText, message)
@@ -22389,7 +21636,7 @@ export class TuiApp {
         : `Tool request not started · ${sanitizedPhysicalLine(toolTitle(message.name))}`
       card.addChild(new Text(color.error(truncateToWidth(identity, width, '…')), 0, 0))
       if (expanded && message.result !== '') {
-        this.addContiguousTextRows(card, message.result.split('\n').map(line => color.textDim(sanitizeDisplayText(line))))
+        addContiguousTextRows(card, message.result.split('\n').map(line => color.textDim(sanitizeDisplayText(line))))
       }
       return card
     }
@@ -22822,9 +22069,9 @@ export class TuiApp {
     if (bodyExpanded) {
       // bash/pwsh: the executed command row — the header summary prefers
       // the description, so the real command must never be lost.
-      const command = this.terminalCommand(child.name, child.args)
+      const command = terminalCommand(child.name, child.args)
       if (command !== '') {
-        const commandPrefix = `${pad}  ${this.shellPrompt(child.name)}`
+        const commandPrefix = `${pad}  ${shellPrompt(child.name)}`
         const commandRow = truncateToWidth(`${commandPrefix}${color.textDim(sanitizedPhysicalLine(command))}`, width, '…')
         card.addChild(new Text(commandRow, 0, 0, undefined, prefixedSelectionRows([commandRow], [visibleWidth(commandPrefix)])))
         rows += 1
@@ -22847,7 +22094,7 @@ export class TuiApp {
         const contentWidth = Math.max(1, width - visibleWidth(pad) - 2)
         const bodyPrefix = `${pad}  `
         for (const block of callView.content ?? []) {
-          const body = block.type === 'text' ? block.text : this.blockDisplayText(block)
+          const body = block.type === 'text' ? block.text : blockDisplayText(block)
           const bodyLines: string[] = []
           const bodyMetadata: RowSelectionMeta[] = []
           let carryJoin = ''
@@ -22985,7 +22232,7 @@ export class TuiApp {
   ): { component: Component; rendererId: string } | undefined {
     const registry = this.renderers
     if (registry === undefined) return undefined
-    const snapshot = this.semanticSnapshotOf(message)
+    const snapshot = semanticSnapshotOf(message)
     if (snapshot === undefined) return undefined
     if (snapshot.kind === 'tool' && snapshot.tool !== undefined) {
       // The tool snapshot's expanded state is the SAME effective rule the
@@ -23061,35 +22308,7 @@ export class TuiApp {
       rows.push(`${prefix}${color.textDim(line)}`)
       prefixes.push(visibleWidth(prefix))
     }
-    this.addContiguousTextRows(card, rows, prefixes)
-  }
-
-  /** One Text for a contiguous displayed source run, so the existing wrapper
-   * owns a trailing hard-LF carry across the next retained row. Rows whose
-   * whole text is empty keep the old per-line Text omission; styled whitespace
-   * remains visible content. */
-  private addContiguousTextRows(card: Container, rows: readonly string[], prefixes?: readonly number[]): void {
-    const keptRows: string[] = []
-    const keptPrefixes: number[] = []
-    for (let index = 0; index < rows.length; index++) {
-      const row = rows[index]!
-      if (row.trim() === '') continue
-      keptRows.push(row)
-      keptPrefixes.push(prefixes?.[index] ?? 0)
-    }
-    if (keptRows.length === 0) return
-    card.addChild(new Text('', 0, 0, undefined, prefixedSelectionRows(keptRows, keptPrefixes), keptRows))
-  }
-
-  /** The bash/pwsh command from the raw args ('' when not a terminal call). */
-  private terminalCommand(name: string, argsRaw: string): string {
-    const call = parseCallPreview(name, argsRaw)
-    return call?.kind === 'bash' ? call.command : ''
-  }
-
-  /** The shell prompt token for a terminal tool (pwsh renders `PS> `). */
-  private shellPrompt(name: string): string {
-    return name === 'pwsh' ? 'PS> ' : '$ '
+    addContiguousTextRows(card, rows, prefixes)
   }
 
   /**
@@ -23124,7 +22343,7 @@ export class TuiApp {
       return
     }
     const body = sanitizeDisplayLog(message.result)
-    const summary = this.localShellOutcomeSummary(body, message.status)
+    const summary = localShellOutcomeSummary(body, message.status)
     const submission = this.localShellSubmissionOf(message)
     const fullMarker = submission === undefined
       ? ''
@@ -23136,7 +22355,7 @@ export class TuiApp {
     const markerText = marker === '' ? '' : ` · ${marker}`
     const markerWidth = visibleWidth(markerText)
     const hint = this.localShellExpandHint()
-    const wantsHint = hint !== '' && summary !== '' && (this.localShellHasHiddenBody(body, summary) || submission !== undefined)
+    const wantsHint = hint !== '' && summary !== '' && (localShellHasHiddenBody(body, summary) || submission !== undefined)
     const suffixText = wantsHint ? ` (${hint} to expand)` : ''
     const suffixWidth = suffixText === '' ? 0 : visibleWidth(suffixText)
     // The Host outcome, the persistent submission marker and the hint share
@@ -23150,25 +22369,6 @@ export class TuiApp {
       rowPrefixes.push(visibleWidth(indent))
     }
     card.addChild(new Text(rows.join('\n'), 0, 0, undefined, prefixedSelectionRows(rows, rowPrefixes)))
-  }
-
-  /** The ONE settled fact the folded shell card paints: an authoritative
-   * terminal marker when present, otherwise the first diagnostic line. */
-  private localShellOutcomeSummary(body: string, status: 'running' | 'ok' | 'error'): string {
-    const lines = body.split('\n').map(line => line.trim()).filter(line => line !== '')
-    const marker = [...lines].reverse().find(line => /^\[(?:exit \d+|signal [A-Z0-9_]+|timed out)\]$/u.test(line)
-      || line === 'sandbox denied'
-      || line === 'stdout truncated'
-      || line === 'stderr truncated')
-    if (marker !== undefined) return marker
-    if (status === 'error') return lines[0] ?? ''
-    return lines.at(-1) ?? ''
-  }
-
-  /** Whether the expanded body carries more than the single summary fact. */
-  private localShellHasHiddenBody(body: string, summary: string): boolean {
-    const meaningful = body.split('\n').map(line => line.trim()).filter(line => line !== '')
-    return meaningful.length > 1 || meaningful.some(line => line !== summary)
   }
 
   /** The shell card's operable expand verb for the CURRENT surface; empty
@@ -23561,13 +22761,13 @@ export class TuiApp {
     if (isLocalShellCard(message)) {
       this.addTerminalCommandRow(card, sanitizeDisplayText(message.args), '$ ')
       if (message.result !== '') {
-        this.addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
+        addContiguousTextRows(card, sanitizeDisplayLog(message.result).split('\n').map(line => color.textDim(line)))
       }
       return
     }
     const timelineReceipt = message.status === 'ok' ? parseTimelineReceipt(message.meta) : undefined
     if (timelineReceipt !== undefined) {
-      this.addContiguousTextRows(
+      addContiguousTextRows(
         card,
         timelineReceiptBodyLines(timelineReceipt, this.timelineReceiptDecimals())
           .map(line => color.textDim(sanitizeDisplayText(line))),
@@ -23643,13 +22843,13 @@ export class TuiApp {
         // tool's own presentCall carries it as the card title), so an
         // expanding card never loses the command while it runs.
         if (callView.card === 'terminal') {
-          this.addTerminalCommandRow(card, callView.title, this.shellPrompt(message.name))
+          this.addTerminalCommandRow(card, callView.title, shellPrompt(message.name))
           return
         }
         if (callView.card === 'generic' && (callView.rawInput !== undefined || (callView.content?.length ?? 0) > 0)) {
           // Keep the command row above the presenter's raw input (a no-op
           // for non-terminal tools, so generic cards are unchanged).
-          this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
+          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
           if (callView.rawInput !== undefined) {
             for (const line of genericRawInputLines(message.name, callView.rawInput)) {
               card.addChild(new Text(color.textDim(sanitizeDisplayText(line)), 0, 0))
@@ -23659,7 +22859,7 @@ export class TuiApp {
           // body here): text blocks render verbatim, others as pretty JSON.
           for (const block of callView.content ?? []) {
             if (block.type === 'text') card.addChild(new Text(color.textDim(sanitizeDisplayText(block.text)), 0, 0))
-            else card.addChild(new Text(color.textDim(sanitizeDisplayText(this.blockDisplayText(block))), 0, 0))
+            else card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
           }
           return
         }
@@ -23667,7 +22867,7 @@ export class TuiApp {
       // No presenter view (or no presenter-specific case): bash/pwsh still
       // surface the command from the raw args (the folded card's preview
       // source), so the expanded card keeps the command row in every wiring.
-      this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
+      this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
       return
     }
     // The reviewed PLAN BODY lives in the CALL arguments for the WHOLE life of
@@ -23682,7 +22882,7 @@ export class TuiApp {
       if (callView !== undefined && callView.card === 'generic' && (callView.content?.length ?? 0) > 0) {
         for (const block of callView.content ?? []) {
           if (block.type === 'text') card.addChild(new Text(color.textDim(sanitizeDisplayText(block.text)), 0, 0))
-          else card.addChild(new Text(color.textDim(sanitizeDisplayText(this.blockDisplayText(block))), 0, 0))
+          else card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
         }
       }
     }
@@ -23769,7 +22969,7 @@ export class TuiApp {
             readRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
             readPrefixes.push(visibleWidth(prefix))
           }
-          this.addContiguousTextRows(card, readRows, readPrefixes)
+          addContiguousTextRows(card, readRows, readPrefixes)
           const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(resultView.path, this.workspaceRoot))}`)
           const totalRow = color.textMuted(`  total lines: ${resultView.totalLines}`)
           card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
@@ -23807,9 +23007,9 @@ export class TuiApp {
           // The result view carries output + exit only; the command comes
           // from the raw args (kimi ShellExecution parity: the command row
           // stays visible when the card expands).
-          this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
+          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
           if (resultView.output !== undefined && resultView.output !== '') {
-            this.addContiguousTextRows(card, sanitizeDisplayLog(resultView.output).split('\n').map(line => color.textDim(line)))
+            addContiguousTextRows(card, sanitizeDisplayLog(resultView.output).split('\n').map(line => color.textDim(line)))
           }
           const exit = resultView.exitCode !== undefined
             ? `[exit ${resultView.exitCode}]`
@@ -23845,7 +23045,7 @@ export class TuiApp {
           // must keep the `$ command` row above it (call and result are two
           // stages, never substitutes — the 2026-08-22 plan). No-op for
           // every non-terminal tool (terminalCommand returns '').
-          this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
+          this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
           const content = resultView.content ?? []
           if (content.length > 0) {
             const hasImages = content.some(block => block.type === 'image')
@@ -23877,7 +23077,7 @@ export class TuiApp {
                   // file and unknown blocks use their bounded presentation,
                   // interleaved in order.
                   flush()
-                  card.addChild(new Text(color.textDim(sanitizeDisplayText(this.blockDisplayText(block))), 0, 0))
+                  card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
                 }
               }
               flush()
@@ -23889,7 +23089,7 @@ export class TuiApp {
                     this.recordImageOccurrence(message, imageIndex, block.attachment as ImageAttachmentRefLike)
                     imageIndex += 1
                   }
-                  card.addChild(new Text(color.textDim(sanitizeDisplayText(this.blockDisplayText(block))), 0, 0))
+                  card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
                 }
               }
             }
@@ -23944,7 +23144,7 @@ export class TuiApp {
             envelopeRows.push(color.textDim(`${prefix}${sanitizeDisplayText(line.text)}`))
             envelopePrefixes.push(visibleWidth(prefix))
           }
-          this.addContiguousTextRows(card, envelopeRows, envelopePrefixes)
+          addContiguousTextRows(card, envelopeRows, envelopePrefixes)
           if (envelope.path !== '') {
             const pathRow = color.textMuted(`  path: ${sanitizeDisplayText(relativizeToCwd(envelope.path, this.workspaceRoot))}`)
             card.addChild(new Text(pathRow, 0, 0, undefined, layoutSelectionRowsForText(pathRow)))
@@ -23977,7 +23177,7 @@ export class TuiApp {
       if (envelope !== undefined) {
         const skillHead = color.textMuted(`  skill: ${sanitizeDisplayText(envelope.name)}`)
         card.addChild(new Text(skillHead, 0, 0, undefined, layoutSelectionRowsForText(skillHead)))
-        this.addContiguousTextRows(card, sanitizeDisplayText(envelope.instructions).split('\n').map(line => color.textDim(line)))
+        addContiguousTextRows(card, sanitizeDisplayText(envelope.instructions).split('\n').map(line => color.textDim(line)))
         return
       }
       if (message.status === 'ok') return
@@ -24021,11 +23221,11 @@ export class TuiApp {
       // re-apply the plain policy (that would strip the safe colors).
       const terminal = TERMINAL_RESULT_TOOLS.has(message.name)
       const diffSource = terminal ? sanitizeDisplayLog(message.result) : sanitizeDisplayText(message.result)
-      this.addContiguousTextRows(card, renderDiffLines(diffSource, terminal))
+      addContiguousTextRows(card, renderDiffLines(diffSource, terminal))
     } else {
       // Bash/pwsh keep the `$ command` row above the raw output even
       // without a presenter (the folded card's preview source).
-      this.addTerminalCommandRow(card, this.terminalCommand(message.name, message.args), this.shellPrompt(message.name))
+      this.addTerminalCommandRow(card, terminalCommand(message.name, message.args), shellPrompt(message.name))
       // With result blocks available, render with the Web's resultText
       // semantics (text verbatim, non-text as pretty JSON); otherwise the
       // joined text is the only material. Result IMAGE blocks render as
@@ -24060,7 +23260,7 @@ export class TuiApp {
             // Known process blocks keep their legacy JSON form; file and
             // unknown blocks use their bounded presentation, in order.
             flush()
-            card.addChild(new Text(color.textDim(sanitizeDisplayText(this.blockDisplayText(block))), 0, 0))
+            card.addChild(new Text(color.textDim(sanitizeDisplayText(blockDisplayText(block))), 0, 0))
           }
         }
         flush()
@@ -24082,7 +23282,7 @@ export class TuiApp {
           for (const block of blocks) {
             const records = resultTextLines([block])
             if (block.type === 'text') {
-              this.addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
+              addContiguousTextRows(card, records.map(line => color.textDim(project(line))))
             } else {
               for (const line of records) card.addChild(new Text(color.textDim(project(line)), 0, 0))
             }
@@ -24092,16 +23292,6 @@ export class TuiApp {
         }
       }
     }
-  }
-
-  /** Display form for one non-text result block when no rich renderer owns it. */
-  private blockDisplayText(block: import('@deepseek-ai/dsh-llm').ContentBlock): string {
-    if (block.type === 'image') return '[image]'
-    if (block.type === 'file') return fileAttachmentSummary(block.attachment)
-    if (block.type === 'reasoning' || block.type === 'tool-call') {
-      return JSON.stringify(block, null, 2)
-    }
-    return finalizedBlockFallbackText(block)
   }
 
   /** Append the result's IMAGE blocks as thumbnails (any tool card that
@@ -26459,7 +25649,7 @@ export class TuiApp {
     const instruction = resolveFooterInstruction({
       exitConfirmKeyLabel: this.exitConfirmTrigger?.label,
       suppressExitConfirm: this.viewerMode !== undefined,
-      leaderHint: leader !== undefined && leader.pending ? this.leaderHint(leader) : undefined,
+      leaderHint: leader !== undefined && leader.pending ? leaderHint(leader) : undefined,
       suppressLeaderHint: this.viewerMode !== undefined
         && !isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access)),
     })
@@ -26617,14 +25807,6 @@ export class TuiApp {
       perRow: FOOTER_MAX_PHYSICAL_LINES_PER_ROW,
       total: Math.min(FOOTER_MAX_PHYSICAL_LINES, Math.max(0, height - used)),
     }
-  }
-
-  /** The M6 which-key hint: the pending leader sequence and its
-   * completions (the footer wraps/truncates long lists). */
-  private leaderHint(leader: LeaderStateMachine): string {
-    const completions = leader.leaderBindings
-      .map(binding => `${formatKeyId(binding.key)}: ${APP_KEYBINDINGS[binding.action]?.description ?? binding.action}`)
-    return `Leader: waiting for key — ${completions.join(' · ')} (Esc cancels)`
   }
 
   /** The fold-hint verb of one collapsible card: 'click' for the
@@ -27937,7 +27119,7 @@ export class TuiApp {
     // SAME logical lease with fresh options instead of using a wider canvas
     // (a wider canvas would overwrite the transcript beside the frame).
     const size = this.deliveredFilesOverlaySize()
-    const overlayOptions = this.deliveredFilesOverlayOptions(size)
+    const overlayOptions = deliveredFilesOverlayOptions(size)
     // PUBLISH THE LEASE BEFORE THE MOUNT. `showOverlayOnHost` can synchronously
     // run a plugin onFocus callback or start a fullscreen swap whose remount
     // pass re-creates this node's projection, and BOTH must observe the
@@ -27964,7 +27146,7 @@ export class TuiApp {
             this.deliveredFilesScreen = this.activeScreen
             const nextSize = this.deliveredFilesOverlaySize()
             this.deliveredFilesGeometryKey = this.currentDeliveredFilesGeometryKey()
-            this.rebindOverlayRaw(logical, next, this.deliveredFilesOverlayOptions(nextSize))
+            this.rebindOverlayRaw(logical, next, deliveredFilesOverlayOptions(nextSize))
           },
         },
       )
@@ -28864,7 +28046,7 @@ export class TuiApp {
     // legally open and focus an even newer overlay — the outer rebind must not
     // then steal that newer focus.
     const raw = screen.showOverlay(frame, {
-      ...this.deliveredFilesOverlayOptions(size),
+      ...deliveredFilesOverlayOptions(size),
       disposeOnHide: false,
       initialFocus: false,
     })
@@ -28885,24 +28067,6 @@ export class TuiApp {
   private deliveredFilesOverlaySize(): { width: number; maxHeight: number; margin: number | undefined } {
     const geometry = deliveredFilesOverlayGeometry(this.terminal.columns, this.terminal.rows)
     return { width: geometry.width, maxHeight: geometry.maxHeight, margin: undefined }
-  }
-
-  /**
-   * The ONE overlay-options assembly of the Delivered files modal: the frozen
-   * geometry plus the text-selection opt-in. Every mount path (initial mount,
-   * fullscreen remount and resize rebind) goes through THIS function so a
-   * projection can never be repainted without the opt-in, and no OTHER overlay
-   * can acquire it by accident (dsh-pi-tui divergence X068).
-   */
-  private deliveredFilesOverlayOptions(
-    size: { width: number; maxHeight: number; margin: number | undefined },
-  ): OverlayOptions {
-    return {
-      width: size.width,
-      maxHeight: size.maxHeight,
-      textSelectionInsets: DELIVERED_FILES_TEXT_SELECTION_INSETS,
-
-    }
   }
 
   private createDeliveredFilesFrame(panel: DeliveredFilesPanel): ResponsiveOverlayFrame {
@@ -32115,7 +31279,7 @@ export class TuiApp {
       },
       [
         () => { state.settled = true },
-        () => this.releaseAbortBinding(state),
+        () => releaseAbortBinding(state),
         // The identity fenced slot clear — and the ONE fact the abandonment
         // decision above reads: whether this flow was still the seat owner when
         // its park failed (a callback that already handed over to a newer
@@ -32487,17 +31651,8 @@ export class TuiApp {
             () => this.requestRender(),
           ])
       },
-      () => this.settle(state, answers),
+      () => settle(state, answers),
     ])
-  }
-
-  /** Resolve or reject the settled promise (exactly once, by construction). */
-  private settle(state: QuestionState, answers: TuiQuestionAnswer[] | undefined): void {
-    if (answers === undefined) {
-      state.reject(cancellationError('question flow cancelled'))
-    } else {
-      state.resolve(answers)
-    }
   }
 
   /**
@@ -32639,7 +31794,7 @@ export class TuiApp {
       () => this.releaseAbandonedSuspension(state),
       [
         () => { state.settled = true },
-        () => this.releaseAbortBinding(state),
+        () => releaseAbortBinding(state),
         () => { if (this.activeSaveLocation === state) this.activeSaveLocation = undefined },
         () => state.prompt.dispose(),
       ],
