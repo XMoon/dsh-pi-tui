@@ -1369,7 +1369,8 @@ export interface TuiAppOptions {
   terminalProgressMode?: TerminalProgressMode
   /**
    * READ-ONLY observation of the main-Agent LOGICAL status this app already
-   * derives for itself ({@link TuiApp.effectiveProgramStatus}). It is called
+   * derives for itself
+   * ({@link TerminalPresentationController.effectiveProgramStatus}). It is called
    * after the authoritative fact commit — never from the physical OSC writer —
    * so an external sink keeps reporting even when the terminal progress mode
    * is off or the PTY is temporarily owned by `$EDITOR`. The observer must be
