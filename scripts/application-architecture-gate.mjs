@@ -109,6 +109,10 @@
  *  12. (TS8-B) `src/runtime/**` must not import `src/client/**`: the
  *      Client-local platform capability is the INNER layer (like `app/`/`tui/`),
  *      so the Host semantic/adaptor layer never depends on it.
+ *  13. (Phase 0A) `src/tui/surface/**` must not import the `src/tui-app.ts`
+ *      composition root in any static, type-only, type-query, `require` or
+ *      literal value-dynamic spelling: a surface receives an injected narrow
+ *      contract instead of reaching back into the app root.
  *
  * Root source placement (plan §20.3): `scripts/source-root-baseline.json` is a
  * shrinking ledger of the ROOT production modules. A new root module
@@ -590,6 +594,24 @@ export const ARCHITECTURE_RULES = [
     forbids: (resolved, specifier) => isRemoteComposition(resolved, specifier),
   },
   {
+    // Phase 0A: the `src/tui/surface/**` presentation subtree consumes
+    // TUI-layer mechanics and semantic/application contracts through narrow
+    // imports; it must never reach back into the `src/tui-app.ts` composition
+    // root. A surface that needs app state/behavior receives an injected
+    // contract instead of importing the root, so the direction stays
+    // `tui-app -> tui/surface -> tui/interaction|...`. Every spelling counts:
+    // static import/re-export, type-only import, `import('...').T` type query,
+    // `import x = require(...)`, and a literal value dynamic import (opted in
+    // below so `await import('../../tui-app.ts')` cannot bypass the lock).
+    id: 'tui-surface-imports-tui-app',
+    message:
+      'src/tui/surface/** must not import the src/tui-app.ts composition root '
+      + '(surfaces consume injected contracts and TUI/semantic modules; tui-app composes surfaces)',
+    applies: (srcRel) => srcRel.startsWith('tui/surface/'),
+    forbids: (resolved) => resolved === 'tui-app.ts',
+    checksValueDynamicImport: true,
+  },
+  {
     // TS6: `src/tui/transcript/**` is the backend-neutral transcript
     // presentation core consumed by BOTH the current PiTui mechanics and a
     // future TSP mechanics. It must stay blind to concrete renderer chrome —
@@ -752,13 +774,27 @@ export const STARTUP_REMOTE_COMPOSITION_RULE = {
 /**
  * Resolve a relative import specifier against the importing file's src-relative
  * path. Returns `undefined` for non-relative (package / node:) specifiers.
+ *
+ * A relative specifier may climb out of `src/` and re-enter it through the
+ * repository root (`src/tui/surface/foo.ts` -> `../../../src/tui-app.ts`).
+ * That is the SAME on-disk module as `../../tui-app.ts`, so both spellings must
+ * resolve to the same `src/`-relative target; a lexical-only result would be
+ * `../src/tui-app.ts` and silently bypass every dependency rule. A specifier
+ * that leaves `src/` and stays outside keeps the lexical result because it
+ * never designates a `src/**` module.
  * @param {string} srcRel importing file path relative to `src/`
  * @param {string} specifier raw import specifier
  * @returns {string | undefined}
  */
 export function resolveRelativeImport(srcRel, specifier) {
   if (!specifier.startsWith('.')) return undefined
-  return posix.normalize(posix.join(posix.dirname(srcRel), specifier))
+  const resolved = posix.normalize(posix.join(posix.dirname(srcRel), specifier))
+  if (resolved === '..' || resolved.startsWith('../')) {
+    // Resolve in repository-root coordinates to see whether it re-enters src/.
+    const reentered = posix.normalize(posix.join('src', posix.dirname(srcRel), specifier))
+    if (reentered.startsWith('src/')) return reentered.slice('src/'.length)
+  }
+  return resolved
 }
 
 /**
