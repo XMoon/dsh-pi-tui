@@ -1177,7 +1177,7 @@ test('tui/surface modules must not import the tui-app composition root by any re
   }
 })
 
-test('tui-app must not import the hosted overlay modules migrated out of the facade (Phase 1A)', () => {
+test('tui-app must not import the hosted overlay modules migrated out of the facade (Phase 1A/1B)', () => {
   const RULE = 'tui-app-imports-hosted-overlays'
   const config = ARCHITECTURE_RULES.find(candidate => candidate.id === RULE)
   assert.ok(config, `${RULE} rule must be registered`)
@@ -1195,8 +1195,15 @@ test('tui-app must not import the hosted overlay modules migrated out of the fac
     'tui/worktree/worktree-panel.ts',
     'tui/timeline/timeline-panel.ts',
     'tui/interaction/exit-choice.ts',
+    'tui/panels/job-inspector-panel.ts',
+    'tui/panels/output-viewer-panel.ts',
+    'tui/panels/session-workspace-panel.ts',
+    'tui/panels/settings-workspace-panel.ts',
+    'tui/schedule/workspace-panel.ts',
+    'tui/components/media/image-workspace.ts',
+    'tui/components/media/svg-viewer.ts',
   ]
-  assert.equal(hostedOverlayTargets.length, 13)
+  assert.equal(hostedOverlayTargets.length, 20)
   assert.deepEqual([...TUI_APP_HOSTED_OVERLAY_TARGETS].sort(), [...hostedOverlayTargets].sort())
   // The rule governs the composition root only, never the hosted overlay owners.
   assert.equal(config.applies('tui-app.ts'), true)
@@ -1239,6 +1246,8 @@ test('tui-app must not import the hosted overlay modules migrated out of the fac
   // facade, and the rule matches exact migrated paths rather than name prefixes.
   const retainedTargets = [
     'tui/panels/approval-dialog.ts',
+    'tui/panels/task-quick-accessory.ts',
+    'tui/panels/history-panel.ts',
     'tui/panels/question-panel.ts',
     'tui/queue/dock-queue.ts',
     'tui/worktree/dock-worktree.ts',

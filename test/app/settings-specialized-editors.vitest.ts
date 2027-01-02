@@ -309,7 +309,7 @@ test('/footer deeplinks into the same lease, edits and saves through the one Foo
   assert.deepEqual(result, { kind: 'success' })
   await frames(h.vt)
   assertOneSettingsChrome(h)
-  const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   assert.ok(lease !== undefined, 'the command really leased the ONE Settings screen')
   assert.match(h.view(), /Settings · Appearance · Configure footer layout…/u, 'the Footer page is the Appearance child')
   assert.match(h.view(), /Footer layout · Select row/u, 'the shared pane header names the page')
@@ -338,7 +338,7 @@ test('/footer deeplinks into the same lease, edits and saves through the one Foo
     'the source row re-reads the custom layout within its 2-cell gap')
   assert.match(h.view(), /Value\s+custom · 2 rows/u,
     'the Detail keeps the complete authoritative layout')
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+  assert.equal(h.app.workspaceLeaseForTest(), lease,
     'the page open/save/close cycle never replaced the Settings lease')
   assert.doesNotMatch(h.view(), /Select row to edit/u, 'the page is gone; no overlay was stacked')
   h.app.stop()
@@ -443,7 +443,7 @@ for (const target of ['footer', 'keybindings'] as const) {
     test(`R5-L6-02h ${label} closing the ${target} page opened from its Rows lands on Rows, then the rail`, async () => {
       const h = setup({ fixture: createDirectSettingsFixture({ footer: 'default', footerCustomItems: [] }) })
       await openEditorFromRows(h, target)
-      const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+      const lease = h.app.workspaceLeaseForTest()
       assert.ok(lease !== undefined)
       // ONE back key: the page closes AND the keyboard is on the Rows list the
       // user came from — never on an intermediary Detail summary.
@@ -451,13 +451,13 @@ for (const target of ['footer', 'keybindings'] as const) {
       assert.match(h.view(), new RegExp(rows, 'u'),
         `one ${label} must land on the row list: \n${h.view()}`)
       assert.doesNotMatch(h.view(), /\[Details\]/u, 'no Detail pane takes the keyboard on the way back')
-      assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+      assert.equal(h.app.workspaceLeaseForTest(), lease,
         'the whole round trip never replaced the Settings lease')
       // The NEXT back key reaches the category rail: the level really changed.
       await press(h.vt, back)
       assert.match(h.view(), /Settings · Categories/u,
         `the next ${label} must reach the rail, not repeat the row level:\n${h.view()}`)
-      assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease)
+      assert.equal(h.app.workspaceLeaseForTest(), lease)
       h.app.dispose()
       startedApps.delete(h.app)
     })
@@ -469,12 +469,12 @@ test('← is the back verb on the query-less Footer root page', async () => {
   const footer = setup({ fixture: footerFixture })
   await footer.invoke('footer')
   await frames(footer.vt)
-  const footerLease = (footer.app as unknown as { workspaceLease?: object }).workspaceLease
+  const footerLease = footer.app.workspaceLeaseForTest()
   assert.ok(footerLease !== undefined)
   assert.match(lastLine(footer), /\u2190 Back/u, 'the Footer root bar advertises the accepted back verb')
   await press(footer.vt, '\x1b[D')
   assert.match(footer.view(), /Settings · Appearance · Rows/u, 'left returns to the Appearance setting list')
-  assert.equal((footer.app as unknown as { workspaceLease?: object }).workspaceLease, footerLease,
+  assert.equal(footer.app.workspaceLeaseForTest(), footerLease,
     'the same Settings lease stays mounted')
   assert.equal(footerFixture.calls.length, 0, 'a clean back writes nothing')
   footer.app.dispose()
@@ -505,12 +505,12 @@ test('← is the back verb on the query-less Keyboard root list', async () => {
   const keyboard = setup({ fixture: createDirectSettingsFixture({ footer: 'default' }) })
   await keyboard.invoke('keybindings')
   await frames(keyboard.vt)
-  const keyboardLease = (keyboard.app as unknown as { workspaceLease?: object }).workspaceLease
+  const keyboardLease = keyboard.app.workspaceLeaseForTest()
   assert.ok(keyboardLease !== undefined)
   assert.match(lastLine(keyboard), /\u2190 Back/u, 'the query-less Keyboard root bar advertises the back verb')
   await press(keyboard.vt, '\x1b[D')
   assert.match(keyboard.view(), /Settings · Input & Terminal · Rows/u, 'left returns to the Input & Terminal list')
-  assert.equal((keyboard.app as unknown as { workspaceLease?: object }).workspaceLease, keyboardLease,
+  assert.equal(keyboard.app.workspaceLeaseForTest(), keyboardLease,
     'the same Settings lease stays mounted')
   keyboard.app.dispose()
   startedApps.delete(keyboard.app)
@@ -520,14 +520,14 @@ test('← with a non-empty keybinding query edits the search and never leaves th
   const h = setup({ fixture: createDirectSettingsFixture({ footer: 'default' }) })
   await h.invoke('keybindings')
   await frames(h.vt)
-  const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   await press(h.vt, 'submit')
   assert.match(h.view(), /Search: submit/u)
   await press(h.vt, '\x1b[D')
   assert.match(h.view(), /Search: submit/u, 'the query text is unchanged')
   assert.match(h.view(), /Keyboard shortcuts…/u, 'the page never left')
   assert.doesNotMatch(lastLine(h), /\u2190 Back/u, 'a non-empty query never advertises the back verb')
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease)
+  assert.equal(h.app.workspaceLeaseForTest(), lease)
   h.app.stop()
 })
 
@@ -609,7 +609,7 @@ test('a forced Settings workspace close still surfaces a failed Footer write', a
   await press(h.vt, '\x1b')
   await press(h.vt, 's')
   await writeStarted
-  const lease = (h.app as unknown as { workspaceLease?: { close(): void } }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   assert.ok(lease !== undefined)
   lease.close()
   releaseReplace()
@@ -647,9 +647,7 @@ test('a forced Settings workspace close keeps the committed Footer write but nev
   await press(h.vt, '\x1b')
   await press(h.vt, 's')
   await writeStarted
-  const lease = (h.app as unknown as {
-    workspaceLease?: { close(): void; panel: { disposed: boolean } }
-  }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   assert.ok(lease !== undefined)
   // Force the WORKSPACE down (the app stays alive) while the page's save is
   // held. The released write really commits to the settings document and the
@@ -660,9 +658,9 @@ test('a forced Settings workspace close keeps the committed Footer write but nev
   releaseReplace()
   await waitForFrame(() => h.app.getFooterMode(), mode => mode === 'custom', () => h.vt.waitForRender())
   await h.vt.waitForRender()
-  assert.equal((h.app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined,
+  assert.equal(h.app.workspaceLeaseForTest(), undefined,
     'the forced teardown leaves no workspace lease to remount')
-  assert.equal(lease.panel.disposed, true, 'the Footer page itself was disposed')
+  assert.equal((lease.panel as { disposed?: boolean }).disposed, true, 'the Footer page itself was disposed')
   assert.equal(fixture.document().footer, 'custom', 'the held write still reached the document authority')
   assert.equal(h.app.getFooterMode(), 'custom',
     'the commit owner applies the runtime even though the page that started it is gone')
@@ -703,7 +701,7 @@ test('bare /keybindings deeplinks into the same lease; recording writes the USER
   assert.equal((doc.keybindings as Record<string, unknown>)['app.input.submit'], 'ctrl+x', 'the recorder writes the USER binding')
   assert.deepEqual(h.app.keybindingsManager().keysFor('app.input.submit'), ['ctrl+x'],
     'the recorded binding is live in the running keymap')
-  const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
 
   // Esc gradient: action detail -> list (query kept) -> query cleared -> the
   // source row. Not one of those steps may close the Settings lease.
@@ -715,7 +713,7 @@ test('bare /keybindings deeplinks into the same lease; recording writes the USER
   await frames(h.vt)
   assert.match(h.view(), /Settings · Input & Terminal · Rows/u, 'the next Esc returns to the source Rows')
   assert.doesNotMatch(h.view(), /Search:|Keymap:/u, 'the page body is gone')
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+  assert.equal(h.app.workspaceLeaseForTest(), lease,
     'the whole Esc ladder never replaced the Settings lease')
   assert.equal(teardowns, 1, 'the child page unregisters exactly once')
   await press(h.vt, '\x1b')
@@ -744,7 +742,7 @@ test('/keybindings conflicts enters the SAME lease in its Conflicts view and rep
     'the initial view is Conflicts and counts affected ACTIONS')
   assert.match(h.view(), /Submit draft/u)
   assert.match(h.view(), /Toggle todo/u)
-  const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   assert.ok(lease !== undefined, 'the conflicts deeplink took the real Settings lease')
 
   // Tab is the SAME filter switch and writes nothing. Then Tab returns.
@@ -773,17 +771,17 @@ test('/keybindings conflicts enters the SAME lease in its Conflicts view and rep
   assert.doesNotMatch(h.view(), /Action ID: app\.input\.submit/u)
 
   // The same Settings lease still owns the screen; one Esc returns to Rows.
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+  assert.equal(h.app.workspaceLeaseForTest(), lease,
     'deeplink, filter switches and the repair never replaced the lease')
   await press(h.vt, '\x1b')
   assert.match(h.view(), /Settings · Input & Terminal · Rows/u)
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease)
+  assert.equal(h.app.workspaceLeaseForTest(), lease)
   // The transient Conflicts filter belongs to the typed deeplink's FIRST page
   // mount only: re-entering the ordinary row in this lease starts at All.
   await press(h.vt, '\r')
   assert.match(h.view(), /View: \[All\] · Conflicts \(0 affected actions\)/u,
     'ordinary row re-entry defaults to All')
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+  assert.equal(h.app.workspaceLeaseForTest(), lease,
     'the re-entry never replaces the Settings lease')
   h.app.dispose()
   startedApps.delete(h.app)
@@ -875,9 +873,7 @@ test('low viewports keep ONE physical Action Bar and never paint an oversized pa
     assertOneSettingsChrome(h)
     assert.match(lastLine(h), /(?:Close|Back) \[Esc\]/u, `the bar is the last row at ${columns}x${rows}`)
     assert.match(h.view(), /Select row to edit|Row 1/u, `the selector body is painted at ${columns}x${rows}`)
-    const footerRoot = (h.app as unknown as {
-      workspaceLease?: { panel: { render(width: number): string[] } }
-    }).workspaceLease?.panel
+    const footerRoot = h.app.workspaceLeaseForTest()?.panel
     assert.ok(footerRoot !== undefined)
     const footerLines = footerRoot.render(columns)
     assert.ok(footerLines.length <= rows, `the Footer frame never exceeds ${rows} rows at ${columns}x${rows}`)
@@ -896,9 +892,7 @@ test('low viewports keep ONE physical Action Bar and never paint an oversized pa
     assertOneSettingsChrome(k)
     assert.match(lastLine(k), /(?:Back|Clear) \[Esc\]/u, `the keyboard bar is the last row at ${columns}x${rows}`)
     assert.match(k.view(), /Search:/u, `the keyboard search/body is painted at ${columns}x${rows}`)
-    const keyboardRoot = (k.app as unknown as {
-      workspaceLease?: { panel: { render(width: number): string[] } }
-    }).workspaceLease?.panel
+    const keyboardRoot = k.app.workspaceLeaseForTest()?.panel
     assert.ok(keyboardRoot !== undefined)
     const keyboardLines = keyboardRoot.render(columns)
     assert.ok(keyboardLines.length <= rows, `the Keyboard frame never exceeds ${rows} rows at ${columns}x${rows}`)
@@ -919,9 +913,9 @@ test('a bar-only Keybinding grant cannot act on hidden controls', async () => {
     const h = setup({ columns: 44, rows, fixture: createDirectSettingsFixture({ footer: 'default' }) })
     await h.invoke('keybindings')
     await frames(h.vt)
-    const page = (h.app as unknown as {
-      workspaceLease?: { panel: { specialistPage?: { render(w: number): string[] } } }
-    }).workspaceLease?.panel.specialistPage
+    const page = (h.app.workspaceLeaseForTest()?.panel as {
+      specialistPage?: { render(w: number): string[] }
+    } | undefined)?.specialistPage
     if (page !== undefined && page.render(40).length === 1) {
       sawBarOnly = true
       const bar = stripTerminalSequences(page.render(40)[0]!)
@@ -978,9 +972,9 @@ test('a settled-but-unpainted keybinding result survives non-Esc keys and the ro
   // Settle while the settlement frame is still only queued.
   releaseReplace()
   await new Promise<void>(resolve => setImmediate(resolve)) // drain the released Host promise and its result callback, before awaiting a frame
-  const page = (h.app as unknown as {
-    workspaceLease: { panel: { specialistPage: { settlementAwaitingPaint: boolean } } }
-  }).workspaceLease.panel.specialistPage
+  const lease = h.app.workspaceLeaseForTest()
+  assert.ok(lease !== undefined)
+  const page = (lease.panel as unknown as { specialistPage: { settlementAwaitingPaint: boolean } }).specialistPage
   assert.equal(page.settlementAwaitingPaint, true, 'the result arrived before its first paint')
   // A non-Esc key before that frame must not mask the unread failure.
   h.vt.sendInput('\x1b[B')
@@ -1246,7 +1240,7 @@ test('/keybindings conflicts: a failed Action write stays readable and exitable 
   const last = view[view.length - 1] ?? ''
   assert.match(last, /save failed on the host/u, `the one-row settlement stays visible:\n${view.join('\n')}`)
   assert.match(last, /Back \[Esc\]/u, 'the one-row settlement keeps the only exit affordance')
-  const lease = (h.app as unknown as { workspaceLease?: object }).workspaceLease
+  const lease = h.app.workspaceLeaseForTest()
   assert.ok(lease !== undefined, 'precondition: the real Settings lease exists')
   const back = last.indexOf('Back [Esc]')
   h.vt.sendInput(`\x1b[<0;${back + 1};${view.length}M`)
@@ -1259,7 +1253,7 @@ test('/keybindings conflicts: a failed Action write stays readable and exitable 
   h.vt.resize(120, 40) // restore the grant to read the list state that was retained
   await frames(h.vt, 2)
   assert.match(h.view(), /View: All · \[Conflicts/u, 'the conflicts view is retained after the detail exit')
-  assert.equal((h.app as unknown as { workspaceLease?: object }).workspaceLease, lease,
+  assert.equal(h.app.workspaceLeaseForTest(), lease,
     'the one-row exit never replaces the Settings lease')
   h.app.dispose()
   startedApps.delete(h.app)
