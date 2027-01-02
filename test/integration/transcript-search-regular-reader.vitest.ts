@@ -83,7 +83,8 @@ test('a throwing Search blur callback still closes Runtime and returns the tempo
   await vt.waitForRender()
   assert.equal(app.isSearching(), true)
   assert.equal(app.isFullscreen(), true)
-  const component = (app as unknown as { searchComponent: { focused: boolean } }).searchComponent
+  const component = app.searchComponentForTest()
+  assert.ok(component !== undefined, 'the Search component is mounted while searching')
   const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(component), 'focused')
   assert.ok(descriptor?.get && descriptor.set, 'Search is the FocusForwardingFrame child and owns the physical blur callback')
   const failure = new Error('Search blur callback failed')
