@@ -33,20 +33,33 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { listSourceFilesUnder } from './application-architecture-gate.mjs'
 
+/** The repository root, derived from this script so the overlay zone is always
+ * enumerated from the real tree rather than the caller's working directory. */
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+/** The Phase 1A hosted-overlay host directory: every source module under it is
+ * a host-business interaction owner and is chord-scanned alongside the facade.
+ * `listSourceFilesUnder` returns directory-relative POSIX paths; mapping them
+ * to `src/`-relative paths keeps diagnostics identical to the explicit files. */
+const HOSTED_OVERLAY_ZONE = 'src/tui/surface/overlays'
+
 /** The scanned host business files: the facade remainder plus the interaction
- * owners that moved out of it in TS5. The set follows the OWNER — a new
- * host-business chord inside `src/tui/interaction/**` must still fail — while
- * focused components (their own fixed keys) stay governed by the component
- * contract and are deliberately NOT scanned wholesale. The InputRouter's
- * precedence fallbacks are likewise not host business shortcuts. */
+ * owners that moved out of it in TS5, plus every hosted overlay host under
+ * `src/tui/surface/overlays/**` (Phase 1A). The set follows the OWNER — a new
+ * host-business chord inside `src/tui/interaction/**` or the overlays zone must
+ * still fail — while focused components (their own fixed keys) stay governed by
+ * the component contract and are deliberately NOT scanned wholesale. The
+ * InputRouter's precedence fallbacks are likewise not host business shortcuts. */
 export const HOST_INTERACTION_FILES = [
   'src/tui-app.ts',
   'src/tui/interaction/approval-runtime.ts',
+  ...listSourceFilesUnder(join(ROOT, HOSTED_OVERLAY_ZONE))
+    .map(rel => `${HOSTED_OVERLAY_ZONE}/${rel}`),
 ]
 
 /**

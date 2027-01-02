@@ -33,6 +33,22 @@ afterEach(() => {
   }
 })
 
+interface DeliveredOverlayProbe {
+  getBounds(): { width: number; height: number } | undefined
+  isFocused(): boolean
+}
+
+/** Controlled read-only handle view from the owning DockOverlaysHost. */
+function deliveredOverlay(app: TuiApp): DeliveredOverlayProbe {
+  const probe = (app as unknown as {
+    readonly dockOverlays: {
+      deliveredFilesOverlayForTest(): DeliveredOverlayProbe | undefined
+    }
+  }).dockOverlays.deliveredFilesOverlayForTest()
+  assert.ok(probe !== undefined, 'the delivered-files overlay handle is live')
+  return probe
+}
+
 async function viewport(vt: VirtualTerminal): Promise<string> {
   await vt.waitForRender()
   return vt.getViewport().map(line => stripTerminalSequences(line)).join('\n')
@@ -833,9 +849,7 @@ test('the ONE overlay paints the frozen percentage geometry at every matrix size
       `${columns}x${rows}: centered with the default anchor`)
     // The HOST bounds are the visible frame's bounds, never a wider canvas
     // that would overwrite the transcript beside the frame.
-    const bounds = (app as unknown as {
-      deliveredFilesOverlay: { getBounds(): { width: number; height: number } | undefined }
-    }).deliveredFilesOverlay.getBounds()
+    const bounds = deliveredOverlay(app).getBounds()
     assert.equal(bounds?.width, expected.width, `${columns}x${rows}: host bounds width`)
     assert.equal(bounds?.height, expected.maxHeight, `${columns}x${rows}: host bounds height`)
     app.dispose()
@@ -879,9 +893,7 @@ test('the ONE overlay paints the frozen percentage geometry at every matrix size
       lines,
     }
   }
-  const hostBounds = () => (app as unknown as {
-    deliveredFilesOverlay: { getBounds(): { width: number; height: number } | undefined }
-  }).deliveredFilesOverlay.getBounds()
+  const hostBounds = () => deliveredOverlay(app).getBounds()
   const assertBackgroundSurvives = async (): Promise<void> => {
     const frame = await frameOf()
     const topLine = frame.lines.find(line => line.includes('╭'))!
@@ -1015,7 +1027,7 @@ test('a resize rebind never steals a newer callback focus', async () => {
   const view = await viewport(vt)
   assert.equal(callbacks, 0, 'the resize must not focus the suppressed plugin under the panel')
   assert.ok(!view.includes('NEWER HUD'), `no newer overlay may be mounted by a spurious focus:\n${view}`)
-  const delivered = (app as unknown as { deliveredFilesOverlay: { isFocused(): boolean } }).deliveredFilesOverlay
+  const delivered = deliveredOverlay(app)
   assert.equal(delivered.isFocused(), true, 'the delivered panel keeps its focus after the rebind')
   pluginLease.close()
   newer?.close()
@@ -1045,12 +1057,7 @@ test('a covered Delivered files overlay rebinds to live geometry when the cover 
   cover.close()
   const view = await viewport(vt)
   assert.ok(!view.includes('TOP COVER'), 'the cover is gone')
-  const delivered = (app as unknown as {
-    deliveredFilesOverlay: {
-      getBounds(): { width: number; height: number } | undefined
-      isFocused(): boolean
-    }
-  }).deliveredFilesOverlay
+  const delivered = deliveredOverlay(app)
   const expected = deliveredFilesOverlayGeometry(160, 50)
   assert.equal(delivered.getBounds()?.width, expected.width, 'the revealed frame width is the live formula')
   assert.equal(delivered.getBounds()?.height, expected.maxHeight, 'the revealed frame height is the live formula')
@@ -1094,12 +1101,7 @@ test('a Settings workspace lease keeps the delivered overlay on the stopped retu
   const restored = await viewport(vt)
   assert.ok(restored.includes('Delivered files · Turn 1'),
     `the overlay returns with the restored screen:\n${restored}`)
-  const delivered = (app as unknown as {
-    deliveredFilesOverlay: {
-      getBounds(): { width: number; height: number } | undefined
-      isFocused(): boolean
-    }
-  }).deliveredFilesOverlay
+  const delivered = deliveredOverlay(app)
   const expected = deliveredFilesOverlayGeometry(160, 50)
   assert.equal(delivered.getBounds()?.width, expected.width, 'the returned overlay has the live width')
   assert.equal(delivered.getBounds()?.height, expected.maxHeight, 'the returned overlay has the live height')

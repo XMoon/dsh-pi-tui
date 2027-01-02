@@ -14,7 +14,9 @@ import { test } from 'vitest'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { testLifecycle } from '../support/temp-lifecycle.ts'
+import { listSourceFilesUnder } from '../../scripts/application-architecture-gate.mjs'
 import {
+  HOST_INTERACTION_FILES,
   SCOPED_STRING_ALLOWLIST,
   findStringLabelViolations,
   scanHostKeybindingViolations,
@@ -49,6 +51,15 @@ test('host-keybinding scan finds host chords and nested labels but permits focus
     const path = join(root, file)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, source)
+  }
+  // HOST_INTERACTION_FILES now includes the real hosted overlay host files;
+  // the temp root must materialize them so the fail-closed scan reads their
+  // real content instead of silently skipping missing paths.
+  for (const file of HOST_INTERACTION_FILES) {
+    if (file === 'src/tui-app.ts' || file === APPROVAL_RUNTIME) continue
+    const path = join(root, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, readFileSync(join(ROOT, file), 'utf8'))
   }
   writeFileSync(join(root, APPROVAL_RUNTIME), APPROVAL_RUNTIME_SOURCE + "\nif (matchesKey(data, 'ctrl+x')) return { consume: true }\n")
   assert.deepEqual(scanHostKeybindingViolations(root).map(v => [v.file, v.kind]).sort(), [
@@ -94,5 +105,49 @@ test('host-keybindings: the TS5 exceptions are owner- and line-scoped (fail clos
       "return { key: undefined, message: 'Shift+Enter is reserved for inserting a newline. Ctrl+O to fold' }\n",
     ).length,
     1,
+  )
+})
+
+test('host-keybindings: every hosted overlay file is scanned and missing files fail closed', t => {
+  // The baseline host owners remain in the scan set...
+  assert.ok(HOST_INTERACTION_FILES.includes('src/tui-app.ts'))
+  assert.ok(HOST_INTERACTION_FILES.includes(APPROVAL_RUNTIME))
+  // ...and every production source under the Phase 1A hosted-overlay zone is
+  // enumerated into it automatically.
+  const overlayZone = 'src/tui/surface/overlays'
+  const overlayFiles = listSourceFilesUnder(join(ROOT, overlayZone)).map(rel => `${overlayZone}/${rel}`)
+  assert.ok(overlayFiles.length > 0, 'Phase 1A hosted overlay sources must exist')
+  for (const file of overlayFiles) {
+    assert.ok(HOST_INTERACTION_FILES.includes(file), `${file} must be scanned for physical host chords`)
+  }
+  assert.equal(HOST_INTERACTION_FILES.length, 2 + overlayFiles.length)
+
+  // Fail closed: a listed host owner missing from the scanned root throws
+  // instead of being skipped. Omit the last listed overlay host from a temp
+  // root that otherwise materializes the scanned tree.
+  const life = testLifecycle({ after: t.onTestFinished })
+  const root = life.tempDir('keybinding-gate-missing-')
+  const omitted = HOST_INTERACTION_FILES[HOST_INTERACTION_FILES.length - 1]
+  const base = {
+    'src/index.ts': '',
+    'src/commands.ts': '',
+    'src/tui-app.ts': '',
+    'src/app/bootstrap.ts': '',
+  }
+  for (const [file, source] of Object.entries(base)) {
+    if (file === omitted) continue
+    const path = join(root, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, source)
+  }
+  for (const file of HOST_INTERACTION_FILES) {
+    if (file === omitted || file in base) continue
+    const path = join(root, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, readFileSync(join(ROOT, file), 'utf8'))
+  }
+  assert.throws(
+    () => scanHostKeybindingViolations(root),
+    new RegExp(omitted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
   )
 })

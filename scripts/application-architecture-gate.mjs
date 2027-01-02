@@ -113,6 +113,15 @@
  *      composition root in any static, type-only, type-query, `require` or
  *      literal value-dynamic spelling: a surface receives an injected narrow
  *      contract instead of reaching back into the app root.
+ *  14. (Phase 1A) `src/tui-app.ts` must not import the 13 hosted overlay /
+ *      picker modules that moved completely into
+ *      `src/tui/surface/overlays/**` (exact resolved paths: static, type-only,
+ *      re-export, type-query, `require` and literal value-dynamic spellings).
+ *      The facade composes those surfaces through the hosted overlay owners;
+ *      the modules deliberately retained for later phases (`tui/panels/*`,
+ *      `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
+ *      `tui/timeline/format.ts`, `tui/timeline/receipt-presentation.ts`) stay
+ *      importable.
  *
  * Root source placement (plan §20.3): `scripts/source-root-baseline.json` is a
  * shrinking ledger of the ROOT production modules. A new root module
@@ -394,6 +403,32 @@ export function isDomainTranscriptBackendMechanics(resolved, specifier, meta = {
 export function isDomainTranscriptSubtree(srcRel) {
   return srcRel.startsWith('domain/transcript/')
 }
+
+/**
+ * Phase 1A: the 13 hosted overlay / picker modules that move COMPLETELY out of
+ * `src/tui-app.ts` into `src/tui/surface/overlays/**`. Their state and
+ * rendering are owned by the hosted overlay hosts, so the composition root
+ * composes the hosts and never imports these targets again. The set is exact
+ * (no name prefixes): modules deliberately retained for later phases
+ * (`tui/panels/*`, `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
+ * `tui/timeline/format.ts`, `tui/timeline/receipt-presentation.ts`) stay
+ * importable.
+ */
+export const TUI_APP_HOSTED_OVERLAY_TARGETS = new Set([
+  'tui/pickers/searchable-picker.ts',
+  'tui/pickers/picker-adapters.ts',
+  'tui/pickers/team-disable-confirmation.ts',
+  'tui/hub/session-hub-overlay.ts',
+  'tui/auto-resume/overlay.ts',
+  'tui/commands/action-cards.ts',
+  'tui/deliverables/delivered-files-panel.ts',
+  'tui/deliverables/overlay-size.ts',
+  'tui/queue/queue-panel.ts',
+  'tui/queue/queue-inspector-panel.ts',
+  'tui/worktree/worktree-panel.ts',
+  'tui/timeline/timeline-panel.ts',
+  'tui/interaction/exit-choice.ts',
+])
 
 /**
  * The per-file static dependency-direction rules. `applies` decides whether the
@@ -719,6 +754,22 @@ export const ARCHITECTURE_RULES = [
     // would be an equivalent spelling that enters the layer with a green gate.
     checksValueDynamicImport: true,
     checksBareDynamicImport: true,
+  },
+  {
+    // Phase 1A: the hosted overlay / picker state moved out of the facade into
+    // `src/tui/surface/overlays/**`. Once a module is completely migrated with
+    // zero residual facade imports, `src/tui-app.ts` must reach it only through
+    // its hosted overlay owner; a direct static, type-only or literal-dynamic
+    // edge would silently re-couple the facade to the migrated mechanics. The
+    // forbidden targets are exact resolved module paths, so retained modules
+    // (`tui/panels/*`, dock/format/receipt-presentation owners) stay importable.
+    id: 'tui-app-imports-hosted-overlays',
+    message:
+      'src/tui-app.ts must not import the hosted overlay/picker modules migrated to src/tui/surface/overlays/** '
+      + '(compose them through the hosted overlay hosts instead)',
+    applies: (srcRel) => srcRel === 'tui-app.ts',
+    forbids: (resolved) => TUI_APP_HOSTED_OVERLAY_TARGETS.has(resolved),
+    checksValueDynamicImport: true,
   },
 ]
 
