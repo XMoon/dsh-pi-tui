@@ -76,6 +76,7 @@ import type {
   TurnActivity,
 } from '../../transcript.ts'
 import type { ResponsiveOverlayFrame } from '../components/frame.ts'
+import type { DraftPreviewRemoveHit } from '../components/media/draft-image-preview.ts'
 import type { ImageThumbnail } from '../components/media/image-thumbnail.ts'
 import type { TranscriptGutterComponent } from '../components/transcript-leaves.ts'
 import type {
@@ -91,6 +92,7 @@ import type {
   QuestionFlow,
   QuestionFlowDraft,
   QuestionFrame,
+  QuestionMouseGesture,
 } from '../interaction/question.ts'
 import type {
   SaveLocationFrame,
@@ -103,7 +105,7 @@ import type {
   TranscriptSearchScope,
 } from '../interaction/transcript-search.ts'
 import type { AccountInitialView } from '../panels/account-workspace-page.ts'
-import type { ApprovalSheetFrame } from '../panels/approval-dialog.ts'
+import type { ApprovalMouseGesture, ApprovalSheetFrame } from '../panels/approval-dialog.ts'
 import type { JobInspectorPanel } from '../panels/job-inspector-panel.ts'
 import type { ModelsInitialView } from '../panels/models-workspace-page.ts'
 import type {
@@ -133,6 +135,7 @@ import type {
   TranscriptWorkSpan,
 } from '../transcript/structure.ts'
 import type { ToolPresenter } from '../transcript/tool-presentation.ts'
+import type { DockWorktreeAction } from '../worktree/dock-worktree.ts'
 
 /** The fullscreen viewport intent of one Focus disclosure transition (plan
  * 2026-08-25 §8): the disclosure state (expanded/collapsed) and the
@@ -1991,6 +1994,41 @@ export interface ModalPeekPressGesture {
   readonly termRows: number
   readonly row: number
 }
+
+/** Fullscreen pointer gesture payloads; kinds are mutually exclusive in one slot. */
+export type DraftPreviewGesture = {
+  remove: DraftPreviewRemoveHit
+  columns: number
+  termRows: number
+  viewerGeneration: number
+}
+
+export type WorktreeDockPressGesture = {
+  readonly version: number
+  readonly geometryRevision: number
+  readonly action: DockWorktreeAction
+  readonly columns: number
+  readonly termRows: number
+}
+
+export type ApprovalPressGesture = {
+  readonly frame: ApprovalSheetFrame
+  readonly gesture: ApprovalMouseGesture
+}
+
+export type PointerGesture =
+  | { readonly kind: 'fullscreen-cell'; readonly gesture: TranscriptCellGesture }
+  | { readonly kind: 'modal-peek'; readonly gesture: ModalPeekPressGesture }
+  | { readonly kind: 'question-press'; readonly gesture: QuestionMouseGesture }
+  | { readonly kind: 'question-transcript'; readonly gesture: ModalTranscriptGesture<QuestionState> }
+  | { readonly kind: 'approval-press'; readonly gesture: ApprovalPressGesture }
+  | { readonly kind: 'approval-transcript'; readonly gesture: ModalTranscriptGesture<ApprovalSheetFrame> }
+  | { readonly kind: 'draft-preview'; readonly gesture: DraftPreviewGesture }
+  | { readonly kind: 'footer'; readonly gesture: FooterPressGesture }
+  | { readonly kind: 'worktree-dock'; readonly gesture: WorktreeDockPressGesture }
+
+export type PointerGesturePayload<K extends PointerGesture['kind']> =
+  Extract<PointerGesture, { readonly kind: K }> extends { readonly gesture: infer G } ? G : never
 
 /** One mounted transcript image OCCURRENCE (Image UX PR2): the source
  * ContentBlock position (message OBJECT + image ordinal) and the immutable
