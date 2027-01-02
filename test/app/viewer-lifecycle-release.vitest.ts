@@ -166,8 +166,11 @@ test('the image scope identity is the presentation LIFETIME, and the renderer st
   const appTypes = readFileSync(new URL('../../src/tui/app/types.ts', import.meta.url), 'utf8')
   assert.ok(appTypes.includes('imageScope?: () => unknown'),
     'the renderer receives the presentation-scope provider')
-  const app = readFileSync(new URL('../../src/tui-app.ts', import.meta.url), 'utf8')
-  assert.ok(app.includes('this.imageScope?.(),'),
+  const projectionController = readFileSync(
+    new URL('../../src/tui/surface/transcript/projection-controller.ts', import.meta.url),
+    'utf8',
+  )
+  assert.ok(projectionController.includes('this.imageScope?.(),'),
     'the scope is sampled where the thumbnail is CONSTRUCTED')
   const thumbnail = readFileSync(
     new URL('../../src/tui/components/media/image-thumbnail.ts', import.meta.url),

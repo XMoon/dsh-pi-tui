@@ -52,10 +52,7 @@ import {
   type AltScreenSearchMatch,
   type AltScreenSearchSegment,
 } from '@xmoon76/pi-tui'
-import {
-  layoutSelectionRowsForText,
-  prefixedSelectionRows,
-} from './tui/components/transcript/selection-provenance.ts'
+import { layoutSelectionRowsForText } from './tui/components/transcript/selection-provenance.ts'
 import { claimProcessTuiSlot, releaseProcessTuiSlot } from './tui/process-slot.ts'
 import { isTernTerminal } from './tui/terminal/tern.ts'
 import {
@@ -71,10 +68,6 @@ import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
 import type { QueueManagerController } from './app/queue/manager.ts'
 import { DockWorktree, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
 import type { WorktreeController } from './app/worktree/controller.ts'
-import {
-  parseTimelineReceipt,
-  timelineActionDisplay,
-} from './tui/timeline/receipt-presentation.ts'
 import type { TimelineController } from './app/timeline/controller.ts'
 // The generic overlay frame now lives in the TUI component layer; the stable
 // facade export stays here for existing consumers (TS4 plan §19).
@@ -83,8 +76,6 @@ import { WelcomeCard } from './tui/components/welcome-card.ts'
 import {
   DELIVERED_FILES_FOLDED_LIMIT,
   DeliveredFilesComponent,
-  FocusLivePaddingComponent,
-  Spacer,
   TranscriptGutterComponent,
   UserBubbleComponent,
   transcriptContentWidth,
@@ -112,8 +103,6 @@ export {
   type ApprovalOutcome,
   type ApprovalPromptRequest,
 } from './tui/panels/approval-dialog.ts'
-import { ImageThumbnail } from './tui/components/media/image-thumbnail.ts'
-import type { ImageAttachmentRefLike } from './domain/media/types.ts'
 import type { DeliveredFilesSnapshot } from './domain/deliverables/catalog.ts'
 import { DraftImagePreview, DRAFT_PREVIEW_COMPACT_WIDTH, DRAFT_PREVIEW_MAX_ROWS, type DraftPreviewRemoveHit } from './tui/components/media/draft-image-preview.ts'
 import { selectDraftImageOccurrences, type DraftImageOccurrence } from './client/media/image/placeholder.ts'
@@ -206,10 +195,10 @@ import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type Save
 export type { QuestionFlowDraft } from './tui/interaction/question.ts'
 export type { SaveLocationResult } from './tui/interaction/save-location.ts'
 import { createInstalledAutocompleteProvider } from './tui/interaction/autocomplete/installed-provider.ts'
-import { recentTurnThreshold, transcriptSearchMatchKey, transcriptSearchSourceKey, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, type WorkflowMemberView, type WorkflowRunStatus, workflowPhaseKey } from './transcript.ts'
+import { recentTurnThreshold, transcriptSearchMatchKey, transcriptSearchSourceKey, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, workflowPhaseKey } from './transcript.ts'
 import type { UserShellPresentationPlacement, UserShellSubmissionState } from './app/submission/user-shell.ts'
 import { eligibleFinalAssistant } from './domain/transcript/final-assistant.ts'
-import { classifyTranscriptMessage, isSurfacedInteractionTool, transcriptTurnOf } from './domain/transcript/semantics.ts'
+import { classifyTranscriptMessage, transcriptTurnOf } from './domain/transcript/semantics.ts'
 import {
   SearchHighlightComponent,
   buildSourceGeometry,
@@ -234,37 +223,21 @@ import {
   type PaintedTargetSegment,
   type PhysicalRect,
 } from './tui/components/transcript/search-viewport.ts'
-import {
-  workflowPhasePresentations,
-  type WorkflowPhasePresentation,
-} from './tui/transcript/workflow-presentation.ts'
-import {
-  advanceWorkflowDisclosureState,
-  effectiveWorkflowPhaseOpen,
-  effectiveWorkflowRunOpen,
-  type WorkflowPhaseDisclosureState,
-  type WorkflowRunDisclosureState,
-} from './tui/transcript/workflow-disclosure.ts'
+import { workflowPhasePresentations } from './tui/transcript/workflow-presentation.ts'
+import type { WorkflowRunDisclosureState } from './tui/transcript/workflow-disclosure.ts'
 import { latestLine } from './domain/transcript/text.ts'
 import { rawSourceRangeForNormalizedMatch } from './domain/transcript/search.ts'
 import { fileAttachmentSummary } from './domain/media/file-summary.ts'
 import type { TranscriptWindowState } from './domain/transcript/window.ts'
-import { createTranscriptRenderProfiler } from './tui/diagnostics/transcript-render-profile.ts'
 import { createScrollRenderProfiler } from './tui/diagnostics/scroll-profile.ts'
-import { FocusActivityComponent } from './tui/components/transcript/focus-activity.ts'
 import type { CompactionPhase } from './app/surface/compaction-presentation.ts'
 import type { StreamingToolPreview } from './app/surface/streaming-tool-preparing.ts'
 import { focusHeldBackFinalByTurn, focusLiveTailPlacement, focusMaterializedMessages, focusProjectionTurnOf, projectFocus } from './tui/transcript/focus-projection.ts'
-import { compactActionPresentation, compactActionSignature, compactActionStatsSignature, compactPreparingSummary, type CompactActionPresentation } from './tui/components/transcript/compact-process-preview.ts'
-import type { CompactActionSource, CompactActionStats } from './tui/transcript/process-summary.ts'
+import { compactPreparingSummary } from './tui/components/transcript/compact-process-preview.ts'
 import { projectCompact } from './tui/transcript/compact-projection.ts'
-import { clusterByMemberOf, projectTranscriptStructure, workByMemberOf, workContextCarriageOf, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
+import { clusterByMemberOf, projectTranscriptStructure, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
 import { transcriptRevealAncestryFor, transcriptRevealPathFor } from './tui/transcript/reveal.ts'
 import { deepestCommonTranscriptContainer, sameTranscriptContainerOwner, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
-import { CompactWorkComponent } from './tui/components/transcript/compact-work.ts'
-import { summarizeWorkSpan, type CompactWorkSummary } from './tui/transcript/work-summary.ts'
-import { activityClockOf, resolveWorkLifetimes, type ActivityClock } from './tui/transcript/activity-clock.ts'
-import { ContextClusterComponent } from './tui/components/transcript/context-cluster.ts'
 import { clusterAdjacentAmbientContext, type ContextCluster } from './tui/transcript/context-structure.ts'
 import { agentContextSenderName, type SenderLabelLookup } from './tui/components/transcript/agent-context-title.ts'
 import { PendingContextComponent } from './tui/components/transcript/pending-context.ts'
@@ -303,9 +276,15 @@ import { OverlayBroker } from './tui/interaction/overlay-broker.ts'
 import { HostedOverlayRegistry, type OverlayMountHost } from './tui/surface/kernel/hosted-overlay-registry.ts'
 import { WorkspaceLeaseHost } from './tui/surface/kernel/workspace-lease-host.ts'
 import {
+  TranscriptDisclosureStore,
   TranscriptMessageRenderer,
+  TranscriptProjectionController,
+  TranscriptViewportAnchorController,
+  type ImageThumbnailTheme,
   type TranscriptRendererHost,
-  type VisualAssistantBody,
+  type TranscriptVisualBodyRecord,
+  type TranscriptWindowSnapshot,
+  type TranscriptWorkflowHits,
 } from './tui/surface/transcript/index.ts'
 import {
   ActionCardsHost,
@@ -344,7 +323,6 @@ import type {
   ExitConfirmationTrigger,
   ExpandHint,
   FocusFullscreenViewportIntent,
-  FocusLiveHeightState,
   FocusProjectionFacts,
   FooterPressGesture,
   FullscreenActionCardRowHit,
@@ -399,7 +377,6 @@ import type {
   TranscriptImageHit,
   TranscriptImageOccurrence,
   TranscriptPresentationDiagnostics,
-  TranscriptRebuildReason,
   TranscriptRenderBlock,
   TranscriptSearchAction,
   TranscriptSearchCloseReason,
@@ -427,11 +404,8 @@ import type {
 import {
   EXPAND_RECENT_TURNS,
   isDeliveredFilesDisclosureCandidate,
-  isFocusSecondaryDisclosure,
   isFoldableMessageDisclosure,
-  isStandaloneCompactionDisclosure,
   isUserMessageDisclosureCandidate,
-  userDisclosureMountAction,
 } from './tui/app/disclosure.ts'
 import {
   MOUSE_SEQUENCE,
@@ -462,7 +436,6 @@ import {
   COMPACTION_PROGRESS_FRAMES,
   FOCUS_ANCHOR_TOP_PADDING,
   JOB_LOCAL_FIND_RESERVED_KEYS,
-  MAX_SETTLED_LOCAL_SHELL_CARDS,
   MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS,
   MODAL_INSPECTION_ACTIONS,
   RENDERER_RECONCILE_ATTEMPTS,
@@ -480,12 +453,7 @@ import {
   pendingUserDisclosureKey,
   plainSectionEqual,
   safeParseArgs,
-  sameContextClusterShape,
-  samePendingTailRow,
   sameSenderLabels,
-  sameStreamingToolPreviews,
-  sameTranscriptBlockShape,
-  sameWorkSpanShape,
 } from './tui/app/transcript-values.ts'
 import { TerminalPresentationController } from './tui/app/terminal-presentation-controller.ts'
 import { ThemeAutoThemeController } from './tui/app/theme-auto-theme-controller.ts'
@@ -503,15 +471,12 @@ import {
 import {
   applyRevealOwners,
   blankRowContainerCollapseOwner,
-  compactClusterSignature,
-  compactWorkSignature,
   focusLiveTurnOf,
   normalTranscriptBlockHeight,
   paintedSegmentsForSelection,
   projectFullSearchSourceSnippet,
   rowContainerPath,
   searchTargetRendersNoOccurrence,
-  viewportAnchorIdentity,
 } from './tui/app/search-reveal-helpers.ts'
 import {
   actionCardRowActionAt,
@@ -519,7 +484,6 @@ import {
   deliverableRowActionAt,
   fullscreenActionCardRowHits,
   fullscreenDeliverableRowHits,
-  fullscreenRowEntry,
   fullscreenTodoTop,
   isModalInspectionSafeHit,
   nearestRowContainer,
@@ -1282,8 +1246,6 @@ export class TuiApp {
    * installing over the newer request.
    */
   private optionalSeatRevision = 0
-  /** The folded transcript; re-rendered into the messages view on change. */
-  private messages: readonly TranscriptMessage[] = []
   /** The raw transcript window as delivered by the runtime; `messages` is the
    * active Side display projection of this same window. */
   private rawTranscriptMessages: readonly TranscriptMessage[] = []
@@ -1294,26 +1256,8 @@ export class TuiApp {
    * Focus activity state. The runner replaces this snapshot on each coalesced
    * transcript repaint. */
   private streamingToolPreviews: readonly StreamingToolPreview[] = []
-  /** Client-local cards with frozen transcript placement, never Session rows. */
-  private readonly localMessages: LocalShellEntry[] = []
   /** Monotonic display order captured at the accepted Shell gesture. */
   private localShellAcceptedOrder = 0
-  /** Ctrl+O master switch: expand the most recent turns' collapsible
-   * entries (the ordinary fold) — and, in REGULAR Focus, the DERIVED
-   * reveal of the recent Focus Thoughts (never written into
-   * focusExpandedTurns). In FULLSCREEN Focus Ctrl+O owns the Thought-root
-   * bulk instead (toggleFullscreenFocusRoots) and this master is not
-   * consulted there; the bulk Collapse All normalizes it OFF (plan §8) so
-   * a later surface/Focus switch starts from a clean baseline. */
-  private transcriptDetailExpanded = false
-  /** Alt+T: the ONE Thinking disclosure preference — whether Thinking
-   * blocks render FULL (true) or COMPACT with a preview (false). Thinking
-   * is never hidden: a block exists whenever the model produced reasoning
-   * and the current projection contains it. Shared by Focus ON/OFF and
-   * both surfaces; never reset by Focus, fullscreen or session switches
-   * (a runtime UI preference, plan §5.3). Per-message overrides (fullscreen
-   * clicks, search reveals) layer on top of this bulk default. */
-  private thinkingExpanded = false
   /** The latest todo/write snapshot; rendered as a panel when visible. */
   private todoItems: readonly TodoItem[] = []
   /** Ctrl+T: whether the todo panel between transcript and editor is shown. */
@@ -1356,10 +1300,6 @@ export class TuiApp {
   /** True once the constructor has created every chrome component the Queue
    * layout measures (guards early keybinding/editor callbacks). */
   private queueLayoutReady = false
-  /** The ONE ordered ephemeral pending tail lane (authoritative steering +
-   * non-user context occurrences + local submission echoes) rendered after
-   * the live transcript tail. */
-  private pendingTailRows: readonly PendingTailRow[] = []
   /** Activity of the same pending-input subject shown in queueItems. */
   private queueRunning = true
 
@@ -1414,19 +1354,64 @@ export class TuiApp {
 
   /** Whether the Ctrl+O expansion master switch is on. */
   isTranscriptDetailExpanded(): boolean {
-    return this.transcriptDetailExpanded
+    return this.transcriptDisclosure.isTranscriptDetailExpanded()
   }
 
-  /** Set the Ctrl+O expansion master switch and repaint. */
+  /** Reveal the pending plan-review card when the projection switches back to
+   * the regular surface (moved with the projection commit in Phase 2B). */
+  private revealPlanReviewCardIfPending(): void {
+    if (!this.planReviewRevealPending || this.fullscreen !== undefined) return
+    const planState = this.activeQuestions
+    if (planState === undefined || !this.questionFlowIsLive(planState) || !planState.flow.isPlanReviewFlow()) {
+      this.planReviewRevealPending = false
+    } else {
+      this.revealPlanReviewCardOnRegular(planState, false)
+    }
+  }
+
+  /** Render the transcript chrome rows (window hint + transient notice) into
+   * messagesView on a structural rebuild, or report the committed height. */
+  private renderTranscriptChrome(mount: boolean): number {
+    let chromeHeight = this.transcriptChromeHeight
+    if (mount) {
+      chromeHeight = 0
+      if (this.transcriptWindowHint !== '') {
+        const hintText = color.textDim(this.transcriptWindowHint)
+        const hint = new TranscriptGutterComponent(new Text(hintText, 0, 0, undefined, layoutSelectionRowsForText(hintText)))
+        this.messagesView.addChild(hint)
+        chromeHeight += hint.render(this.terminal.columns).length
+      }
+      if (this.notifyText !== '') {
+        // The notice text is caller/Host-supplied (a Task Browser Stop or a
+        // Subagent interrupt settlement embeds the official Job/Subagent
+        // label, and an Error.message may carry arbitrary bytes), so it
+        // crosses ONE display boundary here — before the theme's own
+        // styling — and is projected to a single SAFE physical row. The
+        // STORED notice (`notifyText` / `currentNotice()`) stays the
+        // caller's raw string: this is the render projection, never a
+        // rewrite of the notice or of `notify()`'s public semantics.
+        const noticeText = sanitizedPhysicalLine(this.notifyText)
+        const line = this.notifyKind === 'info'
+          ? color.textDim(`ℹ ${noticeText}`)
+          : color.error(`✗ ${noticeText}`)
+        const notice = new TranscriptGutterComponent(new Text(line, 0, 0, undefined, layoutSelectionRowsForText(line)))
+        this.messagesView.addChild(notice)
+        chromeHeight += notice.render(this.terminal.columns).length
+      }
+    }
+    this.transcriptChromeHeight = chromeHeight
+    return chromeHeight
+  }
+
   setTranscriptDetailExpanded(expanded: boolean): void {
-    if (this.transcriptDetailExpanded === expanded) return
-    this.clearFocusLiveHeightState()
-    this.transcriptDetailExpanded = expanded
-    this.rebuildMessages('focus-disclosure')
-    // A runtime-only Settings row reads this fact through the pull snapshot.
+    if (this.transcriptDisclosure.isTranscriptDetailExpanded() === expanded) return
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptDisclosure.setTranscriptDetailExpanded(expanded)
+    this.transcriptProjection.rebuildMessages('focus-disclosure')
     this.refreshSettingsWorkspaceFacts()
     this.requestRender()
   }
+
   /** Fullscreen (alt-screen) instance; absent in regular mode. */
   private fullscreen: TuiAltScreen | undefined
   /** A temporary Fullscreen used only to make the Regular transcript navigable. */
@@ -1523,8 +1508,6 @@ export class TuiApp {
    * by the LAST rebuild/remeasure. `scrollToSearchTarget` reads it instead of
    * re-rendering the whole mounted view for every ordinary search jump. */
   private transcriptContentHeight = 0
-  /** The welcome card's height as of the last rebuild/remeasure. */
-  private transcriptWelcomeHeight = 0
   /** The window-hint + notify chrome rows as of the last rebuild. */
   private transcriptChromeHeight = 0
   /** Test-only structural counters for the search presentation hot path. */
@@ -1551,7 +1534,6 @@ export class TuiApp {
     structuralFallbacks: 0,
     searchOwnerResolutions: 0,
   }
-  private readonly transcriptRenderProfiler = createTranscriptRenderProfiler()
   /** Opt-in scroll-frame profiler (`DSH_TUI_SCROLL_PROFILE=1`, diagnosis
    * only). The mutable fields below accumulate one coalesced scroll frame;
    * every write is gated by `enabled`, so the disabled path is one boolean
@@ -1598,6 +1580,49 @@ export class TuiApp {
   /** Phase 2A: pure transcript message/tool-body renderers over the narrow
    *  host seam declared below. */
   private readonly transcriptMessageRenderer: TranscriptMessageRenderer
+  /** Phase 2B: transcript disclosure, projection, and viewport owners. */
+  private readonly transcriptDisclosure: TranscriptDisclosureStore
+  private readonly transcriptProjection: TranscriptProjectionController
+  private readonly transcriptViewport: TranscriptViewportAnchorController
+  private get expandedOverride(): Map<TranscriptMessage, boolean> {
+    return this.transcriptDisclosure.expandedOverrides()
+  }
+  private get subCallExpanded(): Set<string> {
+    return this.transcriptDisclosure.subCallExpandedValues()
+  }
+  private get collapsedOccurrences(): Map<TranscriptMessage, Set<number>> {
+    return this.transcriptDisclosure.collapsedOccurrences()
+  }
+  private get workflowDisclosure(): Map<string, WorkflowRunDisclosureState> {
+    return this.transcriptDisclosure.workflowDisclosures()
+  }
+  private get messages(): readonly TranscriptMessage[] {
+    return this.transcriptProjection.messages
+  }
+  private get localMessages(): LocalShellEntry[] {
+    return this.transcriptProjection.localMessages
+  }
+  private get messageComponents(): Map<TranscriptMessage, MessageComponentEntry> {
+    return this.transcriptProjection.messageComponents
+  }
+  private get mountedTranscriptBlocks(): readonly RenderedTranscriptBlock[] {
+    return this.transcriptProjection.mountedTranscriptBlocks
+  }
+  private get visualFigureHandles(): Map<TranscriptMessage, Map<string, TranscriptVisualHandle>> {
+    return this.transcriptProjection.visualFigureHandles
+  }
+  private get visualAssistantBodies(): Map<TranscriptMessage, TranscriptVisualBodyRecord> {
+    return this.transcriptProjection.visualAssistantBodies
+  }
+  private get visualSelection(): { readonly message: TranscriptMessage; readonly ref: string } | undefined {
+    return this.transcriptProjection.visualSelection
+  }
+  private get workflowHitsByMessage(): Map<TranscriptMessage, TranscriptWorkflowHits> {
+    return this.transcriptProjection.workflowHitsByMessage
+  }
+  private get transcriptWelcomeHeight(): number {
+    return this.transcriptProjection.transcriptWelcomeHeight
+  }
   /** M8: still-owned plugin overlay leases (closed by the final dispose —
    * plan §13.3: leases are generation-scoped). */
   private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle>()
@@ -1828,7 +1853,7 @@ export class TuiApp {
     lastVisible: boolean
   } | undefined
   /** The thumbnail fallback theme (plan M9): optional, wired by the runner. */
-  private readonly imageTheme: import('./tui/components/media/image-thumbnail.ts').ImageThumbnailTheme | undefined
+  private readonly imageTheme: ImageThumbnailTheme | undefined
   private readonly imageScope: (() => unknown) | undefined
   /** The busy indicator row directly above the editor border; idle renders nothing. */
   private readonly working: WorkingIndicator
@@ -1839,50 +1864,6 @@ export class TuiApp {
   /** The fullscreen transcript ScrollView, for click hit-testing offsets. */
   private fullscreenScroll: ScrollView | undefined
   /**
-   * Per-message expansion overrides from mouse clicks: a message whose entry
-   * is true stays expanded even when the global fold is off; absent falls
-   * back to the global boundary. In FULLSCREEN Focus the per-card override
-   * IS the secondary disclosure owner (the MOUSE controls the cards —
-   * Ctrl+O owns the Thought ROOTS, never the per-card detail); in REGULAR
-   * Focus any expanded root full-reveals its non-Thinking process
-   * regardless of the fold or the override.
-   */
-  private readonly expandedOverride = new Map<TranscriptMessage, boolean>()
-  /** Per-pending-row long-user disclosure overrides, keyed by the stable
-   * {@link pendingUserDisclosureKey}. Presentation-only ephemeral state: it
-   * never enters the transcript folder, persistence, or the session, and it
-   * is pruned to the live pending keys on every presentation update. */
-  private readonly pendingUserExpanded = new Map<string, boolean>()
-  /** PTC sub-call bodies the user expanded by subCallId (stable across
-   * live updates, replay and sibling insertion — never an array index). */
-  private readonly subCallExpanded = new Set<string>()
-  /** Bumped on every sub-call disclosure toggle: the render cache key for
-   * tool cards with sub-calls (their body rows depend on it). */
-  private subCallExpandedRevision = 0
-  /** The block-relative sub-call hit rows recorded at render time, keyed by
-   * the root message object (the renderer knows the exact layout). */
-  private readonly subCallHitsByMessage = new Map<TranscriptMessage, { hits: ReadonlyArray<{ top: number; height: number; subCallId: string }>; regions: ReadonlyArray<SearchSourceRegion>; total: number }>()
-  /** The block-relative Workflow card hit rows recorded at render time,
-   * keyed by the message object (the renderer owns the exact layout). */
-  private readonly workflowHitsByMessage = new Map<TranscriptMessage, { hits: ReadonlyArray<{ top: number; height: number; hit: WorkflowHit }>; total: number }>()
-  /** PROVEN search source regions in absolute block coordinates, recorded by
-   * the owning renderer (Workflow rows, tool header fields, …). Search
-   * selection consumes them to map a semantic occurrence to its rendered
-   * occurrence; a source with no provable occurrence anchors at its region row
-   * and shows NO strong highlight. */
-  private readonly searchSourceRegionsByMessage = new Map<TranscriptMessage, readonly SearchSourceRegion[]>()
-  /** Per-run Workflow disclosure state (PR2 plan §7), keyed by the durable
-   * `runId`. Session-scoped: cleared on session switch. */
-  private readonly workflowDisclosure = new Map<string, WorkflowRunDisclosureState>()
-  /** The last-seen content snapshot per Workflow run: the members array
-   * reference + run status. The message OBJECT is mutated in place by the
-   * folder (plan §6.2 replaces the members array), so edge detection
-   * compares this snapshot, never the object identity. */
-  private readonly workflowSeen = new Map<string, { members: readonly WorkflowMemberView[]; status: WorkflowRunStatus }>()
-  /** Bumped on every Workflow disclosure change (toggle or one-shot
-   * transition): the render-cache identity for Workflow cards. */
-  private workflowDisclosureRevision = 0
-  /**
    * The shared DisplayState derives Focus when its preset is `focus`; while
    * active, the transcript projection replaces each turn's intermediate
    * activity with a live Thought block (see tui/transcript/focus-projection.ts). The
@@ -1890,28 +1871,6 @@ export class TuiApp {
    * independent.
    */
   private readonly displayState: DisplayState
-  /**
-   * The user's per-turn Thought disclosures. LIVE running turns are
-   * allowed (plan §2.3) and `turn/end` NEVER clears the choice (plan
-   * §16.2/Invariant 7); session switches and subagent-viewer scope
-   * changes do. Focus off keeps the set but stops consulting it (plan
-   * §16.4).
-   */
-  private readonly focusExpandedTurns = new Set<number>()
-  /**
-   * The user's per-Work-span disclosures, keyed by the span OWNER (the first
-   * member TranscriptMessage — a stable identity that survives content-only
-   * updates). Work ownership is preset-neutral: the preset/surface only
-   * decides the DEFAULT and whether a collapsed header is operable, never this
-   * manual override.
-   */
-  private readonly expandedWorkOwners = new Set<TranscriptMessage>()
-  /**
-   * The user's per-Context-cluster disclosures, keyed by the cluster owner
-   * (its first member). Clustering exists in every preset; only a manual
-   * disclosure, a surface default or a temporary search reveal opens one.
-   */
-  private readonly expandedContextClusterOwners = new Set<TranscriptMessage>()
   /**
    * Members of every Work span the CURRENT projection really emitted as an
    * open container. Recomputed once per projection from the final blocks, not
@@ -1937,12 +1896,6 @@ export class TuiApp {
    * every row/container lookup reuses it.
    */
   private revealResolution: RevealResolution | undefined
-  /**
-   * Canonical structure indexes for the CURRENT `messages` array identity. One
-   * linear projection per window; disclosure/search/pruning read Work and
-   * cluster ownership from here instead of re-projecting Compact per query.
-   */
-  private canonicalIndexMemo: CanonicalTranscriptIndex | undefined
   /** Memoized Ctrl+O process/user boundaries for the current window + master. */
   private expandBoundaryMemo: { readonly messages: readonly TranscriptMessage[]; readonly master: boolean; readonly boundary: number } | undefined
   private userExpandBoundaryMemo: { readonly messages: readonly TranscriptMessage[]; readonly master: boolean; readonly boundary: number } | undefined
@@ -1969,130 +1922,11 @@ export class TuiApp {
    * that read the whole window are keyed by it (the array identity alone is not
    * enough: a fold may mutate original row objects in place). */
   private transcriptPublicationEpoch = 0
-  /** The CompactWorkComponent cache, keyed by the span owner. */
-  private readonly workComponents = new Map<TranscriptMessage, {
-    component: CompactWorkComponent
-    span: TranscriptWorkSpan
-    expanded: boolean
-    themeRev: number
-    iconStyle: IconStyle
-    signature: string
-  }>()
-  /** The ContextClusterComponent cache, keyed by the cluster owner. */
-  private readonly contextClusterComponents = new Map<TranscriptMessage, {
-    component: ContextClusterComponent
-    cluster: ContextCluster
-    expanded: boolean
-    themeRev: number
-    iconStyle: IconStyle
-    signature: string
-  }>()
-  /** The folder's per-turn activities (same fold state as `messages`). */
-  private turnActivities: ReadonlyMap<number, TurnActivity> = new Map()
-  /** The FocusActivityComponent cache, keyed by the ONE logical Turn root's
-   * OWNER (the first eligible `TranscriptMessage` of its primary region) — NOT
-   * by the numeric turn: the same turn number from another display subject must
-   * never reuse this component, while a late continuation that reflows a
-   * command keeps the same owner/component. Rebuilds on the activity
-   * object/revision, the expansion state, the theme revision, the icon style,
-   * the bounded Action + ActionStats signatures, or the live Preparing summary
-   * (plan §39 + §34.9; addendum v2 §39 — synthetic Action changes must repaint
-   * even when `TurnActivity.tool` did not move).
-   * render() still re-reads Date.now() per frame, so the running duration
-   * refreshes on the WorkingIndicator's repaint heartbeat. */
-  private readonly focusActivityComponents = new Map<TranscriptMessage, {
-    /** The activity object the component was built from (identity key). */
-    activity: TurnActivity
-    component: FocusActivityComponent
-    revision: number
-    expanded: boolean
-    themeRev: number
-    iconStyle: IconStyle
-    actionSignature: string
-    statsSignature: string
-    preparingSummary?: string
-  }>()
-  /** The parent session's expansion set while the subagent viewer covers
-   * the surface (turn numbers are per-session — plan §26). */
-  private readonly focusExpansionsStack: Set<number>[] = []
-  /**
-   * Per-OCCURRENCE image-display collapse overrides from fullscreen clicks:
-   * a collapsed attachment occurrence renders its constant info bar
-   * (`🖼️ name · W×H · bytes`) only — the image rows collapse, the identity
-   * never does. Keyed by message object + the image block's index within
-   * `message.content` (the folder's entry objects are stable within one
-   * folder lifetime — the same identity the per-message render cache and
-   * `expandedOverride` use), so the SAME durable attachment displayed twice
-   * collapses independently: clicking "this position's picture" never
-   * touches the other occurrence. Absent = expanded. Cleared on session
-   * switch with the other click overrides.
-   */
-  private readonly collapsedOccurrences = new Map<TranscriptMessage, Set<number>>()
-  /** The derived OCCURRENCE record of every rendered host thumbnail
-   * (Image UX PR2): the message object + source image ordinal + the immutable
-   * read source captured at construction. Identity is the object pair
-   * (message, imageIndex) — never a string key — so the SAME durable
-   * attachment displayed in two messages, or twice in one message, is two
-   * independent occurrences. Written at thumbnail creation; read by
-   * {@link attachmentHitsOf} while measuring the mounted render tree. */
-  private readonly thumbnailOccurrence = new WeakMap<ImageThumbnail, TranscriptImageOccurrence>()
-  /** The host-rendered image occurrences of each mounted message, in render
-   * order (Image UX PR2): the `/view-image` candidate source. A metadata-only
-   * host (no ImageLoader) records occurrences without a thumbnail; a folded
-   * Tool card records none because its body is not rendered. Rebuilt with the
-   * message component, so it always describes the mounted projection. */
-  private readonly messageImageOccurrences = new Map<TranscriptMessage, TranscriptImageOccurrence[]>()
-  /** The published-visual figure handles of each mounted Assistant row, by
-   * ref, in plan order (PR2.5). Rebuilt with the message component; a handle is
-   * current only while the sidecar still commits the SAME publication object. */
-  private readonly visualFigureHandles = new Map<TranscriptMessage, Map<string, TranscriptVisualHandle>>()
-  /** The Assistant body that owns each visual row's painted geometry. The row
-   * map reads back the LAST render at the measured width (never a second
-   * render). */
-  private readonly visualAssistantBodies = new Map<
-    TranscriptMessage,
-    { readonly body: VisualAssistantBody; readonly indent: number }
-  >()
-  /** The transient display-only visual selection (`app.visual.selectNext`). */
-  private visualSelection: { readonly message: TranscriptMessage; readonly ref: string } | undefined
-  /** Bumped on every session-subject replacement: the ONE visual epoch every
-   * handle, selection, copy receipt and viewer fence is compared against. */
-  private visualEpoch = 0
-  /** Transient collector of the occurrences produced while one message
-   * component is built; consumed by `buildMessage`. */
-  private capturedImageOccurrences: TranscriptImageOccurrence[] | undefined
   /** Rendered row heights per transcript block, for mouse hit-testing.
    * Message rows carry their message + attachment spans; Focus activity
    * rows carry the activity (the whole collapsed Thought block — and the
    * expanded header — is the toggle hit area, plan §17.1). */
   private messageRows: ReadonlyArray<FullscreenRowEntry> = []
-  /** High-water presentation heights for running Focus turns. This is
-   * presentation-only state: it is never folded into TranscriptFolder or the
-   * session log; compatible floors remain active during historical browsing
-   * and release only at explicit lifecycle or structural boundaries. */
-  private readonly focusLiveHeightStates = new Map<number, FocusLiveHeightState>()
-  /**
-   * The transcript block batch currently committed to `messagesView` by
-   * {@link rebuildMessages}. It is the presentation metadata of the MOUNTED
-   * batch: `refreshMessageRows()` remeasures these exact component instances and
-   * must never project or create another batch, otherwise measurement advances
-   * the message-component cache ownership independently of what is still
-   * mounted.
-   *
-   * ZERO-HEIGHT EXCEPTION: a block whose measured height is 0 keeps its entry
-   * (and its component) in this batch but is NOT wrapped in a gutter, so it has
-   * no mounted counterpart. The identity invariant is therefore over the batch's
-   * components, with zero-height blocks having no mounted row — see
-   * `docs/guides/tmux-testing.md`.
-   */
-  private mountedTranscriptBlocks: readonly RenderedTranscriptBlock[] = []
-  /** Whether one structural transcript batch has been mounted. */
-  private transcriptPresentationCommitted = false
-  /** The currently measured inert padding after a Focus turn's boundary
-   * spacer. Padding components read this map at paint time, retaining the
-   * compatible floor while historical and releasing it with the same explicit
-   * lifecycle or structural boundaries. */
-  private readonly focusLivePaddingRows = new Map<number, number>()
   /** The terminal geometry of the LAST PAINTED frame (fullscreen only):
    * a zero-row probe rides the fullscreen layout root, and the fork
    * renders every layout child on EVERY frame, so these fields record
@@ -2583,7 +2417,7 @@ export class TuiApp {
         this.clearLeftWorkspaceArm()
         if (this.messagesView !== undefined) {
           this.refreshTranscriptWindowHint()
-          this.rebuildMessages('theme-keymap')
+          this.transcriptProjection.rebuildMessages('theme-keymap')
         }
         // The footer copy is DERIVED from the effective keymap too (the
         // `↓ view` affordance gate), so a rebuild must RECOMPOSE it here —
@@ -3154,12 +2988,12 @@ export class TuiApp {
       isFullscreen: () => this.fullscreen !== undefined,
       runOwned: () => this.events.runOwned,
       notify: (text, kind) => this.notify(text, kind),
-      rebuildMessages: () => this.rebuildMessages(),
+      rebuildMessages: () => this.transcriptProjection.rebuildMessages(),
       clearFullscreenPointerGestures: () => this.clearFullscreenPointerGestures(),
       resetTextSelection: () => { this.fullscreen?.resetTextSelection() },
       transcript: {
         messages: () => this.messages,
-        turnActivities: () => this.turnActivities,
+        turnActivities: () => this.transcriptProjection.turnActivities,
         identityToken: target => this.identityToken(target),
       },
     })
@@ -3229,7 +3063,7 @@ export class TuiApp {
           this.renderFooter()
         },
         renderDock: () => { this.renderDock() },
-        rebuildMessages: () => { this.rebuildMessages('other') },
+        rebuildMessages: () => { this.transcriptProjection.rebuildMessages('other') },
         displayTodos: () => this.displayTodos(),
       },
       notify: (text, kind) => this.notify(text, kind),
@@ -3389,10 +3223,197 @@ export class TuiApp {
       leaderKeysFor: action => this.keybindings.leaderKeysFor(action),
       leaderKey: () => this.keybindings.leaderMachine()?.leaderKey,
     })
+    // Phase 2B: transcript disclosure / projection / viewport owners. The
+    // host seams are narrow composition adapters; the containers themselves
+    // (messagesView / welcomeCard) remain root children mounted below.
+    this.transcriptViewport = new TranscriptViewportAnchorController({
+      fullscreenScroll: () => this.fullscreenScroll,
+      terminalColumns: () => this.terminal.columns,
+      welcomeHeight: () => this.welcomeCard.render(this.terminal.columns).length,
+      refreshMessageRows: () => this.transcriptProjection.refreshMessageRows(),
+      renderedTranscriptContentHeight: width => this.renderedTranscriptContentHeight(width),
+      requestRender: () => this.requestRender(),
+      messageRows: () => this.messageRows,
+      focusExpandedTurns: () => this.transcriptDisclosure.focusExpandedTurns(),
+      searchTargetTurn: () => this.searchTargetTurn(),
+      planInspectionTurn: () => this.planInspectionTurn(),
+      displayPreset: () => this.displayState.preset,
+      isFullscreen: () => this.fullscreen !== undefined,
+      transcriptWindow: () => this.transcriptWindow,
+      inheritedHistoryFacts: () => this.inheritedHistoryFacts,
+      isInheritedHistoryFoldedActive: () => this.isInheritedHistoryFoldedActive(),
+      rawTranscriptMessages: () => this.rawTranscriptMessages,
+    })
+    this.transcriptDisclosure = new TranscriptDisclosureStore({
+      displayPreset: () => this.displayState.preset,
+      isFullscreen: () => this.fullscreen !== undefined,
+      fullscreenScroll: () => this.fullscreenScroll,
+      messages: () => this.messages,
+      turnActivities: () => this.transcriptProjection.turnActivities,
+      pendingTailRows: () => this.transcriptProjection.pendingTailRows(),
+      localMessages: () => this.localMessages,
+      canonicalStructureIndex: () => this.canonicalStructureIndex(),
+      focusProjectionFacts: () => this.focusProjectionFacts,
+      focusProjectionExpandedTurns: () => this.focusProjectionExpandedTurns(),
+      focusProjectionExpandedTurnsBase: () => this.focusProjectionExpandedTurnsBase(),
+      openWorkRunMembers: () => this.openWorkRunMembers,
+      workSpanExpanded: span => this.workSpanExpanded(span),
+      workSpanTemporarilyRevealed: span => this.workSpanTemporarilyRevealed(span),
+      contextClusterExpanded: cluster => this.contextClusterExpanded(cluster),
+      contextClusterDefaultExpanded: () => this.contextClusterDefaultExpanded(),
+      localShellEntryInCurrentWindow: entry => this.localShellEntryInCurrentWindow(entry),
+      searchTarget: () => this.searchTarget,
+      searchRevealedMessage: () => this.searchRevealedMessage(),
+      searchTargetTurn: () => this.searchTargetTurn(),
+      searchTargetPhaseKey: () => this.searchTargetPhaseKey(),
+      searchForcesWorkflowRunOpen: runId => this.searchForcesWorkflowRunOpen(runId),
+      searchForcesWorkflowPhaseOpen: (runId, phaseKey) => this.searchForcesWorkflowPhaseOpen(runId, phaseKey),
+      searchForcesMessageExpanded: message => this.searchForcesMessageExpanded(message),
+      searchForcesSubCall: subCallId => this.searchForcesSubCall(subCallId),
+      searchRevealsWork: owner => this.searchRevealsWork(owner),
+      searchRevealsCluster: owner => this.searchRevealsCluster(owner),
+      planInspection: () => this.planInspection,
+      planInspectionTurn: () => this.planInspectionTurn(),
+      planRevealsWork: owner => this.planRevealsWork(owner),
+      planRevealsCluster: owner => this.planRevealsCluster(owner),
+      suppressSearchReveal: () => { this.suppressSearchReveal() },
+      suppressSearchSubCall: subCallId => { this.searchSuppressedSubCalls.add(subCallId) },
+      revokePlanInspectionLease: () => { this.revokePlanInspectionLease() },
+      forcesMessageExpandedTemporarily: message => this.forcesMessageExpandedTemporarily(message),
+      isHostUserDisclosure: message => this.isHostUserDisclosure(message),
+      userMessageCompactsAtCurrentWidth: message => this.userMessageCompactsAtCurrentWidth(message),
+      pendingUserCompactsAtCurrentWidth: row => this.pendingUserCompactsAtCurrentWidth(row),
+      messageFoldDisclosureAvailable: () => this.messageFoldDisclosureAvailable(),
+      thinkingDisclosureAvailable: () => this.thinkingDisclosureAvailable(),
+      userFoldHint: () => this.userFoldHint(),
+      ordinaryFoldHint: () => this.ordinaryFoldHint(),
+      deliveredFilesMasterOwned: () => this.deliveredFilesMasterOwned(),
+      deliveredFilesPointerOwned: () => this.deliveredFilesPointerOwned(),
+      deliveredFilesEntryAvailable: () => this.deliveredFilesEntryAvailable(),
+      displayWorkspaceRoot: () => this.displayWorkspaceRoot(),
+      hasActionCardTail: message => this.actionCardsHost.actionCardTailProposal(message) !== undefined,
+      hasActionCardPort: () => this.actionCardsHost.hasActionCardPort,
+      expandBoundary: () => this.expandBoundary(),
+      userExpandBoundary: () => this.userExpandBoundary(),
+      isInsideExpandedFocus: (message, boundary) => this.isInsideExpandedFocus(message, boundary),
+      clearFocusLiveHeightState: () => this.transcriptViewport.clearFocusLiveHeightState(),
+      rebuildMessages: (reason, projectionExpanded, blocks) => this.transcriptProjection.rebuildMessages(reason, projectionExpanded, blocks),
+      applyFullscreenFollowEndViewport: () => this.transcriptViewport.applyFullscreenFollowEndViewport(),
+      applyFullscreenPreserveViewport: top => this.transcriptViewport.applyFullscreenPreserveViewport(top),
+      applyFullscreenFocusTurnAnchor: turn => this.transcriptViewport.applyFullscreenFocusTurnAnchor(turn),
+      captureTranscriptViewportAnchor: () => this.captureTranscriptViewportAnchor(),
+      restoreTranscriptViewportAnchor: (anchor, edge) => this.restoreTranscriptViewportAnchor(anchor, edge),
+      topmostVisibleExpandedFocusTurn: () => this.transcriptViewport.topmostVisibleExpandedFocusTurn(),
+      requestRender: () => this.requestRender(),
+    })
+    this.transcriptProjection = new TranscriptProjectionController({
+      terminalColumns: () => this.terminal.columns,
+      messagesView: () => this.messagesView,
+      welcomeCard: () => this.welcomeCard,
+      displayPreset: () => this.displayState.preset,
+      isFullscreen: () => this.fullscreen !== undefined,
+      sideSessionId: () => this.sideMode?.sideSessionId,
+      transcriptWindow: () => this.transcriptWindow,
+      setTranscriptWindow: window => { this.transcriptWindow = window },
+      transcriptWindowHint: () => this.transcriptWindowHint,
+      refreshTranscriptWindowHint: () => { this.refreshTranscriptWindowHint() },
+      setRawTranscriptMessages: messages => { this.rawTranscriptMessages = messages },
+      inheritedHistoryFacts: () => this.inheritedHistoryFacts,
+      setInheritedHistoryFacts: facts => { this.inheritedHistoryFacts = facts },
+      lastCommittedInheritedFolded: () => this.lastCommittedInheritedFolded,
+      setLastCommittedInheritedFolded: value => { this.lastCommittedInheritedFolded = value },
+      isInheritedHistoryFoldedActive: () => this.isInheritedHistoryFoldedActive(),
+      inheritedHistoryFolded: () => this.inheritedHistoryFolded,
+      computeDisplayedMessages: () => this.computeDisplayedMessages(),
+      streamingToolPreviews: () => this.streamingToolPreviews,
+      setStreamingToolPreviews: previews => { this.streamingToolPreviews = [...(previews ?? [])] },
+      revealPlanReviewCardIfPending: () => { this.revealPlanReviewCardIfPending() },
+      observeFocusTimingAndClearPauseWindows: () => {
+        if (this.observeFocusTiming()) this.focusTiming.clearPauseWindows()
+      },
+      updateWorkflowDisclosure: messages => this.transcriptDisclosure.updateWorkflowDisclosure(messages),
+      applySearchPresentation: presentation => this.applySearchPresentation(presentation),
+      focusProjectionExpandedTurns: () => this.focusProjectionExpandedTurns(),
+      pruneTranscriptContainerDisclosuresToWindow: () => this.transcriptDisclosure.pruneTranscriptContainerDisclosuresToWindow(),
+      reconcileVisualViewerFence: () => { this.mediaViewersHost.reconcileVisualViewerFence() },
+      retireStaleTranscriptOverlays: () => {
+        this.dockOverlays.retireStaleDeliveredFiles()
+        this.dockOverlays.retireStaleQueueManager()
+        this.dockOverlays.retireStaleWorktreeController()
+      },
+      bumpTranscriptPublicationEpoch: () => { this.transcriptPublicationEpoch += 1 },
+      bumpSearchQualificationEpoch: () => { this.searchQualificationEpoch += 1 },
+      clearSearchExactState: () => {
+        this.searchSourceNotice = undefined
+        this.searchExactChannelAvailable = undefined
+      },
+      searchPresentationDiagnostics: () => this.searchPresentationDiagnostics,
+      transcriptPresentationDiagnostics: () => this.transcriptPresentationDiagnostics,
+      renderedViewSearch: () => this.renderedViewSearch,
+      searchTarget: () => this.searchTarget,
+      messageRows: () => this.messageRows,
+      setMessageRows: rows => { this.messageRows = rows },
+      markFullscreenRowsDirty: () => { this.fullscreenRowsDirty = true },
+      clearFocusLiveHeightState: () => this.transcriptViewport.clearFocusLiveHeightState(),
+      resetFullscreenTextSelection: () => { this.fullscreen?.resetTextSelection() },
+      expandBoundary: () => this.expandBoundary(),
+      userExpandBoundary: () => this.userExpandBoundary(),
+      projectedBlocks: projectionExpanded => this.projectedBlocks(projectionExpanded),
+      applyWorkPreparing: (blocks, focusExpandedTurns) => this.applyWorkPreparing(blocks, focusExpandedTurns),
+      interleaveLocalShellCards: blocks => this.interleaveLocalShellCards(blocks),
+      shouldShowInheritedFoldBanner: () => this.shouldShowInheritedFoldBanner(),
+      renderTranscriptBlocks: (projectionExpanded, width, blocks) => this.renderTranscriptBlocks(projectionExpanded, width, blocks),
+      renderTranscriptBlock: (block, projectionExpanded, boundary, userBoundary, width, resolvedComponent) => this.renderTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width, resolvedComponent),
+      componentForTranscriptBlock: (block, projectionExpanded, boundary, userBoundary, width) => this.componentForTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width),
+      decorateCurrentOwnerHeader: (renderedBlocks, width) => this.decorateCurrentOwnerHeader(renderedBlocks, width),
+      remeasureTranscriptBlocks: (blocks, width) => this.remeasureTranscriptBlocks(blocks, width),
+      updateRenderedViewSearchGeometry: (renderedBlocks, width, paddingRows) => this.updateRenderedViewSearchGeometry(renderedBlocks, width, paddingRows),
+      resolveCurrentSearchGeometry: (selection, blockContentRow) => this.resolveCurrentSearchGeometry(selection, blockContentRow),
+      setCurrentSearchGeometry: (range, segments) => {
+        this.currentSearchTranscriptRange = range
+        this.currentSearchPaintedSegments = segments
+      },
+      renderTranscriptChrome: mount => this.renderTranscriptChrome(mount),
+      transcriptChromeHeight: () => this.transcriptChromeHeight,
+      setTranscriptContentHeight: height => { this.transcriptContentHeight = height },
+      renderTodoPanel: () => { this.renderTodoPanel() },
+      requestRender: () => this.requestRender(),
+      focusLivePaddingFor: (renderedBlocks, projectionExpanded, width) => this.focusLivePaddingFor(renderedBlocks, projectionExpanded, width),
+      focusLivePaddingEnabled: () => this.transcriptViewport.focusLivePaddingEnabled(),
+      focusLivePaddingRows: () => this.transcriptViewport.focusLivePaddingRowsMap(),
+      mutateTranscriptDisclosure: mutate => this.transcriptDisclosure.mutateTranscriptDisclosure(mutate),
+      rekeyExpandedOverride: (previous, next) => { this.transcriptDisclosure.rekeyExpandedOverride(previous, next) },
+      deleteExpandedOverride: message => { this.transcriptDisclosure.deleteExpandedOverride(message) },
+      occurrenceCollapsed: (message, imageIndex) => this.transcriptDisclosure.occurrenceCollapsed(message, imageIndex),
+      rekeyIdentityToken: (previous, next) => {
+        const token = this.identityTokens.get(previous)
+        if (token === undefined) return
+        this.identityTokens.delete(previous)
+        this.identityTokens.set(next, token)
+      },
+      forgetIdentityToken: message => { this.identityTokens.delete(message) },
+      present: () => this.present,
+      workspaceRoot: () => this.workspaceRoot,
+      timelineReceiptDecimals: () => this.dockOverlays.timelineReceiptDecimals(),
+      activityPhase: () => this.statusStore.snapshot().activity.phase,
+      focusTiming: () => this.focusTiming,
+      themeRevision: () => this.themeController.currentThemeRevision(),
+      iconStyle: () => this.iconStyle,
+      displaySubjectRunning: () => this.displaySubjectRunning(),
+      workSpanExpanded: span => this.workSpanExpanded(span),
+      imageLoader: () => this.imageLoader,
+      imageTheme: () => this.imageTheme,
+      imageScope: () => this.imageScope,
+      graphics: () => this.graphics,
+      imageProtocolPreference: () => this.imageProtocolPreference,
+      settleThumbnailRender: () => { this.settleThumbnailRender() },
+      scrollProfilerEnabled: () => this.scrollProfiler.enabled,
+      addScrollFrameRemeasureMs: ms => { this.scrollFrameRemeasureMs += ms },
+    })
     this.mediaViewersHost = new MediaViewersHost(this.overlayMountHost, {
       workspaceHost: this.workspaceLeaseHost,
       mountedImageOccurrences: () => this.mountedImageOccurrences(),
-      mountedImageOccurrence: (message, imageIndex) => this.mountedImageOccurrence(message, imageIndex),
+      mountedImageOccurrence: (message, imageIndex) => this.transcriptProjection.mountedImageOccurrence(message, imageIndex),
       identityToken: target => this.identityToken(target),
       imageLoader: this.imageLoader,
       svgRasterLoader: this.svgRasterLoader,
@@ -3401,7 +3422,7 @@ export class TuiApp {
       imageTheme: this.imageTheme,
       hasBlockingModal: () => this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
       visualSourceCurrent: handle => this.visualSourceCurrent(handle),
-      clearVisualSelection: () => { this.visualSelection = undefined },
+      clearVisualSelection: () => { this.transcriptProjection.clearVisualSelection() },
       copyVisualPayload: handle => this.copyVisualPayload(handle),
       notify: (text, kind) => this.notify(text, kind),
       requestRender: (force) => this.requestRender(force),
@@ -3413,15 +3434,13 @@ export class TuiApp {
       messageComponents: this.messageComponents,
       visualFigureHandles: this.visualFigureHandles,
       visualAssistantBodies: this.visualAssistantBodies,
-      subCallHitsByMessage: this.subCallHitsByMessage,
+      subCallHitsByMessage: this.transcriptProjection.subCallHitsByMessage,
       workflowHitsByMessage: this.workflowHitsByMessage,
-      searchSourceRegionsByMessage: this.searchSourceRegionsByMessage,
-      messageImageOccurrences: this.messageImageOccurrences,
-      visualEpoch: () => this.visualEpoch,
+      searchSourceRegionsByMessage: this.transcriptProjection.searchSourceRegionsByMessage,
+      messageImageOccurrences: this.transcriptProjection.messageImageOccurrences,
+      visualEpoch: () => this.transcriptProjection.visualEpoch,
       isVisualSelected: (message, ref) => this.isVisualSelected(message, ref),
-      clearVisualSelectionFor: (message) => {
-        if (this.visualSelection?.message === message) this.visualSelection = undefined
-      },
+      clearVisualSelectionFor: (message) => { this.transcriptProjection.clearVisualSelectionFor(message) },
       iconStyle: () => this.iconStyle,
       imageTheme: () => this.imageTheme,
       workspaceRoot: () => this.workspaceRoot,
@@ -3436,19 +3455,19 @@ export class TuiApp {
       renderers: () => this.renderers,
       themeRevision: () => this.themeController.currentThemeRevision(),
       searchPresentationRevision: () => this.searchPresentationRevision,
-      subCallExpandedRevision: () => this.subCallExpandedRevision,
+      subCallExpandedRevision: () => this.transcriptDisclosure.subCallExpandedRevision(),
       actionCardRevision: () => this.actionCardsHost.revision,
       hasActionCardPort: () => this.actionCardsHost.hasActionCardPort,
       timelineReceiptRevision: () => this.dockOverlays.timelineReceiptRevision,
-      workflowDisclosureRevision: () => this.workflowDisclosureRevision,
+      workflowDisclosureRevision: () => this.transcriptDisclosure.workflowDisclosureRevision(),
       timelineReceiptDecimals: () => this.dockOverlays.timelineReceiptDecimals(),
-      transcriptRenderWidth: () => this.transcriptRenderWidth(),
+      transcriptRenderWidth: () => this.transcriptProjection.transcriptRenderWidth(),
       userExpandBoundary: () => this.userExpandBoundary(),
-      messageRenderState: (message, boundary, userBoundary) => this.messageRenderState(message, boundary, userBoundary),
-      subCallExpanded: id => this.subCallExpanded.has(id),
+      messageRenderState: (message, boundary, userBoundary) => this.transcriptDisclosure.messageRenderState(message, boundary, userBoundary),
+      subCallExpanded: id => this.transcriptDisclosure.subCallExpandedValues().has(id),
       forcesSubCallExpandedTemporarily: id => this.forcesSubCallExpandedTemporarily(id),
-      workflowRunOpen: message => this.workflowRunOpen(message),
-      workflowPhaseOpen: (runId, phaseKey, phase) => this.workflowPhaseOpen(runId, phaseKey, phase),
+      workflowRunOpen: message => this.transcriptDisclosure.workflowRunOpen(message),
+      workflowPhaseOpen: (runId, phaseKey, phase) => this.transcriptDisclosure.workflowPhaseOpen(runId, phaseKey, phase),
       searchContextMember: message => this.searchContextMember(message),
       actionCardTailProposal: message => this.actionCardsHost.actionCardTailProposal(message),
       withActionCardTail: (body, message, width) => this.actionCardsHost.withActionCardTail(body, message, width),
@@ -3463,12 +3482,12 @@ export class TuiApp {
       userCompactMarker: (hiddenRows, availableWidth, hint) => this.userCompactMarker(hiddenRows, availableWidth, hint),
       renderOwner: () => this,
       capturedImageOccurrences: {
-        get: () => this.capturedImageOccurrences,
-        set: (value) => { this.capturedImageOccurrences = value },
+        get: () => this.transcriptProjection.capturedImageOccurrences(),
+        set: (value) => { this.transcriptProjection.setCapturedImageOccurrences(value) },
       },
-      recordImageOccurrence: (message, imageIndex, ref) => this.recordImageOccurrence(message, imageIndex, ref),
-      imageThumbnail: (ref, message, imageIndex, collapsedRef) => this.imageThumbnail(ref, message, imageIndex, collapsedRef),
-      occurrenceCollapsedRef: (message, imageIndex) => this.occurrenceCollapsedRef(message, imageIndex),
+      recordImageOccurrence: (message, imageIndex, ref) => this.transcriptProjection.recordImageOccurrence(message, imageIndex, ref),
+      imageThumbnail: (ref, message, imageIndex, collapsedRef) => this.transcriptProjection.imageThumbnail(ref, message, imageIndex, collapsedRef),
+      occurrenceCollapsedRef: (message, imageIndex) => this.transcriptProjection.occurrenceCollapsedRef(message, imageIndex),
       settleThumbnailRender: () => this.settleThumbnailRender(),
       copyVisualPayload: handle => this.copyVisualPayload(handle),
       openSvgViewer: handle => this.openSvgViewer(handle),
@@ -3896,7 +3915,7 @@ export class TuiApp {
       // Each scheme disposer is an INDEPENDENT step: one plugin's teardown
       // throw cannot strand its siblings.
       ...schemeDisposers.map(dispose => () => dispose()),
-      () => this.clearFocusLiveHeightState(),
+      () => this.transcriptViewport.clearFocusLiveHeightState(),
       () => this.clearRenderedViewSearch(),
       () => this.resetScrollProfileFrame(),
       () => { if (!this.exclusiveTerminalHandoffCompleted) this.tui.stop() },
@@ -4143,12 +4162,12 @@ export class TuiApp {
           this.notifyTimer = undefined
         }
       },
-      () => this.expandedOverride.clear(),
-      () => this.pendingUserExpanded.clear(),
+      () => this.transcriptDisclosure.clearExpandedOverridesForDispose(),
+      () => this.transcriptDisclosure.clearPendingUserExpandedForDispose(),
       () => this.clearRenderedViewSearch({ rebuild: false }),
-      () => this.disposeMessageComponents(),
-      () => { this.localMessages.length = 0 },
-      () => { this.pendingTailRows = [] },
+      () => this.transcriptProjection.disposeMessageComponents(),
+      () => { this.transcriptProjection.clearLocalMessagesForDispose() },
+      () => { this.transcriptProjection.clearPendingTailRows() },
       // The transcript-search overlay dies with the surface: stale handles
       // must never focus() or repaint a dead component.
       () => { this.searchOverlay = undefined },
@@ -5536,7 +5555,7 @@ export class TuiApp {
         // transcript-detail master below so Work, clusters, ordinary folds and
         // long-user folds all have one operable owner (plan §5.2).
         if (this.fullscreen !== undefined && this.displayState.preset === 'compact') {
-          this.toggleTranscriptWorkSpans()
+          this.transcriptDisclosure.toggleTranscriptWorkSpans()
           return true
         }
         // Fullscreen + Focus: Ctrl+O owns the Thought-root bulk (plan §3) —
@@ -5547,24 +5566,24 @@ export class TuiApp {
         // press as a user collapse, so the Thought roots are untouched. The
         // root storage/expansion rule itself is unchanged.
         if (this.fullscreen !== undefined && isFocusDisplayPreset(this.displayState.preset)) {
-          if (this.hasVisibleExpandedFocusRoots()) {
+          if (this.transcriptDisclosure.hasVisibleExpandedFocusRoots()) {
             // Clear the user overrides BEFORE the single root-collapse
             // rebuild so one pass paints both, and keep the root contract's
             // own `anchor-turn` viewport (never a generic user anchor).
-            this.clearUserDisclosureOverrides()
+            this.transcriptDisclosure.clearUserDisclosureOverrides()
             if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
               this.suppressSearchReveal()
             }
-            this.toggleFullscreenFocusRoots()
-          } else if (this.hasVisibleExpandedUserDisclosure()) {
-            this.mutateTranscriptDisclosure(() => {
-              this.clearUserDisclosureOverrides()
+            this.transcriptDisclosure.toggleFullscreenFocusRoots()
+          } else if (this.transcriptDisclosure.hasVisibleExpandedUserDisclosure()) {
+            this.transcriptDisclosure.mutateTranscriptDisclosure(() => {
+              this.transcriptDisclosure.clearUserDisclosureOverrides()
               // An explicit user collapse revokes the temporary search reveal
               // (the semantic match/highlight stays current).
               this.suppressSearchReveal()
             })
           } else {
-            this.toggleFullscreenFocusRoots()
+            this.transcriptDisclosure.toggleFullscreenFocusRoots()
           }
           return true
         }
@@ -5578,23 +5597,23 @@ export class TuiApp {
         // disclosure change is viewport-safe: following the live tail keeps
         // following it, and a historical position stays on the same semantic
         // row.
-        if (this.transcriptDetailExpanded || this.hasVisibleExpandedUserDisclosure()
-          || this.hasVisibleRegularMasterOwnedDisclosure()
+        if (this.transcriptDisclosure.isTranscriptDetailExpanded() || this.transcriptDisclosure.hasVisibleExpandedUserDisclosure()
+          || this.transcriptDisclosure.hasVisibleRegularMasterOwnedDisclosure()
           || this.planRevealTarget() !== undefined
-          || this.hasVisibleDeliveredFilesMasterDisclosure()) {
-          this.mutateTranscriptDisclosure(() => {
-            this.transcriptDetailExpanded = false
-            this.clearUserDisclosureOverrides()
-            this.clearRegularMasterOwnedDisclosures()
-            this.clearDeliveredFilesMasterDisclosure()
+          || this.transcriptDisclosure.hasVisibleDeliveredFilesMasterDisclosure()) {
+          this.transcriptDisclosure.mutateTranscriptDisclosure(() => {
+            this.transcriptDisclosure.setTranscriptDetailExpanded(false)
+            this.transcriptDisclosure.clearUserDisclosureOverrides()
+            this.transcriptDisclosure.clearRegularMasterOwnedDisclosures()
+            this.transcriptDisclosure.clearDeliveredFilesMasterDisclosure()
             this.revokePlanInspectionLease()
             if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
               this.suppressSearchReveal()
             }
           })
         } else {
-          this.mutateTranscriptDisclosure(() => {
-            this.transcriptDetailExpanded = true
+          this.transcriptDisclosure.mutateTranscriptDisclosure(() => {
+            this.transcriptDisclosure.setTranscriptDetailExpanded(true)
           })
         }
         return true
@@ -6188,147 +6207,44 @@ export class TuiApp {
     }
   }
 
-  /** Append one Client-local card with its already-captured placement. */
   pushLocalMessage(
     message: TranscriptMessage,
     placement = this.captureLocalShellPlacement(),
   ): TranscriptMessage {
-    const { acceptedOrder, ...snapshot } = placement
-    this.mutateTranscriptDisclosure(() => {
-      this.localMessages.push({ message, placement: snapshot, acceptedOrder })
-      this.pruneLocalShellRetention()
-    })
-    return message
+    return this.transcriptProjection.pushLocalMessage(message, placement)
   }
 
-  /** Replace one local card by reference, preserving its placement/order. */
   updateLocalMessage(message: TranscriptMessage, next: TranscriptMessage): TranscriptMessage {
-    const index = this.localMessages.findIndex(entry => entry.message === message)
-    if (index === -1) return next
-    this.mutateTranscriptDisclosure(() => {
-      const entry = this.localMessages[index]!
-      const override = this.expandedOverride.get(message)
-      if (override !== undefined) {
-        this.expandedOverride.delete(message)
-        this.expandedOverride.set(next, override)
-      }
-      const token = this.identityTokens.get(message)
-      if (token !== undefined) {
-        this.identityTokens.delete(message)
-        this.identityTokens.set(next, token)
-      }
-      this.localMessages[index] = { ...entry, message: next }
-      this.pruneLocalShellRetention()
-    })
-    return next
+    return this.transcriptProjection.updateLocalMessage(message, next)
   }
 
-  /** Replace the most recent local card (running → settled). */
   updateLastLocalMessage(message: TranscriptMessage): void {
-    if (this.localMessages.length === 0) return
-    this.mutateTranscriptDisclosure(() => {
-      const index = this.localMessages.length - 1
-      const entry = this.localMessages[index]!
-      const token = this.identityTokens.get(entry.message)
-      if (token !== undefined) {
-        this.identityTokens.delete(entry.message)
-        this.identityTokens.set(message, token)
-      }
-      const override = this.expandedOverride.get(entry.message)
-      if (override !== undefined) {
-        this.expandedOverride.delete(entry.message)
-        this.expandedOverride.set(message, override)
-      }
-      this.localMessages[index] = { ...entry, message }
-      this.pruneLocalShellRetention()
-    })
+    this.transcriptProjection.updateLastLocalMessage(message)
   }
 
-  /** Record (or clear) the Client-local Session-submission outcome of one
-   * retained shell card. Unknown references are inert: the card was already
-   * evicted or removed. */
   setLocalShellSubmissionState(message: TranscriptMessage, state: UserShellSubmissionState | undefined): boolean {
-    const index = this.localMessages.findIndex(entry => entry.message === message)
-    if (index === -1) return false
-    this.mutateTranscriptDisclosure(() => {
-      const entry = this.localMessages[index]!
-      this.localMessages[index] = state === undefined
-        ? { message: entry.message, placement: entry.placement, acceptedOrder: entry.acceptedOrder }
-        : { ...entry, submission: state }
-      // The submission sidecar is entry state, not part of the message's
-      // semantic snapshot: the width/bake cache cannot see it, so drop THIS
-      // card's cached component explicitly (the same dispose path the window
-      // prune uses) or the next paint would keep the old folded row.
-      const cached = this.messageComponents.get(message)
-      if (cached !== undefined) {
-        this.messageComponents.delete(message)
-        try {
-          cached.component.dispose?.()
-        } catch {
-          // Best effort: a cached component's dispose must not break a paint.
-        }
-      }
-    })
-    return true
+    return this.transcriptProjection.setLocalShellSubmissionState(message, state)
   }
+
+
 
   private localShellSubmissionOf(message: TranscriptMessage): UserShellSubmissionState | undefined {
     return this.localMessages.find(entry => entry.message === message)?.submission
   }
 
-  /** Remove one local card only when its exact current object is still owned. */
   removeLocalMessage(message: TranscriptMessage): boolean {
-    const index = this.localMessages.findIndex(entry => entry.message === message)
-    if (index === -1) return false
-    this.mutateTranscriptDisclosure(() => {
-      this.localMessages.splice(index, 1)
-      this.forgetLocalShellPresentation(message)
-    })
-    return true
+    return this.transcriptProjection.removeLocalMessage(message)
   }
 
-  /** Drop all local cards on a real Session replacement or hydration. */
   clearLocalMessages(): void {
-    if (this.localMessages.length === 0) return
-    this.mutateTranscriptDisclosure(() => {
-      for (const entry of this.localMessages) this.forgetLocalShellPresentation(entry.message)
-      this.localMessages.length = 0
-    })
+    this.transcriptProjection.clearLocalMessages()
   }
 
-  /** Alt+K drops settled local cards; running cards remain owned by their run. */
   clearSettledLocalMessages(): void {
-    const running = this.localMessages.filter(entry => entry.message.kind === 'tool' && entry.message.status === 'running')
-    if (running.length === this.localMessages.length) return
-    this.mutateTranscriptDisclosure(() => {
-      for (const entry of this.localMessages) {
-        if (!(entry.message.kind === 'tool' && entry.message.status === 'running')) {
-          this.forgetLocalShellPresentation(entry.message)
-        }
-      }
-      this.localMessages.splice(0, this.localMessages.length, ...running)
-    })
+    this.transcriptProjection.clearSettledLocalMessages()
   }
 
-  private forgetLocalShellPresentation(message: TranscriptMessage): void {
-    this.expandedOverride.delete(message)
-    this.identityTokens.delete(message)
-    this.subCallHitsByMessage.delete(message)
-    this.workflowHitsByMessage.delete(message)
-    this.searchSourceRegionsByMessage.delete(message)
-  }
 
-  private pruneLocalShellRetention(): void {
-    const settled = this.localMessages
-      .filter(entry => entry.message.kind === 'tool' && isLocalShellCard(entry.message) && entry.message.status !== 'running')
-      .sort((left, right) => left.acceptedOrder - right.acceptedOrder)
-    for (const entry of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_LOCAL_SHELL_CARDS))) {
-      const index = this.localMessages.indexOf(entry)
-      if (index === -1) continue
-      this.localMessages.splice(index, 1)
-      this.forgetLocalShellPresentation(entry.message)
-    }
-  }
 
   /**
    * The quick-dismiss semantic action for settled user-shell cards (plan
@@ -6549,9 +6465,9 @@ export class TuiApp {
     // overlay on a surface swap, which clears the target.
     if (enabled && !this.userDisclosureAffordanceAvailable()
       && !this.temporarySearchReaderReturnToRegular) {
-      this.clearUserDisclosureOverrides()
+      this.transcriptDisclosure.clearUserDisclosureOverrides()
     }
-    this.clearFocusLiveHeightState()
+    this.transcriptViewport.clearFocusLiveHeightState()
     this.workspaceLaunchers.disposeTrackedKeybindingEditors()
     // The LOGICAL broker graph, the Question/Save suspensions, visibility
     // intent, focus intent and z-order all SURVIVE the swap: only the raw
@@ -6854,7 +6770,7 @@ export class TuiApp {
       // starts from the bulk preference again (plan §6.2's preferred cleanup
       // — the regular surface's only Thinking state is the bulk preference).
       // Search reveals are separate temporary state and write no override.
-      if (!this.temporarySearchReaderReturnToRegular) this.clearThinkingExpansionOverrides()
+      if (!this.temporarySearchReaderReturnToRegular) this.transcriptDisclosure.clearThinkingExpansionOverrides()
       // The alt screen's exit repaint starts at the hardware cursor row, so
       // rows above it (e.g. a dialog the alt screen composited) survive in
       // the terminal buffer. Force a full repaint so the regular surface
@@ -6933,7 +6849,7 @@ export class TuiApp {
     // derived Focus reveal must not leak into fullscreen (and vice
     // versa) — the projection re-derives from the live surface context.
     this.syncPlanReviewRevealToSurface()
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
     this.publishFocusSeat()
   }
 
@@ -7466,12 +7382,12 @@ export class TuiApp {
   private toggleInheritedHistoryFold(): void {
     this.inheritedHistoryFolded = !this.inheritedHistoryFolded
     this.lastCommittedInheritedFolded = this.isInheritedHistoryFoldedActive()
-    this.messages = this.computeDisplayedMessages()
+    this.transcriptProjection.setMessages(this.computeDisplayedMessages())
     this.refreshTranscriptWindowHint()
     this.fullscreen?.resetTextSelection()
-    this.clearFocusLiveHeightState()
-    this.pruneTranscriptContainerDisclosuresToWindow()
-    this.rebuildMessages('other')
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptDisclosure.pruneTranscriptContainerDisclosuresToWindow()
+    this.transcriptProjection.rebuildMessages('other')
     this.requestRender()
   }
 
@@ -7495,196 +7411,25 @@ export class TuiApp {
   setContextSenderLabels(labels: SenderLabelLookup): void {
     if (sameSenderLabels(this.contextSenderLabels, labels)) return
     this.contextSenderLabels = labels
-    this.rebuildMessages('context-identity')
+    this.transcriptProjection.rebuildMessages('context-identity')
   }
 
-  /**
-   * Replace the transcript and commit its structural/content/no-op presentation.
-   * Collapsible
-   * entries (tool, system cards) render folded unless the Ctrl+O master
-   * switch is on and the entry belongs to the most recent turns (or, in
-   * REGULAR Focus, an expanded Thought root full-reveals its process —
-   * fullscreen secondaries are mouse-owned). Thinking has its OWN detail
-   * owner: Alt+T (the shared `thinkingExpanded` preference) plus per-card
-   * overrides — Ctrl+O never touches it.
-   * @param messages - the folded transcript.
-   * @param activities - the same fold state's per-turn Focus activities
-   *   (plan §19: messages and activities must come from ONE fold snapshot,
-   *   so a repaint never shows a stale header against fresh rows).
-   * @param streamingToolPreviews - live-only preparing rows for the current
-   *   presentation owner; omitted by legacy callers and never persisted.
-   */
   setTranscript(
     messages: readonly TranscriptMessage[],
     activities?: ReadonlyMap<number, TurnActivity>,
-    window?: TranscriptWindowState & { firstTurn?: number; lastTurn?: number; hasOlder?: boolean; hasNewer?: boolean },
+    window?: TranscriptWindowSnapshot,
     streamingToolPreviews?: readonly StreamingToolPreview[],
     searchPresentation?: TranscriptSearchPresentation,
     inheritedHistory?: TranscriptInheritedHistoryFacts,
   ): void {
-    this.searchPresentationDiagnostics.transcriptSets += 1
-    this.transcriptPresentationDiagnostics.setCalls += 1
-    this.transcriptPublicationEpoch += 1
-    // Delivered files (PR1): a projection commit follows every display-subject
-    // selection (session swap, viewer enter/exit, cold rehydrate, session
-    // commit). A live browser whose captured catalog no longer describes the
-    // CURRENT subject/projection is retired BEFORE this frame can paint it
-    // beside the new subject (three identity comparisons while closed).
-    this.dockOverlays.retireStaleDeliveredFiles()
-    // PR-Q: a projection commit follows every display-subject change; a queue
-    // panel captured for a previous Session/owner must retire BEFORE the new
-    // subject paints beside it.
-    this.dockOverlays.retireStaleQueueManager()
-    this.dockOverlays.retireStaleWorktreeController()
-    const profileStart = this.transcriptRenderProfiler.begin()
-    const previousWindow = this.transcriptWindow
-    const previousWindowHint = this.transcriptWindowHint
-    const activitiesChanged = activities !== undefined && activities !== this.turnActivities
-    const windowChanged = previousWindow?.mode !== window?.mode
-      || previousWindow?.endTurn !== window?.endTurn
-      || previousWindow?.firstTurn !== window?.firstTurn
-      || previousWindow?.lastTurn !== window?.lastTurn
-      || previousWindow?.hasNewer !== window?.hasNewer
-    // Passive legacy callers may omit activities while retaining the host's
-    // current map; an explicit map replacement stays on the structural path
-    // because the activity ownership epoch cannot be proven in place.
-    if (activitiesChanged || windowChanged) this.clearFocusLiveHeightState()
-    // Upstream #9311, absorbed in the v1.1.0 vendor as
-    // `TuiAltScreen.resetTextSelection()`: the vendor's selection coordinates
-    // point into the transcript being replaced, so a window/corpus replacement
-    // must drop the selection and its multi-click history. Only a replacement
-    // resets it — theme/expand re-renders, disclosure toggles and streaming
-    // appends keep the user's selection. The trigger is the window DESCRIPTOR
-    // (windowChanged), not a message-corpus comparison: every production
-    // replacement moves it, and an in-place rewrite that keeps the same
-    // descriptor is deliberately treated as the same corpus.
-    if (windowChanged) this.fullscreen?.resetTextSelection()
-    const previousInherited = this.inheritedHistoryFacts
-    const inheritedChanged = previousInherited === undefined
-      ? inheritedHistory !== undefined
-      : inheritedHistory === undefined
-        || previousInherited.inheritedMessages !== inheritedHistory.inheritedMessages
-        || previousInherited.inheritedCount !== inheritedHistory.inheritedCount
-        || previousInherited.hasUnloadedOlder !== inheritedHistory.hasUnloadedOlder
-        || previousInherited.firstOwnTurn !== inheritedHistory.firstOwnTurn
-        || previousInherited.parentTitle !== inheritedHistory.parentTitle
-    this.rawTranscriptMessages = messages
-    this.inheritedHistoryFacts = inheritedHistory
-    const nextFoldedActive = this.isInheritedHistoryFoldedActive()
-    const inheritedFoldedChanged = this.lastCommittedInheritedFolded !== nextFoldedActive
-    this.lastCommittedInheritedFolded = nextFoldedActive
-    if (inheritedFoldedChanged) {
-      this.fullscreen?.resetTextSelection()
-      this.clearFocusLiveHeightState()
-    }
-    this.messages = this.computeDisplayedMessages()
-    if (this.planReviewRevealPending && this.fullscreen === undefined) {
-      const planState = this.activeQuestions
-      if (planState === undefined || !this.questionFlowIsLive(planState) || !planState.flow.isPlanReviewFlow()) {
-        this.planReviewRevealPending = false
-      } else {
-        this.revealPlanReviewCardOnRegular(planState, false)
-      }
-    }
-    if (activities !== undefined) this.turnActivities = activities
-    this.streamingToolPreviews = [...(streamingToolPreviews ?? [])]
-    this.transcriptWindow = window
-    // Observe newly published activity objects at the phase they actually
-    // entered; this preserves the pre-wait active span.
-    if (this.observeFocusTiming()) this.focusTiming.clearPauseWindows()
-    this.refreshTranscriptWindowHint()
-    const windowHintChanged = previousWindowHint !== this.transcriptWindowHint
-    // Workflow disclosure transitions fold BEFORE the presentation commit.
-    const workflowChanged = this.updateWorkflowDisclosure(this.messages)
-    if (workflowChanged) this.clearFocusLiveHeightState()
-    // Search presentation is applied before deriving the visible blocks so the
-    // commit remains one semantic presentation epoch.
-    const searchChanged = searchPresentation !== undefined
-      ? this.applySearchPresentation(searchPresentation)
-      : false
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    const blocks = this.transcriptBlocks(projectionExpanded)
-    // A page/window change is a new disclosure epoch: a Compact Work/cluster
-    // owner that the new window no longer projects must be dropped. Object
-    // identity alone can never expire it — `TranscriptFolder` returns the SAME
-    // TranscriptMessage object when a page is revisited, so A → B → A would
-    // otherwise resurrect the old expansion.
-    if (windowChanged) this.pruneTranscriptContainerDisclosuresToWindow()
-    const classifiedAt = this.transcriptRenderProfiler.mark(profileStart)
-    const structural = !this.transcriptPresentationCommitted
-      || activitiesChanged
-      || windowChanged
-      || windowHintChanged
-      || workflowChanged
-      || searchChanged
-      || inheritedChanged
-      || inheritedFoldedChanged
-    if (structural) {
-      this.transcriptPresentationDiagnostics.structuralCommits += 1
-      const reason: TranscriptRebuildReason = searchChanged
-        ? 'search-presentation'
-        : windowChanged || windowHintChanged
-          ? 'window'
-          : workflowChanged
-            ? 'focus-disclosure'
-            : 'transcript-structure'
-      this.rebuildMessages(reason, projectionExpanded, blocks)
-      this.transcriptRenderProfiler.finish(profileStart, classifiedAt, 'structural', {
-        reason,
-        visible: blocks.length,
-        rows: this.messageRows.length,
-      })
-      this.mediaViewersHost.reconcileVisualViewerFence()
-      return
-    }
-
-    const result = this.refreshTranscriptContent(blocks, projectionExpanded, this.transcriptRenderWidth())
-    if (result.kind === 'structural') {
-      this.transcriptPresentationDiagnostics.structuralFallbacks += 1
-      this.transcriptPresentationDiagnostics.structuralCommits += 1
-      this.transcriptPresentationDiagnostics.dirtyBlocks += result.dirtyBlocks
-      this.transcriptPresentationDiagnostics.mountReplacements += result.mountReplacements
-      this.rebuildMessages('transcript-structure', projectionExpanded, blocks)
-      this.transcriptRenderProfiler.finish(profileStart, classifiedAt, 'structural', {
-        reason: 'transcript-structure',
-        dirty: result.dirtyBlocks,
-        visible: blocks.length,
-        rows: this.messageRows.length,
-      })
-      this.mediaViewersHost.reconcileVisualViewerFence()
-      return
-    }
-    if (result.kind === 'content') {
-      this.transcriptPresentationDiagnostics.contentCommits += 1
-      this.transcriptPresentationDiagnostics.dirtyBlocks += result.dirtyBlocks
-      this.transcriptPresentationDiagnostics.mountReplacements += result.mountReplacements
-      this.transcriptPresentationDiagnostics.rowMapRefreshes += 1
-      this.requestRender()
-      this.transcriptRenderProfiler.finish(profileStart, classifiedAt, 'content', {
-        dirty: result.dirtyBlocks,
-        visible: blocks.length,
-        rows: this.messageRows.length,
-      })
-      this.mediaViewersHost.reconcileVisualViewerFence()
-      return
-    }
-    this.transcriptPresentationDiagnostics.noopCommits += 1
-    this.transcriptRenderProfiler.finish(profileStart, classifiedAt, 'noop', { visible: blocks.length, rows: this.messageRows.length })
-    this.mediaViewersHost.reconcileVisualViewerFence()
+    this.transcriptProjection.setTranscript(messages, activities, window, streamingToolPreviews, searchPresentation, inheritedHistory)
   }
 
-  /** Replace ONLY the turn activities (the messages stay). The runner
-   * prefers the combined {@link setTranscript} snapshot — this setter is
-   * for callers that repaint messages separately. */
   setTurnActivities(activities: ReadonlyMap<number, TurnActivity>): void {
-    this.clearFocusLiveHeightState()
-    this.turnActivities = activities
-    // See setTranscript: a newly published activity must be observed at the
-    // current phase so the Focus timer keeps its pre-wait active span; the
-    // windows are cleared once the pass has seeded a live activity.
-    if (this.observeFocusTiming()) this.focusTiming.clearPauseWindows()
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptProjection.setTurnActivities(activities)
   }
+
+
 
   /** Whether Focus Mode is currently projecting the transcript. */
   isFocusModeEnabled(): boolean {
@@ -7702,14 +7447,14 @@ export class TuiApp {
   setDisplayPreset(preset: DisplayPreset): DisplayPresetApplyResult {
     if (!isDisplayPresetAvailable(preset)) return { kind: 'unsupported', preset }
     if (this.displayState.preset === preset) return { kind: 'unchanged', preset }
-    this.clearFocusLiveHeightState()
+    this.transcriptViewport.clearFocusLiveHeightState()
     this.displayState.preset = preset
     // Focus is a transcript PROJECTION, never a Thinking preference
     // owner: switching Focus ON/OFF leaves the shared thinkingExpanded
     // bulk preference untouched (plan §17). The rebuild re-derives the
     // projection for the new mode.
     this.projectStatus({ interaction: { displayPreset: preset } })
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptProjection.rebuildMessages('focus-disclosure')
     this.refreshSettingsWorkspaceFacts()
     this.requestRender()
     return { kind: 'applied', preset }
@@ -7724,12 +7469,12 @@ export class TuiApp {
    * value) — same policy as theme/focus. */
   setIconStyle(style: IconStyle): void {
     if (this.iconStyle === style) return
-    this.clearFocusLiveHeightState()
+    this.transcriptViewport.clearFocusLiveHeightState()
     this.iconStyle = style
     // Default working frames follow the style; an explicit custom frame
     // set (extension/advanced indicator) is never overwritten.
     this.working.setIconStyleFrames(workingFramesFor(style))
-    this.rebuildMessages('theme-keymap')
+    this.transcriptProjection.rebuildMessages('theme-keymap')
     // The open Settings workspace projects the runtime fact from a PULL
     // snapshot: an apply-first commit must reach it NOW, not at settlement.
     this.refreshSettingsWorkspaceFacts()
@@ -7741,207 +7486,31 @@ export class TuiApp {
     return this.iconStyle
   }
 
-  /** Toggle one turn's Thought disclosure (click on the header — plan
-   * §16.1). Running turns are toggleable; turn/end never reverts the
-   * choice. Closing is a COLLAPSE ALL: the turn's secondary expansions
-   * are cleared with it (plan §6/§18), so reopening shows the process
-   * timeline compact again. In fullscreen the viewport policy is
-   * scroll-intent + running-ness (plan 2026-08-25): a SETTLED Thought
-   * expansion preserves the user's current position (never jumps to the
-   * tail); a RUNNING Thought expansion follows the end only when the user
-   * was already following live output; a collapse always anchors the
-   * Thought header in view (the PR #29 contract). */
   toggleFocusTurn(turn: number): void {
-    // The EFFECTIVE open state includes a granted search-only reveal, which is
-    // not written into `focusExpandedTurns`: the first explicit click on a
-    // search-opened Thought must collapse it (and revoke the reveal), never
-    // re-expand as a no-op.
-    if (this.focusExpandedTurns.has(turn)
-      || this.searchTargetTurn() === turn
-      || this.planInspectionOpensTurn(turn)) {
-      this.collapseFocusTurn(turn, { fullscreenViewport: 'anchor-turn' })
-      return
-    }
-    // Snapshot the scroll intent BEFORE the disclosure mutation / rebuild
-    // (plan 2026-08-25 §23): after the layout changes the ScrollView no
-    // longer reports the user's pre-click position.
-    const scroll = this.fullscreenScroll
-    const previousScrollTop = scroll?.scrollTop ?? 0
-    const wasFollowingEnd = scroll?.isFollowingEnd === true
-    // Unknown activity state defaults to preserve — never steal the
-    // viewport on incomplete information (plan §4.3: `turnActivities.get`
-    // returning undefined is "cannot reliably judge running").
-    const activity = this.turnActivities.get(turn)
-    const shouldFollowEnd = wasFollowingEnd && activity !== undefined && !activity.completed
-    this.setFocusTurnExpanded(turn, true, {
-      fullscreenViewport: shouldFollowEnd ? 'follow-end' : 'preserve',
-      previousScrollTop,
-    })
+    this.transcriptDisclosure.toggleFocusTurn(turn)
   }
 
-  /** Force one turn's Thought open (transcript-search jumps — plan §23:
-   * the match must be visible without a second click). Deliberately NO
-   * anchor: the search caller owns the jump target, and an unconditional
-   * Thought-header anchor would fight the match's own position (plan
-   * §8.9). */
   expandFocusTurn(turn: number): void {
-    this.setFocusTurnExpanded(turn, true)
+    this.transcriptDisclosure.expandFocusTurn(turn)
   }
 
-  /** Toggle one Compact Work span's disclosure (header click / Ctrl+O bulk).
-   * The transition reuses the viewport-safe disclosure transaction: a user
-   * following the live tail keeps following it, a historical reader stays on
-   * the same semantic row. An explicit collapse REVOKES the temporary search
-   * reveal whenever the granted target lives INSIDE this owner — asking "is the
-   * target inside the collapsing container?", never "is the search what opened
-   * it?" (a manual-open container that the target also sits in would otherwise
-   * silently reopen on the next rebuild). */
   toggleWorkSpan(owner: TranscriptMessage): void {
-    // Per-REQUEST ownership, never the union: an explicit collapse revokes
-    // ONLY the temporary request that actually opened this span or whose
-    // target lives inside it. Collapsing a Search-opened span must not cancel
-    // an unrelated Plan lease, and vice versa.
-    const searchRevealedThis = this.searchRevealsWork(owner)
-    const planRevealedThis = this.planRevealsWork(owner)
-    const searchTargetInside = this.searchTargetInsideWork(owner)
-    const planTargetInside = this.planTargetInsideWork(owner)
-    if (this.expandedWorkOwners.has(owner) || searchRevealedThis || planRevealedThis) {
-      this.mutateTranscriptDisclosure(() => {
-        this.expandedWorkOwners.delete(owner)
-        if (searchRevealedThis || searchTargetInside) this.suppressSearchReveal()
-        if (planRevealedThis || planTargetInside) this.revokePlanInspectionLease()
-      })
-      return
-    }
-    this.mutateTranscriptDisclosure(() => {
-      this.expandedWorkOwners.add(owner)
-    })
+    this.transcriptDisclosure.toggleWorkSpan(owner)
   }
 
-  /** Toggle one ambient Context cluster's disclosure (header click). An
-   * explicit collapse revokes the temporary search reveal whenever the target
-   * lives inside this cluster (same ownership rule as Work). */
   toggleContextCluster(owner: TranscriptMessage): void {
-    // Per-REQUEST ownership (same rule as Work): collapse revokes only the
-    // request that opened this cluster or whose target lives inside it.
-    const searchRevealedThis = this.searchRevealsCluster(owner)
-    const planRevealedThis = this.planRevealsCluster(owner)
-    const searchTargetInside = this.searchTargetInsideCluster(owner)
-    const planTargetInside = this.planTargetInsideCluster(owner)
-    if (this.expandedContextClusterOwners.has(owner) || searchRevealedThis || planRevealedThis) {
-      this.mutateTranscriptDisclosure(() => {
-        this.expandedContextClusterOwners.delete(owner)
-        if (searchRevealedThis || searchTargetInside) this.suppressSearchReveal()
-        if (planRevealedThis || planTargetInside) this.revokePlanInspectionLease()
-      })
-      return
-    }
-    this.mutateTranscriptDisclosure(() => {
-      this.expandedContextClusterOwners.add(owner)
-    })
+    this.transcriptDisclosure.toggleContextCluster(owner)
   }
 
-  /** Whether the one-shot PLAN inspection's located row is a member of this
-   * Work span / cluster / Focus turn (the explicit-collapse ownership
-   * question — the SAME rule the search reveal uses). */
-  private planTargetInsideWork(owner: TranscriptMessage): boolean {
-    const target = this.planInspection?.message
-    return target !== undefined && this.canonicalStructureIndex().workByMember.get(target)?.owner === owner
-  }
-
-  private planTargetInsideCluster(owner: TranscriptMessage): boolean {
-    const target = this.planInspection?.message
-    return target !== undefined && this.canonicalStructureIndex().clusterByMember.get(target)?.owner === owner
-  }
-
-  private planTargetInsideTurn(turn: number): boolean {
-    const target = this.planInspection?.message
-    return target !== undefined && 'turn' in target && target.turn === turn
-  }
-
-  /** Whether the one-shot plan inspection currently FORCES this Focus turn
-   * open (a temporary reveal, not a manual expansion). */
-  private planInspectionOpensTurn(turn: number): boolean {
-    return this.planInspection !== undefined && this.planInspectionTurn() === turn
-  }
-
-  /** Whether the GRANTED search target is a member of this Work span (the
-   * explicit-collapse ownership question). */
-  private searchTargetInsideWork(owner: TranscriptMessage): boolean {
-    const target = this.searchRevealedMessage()
-    return target !== undefined && this.canonicalStructureIndex().workByMember.get(target)?.owner === owner
-  }
-
-  /** Whether the GRANTED search target is a member of this Context cluster. */
-  private searchTargetInsideCluster(owner: TranscriptMessage): boolean {
-    const target = this.searchRevealedMessage()
-    return target !== undefined && this.canonicalStructureIndex().clusterByMember.get(target)?.owner === owner
-  }
-
-  /** Canonical Work/cluster membership for the CURRENT window, memoized on
-   * the `messages` array identity (one linear projection per window).
-   * Disclosure, search and pruning read ownership through this index instead
-   * of re-projecting a preset materialization per query. */
   private canonicalStructureIndex(): CanonicalTranscriptIndex {
-    const memo = this.canonicalIndexMemo
-    if (memo !== undefined && memo.messages === this.messages && memo.turnActivities === this.turnActivities) return memo
-    const structure = projectTranscriptStructure(this.messages)
-    const workSpans: TranscriptWorkSpan[] = []
-    for (const block of structure) {
-      if (block.kind === 'work') workSpans.push(block.span)
-    }
-    const next = {
-      messages: this.messages,
-      turnActivities: this.turnActivities,
-      structure,
-      workSpans,
-      workByMember: workByMemberOf(structure),
-      clusterByMember: clusterByMemberOf(structure),
-      // The Activity LIFETIME scan rides the SAME memoized projection: one
-      // bounded pass per transcript snapshot, never per frame or per card.
-      workLifetimes: resolveWorkLifetimes(structure, this.turnActivities),
-    }
-    this.canonicalIndexMemo = next
-    return next
+    return this.transcriptProjection.canonicalStructureIndex()
   }
+
+
 
   /** Every canonical Work span in the current window, in visual order. */
   private eligibleWorkSpans(): TranscriptWorkSpan[] {
     return [...this.canonicalStructureIndex().workSpans]
-  }
-
-  /** Ctrl+O under Compact: any visible open Work span → collapse them all
-   * (revoking any temporary search reveal that opened one), otherwise expand
-   * the recent spans. One mutation, one rebuild, one viewport pass — the
-   * existing fold-disclosure master semantics. */
-  private toggleTranscriptWorkSpans(): void {
-    const spans = this.eligibleWorkSpans()
-    const open = spans.filter(span => this.workSpanExpanded(span))
-    // Fullscreen Compact: Ctrl+O owns the Work spans ONLY, in ONE
-    // mutation/rebuild/viewport pass. Regular Compact flows through the common
-    // transcript-detail master instead. No other fullscreen-Compact fold
-    // advertises this key: a row that has no operable owner is presented in
-    // full by the disclosure capability, so nothing here leaves a dead hint.
-    if (open.length > 0) {
-      this.mutateTranscriptDisclosure(() => {
-        for (const span of open) this.expandedWorkOwners.delete(span.owner)
-        // A span open ONLY by a temporary reveal must actually close: revoke
-        // the reveal with the manual owners in the SAME rebuild — the search
-        // navigation and the one-shot plan inspection are both such grants.
-        const target = this.searchRevealedMessage()
-        if (target !== undefined && open.some(span => span.members.includes(target))) this.suppressSearchReveal()
-        const planTarget = this.planInspection?.message
-        if (planTarget !== undefined && open.some(span => span.members.includes(planTarget))) {
-          this.revokePlanInspectionLease()
-        }
-      })
-      return
-    }
-    const recent = spans.slice(-EXPAND_RECENT_TURNS)
-    if (recent.length === 0) return
-    this.mutateTranscriptDisclosure(() => {
-      for (const span of recent) this.expandedWorkOwners.add(span.owner)
-    })
   }
 
   /** Set the transient rendered-window query. Full search remains a separate
@@ -7969,7 +7538,7 @@ export class TuiApp {
       currentIndex: -1,
       width,
     }
-    this.rebuildMessages('search-presentation')
+    this.transcriptProjection.rebuildMessages('search-presentation')
     const next = this.renderedViewSearch!
     this.scrollToSearchTarget()
     this.requestRender()
@@ -7983,7 +7552,7 @@ export class TuiApp {
     if (this.fullscreenScroll === undefined) {
       throw new Error('rendered View search lost its fullscreen transcript')
     }
-    if (this.fullscreenRowsDirty) this.refreshMessageRows()
+    if (this.fullscreenRowsDirty) this.transcriptProjection.refreshMessageRows()
     const current = this.renderedViewSearch!
     const count = current.hits.length
     if (count === 0) return { currentIndex: -1, count: 0 }
@@ -8029,7 +7598,7 @@ export class TuiApp {
       entry.renderedViewMatches = undefined
       entry.renderedViewIndex = undefined
     }
-    if (options.rebuild !== false) this.rebuildMessages('search-presentation')
+    if (options.rebuild !== false) this.transcriptProjection.rebuildMessages('search-presentation')
   }
 
   /** Read the active rendered-window projection without exposing its hits. */
@@ -8053,7 +7622,7 @@ export class TuiApp {
    * rebuild. Returns whether anything actually changed. */
   setTranscriptSearchPresentation(presentation: TranscriptSearchPresentation): boolean {
     if (!this.applySearchPresentation(presentation)) return false
-    this.rebuildMessages('search-presentation')
+    this.transcriptProjection.rebuildMessages('search-presentation')
     return true
   }
 
@@ -8067,7 +7636,7 @@ export class TuiApp {
     if (options.preserveCurrentReveal === true) this.promoteCurrentSearchReveal()
     this.searchSuppressedSubCalls.clear()
     if (!this.applySearchPresentation({ matchMessages, target: undefined, grantReveal: false })) return false
-    if (options.rebuild !== false) this.rebuildMessages('search-presentation')
+    if (options.rebuild !== false) this.transcriptProjection.rebuildMessages('search-presentation')
     return true
   }
 
@@ -8084,8 +7653,7 @@ export class TuiApp {
     // Long-user disclosure has a real Host owner on either surface when the
     // navigation-time ownership/affordance latch admitted the reveal.
     if (isUserMessageDisclosureCandidate(message) && messageReveal
-      && this.expandedOverride.get(message) !== true) {
-      this.expandedOverride.set(message, true)
+      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
       changed = true
     }
     // Foldable message cards have a durable per-card owner on EITHER surface
@@ -8093,84 +7661,62 @@ export class TuiApp {
     // shared Ctrl+O master (which normalizes these overrides on collapse).
     // Surfaced context uses this local owner without becoming Thought-owned.
     if (isFoldableMessageDisclosure(message) && messageReveal
-      && this.expandedOverride.get(message) !== true) {
-      this.expandedOverride.set(message, true)
+      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
       changed = true
     }
     // A delivered-files tail has the same durable owner ONLY where the current
-    // surface's Ctrl+O actually owns it (regular / fullscreen Full); on
-    // fullscreen Focus/Compact Ctrl+O owns something else, so persisting an
-    // override there would be a dead expansion with no affordance to undo it.
+    // surface's Ctrl+O actually owns it (regular / fullscreen Full).
     if (isDeliveredFilesDisclosureCandidate(message) && messageReveal
       && this.deliveredFilesMasterOwned()
-      && this.expandedOverride.get(message) !== true) {
-      this.expandedOverride.set(message, true)
+      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
       changed = true
     }
 
     // A revealed Work span / ambient cluster becomes the SAME kind of
-    // user-controllable owner the Focus root and the foldable cards get: an
-    // ordinary dismiss keeps the container open instead of collapsing it under
-    // the still-current match. Every node of the reveal path is promoted
-    // atomically (the Focus root has its own promotion below).
+    // user-controllable owner the Focus root and the foldable cards get.
     const revealPath = this.searchRevealOwnerFor(message)
     for (const owner of revealPath ?? []) {
-      if (owner.kind === 'work' && !this.expandedWorkOwners.has(owner.owner)) {
-        this.expandedWorkOwners.add(owner.owner)
+      if (owner.kind === 'work' && this.transcriptDisclosure.promoteWorkOwner(owner.owner)) {
         changed = true
       }
-      if (owner.kind === 'context-cluster' && !this.expandedContextClusterOwners.has(owner.owner)) {
-        this.expandedContextClusterOwners.add(owner.owner)
+      if (owner.kind === 'context-cluster' && this.transcriptDisclosure.promoteContextClusterOwner(owner.owner)) {
         changed = true
       }
     }
 
     // A real Focus Thought root is represented by the current turn's activity
-    // in the current transcript projection. Do not promote a bare message turn
-    // when Focus has no actual Thought root to own.
+    // in the current transcript projection.
     const turn = this.searchTargetTurn()
     if (isFocusDisplayPreset(this.displayState.preset) && turn !== undefined
-      && this.messages.includes(message) && this.turnActivities.has(turn)
+      && this.messages.includes(message) && this.transcriptProjection.turnActivities.has(turn)
       && this.focusRootHidesSearchTarget(message)
-      && !this.focusExpandedTurns.has(turn)) {
-      this.focusExpandedTurns.add(turn)
+      && this.transcriptDisclosure.promoteFocusTurn(turn)) {
       changed = true
     }
 
     if (this.fullscreen !== undefined && target.match.source.kind === 'subcall-field') {
-      let subCallChanged = false
+      const subCallIds: string[] = []
       for (const subCallId of target.match.source.subCallIds) {
-        if (!this.forcesSubCallExpandedTemporarily(subCallId) || this.subCallExpanded.has(subCallId)) continue
-        this.subCallExpanded.add(subCallId)
-        subCallChanged = true
+        if (!this.forcesSubCallExpandedTemporarily(subCallId)) continue
+        subCallIds.push(subCallId)
       }
-      if (subCallChanged) {
-        this.subCallExpandedRevision += 1
-        changed = true
-      }
+      if (this.transcriptDisclosure.promoteSubCalls(subCallIds)) changed = true
     }
 
     if (message.kind === 'workflow') {
-      const state = this.workflowDisclosure.get(message.runId)
       let workflowChanged = false
-      if (state !== undefined && this.searchForcesWorkflowRunOpen(message.runId) && state.userOpen !== true) {
-        state.userOpen = true
-        workflowChanged = true
-      }
+      if (this.transcriptDisclosure.promoteWorkflowRun(message.runId)) workflowChanged = true
       const phaseKey = this.searchTargetPhaseKey()
-      const phase = phaseKey === undefined ? undefined : state?.phases.get(phaseKey)
-      if (state !== undefined && phaseKey !== undefined && phase !== undefined
-        && this.searchForcesWorkflowPhaseOpen(message.runId, phaseKey) && phase.userOpen !== true) {
-        phase.userOpen = true
+      if (phaseKey !== undefined && this.transcriptDisclosure.promoteWorkflowPhase(message.runId, phaseKey)) {
         workflowChanged = true
       }
       if (workflowChanged) {
-        this.workflowDisclosureRevision += 1
+        this.transcriptDisclosure.bumpWorkflowDisclosureRevision()
         changed = true
       }
     }
 
-    if (changed) this.clearFocusLiveHeightState()
+    if (changed) this.transcriptViewport.clearFocusLiveHeightState()
     return changed
   }
 
@@ -8231,7 +7777,7 @@ export class TuiApp {
     }
     if (!changed) return retiredViewSearch
     this.searchPresentationRevision += 1
-    this.clearFocusLiveHeightState()
+    this.transcriptViewport.clearFocusLiveHeightState()
     return true
   }
 
@@ -8407,11 +7953,11 @@ export class TuiApp {
     if (focusProjectionTurnOf(message) === undefined) return false
     const memo = this.collapsedFocusHiddenMemo
     if (memo !== undefined && memo.publication === this.transcriptPublicationEpoch
-      && memo.messages === this.messages && memo.activities === this.turnActivities
+      && memo.messages === this.messages && memo.activities === this.transcriptProjection.turnActivities
       && memo.target === message) return memo.hidden
     const blocks = projectFocus(
       this.messages,
-      this.turnActivities,
+      this.transcriptProjection.turnActivities,
       new Set(),
       true,
     )
@@ -8420,11 +7966,11 @@ export class TuiApp {
     // projection can materialize it. A suppressed pending/final (or a raw
     // fail-open Work member) must stay source-only: opening the root would not
     // reveal it, so it mints no temporary reveal and no dismiss promotion.
-    const recoverable = !visible && focusMaterializedMessages(this.messages, this.turnActivities).has(message)
+    const recoverable = !visible && focusMaterializedMessages(this.messages, this.transcriptProjection.turnActivities).has(message)
     this.collapsedFocusHiddenMemo = {
       publication: this.transcriptPublicationEpoch,
       messages: this.messages,
-      activities: this.turnActivities,
+      activities: this.transcriptProjection.turnActivities,
       target: message,
       hidden: recoverable,
     }
@@ -8498,7 +8044,7 @@ export class TuiApp {
   /** The effective expansion of one foldable message with the GRANTED search
    * reveal ignored — the "is anything actually hidden?" probe. */
   private messageExpandedIgnoringSearch(message: TranscriptMessage): boolean {
-    return this.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary(), true)
+    return this.transcriptDisclosure.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary(), true)
   }
 
   /** Whether the CURRENT SEARCH target's PTC path contains this sub-call
@@ -8565,77 +8111,6 @@ export class TuiApp {
     return source.kind === 'workflow-member' ? { phaseKey: source.phaseKey, seq: source.seq } : undefined
   }
 
-  /** Clear every secondary expansion of one turn (the root Collapse All
-   * reset — plan §16): reopening the Thought never restores the previous
-   * long outputs — the FULLSCREEN timeline re-derives compact, while
-   * regular mode full-reveals the process anyway. The single-turn and
-   * bulk variants share the override-map iteration (see
-   * clearFocusSecondaryExpansionsForTurns — parked overrides never
-   * survive). */
-  private clearFocusSecondaryExpansions(turn: number): void {
-    for (const message of this.expandedOverride.keys()) {
-      if (!('turn' in message)) continue
-      if (message.turn !== turn) continue
-      if (!isFocusSecondaryDisclosure(message)) continue
-      // A SETTLED surfaced-interaction card (question / Plan review) is
-      // human-decision evidence, not a Thought-owned process detail: its own
-      // disclosure is independent of the Focus root, so a root collapse never
-      // resets it.
-      if (isSurfacedInteractionTool(message)) continue
-      this.expandedOverride.delete(message)
-    }
-    // An explicit root collapse is the "reopen compact" contract: the turn's
-    // nested manual Work owners are cleared with it (F6 decision, §20), while a
-    // temporary search-only reveal is revoked by `setFocusTurnExpanded` below.
-    this.clearWorkExpansionsForTurns(new Set([turn]))
-    // The search-reveal revocation is left to `setFocusTurnExpanded` (called
-    // right after by {@link collapseFocusTurn}): it suppresses AND rebuilds, so
-    // a search-only root actually repaints collapsed. Suppressing here would
-    // bump the revision without a rebuild and leave the stale expanded frame.
-  }
-
-  /** Clear the manual Work owners nested in the given Focus turns (the explicit
-   * root-collapse "reopen compact" reset). Work owners of other turns — and the
-   * temporary search reveal — are never touched by this helper. */
-  private clearWorkExpansionsForTurns(turns: ReadonlySet<number>): void {
-    for (const span of this.canonicalStructureIndex().workSpans) {
-      if (turns.has(span.turn)) this.expandedWorkOwners.delete(span.owner)
-    }
-  }
-
-  /** The explicit user-facing Collapse All: clear the turn's secondary
-   * expansions, then close the root Thought (plan §16/§18). */
-  private collapseFocusTurn(turn: number, options: { fullscreenViewport?: FocusFullscreenViewportIntent } = {}): void {
-    this.clearFocusSecondaryExpansions(turn)
-    this.setFocusTurnExpanded(turn, false, options)
-  }
-
-  /** Fullscreen + Focus Ctrl+O: the Thought-root bulk disclosure (plan
-   * §3/§20). Any VISIBLE expanded root → Collapse All; none → expand the
-   * most recent `EXPAND_RECENT_TURNS` eligible roots. Never touches
-   * thinkingExpanded (Alt+T owns it) and never full-reveals secondaries
-   * (mouse-owned). */
-  private toggleFullscreenFocusRoots(): void {
-    if (this.hasVisibleExpandedFocusRoots()) {
-      this.collapseAllFullscreenFocusRoots()
-      return
-    }
-    this.expandRecentFullscreenFocusRoots(EXPAND_RECENT_TURNS)
-  }
-
-  /** Whether ANY expanded Focus root is currently PROJECTED (visible):
-   * a parked expansion on a windowed-away turn must not force the bulk
-   * fold — the Ctrl+O state machine follows what the user SEES (plan
-   * §22: "any expanded Thought" = an expanded Thought in view). */
-  private hasVisibleExpandedFocusRoots(): boolean {
-    const searchTurn = this.searchTargetTurn()
-    const planTurn = this.planInspectionTurn()
-    for (const turn of this.eligibleFocusRootTurns()) {
-      if (this.focusExpandedTurns.has(turn) || turn === searchTurn || turn === planTurn) return true
-    }
-    return false
-  }
-
   /** Whether the CURRENT rendered presentation of one user message is the
    * HOST long-user bubble — the registry's own ownership signal (`rendererId`
    * is unset only when no extension renderer produced the view). An extension
@@ -8672,88 +8147,13 @@ export class TuiApp {
     return entry.rendererId === undefined
   }
 
-  /** Whether the CURRENT projection shows a long user disclosure that is
-   * ACTUALLY compacted and explicitly expanded (the Ctrl+O user-collapse
-   * target, plan §6.4/§21.7) — a durable message OR an ephemeral pending row.
-   * Only VISIBLE, HOST-rendered, compact-capable entries count: a parked
-   * override on a windowed-away message, a stale override on a
-   * short/resized-short bubble with no visible effect, or an override on a
-   * plugin-owned presentation must not consume the Ctrl+O press and wedge the
-   * toggle into a no-op. */
-  private hasVisibleExpandedUserDisclosure(): boolean {
-    for (const message of this.messages) {
-      if (!isUserMessageDisclosureCandidate(message)) continue
-      // The temporary search reveal counts as a VISIBLE expanded user
-      // disclosure so one Ctrl+O press collapses it (instead of expanding
-      // Thought roots while the bubble stays open).
-      if (this.expandedOverride.get(message) !== true && !this.forcesMessageExpandedTemporarily(message)) continue
-      if (!this.isHostUserDisclosure(message)) continue
-      if (this.userMessageCompactsAtCurrentWidth(message)) return true
-    }
-    for (const item of this.pendingTailRows) {
-      if (item.kind !== 'user') continue
-      const row = item.row
-      if (row.foldableText !== true) continue
-      if (this.pendingUserExpanded.get(pendingUserDisclosureKey(row)) !== true) continue
-      if (this.pendingUserCompactsAtCurrentWidth(row)) return true
-    }
-    return false
-  }
-
-  /** Clear every long-user disclosure override (the Ctrl+O user-collapse
-   * pass): durable message overrides AND ephemeral pending-row overrides. It
-   * filters by the user-disclosure classification ONLY — thinking, tool,
-   * system and compaction overrides are never touched. */
-  private clearUserDisclosureOverrides(): void {
-    for (const message of [...this.expandedOverride.keys()]) {
-      if (!isUserMessageDisclosureCandidate(message)) continue
-      this.expandedOverride.delete(message)
-    }
-    this.pendingUserExpanded.clear()
-  }
-
-  /** Whether one Work owner is MATERIALIZED as a container on the current
-   * preset/window: Full keeps Work flat, and Focus only materializes it inside
-   * an expanded Thought. A long-term manual owner parked behind a collapsed
-   * root or a flat preset must never decide the current regular Ctrl+O press. */
-  private workOwnerMaterialized(owner: TranscriptMessage): boolean {
-    const policy = displayPolicyFor(this.displayState.preset)
-    if (policy.turnLayer === 'open' && policy.processLayer === 'collapsed') {
-      return this.canonicalStructureIndex().workByMember.get(owner)?.owner === owner
-    }
-    if (policy.focusBehavior) {
-      // The actual emitted header is the authority: a later disjoint region of
-      // the same expanded Turn may emit no Work header at all.
-      return this.focusProjectionFacts?.workOwners.has(owner) === true
-    }
-    return false
-  }
-
-  /** Whether one Context-cluster owner is MATERIALIZED (header-backed) on the
-   * current surface. A flat/fail-open surface hides nothing, so its clusters
-   * are never visible master-owned disclosures. */
-  private clusterOwnerMaterialized(owner: TranscriptMessage): boolean {
-    if (this.contextClusterDefaultExpanded()) return false
-    return this.canonicalStructureIndex().clusterByMember.has(owner)
-  }
-
   private localShellEntryInCurrentWindow(entry: LocalShellEntry): boolean {
     if (this.viewerMode !== undefined || !this.localShellEntryBelongsToCurrentSubject(entry)
       || entry.placement.target === 'deferred-to-latest') return false
-    if (entry.placement.target === 'beginning') return this.beginningAnchorVisibleInCurrentWindow()
+    if (entry.placement.target === 'beginning') return this.transcriptViewport.beginningAnchorVisibleInCurrentWindow()
     if (entry.placement.anchor !== undefined && this.messages.includes(entry.placement.anchor)) return true
     return entry.placement.turn !== undefined
       && this.messages.some(message => 'turn' in message && message.turn === entry.placement.turn)
-  }
-
-  private beginningAnchorVisibleInCurrentWindow(): boolean {
-    if (this.transcriptWindow?.hasOlder !== true) return true
-    if (this.isInheritedHistoryFoldedActive()
-      && this.rawTranscriptMessages.some(message =>
-        message.kind !== 'summary' && this.inheritedHistoryFacts!.inheritedMessages.has(message))) {
-      return true
-    }
-    return false
   }
 
   /** Side local-shell cards belong only to their exact Side; Main cards carry
@@ -8766,491 +8166,11 @@ export class TuiApp {
       : entrySide === undefined
   }
 
-  /** Whether one per-card override row is MATERIALIZED on the current
-   * projection: a current-window top-level row, an OPEN Work member, or a row
-   * the Focus projection actually emits (compaction always; a Focus secondary
-   * only inside an expanded root; a foldable Context row only inside an
-   * expanded Thought root — an unqualified mid-turn notice renders as a
-   * post-Thought row, never hidden). */
-  private messageRowMaterialized(message: TranscriptMessage, projectionExpanded: ReadonlySet<number>): boolean {
-    const localEntry = this.localMessages.find(entry => entry.message === message)
-    if (localEntry !== undefined) return this.localShellEntryInCurrentWindow(localEntry)
-    if (!this.messages.includes(message)) return false
-    const index = this.canonicalStructureIndex()
-    const policy = displayPolicyFor(this.displayState.preset)
-    // The Focus projection can emit a row DIRECTLY even when its canonical Work
-    // span is not materialized (the PR1 post-committed-answer fence and a
-    // disjoint fail-open region both keep persistent Context raw). That raw card
-    // is materialized on its own; deciding from the unmaterialized canonical
-    // Work would hide its own disclosure and hand Ctrl+O to the root instead.
-    if (policy.focusBehavior && this.focusProjectionFacts?.messages.has(message) === true) return true
-    // Work is a real container only where the projection emits a Work header
-    // (Compact; nested Work in expanded Focus). Full keeps Work FLAT, so its
-    // members are always materialized at their raw chronology.
-    const workIsContainer = policy.focusBehavior
-      || (policy.turnLayer === 'open' && policy.processLayer === 'collapsed')
-    const span = index.workByMember.get(message)
-    if (workIsContainer && span !== undefined
-      && (!this.workOwnerMaterialized(span.owner) || !this.workSpanExpanded(span))) {
-      return false
-    }
-    // A cluster member's own per-card disclosure is materialized only while its
-    // parent cluster is materialized AND effectively open: a parked override
-    // behind a collapsed cluster must not consume the master's first press.
-    // A member of a snapshot-only cluster nested in a Work needs BOTH
-    // ancestors open.
-    const cluster = index.clusterByMember.get(message)
-    if (cluster !== undefined
-      && (!this.clusterOwnerMaterialized(cluster.owner) || !this.contextClusterExpanded(cluster))) {
-      return false
-    }
-    if ((workIsContainer && span !== undefined) || cluster !== undefined) return true
-    if (policy.focusBehavior && 'turn' in message) {
-      // Compaction cards are emitted by BOTH Focus branches (collapsed and
-      // expanded), so they are always materialized in the current window.
-      if (message.kind === 'compaction') return true
-      // A Thought-only carried Context row (foldable Snapshot / proven
-      // Working tool-jobs Notice) with a real Thought owner lives INSIDE the
-      // collapsed Thought; its own card override only materializes once the
-      // root is expanded. Work-owned carriage classes are already resolved
-      // through their canonical Work span above.
-      if (workContextCarriageOf(message, index.clusterByMember) === 'thought'
-        && this.turnActivities.has(message.turn)) {
-        return projectionExpanded.has(message.turn)
-      }
-      if (isFocusSecondaryDisclosure(message)) return projectionExpanded.has(message.turn)
-    }
-    return true
-  }
-
-  /** The granted search target when it is a message-local foldable the REGULAR
-   * transcript-detail master owns (not Thinking/Alt+T, not a delivered tail,
-   * not a fail-open surfaced interaction), is materially projected, AND the
-   * reveal is ACTUALLY what opens it. A target already expanded without the
-   * search (root full reveal, master boundary, explicit override, open Work run)
-   * is not a closable disclosure: counting it would make the first Ctrl+O a
-   * visual no-op. */
-  private revealedRegularMasterFold(projectionExpanded: ReadonlySet<number>): TranscriptMessage | undefined {
-    const target = this.searchRevealedMessage()
-    if (target === undefined) return undefined
-    if (!isFoldableMessageDisclosure(target) || target.kind === 'thinking') return undefined
-    if (this.surfacedInteractionFailsOpen(target)) return undefined
-    if (!this.forcesMessageExpandedTemporarily(target)) return undefined
-    return this.messageRowMaterialized(target, projectionExpanded) ? target : undefined
-  }
-
-  /** Whether the regular-master collapse transaction would leave the CURRENT
-   * granted search target HIDDEN, so the still-granted reveal would immediately
-   * reopen the owner the collapse just closed. Resolved from owner ancestry and
-   * the collapse's own consequences — never from "a search target exists".
-   * Evaluated after the master flag is already collapsed but BEFORE the owner
-   * sets are cleaned up. */
-  private regularMasterCollapseRevokesReveal(): boolean {
-    const target = this.searchRevealedMessage()
-    if (target === undefined) return false
-    const index = this.canonicalStructureIndex()
-    // A MATERIALIZED cluster is closed by this transaction (manual/bulk owners
-    // are cleared), and a manual Focus root full-reveals Work but NOT nested
-    // clusters. A target inside a nested cluster is therefore hidden even when
-    // its Work/root survives; revoke the reveal or it instantly reopens the
-    // cluster (a visually empty Ctrl+O press).
-    const cluster = index.clusterByMember.get(target)
-    if (cluster !== undefined && this.clusterOwnerMaterialized(cluster.owner)) return true
-    const facts = this.focusProjectionFacts
-    if (facts !== undefined) {
-      const rootTurn = facts.rootTurnByMessage.get(target)
-      const workOwner = facts.workOwnerByMessage.get(target)
-      // Only a MANUAL Focus root survives this collapse. A Ctrl+O-derived
-      // recent root is removed by the very transaction we are about to run.
-      const rootKeepsOpen = rootTurn !== undefined && this.focusExpandedTurns.has(rootTurn)
-      if (workOwner !== undefined) {
-        // A nested emitted row is hidden when the actual Work/root closes; an
-        // independent visible row is not hidden by that Work at all.
-        return !rootKeepsOpen
-      }
-      if (facts.rootOwned.has(target)) return !rootKeepsOpen
-      if (facts.independent.has(target)) {
-        // The row's own card is the only opener. A Thinking detail is Alt+T
-        // owned and is not changed by this master; every other foldable card
-        // loses its override and would be reopened by the still-granted reveal.
-        if (target.kind === 'thinking') return false
-        if (isDeliveredFilesDisclosureCandidate(target)) return this.deliveredFilesMasterCollapseHidesSearchTarget()
-        return isFoldableMessageDisclosure(target) ? this.messageFoldDisclosureAvailable() : false
-      }
-    }
-    const span = index.workByMember.get(target)
-    if (span !== undefined) {
-      const rootKeepsOpen = isFocusDisplayPreset(this.displayState.preset)
-        && this.focusExpandedTurns.has(span.turn)
-      return !rootKeepsOpen
-    }
-    if (isDeliveredFilesDisclosureCandidate(target)) return this.deliveredFilesMasterCollapseHidesSearchTarget()
-    // Thinking is Alt+T-owned: the master collapse does not change its state.
-    if (target.kind === 'thinking') return false
-    if (isFoldableMessageDisclosure(target)) return this.messageFoldDisclosureAvailable()
-    const turn = this.searchTargetTurn()
-    return turn !== undefined && !this.focusExpandedTurns.has(turn)
-  }
-
-  /** Whether the delivered-files master collapse hides a matched hidden file
-   * (index beyond the folded limit) on a surface that owns the tail. */
-  private deliveredFilesMasterCollapseHidesSearchTarget(): boolean {
-    if (!this.deliveredFilesMasterOwned()) return false
-    const target = this.searchRevealedMessage()
-    if (target === undefined || !isDeliveredFilesDisclosureCandidate(target)) return false
-    const source = this.searchTarget?.match.source
-    return source?.kind === 'assistant-deliverable' && source.index >= DELIVERED_FILES_FOLDED_LIMIT
-  }
-
-  /**
-   * Whether a VISIBLE disclosure owned by the REGULAR transcript-detail master
-   * is currently open: a materially projected Work span / Context cluster, or a
-   * materially projected per-card ordinary (non-Thinking) fold override. Only
-   * the regular surface's master controls those owners — fullscreen Compact
-   * owns Work through its own bulk, fullscreen Full leaves clusters mouse-owned
-   * and per-card folds click-owned — so a Ctrl+O press there must not clear
-   * them. Long-term state that is NOT materialized in the current projection
-   * (Full Work, a Work parked behind a collapsed Focus root, a windowed-away
-   * override) must never consume a press.
-   */
-  private hasVisibleRegularMasterOwnedDisclosure(): boolean {
-    if (this.fullscreen !== undefined) return false
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    for (const span of this.canonicalStructureIndex().workSpans) {
-      if (!this.workOwnerMaterialized(span.owner)) continue
-      // Count only owners that CONTRIBUTE to the current effective disclosure:
-      // a search-only reveal is always closable, and a manual owner only while
-      // it is not already covered by an ancestor full reveal (regular Focus
-      // root, plan §21). A latent manual owner changes nothing on screen, so it
-      // must not arm the collapse branch.
-      if (this.workSpanTemporarilyRevealed(span) || this.workManualOwnerContributes(span)) return true
-    }
-    if (!this.contextClusterDefaultExpanded()) {
-      for (const cluster of new Set(this.canonicalStructureIndex().clusterByMember.values())) {
-        if (this.clusterOwnerMaterialized(cluster.owner) && this.contextClusterExpanded(cluster)) return true
-      }
-    }
-    for (const [message, expanded] of this.expandedOverride) {
-      if (expanded !== true || message.kind === 'thinking') continue
-      if (isUserMessageDisclosureCandidate(message)) continue
-      // A settled surfaced-interaction card that fails open on regular Focus is
-      // NOT master-owned (its override is fullscreen-owned and has no regular
-      // effect) — counting it would make Ctrl+O take the collapse branch for a
-      // state it must not touch.
-      if (this.surfacedInteractionFailsOpen(message)) continue
-      if (!isFoldableMessageDisclosure(message)) continue
-      if (!this.messageRowMaterialized(message, projectionExpanded)) continue
-      if (!this.messageOverrideContributes(message)) continue
-      return true
-    }
-    // A granted reveal can be the ONLY opener of a master-owned foldable
-    // (compaction, local shell card, …): it is a visible disclosure too.
-    if (this.revealedRegularMasterFold(projectionExpanded) !== undefined) return true
-    return false
-  }
-
-  /** Whether one Work's MANUAL owner still contributes to the current effective
-   * presentation. A manual owner whose Work is already open through an ancestor
-   * full reveal (regular Focus root, plan §21) is latent: removing it changes
-   * nothing, so it must not consume a Ctrl+O press. */
-  private workManualOwnerContributes(span: TranscriptWorkSpan): boolean {
-    if (!this.expandedWorkOwners.has(span.owner)) return false
-    if (this.fullscreen === undefined && isFocusDisplayPreset(this.displayState.preset)
-      && this.focusProjectionExpandedTurnsBase().has(span.turn)) return false
-    return true
-  }
-
-  /** Whether one per-card override still contributes to the current effective
-   * disclosure. Called only on the regular surface: an OPEN Work run and an
-   * expanded Focus root already full-reveal their non-Thinking process, so a
-   * descendant override is latent (fullscreen keeps the per-card override as
-   * the real owner via the callers' early return). */
-  private messageOverrideContributes(message: TranscriptMessage): boolean {
-    if (this.openWorkRunMembers.has(message)) return false
-    const turn = transcriptTurnOf(message)
-    if (turn !== undefined && isFocusDisplayPreset(this.displayState.preset)
-      && isFocusSecondaryDisclosure(message)
-      && this.focusProjectionExpandedTurnsBase().has(turn)) return false
-    return true
-  }
-
-  /**
-   * Whether a MATERIALIZED delivered-files disclosure is currently open under
-   * the CURRENT surface's Ctrl+O master. The delivered-files tail is owned by
-   * the regular transcript-detail master AND by fullscreen Full's generic
-   * master, so this is checked independently of the regular-only Work/cluster
-   * helper (fullscreen Compact/Focus own Ctrl+O for something else entirely).
-   */
-  private hasVisibleDeliveredFilesMasterDisclosure(): boolean {
-    if (!this.deliveredFilesMasterOwned()) return false
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    for (const [message, expanded] of this.expandedOverride) {
-      if (expanded !== true || !isDeliveredFilesDisclosureCandidate(message)) continue
-      if (!this.messageRowMaterialized(message, projectionExpanded)) continue
-      return true
-    }
-    const target = this.searchRevealedMessage()
-    return target !== undefined && isDeliveredFilesDisclosureCandidate(target)
-      && this.forcesMessageExpandedTemporarily(target)
-      && this.messageRowMaterialized(target, projectionExpanded)
-  }
-
-  /** Clear the delivered-files overrides the current surface's Ctrl+O master
-   * owns (materialized only) and revoke a reveal that the collapse would turn
-   * into the re-opener (a hidden file beyond the folded limit). */
-  private clearDeliveredFilesMasterDisclosure(): void {
-    if (!this.deliveredFilesMasterOwned()) return
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    for (const message of [...this.expandedOverride.keys()]) {
-      if (!isDeliveredFilesDisclosureCandidate(message)) continue
-      if (!this.messageRowMaterialized(message, projectionExpanded)) continue
-      this.expandedOverride.delete(message)
-    }
-    if (this.deliveredFilesMasterCollapseHidesSearchTarget()) this.suppressSearchReveal()
-  }
-
-  /**
-   * Normalize the owners the regular transcript-detail master controls (plan
-   * §43): the MATERIALIZED Work/cluster owners, the materialized per-card
-   * ordinary (non-Thinking) fold overrides, and the long-user overrides cleared
-   * by the caller. Owners that are not visible in the current projection stay
-   * parked (F6 allows manual state to survive preset/surface switches). A
-   * granted search reveal that would immediately reopen a collapsed owner is
-   * revoked in the SAME transaction, resolved from the target's ancestry.
-   * Thinking (Alt+T) and unrelated fullscreen state stay untouched.
-   */
-  private clearRegularMasterOwnedDisclosures(): void {
-    if (this.fullscreen !== undefined) return
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    const revokesReveal = this.regularMasterCollapseRevokesReveal()
-    for (const owner of [...this.expandedWorkOwners]) {
-      if (!this.workOwnerMaterialized(owner)) continue
-      const span = this.canonicalStructureIndex().workByMember.get(owner)
-      // Keep a latent manual owner parked: an ancestor full reveal already owns
-      // the Work, so clearing it would change nothing on screen.
-      if (span !== undefined && !this.workManualOwnerContributes(span)) continue
-      this.expandedWorkOwners.delete(owner)
-    }
-    for (const owner of [...this.expandedContextClusterOwners]) {
-      if (this.clusterOwnerMaterialized(owner)) this.expandedContextClusterOwners.delete(owner)
-    }
-    for (const message of [...this.expandedOverride.keys()]) {
-      if (message.kind === 'thinking') continue
-      if (isUserMessageDisclosureCandidate(message)) continue
-      // The settled surfaced-interaction card that fails open on regular Focus
-      // is independent of the master (its own disclosure survives a root/root
-      // bulk reset, plan §16): keep its fullscreen-owned override.
-      if (this.surfacedInteractionFailsOpen(message)) continue
-      if (!isFoldableMessageDisclosure(message)) continue
-      if (!this.messageRowMaterialized(message, projectionExpanded)) continue
-      if (!this.messageOverrideContributes(message)) continue
-      this.expandedOverride.delete(message)
-    }
-    if (revokesReveal) this.suppressSearchReveal()
-  }
-
-  /** The eligible Focus roots for Ctrl+O bulk expansion: turns with a
-   * real TurnActivity that are CURRENTLY PROJECTED (present in the folded
-   * window — plan §20.1: never a fake Thought). Expanding a windowed-away
-   * turn would be invisible and would wedge the toggle into Collapse All.
-   * Newest turn number first. */
-  private eligibleFocusRootTurns(): number[] {
-    const projected = new Set<number>()
-    for (const message of this.messages) {
-      const turn = transcriptTurnOf(message)
-      if (turn !== undefined) projected.add(turn)
-    }
-    const turns: number[] = []
-    for (const activity of this.turnActivities.values()) {
-      if (projected.has(activity.turn)) turns.push(activity.turn)
-    }
-    return turns.sort((a, b) => b - a)
-  }
-
-  /** Ctrl+O Expand Recent (fullscreen + Focus): ONE mutation, ONE rebuild,
-   * ONE viewport pass (plan §19) — mark the recent roots expanded,
-   * rebuild, then apply the SAME scroll-intent policy as a single-root
-   * click (plan 2026-08-25 §14): follow the end ONLY when the user was
-   * already following live output AND the expanded set contains a running
-   * Thought — otherwise preserve the current viewport (never steal a
-   * historical browsing position). Creates no secondary overrides and
-   * never writes thinkingExpanded (plan §4/§5). */
-  private expandRecentFullscreenFocusRoots(count: number): void {
-    const recent = this.eligibleFocusRootTurns().slice(0, count)
-    if (recent.length === 0) return
-    // Snapshot BEFORE the mutation / rebuild (plan §23): rebuilding with
-    // the roots expanded changes the content height, so the ScrollView no
-    // longer reports the user's pre-Ctrl+O position.
-    const scroll = this.fullscreenScroll
-    const previousScrollTop = scroll?.scrollTop ?? 0
-    const wasFollowingEnd = scroll?.isFollowingEnd === true
-    const containsRunning = recent.some(turn => {
-      const activity = this.turnActivities.get(turn)
-      return activity !== undefined && !activity.completed
-    })
-    for (const turn of recent) this.focusExpandedTurns.add(turn)
-    this.rebuildMessages('focus-disclosure')
-    if (wasFollowingEnd && containsRunning) {
-      this.applyFullscreenFollowEndViewport()
-    } else {
-      this.applyFullscreenPreserveViewport(previousScrollTop)
-    }
-    this.requestRender()
-  }
-
-  /**
-   * Ctrl+O Collapse All (fullscreen + Focus): ONE mutation pass, ONE
-   * rebuild, ONE viewport adjustment (plan §19) — never per-root
-   * collapse→rebuild→anchor cycles. Clears every root expansion and every
-   * Focus-secondary local override (a later re-expansion must not
-   * resurrect the old long outputs — plan §7), normalizes the Ctrl+O tool
-   * master OFF — ONLY here (plan §8), so a later surface/Focus switch
-   * cannot resurrect the old bulk detail — and keeps thinkingExpanded
-   * untouched (plan §5). The viewport anchors near the topmost
-   * currently-visible expanded root (the existing collapse anchor), or
-   * stays put when none is visible (plan §19: stable over clever).
-   */
   private collapseAllFullscreenFocusRoots(): void {
-    const anchorTurn = this.topmostVisibleExpandedFocusTurn()
-    // Snapshot the expanded roots BEFORE clearing: the secondary
-    // override cleanup is scoped to exactly these turns (review P2) —
-    // parked/windowed-away roots are still in the set and get cleaned,
-    // while a local shell card's override (turn Infinity) survives. A granted
-    // search-only reveal is an effective root too and must be revoked.
-    const searchTurn = this.searchTargetTurn()
-    const planTurn = this.planInspectionTurn()
-    const expandedTurns = new Set(this.focusExpandedTurns)
-    if (searchTurn !== undefined) expandedTurns.add(searchTurn)
-    if (planTurn !== undefined) expandedTurns.add(planTurn)
-    this.focusExpandedTurns.clear()
-    this.clearFocusSecondaryExpansionsForTurns(expandedTurns)
-    // Collapse All always revokes a granted search reveal: the reveal is a
-    // TEMPORARY grant and may be what opened the root (`searchTargetTurn()`).
-    // The one-shot plan inspection is the same kind of temporary grant and is
-    // revoked by the same explicit collapse.
-    // A settled surfaced-interaction card's OWN disclosure is unaffected — it
-    // survives via the secondary-reset carve-out above, not by keeping the
-    // root open.
-    if (searchTurn !== undefined) this.suppressSearchReveal()
-    if (planTurn !== undefined) this.revokePlanInspectionLease()
-    this.transcriptDetailExpanded = false
-    this.rebuildMessages('focus-disclosure')
-    this.applyFullscreenFocusTurnAnchor(anchorTurn)
-    this.requestRender()
+    this.transcriptDisclosure.collapseAllFullscreenFocusRoots()
   }
 
-  /** The topmost EXPANDED Focus root whose Thought block intersects the
-   * fullscreen viewport — Collapse All's anchor candidate (plan §19: keep
-   * context near a visible Thought; no visible root → the viewport stays
-   * put and only clamps). */
-  private topmostVisibleExpandedFocusTurn(): number | undefined {
-    if (this.fullscreenScroll === undefined) return undefined
-    const width = this.terminal.columns
-    const welcomeHeight = this.welcomeCard.render(width).length
-    const top = this.fullscreenScroll.scrollTop - welcomeHeight
-    const bottom = top + this.fullscreenScroll.viewportHeight
-    const searchTurn = this.searchTargetTurn()
-    const planTurn = this.planInspectionTurn()
-    let row = 0
-    for (const entry of this.messageRows) {
-      if (entry.activity !== undefined && (this.focusExpandedTurns.has(entry.activity.turn)
-        || entry.activity.turn === searchTurn
-        || entry.activity.turn === planTurn)) {
-        if (row < bottom && row + entry.height > top) return entry.activity.turn
-      }
-      row += entry.height
-    }
-    return undefined
-  }
 
-  /** Clear every Focus-secondary local override of the given root TURNS
-   * (the bulk Collapse All reset — plan §7, review P2): a later
-   * re-expansion of those Thoughts never restores the previous long
-   * outputs. Iterates the override MAP itself, never the current
-   * transcript window: an override parked on a windowed-away message
-   * (the same message object returns when the window widens again —
-   * search jumps / history) must not survive the bulk fold and resurrect
-   * a stale full-reveal. The turn filter is what keeps the cleanup
-   * Focus-scoped: a LOCAL `!`/`!!` shell card (turn Infinity, mouse
-   * full-revealed in fullscreen Focus) belongs to no Thought root and
-   * must keep its override. */
-  private clearFocusSecondaryExpansionsForTurns(turns: ReadonlySet<number>): void {
-    for (const message of this.expandedOverride.keys()) {
-      const turn = transcriptTurnOf(message)
-      if (turn === undefined) continue
-      if (!turns.has(turn)) continue
-      if (!isFocusSecondaryDisclosure(message)) continue
-      // The settled surfaced-interaction card (question / Plan review) keeps
-      // its own disclosure override across a root collapse, so it is EXEMPT
-      // from this secondary reset. (The caller still revokes any temporary
-      // search-reveal grant unconditionally: independence lives in the
-      // override, never in keeping the Thought root open.)
-      if (isSurfacedInteractionTool(message)) continue
-      this.expandedOverride.delete(message)
-    }
-    // The bulk Collapse All reset also returns every collapsed root's nested
-    // Work to the compact default (F6 decision, §20): reopening a Thought after
-    // the bulk fold starts at Compact depth.
-    this.clearWorkExpansionsForTurns(turns)
-  }
-
-  /**
-   * The unified Focus disclosure transition (plan §8.4): every entry
-   * point — header click, expanded-body click, search jumps — funnels
-   * through here. With a `fullscreenViewport` intent (user clicks only,
-   * never the search path), the fullscreen viewport is adjusted AFTER the
-   * rebuild — the intent is EXPLICIT (plan 2026-08-25 §8/§9): `'follow-end'`
-   * scrolls to the latest content and keeps following (running Thought +
-   * user already following), `'preserve'` keeps the pre-mutation scrollTop
-   * with follow-end disabled (settled / historical), `'anchor-turn'` brings
-   * the turn's Thought header into view with follow-end disabled (the
-   * collapse contract). Disclosure state never implies a viewport behavior.
-   */
-  private setFocusTurnExpanded(
-    turn: number,
-    expanded: boolean,
-    options: {
-      fullscreenViewport?: FocusFullscreenViewportIntent
-      /** The scrollTop to restore under `'preserve'` — snapshot by the
-       * CALLER before the disclosure mutation (plan 2026-08-25 §23). */
-      previousScrollTop?: number
-    } = {},
-  ): void {
-    const manualChanged = this.focusExpandedTurns.has(turn) !== expanded
-    // A granted search-only reveal is not in `focusExpandedTurns`, so a
-    // collapse request on it would otherwise early-return without revoking the
-    // reveal (the Thought would stay open).
-    const searchCollapse = !expanded && this.searchTargetTurn() === turn
-    const planCollapse = !expanded && this.planInspectionOpensTurn(turn)
-    if (!manualChanged && !searchCollapse && !planCollapse) return
-    if (manualChanged) {
-      if (expanded) this.focusExpandedTurns.add(turn)
-      else this.focusExpandedTurns.delete(turn)
-    }
-    // Closing a Thought is an explicit user collapse: revoke a search reveal
-    // whose target lives in that turn (the semantic match/highlight stays) AND
-    // the equivalent one-shot plan inspection lease.
-    if (searchCollapse) this.suppressSearchReveal()
-    if (planCollapse) this.revokePlanInspectionLease()
-    // 1. flip the set → 2. rebuild the projection (rebuildMessages already
-    // requests a render) → 3. re-measure the row map at the current width
-    // (a thumbnail that just finished loading must not shift the anchor).
-    this.rebuildMessages('focus-disclosure')
-    if (options.fullscreenViewport !== undefined && this.fullscreenScroll !== undefined) {
-      switch (options.fullscreenViewport) {
-        case 'follow-end':
-          this.applyFullscreenFollowEndViewport()
-          break
-        case 'preserve':
-          this.applyFullscreenPreserveViewport(options.previousScrollTop ?? 0)
-          break
-        case 'anchor-turn':
-          this.applyFullscreenFocusTurnAnchor(turn)
-          break
-      }
-    }
-    this.requestRender()
-  }
 
   /** The mounted view's content height. Every fullscreen viewport pass measures
    * through here so the test-only `fullRenders` counter observes a real render
@@ -9260,234 +8180,19 @@ export class TuiApp {
     return this.messagesView.render(width).length
   }
 
-  /** The fullscreen FOLLOW-END viewport pass (plan 2026-08-25 §13): re-measure
-   * the row map, feed the layout the NEW projected content height (a stale
-   * height would clamp the scroll), then scroll to the end and keep
-   * following — the view for LIVE output only. Callers decide the intent;
-   * the method never assumes "expand ⇒ follow". */
-  private applyFullscreenFollowEndViewport(): void {
-    if (this.fullscreenScroll === undefined) return
-    this.refreshMessageRows()
-    const width = this.terminal.columns
-    const contentHeight = this.renderedTranscriptContentHeight(width)
-    const viewportHeight = this.fullscreenScroll.viewportHeight
-    this.fullscreenScroll.updateLayout(contentHeight, viewportHeight, () => this.requestRender())
-    this.fullscreenScroll.scrollToEnd()
-  }
-
-  /** The fullscreen PRESERVE viewport pass (plan 2026-08-25 §11): re-measure,
-   * update the layout, then RESTORE the pre-mutation scrollTop (normal
-   * clamp against the new content height) with follow-end disabled — the
-   * historical-browsing default. Never scrolls to the end and never anchors
-   * a header; `scrollTo(…, { disableFollow: true })` is the SAME primitive
-   * the collapse anchor and manual scrolling already use, so no vendored
-   * ScrollView change is needed (plan §22). */
-  private applyFullscreenPreserveViewport(previousScrollTop: number): void {
-    if (this.fullscreenScroll === undefined) return
-    this.refreshMessageRows()
-    const width = this.terminal.columns
-    const contentHeight = this.renderedTranscriptContentHeight(width)
-    const viewportHeight = this.fullscreenScroll.viewportHeight
-    this.fullscreenScroll.updateLayout(contentHeight, viewportHeight, () => this.requestRender())
-    this.fullscreenScroll.scrollTo(previousScrollTop, { disableFollow: true })
-  }
-
-  /** The fullscreen ANCHOR viewport pass (plan §8.7/§18): re-measure,
-   * update the layout, then anchor the given turn's Thought header
-   * `FOCUS_ANCHOR_TOP_PADDING` rows below the viewport top (one row of
-   * previous context stays visible) with follow-end disabled — the same
-   * behavior for header clicks, blank-row clicks and Ctrl+O Collapse All.
-   * `turn === undefined` keeps the current position (the layout is still
-   * updated and clamped against the shrunken content). Named for WHAT it
-   * does (anchor a Thought turn), not the collapse direction (plan
-   * 2026-08-25 §13). */
-  private applyFullscreenFocusTurnAnchor(turn: number | undefined): void {
-    if (this.fullscreenScroll === undefined) return
-    this.refreshMessageRows()
-    const width = this.terminal.columns
-    const contentHeight = this.renderedTranscriptContentHeight(width)
-    const viewportHeight = this.fullscreenScroll.viewportHeight
-    this.fullscreenScroll.updateLayout(contentHeight, viewportHeight, () => this.requestRender())
-    if (turn === undefined) return
-    const transcriptRow = this.focusTurnTranscriptRow(turn)
-    if (transcriptRow === undefined) return
-    const welcomeHeight = this.welcomeCard.render(width).length
-    this.fullscreenScroll.scrollTo(
-      welcomeHeight + transcriptRow - FOCUS_ANCHOR_TOP_PADDING,
-      { disableFollow: true },
-    )
-  }
-
-  /** The single long-user disclosure transition (plan §10): capture the
-   * fullscreen viewport intent, mutate the disclosure state, rebuild once, and
-   * restore the SAME visual intent. A user who was following the live tail
-   * keeps following it (never a historical browse); a historical reader is
-   * restored to the SAME semantic row (durable message identity or the stable
-   * pending key) and viewport offset — never a raw delta-height scrollTop.
-   * Regular mode (no fullscreen scroll view) just rebuilds. Focus root
-   * transitions own their own `anchor-turn` contract and never route here. */
-  private mutateTranscriptDisclosure(mutate: () => void): void {
-    const scroll = this.fullscreenScroll
-    const wasFollowingEnd = scroll?.isFollowingEnd === true
-    const anchor = scroll === undefined || wasFollowingEnd
-      ? undefined
-      : this.captureTranscriptViewportAnchor()
-    mutate()
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages('focus-disclosure')
-    if (scroll !== undefined) {
-      if (wasFollowingEnd) this.applyFullscreenFollowEndViewport()
-      else if (anchor !== undefined) this.restoreTranscriptViewportAnchor(anchor, 'top')
-    }
-    this.requestRender()
-  }
-
-  /** The projected transcript row (in `messageRows` coordinates, welcome
-   * card excluded) where a turn's Thought header starts. Returns undefined
-   * when the turn is not currently projected (e.g. Focus off, or the turn
-   * was windowed away). */
-  private focusTurnTranscriptRow(turn: number): number | undefined {
-    let row = 0
-    for (const entry of this.messageRows) {
-      if (entry.activity?.turn === turn) return row
-      row += entry.height
-    }
-    return undefined
-  }
-
-  /** Enter the subagent-viewer scope: the child session's turn numbers are
-   * its own namespace, so the parent's disclosures must not leak into it
-   * (plan §26). The parent set is PRESERVED BY COPY and restored on exit
-   * (pushing the live set itself would hand the stack the object this
-   * method then empties). */
   enterFocusViewerScope(): void {
-    this.clearFocusLiveHeightState()
-    this.focusExpansionsStack.push(new Set(this.focusExpandedTurns))
-    this.focusExpandedTurns.clear()
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptDisclosure.enterFocusViewerScope()
   }
 
-  /** Leave the subagent-viewer scope, restoring the parent's disclosures. */
   exitFocusViewerScope(): void {
-    const restored = this.focusExpansionsStack.pop()
-    if (restored === undefined) return
-    this.clearFocusLiveHeightState()
-    this.focusExpandedTurns.clear()
-    for (const turn of restored) this.focusExpandedTurns.add(turn)
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptDisclosure.exitFocusViewerScope()
   }
 
-  /** Leave the subagent-viewer scope WITHOUT restoring: the parent session
-   * is gone (a session swap), so its parked disclosure snapshot must be
-   * DISCARDED — restoring it would leak the old session's turn expansions
-   * into the new one (plan §16.3). Usually a no-op: the swap's
-   * clearSessionOverrides already dropped the stack; this method makes the
-   * teardown's intent explicit and stays correct even if that ordering
-   * ever changes. */
   discardFocusViewerScope(): void {
-    this.clearFocusLiveHeightState()
-    this.focusExpansionsStack.pop()
+    this.transcriptDisclosure.discardFocusViewerScope()
   }
 
-  /**
-   * Drop cached message components that left the live transcript (window
-   * slides forward forever in a long session, so the cache must never grow
-   * to full-history size). The live set is the current transcript plus the
-   * local cards; entries outside it are disposed and removed. O(live +
-   * cache) per rebuild — the same order as rebuildMessages. Runs at the
-   * START of every rebuild, so local-card push/replace/clear paths prune
-   * too (a replaced running card must not linger in the cache).
-   */
-  /** Drop the Work/Context-cluster disclosure owners the CURRENT window no
-   * longer projects (the window-epoch reset). `TranscriptFolder` returns the
-   * same message objects when a page is revisited, so object identity can
-   * never expire a stale owner; the window change itself must. A search jump
-   * keeps the same window and therefore keeps its owners.
-   *
-   * Liveness is derived from the CANONICAL structure of the new window, never a
-   * preset materialization: Work/cluster ownership is preset-neutral, so an
-   * owner that is still projected must survive regardless of the active preset
-   * or surface while a real page change still expires the stale owner. */
-  private pruneTranscriptContainerDisclosuresToWindow(): void {
-    const index = this.canonicalStructureIndex()
-    const liveWork = new Set<TranscriptMessage>()
-    for (const span of index.workSpans) liveWork.add(span.owner)
-    const liveClusters = new Set<TranscriptMessage>()
-    for (const cluster of index.clusterByMember.values()) liveClusters.add(cluster.owner)
-    for (const owner of [...this.expandedWorkOwners]) {
-      if (!liveWork.has(owner)) this.expandedWorkOwners.delete(owner)
-    }
-    for (const owner of [...this.expandedContextClusterOwners]) {
-      if (!liveClusters.has(owner)) this.expandedContextClusterOwners.delete(owner)
-    }
-  }
 
-  private pruneMessageComponents(
-    projectionExpanded: ReadonlySet<number>,
-    blocks: readonly TranscriptRenderBlock[] = this.projectedBlocks(projectionExpanded),
-  ): void {
-    // The FocusActivityComponent cache is pruned to the LIVE projected
-    // blocks INDEPENDENTLY of the message cache: a turn that left the
-    // window — or Focus turned off — must not keep a stale Thought
-    // component around, and a cleared message cache must not leave one
-    // either.
-    if (this.focusActivityComponents.size > 0) {
-      const liveActivityOwners = new Set<TranscriptMessage>()
-      for (const block of blocks) {
-        if (block.kind === 'activity') liveActivityOwners.add(block.owner)
-      }
-      for (const owner of this.focusActivityComponents.keys()) {
-        if (!liveActivityOwners.has(owner)) this.focusActivityComponents.delete(owner)
-      }
-    }
-    // The Compact Work / Context-cluster component caches follow the same
-    // live-projection contract as the Focus activity cache: a span or cluster
-    // that left the window (or a preset switch) must not retain a stale
-    // component. The Compact disclosure SETS are user-owned within one window
-    // epoch (a search jump keeps them), but a page/window change prunes every
-    // owner the new window no longer projects — see
-    // pruneTranscriptContainerDisclosuresToWindow. Only the component caches are pruned
-    // here.
-    if (this.workComponents.size > 0 || this.contextClusterComponents.size > 0) {
-      const liveWork = new Set<TranscriptMessage>()
-      const liveClusters = new Set<TranscriptMessage>()
-      for (const block of blocks) {
-        if (block.kind === 'work') liveWork.add(block.span.owner)
-        if (block.kind === 'context-cluster') liveClusters.add(block.cluster.owner)
-      }
-      for (const owner of this.workComponents.keys()) {
-        if (!liveWork.has(owner)) this.workComponents.delete(owner)
-      }
-      for (const owner of this.contextClusterComponents.keys()) {
-        if (!liveClusters.has(owner)) this.contextClusterComponents.delete(owner)
-      }
-    }
-    if (this.messageComponents.size === 0) return
-    const live = new Set<TranscriptMessage>(this.messages)
-    for (const block of blocks) {
-      if (block.kind !== 'message') continue
-      if (this.localMessages.some(entry => entry.message === block.message)) live.add(block.message)
-    }
-    for (const [message, entry] of this.messageComponents) {
-      if (live.has(message)) continue
-      this.messageComponents.delete(message)
-      // The PTC sub-call hit map holds the same message objects: prune it
-      // with the component so a long session never retains the sub-call
-      // trees of cards that left the live window. The Workflow hit map is
-      // pruned with it for the same reason.
-      this.subCallHitsByMessage.delete(message)
-      this.workflowHitsByMessage.delete(message)
-      this.searchSourceRegionsByMessage.delete(message)
-      const component = entry.component as { dispose?: () => void } | undefined
-      if (component?.dispose !== undefined) {
-        try {
-          component.dispose()
-        } catch {
-          // Best effort: a cached component's dispose must not break a paint.
-        }
-      }
-    }
-  }
 
   /** The Focus projection over the current transcript (identity = the raw
    * messages when Focus is off — plan §12.1). */
@@ -9510,12 +8215,12 @@ export class TuiApp {
   /** The user-owned Focus expansion projection (no search target): manual
    * disclosures PLUS the regular Ctrl+O derived recent turns. */
   private focusProjectionExpandedTurnsBase(): ReadonlySet<number> {
-    if (!isFocusDisplayPreset(this.displayState.preset) || this.fullscreen !== undefined || !this.transcriptDetailExpanded) {
-      return this.focusExpandedTurns
+    if (!isFocusDisplayPreset(this.displayState.preset) || this.fullscreen !== undefined || !this.transcriptDisclosure.isTranscriptDetailExpanded()) {
+      return this.transcriptDisclosure.focusExpandedTurns()
     }
     const boundary = this.expandBoundary()
-    if (!Number.isFinite(boundary) || this.focusExpandedTurns.size === 0) {
-      if (!Number.isFinite(boundary)) return this.focusExpandedTurns
+    if (!Number.isFinite(boundary) || this.transcriptDisclosure.focusExpandedTurns().size === 0) {
+      if (!Number.isFinite(boundary)) return this.transcriptDisclosure.focusExpandedTurns()
       const derived = new Set<number>()
       for (const message of this.messages) {
         const turn = transcriptTurnOf(message)
@@ -9523,7 +8228,7 @@ export class TuiApp {
       }
       return derived
     }
-    const union = new Set(this.focusExpandedTurns)
+    const union = new Set(this.transcriptDisclosure.focusExpandedTurns())
     for (const message of this.messages) {
       const turn = transcriptTurnOf(message)
       if (turn !== undefined && turn >= boundary) union.add(turn)
@@ -9580,7 +8285,7 @@ export class TuiApp {
     // order through the projection-aware substitution helper.
     const structure = projectTranscriptStructure(this.messages)
     if (policy.focusBehavior) {
-      const blocks = projectFocus(this.messages, this.turnActivities, projectionExpanded, true)
+      const blocks = projectFocus(this.messages, this.transcriptProjection.turnActivities, projectionExpanded, true)
       // The ACTUAL materialized Work headers are known before any temporary
       // reveal is applied. Resolve both current requests from this one set, so
       // neither the projection nor a per-container lookup can re-project the
@@ -9722,10 +8427,10 @@ export class TuiApp {
     regularFocusRootTurns: ReadonlySet<number> | undefined,
   ): ReadonlySet<TranscriptMessage> {
     const owners = new Set<TranscriptMessage>()
-    const bulk = this.fullscreen === undefined && this.transcriptDetailExpanded
+    const bulk = this.fullscreen === undefined && this.transcriptDisclosure.isTranscriptDetailExpanded()
     const boundary = bulk ? this.expandBoundary() : Number.POSITIVE_INFINITY
     for (const span of this.canonicalStructureIndex().workSpans) {
-      if (this.expandedWorkOwners.has(span.owner)
+      if (this.transcriptDisclosure.expandedWorkOwners().has(span.owner)
         || (bulk && span.turn >= boundary)
         || regularFocusRootTurns?.has(span.turn) === true) {
         owners.add(span.owner)
@@ -9761,7 +8466,7 @@ export class TuiApp {
    * to reuse; a raw row or fail-open region contributes no owner. */
   private focusMaterializedWorkOwners(projectionExpanded: ReadonlySet<number>): ReadonlySet<TranscriptMessage> {
     const owners = new Set<TranscriptMessage>()
-    for (const block of projectFocus(this.messages, this.turnActivities, projectionExpanded, true)) {
+    for (const block of projectFocus(this.messages, this.transcriptProjection.turnActivities, projectionExpanded, true)) {
       if (block.kind === 'work') owners.add(block.span.owner)
     }
     return owners
@@ -9833,7 +8538,7 @@ export class TuiApp {
       // The cluster's live openness: a manual disclosure, the regular bulk
       // master's recent-turn expansion (never the temporary reveal itself —
       // resolving it would recurse).
-      clusterOpen: cluster => this.expandedContextClusterOwners.has(cluster.owner)
+      clusterOpen: cluster => this.transcriptDisclosure.expandedContextClusterOwners().has(cluster.owner)
         || this.regularBulkOwnsTurn(cluster.turn),
     })
   }
@@ -9923,7 +8628,7 @@ export class TuiApp {
    * its members, or the flat presentation default used where no cluster owner
    * is operable. */
   private contextClusterExpanded(cluster: ContextCluster): boolean {
-    return this.expandedContextClusterOwners.has(cluster.owner)
+    return this.transcriptDisclosure.expandedContextClusterOwners().has(cluster.owner)
       || this.clusterTemporarilyRevealed(cluster)
       || this.regularBulkOwnsTurn(cluster.turn)
       || this.contextClusterDefaultExpanded()
@@ -9933,7 +8638,7 @@ export class TuiApp {
    * (the search reveal is applied separately). Flat surfaces emit no header at
    * all, so this set is irrelevant there. */
   private effectiveExpandedClusterOwners(): ReadonlySet<TranscriptMessage> {
-    const owners = new Set(this.expandedContextClusterOwners)
+    const owners = new Set(this.transcriptDisclosure.expandedContextClusterOwners())
     if (this.contextClusterDefaultExpanded()) return owners
     for (const cluster of new Set(this.canonicalStructureIndex().clusterByMember.values())) {
       if (this.regularBulkOwnsTurn(cluster.turn)) owners.add(cluster.owner)
@@ -10100,7 +8805,7 @@ export class TuiApp {
     // A later OPEN turn keeps the preview next to its own turn. An independent
     // trailing boundary of a COMPLETED/replay turn is a hard fence: fail open
     // standalone AFTER it (the same placement TSP derives), never before it.
-    return this.turnActivities.get(trailingTurn)?.completed === false ? lastTurnIndex + 1 : blocks.length
+    return this.transcriptProjection.turnActivities.get(trailingTurn)?.completed === false ? lastTurnIndex + 1 : blocks.length
   }
 
   /** Interleave Client-local cards only after canonical Work/Focus projection. */
@@ -10126,7 +8831,7 @@ export class TuiApp {
     }
     const finalAssistant = (turn: number): TranscriptMessage | undefined => {
       const group = this.messages.filter(message => 'turn' in message && message.turn === turn)
-      return eligibleFinalAssistant(this.turnActivities.get(turn), group)?.message
+      return eligibleFinalAssistant(this.transcriptProjection.turnActivities.get(turn), group)?.message
     }
     const insertAfterExistingCards = (index: number, entry: LocalShellEntry): number => {
       let next = index
@@ -10208,7 +8913,7 @@ export class TuiApp {
         // the Session's first turn. A mid/old history page or a later latest
         // window may still have older turns outside it, so the card must not
         // drift to the top of every page.
-        if (!this.beginningAnchorVisibleInCurrentWindow()) continue
+        if (!this.transcriptViewport.beginningAnchorVisibleInCurrentWindow()) continue
         const summaryIndex = blocks.findIndex(block => block.kind === 'message' && block.message.kind === 'summary')
         insertionIndex = summaryIndex === 0 ? 1 : 0
       }
@@ -10218,50 +8923,11 @@ export class TuiApp {
     }
   }
 
-  /** Build the rendered transcript blocks in visual order. Focus keeps the
-   * ephemeral Preparing state outside the durable projection: collapsed rows
-   * are summarized by their Thought header, while expanded rows are inserted
-   * into the owning turn's process tail. Compact folds a Preparing call into
-   * the owning Work span (its Tool slot while collapsed, an inserted preview
-   * block while expanded) and appends it only when no span exists yet. Every
-   * other preset retains the original standalone block. */
   private transcriptBlocks(projectionExpanded: ReadonlySet<number>): TranscriptRenderBlock[] {
-    const blocks: TranscriptRenderBlock[] = [...this.projectedBlocks(projectionExpanded)]
-    const preset = this.displayState.preset
-    if (preset === 'compact') {
-      this.applyWorkPreparing(blocks)
-    } else if (!isFocusDisplayPreset(preset)) {
-      if (this.streamingToolPreviews.length > 0) {
-        blocks.push({ kind: 'streaming-tool-previews', previews: this.streamingToolPreviews })
-      }
-    } else {
-      // Expanded Focus materializes canonical Work containers, so its live call
-      // uses the SAME Work-aware ownership as Compact (plan §23); a collapsed
-      // Thought's live process is summarised by its header and skipped.
-      this.applyWorkPreparing(blocks, projectionExpanded)
-    }
-    this.interleaveLocalShellCards(blocks)
-    if (this.shouldShowInheritedFoldBanner()) {
-      const facts = this.inheritedHistoryFacts!
-      blocks.unshift({
-        kind: 'inherited-history-fold',
-        sideSessionId: this.sideMode!.sideSessionId,
-        folded: this.inheritedHistoryFolded,
-        inheritedCount: facts.inheritedCount,
-        hasUnloadedOlder: facts.hasUnloadedOlder,
-        ...(facts.parentTitle === undefined ? {} : { parentTitle: facts.parentTitle }),
-      })
-    }
-    // The ONE ordered ephemeral pending tail sits at the LIVE conversation
-    // tail, after durable content and local cards: user steering rows and
-    // non-user context occurrences in the join's projection order. It is
-    // never projected into Focus, the search corpus, or the durable
-    // transcript.
-    for (const item of this.pendingTailRows) {
-      blocks.push({ kind: 'pending-tail', item })
-    }
-    return blocks
+    return this.transcriptProjection.transcriptBlocks(projectionExpanded)
   }
+
+
 
   /** Whether one Work span is effectively open in the current projection: it
    * belongs to {@link openWorkOwners} (manual disclosure, the regular master's
@@ -10315,10 +8981,10 @@ export class TuiApp {
     // preview turn, and every preview group must not rescan the window.
     const liveTailPlacement = focusExpandedTurns === undefined
       ? undefined
-      : focusLiveTailPlacement(this.messages, this.turnActivities)
+      : focusLiveTailPlacement(this.messages, this.transcriptProjection.turnActivities)
     const heldBackFinalByTurn = focusExpandedTurns === undefined
       ? undefined
-      : focusHeldBackFinalByTurn(this.messages, this.turnActivities)
+      : focusHeldBackFinalByTurn(this.messages, this.transcriptProjection.turnActivities)
     const liveTailRootTurn = liveTailPlacement === undefined || !('turn' in liveTailPlacement.rootOwner)
       ? undefined
       : liveTailPlacement.rootOwner.turn
@@ -10329,7 +8995,7 @@ export class TuiApp {
       // Focus attaches a live call only to its still-open logical Turn root. A
       // completed (or never-opened) Turn has NO valid owner: its stale preview
       // fails open as one standalone row instead of updating a historical root.
-      if (focusExpandedTurns !== undefined && this.turnActivities.get(turn)?.completed !== false) {
+      if (focusExpandedTurns !== undefined && this.transcriptProjection.turnActivities.get(turn)?.completed !== false) {
         pending.push(...previews)
         continue
       }
@@ -10475,87 +9141,11 @@ export class TuiApp {
     return new Text(lines.join('\n'), 0, 0, undefined, layoutSelectionRowsForText(lines.join('\n')))
   }
 
-  /** The presenter bridge for one collapsed Action source
-   * (presentation-convergence addendum v2 §35): a genuine tool keeps the
-   * presenter-first display (`focusToolDisplay`, static fallback second —
-   * plan §38/§9.4); the synthetic kinds use the shared pure Action labels
-   * and never route through the ToolPresenter registry as fake tools. Focus
-   * and Activity consume this ONE bridge — no divergent focus/activity
-   * action paths. */
-  private compactActionPresentationFor(action: CompactActionSource | undefined): CompactActionPresentation | undefined {
-    if (action === undefined) return undefined
-    const presentation = compactActionPresentation(action, { presenter: this.present, cwd: this.workspaceRoot })
-    if (action.kind !== 'tool' || action.message.status !== 'ok') return presentation
-    const receipt = parseTimelineReceipt(action.message.meta)
-    return receipt === undefined
-      ? presentation
-      : { ...presentation, display: timelineActionDisplay(receipt, this.dockOverlays.timelineReceiptDecimals()) }
-  }
-
-  /** Get (or rebuild) the FocusActivityComponent for one turn: rebuilds
-   * when the activity OBJECT changed (session/viewer switches mint fresh
-   * folder objects, so the same turn number from another session can
-   * never reuse this one's component), the activity revision moved, the
-   * disclosure flipped, the theme switched, the effective Action
-   * presentation/stats changed, or the live Preparing summary changed
-   * (plan §39; addendum v2 §39 — a subagent/command/retry landing moves
-   * NEITHER `TurnActivity.tool` NOR the usage facts, so the bounded Action
-   * + ActionStats signatures are mandatory cache keys). render() re-reads
-   * Date.now() every frame, so the running duration is always live. */
-  private focusActivityComponentFor(
-    owner: TranscriptMessage,
-    activity: TurnActivity,
-    expanded: boolean,
-    action: CompactActionPresentation | undefined,
-    actionStats: CompactActionStats,
-    preparingSummary: string | undefined,
-  ): FocusActivityComponent {
-    const actionSignature = compactActionSignature(action)
-    const statsSignature = compactActionStatsSignature(actionStats)
-    const entry = this.focusActivityComponents.get(owner)
-    if (entry !== undefined && entry.activity === activity
-      && entry.revision === activity.revision
-      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
-      && entry.iconStyle === this.iconStyle
-      && entry.actionSignature === actionSignature
-      && entry.statsSignature === statsSignature
-      && entry.preparingSummary === preparingSummary) {
-      return entry.component
-    }
-    const component = new FocusActivityComponent({
-      activity,
-      expanded,
-      // The phase is a LIVE provider over the authoritative unified status:
-      // an approval/question opens without a component rebuild, so a baked
-      // phase would strand the header on `Working` (plan §5.5).
-      phase: () => this.statusStore.snapshot().activity.phase,
-      ...(action === undefined ? {} : { action }),
-      actionStats,
-      iconStyle: this.iconStyle,
-      preparingSummary,
-      timing: this.focusTiming,
-    })
-    this.focusActivityComponents.set(owner, {
-      activity,
-      component,
-      revision: activity.revision,
-      expanded,
-      themeRev: this.themeController.currentThemeRevision(),
-      iconStyle: this.iconStyle,
-      actionSignature,
-      statsSignature,
-      preparingSummary,
-    })
-    return component
-  }
-
-  /** The transcript content width for the CURRENT terminal: the single
-   * width every transcript geometry measurement AND the frame paint use
-   * (the right-gutter contract — measurement and render must never
-   * drift, or the fullscreen click hit-map shifts). */
   private transcriptRenderWidth(): number {
-    return transcriptContentWidth(this.terminal.columns)
+    return this.transcriptProjection.transcriptRenderWidth()
   }
+
+
 
   /** The content signature of one Work card: everything the collapsed header
    * and previews render from. Member topology is compared separately (a
@@ -10578,105 +9168,9 @@ export class TuiApp {
    *  completing (or gaining an end) changes what a still-open Activity can be,
    *  so a cached card must not survive it. */
   private workTurnEpoch(turn: number): string {
-    const activity = this.turnActivities.get(turn)
+    const activity = this.transcriptProjection.turnActivities.get(turn)
     if (activity === undefined) return ''
     return `${activity.completed ? '1' : '0'}\u0000${activity.endedAt ?? ''}`
-  }
-
-  /** Get (or rebuild) the CompactWorkComponent for one span. The span OWNER
-   * is the cache key (stable across content updates and rebuilds); the
-   * signature covers the span-local facts the card renders. The live
-   * Preparing summary arrives from the BLOCK (only the newest span of a turn
-   * carries it) and is consumed by a collapsed span's Action slot. The span
-   * is summarized ONCE and the summary feeds the signature, the shared
-   * Action bridge and the component (never a second member walk).
-   *
-   * The latest/live preview policy (the 2026-09-29 compact historical
-   * compaction plan §4) is derived HERE, from the existing facts only: a
-   * live Preparing, an ActivityClock-live span (its structural lifetime is
-   * open, it is the trailing canonical block and the displayed subject is
-   * running — see `activity-clock.ts`), or the TRUE latest Work of the
-   * current window (`hasNewer !== true` — a history page's tail is not the
-   * global latest, §4.1/§4.2). Every other settled span hides its collapsed
-   * preview; a historical think-only span renders `Thought` instead. */
-  private compactWorkComponentFor(span: TranscriptWorkSpan, blockPreparingSummary: string | undefined): CompactWorkComponent {
-    const expanded = this.workSpanExpanded(span)
-    const summary = summarizeWorkSpan(span)
-    const action = this.compactActionPresentationFor(summary.action)
-    // An EXPANDED span renders the standalone Preparing preview block instead
-    // of the Action slot, so the block's summary never reaches its card.
-    const preparingSummary = expanded ? undefined : blockPreparingSummary
-    // Live wins, then the true latest Work, then historical compaction. The
-    // live check reads the RAW block input; `preparingSummary` above follows
-    // the existing expanded contract. Expanding a historical span never
-    // re-promotes it to live/latest (§5.2A). The historical policy is
-    // COMPACT-ONLY (plan §3/§6.5): expanded Focus materializes the same
-    // nested Work blocks through this component, and its spans must keep the
-    // original header + preview contract — `Thought` included, which derives
-    // from `showPreview` and therefore also never appears outside Compact.
-    const latestWorkSpan = this.canonicalStructureIndex().workSpans.at(-1)
-    const windowHasNewer = this.transcriptWindow?.hasNewer === true
-    const isTrueLatestWork = !windowHasNewer && latestWorkSpan?.owner === span.owner
-    // The Activity's LIFETIME (structure + the owning turn's boundary facts)
-    // finalized with the CURRENT display subject: the finalized clock's live
-    // predicate is re-read on EVERY RENDER, so neither a Remote snapshot-only
-    // activity flip nor a cached card can latch an earlier `running` state.
-    const lifetime = this.canonicalStructureIndex().workLifetimes.get(span.owner)
-    const clock = lifetime === undefined
-      ? undefined
-      : activityClockOf(lifetime, () => this.transcriptWindow?.hasNewer !== true, () => this.displaySubjectRunning())
-    const showPreview =
-      this.displayState.preset !== 'compact'
-      || blockPreparingSummary !== undefined
-      || clock?.isLive() === true
-      || isTrueLatestWork
-    const signature = compactWorkSignature(summary, action, preparingSummary, showPreview, clock, this.workTurnEpoch(span.turn))
-    const entry = this.workComponents.get(span.owner)
-    if (entry !== undefined && sameWorkSpanShape(entry.span, span)
-      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
-      && entry.iconStyle === this.iconStyle && entry.signature === signature) {
-      return entry.component
-    }
-    const component = new CompactWorkComponent({
-      span,
-      expanded,
-      summary,
-      ...(action === undefined ? {} : { action }),
-      ...(preparingSummary === undefined ? {} : { preparingSummary }),
-      showPreview,
-      iconStyle: this.iconStyle,
-      ...(clock === undefined ? {} : { clock }),
-    })
-    this.workComponents.set(span.owner, {
-      component,
-      span,
-      expanded,
-      themeRev: this.themeController.currentThemeRevision(),
-      iconStyle: this.iconStyle,
-      signature,
-    })
-    return component
-  }
-
-  /** Get (or rebuild) the ContextClusterComponent for one cluster. */
-  private contextClusterComponentFor(cluster: ContextCluster, expanded: boolean): ContextClusterComponent {
-    const signature = compactClusterSignature(cluster)
-    const entry = this.contextClusterComponents.get(cluster.owner)
-    if (entry !== undefined && sameContextClusterShape(entry.cluster, cluster)
-      && entry.expanded === expanded && entry.themeRev === this.themeController.currentThemeRevision()
-      && entry.iconStyle === this.iconStyle && entry.signature === signature) {
-      return entry.component
-    }
-    const component = new ContextClusterComponent({ cluster, expanded, iconStyle: this.iconStyle })
-    this.contextClusterComponents.set(cluster.owner, {
-      component,
-      cluster,
-      expanded,
-      themeRev: this.themeController.currentThemeRevision(),
-      iconStyle: this.iconStyle,
-      signature,
-    })
-    return component
   }
 
   /** Resolve one block's live component without rendering it. */
@@ -10695,19 +9189,19 @@ export class TuiApp {
         && !projectionExpanded.has(block.activity.turn)
         ? compactPreparingSummary(this.streamingToolPreviewsForTurn(block.activity.turn))
         : undefined
-      return this.focusActivityComponentFor(
+      return this.transcriptProjection.focusActivityComponentFor(
         block.owner,
         block.activity,
         projectionExpanded.has(block.activity.turn),
-        this.compactActionPresentationFor(block.action),
+        this.transcriptProjection.compactActionPresentationFor(block.action),
         block.actionStats,
         livePreparing,
       )
     }
     if (block.kind === 'work') {
-      return this.compactWorkComponentFor(block.span, 'preparingSummary' in block ? block.preparingSummary : undefined)
+      return this.transcriptProjection.compactWorkComponentFor(block.span, 'preparingSummary' in block ? block.preparingSummary : undefined)
     }
-    if (block.kind === 'context-cluster') return this.contextClusterComponentFor(block.cluster, block.expanded)
+    if (block.kind === 'context-cluster') return this.transcriptProjection.contextClusterComponentFor(block.cluster, block.expanded)
     if (block.kind === 'streaming-tool-previews') {
       // Ownerless live Preparing evidence fails open: with no canonical
       // TranscriptWorkSpan there is no disclosure owner, so every preview —
@@ -10756,7 +9250,7 @@ export class TuiApp {
         })
       } else if (block.kind === 'message') {
         truncatedMarker = block.truncated === true
-        attachments = this.attachmentHitsOf(component, width, block.message)
+        attachments = this.transcriptProjection.attachmentHitsOf(component, width, block.message)
         visuals = this.visualHitsOf(block.message, width)
         deliverables = this.deliverableActionHitsOf(component, width, block.message)
         actionCards = this.actionCardsHost.actionCardActionHitsOf(component, width, block.message)
@@ -10766,7 +9260,7 @@ export class TuiApp {
             message: block.message,
           })
         }
-        const subCallInfo = this.subCallHitsByMessage.get(block.message)
+        const subCallInfo = this.transcriptProjection.subCallHitsByMessage.get(block.message)
         subCallHits = subCallInfo === undefined
           ? undefined
           : subCallInfo.hits.map(hit => ({ ...hit, top: hit.top + rendered.length - subCallInfo.total }))
@@ -10821,7 +9315,7 @@ export class TuiApp {
   private renderTranscriptBlocks(
     projectionExpanded: ReadonlySet<number>,
     width: number,
-    blocks = this.transcriptBlocks(projectionExpanded),
+    blocks: readonly TranscriptRenderBlock[] = this.transcriptBlocks(projectionExpanded),
   ): RenderedTranscriptBlock[] {
     const boundary = this.expandBoundary()
     const userBoundary = this.userExpandBoundary()
@@ -11570,7 +10064,7 @@ export class TuiApp {
     const renderedLength = renderedLines.length
     const regions: SearchSourceRegion[] = []
     if (subCallRegions !== undefined) regions.push(...subCallRegions)
-    const cardRegions = this.searchSourceRegionsByMessage.get(message)
+    const cardRegions = this.transcriptProjection.searchSourceRegionsByMessage.get(message)
     if (cardRegions !== undefined) regions.push(...cardRegions)
     if (deliverableRegions !== undefined) regions.push(...deliverableRegions)
     // Message-kind cards include UI chrome or transformed content, so their
@@ -11699,7 +10193,7 @@ export class TuiApp {
       if (entry.block.kind !== 'message') {
         return { ...entry, rendered }
       }
-      const attachments = this.attachmentHitsOf(entry.component, width, entry.block.message)
+      const attachments = this.transcriptProjection.attachmentHitsOf(entry.component, width, entry.block.message)
       const visuals = this.visualHitsOf(entry.block.message, width)
       const deliverables = this.deliverableActionHitsOf(entry.component, width, entry.block.message)
       const actionCards = this.actionCardsHost.actionCardActionHitsOf(entry.component, width, entry.block.message)
@@ -11709,7 +10203,7 @@ export class TuiApp {
             message: entry.block.message,
           })
         : undefined
-      const subCallInfo = this.subCallHitsByMessage.get(entry.block.message)
+      const subCallInfo = this.transcriptProjection.subCallHitsByMessage.get(entry.block.message)
       const subCallHits = subCallInfo === undefined
         ? undefined
         : subCallInfo.hits.map(hit => ({ ...hit, top: hit.top + rendered.length - subCallInfo.total }))
@@ -11744,92 +10238,15 @@ export class TuiApp {
     })
   }
 
-  /** Drop presentation floors and their measured padding. */
-  private clearFocusLiveHeightState(): void {
-    this.focusLiveHeightStates.clear()
-    this.focusLivePaddingRows.clear()
-  }
-
-  /** Whether the current render still owns a fullscreen Focus presentation
-   * epoch. Leaving history keeps the existing floor active; explicit lifecycle
-   * and structural boundaries release it. */
-  private focusLivePaddingEnabled(): boolean {
-    const enabled = isFocusDisplayPreset(this.displayState.preset)
-      && this.fullscreen !== undefined
-      && this.fullscreenScroll !== undefined
-    if (!enabled) this.clearFocusLiveHeightState()
-    return enabled
-  }
-
-  /** Measure the current normal turn spans and update their running high-water
-   * floors. Padding is kept in separate inert row entries after the existing
-   * turn-boundary Spacer, so semantic block heights and click ownership stay
-   * unchanged. */
   private focusLivePaddingFor(
     renderedBlocks: readonly RenderedTranscriptBlock[],
     projectionExpanded: ReadonlySet<number>,
     width: number,
   ): ReadonlyMap<number, number> {
-    this.focusLivePaddingRows.clear()
-    const scroll = this.fullscreenScroll
-    if (!this.focusLivePaddingEnabled() || scroll === undefined) return this.focusLivePaddingRows
-
-    const heights = renderedBlocks.map((entry, index) => normalTranscriptBlockHeight(entry, index, renderedBlocks.length))
-    const groups = new Map<number, { activity?: TurnActivity; indices: number[] }>()
-    for (let index = 0; index < renderedBlocks.length; index += 1) {
-      const turn = focusLiveTurnOf(renderedBlocks[index]!.block)
-      if (turn === undefined) continue
-      let group = groups.get(turn)
-      if (group === undefined) {
-        group = { indices: [] }
-        groups.set(turn, group)
-      }
-      group.indices.push(index)
-      const block = renderedBlocks[index]!.block
-      if (block.kind === 'activity') group.activity = block.activity
-    }
-
-    for (const turn of this.focusLiveHeightStates.keys()) {
-      if (!groups.has(turn)) this.focusLiveHeightStates.delete(turn)
-    }
-    for (const [turn, group] of groups) {
-      const activity = group.activity
-      if (activity === undefined || activity.completed) {
-        this.focusLiveHeightStates.delete(turn)
-        continue
-      }
-      const normalHeight = group.indices.reduce((sum, index) => sum + heights[index]!, 0)
-      const expanded = projectionExpanded.has(turn)
-      const previous = this.focusLiveHeightStates.get(turn)
-      const incompatible = previous !== undefined
-        && (previous.activity !== activity || previous.expanded !== expanded || previous.width !== width)
-      if (incompatible) {
-        // A structural presentation change releases the old floor; the
-        // current running geometry becomes the new epoch baseline.
-        this.focusLiveHeightStates.delete(turn)
-      }
-      let state = this.focusLiveHeightStates.get(turn)
-      if (state === undefined) {
-        // A running Focus turn always establishes a baseline in the active
-        // fullscreen presentation, including while the user browses history.
-        // The baseline adds no padding until later live growth is observed.
-        state = { activity, expanded, width, height: normalHeight }
-        this.focusLiveHeightStates.set(turn, state)
-      } else if (normalHeight > state.height) {
-        state.height = normalHeight
-      }
-      const padding = state.height - normalHeight
-      if (padding <= 0) continue
-      for (let index = group.indices.length - 1; index >= 0; index -= 1) {
-        const blockIndex = group.indices[index]!
-        if (heights[blockIndex]! > 0) {
-          this.focusLivePaddingRows.set(blockIndex, padding)
-          break
-        }
-      }
-    }
-    return this.focusLivePaddingRows
+    return this.transcriptViewport.focusLivePaddingFor(renderedBlocks, projectionExpanded, width)
   }
+
+
 
   /** Resolve the CURRENT target's search range against the live viewport. An
    * auxiliary target carries every eligible visible candidate; prefer one the
@@ -11873,258 +10290,6 @@ export class TuiApp {
       ? paintedSegmentsForSelection(selection, blockContentRow)
       : [{ documentRow: blockContentRow + chosen.row, startCol: chosen.startCol, endCol: chosen.endCol }]
     return { range: { startRow, endRow }, segments }
-  }
-
-  /** Publish row geometry from one already-rendered block batch. Structural
-   * rebuilds also mount the batch; content commits reuse the existing mounts. */
-  private updateTranscriptGeometry(
-    renderedBlocks: readonly RenderedTranscriptBlock[],
-    projectionExpanded: ReadonlySet<number>,
-    width: number,
-    mount: boolean,
-  ): void {
-    const paddingRows = this.focusLivePaddingFor(renderedBlocks, projectionExpanded, width)
-    this.currentSearchTranscriptRange = undefined
-    this.currentSearchPaintedSegments = undefined
-    this.updateRenderedViewSearchGeometry(renderedBlocks, width, paddingRows)
-    const rows: FullscreenRowEntry[] = []
-    let transcriptRow = 0
-    let pendingSelection: { selection: RenderedSearchSelection; blockContentRow: number } | undefined
-    renderedBlocks.forEach((entry, index) => {
-      const height = normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
-      if (entry.searchSelection?.scrollRange !== undefined) {
-        pendingSelection = { selection: entry.searchSelection, blockContentRow: transcriptRow }
-      }
-      if (height === 0) {
-        rows.push(fullscreenRowEntry(entry, 0, false))
-      } else {
-        if (mount) {
-          const gutter = new TranscriptGutterComponent(entry.mountedComponent ?? entry.component)
-          entry.mount = gutter
-          this.messagesView.addChild(gutter)
-          if (entry.truncatedMarker) {
-            const marker = truncateToWidth(color.textMuted('  (output may be truncated)'), width, '…')
-            this.messagesView.addChild(new TranscriptGutterComponent(new Text(marker, 0, 0, undefined, prefixedSelectionRows([marker], [2]))))
-          }
-          if (index < renderedBlocks.length - 1) {
-            this.messagesView.addChild(new Spacer())
-          }
-        }
-        rows.push(fullscreenRowEntry(entry, height, index < renderedBlocks.length - 1))
-      }
-      const padding = paddingRows.get(index) ?? 0
-      if (padding > 0) {
-        if (mount) {
-          this.messagesView.addChild(new FocusLivePaddingComponent(
-            () => this.focusLivePaddingRows.get(index) ?? 0,
-            () => this.focusLivePaddingEnabled(),
-          ))
-        }
-        rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], actionCards: [], hasTrailingSpacer: false })
-      }
-      transcriptRow += height + padding
-    })
-    let chromeHeight = this.transcriptChromeHeight
-    if (mount) {
-      chromeHeight = 0
-      if (this.transcriptWindowHint !== '') {
-        const hintText = color.textDim(this.transcriptWindowHint)
-        const hint = new TranscriptGutterComponent(new Text(hintText, 0, 0, undefined, layoutSelectionRowsForText(hintText)))
-        this.messagesView.addChild(hint)
-        chromeHeight += hint.render(this.terminal.columns).length
-      }
-      if (this.notifyText !== '') {
-        // The notice text is caller/Host-supplied (a Task Browser Stop or a
-        // Subagent interrupt settlement embeds the official Job/Subagent
-        // label, and an Error.message may carry arbitrary bytes), so it
-        // crosses ONE display boundary here — before the theme's own
-        // styling — and is projected to a single SAFE physical row. The
-        // STORED notice (`notifyText` / `currentNotice()`) stays the
-        // caller's raw string: this is the render projection, never a
-        // rewrite of the notice or of `notify()`'s public semantics.
-        const noticeText = sanitizedPhysicalLine(this.notifyText)
-        const line = this.notifyKind === 'info'
-          ? color.textDim(`ℹ ${noticeText}`)
-          : color.error(`✗ ${noticeText}`)
-        const notice = new TranscriptGutterComponent(new Text(line, 0, 0, undefined, layoutSelectionRowsForText(line)))
-        this.messagesView.addChild(notice)
-        chromeHeight += notice.render(this.terminal.columns).length
-      }
-    }
-    this.transcriptChromeHeight = chromeHeight
-    this.transcriptWelcomeHeight = this.welcomeCard.render(this.terminal.columns).length
-    const searchGeometry = pendingSelection === undefined
-      ? undefined
-      : this.resolveCurrentSearchGeometry(pendingSelection.selection, pendingSelection.blockContentRow)
-    this.currentSearchTranscriptRange = searchGeometry?.range
-    this.currentSearchPaintedSegments = searchGeometry?.segments?.map(segment => ({
-      ...segment,
-      documentRow: this.transcriptWelcomeHeight + segment.documentRow,
-    }))
-    this.transcriptContentHeight = this.transcriptWelcomeHeight + transcriptRow + chromeHeight
-    this.messageRows = rows
-    this.fullscreenRowsDirty = true
-    // The image candidate map describes the CURRENT window only: a paged
-    // window must never retain retired messages (nor their captured scopes)
-    // as an off-window gallery.
-    this.pruneImageOccurrencesToBatch(renderedBlocks)
-  }
-
-  /** Bound the per-message image candidate map to the mounted batch (the map
-   * feeds `/view-image` and must never grow with full paged history). */
-  private pruneImageOccurrencesToBatch(batch: readonly RenderedTranscriptBlock[]): void {
-    const live = new Set<TranscriptMessage>()
-    for (const entry of batch) {
-      if (entry.block.kind === 'message') live.add(entry.block.message)
-    }
-    for (const message of this.messageImageOccurrences.keys()) {
-      if (!live.has(message)) this.messageImageOccurrences.delete(message)
-    }
-    // PR2.5: the figure handles/bodies describe the SAME mounted batch. A
-    // paged-out row must not keep a valid hit, selection target or viewer
-    // source alive off-window.
-    for (const message of this.visualFigureHandles.keys()) {
-      if (!live.has(message)) this.visualFigureHandles.delete(message)
-    }
-    for (const message of this.visualAssistantBodies.keys()) {
-      if (!live.has(message)) this.visualAssistantBodies.delete(message)
-    }
-    if (this.visualSelection !== undefined && !live.has(this.visualSelection.message)) {
-      this.visualSelection = undefined
-    }
-  }
-
-  /** Refresh aligned transcript blocks without clearing the mounted tree.
-   * Component caches decide which blocks are dirty; unchanged metadata remains
-   * reference-stable and is reused for the new row map. */
-  private refreshTranscriptContent(
-    blocks: readonly TranscriptRenderBlock[],
-    projectionExpanded: ReadonlySet<number>,
-    width: number,
-  ): { kind: 'content' | 'noop' | 'structural'; dirtyBlocks: number; mountReplacements: number } {
-    const mounted = this.mountedTranscriptBlocks
-    if (mounted.length !== blocks.length) return { kind: 'structural', dirtyBlocks: 0, mountReplacements: 0 }
-    for (let index = 0; index < blocks.length; index += 1) {
-      if (!sameTranscriptBlockShape(mounted[index]!.block, blocks[index]!)) {
-        return { kind: 'structural', dirtyBlocks: 0, mountReplacements: 0 }
-      }
-    }
-
-    const boundary = this.expandBoundary()
-    const userBoundary = this.userExpandBoundary()
-    const previousPadding = new Map(this.focusLivePaddingRows)
-    const refreshed: RenderedTranscriptBlock[] = []
-    let dirtyBlocks = 0
-    let mountReplacements = 0
-    for (let index = 0; index < blocks.length; index += 1) {
-      const previous = mounted[index]!
-      const block = blocks[index]!
-      let component: Component
-      if (block.kind === 'message' && previous.block.kind === 'message'
-        && block.message.kind === 'summary' && previous.block.message.kind === 'summary'
-        && block.message.text === previous.block.message.text) {
-        // `window()` creates a fresh summary object for equivalent projections;
-        // keep the already-mounted summary component instead of growing a
-        // cache entry for an object whose semantic presentation is unchanged.
-        component = previous.component
-      } else if (block.kind === 'streaming-tool-previews' && previous.block.kind === 'streaming-tool-previews'
-        && sameStreamingToolPreviews(block.previews, previous.block.previews)) {
-        component = previous.component
-      } else if (block.kind === 'pending-tail' && previous.block.kind === 'pending-tail'
-        && samePendingTailRow(block.item, previous.block.item)) {
-        component = previous.component
-      } else if (block.kind === 'inherited-history-fold' && previous.block.kind === 'inherited-history-fold') {
-        component = previous.component
-      } else {
-        component = this.componentForTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width)
-      }
-
-      const componentVersion = block.kind === 'message'
-        ? this.messageComponents.get(block.message)?.contentVersion
-        : undefined
-      if (component === previous.component && componentVersion === previous.componentVersion) {
-        refreshed.push({ ...previous, block })
-        continue
-      }
-      // Search highlight wrappers carry geometry tied to the old rendered
-      // text. Until an in-place wrapper update is proven safe, one structural
-      // rebuild is the correctness-preserving fallback.
-      if (this.searchTarget !== undefined || this.renderedViewSearch !== undefined) {
-        return { kind: 'structural', dirtyBlocks, mountReplacements }
-      }
-      const next = this.renderTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width, component)
-      const oldZero = previous.rendered.length === 0 && !previous.truncatedMarker
-      const nextZero = next.rendered.length === 0 && !next.truncatedMarker
-      if (oldZero !== nextZero
-        || previous.truncatedMarker !== next.truncatedMarker
-        || userDisclosureMountAction(previous.userDisclosureHits) !== userDisclosureMountAction(next.userDisclosureHits)) {
-        return { kind: 'structural', dirtyBlocks, mountReplacements }
-      }
-      if (nextZero) {
-        refreshed.push({ ...next, mount: undefined })
-      } else {
-        const mount = previous.mount
-        if (mount === undefined) return { kind: 'structural', dirtyBlocks, mountReplacements }
-        const nextMounted = next.mountedComponent ?? next.component
-        const previousMounted = previous.mountedComponent ?? previous.component
-        if (nextMounted !== previousMounted) {
-          mount.replace(nextMounted)
-          mountReplacements += 1
-        }
-        refreshed.push({ ...next, mount })
-      }
-      dirtyBlocks += 1
-    }
-
-    if (dirtyBlocks === 0) {
-      // Equivalent fresh projections still advance the published block batch;
-      // no-op means no render or geometry work, not stale metadata.
-      this.mountedTranscriptBlocks = refreshed
-      return { kind: 'noop', dirtyBlocks: 0, mountReplacements: 0 }
-    }
-    this.mountedTranscriptBlocks = refreshed
-    this.updateTranscriptGeometry(refreshed, projectionExpanded, width, false)
-    for (const [index, rows] of this.focusLivePaddingRows) {
-      if ((previousPadding.has(index)) !== (rows > 0)) {
-        return { kind: 'structural', dirtyBlocks, mountReplacements }
-      }
-    }
-    for (const index of previousPadding.keys()) {
-      if (!this.focusLivePaddingRows.has(index)) {
-        return { kind: 'structural', dirtyBlocks, mountReplacements }
-      }
-    }
-    return { kind: 'content', dirtyBlocks, mountReplacements }
-  }
-
-  /** Rebuild the message component tree from the current transcript state. */
-  private rebuildMessages(
-    reason: TranscriptRebuildReason = 'other',
-    projectionExpanded = this.focusProjectionExpandedTurns(),
-    blocks = this.transcriptBlocks(projectionExpanded),
-  ): void {
-    if (reason !== 'search-presentation') this.searchQualificationEpoch += 1
-    this.searchPresentationDiagnostics.rebuilds += 1
-    // The rebuild re-derives the current target's cells and Source-only state
-    // below; an older epoch's notice must not survive a pass that finds no
-    // current block.
-    this.searchSourceNotice = undefined
-    this.searchExactChannelAvailable = undefined
-    // Every rebuild path prunes the cache to the live set first. The caller
-    // supplies the already-derived projection blocks when setTranscript() has
-    // classified the commit, so the semantic epoch is projected once.
-    this.pruneMessageComponents(projectionExpanded, blocks)
-    this.messagesView.clear()
-    this.messagesView.addChild(this.welcomeCard)
-    const width = this.transcriptRenderWidth()
-    const renderedBlocks = this.renderTranscriptBlocks(projectionExpanded, width, blocks)
-    // Publish the batch that this rebuild is about to mount. Measurement paths
-    // (refreshMessageRows) read it instead of projecting a second batch.
-    this.mountedTranscriptBlocks = renderedBlocks
-    this.updateTranscriptGeometry(renderedBlocks, projectionExpanded, width, true)
-    this.transcriptPresentationCommitted = true
-    this.renderTodoPanel()
-    this.requestRender()
   }
 
   /**
@@ -12171,152 +10336,6 @@ export class TuiApp {
    * so the applying stage is expressible). */
   setCompacting(active: boolean): void {
     this.setCompactionPhase(active ? 'summarizing' : 'idle')
-  }
-
-  /** The image occurrence hit regions inside one HOST-rendered message
-   * component (Image UX PR2): message-relative info/body rows and the info
-   * row's right-edge control columns for EVERY mounted image thumbnail.
-   *
-   * The rows are measured from the REAL render tree: a `Container` renders
-   * its children in order at the same width, so descending through the
-   * wrapper containers the host itself builds (the delivered-files /
-   * interrupted wrappers, the tool card) yields the exact painted offsets —
-   * no generic reflection over arbitrary component types, and no second
-   * component batch. Plugin-owned message components contain no host
-   * `ImageThumbnail` (the class is repository-internal), so they mint no
-   * hits and keep their original behavior.
-   *
-   * Each hit's identity is the thumbnail's derived occurrence record
-   * (message object + source image ordinal): open opaque image blocks
-   * reserve a rank too, so a live stream that closes blocks out of order
-   * never renumbers an occurrence under a pressed or collapsed identity. */
-  private attachmentHitsOf(
-    component: Component,
-    width: number,
-    message: TranscriptMessage,
-  ): ReadonlyArray<TranscriptImageHit> {
-    const hits: TranscriptImageHit[] = []
-    this.collectImageHits(component, width, message, 0, hits)
-    return hits
-  }
-
-  /** Walk one Host-rendered component subtree, appending the image hits and
-   * returning the component's painted height (so the caller's row counter
-   * stays aligned with the real layout). Only `Container` children are
-   * descended into — the exact wrapper shape the host renderers build. */
-  private collectImageHits(
-    component: Component,
-    width: number,
-    message: TranscriptMessage,
-    rowOffset: number,
-    hits: TranscriptImageHit[],
-  ): number {
-    if (component instanceof ImageThumbnail) {
-      const height = component.render(width).length
-      const occurrence = this.thumbnailOccurrence.get(component)
-      if (occurrence !== undefined && occurrence.message === message) {
-        const control = component.collapseControlRange(width)
-        // The info row is ALWAYS the thumbnail's first rendered row. The body
-        // rows below it are a viewer target ONLY when that render painted REAL
-        // PIXELS: a protocol-unsupported raster format paints the fork's text
-        // fallback, which stays informational and clickable nowhere.
-        const body = component.paintedImageBody(width)
-        const bodyStart = rowOffset + 1 + (body?.cropTopRows ?? 0)
-        hits.push({
-          occurrence,
-          infoRow: rowOffset,
-          bodyStart,
-          bodyEnd: body === undefined ? bodyStart : bodyStart + body.rows,
-          bodyEndCol: body?.endCol ?? 0,
-          controlStartCol: control?.startCol ?? 0,
-          controlEndCol: control?.endCol ?? 0,
-        })
-      }
-      return height
-    }
-    if (component instanceof Container) {
-      let row = rowOffset
-      for (const child of component.children) {
-        row += this.collectImageHits(child, width, message, row, hits)
-      }
-      return row - rowOffset
-    }
-    return component.render(width).length
-  }
-
-  /** Re-measure the message row map (heights + attachment spans) from the
-   * cached components — called before a fullscreen click hit-test so a
-   * thumbnail that just finished loading (1 row → image rows) never shifts
-   * the hit map. Cached renders make this cheap (reference-stable lines).
-   * Must measure at the SAME transcript content width the frame paints at
-   * (the gutter contract), or the hit map drifts from the layout. */
-  private refreshMessageRows(): void {
-    this.searchPresentationDiagnostics.remeasures += 1
-    const width = this.transcriptRenderWidth()
-    // Measurement-only: the derived projection set is read once, and the
-    // MOUNTED batch is remeasured in place. Projecting a second component batch
-    // here used to advance the message-component cache ownership independently
-    // of the components still mounted in `messagesView`, so a later prune could
-    // dispose the mounted live-assistant component and a paint rendered it as
-    // zero rows (fullscreen Focus transient collapse).
-    const projectionExpanded = this.focusProjectionExpandedTurns()
-    // This pass re-derives the current target's cells and Source-only state; an
-    // older epoch's notice must not survive it when the target block is absent.
-    this.searchSourceNotice = undefined
-    this.searchExactChannelAvailable = undefined
-    const remeasureStart = this.scrollProfiler.enabled ? performance.now() : 0
-    const renderedBlocks = this.remeasureTranscriptBlocks(this.mountedTranscriptBlocks, width)
-    this.decorateCurrentOwnerHeader(renderedBlocks, width)
-    if (this.scrollProfiler.enabled) this.scrollFrameRemeasureMs += performance.now() - remeasureStart
-    // Keep the MOUNTED highlight wrapper on the SAME geometry epoch as this
-    // row map / scroll anchor: a stale selector would paint a strong occurrence
-    // for geometry the viewport no longer uses.
-    if (this.renderedViewSearch === undefined) {
-      for (const entry of renderedBlocks) {
-        const mounted = entry.mountedComponent
-        if (!(mounted instanceof SearchHighlightComponent)) continue
-        if (entry.searchSelector !== undefined && entry.searchSelection !== undefined) {
-          mounted.updateSelector(entry.searchSelector, entry.searchSelection, width, entry.rendered)
-        } else {
-          // The block is no longer part of the presentation: a measurement-only
-          // remeasure keeps the mounted wrapper, so explicitly stop decorating.
-          mounted.clear()
-        }
-      }
-    }
-    // Publish the remeasured metadata too. Otherwise the next no-op/content
-    // commit could reuse stale rendered lengths after an async image resize.
-    this.mountedTranscriptBlocks = renderedBlocks
-    const paddingRows = this.focusLivePaddingFor(renderedBlocks, projectionExpanded, width)
-    this.currentSearchTranscriptRange = undefined
-    this.currentSearchPaintedSegments = undefined
-    this.updateRenderedViewSearchGeometry(renderedBlocks, width, paddingRows)
-    const rows: FullscreenRowEntry[] = []
-    let transcriptRow = 0
-    let pendingSelection: { selection: RenderedSearchSelection; blockContentRow: number } | undefined
-    for (let index = 0; index < renderedBlocks.length; index += 1) {
-      const entry = renderedBlocks[index]!
-      const height = normalTranscriptBlockHeight(entry, index, renderedBlocks.length)
-      if (entry.searchSelection?.scrollRange !== undefined) {
-        pendingSelection = { selection: entry.searchSelection, blockContentRow: transcriptRow }
-      }
-      rows.push(fullscreenRowEntry(entry, height, height > 0 && index < renderedBlocks.length - 1))
-      const padding = paddingRows.get(index) ?? 0
-      if (padding > 0) rows.push({ height: padding, attachments: [], visuals: [], deliverables: [], actionCards: [], hasTrailingSpacer: false })
-      transcriptRow += height + padding
-    }
-    this.transcriptWelcomeHeight = this.welcomeCard.render(this.terminal.columns).length
-    const searchGeometry = pendingSelection === undefined
-      ? undefined
-      : this.resolveCurrentSearchGeometry(pendingSelection.selection, pendingSelection.blockContentRow)
-    this.currentSearchTranscriptRange = searchGeometry?.range
-    this.currentSearchPaintedSegments = searchGeometry?.segments?.map(segment => ({
-      ...segment,
-      documentRow: this.transcriptWelcomeHeight + segment.documentRow,
-    }))
-    this.transcriptContentHeight = this.transcriptWelcomeHeight + transcriptRow + this.transcriptChromeHeight
-    this.messageRows = rows
-    this.fullscreenRowsDirty = true
   }
 
   /** Retire the current-epoch search target geometry (range, proven cells and
@@ -12476,93 +10495,6 @@ export class TuiApp {
   }
 
   /**
-   * Build one transcript thumbnail carrying the IMMUTABLE scope of the
-   * presentation currently being rendered (M3-5 PR2 review, P1). The scope is
-   * sampled ONCE here and the component keeps it for life, so a deferred or stale
-   * re-render always reads through the OWNING presentation's authorization instead
-   * of whichever subject is displayed by then.
-   *
-   * Image UX PR2: the component is also tagged with its derived occurrence
-   * (message object + source image ordinal + the CAPTURED ref/scope read back
-   * from the thumbnail itself) and joins the current message's render-order
-   * candidate list. All Host image creation points go through here.
-   */
-  private imageThumbnail(
-    ref: ImageAttachmentRefLike,
-    message: TranscriptMessage,
-    imageIndex: number,
-    collapsedRef?: () => boolean,
-  ): ImageThumbnail {
-    // Callers gate on the loader/theme; the assertions mirror the call sites.
-    const thumbnail = new ImageThumbnail(
-      ref,
-      this.imageLoader!,
-      this.imageTheme!,
-      () => this.settleThumbnailRender(),
-      collapsedRef,
-      this.imageScope?.(),
-      // The `[-]`/`[+]` control is a FULLSCREEN info-row affordance only.
-      () => this.fullscreen !== undefined,
-      this.graphics,
-      this.imageProtocolPreference,
-    )
-    const source = thumbnail.viewerSource
-    const occurrence: TranscriptImageOccurrence = {
-      message,
-      imageIndex,
-      ref: source.ref,
-      scope: source.scope,
-      thumbnail,
-    }
-    this.thumbnailOccurrence.set(thumbnail, occurrence)
-    this.capturedImageOccurrences?.push(occurrence)
-    return thumbnail
-  }
-
-  /** Record one METADATA-ONLY image occurrence (Image UX PR2): a loader-less
-   * host keeps the source ContentBlock as a `/view-image` candidate WITHOUT
-   * creating a thumbnail or triggering any read. The Viewer renders
-   * `Preview unavailable` for it. Folded/hidden blocks never record because
-   * their render branch is not reached. */
-  private recordImageOccurrence(
-    message: TranscriptMessage,
-    imageIndex: number,
-    ref: ImageAttachmentRefLike,
-  ): void {
-    this.capturedImageOccurrences?.push({
-      message,
-      imageIndex,
-      ref,
-      scope: this.imageScope?.(),
-    })
-  }
-
-  /** The live collapse flag for ONE image-block occurrence (message object
-   * + image index within its content). Read at render time — a fullscreen
-   * click only repaints. */
-  private occurrenceCollapsedRef(message: TranscriptMessage, imageIndex: number): () => boolean {
-    return () => this.collapsedOccurrences.get(message)?.has(imageIndex) ?? false
-  }
-
-  /** Toggle ONE image occurrence's display (fullscreen click). The info
-   * bar stays constant — only that image's rows collapse/expand; a
-   * repeated attachment elsewhere in the transcript is untouched. */
-  private toggleAttachmentCollapsed(message: TranscriptMessage, imageIndex: number): void {
-    let indices = this.collapsedOccurrences.get(message)
-    if (indices === undefined) {
-      indices = new Set()
-      this.collapsedOccurrences.set(message, indices)
-    }
-    if (indices.has(imageIndex)) indices.delete(imageIndex)
-    else indices.add(imageIndex)
-    this.clearFocusLiveHeightState()
-    // Rebuild so the row map reflects the new heights immediately (the
-    // thumbnail's render cache key carries the collapse bit, so the cached
-    // message component re-renders in place).
-    this.rebuildMessages('transcript-structure')
-  }
-
-  /**
    * Show or hide the busy indicator on the row directly above the editor
    * border: while a turn is streaming or a tool is running (the runner
    * derives it from turn/start and turn/end). A compaction in flight keeps
@@ -12714,128 +10646,18 @@ export class TuiApp {
       && entry.placement.sideSessionId === this.sideMode?.sideSessionId)
   }
 
-  /** Capture the rendered top and bottom transcript rows before replacing a
-   * virtual window. The row identity plus intra-row offset lets the caller
-   * preserve a real visual position even when neighboring messages have very
-   * different wrapped heights. Compact Work / Context-cluster rows are
-   * identified by their stable owner message, so toggling the disclosure that
-   * owns the anchored row never loses the semantic position. */
   captureTranscriptViewportAnchor(): TranscriptViewportAnchor | undefined {
-    const scroll = this.fullscreenScroll
-    if (scroll === undefined || scroll.viewportHeight <= 0) return undefined
-    this.refreshMessageRows()
-    const welcomeHeight = this.welcomeCard.render(this.terminal.columns).length
-    const pointAt = (fromTop: boolean): TranscriptViewportAnchorPoint | undefined => {
-      const occurrences = new Map<string, number>()
-      const viewportTop = scroll.scrollTop
-      const viewportBottom = viewportTop + scroll.viewportHeight - 1
-      let rowTop = welcomeHeight
-      let candidate: TranscriptViewportAnchorPoint | undefined
-      for (const entry of this.messageRows) {
-        const identity = viewportAnchorIdentity(entry)
-        const { rowKind, turn } = identity
-        const occurrence = identity.occurrenceKey === undefined ? 0 : (occurrences.get(identity.occurrenceKey) ?? 0)
-        if (identity.occurrenceKey !== undefined) occurrences.set(identity.occurrenceKey, occurrence + 1)
-        const visible = entry.height > 0
-          && rowTop + entry.height > viewportTop
-          && rowTop <= viewportBottom
-        if (visible && (turn !== undefined || entry.pendingKey !== undefined)) {
-          const line = fromTop
-            ? Math.max(viewportTop, rowTop)
-            : Math.min(viewportBottom, rowTop + entry.height - 1)
-          const point: TranscriptViewportAnchorPoint = {
-            rowKind,
-            ...(turn === undefined ? {} : { turn }),
-            occurrence,
-            ...(entry.message === undefined ? {} : { message: entry.message }),
-            ...(entry.activity === undefined ? {} : { activity: entry.activity }),
-            ...(entry.pendingKey === undefined ? {} : { pendingKey: entry.pendingKey }),
-            ...(entry.workOwner === undefined ? {} : { workOwner: entry.workOwner }),
-            ...(entry.clusterOwner === undefined ? {} : { clusterOwner: entry.clusterOwner }),
-            rowOffset: line - rowTop,
-            viewportOffset: line - viewportTop,
-          }
-          if (fromTop) return point
-          candidate = point
-        }
-        rowTop += entry.height
-      }
-      return candidate
-    }
-    return {
-      scrollTop: scroll.scrollTop,
-      top: pointAt(true),
-      bottom: pointAt(false),
-    }
+    return this.transcriptViewport.captureTranscriptViewportAnchor()
   }
 
-  /** Restore a previously captured visual position after the transcript
-   * projection changes. Paging toward older turns keeps the old top edge;
-   * paging toward newer turns keeps the old bottom edge. If the preferred
-   * overlap row is absent, the opposite edge or the old scrollTop is used. */
   restoreTranscriptViewportAnchor(
     anchor: TranscriptViewportAnchor,
     edge: TranscriptViewportAnchorEdge = 'top',
   ): boolean {
-    const scroll = this.fullscreenScroll
-    if (scroll === undefined) return false
-    this.refreshMessageRows()
-    const width = this.terminal.columns
-    const contentHeight = this.renderedTranscriptContentHeight(width)
-    const viewportHeight = scroll.viewportHeight
-    scroll.updateLayout(contentHeight, viewportHeight, () => this.requestRender())
-    const welcomeHeight = this.welcomeCard.render(width).length
-    type LocatedRow = { top: number; height: number }
-    const rowFor = (point: TranscriptViewportAnchorPoint): LocatedRow | undefined => {
-      const occurrences = new Map<string, number>()
-      let rowTop = welcomeHeight
-      for (const entry of this.messageRows) {
-        const identity = viewportAnchorIdentity(entry)
-        const { rowKind, turn } = identity
-        const occurrence = identity.occurrenceKey === undefined ? 0 : (occurrences.get(identity.occurrenceKey) ?? 0)
-        if (identity.occurrenceKey !== undefined) occurrences.set(identity.occurrenceKey, occurrence + 1)
-        if (entry.height <= 0) {
-          rowTop += entry.height
-          continue
-        }
-        const located = { top: rowTop, height: entry.height }
-        if (point.rowKind === 'pending-user') {
-          if (entry.pendingKey !== undefined && entry.pendingKey === point.pendingKey) return located
-          rowTop += entry.height
-          continue
-        }
-        let exact = false
-        if (point.rowKind === rowKind) {
-          if (point.message !== undefined) exact = entry.message === point.message
-          else if (point.activity !== undefined) exact = entry.activity === point.activity
-          else if (point.workOwner !== undefined) exact = entry.workOwner === point.workOwner
-          else if (point.clusterOwner !== undefined) exact = entry.clusterOwner === point.clusterOwner
-        }
-        if (exact) return located
-        if (turn === point.turn && rowKind === point.rowKind && occurrence === point.occurrence) return located
-        rowTop += entry.height
-      }
-      return undefined
-    }
-    const points = edge === 'top' ? [anchor.top, anchor.bottom] : [anchor.bottom, anchor.top]
-    let sawPendingPoint = false
-    for (const point of points) {
-      if (point === undefined) continue
-      if (point.rowKind === 'pending-user') sawPendingPoint = true
-      const row = rowFor(point)
-      if (row === undefined) continue
-      const rowOffset = Math.max(0, Math.min(row.height - 1, point.rowOffset))
-      scroll.scrollTo(row.top + rowOffset - point.viewportOffset, { disableFollow: true })
-      return true
-    }
-    // A pending-user anchor is SEMANTIC-ONLY: the ephemeral row has no durable
-    // identity to fall back to, so an unresolved pending point never copies the
-    // pre-mutation absolute scrollTop over the live position (plan §35.8). The
-    // layout update above already clamped the current position; leave it there.
-    if (sawPendingPoint) return false
-    scroll.scrollTo(anchor.scrollTop, { disableFollow: true })
-    return false
+    return this.transcriptViewport.restoreTranscriptViewportAnchor(anchor, edge)
   }
+
+
 
   /**
    * Anchor the transcript view to its END (the latest content). Fullscreen
@@ -12904,7 +10726,7 @@ export class TuiApp {
   /** Headless-test hook: the current pending-input presentation rows (queue
    * plus the ordered tail; context rows included). */
   pendingInputForTest(): { queued: readonly QueueItem[]; tail: readonly PendingTailRow[] } {
-    return { queued: this.queueItems, tail: this.pendingTailRows }
+    return { queued: this.queueItems, tail: this.transcriptProjection.pendingTailRows() }
   }
 
   fullscreenScrollForTest(): { scrollTop: number; isFollowingEnd: boolean; viewportHeight: number; contentHeight: number; maxScrollTop: number } | undefined {
@@ -12950,30 +10772,25 @@ export class TuiApp {
     return [...this.header.render(Math.max(1, this.terminal.columns))]
   }
 
-  /** Test hook: a COPY of the live Focus root disclosure set — the
-   * fullscreen Ctrl+O bulk-toggle tests assert per-turn state; the
-   * internal set is never handed out. */
   focusExpandedTurnsForTest(): ReadonlySet<number> {
-    return new Set(this.focusExpandedTurns)
+    return new Set(this.transcriptDisclosure.focusExpandedTurns())
   }
 
-  /** Test hook: a COPY of the live Compact Work-span disclosure owners. */
   expandedWorkOwnersForTest(): ReadonlySet<TranscriptMessage> {
-    return new Set(this.expandedWorkOwners)
+    return new Set(this.transcriptDisclosure.expandedWorkOwners())
   }
 
-  /** Test hook: a COPY of the live ambient Context-cluster disclosure owners. */
   expandedContextClusterOwnersForTest(): ReadonlySet<TranscriptMessage> {
-    return new Set(this.expandedContextClusterOwners)
+    return new Set(this.transcriptDisclosure.expandedContextClusterOwners())
   }
 
-  /** Test hook: open every canonical Work span (the nested-Work inspection
-   * precondition for the secondary-disclosure suites). */
   expandAllWorkSpansForTest(): void {
-    for (const span of this.canonicalStructureIndex().workSpans) this.expandedWorkOwners.add(span.owner)
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptDisclosure.expandAllWorkSpansForTest()
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptProjection.rebuildMessages('focus-disclosure')
   }
+
+
 
   /** Test hook: the app-owned Focus timer store (the live duration facts a
    * headless test asserts without a rendered header). */
@@ -13036,7 +10853,7 @@ export class TuiApp {
       const block = this.mountedTranscriptBlocks.find(candidate =>
         candidate.block.kind === 'message' && candidate.block.message === entry.message)
       if (block === undefined) return entry
-      const attachments = this.attachmentHitsOf(block.component, width, entry.message)
+      const attachments = this.transcriptProjection.attachmentHitsOf(block.component, width, entry.message)
       const visuals = this.visualHitsOf(entry.message, width)
       changed = true
       return { ...entry, attachments, visuals }
@@ -13089,7 +10906,7 @@ export class TuiApp {
     let refreshEnd = refreshStart
     let hitsEnd = refreshStart
     if (previousSnapshot === undefined || rowsDirty) {
-      this.refreshMessageRows()
+      this.transcriptProjection.refreshMessageRows()
       this.fullscreenRowsDirty = false
       refreshEnd = this.scrollProfiler.enabled ? performance.now() : 0
       const hitsStart = this.scrollProfiler.enabled ? performance.now() : 0
@@ -14110,7 +11927,7 @@ export class TuiApp {
     const nextVisible = this.nextVisibleRowEntry(entryIndex)
     if (entry.userDisclosureHits !== undefined) {
       const hit = userDisclosureHitAt(entry, inMessage)
-      if (hit !== undefined) this.applyUserDisclosureHit(hit)
+      if (hit !== undefined) this.transcriptDisclosure.applyUserDisclosureHit(hit)
       return
     }
     if (entry.hasTrailingSpacer && inMessage === entry.height - 1) {
@@ -14154,7 +11971,7 @@ export class TuiApp {
     const imageAction = this.imageRowActionAt(entry, inMessage, x)
     if (imageAction !== undefined) {
       if (imageAction.kind === 'collapse') {
-        this.toggleAttachmentCollapsed(imageAction.occurrence.message, imageAction.occurrence.imageIndex)
+        this.transcriptDisclosure.toggleAttachmentCollapsed(imageAction.occurrence.message, imageAction.occurrence.imageIndex)
       }
       return
     }
@@ -14291,7 +12108,7 @@ export class TuiApp {
       else this.handleTodoPanelClick()
       return
     }
-    this.refreshMessageRows()
+    this.transcriptProjection.refreshMessageRows()
     const cell = resolveFullscreenTranscriptCell(y, {
       headerHeight: snapshot.headerHeight,
       welcomeHeight: snapshot.welcomeHeight,
@@ -14897,7 +12714,7 @@ export class TuiApp {
     // identity recorded from the paint snapshot must match the CURRENT
     // identity, or the click is rejected (a repaint between press and
     // release must not transfer it to whatever moved onto the cell).
-    this.refreshMessageRows()
+    this.transcriptProjection.refreshMessageRows()
     const cell = resolveFullscreenTranscriptCell(y, {
       headerHeight: snapshot.headerHeight,
       welcomeHeight: snapshot.welcomeHeight,
@@ -14980,7 +12797,7 @@ export class TuiApp {
       // identity and never reaches this branch.
       if (entry.userDisclosureHits !== undefined) {
         const hit = userDisclosureHitAt(entry, inMessage)
-        if (hit !== undefined) this.applyUserDisclosureHit(hit)
+        if (hit !== undefined) this.transcriptDisclosure.applyUserDisclosureHit(hit)
         return
       }
       // NEW: the Thought internal blank-row escape hatch (plan §9/§23)
@@ -15071,7 +12888,7 @@ export class TuiApp {
         // while its other rows keep the card disclosure.
         if (imageAction !== undefined) {
           if (imageAction.kind === 'collapse') {
-            this.toggleAttachmentCollapsed(imageAction.occurrence.message, imageAction.occurrence.imageIndex)
+            this.transcriptDisclosure.toggleAttachmentCollapsed(imageAction.occurrence.message, imageAction.occurrence.imageIndex)
           } else if (imageAction.kind === 'view') {
             this.openImageViewer(imageAction.occurrence)
           }
@@ -15134,218 +12951,21 @@ export class TuiApp {
    * top (the escape hatch exists because the header may have scrolled away). */
   private collapseRowContainer(owner: TranscriptContainerOwner): void {
     if (owner.kind === 'focus-root') {
-      this.collapseFocusTurn(owner.turn, { fullscreenViewport: 'anchor-turn' })
+      this.transcriptDisclosure.collapseFocusTurn(owner.turn, { fullscreenViewport: 'anchor-turn' })
       return
     }
     const scroll = this.fullscreenScroll
     const wasFollowingEnd = scroll?.isFollowingEnd === true
     if (owner.kind === 'work') this.toggleWorkSpan(owner.owner)
     else this.toggleContextCluster(owner.owner)
-    if (scroll !== undefined && !wasFollowingEnd) this.applyFullscreenContainerAnchor(owner)
+    if (scroll !== undefined && !wasFollowingEnd) this.transcriptViewport.applyFullscreenContainerAnchor(owner)
   }
 
-  /** The projected transcript row (welcome excluded) where one container's
-   * header starts, if the container is currently projected. */
-  private transcriptContainerRow(owner: TranscriptContainerOwner): number | undefined {
-    let row = 0
-    for (const entry of this.messageRows) {
-      if (owner.kind === 'work' && entry.workOwner === owner.owner) return row
-      if (owner.kind === 'context-cluster' && entry.clusterOwner === owner.owner) return row
-      if (owner.kind === 'focus-root' && entry.activity?.turn === owner.turn) return row
-      row += entry.height
-    }
-    return undefined
-  }
-
-  /** Anchor one Work/cluster header `FOCUS_ANCHOR_TOP_PADDING` rows below the
-   * viewport top with follow-end disabled, after re-measuring the shrunken
-   * content. `undefined` keeps the current position (the layout is still
-   * clamped) — never a raw scrollTop delta (plan §37/R22). */
-  private applyFullscreenContainerAnchor(owner: TranscriptContainerOwner): void {
-    if (this.fullscreenScroll === undefined) return
-    this.refreshMessageRows()
-    const width = this.terminal.columns
-    const contentHeight = this.renderedTranscriptContentHeight(width)
-    const viewportHeight = this.fullscreenScroll.viewportHeight
-    this.fullscreenScroll.updateLayout(contentHeight, viewportHeight, () => this.requestRender())
-    const row = this.transcriptContainerRow(owner)
-    if (row === undefined) return
-    const welcomeHeight = this.welcomeCard.render(width).length
-    this.fullscreenScroll.scrollTo(welcomeHeight + row - FOCUS_ANCHOR_TOP_PADDING, { disableFollow: true })
-  }
-
-  /** Apply one bidirectional long-user disclosure hit (a collapsed bubble row
-   * → expand; an expanded bubble BODY row → collapse). The
-   * durable override reuses the per-message disclosure state; the pending
-   * override is presentation-only ephemeral state keyed by the stable pending
-   * identity. The canonical `message.text` is never touched. */
-  private applyUserDisclosureHit(hit: UserDisclosureHit): void {
-    const expanded = hit.action === 'expand'
-    this.mutateTranscriptDisclosure(() => {
-      if (hit.target.kind === 'durable') {
-        if (this.expandedOverride.get(hit.target.message) === expanded) return
-        this.expandedOverride.set(hit.target.message, expanded)
-      } else {
-        if (this.pendingUserExpanded.get(hit.target.key) === expanded) return
-        this.pendingUserExpanded.set(hit.target.key, expanded)
-      }
-      // An explicit collapse of the SEARCH TARGET revokes the temporary reveal
-      // so the collapsed card stays collapsed until the next navigation. An
-      // unrelated card's collapse must not hide the current target.
-      if (!expanded && hit.target.kind === 'durable' && hit.target.message === this.searchTarget?.message) {
-        this.suppressSearchReveal()
-      }
-    })
-  }
-
-  /** Toggle one collapsible message's individual expansion (mouse click).
-   * The same foldable set as the render rule (plan §32 — never two
-   * different sets): thinking / tool / system / compaction. A THINKING
-   * click flips the card's EFFECTIVE state, not just the override: under
-   * a bulk-full preference a click collapses only that card (override
-   * false), under a bulk-compact preference it expands only that card
-   * (override true) — the per-card override always expresses the
-   * opposite of the effective state (plan §3.5/E4). */
   private toggleMessageExpanded(message: TranscriptMessage): void {
-    if (!isFoldableMessageDisclosure(message)) return
-    // Only collapsing the SEARCH TARGET revokes the reveal: collapsing an
-    // unrelated card must not hide the current target.
-    const revokesSearchReveal = this.searchTarget?.message === message
-    if (message.kind === 'thinking') {
-      if (this.effectiveThinkingExpanded(message)) {
-        if (this.thinkingExpanded) this.expandedOverride.set(message, false)
-        else if (this.forcesMessageExpandedTemporarily(message)) this.expandedOverride.set(message, false)
-        else this.expandedOverride.delete(message)
-        if (revokesSearchReveal) this.suppressSearchReveal()
-      } else {
-        this.expandedOverride.set(message, true)
-      }
-    } else if (message.kind === 'command') {
-      // A command's per-card click flips its EFFECTIVE state (the same
-      // model as Thinking): the default (the transcript-detail master)
-      // cannot be "delete"-toggled back like a generic card, because a
-      // command has no turn boundary that would re-derive it — without
-      // this branch the first click would write a no-op `true` and the
-      // card could never fold (post-PR166 plan §11 long-outcome operability).
-      const expanded = this.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary())
-      if (expanded) {
-        this.expandedOverride.set(message, false)
-        if (revokesSearchReveal) this.suppressSearchReveal()
-      } else {
-        this.expandedOverride.set(message, true)
-      }
-    } else if (isStandaloneCompactionDisclosure(message)) {
-      // The standalone card's surface default can be ON (fullscreen Full's
-      // master) or OFF (mouse-owned fullscreen Focus/Compact), so its click
-      // must flip the EFFECTIVE state. Writing `true` first would be a no-op
-      // under a bulk-ON master, and deleting a negative override would let the
-      // master reopen it — exactly the unclosable-card failure.
-      const expanded = this.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary())
-      if (expanded) {
-        this.expandedOverride.set(message, false)
-        if (revokesSearchReveal) this.suppressSearchReveal()
-      } else {
-        this.expandedOverride.set(message, true)
-      }
-    } else if (this.expandedOverride.get(message) === true) {
-      this.expandedOverride.delete(message)
-      if (revokesSearchReveal) this.suppressSearchReveal()
-      // A user-opened card that the one-shot plan inspection is ALSO forcing
-      // open: deleting the override alone would let the lease re-open it, so
-      // the explicit collapse revokes the lease too (first click collapses).
-      if (this.planInspection?.message === message) this.revokePlanInspectionLease()
-    } else if (this.forcesMessageExpandedTemporarily(message)) {
-      // The card is open only because of a temporary reveal: a click must
-      // collapse it explicitly (a deleted override would let the reveal
-      // re-open). Revoke ONLY the request that forces THIS card — a
-      // Plan-only card's collapse must not cancel an unrelated Search grant.
-      this.expandedOverride.set(message, false)
-      if (this.searchForcesMessageExpanded(message)) this.suppressSearchReveal()
-      if (this.planInspection?.message === message) this.revokePlanInspectionLease()
-    } else {
-      this.expandedOverride.set(message, true)
-    }
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages()
+    this.transcriptDisclosure.toggleMessageExpanded(message)
   }
 
-  /** The effective Run disclosure of one Workflow card: a temporary search
-   * reveal wins; otherwise the shared presentation policy resolves the user's
-   * choice against the current canonical facts. */
-  private workflowRunOpen(message: Extract<TranscriptMessage, { kind: 'workflow' }>): boolean {
-    if (this.searchForcesWorkflowRunOpen(message.runId)) return true
-    return effectiveWorkflowRunOpen(this.workflowDisclosure.get(message.runId), message)
-  }
 
-  /** The effective Phase disclosure; the PiTui search reveal still wins. */
-  private workflowPhaseOpen(runId: string, phaseKey: string, phase: WorkflowPhasePresentation): boolean {
-    if (this.searchForcesWorkflowPhaseOpen(runId, phaseKey)) return true
-    return effectiveWorkflowPhaseOpen(this.workflowDisclosure.get(runId), phase)
-  }
-
-  /** Toggle one Workflow Run disclosure (click on the run header). The
-   * choice is explicit and persists: ordinary live updates never override
-   * it (PR2 plan §7.4). */
-  private toggleWorkflowRun(runId: string): void {
-    const state = this.workflowDisclosure.get(runId)
-    if (state === undefined) return
-    const message = this.workflowMessageOf(runId)
-    if (message === undefined) return
-    state.userOpen = !(state.userOpen ?? this.workflowRunOpen(message))
-    // An explicit user toggle on the search-target card revokes the temporary
-    // reveal so the user's choice wins (the semantic match stays current).
-    if (this.searchTarget?.message === message) this.suppressSearchReveal()
-    this.workflowDisclosureRevision += 1
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages()
-  }
-
-  /** Toggle one Workflow Phase disclosure (click on the phase header). The
-   * choice is explicit and persists; closing and reopening the outer Run
-   * never clears it (PR2 plan §7.4/§16.3-12). */
-  private toggleWorkflowPhase(runId: string, phaseKey: string): void {
-    const state = this.workflowDisclosure.get(runId)?.phases.get(phaseKey)
-    if (state === undefined) return
-    const message = this.workflowMessageOf(runId)
-    if (message === undefined) return
-    const phase = workflowPhasePresentations(message.members).find(candidate => candidate.key === phaseKey)
-    if (phase === undefined) return
-    state.userOpen = !(state.userOpen ?? this.workflowPhaseOpen(runId, phaseKey, phase))
-    // Only a click on the TARGET'S OWN phase revokes the reveal: closing an
-    // unrelated phase must not hide the search target/context row.
-    if (this.searchTarget?.message === message && this.searchTargetPhaseKey() === phaseKey) this.suppressSearchReveal()
-    this.workflowDisclosureRevision += 1
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages()
-  }
-
-  /** Advance one Workflow run's presentation disclosure state. The shared
-   * policy owns the exact fact edges; PiTui keeps its local state map, the
-   * seen-snapshot comparison and its own render revision. */
-  private advanceWorkflowDisclosure(
-    message: Extract<TranscriptMessage, { kind: 'workflow' }>,
-  ): void {
-    const result = advanceWorkflowDisclosureState(this.workflowDisclosure.get(message.runId), message)
-    this.workflowDisclosure.set(message.runId, result.state)
-    if (result.choiceChanged) this.workflowDisclosureRevision += 1
-  }
-
-  /** Fold the Workflow disclosure transitions for the CURRENT transcript
-   * snapshot (called from {@link setTranscript}): each run's content
-   * snapshot is compared against the last-seen one, and only a real
-   * change (members array reference or run status) advances the state. */
-  private updateWorkflowDisclosure(messages: readonly TranscriptMessage[]): boolean {
-    let snapshotChanged = false
-    for (const message of messages) {
-      if (message.kind !== 'workflow') continue
-      const previous = this.workflowSeen.get(message.runId)
-      if (previous !== undefined && previous.members === message.members && previous.status === message.status) continue
-      snapshotChanged = true
-      this.workflowSeen.set(message.runId, { members: message.members, status: message.status })
-      this.advanceWorkflowDisclosure(message)
-    }
-    return snapshotChanged
-  }
 
   /** Dispatch one Workflow card hit (PR2 plan §12.4/§12.5): run/phase
    * headers toggle their disclosure; a running inline member and the
@@ -15354,10 +12974,10 @@ export class TuiApp {
   private handleWorkflowHit(hit: WorkflowHit): void {
     switch (hit.kind) {
       case 'run':
-        this.toggleWorkflowRun(hit.runId)
+        this.transcriptDisclosure.toggleWorkflowRun(hit.runId)
         return
       case 'phase':
-        this.toggleWorkflowPhase(hit.runId, hit.phaseKey)
+        this.transcriptDisclosure.toggleWorkflowPhase(hit.runId, hit.phaseKey)
         return
       case 'member': {
         const message = this.workflowMessageOf(hit.runId)
@@ -15409,8 +13029,6 @@ export class TuiApp {
     return undefined
   }
 
-  /** Drop all per-message expansion overrides (session-scoped state: a
-   * session switch must not leak the old session's click toggles). */
   clearSessionOverrides(): void {
     this.actionCardsHost.clearActionCardSubjectState(false)
     // The composer preview is session-scoped presentation: re-project the
@@ -15425,12 +13043,10 @@ export class TuiApp {
     // A session switch is a terminal-ownership boundary: a leased workspace
     // screen (Job OR Settings) is retired FIRST, through the same close path Esc
     // uses, so it can never keep consuming input or hold a pointer/copy lease
-    // across the switch. The Job lease is normally released by its Task Runtime
-    // owner; this is the ONE session-scoped choke point the hydration seam calls,
-    // so both leases are released here.
+    // across the switch.
     this.workspaceLeaseHost.closeLeasedWorkspaces('session switch')
-    this.clearFocusLiveHeightState()
-    this.expandedOverride.clear()
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptDisclosure.clearSessionOverrides()
     // The temporary search presentation is session-scoped too: a switched-in
     // session must never inherit the old session's reveal/highlight or hold
     // its message objects.
@@ -15444,109 +13060,25 @@ export class TuiApp {
     }
     this.searchSuppressedSubCalls.clear()
     this.searchMatchMessages = new Set()
-    this.searchSourceRegionsByMessage.clear()
-    // Pending-user disclosure is presentation-only ephemeral state too: a
-    // session switch must drop it with the lane it belongs to.
-    this.pendingUserExpanded.clear()
-    // A session switch is a pointer-gesture boundary too: the new session
-    // can reuse the same turn numbers AND the same todo dock/panel
-    // geometry, so an in-flight press from the old session must never
-    // resolve against the new session's projection (the per-object
-    // identity token already rejects message/activity transfers; the
-    // generic todo identities need this explicit cancellation). The todo
-    // click-coalescing window is equally session-scoped: a fresh click in
-    // the new session must never be swallowed by the old session's
-    // window.
+    // A session switch is a pointer-gesture boundary too.
     this.clearFullscreenPointerGestures()
     this.fullscreenPaintSnapshot = undefined
     this.todoClickCoalesceUntil = 0
-    // The Focus disclosures are session-scoped transient state too: a
-    // switched-in session must never inherit the old session's turn
-    // numbers (plan §16.3). The persisted Focus preference survives. The
-    // VIEWER-SCOPE STACK is equally session-scoped: it holds the old
-    // parent's disclosure snapshot while a subagent viewer is open, and a
-    // session swap must DISCARD it (never restore the old session's turns
-    // into the new one — the swap teardown's discardFocusViewerScope is
-    // then a no-op; see that method).
-    this.focusExpandedTurns.clear()
-    this.focusExpansionsStack.length = 0
-    // The Compact Work/cluster disclosures and their component caches are
-    // session-scoped too — a switched-in session must never inherit the old
-    // session's span owners (they hold the OLD message objects).
-    this.expandedWorkOwners.clear()
-    this.expandedContextClusterOwners.clear()
     this.openWorkRunMembers = new Set()
-    this.workComponents.clear()
-    this.contextClusterComponents.clear()
-    // The live Focus timer's shared phase/pause timeline is session-scoped
-    // too: its per-activity segments are keyed by activity object (so a new
-    // session cannot collide), but a stale pause window from the old session
-    // must never be subtracted from the new session's first live turn.
+    // The live Focus timer's shared phase/pause timeline is session-scoped too.
     this.focusTiming.resetSessionScope()
-    // The attachment collapse toggles are session-scoped too: a switched-in
-    // session's attachments start expanded (the click state must never leak).
-    this.collapsedOccurrences.clear()
-    // Image UX PR2: the image workspace (picker/Viewer) is a leased screen
-    // whose occurrences carry the OLD owner's immutable read scope. The
-    // physical-screen lease is already retired by `closeLeasedWorkspaces`
-    // above, so a switched-in session can never re-authorize that scope.
-    // The PTC sub-call disclosure state and its render-time hit map are
-    // session-scoped too: a switched-in session must never inherit the old
-    // session's subCallId expansions, and the old message objects must not
-    // be retained by the hit map.
-    this.subCallExpanded.clear()
-    this.searchSuppressedSubCalls.clear()
-    this.subCallHitsByMessage.clear()
-    this.subCallExpandedRevision += 1
-    // The one-shot plan inspection is session-scoped too: a switched-in
-    // session must never inherit the old session's located card or its lease.
+    // The one-shot plan inspection is session-scoped too.
     this.planInspection = undefined
     this.planReviewRegularReveal = false
     this.planReviewRevealPending = false
-    // The Workflow disclosure state, its seen-snapshots and its render-time
-    // hit map are session-scoped too: a switched-in session must never
-    // inherit the old session's run/phase choices or retain its messages.
-    this.workflowDisclosure.clear()
-    this.workflowSeen.clear()
-    this.workflowHitsByMessage.clear()
-    this.searchSourceRegionsByMessage.clear()
-    this.workflowDisclosureRevision += 1
+    this.transcriptProjection.clearSessionOverrides()
     // The per-message render cache is session-scoped too: old messages are
     // unreachable after a switch, so drop their cached components — with
-    // disposal so thumbnail loader subscriptions never leak (round-2
-    // finding 2).
-    this.disposeMessageComponents()
-    this.transcriptPresentationCommitted = false
+    // disposal so thumbnail loader subscriptions never leak.
+    this.transcriptProjection.disposeMessageComponents()
   }
 
-  /** Dispose every cached message component, then clear the cache. The
-   * component dispose is idempotent (thumbnails release their loader
-   * subscription once). */
-  private disposeMessageComponents(): void {
-    for (const entry of this.messageComponents.values()) {
-      const component = entry.component as { dispose?: () => void } | undefined
-      if (component?.dispose !== undefined) {
-        try {
-          component.dispose()
-        } catch {
-          // Best effort: a cached component's dispose must not break teardown.
-        }
-      }
-    }
-    this.messageComponents.clear()
-    // The candidate snapshot describes the disposed projection: drop it with
-    // the components whose image occurrences it references.
-    this.messageImageOccurrences.clear()
-    // PR2.5: the figure handles/bodies and the transient selection describe
-    // the disposed projection too; the viewer fence is retired by the
-    // workspace close at the same session-switch boundary. The epoch bump is
-    // what makes an A→B→A subject change expire every OLD handle even when the
-    // folder hands back the SAME message/publication objects on the return.
-    this.visualEpoch += 1
-    this.visualFigureHandles.clear()
-    this.visualAssistantBodies.clear()
-    this.visualSelection = undefined
-  }
+
 
   /** Show or clear plan mode: header + footer badges, a warning-tinted editor
    * border and the empty-draft composer hint (`Plan mode · describe the task`,
@@ -15631,9 +13163,9 @@ export class TuiApp {
     this.notifyTimer = setTimeout(() => {
       this.notifyTimer = undefined
       this.notifyText = ''
-      this.rebuildMessages()
+      this.transcriptProjection.rebuildMessages()
     }, this.notifyDurationMs)
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
   }
 
   /** Clear the transient notify line and its pending auto-clear timer.
@@ -15647,7 +13179,7 @@ export class TuiApp {
       clearTimeout(this.notifyTimer)
       this.notifyTimer = undefined
     }
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
   }
 
   /**
@@ -16002,7 +13534,7 @@ export class TuiApp {
       // Main-session local cards stay owned here but transcriptBlocks omits
       // them while the child viewer is active. Pending tail rows are subject-
       // scoped and are cleared before the child projection arrives.
-      this.pendingTailRows = []
+      this.transcriptProjection.clearPendingTailRows()
     } else if (isViewerAccessInteractive(resolveViewerAccess(currentViewer.mode, currentViewer.access))) {
       // Switching child: park the outgoing child's draft first.
       this.parkSubagentDraft(currentViewer.childSessionId)
@@ -16010,7 +13542,7 @@ export class TuiApp {
     this.viewerMode = mode
     this.actionCardsHost.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
-    if (enteringViewer) this.rebuildMessages()
+    if (enteringViewer) this.transcriptProjection.rebuildMessages()
     // M3-5 PR1: the display subject follows the viewer — StatusRuntime
     // resolves the child and commits the view section together with the
     // child's Session-owned sections in ONE atomic `commitDisplaySubject`
@@ -16101,22 +13633,22 @@ export class TuiApp {
       this.parkSideDraft(previous.sideSessionId)
     } else {
       this.mainDraftBeforeViewer = this.expandedSeatWireDraft()
-      this.pendingTailRows = []
+      this.transcriptProjection.clearPendingTailRows()
     }
     this.sideMode = mode
     if (previous?.sideSessionId !== mode.sideSessionId) this.inheritedHistoryFolded = true
     const nextMessages = this.computeDisplayedMessages()
     this.lastCommittedInheritedFolded = this.isInheritedHistoryFoldedActive()
     if (nextMessages !== this.messages) {
-      this.messages = nextMessages
+      this.transcriptProjection.setMessages(nextMessages)
       this.refreshTranscriptWindowHint()
       this.fullscreen?.resetTextSelection()
-      this.clearFocusLiveHeightState()
-      this.pruneTranscriptContainerDisclosuresToWindow()
+      this.transcriptViewport.clearFocusLiveHeightState()
+      this.transcriptDisclosure.pruneTranscriptContainerDisclosuresToWindow()
     }
     this.actionCardsHost.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
     const seat = this.seatEditor()
     seat.borderColor = color.accent
     const hint = this.events.lockedViewer === true ? '' : this.keybindings.keyHint('app.side.toggle')
@@ -16290,7 +13822,7 @@ export class TuiApp {
     // map and the scroll anchor all ride the measurement).
     if (this.welcomeCard.setHidden(presentation !== undefined)) {
       this.searchQualificationEpoch += 1
-      this.refreshMessageRows()
+      this.transcriptProjection.refreshMessageRows()
       this.requestRender()
     }
   }
@@ -16519,10 +14051,10 @@ export class TuiApp {
       this.workspaceRoot = facts.cwd
       // Path-bearing message components capture the root at construction;
       // discard them when a resumed/switched session changes its cwd.
-      this.disposeMessageComponents()
+      this.transcriptProjection.disposeMessageComponents()
     }
     this.welcomeCard.setFacts(facts)
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
     // Session identity mirrors into the extension snapshot (plan §7.2).
     // ALWAYS written, like `permission` below: the snapshot merge is PER FIELD,
     // so an OMITTED field kept the previous session's value alive — a switch to
@@ -16560,12 +14092,12 @@ export class TuiApp {
    */
   setWelcomeIdle(idle: boolean): void {
     this.welcomeCard.setIdle(idle)
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
   }
 
   setWelcomeWorkspace(workspace: import('./app/surface/display-seam.ts').DisplayWelcomeWorkspace | undefined): void {
     this.welcomeCard.setWorkspace(workspace)
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
   }
   /** The turn threshold at or above which collapsible PROCESS entries
    * (thinking/system/tool) expand under the Ctrl+O master. Memoized on the
@@ -16574,13 +14106,13 @@ export class TuiApp {
    * be quadratic on a long window. */
   private expandBoundary(): number {
     const memo = this.expandBoundaryMemo
-    if (memo !== undefined && memo.messages === this.messages && memo.master === this.transcriptDetailExpanded) {
+    if (memo !== undefined && memo.messages === this.messages && memo.master === this.transcriptDisclosure.isTranscriptDetailExpanded()) {
       return memo.boundary
     }
-    const boundary = !this.transcriptDetailExpanded || EXPAND_RECENT_TURNS <= 0
+    const boundary = !this.transcriptDisclosure.isTranscriptDetailExpanded() || EXPAND_RECENT_TURNS <= 0
       ? Number.POSITIVE_INFINITY
       : recentTurnThreshold(this.messages, EXPAND_RECENT_TURNS, ['thinking', 'system', 'tool'])
-    this.expandBoundaryMemo = { messages: this.messages, master: this.transcriptDetailExpanded, boundary }
+    this.expandBoundaryMemo = { messages: this.messages, master: this.transcriptDisclosure.isTranscriptDetailExpanded(), boundary }
     return boundary
   }
 
@@ -16591,20 +14123,15 @@ export class TuiApp {
    * to 0 and expands EVERY prompt, defeating the fold's whole purpose. */
   private userExpandBoundary(): number {
     const memo = this.userExpandBoundaryMemo
-    if (memo !== undefined && memo.messages === this.messages && memo.master === this.transcriptDetailExpanded) {
+    if (memo !== undefined && memo.messages === this.messages && memo.master === this.transcriptDisclosure.isTranscriptDetailExpanded()) {
       return memo.boundary
     }
-    const boundary = !this.transcriptDetailExpanded || EXPAND_RECENT_TURNS <= 0
+    const boundary = !this.transcriptDisclosure.isTranscriptDetailExpanded() || EXPAND_RECENT_TURNS <= 0
       ? Number.POSITIVE_INFINITY
       : recentTurnThreshold(this.messages, EXPAND_RECENT_TURNS, ['user'])
-    this.userExpandBoundaryMemo = { messages: this.messages, master: this.transcriptDetailExpanded, boundary }
+    this.userExpandBoundaryMemo = { messages: this.messages, master: this.transcriptDisclosure.isTranscriptDetailExpanded(), boundary }
     return boundary
   }
-
-
-
-  /** Persistent components per transcript message (stage J cache). */
-  private readonly messageComponents = new Map<TranscriptMessage, MessageComponentEntry>()
 
   /** The already-proven Agent-sender display names of the CURRENT presentation
    * subject (`senderSessionId` → name). Owned by the app/surface enrichment
@@ -18807,7 +16334,7 @@ export class TuiApp {
     if (!isFocusDisplayPreset(this.displayState.preset)) return false
     const turn = transcriptTurnOf(message)
     if (turn === undefined) return false
-    return this.focusExpandedTurns.has(turn) || this.isRegularCtrlOExpandedTurn(turn, boundary)
+    return this.transcriptDisclosure.focusExpandedTurns().has(turn) || this.isRegularCtrlOExpandedTurn(turn, boundary)
   }
 
   /** Regular + Focus + Ctrl+O: whether `turn` is a DERIVED recent Focus
@@ -18815,7 +16342,7 @@ export class TuiApp {
    * projection and isInsideExpandedFocus; never written into
    * focusExpandedTurns). Fullscreen never derives. */
   private isRegularCtrlOExpandedTurn(turn: number, boundary: number): boolean {
-    if (!isFocusDisplayPreset(this.displayState.preset) || this.fullscreen !== undefined || !this.transcriptDetailExpanded) return false
+    if (!isFocusDisplayPreset(this.displayState.preset) || this.fullscreen !== undefined || !this.transcriptDisclosure.isTranscriptDetailExpanded()) return false
     return Number.isFinite(boundary) && turn >= boundary
   }
 
@@ -18826,304 +16353,6 @@ export class TuiApp {
   private thinkingDisclosureAvailable(): boolean {
     if (this.fullscreen !== undefined) return true
     return this.keybindings.keyHint('app.transcript.toggleThinking') !== ''
-  }
-
-  /** The effective expansion of one Thinking block (the unified disclosure
-   * model, plan §6/§7): the per-message override wins when present — in
-   * FULLSCREEN that is a click or a search reveal; in REGULAR it is only
-   * ever a search reveal, because entering regular clears every
-   * fullscreen click override (see setFullscreen), so a stale per-card
-   * state can never surface there. Otherwise the shared bulk preference.
-   * Focus ON/OFF is irrelevant: there is exactly one Thinking detail
-   * state for the whole app. A surface without an operable owner fails
-   * open. */
-  private effectiveThinkingExpanded(
-    message: Extract<TranscriptMessage, { kind: 'thinking' }>,
-    ignoreSearch = false,
-  ): boolean {
-    if (!this.thinkingDisclosureAvailable()) return true
-    // The temporary search reveal wins over a stale explicit override while it
-    // is GRANTED (a new navigation re-opens the card); an explicit collapse
-    // revokes the grant instead of writing user state.
-    if (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)) return true
-    const override = this.expandedOverride.get(message)
-    if (override !== undefined) return override
-    return this.thinkingExpanded
-  }
-
-  /** Whether a settled surfaced-interaction card (question / Plan review) must
-   * fail open/full on THIS surface. Fullscreen Focus owns the card through the
-   * mouse, so its disclosure is independent of the root; regular Focus has NO
-   * per-card owner independent of the Focus root (Ctrl+O drives BOTH the root
-   * and the tool-detail master), so the card always renders full rather than a
-   * disclosure state the root would drive indirectly. Compact/Full are
-   * unchanged — their own capability already applies. */
-  private surfacedInteractionFailsOpen(message: TranscriptMessage): boolean {
-    return this.fullscreen === undefined
-      && isFocusDisplayPreset(this.displayState.preset)
-      && isSurfacedInteractionTool(message)
-  }
-
-  /** The effective expansion of one foldable message (plan §9/§33),
-   * SURFACE-ADAPTIVE: Thinking is its OWN disclosure — a compact/full
-   * detail level controlled by Alt+T (bulk) plus per-card overrides
-   * (fullscreen clicks, search reveals); Ctrl+O never touches it. Inside
-   * an expanded Focus Thought a NON-Thinking SECONDARY card is compact
-   * unless its per-card override says otherwise in FULLSCREEN (the mouse
-   * fine-inspection mode), while in REGULAR ANY expanded root —
-   * Ctrl+O-derived or manually revealed — full-reveals its non-Thinking
-   * process (no mouse, so no dead compact affordances). Every other
-   * context keeps the existing rule. */
-  private effectiveMessageExpanded(
-    message: TranscriptMessage,
-    boundary: number,
-    userBoundary: number,
-    ignoreSearch = false,
-  ): boolean {
-    if (message.kind === 'thinking') {
-      return this.effectiveThinkingExpanded(message, ignoreSearch)
-    }
-    // DELIVERED FILES own their disclosure through a SEPARATE capability: the
-    // `/deliverables` browser is a real owner even when the process-fold key
-    // is disabled, so this branch must resolve BEFORE the generic capability
-    // gate below. Its three cases are: master-owned (Ctrl+O on this surface),
-    // command-owned (the browser capability exists), and no operable owner
-    // (fail open).
-    if (isDeliveredFilesDisclosureCandidate(message)) {
-      const masterOwned = this.deliveredFilesMasterOwned()
-      const commandOwned = this.deliveredFilesEntryAvailable()
-      // Neither an operable Ctrl+O owner NOR the browser command exists: the
-      // tail FAILS OPEN rather than hiding files behind a dead entry.
-      if (!masterOwned && !commandOwned) return true
-      if (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)) return true
-      // A per-card override is a MASTER-owned durable choice: on a surface
-      // whose Ctrl+O owns something else it has no operator, so it must never
-      // silently expand the tail there (that leaves a permanent expansion with
-      // no affordance to undo it).
-      if (masterOwned) {
-        const override = this.expandedOverride.get(message)
-        if (override !== undefined) return override
-        return message.turn >= boundary
-      }
-      // Command-owned: the folded four until the browser opens or a search
-      // reveals a hidden match (never promoted into a durable override).
-      return false
-    }
-    // The capability decides BEFORE any renderer builds a folded view: a
-    // surface with no operable disclosure action (regular without an effective
-    // expand key) presents every fold in full, so no hidden count, marker or
-    // search geometry is ever produced for a key that cannot operate it.
-    if (!this.messageFoldDisclosureAvailable()) return true
-    // A settled surfaced-interaction card is NOT a Thought-owned secondary:
-    // regular Focus has no card owner independent of the Focus root, so it
-    // fails open/full instead of following the root (fullscreen keeps its
-    // mouse-owned per-card disclosure below).
-    if (this.surfacedInteractionFailsOpen(message)) return true
-    if (isUserMessageDisclosureCandidate(message)) {
-      // Long user disclosure follows its OWN recent-USER-turn boundary where
-      // Ctrl+O owns the expand master (regular AND fullscreen without Focus),
-      // with the per-message override (a fullscreen marker click or a search
-      // reveal) winning when set. Fullscreen Focus owns Ctrl+O as the
-      // Thought-root bulk, so the boundary must NOT apply there: a persisted
-      // `transcriptDetailExpanded` from an earlier surface would otherwise leak an
-      // expansion into a surface whose only expand affordance is the compact
-      // marker.
-      // The temporary search reveal wins over a stale explicit override while
-      // it is GRANTED (a new navigation re-opens the card); an explicit
-      // collapse revokes the grant instead of writing user state.
-      if (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)) return true
-      const override = this.expandedOverride.get(message)
-      if (override !== undefined) return override
-      if (this.fullscreen !== undefined && isFocusDisplayPreset(this.displayState.preset)) return false
-      return message.turn >= userBoundary
-    }
-    // A member of an OPEN Work run (Compact, or nested Work inside an expanded
-    // Focus Thought). Regular has no mouse, so the open run full-reveals its own
-    // process detail — there is never a dead `(ctrl+o to expand)` card whose
-    // key actually collapses the Work span. Fullscreen keeps the mouse-owned
-    // per-card disclosure (plus the temporary search reveal, which never writes
-    // the user override).
-    if ('turn' in message && this.openWorkRunMembers.has(message)) {
-      if (this.fullscreen !== undefined) {
-        return this.expandedOverride.get(message) === true
-          || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-      }
-      return true
-    }
-    if ('turn' in message && this.isInsideExpandedFocus(message, boundary) && isFocusSecondaryDisclosure(message)) {
-      if (this.fullscreen !== undefined) {
-        // Fullscreen: explicit secondary disclosure only (plus the temporary
-        // search reveal, which never writes the user override).
-        return this.expandedOverride.get(message) === true
-          || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-      }
-      // Regular: no mouse, so no compact secondary affordance — ANY
-      // expanded Focus root (Ctrl+O-derived OR manually revealed /
-      // search / viewer restore) full-reveals its non-Thinking process.
-      // There is never a dead `(ctrl+o to expand)` card that Ctrl+O
-      // cannot open.
-      return true
-    }
-    return this.existingMessageExpandedRule(message, boundary, ignoreSearch)
-  }
-
-  /** The pre-secondary expansion rule: LOCAL `!`/`!!` shell cards read the
-   * master Ctrl+O switch (never the unbounded turn marker — a long log
-   * would fill the TUI); every other foldable card reads the recent-turn
-   * boundary or its per-card override. Thinking is NOT in the foldable
-   * set here: Ctrl+O owns tool/system/compaction detail, Alt+T owns
-   * Thinking detail (plan §2.4/§18). */
-  private existingMessageExpandedRule(message: TranscriptMessage, boundary: number, ignoreSearch = false): boolean {
-    if (isLocalShellCard(message)) {
-      // In FULLSCREEN Focus the Ctrl+O master is NOT consulted (Ctrl+O
-      // owns the Thought-root bulk there — documented): a local card
-      // keeps its folded state unless the MOUSE full-revealed it (the
-      // per-card override still wins) or the temporary search target
-      // reveals it.
-      if (this.fullscreen !== undefined && isFocusDisplayPreset(this.displayState.preset)) {
-        return this.expandedOverride.get(message) === true
-          || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-      }
-      return this.transcriptDetailExpanded
-        || this.expandedOverride.get(message) === true
-        || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-    }
-    // A COMMAND owns its own standalone disclosure, independent of the
-    // Focus root (post-PR166 plan §11): outside fullscreen Focus the
-    // ordinary transcript-detail master (Ctrl+O) owns the bulk default —
-    // exactly like a LOCAL `!` shell card — with the per-card click override
-    // and the temporary search reveal layering on top. In fullscreen Focus
-    // only the per-card click and the search reveal apply (Ctrl+O owns the
-    // Thought-root bulk there).
-    if (message.kind === 'command') {
-      if (this.fullscreen !== undefined && isFocusDisplayPreset(this.displayState.preset)) {
-        return this.expandedOverride.get(message) === true
-          || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-      }
-      return this.transcriptDetailExpanded
-        || this.expandedOverride.get(message) === true
-        || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-    }
-    // A compaction row WITHOUT an admitted numeric turn is standalone control
-    // evidence (a real upstream `turn: null` transaction, or an unprovable
-    // fragment). Its per-card owner must agree with the card's actual click
-    // action: a granted search reveal first (a new navigation re-opens), then
-    // the explicit card choice INCLUDING false, then the surface default. The
-    // negative choice is what lets a click close the card while a bulk master
-    // stays ON; a bare OR of the master would make the card unclosable.
-    if (isStandaloneCompactionDisclosure(message)) {
-      if (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)) return true
-      const override = this.expandedOverride.get(message)
-      if (this.fullscreen !== undefined) {
-        // Fullscreen keeps the card's explicit positive OR negative choice;
-        // the Full master is only the bulk default beneath it. Focus/Compact
-        // have no generic master for this card and start folded.
-        if (override !== undefined) return override
-        return this.transcriptDetailExpanded
-          && this.displayState.preset !== 'compact'
-          && !isFocusDisplayPreset(this.displayState.preset)
-      }
-      // Regular has ONE operable keyboard master for this card. A negative
-      // choice parked by a fullscreen click is not an active veto here: the
-      // master expansion must open it on the first press (a positive choice,
-      // e.g. a real search dismissal, may still open it while the master is
-      // off). The existing collapse normalization clears the parked override.
-      return this.transcriptDetailExpanded || override === true
-    }
-    // A numeric compaction keeps the existing recent-turn Context rule.
-    if (message.kind === 'compaction' && message.turn !== undefined) {
-      return message.turn >= boundary
-        || this.expandedOverride.get(message) === true
-        || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message))
-    }
-    return (message.kind === 'system' || message.kind === 'tool')
-      && (message.turn >= boundary
-        || this.expandedOverride.get(message) === true
-        || (!ignoreSearch && this.forcesMessageExpandedTemporarily(message)))
-  }
-
-  /**
-   * Get (or rebuild) the component for one message at this fold boundary.
-   * Unchanged messages reuse their component instance, so the fork's
-   * text-identity render caches (Text/Markdown key on `text === cachedText`
-   * and width) hit on every frame: markdown is not re-parsed and heights
-   * are not recomputed for content that did not change. The cache is
-   * invalidated lazily per key: fold boundary, theme revision, expanded
-   * state, and the message's own content — plus wholesale on session
-   * switch (clearSessionOverrides).
-   */
-  /** The surface-adaptive render state of one foldable message: the
-   * effective expansion, the full-reveal flag (tool bodies / large
-   * diffs) and the fold-hint owner (click / ctrl+o / alt+t). Computed
-   * ONCE per componentForMessage call and PART OF THE RENDER-CACHE
-   * IDENTITY — a Focus toggle or a surface switch must rebuild the
-   * component when any of these change, even when the message content
-   * and the boundary are unchanged (review finding: fullReveal and the
-   * fold-hint owner were not cached, so `Ctrl+O ON → /focus on` reused
-   * the capped diff component). */
-  private messageRenderState(
-    message: TranscriptMessage,
-    boundary: number,
-    userBoundary: number,
-  ): { expanded: boolean; fullReveal: boolean; expandHint: ExpandHint; deliverableSurface: string; actionCardSurface: string } {
-    const expanded = this.effectiveMessageExpanded(message, boundary, userBoundary)
-    const insideFocusSecondary = 'turn' in message
-      && this.isInsideExpandedFocus(message, boundary)
-      && isFocusSecondaryDisclosure(message)
-    // A member of an OPEN Work run (Compact, or nested Work inside an expanded
-    // Focus Thought): regular full-reveals it (no affordance at all),
-    // fullscreen offers the mouse click.
-    const insideOpenWorkRun = message.kind !== 'thinking'
-      && 'turn' in message
-      && this.openWorkRunMembers.has(message)
-    // The fold-hint OWNER (plan §12): Thinking is thinking-owned in
-    // regular and click-owned in fullscreen; fullscreen Focus SECONDARY
-    // cards and fullscreen Compact Work members are click-owned; every other
-    // fold is fold-owned. A regular Focus non-Thinking secondary and a
-    // regular Compact Work member are ALWAYS full — no hint. The owner is
-    // SEMANTIC (never a physical key — the rendered copy resolves the
-    // EFFECTIVE key through the keymap).
-    const expandHint: ExpandHint = message.kind === 'thinking'
-      ? (this.fullscreen !== undefined ? 'click' : (this.thinkingDisclosureAvailable() ? 'thinking' : undefined))
-      : isUserMessageDisclosureCandidate(message)
-        // Long user disclosure is a turn-foundation fold. The owner is part
-        // of the cache identity so the marker label follows the surface:
-        // regular is the Ctrl+O recent-turn master; fullscreen offers the
-        // compact-marker click AND (without Focus, where Ctrl+O is still the
-        // expand master) the effective key. Inside a fullscreen Focus,
-        // Ctrl+O owns the Thought-root bulk, so the label is click-only —
-        // never a dead key hint.
-        ? this.userFoldHint()
-        : this.surfacedInteractionFailsOpen(message)
-          // Fail-open surface: the card is always full, so it advertises no
-          // fold hint (never a Ctrl+O hint that would actually drive the root).
-          ? undefined
-          : insideFocusSecondary || insideOpenWorkRun
-            ? (this.fullscreen !== undefined ? 'click' : undefined)
-            : isStandaloneCompactionDisclosure(message) && this.fullscreen !== undefined
-              ? 'click'
-              : isFoldableMessageDisclosure(message) ? this.ordinaryFoldHint() : undefined
-    // The FULL-REVEAL flag for tool bodies (large diffs): true for the
-    // per-card override AND for any REGULAR expanded root (the surface
-    // contract — no mouse, so a capped diff would be unreadable); fullscreen
-    // keeps the per-card override semantics.
-    const fullReveal = this.expandedOverride.get(message) === true
-      || this.forcesMessageExpandedTemporarily(message)
-      || !this.messageFoldDisclosureAvailable()
-      || this.surfacedInteractionFailsOpen(message)
-      || (this.fullscreen === undefined && (insideFocusSecondary || insideOpenWorkRun))
-    // The delivered tail's PAINTED actions depend on the surface (a real
-    // pointer owner needs the AltScreen) and on whether the browser
-    // capability exists. The path labels are relativized against the CURRENT
-    // display subject's workspace, so a viewer's root is a render input too.
-    // All three are part of the cache identity.
-    const deliverableSurface = (message.kind === 'assistant' && (message.deliverables?.length ?? 0) > 0)
-      ? `${this.deliveredFilesPointerOwned() ? 'pointer' : 'plain'}:${this.deliveredFilesEntryAvailable() ? 'command' : 'none'}:${this.displayWorkspaceRoot() ?? ''}`
-      : ''
-    const actionCardSurface = message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined
-      ? `${this.fullscreen === undefined ? 'regular' : 'fullscreen'}:${this.actionCardsHost.hasActionCardPort ? 'live' : 'readonly'}`
-      : ''
-    return { expanded, fullReveal, expandHint, deliverableSurface, actionCardSurface }
   }
 
   /** Thin delegate to the migrated message renderer (Phase 2A). */
@@ -19193,40 +16422,11 @@ export class TuiApp {
     return agentContextSenderName(message, this.contextSenderLabels)
   }
 
-  /** The block-relative row spans of every PTC sub-call header inside one
-   * tool card, mirroring {@link renderSubCall}'s layout exactly (header
-   * row, then the expanded body rows, then grandchildren). Keyed by the
-   * durable subCallId so live updates, replay and sibling insertion never
-   * shift the disclosure state. */
-  /** Toggle one PTC sub-call body's disclosure (mouse click on its header
-   * row). The state is keyed by the durable subCallId. */
   private toggleSubCallExpanded(subCallId: string): void {
-    // Capture BOTH temporary forces BEFORE mutating: a sub-call can be open
-    // because the user expanded it earlier, the search target's path covers
-    // it, and/or the plan inspection opened it. Each request owns its own
-    // suppression record: an explicit collapse suppresses the search request
-    // for that child and revokes the plan lease (the lease never keeps forcing
-    // a container the user just collapsed), never mixing the two states.
-    const planForced = this.planInspection?.subCallId === subCallId
-    const searchForced = this.searchForcesSubCall(subCallId)
-    if (this.subCallExpanded.has(subCallId)) {
-      this.subCallExpanded.delete(subCallId)
-      if (searchForced) this.searchSuppressedSubCalls.add(subCallId)
-      if (planForced) this.revokePlanInspectionLease()
-    } else if (planForced) {
-      if (searchForced) this.searchSuppressedSubCalls.add(subCallId)
-      this.revokePlanInspectionLease()
-    } else if (searchForced) {
-      // The body is open only because of the search navigation: an explicit
-      // click collapses just that sub-call for the rest of that search.
-      this.searchSuppressedSubCalls.add(subCallId)
-    } else {
-      this.subCallExpanded.add(subCallId)
-    }
-    this.subCallExpandedRevision += 1
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages()
+    this.transcriptDisclosure.toggleSubCallExpanded(subCallId)
   }
+
+
 
   /** Request a render on the active screen. Public so in-place submenu
    * components (async content swaps) can trigger the next frame. `force`
@@ -19284,8 +16484,8 @@ export class TuiApp {
           const revision = this.renderers.revisionOf()
           if (revision === this.lastRendererRevision) break
           this.lastRendererRevision = revision
-          this.clearFocusLiveHeightState()
-          this.rebuildMessages()
+          this.transcriptViewport.clearFocusLiveHeightState()
+          this.transcriptProjection.rebuildMessages()
         }
       } finally {
         this.reconcilingRendererRevision = false
@@ -19339,7 +16539,7 @@ export class TuiApp {
       }
       if (widthChanged) {
         this.lastTranscriptWidth = width
-        if (this.messageRows.length > 0) this.rebuildMessages()
+        if (this.messageRows.length > 0) this.transcriptProjection.rebuildMessages()
         // Both the header and the subject bar bake their width-aware
         // truncation at setText time: a width change must re-project them at
         // the new width on this same geometry pass, independent of whether an
@@ -19725,67 +16925,33 @@ export class TuiApp {
     this.rebuildTodoPanel(this.terminal.columns)
   }
 
-  /** Whether Thinking blocks currently render FULL (true) or COMPACT with
-   * a preview (false). The single Thinking disclosure preference — shared
-   * by Focus ON/OFF and both surfaces (plan §5.2). */
   isThinkingExpanded(): boolean {
-    return this.thinkingExpanded
+    return this.transcriptDisclosure.isThinkingExpanded()
   }
 
-  /** Set the Thinking detail bulk preference directly (the declarative
-   * surface — `/settings` uses this; Alt+T uses the toggle). Clears
-   * every per-card Thinking override FIRST, exactly like Alt+T: a
-   * declarative value is a bulk statement ("all Thinking at this level"),
-   * so a stale fullscreen click or search reveal must never partially
-   * counteract it (review finding). Repaints even when the value is
-   * unchanged, if the clear changed any effective state. */
   setThinkingExpanded(expanded: boolean): void {
-    const hadOverrides = this.clearThinkingExpansionOverrides()
-    if (this.thinkingExpanded === expanded && !hadOverrides) return
-    this.clearFocusLiveHeightState()
-    this.thinkingExpanded = expanded
-    this.rebuildMessages()
+    const hadOverrides = this.transcriptDisclosure.clearThinkingExpansionOverrides()
+    if (this.transcriptDisclosure.isThinkingExpanded() === expanded && !hadOverrides) return
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptDisclosure.setThinkingExpandedValue(expanded)
+    this.transcriptProjection.rebuildMessages()
     // A runtime-only Settings row reads this fact through the pull snapshot.
     this.refreshSettingsWorkspaceFacts()
     this.requestRender()
   }
 
-  /** Drop every per-message Thinking override. Alt+T calls this FIRST so
-   * the bulk toggle is never partially counteracted by stale per-card
-   * states (plan §9): the user asked for ALL Thinking at one detail
-   * level, so old click/search overrides must not survive. Also used by
-   * the fullscreen → regular transition (plan §6.2's preferred cleanup:
-   * regular must never re-read a fullscreen click state) and by the
-   * declarative /settings setter. Iterates the OVERRIDE MAP — the
-   * visible transcript is windowed, so a clicked card that scrolled out
-   * of the window must still be reset (a later search jump or window
-   * restore must never resurrect a stale per-card state).
-   * @returns whether any override was removed (the caller must repaint
-   *   when true, even if the bulk value did not change). */
-  private clearThinkingExpansionOverrides(): boolean {
-    let removed = false
-    for (const message of this.expandedOverride.keys()) {
-      if (message.kind !== 'thinking') continue
-      this.expandedOverride.delete(message)
-      removed = true
-    }
-    return removed
-  }
-
-  /** Alt+T: bulk collapse/expand every Thinking block (the disclosure
-   * owner). Clears per-message overrides first so the outcome is
-   * predictable: Alt+T expand → ALL Thinking full; Alt+T collapse →
-   * ALL Thinking compact (plan §9). */
   toggleThinkingExpanded(): boolean {
-    this.clearThinkingExpansionOverrides()
-    this.clearFocusLiveHeightState()
-    this.thinkingExpanded = !this.thinkingExpanded
+    this.transcriptDisclosure.clearThinkingExpansionOverrides()
+    this.transcriptViewport.clearFocusLiveHeightState()
+    const expanded = this.transcriptDisclosure.toggleThinkingExpandedValue()
     // An explicit collapse of the Thinking DETAIL revokes the temporary search
     // reveal of a Thinking target (an expand keeps it redundant).
-    if (!this.thinkingExpanded && this.searchTarget?.message.kind === 'thinking') this.suppressSearchReveal()
-    this.rebuildMessages()
-    return this.thinkingExpanded
+    if (!expanded && this.searchTarget?.message.kind === 'thinking') this.suppressSearchReveal()
+    this.transcriptProjection.rebuildMessages()
+    return expanded
   }
+
+
 
   /** The todo summary line text (`☑ N active · first`), or '' when the
    * list is empty or the panel is expanded (the summary would sit on the
@@ -19935,7 +17101,7 @@ export class TuiApp {
       const turn = 'turn' in message ? message.turn : undefined
       if (turn === undefined || seen.has(turn)) continue
       seen.add(turn)
-      const turnActivity = this.turnActivities.get(turn)
+      const turnActivity = this.transcriptProjection.turnActivities.get(turn)
       if (turnActivity === undefined) continue
       this.focusTiming.observe(turnActivity, phase, now)
       if (!turnActivity.completed) observedLive = true
@@ -20379,7 +17545,7 @@ export class TuiApp {
   setQueueItems(items: readonly QueueItem[], running?: boolean): void {
     this.setPendingInputPresentation({
       queued: items,
-      tail: this.pendingTailRows,
+      tail: this.transcriptProjection.pendingTailRows(),
       running: running ?? true,
     })
   }
@@ -20394,28 +17560,16 @@ export class TuiApp {
    * exact transient blank/duplicate frame this handoff exists to remove.
    */
   setPendingInputPresentation(presentation: PendingInputPresentation): void {
-    const tailChanged = this.pendingTailRows.length !== presentation.tail.length
-      || this.pendingTailRows.some((row, index) => !samePendingTailRow(row, presentation.tail[index]!))
+    const tailRowsChanged = this.transcriptProjection.setPendingTailRows(presentation.tail)
+    const tailChanged = tailRowsChanged
       || (presentation.tail.length > 0 && this.queueRunning !== presentation.running)
     this.queueItems = presentation.queued
-    this.pendingTailRows = presentation.tail
     this.queueRunning = presentation.running
     // Prune the presentation-only disclosure state to the LIVE pending keys
     // (plan §16): a steering row that left the lane (its durable message
     // materialized, or the occurrence settled) must not accumulate stale
-    // rpc/id state for the life of the session. The identity is the stable
-    // pending key, so a local echo whose authoritative occurrence replaces it
-    // keeps its explicit disclosure state.
-    if (this.pendingUserExpanded.size > 0) {
-      const liveKeys = new Set(
-        presentation.tail
-          .filter(item => item.kind === 'user')
-          .map(item => pendingUserDisclosureKey(item.row)),
-      )
-      for (const key of [...this.pendingUserExpanded.keys()]) {
-        if (!liveKeys.has(key)) this.pendingUserExpanded.delete(key)
-      }
-    }
+    // rpc/id state for the life of the session.
+    this.transcriptDisclosure.prunePendingUserExpanded(presentation.tail)
     // The activity notify re-renders the footer.
     this.projectActivity()
     this.renderQueuePane()
@@ -20425,7 +17579,7 @@ export class TuiApp {
     }
     // Commit a changed tail with the queue in the same frame. Unrelated
     // pending refreshes must not bypass the coalesced transcript publication.
-    if (tailChanged) this.rebuildMessages()
+    if (tailChanged) this.transcriptProjection.rebuildMessages()
     this.syncExtensionState()
   }
 
@@ -21766,7 +18920,7 @@ export class TuiApp {
    * through the Thought-root bulk).
    */
   private regularBulkOwnsTurn(turn: number): boolean {
-    if (this.fullscreen !== undefined || !this.transcriptDetailExpanded) return false
+    if (this.fullscreen !== undefined || !this.transcriptDisclosure.isTranscriptDetailExpanded()) return false
     return turn >= this.expandBoundary()
   }
 
@@ -21826,10 +18980,10 @@ export class TuiApp {
    * other surface follows the Ctrl+O master exactly like a recent durable
    * user prompt. */
   private pendingUserExpandedState(row: PendingUserRow): boolean {
-    const override = this.pendingUserExpanded.get(pendingUserDisclosureKey(row))
+    const override = this.transcriptDisclosure.pendingUserExpandedOf(pendingUserDisclosureKey(row))
     if (override !== undefined) return override
     if (this.fullscreen !== undefined && isFocusDisplayPreset(this.displayState.preset)) return false
-    return this.transcriptDetailExpanded
+    return this.transcriptDisclosure.isTranscriptDetailExpanded()
   }
 
   /** Build the ephemeral pending-user component for this surface. A text-only
@@ -22385,36 +19539,11 @@ export class TuiApp {
     return this.workspaceLeaseHost.workspaceLeaseForTest()
   }
 
-  /**
-   * The image occurrences of the CURRENT mounted transcript batch, in
-   * projection order (mounted message order + each message's render order) —
-   * the ONE `/view-image` candidate source and the currentness check for a
-   * candidate opened from an older list snapshot. Only actually rendered
-   * occurrences are recorded (a folded Tool card / hidden Focus Work member /
-   * open opaque marker records none).
-   */
   private mountedImageOccurrences(): TranscriptImageOccurrence[] {
-    const occurrences: TranscriptImageOccurrence[] = []
-    for (const block of this.mountedTranscriptBlocks) {
-      if (block.block.kind !== 'message') continue
-      const rendered = this.messageImageOccurrences.get(block.block.message)
-      if (rendered !== undefined) occurrences.push(...rendered)
-    }
-    return occurrences
+    return this.transcriptProjection.mountedImageOccurrences()
   }
 
-  /** One occurrence of the CURRENT mounted batch, matched by its identity
-   * (message OBJECT + source image ordinal) — never by attachment id or file
-   * name. `undefined` means the candidate left the mounted window. */
-  private mountedImageOccurrence(
-    message: TranscriptMessage,
-    imageIndex: number,
-  ): TranscriptImageOccurrence | undefined {
-    const mounted = this.mountedTranscriptBlocks.some(block =>
-      block.block.kind === 'message' && block.block.message === message)
-    if (!mounted) return undefined
-    return this.messageImageOccurrences.get(message)?.find(occurrence => occurrence.imageIndex === imageIndex)
-  }
+
 
   /** A workspace lease must be idle and unclaimed (the shared lease primitive
    * re-asserts exactly these conditions before the physical switch). */
@@ -22448,7 +19577,7 @@ export class TuiApp {
    * window/session change does not.
    */
   private visualSourceCurrent(handle: TranscriptVisualHandle): boolean {
-    if (handle.generation !== this.visualEpoch) return false
+    if (handle.generation !== this.transcriptProjection.visualEpoch) return false
     if (!this.visualAssistantBodies.has(handle.message)) return false
     const publications = assistantVisualPresentation(handle.message)?.publications
     if (publications === undefined) return false
@@ -22492,7 +19621,7 @@ export class TuiApp {
     if (selection === undefined) return undefined
     const handle = this.currentVisualHandle(selection.message, selection.ref)
     if (handle === undefined) {
-      this.visualSelection = undefined
+      this.transcriptProjection.clearVisualSelection()
       this.requestRender()
       return undefined
     }
@@ -22512,7 +19641,7 @@ export class TuiApp {
       : handles.findIndex(handle => handle.message === selection.message && handle.ref === selection.ref)
     const next = (current + 1) % handles.length
     const handle = handles[next]!
-    this.visualSelection = { message: handle.message, ref: handle.ref }
+    this.transcriptProjection.selectVisual(handle.message, handle.ref)
     this.requestRender()
     this.notify(`Selected ${next + 1}/${handles.length} · ${handle.publication.source.title}`, 'info')
     return true
@@ -22740,7 +19869,7 @@ export class TuiApp {
     // it, so a theme switch would leave its ANSI-baked text in the OLD
     // palette. Drop the cache here.
     this.welcomeCard.invalidate()
-    this.rebuildMessages()
+    this.transcriptProjection.rebuildMessages()
     // Extension outlets re-render with the live palette (theme revision).
     this.extensionHost?.refreshOutlets()
     this.renderHeader()
@@ -23373,7 +20502,7 @@ export class TuiApp {
     // (the user is asking to see the plan again). The collapse marker is
     // dropped here; a collapse made DURING the new reading lease still wins
     // (the reveal predicates honor it), so a repaint never fights the user.
-    if (this.expandedOverride.get(card) === false) this.expandedOverride.delete(card)
+    if (this.expandedOverride.get(card) === false) this.transcriptDisclosure.deleteExpandedOverride(card)
     // A plan View never edits the SEARCH request's suppression record: a child
     // the user collapsed under search stays collapsed for search after this
     // lease ends (the plan lease ignores that record while it is active).
@@ -23384,8 +20513,8 @@ export class TuiApp {
       : { message: card, subCallId: ptcSubCallId }
     this.planReviewRegularReveal = false
     this.planReviewRevealPending = false
-    this.clearFocusLiveHeightState()
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptViewport.clearFocusLiveHeightState()
+    this.transcriptProjection.rebuildMessages('focus-disclosure')
     // Prove the target's real rendered row in the fresh row map; a failure
     // ROLLS THE PRESENTATION BACK so the fallback inherits nothing.
     let docRow = 0
@@ -23424,7 +20553,7 @@ export class TuiApp {
   private releasePlanInspectionReveal(): void {
     if (this.planInspection === undefined) return
     this.revokePlanInspectionLease()
-    this.rebuildMessages('focus-disclosure')
+    this.transcriptProjection.rebuildMessages('focus-disclosure')
   }
 
   /** Drop the one-shot plan inspection lease WITHOUT rebuilding: callers that
@@ -23438,7 +20567,7 @@ export class TuiApp {
     // The search navigation's explicit collapses are a DIFFERENT request's
     // state and survive a plan View/reading/settlement untouched (the plan
     // lease writes no search suppression of its own).
-    this.clearFocusLiveHeightState()
+    this.transcriptViewport.clearFocusLiveHeightState()
   }
 
   /** The ONE-SHOT plan inspection presentation (FR7 A4): the card the current
@@ -23604,8 +20733,8 @@ export class TuiApp {
       ? { message: located.card }
       : { message: located.card, subCallId: located.ptcSubCallId }
     this.planReviewRegularReveal = true
-    this.clearFocusLiveHeightState()
-    if (rebuild) this.rebuildMessages('focus-disclosure')
+    this.transcriptViewport.clearFocusLiveHeightState()
+    if (rebuild) this.transcriptProjection.rebuildMessages('focus-disclosure')
   }
 
   private syncPlanReviewRevealToSurface(): void {
@@ -23647,7 +20776,7 @@ export class TuiApp {
         if (!this.planReviewTargetAdmitted(state, state.status?.reviewSessionId)) return false
         const located = this.locatePlanCard(callId)
         if (located === undefined) return false
-        return this.effectiveMessageExpanded(located.card, this.expandBoundary(), this.userExpandBoundary())
+        return this.transcriptDisclosure.effectiveMessageExpanded(located.card, this.expandBoundary(), this.userExpandBoundary())
       },
     })
     state.flow.onPlanReadingScroll = (direction, page) => {

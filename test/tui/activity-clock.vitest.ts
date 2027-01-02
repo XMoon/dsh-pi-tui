@@ -857,14 +857,16 @@ test('the settled Tool keeps counting through a real silent wait, then the assis
   // directly when the rows are dirty). Patched through the instance with the
   // UNBOUND prototype function + an explicit receiver (never `.bind`), and
   // restored by deleting the own property so the prototype identity is intact.
-  const appInternals = app as unknown as { refreshMessageRows(): void }
-  const originalRefreshMessageRows = appInternals.refreshMessageRows
+  const projection = (app as unknown as {
+    transcriptProjection: { refreshMessageRows(): void }
+  }).transcriptProjection
+  const originalRefreshMessageRows = projection.refreshMessageRows
   let rowMapRefreshes = 0
-  appInternals.refreshMessageRows = function (this: unknown): void {
+  projection.refreshMessageRows = function (this: unknown): void {
     rowMapRefreshes += 1
     originalRefreshMessageRows.call(this)
   }
-  t.onTestFinished(() => { delete (app as unknown as Record<string, unknown>)['refreshMessageRows'] })
+  t.onTestFinished(() => { delete (projection as unknown as Record<string, unknown>)['refreshMessageRows'] })
   const seconds = (): number => durationSeconds(strip(vt.getViewport().join('\n')))
 
   // L1 fold (the production sidecar evidence) → the production TUI commit.
