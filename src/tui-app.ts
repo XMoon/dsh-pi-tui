@@ -29,7 +29,6 @@ import {
   TuiAltScreen,
   TuiMainScreen,
   VStack,
-  Input,
   getKeybindings,
   isKeyRelease,
   isKeyRepeat,
@@ -61,10 +60,6 @@ import {
   legacySelectionRowsForText,
   prefixedSelectionRows,
 } from './tui/components/transcript/selection-provenance.ts'
-import {
-  SearchablePicker,
-  type SearchablePickerTruncatePrimaryContext,
-} from './tui/pickers/searchable-picker.ts'
 import { claimProcessTuiSlot, releaseProcessTuiSlot } from './tui/process-slot.ts'
 import { isTernTerminal } from './tui/terminal/tern.ts'
 import {
@@ -73,17 +68,13 @@ import {
   type TerminalProgressOutcome,
 } from './domain/terminal-progress/settings.ts'
 import { runSyncDisposalSteps, runSyncDisposalStepsWithPrimary } from './runtime/process/disposal.ts'
-import { Frame, FocusForwardingFrame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry, type RowBudgetAware } from './tui/components/frame.ts'
-import { ExitChoicePanel } from './tui/interaction/exit-choice.ts'
+import { Frame, ResponsiveOverlayFrame, type ResponsiveOverlayGeometry, type RowBudgetAware } from './tui/components/frame.ts'
 import type { ExitChoiceModel } from './app/surface/exit-choice.ts'
 import type { ExitSessionActivity } from './domain/command/policy.ts'
 import { DockQueue, type DockQueueModel } from './tui/queue/dock-queue.ts'
-import { QueuePanel, queueOverlayGeometry } from './tui/queue/queue-panel.ts'
-import { QueueInspectorPanel, type QueueInspectorModel } from './tui/queue/queue-inspector-panel.ts'
-import type { QueueManagerController, QueueManagerPresentation } from './app/queue/manager.ts'
-import { DockWorktree, type DockWorktreeAction, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
-import { WorktreePanel, worktreeOverlayGeometry } from './tui/worktree/worktree-panel.ts'
-import type { WorktreeController, WorktreePresentation } from './app/worktree/controller.ts'
+import type { QueueManagerController } from './app/queue/manager.ts'
+import { DockWorktree, type DockWorktreeModel } from './tui/worktree/dock-worktree.ts'
+import type { WorktreeController } from './app/worktree/controller.ts'
 import {
   parseTimelineReceipt,
   timelineActionDisplay,
@@ -91,15 +82,11 @@ import {
   timelineReceiptBodyLines,
   timelineReceiptDelta,
 } from './tui/timeline/receipt-presentation.ts'
-import type { TimelineController, TimelinePresentation } from './app/timeline/controller.ts'
-import { TimelinePanel, timelineOverlayGeometry } from './tui/timeline/timeline-panel.ts'
-import { formatTimelineDockLine } from './tui/timeline/format.ts'
-import { peekTimelineHeadless } from './runtime/timeline/loader.ts'
+import type { TimelineController } from './app/timeline/controller.ts'
 // The generic overlay frame now lives in the TUI component layer; the stable
 // facade export stays here for existing consumers (TS4 plan §19).
 export { Frame } from './tui/components/frame.ts'
 import { WelcomeCard } from './tui/components/welcome-card.ts'
-import { MarqueeFilterAdapter, ExternalSearchList } from './tui/pickers/picker-adapters.ts'
 import {
   BulletedComponent,
   DELIVERED_FILES_FOLDED_LIMIT,
@@ -140,21 +127,11 @@ import {
   type OutputViewerBar,
   OutputViewerPanel,
 } from './tui/panels/output-viewer-panel.ts'
-import { TeamDisableConfirmation, type TeamDisableConfirmationRequest } from './tui/pickers/team-disable-confirmation.ts'
 import { ImageThumbnail } from './tui/components/media/image-thumbnail.ts'
 import { ImageWorkspacePanel } from './tui/components/media/image-workspace.ts'
 import type { SvgViewerSource } from './tui/components/media/svg-viewer.ts'
 import type { ImageAttachmentRefLike } from './domain/media/types.ts'
-import type { DeliveredFilesCapability, DeliveredFilesSnapshot } from './domain/deliverables/catalog.ts'
-import {
-  DeliveredFilesPanel,
-  type DeliveredFilesOpenIntent,
-} from './tui/deliverables/delivered-files-panel.ts'
-import {
-  DELIVERED_FILES_TEXT_SELECTION_INSETS,
-  deliveredFilesOverlayGeometry,
-} from './tui/deliverables/overlay-size.ts'
-import type { DeliveredFilePreviewCapability } from './runtime/deliverables-port.ts'
+import type { DeliveredFilesSnapshot } from './domain/deliverables/catalog.ts'
 import { DraftImagePreview, DRAFT_PREVIEW_COMPACT_WIDTH, DRAFT_PREVIEW_MAX_ROWS, type DraftPreviewRemoveHit } from './tui/components/media/draft-image-preview.ts'
 import { selectDraftImageOccurrences, type DraftImageOccurrence } from './client/media/image/placeholder.ts'
 import { FileAttachmentComponent } from './tui/components/media/file-attachment.ts'
@@ -164,7 +141,6 @@ import {
   hexPaint,
   HOST_MARKDOWN_OPTIONS,
   markdownTheme,
-  selectListTheme,
   setTheme,
 } from './tui/theme/runtime.ts'
 import { darkColors, lightColors, type ColorPalette } from './domain/display/theme.ts'
@@ -172,14 +148,9 @@ import { detectThemeFromColorFgBg, themeOptOut } from './client/theme/environmen
 import { isDiffResult, summarizeDiffs } from './tui/transcript/diff-projection.ts'
 import { renderDiffLines, renderDiffView, renderDiffViewRows } from './tui/components/transcript/diff.ts'
 import { DISABLE_FOCUS_REPORTING, ENABLE_FOCUS_REPORTING, isFocusReport } from './tui/notification/terminal-focus.ts'
-import { SessionHubOverlay } from './tui/hub/session-hub-overlay.ts'
 import type {
   SessionHubHandle,
-  SessionHubJobPreviewState,
   SessionHubOpenOptions,
-  SessionHubSideViewState,
-  SessionHubTabId,
-  SessionHubWorkOpenOptions,
 } from './app/surface/session-hub-presentation-port.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
 import { JobInspectorPanel } from './tui/panels/job-inspector-panel.ts'
@@ -203,29 +174,12 @@ import type { DisplayState, DisplayPreset, DisplayPresetApplyResult } from './do
 import { displayPolicyFor } from './tui/transcript/display-policy.ts'
 import { renderViewerSubjectBarLine } from './tui/presentation/viewer-subject-bar.ts'
 import {
-  proposalForTurn,
-  projectActionCardState,
   stripActionCardFences,
-  type ActionCardAction,
-  type ActionCardTone,
-  type ActionCardViewModel,
-  type AvailableRecommendation,
 } from './tui/presentation/action-cards.ts'
-import { ActionCardTailComponent } from './tui/components/action-card-tail.ts'
-import {
-  ActionCardOverlay,
-  type ActionCardOverlayEntry,
-  type ActionCardOverlayInitial,
-} from './tui/commands/action-cards.ts'
-import { SessionAutoResumeOverlay } from './tui/auto-resume/overlay.ts'
-import type { ActionCardsPort } from './runtime/action-cards-port.ts'
 import type { SessionAutoResumePort } from './runtime/session-auto-resume-port.ts'
 import type {
-  ActionCardId,
-  ActionCardProposal,
   ActionCardView,
 } from '@deepseek-ai/dsh-action-cards/types'
-import type { RecommendationDetails } from '@deepseek-ai/dsh-plugin-recommendations/types'
 import { sanitizedPhysicalLine } from './tui/presentation/lines.ts'
 import { sanitizeDisplayLog, sanitizeDisplayText } from './tui/presentation/terminal-text.ts'
 import { formatApprovalMarkdown, formatQuestionMarkdown } from './tui/presentation/interaction-markdown.ts'
@@ -248,7 +202,6 @@ import type { FooterCommandConfig } from './domain/footer/command-config.ts'
 import type { FooterCustomCommandItemSettings } from './domain/footer/custom-items.ts'
 import { isViewerAccessInteractive, resolveViewerAccess } from './domain/task/browser.ts'
 import { viewerAccessHint } from './app/surface/task-presentation.ts'
-import { SelectedMarquee } from './tui/components/marquee.ts'
 import type { FileDiff } from '@deepseek-ai/dsh-tools'
 import {
   firstLine,
@@ -429,6 +382,16 @@ import { isLocalShellCard } from './tui/components/transcript/local-shell-card.t
 import { formatBytes } from './domain/media/format.ts'
 import type { RendererRegistry } from './extension/internal/renderer-registry.ts'
 import { OverlayBroker } from './tui/interaction/overlay-broker.ts'
+import { HostedOverlayRegistry, type OverlayMountHost } from './tui/surface/kernel/hosted-overlay-registry.ts'
+import {
+  ActionCardsHost,
+  DockOverlaysHost,
+  PickersHost,
+  SessionHubOverlayHost,
+  type ActionCardOverlayInitial,
+  type DeliveredFilesOpenIntent,
+  type TeamDisableConfirmationRequest,
+} from './tui/surface/overlays/index.ts'
 import { EditorSeatMount } from './tui/interaction/editor-seat.ts'
 import { EditorSeatHolder } from './tui/interaction/editor-seat-holder.ts'
 import { TuiEditor, type TuiEditorPasteCommit, type TuiEditorRenderLayout } from './tui/interaction/tui-editor.ts'
@@ -449,7 +412,6 @@ import { computeBodyHeight, ScrollableExtensionViewShell } from './tui/component
 import type {
   AssistantMarkdownSourceProof,
   CanonicalTranscriptIndex,
-  CategorizedPickerState,
   DisplaySubjectPresentation,
   EditorWorkspaceEntryControl,
   ExitConfirmationTrigger,
@@ -480,7 +442,6 @@ import type {
   PaintedFooterHit,
   PaintedFooterProjection,
   PendingFooterProjection,
-  PickerCategory,
   PickerHandle,
   PickerItem,
   PickerOptions,
@@ -496,7 +457,6 @@ import type {
   ScheduleWorkspaceHandle,
   SearchOcclusionCorrection,
   SearchRevealPath,
-  SessionHubOverlayRecord,
   SessionWorkspaceHandle,
   SessionWorkspaceOpenOptions,
   SettingsWorkspaceCloseReason,
@@ -505,7 +465,6 @@ import type {
   SideSurfaceTarget,
   StatusData,
   SubagentViewerTarget,
-  TaskBrowserCloseReason,
   TaskBrowserHandle,
   TaskBrowserOptions,
   TodoItem,
@@ -571,7 +530,6 @@ import {
 import {
   InheritedHistoryFoldComponent,
   PendingUserComponent,
-  SessionHubOwnedContent,
   expandedThinkingTextComponent,
   userDisclosureComponentOf,
 } from './tui/app/transcript-components.ts'
@@ -621,7 +579,6 @@ import { ThemeAutoThemeController } from './tui/app/theme-auto-theme-controller.
 import { InputHistoryController } from './tui/app/input-history-controller.ts'
 
 import {
-  deliveredFilesOverlayOptions,
   editorInputEventOf,
   leaderHint,
   localShellHasHiddenBody,
@@ -649,7 +606,6 @@ import {
   viewportAnchorIdentity,
 } from './tui/app/search-reveal-helpers.ts'
 import {
-  actionCardMapFor,
   actionCardRowActionAt,
   addContiguousTextRows,
   bakesFoldedWidth,
@@ -1742,53 +1698,24 @@ export class TuiApp {
   private get historyPanel(): HistoryPanel | undefined {
     return this.inputHistory.currentHistoryPanel()
   }
-  /** The `/model` picker component while one is open: retained across a
-   *  fullscreen screen swap (the remountable overlay opts out of
-   *  disposeOnHide, so the SAME component keeps its query/view/selection).
-   *  The optional stale-retirement seam is presentation-only. */
-  private modelPickerComponent: (Component & RowBudgetAware & { retireIfStale?(): void }) | undefined
-  /** The live overlay handle of the /model picker (hide() closes it). */
-  private modelPickerOverlay: OverlayHandle | undefined
-  /** The `/preset` picker component while one is open: its OWN root-owned
-   *  remountable slot (never shared with `/model`). Retained across a
-   *  fullscreen screen swap so the same panel keeps its query/page/selection. */
-  private presetPickerComponent: (Component & RowBudgetAware) | undefined
-  /** The live overlay handle of the `/preset` picker (hide() closes it). */
-  private presetPickerOverlay: OverlayHandle | undefined
-  /** The independent Team-disable confirmation seat (a logical Root seat of
-   *  its own: it outlives the /model overlay and owns its write admission). */
-  private teamConfirmationOverlay: {
-    readonly handle: OverlayHandle
-    readonly component: TeamDisableConfirmation
-    close(): void
-  } | undefined
-  /** M6 UX PR1: the ONE Client-local Exit Choice seat. It outlives no
-   *  session: the exit-intent coordinator owns its decision state and asks
-   *  this app only to paint/withdraw the model. The seat is published BEFORE
-   *  its physical mount, because that mount can synchronously run another
-   *  owner's blur/focus callback which may preempt it. */
-  private clientExitChoiceOverlay: {
-    readonly component: ExitChoicePanel
-    model: ExitChoiceModel
-    /** The physical overlay handle, assigned once the synchronous mount returns. */
-    handle: OverlayHandle | undefined
-    /** A real Host modal withdrew this seat while it was mounting. */
-    preempted: boolean
-    close(): void
-  } | undefined
   private readonly historySearchRead: unknown
   private readonly historySearchDiag: Diag | undefined
   private readonly historySeatFactory: unknown
   /** Phase 3B / B3-B: the ONE History currentness bridge — the same closure the
    *  runner injected, invoked once per Ctrl+R open (never a stored scope). */
   private readonly captureHistoryScope: (() => HistoryOpenScope) | undefined
-  /** The open CATEGORIZED picker (e.g. /sessions): Tab cycles its
-   * categories while it is open. Cleared when the picker closes. */
-  private activeCategorizedPicker: CategorizedPickerState | undefined
   /** M8: the overlay stacking graph (extracted from TuiApp — plan §13).
    * The broker owns the modal-stacking + question-suspension rules; the
    * host keeps the physical screen mounts. */
   private readonly overlayBroker: OverlayBroker
+  /** Ordered geometry-sync hooks for the hosted overlays (Phase 1A). */
+  private readonly hostedOverlayRegistry: HostedOverlayRegistry
+  /** Narrow mount/host adapter passed to every hosted overlay/picker host. */
+  private readonly overlayMountHost: OverlayMountHost
+  private readonly actionCardsHost: ActionCardsHost
+  private readonly sessionHubHost: SessionHubOverlayHost
+  private readonly dockOverlays: DockOverlaysHost
+  private readonly pickersHost: PickersHost
   /** Client-local editor panels need explicit disposal when the physical
    * overlay stack is torn down for a screen swap or final surface dispose. */
   private readonly keybindingEditorPanels = new Set<Component>()
@@ -1965,100 +1892,8 @@ export class TuiApp {
    * plus native/platform compatibility); undefined keeps the vendor's raw
    * OSC 52 write. */
   private readonly copySelection: ((text: string) => Promise<boolean>) | undefined
-  /** Delivered files (PR1): the injected read capability, if any. */
-  private readonly deliveredFiles: DeliveredFilesCapability | undefined
-  /** Official Action Cards user actions and plugin catalog reads. */
-  private readonly actionCardPort: ActionCardsPort | undefined
-  private actionCardView: ActionCardView | undefined
-  private actionCardSessionId: string | undefined
-  private actionCardEpoch = 0
-  private actionCardRevision = 0
-  private readonly actionCardLookupCache = new Map<string, Map<string, RecommendationDetails | null | undefined>>()
-  private readonly actionCardPending = new Map<string, Map<string, string>>()
-  private readonly actionCardError = new Map<string, Map<string, string>>()
-  private readonly pluginRecommendationCatalog = new Map<string, Map<string, AvailableRecommendation>>()
-  private readonly actionCardTailComponents = new Map<TranscriptMessage, ActionCardTailComponent>()
-  private actionCardFinalProposalMemo: {
-    readonly messages: readonly TranscriptMessage[]
-    readonly turnActivities: ReadonlyMap<number, TurnActivity>
-    readonly view: ActionCardView | undefined
-    readonly proposals: ReadonlyMap<TranscriptMessage, ActionCardProposal>
-  } | undefined
-  private actionCardOverlay: OverlayHandle | undefined
-  private actionCardOverlayComponent: ActionCardOverlay | undefined
-  private actionCardOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
-  private actionCardOverlayGeometryKey: string | undefined
-  private actionCardPluginOpener: (() => { readonly kind: string; readonly text?: string } | void) | undefined
-  /** The ONE Session auto-resume decision overlay lease. */
-  private autoResumeOverlay: OverlayHandle | undefined
-  private autoResumeOverlayComponent: SessionAutoResumeOverlay | undefined
-  private autoResumeOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
-  private autoResumeOverlayGeometryKey: string | undefined
-  /** Live Session Hub physical projections (normally at most one). */
-  private readonly sessionHubRecords = new Set<SessionHubOverlayRecord>()
-  /** The Host preview read capability resolver (PR2), if any. */
-  private readonly deliveredFilePreview:
-    | ((snapshot: DeliveredFilesSnapshot) => DeliveredFilePreviewCapability | undefined)
-    | undefined
   private readonly onDeliveredFileDiagnostic: ((message: string, error: unknown) => void) | undefined
-  /** The ONE live delivered-files overlay lease (PR1): a repeated open reuses
-   *  it instead of mounting a second overlay. */
-  private deliveredFilesOverlay: OverlayHandle | undefined
-  private deliveredFilesPanel: DeliveredFilesPanel | undefined
-  /** The catalog the live overlay was opened for (the currentness fence). */
-  private deliveredFilesSnapshot: DeliveredFilesSnapshot | undefined
-  /** The screen that physically owns the delivered-files projection. A
-   *  workspace lease can make `activeScreen` a different, temporary screen
-   *  while this projection stays parked on the stopped return screen. */
-  private deliveredFilesScreen: TuiMainScreen | TuiAltScreen | undefined
-  /** The terminal geometry the live physical projection was mounted at. A
-   *  change rebinds the SAME logical lease with a fresh frame and live options
-   *  (never a wider host canvas that would erase the background beside it). */
-  private deliveredFilesGeometryKey: string | undefined
-  /** PR-Q: the application-level Queue manager (the ONE business owner) and
-   *  the live overlay lease/presentation. The panel reads the manager's view
-   *  DTO; every intent goes back through it. */
-  private queueManager: QueueManagerController | undefined
-  private queueOverlay: OverlayHandle | undefined
-  private queuePanel: QueuePanel | undefined
-  private queueScreen: TuiMainScreen | TuiAltScreen | undefined
-  /** A2: the read-only Queue Inspector overlay lease for a viewer. */
-  private queueInspectorOverlay: OverlayHandle | undefined
-  private queueInspectorPanel: QueueInspectorPanel | undefined
-  private queueInspectorScreen: TuiMainScreen | TuiAltScreen | undefined
-  private queueInspectorGeometryKey: string | undefined
-  /** Worktree controller + its live overlay projection. */
-  private worktreeController: WorktreeController | undefined
-  private worktreePresentationObject: WorktreePresentation | undefined
-  private worktreeOverlay: OverlayHandle | undefined
-  private worktreePanel: WorktreePanel | undefined
-  private worktreeScreen: TuiMainScreen | TuiAltScreen | undefined
-  private worktreeGeometryKey: string | undefined
   private worktreePointerGeometryRevision = 0
-  /** Native Timeline controller + receipt cache invalidation revision. */
-  private timelineController: TimelineController | undefined
-  private timelinePresentationObject: TimelinePresentation | undefined
-  private timelineReceiptRevision = 0
-  private timelineOverlay: OverlayHandle | undefined
-  private timelinePanel: TimelinePanel | undefined
-  private timelineScreen: TuiMainScreen | TuiAltScreen | undefined
-  private timelineGeometryKey: string | undefined
-  private timelineReceiptReady = false
-  private timelineDecimals = 2
-  private worktreeDockPaint:
-    | {
-        readonly version: number
-        readonly action: DockWorktreeAction
-        readonly screen: TuiAltScreen
-        readonly box: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-        readonly row: number
-        readonly startCol: number
-        readonly endCol: number
-        readonly columns: number
-        readonly termRows: number
-        readonly geometryRevision: number
-      }
-    | undefined
   private readonly openExternalUrl: ((url: string) => void) | undefined
   private readonly readClipboardText: (() => Promise<string | undefined>) | undefined
   /**
@@ -2591,7 +2426,7 @@ export class TuiApp {
                 // The grant changed: the Exit Choice's last-painted action set
                 // no longer describes the viewport. No option may be confirmed
                 // until the next paint recomputes the real operability.
-                this.clientExitChoiceOverlay?.component.invalidateActions()
+                this.pickersHost.invalidateActionsOnResize()
                 this.syncSurfaceGeometry()
               }
               onResize()
@@ -2969,12 +2804,10 @@ export class TuiApp {
     this.renderers = options.renderers
     this.editorRegistry = options.editorRegistry
     this.copySelection = options.copySelection
-    this.deliveredFiles = options.deliveredFiles
-    this.actionCardPort = options.actionCards
-    this.deliveredFilePreview = options.deliveredFilePreview
     this.onDeliveredFileDiagnostic = options.onDeliveredFileDiagnostic
     this.openExternalUrl = options.openExternalUrl
     this.readClipboardText = options.readClipboardText
+    this.hostedOverlayRegistry = new HostedOverlayRegistry()
     this.overlayBroker = new OverlayBroker({
       question: () => this.activeQuestions,
       saveLocation: () => this.activeSaveLocation,
@@ -2986,15 +2819,9 @@ export class TuiApp {
         this.publishFocusSeat()
         // A suppressed/covered projection skips the resize rebind; the broker's
         // close/reveal reconciliation is the LAST post-transition point, so a
-        // delivered overlay that just became frontmost gets its live geometry
+        // projected overlay that just became frontmost gets its live geometry
         // here even though the reveal only requested a fork frame repaint.
-        this.syncDeliveredFilesOverlayGeometry()
-        this.syncActionCardOverlayGeometry()
-        this.syncAutoResumeOverlayGeometry()
-        this.syncSessionHubOverlayGeometry()
-        this.syncWorktreeOverlayGeometry()
-        this.syncTimelineOverlayGeometry()
-        this.syncQueueInspectorOverlayGeometry()
+        this.hostedOverlayRegistry.syncAllGeometries()
       },
       focusSeatOwner: () => this.focusSeatOwner(),
     })
@@ -3427,8 +3254,118 @@ export class TuiApp {
     this.dock = new Text('', 0, 0)
     this.todoPanel = new Text('', 0, 0)
     this.goalLine = new Text('', 0, 0)
-    this.queuePane = new DockQueue({ open: itemId => { this.openQueueEntry(itemId) } })
+    this.queuePane = new DockQueue({ open: itemId => { this.dockOverlays.openQueueEntry(itemId) } })
     this.worktreeDock = new DockWorktree({ requestRender: () => this.requestRender() })
+    // Phase 1A: compose the hosted overlay/picker hosts after the shared
+    // screen/broker/dock primitives exist. The narrow mount adapter is the
+    // ONLY host contract passed to them (never `this`).
+    this.overlayMountHost = {
+      isDisposed: () => this.disposed,
+      activeScreen: () => this.activeScreen,
+      terminalSize: () => ({ columns: this.terminal.columns, rows: this.terminal.rows }),
+      overlayBroker: () => this.overlayBroker,
+      showOverlayOnHost: (component, overlayOptions, ownership) => this.showOverlayOnHost(component, overlayOptions, ownership),
+      rebindOverlayRaw: (handle, component, overlayOptions) => this.rebindOverlayRaw(handle, component, overlayOptions),
+      deleteOverlayRemount: (handle) => { this.overlayRemounts.delete(handle) },
+      requestRender: (force) => { this.requestRender(force) },
+    }
+    this.actionCardsHost = new ActionCardsHost(this.overlayMountHost, {
+      actionCardPort: options.actionCards,
+      mainSessionId: () => this.mainSessionIdText,
+      isMainSessionMode: () => this.viewerMode === undefined && this.sideMode === undefined,
+      isFullscreen: () => this.fullscreen !== undefined,
+      runOwned: () => this.events.runOwned,
+      notify: (text, kind) => this.notify(text, kind),
+      rebuildMessages: () => this.rebuildMessages(),
+      clearFullscreenPointerGestures: () => this.clearFullscreenPointerGestures(),
+      resetTextSelection: () => { this.fullscreen?.resetTextSelection() },
+      transcript: {
+        messages: () => this.messages,
+        turnActivities: () => this.turnActivities,
+        identityToken: target => this.identityToken(target),
+      },
+    })
+    this.sessionHubHost = new SessionHubOverlayHost(this.overlayMountHost, {
+      copySelection: () => this.copySelection,
+      runOwned: () => this.events.runOwned,
+      notify: (text, kind) => this.notify(text, kind),
+      isFullscreen: () => this.fullscreen !== undefined,
+    })
+    this.pickersHost = new PickersHost(this.overlayMountHost, {
+      hasActiveApprovalOrQuestion: () => this.approvals.isActive() || this.activeQuestions !== undefined,
+      routeTerminalSettlementFailure: (label, error) => this.routeTerminalSettlementFailure(label, error),
+    })
+    this.dockOverlays = new DockOverlaysHost({
+      host: this.overlayMountHost,
+      deliveredFiles: {
+        capability: options.deliveredFiles,
+        preview: options.deliveredFilePreview,
+        reportDiagnostic: (message, error) => this.onDeliveredFileDiagnostic?.(message, error),
+        copySelection: this.copySelection,
+        runOwned: () => this.events.runOwned,
+        isFullscreen: () => this.fullscreen !== undefined,
+        resetTextSelection: textSelectionOptions => { this.fullscreen?.resetTextSelection(textSelectionOptions) },
+      },
+      queue: {
+        inspectorData: () => ({
+          items: this.queueItems,
+          running: this.queueRunning,
+          subjectLabel: this.viewerMode?.label ?? 'main',
+        }),
+        viewer: () => this.viewerMode,
+        canInspectViewerQueue: childSessionId => this.events.canInspectViewerQueue?.(childSessionId) === true,
+        hasBlockingModalOrWorkspace: () => this.jobWorkspace !== undefined || this.workspaceLease !== undefined
+          || this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
+        hasOpenModelPicker: () => this.pickersHost.hasOpenModelPicker(),
+        onOpenQueue: initialItemId => this.events.onOpenQueue?.(initialItemId),
+        matchesQueueToggle: data => this.keybindings.matches(data, 'app.queue.open'),
+      },
+      worktree: {
+        dock: this.worktreeDock,
+        keyHint: () => this.keybindings.keyHint('app.worktree.open'),
+        refreshDock: () => this.rebuildWorktreeDock(),
+        fullscreenScreen: () => this.fullscreen,
+        pointerGeometryRevision: () => this.worktreePointerGeometryRevision,
+        lastPaintVersion: () => this.lastPaintWorktreeVersion,
+        setPointerGesture: gesture => { this.pointerGesture = { kind: 'worktree-dock', gesture } },
+        takePointerGesture: () => {
+          const pressed = this.pointerGestureOf('worktree-dock')
+          this.clearPointerGestureIf('worktree-dock')
+          return pressed
+        },
+        onOpenWorktree: () => this.events.onOpenWorktree,
+      },
+      timeline: {
+        toggleKeyHint: () => this.keybindings.keyHint('app.todo.toggle'),
+        matchesToggle: data => this.keybindings.matches(data, 'app.todo.toggle'),
+        dismissTodoPanel: () => {
+          if (this.todoPanelVisible || this.todoExpanded) {
+            this.todoPanelVisible = false
+            this.todoExpanded = false
+            this.renderTodoPanel()
+          }
+        },
+        refreshChrome: () => {
+          this.syncExtensionState()
+          this.renderDock()
+          this.renderFooter()
+        },
+        renderDock: () => { this.renderDock() },
+        rebuildMessages: () => { this.rebuildMessages('other') },
+        displayTodos: () => this.displayTodos(),
+      },
+      notify: (text, kind) => this.notify(text, kind),
+    })
+    // Fixed production geometry-sync traversal order (Phase 1A plan):
+    // deliveredFiles -> actionCard -> autoResume -> sessionHub -> worktree ->
+    // timeline -> queueInspector.
+    this.hostedOverlayRegistry.registerGeometrySync('deliveredFiles', () => this.dockOverlays.syncDeliveredFilesOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('actionCard', () => this.actionCardsHost.syncActionCardOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('autoResume', () => this.actionCardsHost.syncAutoResumeOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('sessionHub', () => this.sessionHubHost.syncSessionHubOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('worktree', () => this.dockOverlays.syncWorktreeOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('timeline', () => this.dockOverlays.syncTimelineOverlayGeometry())
+    this.hostedOverlayRegistry.registerGeometrySync('queueInspector', () => this.dockOverlays.syncQueueInspectorOverlayGeometry())
     // The busy indicator repaints through a callback, not a captured screen:
     // the MAIN screen stops rendering while the alt screen (fullscreen) is
     // active, so a captured TuiMainScreen would freeze the animation at the
@@ -4028,14 +3965,9 @@ export class TuiApp {
     // teardown below (`optionalSeat.close()`) is the ONE release path; the seat
     // identity is dropped with it.
     this.inputHistory.retireHistoryLease()
-    const modelPickerComponent = this.modelPickerComponent
-    this.modelPickerComponent = undefined
-    this.modelPickerOverlay = undefined
-    // The `/preset` slot is a SEPARATE retained root overlay: pre-retire it so
-    // no late read/write callback can repaint or focus a dying surface.
-    const presetPickerComponent = this.presetPickerComponent
-    this.presetPickerComponent = undefined
-    this.presetPickerOverlay = undefined
+    // D0: pre-retire the retained /model and /preset picker slots before the
+    // final disposal batch runs (their components die in D5).
+    this.pickersHost.preRetireForDispose()
     // Phase 3A / PR-B: pre-retire the optional seat tenant BEFORE any modal
     // settlement below can run its restore path — the identity is dropped and
     // the latch is committed here, the caller's cleanup rides the SAME
@@ -4052,11 +3984,11 @@ export class TuiApp {
       // into a dying surface.
       () => this.closeDeliveredFiles(),
       () => this.closeQueueManager(),
-      () => this.closeQueueInspector(),
+      () => this.dockOverlays.closeQueueInspector(),
       () => this.closeWorktreeOverlay(),
-      () => this.detachWorktreeController(),
+      () => this.dockOverlays.detachWorktreeController(),
       () => this.closeTimelineOverlay(),
-      () => this.detachTimelineController(),
+      () => this.dockOverlays.detachTimelineController(),
       () => this.closeAutoResumeOverlay(),
       () => { this.quickProbeEpoch += 1; this.quickProbePending = false; this.quickTaskLeave?.() },
       // Phase 3B / B1-A / B2-A: the leased workspace screen (Job OR Settings) is
@@ -4176,12 +4108,9 @@ export class TuiApp {
       // must never focus() or repaint a dead component.
       () => { this.searchOverlay = undefined },
       () => { this.searchComponent = undefined },
-      // The /model picker component dies with the surface too: a remountable
-      // overlay opts out of disposeOnHide, so final teardown owns it explicitly.
-      () => modelPickerComponent?.dispose?.(),
-      // The `/preset` picker owns its local row budget/reader too: release the
-      // retained component exactly once (its slot was pre-retired above).
-      () => presetPickerComponent?.dispose?.(),
+      // D5: dispose the pre-retired /model and /preset retained components,
+      // each attempt independent of the other's throw.
+      () => this.pickersHost.disposeComponents(),
       () => { this.status = { model: '', cwd: '', branch: '', turns: 0, steps: 0 } },
       // Detach the extension surface host: its subscriptions and capability
       // set die with the surface (M2 stale-generation contract).
@@ -4875,9 +4804,9 @@ export class TuiApp {
     // A categorized picker (e.g. /sessions) owns Tab while it is open:
     // cycle to the next category. Checked BEFORE the overlay guard — Tab
     // must not fall through to the focused picker component.
-    if (matchesKey(data, 'tab') && this.activeCategorizedPicker !== undefined) {
+    if (matchesKey(data, 'tab') && this.pickersHost.hasCategorizedPicker()) {
       this.clearExitConfirmation()
-      this.activeCategorizedPicker.cycle()
+      this.pickersHost.cycleCategorizedPicker()
       return { consume: true }
     }
     // A managed non-search overlay owns the focused component. App-level
@@ -5714,7 +5643,7 @@ export class TuiApp {
         // the keymap) is what refuses to stack the queue panel on another
         // managed overlay. When the queue panel itself is live, the
         // application manager toggles it closed (one entry, one toggle).
-        this.openQueueEntry()
+        this.dockOverlays.openQueueEntry()
         return true
       },
       openWorktree: () => {
@@ -6558,7 +6487,7 @@ export class TuiApp {
     this.leaveTaskQuick()
     if (!enabled) this.exitModalPeek(false)
     else this.clearFullscreenPointerGestures()
-    this.worktreeDockPaint = undefined
+    this.dockOverlays.setWorktreeDockPaint(undefined)
     this.lastPaintWorktreeVersion = -1
     this.fullscreenPaintSnapshot = undefined
     // Entering fullscreen from a regular surface with NO effective expand key:
@@ -7555,12 +7484,12 @@ export class TuiApp {
     // commit). A live browser whose captured catalog no longer describes the
     // CURRENT subject/projection is retired BEFORE this frame can paint it
     // beside the new subject (three identity comparisons while closed).
-    this.retireStaleDeliveredFiles()
+    this.dockOverlays.retireStaleDeliveredFiles()
     // PR-Q: a projection commit follows every display-subject change; a queue
     // panel captured for a previous Session/owner must retire BEFORE the new
     // subject paints beside it.
-    this.queueManager?.retireIfStale()
-    this.worktreeController?.retireIfStale()
+    this.dockOverlays.retireStaleQueueManager()
+    this.dockOverlays.retireStaleWorktreeController()
     const profileStart = this.transcriptRenderProfiler.begin()
     const previousWindow = this.transcriptWindow
     const previousWindowHint = this.transcriptWindowHint
@@ -10514,7 +10443,7 @@ export class TuiApp {
     const receipt = parseTimelineReceipt(action.message.meta)
     return receipt === undefined
       ? presentation
-      : { ...presentation, display: timelineActionDisplay(receipt, this.timelineReceiptDecimals()) }
+      : { ...presentation, display: timelineActionDisplay(receipt, this.dockOverlays.timelineReceiptDecimals()) }
   }
 
   /** Get (or rebuild) the FocusActivityComponent for one turn: rebuilds
@@ -10784,7 +10713,7 @@ export class TuiApp {
         attachments = this.attachmentHitsOf(component, width, block.message)
         visuals = this.visualHitsOf(block.message, width)
         deliverables = this.deliverableActionHitsOf(component, width, block.message)
-        actionCards = this.actionCardActionHitsOf(component, width, block.message)
+        actionCards = this.actionCardsHost.actionCardActionHitsOf(component, width, block.message)
         if (isUserMessageDisclosureCandidate(block.message)) {
           userDisclosureHits = this.userDisclosureHitsFor(component, {
             kind: 'durable',
@@ -11672,34 +11601,6 @@ export class TuiApp {
     return []
   }
 
-  /** The painted Action Card action cells of the current message build. The
-   * tail is always the LAST rendered child; its component owns the width
-   * fence, this walker only supplies the message-row offset and stable hit
-   * identity. */
-  private actionCardActionHitsOf(
-    component: Component,
-    width: number,
-    message: TranscriptMessage,
-  ): ReadonlyArray<TranscriptActionCardHit> {
-    if (message.kind !== 'assistant') return []
-    const tail = this.actionCardTailComponents.get(message)
-    if (tail === undefined) return []
-    const hits = tail.paintedActionHits(width)
-    if (hits.length === 0) return []
-    const tailRows = tail.render(width).length
-    const rowOffset = component.render(width).length - tailRows
-    if (rowOffset < 0) return []
-    const token = this.identityToken(message)
-    return hits.map(hit => ({
-      row: rowOffset + hit.row,
-      startCol: hit.startCol,
-      endCol: hit.endCol,
-      cardId: hit.cardId,
-      actionId: hit.actionId,
-      hitId: `action-card:${token}:${hit.cardId}:${hit.actionId}`,
-    }))
-  }
-
   /** The visible long-user disclosure hit range of a long-user bubble
    * (durable or pending): the WHOLE bubble BODY is the local disclosure
    * surface in either state — a plain single click anywhere on a collapsed
@@ -11755,7 +11656,7 @@ export class TuiApp {
       const attachments = this.attachmentHitsOf(entry.component, width, entry.block.message)
       const visuals = this.visualHitsOf(entry.block.message, width)
       const deliverables = this.deliverableActionHitsOf(entry.component, width, entry.block.message)
-      const actionCards = this.actionCardActionHitsOf(entry.component, width, entry.block.message)
+      const actionCards = this.actionCardsHost.actionCardActionHitsOf(entry.component, width, entry.block.message)
       const userDisclosureHits = isUserMessageDisclosureCandidate(entry.block.message)
         ? this.userDisclosureHitsFor(entry.component, {
             kind: 'durable',
@@ -13290,13 +13191,13 @@ export class TuiApp {
   private commitWorktreeDockPaintProjection(): void {
     const screen = this.fullscreen
     if (screen === undefined) {
-      this.worktreeDockPaint = undefined
+      this.dockOverlays.setWorktreeDockPaint(undefined)
       return
     }
     const box = screen.getPaintedBox(this.worktreeDock)
     const columns = this.terminal.columns
     if (box === undefined || box.width !== columns || box.width <= 0 || box.height <= 0) {
-      this.worktreeDockPaint = undefined
+      this.dockOverlays.setWorktreeDockPaint(undefined)
       return
     }
     const layout = this.worktreeDock.layout(columns)
@@ -13306,10 +13207,10 @@ export class TuiApp {
       || this.lastPaintWorktreeVersion !== version
       || layout.actionSpan === undefined
       || action === undefined) {
-      this.worktreeDockPaint = undefined
+      this.dockOverlays.setWorktreeDockPaint(undefined)
       return
     }
-    this.worktreeDockPaint = {
+    this.dockOverlays.setWorktreeDockPaint({
       version,
       action,
       screen,
@@ -13320,7 +13221,7 @@ export class TuiApp {
       columns,
       termRows: this.terminal.rows,
       geometryRevision: this.worktreePointerGeometryRevision,
-    }
+    })
   }
 
   /** Rebase the committed Footer pointer frame after a mouse press cleared
@@ -13564,40 +13465,6 @@ export class TuiApp {
       }
     }
     return rows
-  }
-
-  private triggerActionCardAction(cardId: ActionCardId, action: ActionCardAction): void {
-    if (this.disposed || this.viewerMode !== undefined || this.sideMode !== undefined) return
-    const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
-    if (entry === undefined || entry.viewModel.inFlight) return
-    switch (action.kind) {
-      case 'details':
-        this.openActionCardOverlay({ view: 'details', cardId })
-        return
-      case 'retry-lookup':
-        this.retryActionCardLookup(cardId)
-        return
-      case 'connect':
-        this.openActionCardPlugins()
-        return
-      case 'act':
-        if (action.verb === undefined) return
-        if (action.verb === 'approve' || (action.verb === 'enable' && entry.viewModel.pendingBuilds.length > 0)) {
-          this.openActionCardOverlay({ view: 'approve', cardId })
-          return
-        }
-        this.startActionCardAct(cardId, action.verb)
-        return
-    }
-  }
-
-  private activateActionCardHit(cardId: ActionCardId, actionId: string): void {
-    const entry = this.actionCardOverlayEntries().find(candidate => candidate.cardId === cardId)
-    if (entry === undefined) return
-    const action = entry.viewModel.headerAction?.id === actionId
-      ? entry.viewModel.headerAction
-      : entry.viewModel.actions.find(candidate => candidate.id === actionId)
-    if (action !== undefined) this.triggerActionCardAction(cardId, action)
   }
 
   /** The painted published-visual cells of one row-map entry (PR2.5): each
@@ -14301,8 +14168,7 @@ export class TuiApp {
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) return undefined
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
-      if (this.timelineController?.hasActiveTree() === true
-        || this.timelineController?.isOverlayOpen() === true) return undefined
+      if (this.dockOverlays.timelineOwnsDockOrOverlay()) return undefined
       return {
         owner,
         ownerId: todoHit,
@@ -14372,8 +14238,7 @@ export class TuiApp {
     if (this.terminal.columns !== snapshot.columns || this.terminal.rows !== snapshot.termRows) return
     if (snapshot.columns !== pressed.columns || snapshot.termRows !== pressed.termRows) return
     if (pressed.target === 'todo') {
-      if (this.timelineController?.hasActiveTree() === true
-        || this.timelineController?.isOverlayOpen() === true) return
+      if (this.dockOverlays.timelineOwnsDockOrOverlay()) return
       const todoHit = this.fullscreenTodoHit(snapshot, y)
       if (todoHit !== pressed.ownerId) return
       if (todoHit === 'todo:dock') this.toggleTodoPanel()
@@ -14561,7 +14426,7 @@ export class TuiApp {
     if (this.activeSaveLocation !== undefined) {
       return
     }
-    if (this.handleWorktreeDockPress(x, y)) return
+    if (this.dockOverlays.handleWorktreeDockPress(x, y)) return
     // PR3: the root Footer's whole painted box is a first-party navigation
     // surface. A press inside it either starts the ONE footer gesture or is
     // inert — it never falls through to the transcript/todo ladder.
@@ -14614,7 +14479,7 @@ export class TuiApp {
     // for a dock press.
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
-      if (this.timelineOwnsDock()) {
+      if (this.dockOverlays.timelineOwnsDock()) {
         const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) return
       }
@@ -14905,7 +14770,7 @@ export class TuiApp {
       this.clearPointerGestureIf('fullscreen-cell')
       return
     }
-    if (this.completeWorktreeDockClick(x, y)) return
+    if (this.dockOverlays.completeWorktreeDockClick(x, y)) return
     // The `‹ back` release (viewer UX plan §6.2): the press-time owner must
     // still describe the CURRENT viewer — same painted subject, same viewer
     // generation, same committed display subject — and the cell must still be
@@ -14936,7 +14801,7 @@ export class TuiApp {
     // A panel click runs the compact → full list → summary presentation loop.
     const todoHit = this.fullscreenTodoHit(snapshot, y)
     if (todoHit !== undefined) {
-      if (this.timelineOwnsDock()) {
+      if (this.dockOverlays.timelineOwnsDock()) {
         const dockRow = fullscreenTodoTop(snapshot) - snapshot.dockHeight
         if (todoHit === 'todo:panel' || y !== dockRow) {
           this.clearPointerGestureIf('fullscreen-cell')
@@ -15182,13 +15047,13 @@ export class TuiApp {
         // the SAME opener as `/deliverables`, never the "latest Turn".
         if (deliverableAction !== undefined) {
           if (deliverableAction.kind !== 'inert') {
-            this.activateDeliveredFiles(message, deliverableAction.kind, deliverableAction.fileIndex)
+            this.dockOverlays.activateDeliveredFiles(message, deliverableAction.kind, deliverableAction.fileIndex)
           }
           return
         }
         if (actionCardAction !== undefined) {
           if (actionCardAction.kind !== 'inert' && actionCardAction.cardId !== undefined && actionCardAction.actionId !== undefined) {
-            this.activateActionCardHit(actionCardAction.cardId, actionCardAction.actionId)
+            this.actionCardsHost.activateActionCardHit(actionCardAction.cardId, actionCardAction.actionId)
           }
           return
         }
@@ -15501,7 +15366,7 @@ export class TuiApp {
   /** Drop all per-message expansion overrides (session-scoped state: a
    * session switch must not leak the old session's click toggles). */
   clearSessionOverrides(): void {
-    this.clearActionCardSubjectState(false)
+    this.actionCardsHost.clearActionCardSubjectState(false)
     // The composer preview is session-scoped presentation: re-project the
     // new owner's draft and release the previous session's pixel caches. The
     // retained draft pins are NOT released here: a session switch does not
@@ -16032,18 +15897,18 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
-    this.closeQueueInspector()
+    this.dockOverlays.closeQueueInspector()
     if (mode !== undefined) {
-      this.worktreeController?.closeOverlay()
-      this.timelineController?.closeOverlay()
-      this.queueManager?.retireIfStale()
+      this.dockOverlays.closeWorktreeControllerOverlay()
+      this.dockOverlays.closeTimelineControllerOverlay()
+      this.dockOverlays.retireStaleQueueManager()
     }
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
       if (this.viewerMode === undefined) return
       const leaving = this.viewerMode
       this.viewerMode = undefined
-      this.clearActionCardSubjectState(true)
+      this.actionCardsHost.clearActionCardSubjectState(true)
       this.viewerGeneration += 1
       // Save the outgoing child's unsent draft. The MAP is the child
       // slot's source of truth (onChange mirrors every edit; a map-only
@@ -16097,7 +15962,7 @@ export class TuiApp {
       this.parkSubagentDraft(currentViewer.childSessionId)
     }
     this.viewerMode = mode
-    this.clearActionCardSubjectState(true)
+    this.actionCardsHost.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
     if (enteringViewer) this.rebuildMessages()
     // M3-5 PR1: the display subject follows the viewer — StatusRuntime
@@ -16149,10 +16014,10 @@ export class TuiApp {
     this.keybindings.cancelLeader()
     this.leaveTaskQuick()
     this.closeTranscriptSearch('surface-change')
-    this.closeQueueInspector()
+    this.dockOverlays.closeQueueInspector()
     if (mode !== undefined) {
-      this.worktreeController?.closeOverlay()
-      this.timelineController?.closeOverlay()
+      this.dockOverlays.closeWorktreeControllerOverlay()
+      this.dockOverlays.closeTimelineControllerOverlay()
     }
     if (this.exclusiveTerminalInFlight) this.externalEditorStale = true
     if (mode === undefined) {
@@ -16163,7 +16028,7 @@ export class TuiApp {
       this.inheritedHistoryFolded = false
       this.inheritedHistoryFacts = undefined
       this.lastCommittedInheritedFolded = false
-      this.clearActionCardSubjectState(true)
+      this.actionCardsHost.clearActionCardSubjectState(true)
       this.viewerGeneration += 1
       const seat = this.seatEditor()
       seat.borderColor = this.editorBorder
@@ -16203,7 +16068,7 @@ export class TuiApp {
       this.clearFocusLiveHeightState()
       this.pruneTranscriptContainerDisclosuresToWindow()
     }
-    this.clearActionCardSubjectState(true)
+    this.actionCardsHost.clearActionCardSubjectState(true)
     this.viewerGeneration += 1
     this.rebuildMessages()
     const seat = this.seatEditor()
@@ -16501,18 +16366,18 @@ export class TuiApp {
       // intent as `app.queue.open` / the Dock Inspect entry. Admission is
       // checked BEFORE clearing the child draft; a refusal preserves the
       // child draft and never reaches the child or parent submit path.
-      if (!this.viewerQueueInspectAllowed(target)) {
+      if (!this.dockOverlays.viewerQueueInspectAllowed(target)) {
         this.notify('Queue management is unavailable in a subagent viewer', 'info')
         return
       }
-      if (!this.queueEntryAllowed()) return
+      if (!this.dockOverlays.queueEntryAllowed()) return
       this.clearNotify()
       this.subagentDrafts.set(target.childSessionId, '')
       this.seatEditor().setText('')
       this.editorSeatHolder.notifyChanged()
       this.resetEditorMode()
       this.requestRender()
-      this.openQueueInspector()
+      this.dockOverlays.openQueueInspector()
       return
     }
     if (gesture === 'enter' && this.editor.getInputMode() === 'prompt' && serialized.trim() === '/model') {
@@ -19211,8 +19076,8 @@ export class TuiApp {
     const deliverableSurface = (message.kind === 'assistant' && (message.deliverables?.length ?? 0) > 0)
       ? `${this.deliveredFilesPointerOwned() ? 'pointer' : 'plain'}:${this.deliveredFilesEntryAvailable() ? 'command' : 'none'}:${this.displayWorkspaceRoot() ?? ''}`
       : ''
-    const actionCardSurface = message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined
-      ? `${this.fullscreen === undefined ? 'regular' : 'fullscreen'}:${this.actionCardPort === undefined ? 'readonly' : 'live'}`
+    const actionCardSurface = message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined
+      ? `${this.fullscreen === undefined ? 'regular' : 'fullscreen'}:${this.actionCardsHost.hasActionCardPort ? 'live' : 'readonly'}`
       : ''
     return { expanded, fullReveal, expandHint, deliverableSurface, actionCardSurface }
   }
@@ -19252,7 +19117,7 @@ export class TuiApp {
     // registry revision comparison is the CHEAP gate (plan §23): renderer
     // functions run only inside buildMessage, never for unchanged content.
     const rendererRevisionChanged = this.renderers !== undefined && entry.rendererRevision !== this.renderers.revisionOf()
-    const hasActionCardTailNow = message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined
+    const hasActionCardTailNow = message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined
     // The Host long-user fold state (the user boundary, expansion, full-reveal
     // and hint) is read ONLY by the HOST user bubble, and a user message never
     // reads the PROCESS boundary at all (`effectiveMessageExpanded`'s user
@@ -19278,7 +19143,7 @@ export class TuiApp {
     const cacheIdentityChanged = foldStateChanged
       || entry.deliverableSurface !== state.deliverableSurface
       || (entry.actionCardSurface ?? '') !== state.actionCardSurface
-      || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardRevision
+      || (entry.actionCardRevision !== undefined && entry.actionCardRevision !== this.actionCardsHost.revision
         && (entry.actionCardTail === true || hasActionCardTailNow))
       || (entry.builtWidth !== undefined && entry.builtWidth !== width)
       || entry.themeRev !== this.themeController.currentThemeRevision()
@@ -19415,7 +19280,7 @@ export class TuiApp {
       // override full-reveals), regular expanded roots full-reveal.
       component: hostBuilt
         ? this.renderHostMessage(message, state, width)
-        : this.withActionCardTail(
+        : this.actionCardsHost.withActionCardTail(
             this.withDeliveredFiles(rendered.component, message, state.expanded),
             message,
             width,
@@ -19430,8 +19295,8 @@ export class TuiApp {
       expandHint: state.expandHint,
       deliverableSurface: state.deliverableSurface,
       actionCardSurface: state.actionCardSurface,
-      actionCardRevision: this.actionCardRevision,
-      actionCardTail: message.kind === 'assistant' && this.actionCardTailProposal(message) !== undefined,
+      actionCardRevision: this.actionCardsHost.revision,
+      actionCardTail: message.kind === 'assistant' && this.actionCardsHost.actionCardTailProposal(message) !== undefined,
       // The RENDERED fold hints bake the EFFECTIVE key: the keymap
       // revision joins the cache identity so a remap/safe-mode/plugin
       // rebuild refreshes every hint-bearing card (review finding).
@@ -19491,7 +19356,7 @@ export class TuiApp {
         entry.subtreeRevision = message.subtreeRevision
         entry.error = message.error
         entry.resultBlocks = message.resultBlocks
-        entry.timelineReceiptRevision = this.timelineReceiptRevision
+        entry.timelineReceiptRevision = this.dockOverlays.timelineReceiptRevision
         break
       case 'workflow':
         // The run status and the members array reference (replaced on every
@@ -19548,7 +19413,7 @@ export class TuiApp {
           || entry.result !== message.result || entry.meta !== message.meta
           || entry.subCalls !== message.subCalls
           || entry.subtreeRevision !== message.subtreeRevision
-          || entry.timelineReceiptRevision !== this.timelineReceiptRevision
+          || entry.timelineReceiptRevision !== this.dockOverlays.timelineReceiptRevision
           || ((message.subCalls?.length ?? 0) > 0 && entry.subCallExpandedRev !== this.subCallExpandedRevision)
           || entry.error !== message.error || entry.resultBlocks !== message.resultBlocks
       case 'workflow':
@@ -19924,646 +19789,46 @@ export class TuiApp {
 
   // ── Action Cards (official Session projection + local presentation) ──────
 
-  private actionCardSessionOf(): string | undefined {
-    return this.actionCardSessionId ?? this.mainSessionIdText
-  }
-
   /** Set the official Action Card projection for the current root Session. */
   setActionCardView(view: ActionCardView | undefined, sessionId: string | undefined = this.mainSessionIdText): void {
-    if (this.disposed) return
-    const previousSession = this.actionCardSessionId
-    if (previousSession !== undefined && sessionId !== undefined && previousSession !== sessionId) {
-      this.actionCardEpoch += 1
-      this.actionCardLookupCache.clear()
-      this.actionCardPending.clear()
-      this.actionCardError.clear()
-      this.pluginRecommendationCatalog.clear()
-      this.closeActionCardOverlay()
-    }
-    if (view === this.actionCardView && sessionId === this.actionCardSessionId) return
-    this.actionCardView = view
-    this.actionCardSessionId = sessionId
-    this.applyActionCardStateChanged()
+    this.actionCardsHost.setActionCardView(view, sessionId)
   }
 
   /** Disconnect / Host generation boundary: drop the projection, all local
    * lookups and pending UI state, and bump the epoch so in-flight callbacks
    * cannot land on a newer Host. */
   resetActionCards(): void {
-    if (this.disposed) return
-    this.actionCardView = undefined
-    this.actionCardSessionId = undefined
-    this.clearActionCardLocalState()
-    this.closeActionCardOverlay()
-    this.applyActionCardStateChanged()
-  }
-
-  private clearActionCardLocalState(): void {
-    this.actionCardEpoch += 1
-    this.actionCardLookupCache.clear()
-    this.actionCardPending.clear()
-    this.actionCardError.clear()
-    this.pluginRecommendationCatalog.clear()
-  }
-
-  private clearActionCardSubjectState(preserveView: boolean): void {
-    this.actionCardEpoch += 1
-    this.actionCardLookupCache.clear()
-    this.actionCardPending.clear()
-    this.actionCardError.clear()
-    this.pluginRecommendationCatalog.clear()
-    this.actionCardTailComponents.clear()
-    if (!preserveView) {
-      this.actionCardView = undefined
-      this.actionCardSessionId = undefined
-    }
-    this.actionCardRevision += 1
-    this.closeActionCardOverlay()
-  }
-
-  private ensureActionCardLookup(sessionId: string | undefined, proposal: ActionCardProposal): void {
-    const port = this.actionCardPort
-    if (port === undefined || sessionId === undefined) return
-    if (this.viewerMode !== undefined || this.sideMode !== undefined || this.actionCardView === undefined) return
-    if (proposal.action !== 'enable_official_plugin') return
-    const rawName = proposal.details['name']
-    if (typeof rawName !== 'string' || rawName.trim() === '') return
-    const name = rawName.trim()
-    const map = actionCardMapFor(this.actionCardLookupCache, sessionId)
-    if (map.has(proposal.cardId)) return
-    map.set(proposal.cardId, undefined)
-    const epoch = this.actionCardEpoch
-    const cardId = proposal.cardId
-    this.launchActionCardTask('action card lookup', async () => {
-      let result: RecommendationDetails | null = null
-      try {
-        result = (await port.describePlugin(sessionId, cardId)) ?? null
-      } catch {
-        result = null
-      }
-      if (this.disposed || epoch !== this.actionCardEpoch || this.actionCardSessionOf() !== sessionId) return
-      if (this.viewerMode !== undefined || this.sideMode !== undefined) return
-      const current = this.actionCardLookupCache.get(sessionId)
-      if (current === undefined || !current.has(cardId)) return
-      current.set(cardId, result)
-      if (result !== null && result.status === 'available') {
-        actionCardMapFor(this.pluginRecommendationCatalog, sessionId).set(name, result)
-      }
-      this.applyActionCardStateChanged()
-    })
-  }
-
-  private actionCardCatalogFor(sessionId: string | undefined, proposal: ActionCardProposal): AvailableRecommendation | undefined {
-    if (sessionId === undefined) return undefined
-    const name = proposal.details['name']
-    if (typeof name !== 'string') return undefined
-    return this.pluginRecommendationCatalog.get(sessionId)?.get(name.trim())
-  }
-
-  private actionCardViewModelFor(
-    proposal: ActionCardProposal,
-    sessionId: string | undefined,
-  ): ActionCardViewModel {
-    const view = this.actionCardView
-    const decision = view !== undefined && Object.hasOwn(view.decisions, proposal.cardId)
-      ? view.decisions[proposal.cardId]
-      : undefined
-    const lookupMap = sessionId === undefined ? undefined : this.actionCardLookupCache.get(sessionId)
-    const lookup = lookupMap !== undefined && lookupMap.has(proposal.cardId)
-      ? lookupMap.get(proposal.cardId)
-      : undefined
-    const pending = sessionId === undefined ? undefined : this.actionCardPending.get(sessionId)?.get(proposal.cardId)
-    const error = sessionId === undefined ? undefined : this.actionCardError.get(sessionId)?.get(proposal.cardId)
-    return projectActionCardState(
-      proposal,
-      decision,
-      lookup,
-      this.actionCardCatalogFor(sessionId, proposal),
-      pending,
-      error,
-      this.viewerMode !== undefined || this.sideMode !== undefined,
-    )
-  }
-
-  private actionCardOverlayEntries(): readonly ActionCardOverlayEntry[] {
-    const view = this.actionCardView
-    if (view === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return []
-    const sessionId = this.actionCardSessionOf()
-    const rows = Object.values(view.proposals).map(proposal => {
-      this.ensureActionCardLookup(sessionId, proposal)
-      return { proposal, viewModel: this.actionCardViewModelFor(proposal, sessionId) }
-    })
-    rows.sort((left, right) => {
-      const unsettled = Number(left.viewModel.settled) - Number(right.viewModel.settled)
-      if (unsettled !== 0) return unsettled
-      if (left.proposal.turn !== right.proposal.turn) return right.proposal.turn - left.proposal.turn
-      return left.proposal.cardId < right.proposal.cardId ? 1 : left.proposal.cardId > right.proposal.cardId ? -1 : 0
-    })
-    return rows.map(row => ({ cardId: row.proposal.cardId, viewModel: row.viewModel }))
-  }
-
-  private actionCardTailProposal(message: TranscriptMessage): ActionCardProposal | undefined {
-    if (this.actionCardView === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return undefined
-    if (message.kind !== 'assistant' || message.interrupted === true) return undefined
-    if (this.actionCardSessionId !== undefined && this.mainSessionIdText !== undefined
-      && this.actionCardSessionId !== this.mainSessionIdText) return undefined
-    return this.actionCardFinalProposals().get(message)
-  }
-
-  private actionCardFinalProposals(): ReadonlyMap<TranscriptMessage, ActionCardProposal> {
-    const memo = this.actionCardFinalProposalMemo
-    if (
-      memo !== undefined
-      && memo.messages === this.messages
-      && memo.turnActivities === this.turnActivities
-      && memo.view === this.actionCardView
-    ) return memo.proposals
-    const groups = new Map<number, TranscriptMessage[]>()
-    for (const message of this.messages) {
-      if (!('turn' in message) || typeof message.turn !== 'number') continue
-      const group = groups.get(message.turn)
-      if (group === undefined) groups.set(message.turn, [message])
-      else group.push(message)
-    }
-    const proposals = new Map<TranscriptMessage, ActionCardProposal>()
-    const view = this.actionCardView
-    if (view !== undefined) {
-      for (const [turn, group] of groups) {
-        const final = eligibleFinalAssistant(this.turnActivities.get(turn), group)?.message
-        if (final === undefined) continue
-        const proposal = proposalForTurn(view, turn)
-        if (proposal !== undefined) proposals.set(final, proposal)
-      }
-    }
-    this.actionCardFinalProposalMemo = {
-      messages: this.messages,
-      turnActivities: this.turnActivities,
-      view,
-      proposals,
-    }
-    return proposals
-  }
-
-  private withActionCardTail(body: Component, message: TranscriptMessage, width: number): Component {
-    if (message.kind !== 'assistant') return body
-    const proposal = this.actionCardTailProposal(message)
-    if (proposal === undefined) {
-      this.actionCardTailComponents.delete(message)
-      return body
-    }
-    const sessionId = this.actionCardSessionOf()
-    this.ensureActionCardLookup(sessionId, proposal)
-    const viewModel = this.actionCardViewModelFor(proposal, sessionId)
-    const tail = new ActionCardTailComponent(viewModel, { pointerActions: this.fullscreen !== undefined })
-    this.actionCardTailComponents.set(message, tail)
-    const result = new Container()
-    if (!pureActionCardFenceMessage(message)) {
-      result.addChild(body)
-      result.addChild(new Text('', 0, 0))
-    }
-    result.addChild(tail)
-    return result
-  }
-
-  private applyActionCardStateChanged(): void {
-    this.actionCardRevision += 1
-    this.actionCardTailComponents.clear()
-    this.clearFullscreenPointerGestures()
-    this.actionCardOverlayComponent?.refresh()
-    if (this.disposed) return
-    this.rebuildMessages()
-  }
-
-  private launchActionCardTask(label: string, task: () => Promise<void>): void {
-    const runner = this.events.runOwned
-    if (runner === undefined) return
-    runner(label, task, {})
-  }
-
-  private async executeActionCardAct(
-    cardId: ActionCardId,
-    verb: string,
-    payload?: Record<string, string | number | boolean | null | readonly unknown[] | object>,
-  ): Promise<{ readonly ok: boolean; readonly text?: string }> {
-    if (this.disposed) return { ok: false, text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined || this.sideMode !== undefined) return { ok: false, text: 'Action Cards are available only in the main Session.' }
-    const port = this.actionCardPort
-    const view = this.actionCardView
-    const sessionId = this.actionCardSessionOf()
-    if (port === undefined || view === undefined || sessionId === undefined) {
-      return { ok: false, text: 'Action Cards are not available in this Session.' }
-    }
-    if (!Object.hasOwn(view.proposals, cardId)) {
-      return { ok: false, text: 'This action card is no longer available.' }
-    }
-    const proposal = view.proposals[cardId]!
-    const pendingMap = actionCardMapFor(this.actionCardPending, sessionId)
-    if (pendingMap.has(cardId)) {
-      return { ok: false, text: 'An action is already in progress for this card.' }
-    }
-    const errorMap = actionCardMapFor(this.actionCardError, sessionId)
-    const vm = projectActionCardState(
-      proposal,
-      Object.hasOwn(view.decisions, cardId) ? view.decisions[cardId] : undefined,
-      this.actionCardLookupCache.get(sessionId)?.get(cardId),
-      this.actionCardCatalogFor(sessionId, proposal),
-      undefined,
-      undefined,
-      false,
-    )
-    if (vm.settled) return { ok: false, text: 'This action card is already settled.' }
-    if (vm.readOnly) return { ok: false, text: 'This action card is read-only in the current Session.' }
-    if (verb === 'approve') {
-      if (vm.kind !== 'plugin' || vm.pendingBuilds.length === 0 || !vm.actions.some(action => action.id === 'approve')) {
-        return { ok: false, text: 'This card has no blocked install scripts to approve.' }
-      }
-    } else if (verb === 'enable') {
-      if (vm.kind !== 'plugin') return { ok: false, text: 'This action card cannot be enabled.' }
-      if (vm.pendingBuilds.length > 0) {
-        return { ok: false, text: 'Install scripts require explicit confirmation. Use /card approve to confirm.' }
-      }
-      const lookupMap = this.actionCardLookupCache.get(sessionId)
-      const lookupReady = lookupMap !== undefined && lookupMap.has(cardId) && lookupMap.get(cardId) !== undefined
-      if (!lookupReady && this.actionCardCatalogFor(sessionId, proposal) === undefined) {
-        return { ok: false, text: 'Plugin details are not ready yet. Retry lookup before enabling.' }
-      }
-      if (vm.lookupProblem !== undefined) {
-        return { ok: false, text: `Plugin details are unavailable (${vm.lookupProblem}).` }
-      }
-      if (!vm.actions.some(action => action.id === 'enable' && action.verb === 'enable')) {
-        return { ok: false, text: 'This card cannot be enabled now.' }
-      }
-    } else if (verb === 'dismiss') {
-      if (!vm.actions.some(action => action.verb === 'dismiss')) {
-        return { ok: false, text: 'This card cannot be dismissed now.' }
-      }
-    } else {
-      return { ok: false, text: `Unsupported Action Card action "${verb}".` }
-    }
-    const epoch = this.actionCardEpoch
-    pendingMap.set(cardId, verb)
-    errorMap.delete(cardId)
-    this.applyActionCardStateChanged()
-    let result: Awaited<ReturnType<ActionCardsPort['act']>>
-    try {
-      result = await port.act(sessionId, cardId, verb, payload as never)
-    } catch {
-      result = undefined
-    }
-    if (this.disposed || epoch !== this.actionCardEpoch || this.actionCardSessionOf() !== sessionId) {
-      return { ok: false, text: 'The conversation changed before the action settled.' }
-    }
-    const activePending = this.actionCardPending.get(sessionId)
-    if (activePending?.get(cardId) === verb) activePending.delete(cardId)
-    let failure: string | undefined
-    if (result === undefined) {
-      failure = 'Could not confirm the action result. Check the card before retrying.'
-    } else if (result.status === 'refused') {
-      failure = `Action refused: ${result.reason}`
-    } else if (result.status === 'unconfirmed') {
-      failure = 'Could not confirm whether the action completed. Check the card before retrying.'
-    }
-    if (failure !== undefined) actionCardMapFor(this.actionCardError, sessionId).set(cardId, failure)
-    else this.actionCardError.get(sessionId)?.delete(cardId)
-    if (result !== undefined) {
-      // Re-read the real catalog/state once after every settled act.
-      this.actionCardLookupCache.get(sessionId)?.delete(cardId)
-    }
-    this.applyActionCardStateChanged()
-    return failure === undefined ? { ok: true } : { ok: false, text: failure }
-  }
-
-  private startActionCardAct(cardId: ActionCardId, verb: string): void {
-    this.launchActionCardTask('action card action', async () => {
-      await this.executeActionCardAct(cardId, verb)
-    })
-  }
-
-  private retryActionCardLookup(cardId: ActionCardId): void {
-    const sessionId = this.actionCardSessionOf()
-    if (sessionId === undefined || this.actionCardView === undefined || this.viewerMode !== undefined || this.sideMode !== undefined) return
-    if (this.actionCardPending.get(sessionId)?.has(cardId) === true) return
-    this.actionCardLookupCache.get(sessionId)?.delete(cardId)
-    this.actionCardError.get(sessionId)?.delete(cardId)
-    this.applyActionCardStateChanged()
+    this.actionCardsHost.resetActionCards()
   }
 
   setActionCardPluginOpener(opener: () => { readonly kind: string; readonly text?: string } | void): void {
-    this.actionCardPluginOpener = opener
-  }
-
-  private openActionCardPlugins(): void {
-    const opener = this.actionCardPluginOpener
-    this.closeActionCardOverlay()
-    if (opener === undefined) {
-      this.notify('Settings → Plugins is not available in this renderer.', 'error')
-      return
-    }
-    const outcome = opener()
-    if (outcome !== undefined && outcome.kind === 'error') {
-      this.notify(outcome.text ?? 'Could not open Settings → Plugins.', 'error')
-    }
-  }
-
-  private actionCardOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
-    const columns = Math.max(1, Math.floor(this.terminal.columns))
-    const rows = Math.max(1, Math.floor(this.terminal.rows))
-    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
-    const maxHeight = Math.min(24, Math.max(1, rows - 2))
-    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
-  }
-
-  private createActionCardFrame(component: ActionCardOverlay): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      component,
-      () => {
-        const geometry = this.actionCardOverlayGeometry()
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  private syncActionCardOverlayGeometry(): void {
-    const component = this.actionCardOverlayComponent
-    const handle = this.actionCardOverlay
-    const screen = this.actionCardOverlayScreen
-    if (component === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = this.actionCardOverlayGeometry()
-    if (geometry.key === this.actionCardOverlayGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.actionCardOverlayGeometryKey = geometry.key
-    const frame = this.createActionCardFrame(component)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
+    this.actionCardsHost.setActionCardPluginOpener(opener)
   }
 
   openActionCardOverlay(initial: ActionCardOverlayInitial = { view: 'cards' }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
-    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined || this.sideMode !== undefined) {
-      return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
-    }
-    if (this.actionCardOverlayComponent !== undefined) this.closeActionCardOverlay()
-    const component = new ActionCardOverlay({
-      initial,
-      entries: () => this.actionCardOverlayEntries(),
-      act: (cardId, verb) => { this.startActionCardAct(cardId, verb) },
-      retryLookup: (cardId) => { this.retryActionCardLookup(cardId) },
-      openPlugins: () => { this.openActionCardPlugins() },
-      close: () => { this.closeActionCardOverlay() },
-      requestRender: () => { this.requestRender() },
-    })
-    const frame = this.createActionCardFrame(component)
-    const geometry = this.actionCardOverlayGeometry()
-    this.actionCardOverlayComponent = component
-    this.actionCardOverlayScreen = this.activeScreen
-    this.actionCardOverlayGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.actionCardOverlayComponent !== component) return
-            const nextFrame = this.createActionCardFrame(component)
-            this.actionCardOverlayScreen = this.activeScreen
-            const live = this.actionCardOverlayGeometry()
-            this.actionCardOverlayGeometryKey = live.key
-            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.actionCardOverlayComponent === component) {
-        this.actionCardOverlayComponent = undefined
-        this.actionCardOverlayScreen = undefined
-        this.actionCardOverlayGeometryKey = undefined
-      }
-      component.dispose()
-      return { kind: 'error', text: `Could not open Action Cards: ${safeErrorMessage(error)}` }
-    }
-    if (this.actionCardOverlayComponent !== component) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return { kind: 'success' }
-    }
-    this.actionCardOverlay = handle
-    this.requestRender()
-    return { kind: 'success' }
-  }
-
-  private closeActionCardOverlay(): void {
-    const overlay = this.actionCardOverlay
-    const component = this.actionCardOverlayComponent
-    const screen = this.actionCardOverlayScreen
-    if (screen !== undefined && screen === this.activeScreen) {
-      this.fullscreen?.resetTextSelection()
-    }
-    this.actionCardOverlay = undefined
-    this.actionCardOverlayComponent = undefined
-    this.actionCardOverlayScreen = undefined
-    this.actionCardOverlayGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    component?.dispose()
-  }
-
-  // ── Session auto-resume overlay (Phase 3B PR2) ──────────────────────────
-
-  isAutoResumeOverlayOpen(): boolean {
-    return this.autoResumeOverlayComponent !== undefined
-  }
-
-  private autoResumeOverlayGeometry(): { readonly width: number; readonly maxHeight: number; readonly key: string } {
-    const columns = Math.max(1, Math.floor(this.terminal.columns))
-    const rows = Math.max(1, Math.floor(this.terminal.rows))
-    const width = columns >= 72 ? 72 : columns >= 64 ? 64 : columns
-    const maxHeight = Math.min(24, Math.max(1, rows - 2))
-    return { width, maxHeight, key: `${columns}:${rows}:${width}:${maxHeight}` }
-  }
-
-  private createAutoResumeFrame(component: SessionAutoResumeOverlay): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      component,
-      () => {
-        const geometry = this.autoResumeOverlayGeometry()
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => component.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  private syncAutoResumeOverlayGeometry(): void {
-    const component = this.autoResumeOverlayComponent
-    const handle = this.autoResumeOverlay
-    const screen = this.autoResumeOverlayScreen
-    if (component === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = this.autoResumeOverlayGeometry()
-    if (geometry.key === this.autoResumeOverlayGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.autoResumeOverlayGeometryKey = geometry.key
-    const frame = this.createAutoResumeFrame(component)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
-  }
-
-  openAutoResumeOverlay(options: {
-    readonly port: SessionAutoResumePort
-    readonly openSession: (sessionId: string) => void
-  }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
-    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    const runOwned = this.events.runOwned
-    if (runOwned === undefined) {
-      return { kind: 'error', text: 'Session auto-resume is unavailable: the owned-task runner is not wired.' }
-    }
-    if (this.autoResumeOverlayComponent !== undefined) this.closeAutoResumeOverlay()
-    const component = new SessionAutoResumeOverlay({
-      port: options.port,
-      openSession: options.openSession,
-      close: () => { this.closeAutoResumeOverlay() },
-      requestRender: () => { this.requestRender() },
-      runOwned,
-    })
-    const frame = this.createAutoResumeFrame(component)
-    const geometry = this.autoResumeOverlayGeometry()
-    this.autoResumeOverlayComponent = component
-    this.autoResumeOverlayScreen = this.activeScreen
-    this.autoResumeOverlayGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.autoResumeOverlayComponent !== component) return
-            const nextFrame = this.createAutoResumeFrame(component)
-            this.autoResumeOverlayScreen = this.activeScreen
-            const live = this.autoResumeOverlayGeometry()
-            this.autoResumeOverlayGeometryKey = live.key
-            this.rebindOverlayRaw(logical, nextFrame, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.autoResumeOverlayComponent === component) {
-        this.autoResumeOverlay = undefined
-        this.autoResumeOverlayComponent = undefined
-        this.autoResumeOverlayScreen = undefined
-        this.autoResumeOverlayGeometryKey = undefined
-      }
-      component.dispose()
-      return { kind: 'error', text: `Could not open Session auto-resume: ${safeErrorMessage(error)}` }
-    }
-    if (this.autoResumeOverlayComponent !== component) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return { kind: 'success' }
-    }
-    this.autoResumeOverlay = handle
-    this.requestRender()
-    return { kind: 'success' }
-  }
-
-  closeAutoResumeOverlay(): void {
-    const overlay = this.autoResumeOverlay
-    const component = this.autoResumeOverlayComponent
-    const screen = this.autoResumeOverlayScreen
-    if (screen !== undefined && screen === this.activeScreen) {
-      this.fullscreen?.resetTextSelection()
-    }
-    this.autoResumeOverlay = undefined
-    this.autoResumeOverlayComponent = undefined
-    this.autoResumeOverlayScreen = undefined
-    this.autoResumeOverlayGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    component?.dispose()
-  }
-
-  private resolveActionCardCommandTarget(cardId?: string): {
-    readonly entries: readonly ActionCardOverlayEntry[]
-    readonly entry?: ActionCardOverlayEntry
-    readonly error?: string
-  } {
-    const entries = this.actionCardOverlayEntries()
-    if (entries.length === 0) return { entries, error: 'No action cards in this session.' }
-    if (cardId !== undefined) {
-      const exact = entries.find(entry => entry.cardId === cardId)
-      return exact === undefined
-        ? { entries, error: `Action card "${cardId}" was not found in this session.` }
-        : { entries, entry: exact }
-    }
-    if (entries.length === 1) return { entries, entry: entries[0]! }
-    const active = entries.filter(entry => !entry.viewModel.settled)
-    if (active.length === 1) return { entries, entry: active[0]! }
-    if (active.length === 0) return { entries, error: 'All action cards in this session are already settled.' }
-    return { entries, error: 'Multiple action cards are active; specify a cardId.' }
+    return this.actionCardsHost.openActionCardOverlay(initial)
   }
 
   async runActionCardCommand(command: {
     readonly kind: 'details' | 'enable' | 'approve' | 'dismiss'
     readonly cardId?: string
   }): Promise<{ readonly kind: 'success'; readonly text?: string } | { readonly kind: 'error'; readonly text: string }> {
-    if (this.disposed) return { kind: 'error', text: 'The surface is disposed.' }
-    if (this.viewerMode !== undefined || this.sideMode !== undefined) {
-      return { kind: 'error', text: 'Action Cards are available only in the main Session.' }
-    }
-    const resolved = this.resolveActionCardCommandTarget(command.cardId)
-    if (resolved.error !== undefined || resolved.entry === undefined) {
-      return { kind: 'error', text: resolved.error ?? 'No action cards in this session.' }
-    }
-    const entry = resolved.entry
-    if (command.kind === 'details') {
-      return this.openActionCardOverlay({ view: 'details', cardId: entry.cardId })
-    }
-    if (command.kind === 'approve') {
-      if (entry.viewModel.kind !== 'plugin' || entry.viewModel.pendingBuilds.length === 0
-        || !entry.viewModel.actions.some(action => action.id === 'approve' && action.verb === 'approve')) {
-        return { kind: 'error', text: 'This card has no install scripts awaiting approval.' }
-      }
-      return this.openActionCardOverlay({ view: 'approve', cardId: entry.cardId })
-    }
-    if (command.kind === 'enable') {
-      if (entry.viewModel.kind !== 'plugin') return { kind: 'error', text: 'This action card cannot be enabled.' }
-      if (entry.viewModel.settled) return { kind: 'error', text: 'This action card is already settled.' }
-      if (entry.viewModel.readOnly) return { kind: 'error', text: 'This action card is read-only in the current Session.' }
-      if (entry.viewModel.pendingBuilds.length > 0) {
-        return this.openActionCardOverlay({ view: 'approve', cardId: entry.cardId })
-      }
-      const sessionId = this.actionCardSessionOf()
-      const lookup = sessionId === undefined ? undefined : this.actionCardLookupCache.get(sessionId)?.get(entry.cardId)
-      if (lookup === undefined || entry.viewModel.lookupProblem !== undefined) {
-        return { kind: 'error', text: 'Plugin details are unavailable; retry lookup before enabling.' }
-      }
-      const outcome = await this.executeActionCardAct(entry.cardId, 'enable')
-      return outcome.ok ? { kind: 'success' } : { kind: 'error', text: outcome.text ?? 'Could not enable this plugin.' }
-    }
-    const outcome = await this.executeActionCardAct(entry.cardId, 'dismiss')
-    return outcome.ok ? { kind: 'success' } : { kind: 'error', text: outcome.text ?? 'Could not dismiss this card.' }
+    return this.actionCardsHost.runActionCardCommand(command)
+  }
+
+  isAutoResumeOverlayOpen(): boolean {
+    return this.actionCardsHost.isAutoResumeOverlayOpen()
+  }
+
+  openAutoResumeOverlay(options: {
+    readonly port: SessionAutoResumePort
+    readonly openSession: (sessionId: string) => void
+  }): { readonly kind: 'success' } | { readonly kind: 'error'; readonly text: string } {
+    return this.actionCardsHost.openAutoResumeOverlay(options)
+  }
+
+  closeAutoResumeOverlay(): void {
+    this.actionCardsHost.closeAutoResumeOverlay()
   }
 
   /** The exact Agent Context display name for one row — undefined for every
@@ -20668,7 +19933,7 @@ export class TuiApp {
         bodyWithStatus = interrupted
       }
       const withFiles = this.withDeliveredFiles(bodyWithStatus, message, expanded)
-      const withCard = this.withActionCardTail(withFiles, message, width)
+      const withCard = this.actionCardsHost.withActionCardTail(withFiles, message, width)
       if (visualBody === undefined) return withCard
       if (withCard === visualBody) return withCard
       return new VisualAssistantDisposalFrame(withCard, visualBody)
@@ -21210,7 +20475,7 @@ export class TuiApp {
         const summary = foldedResultSummaryFor(message.name, message.result)
         resultPreview = summary === undefined || summary === '' ? '' : ` — ${summary}`
       } else if (timelineReceipt !== undefined) {
-        resultPreview = timelineFoldedPreview(timelineReceipt, this.timelineReceiptDecimals())
+        resultPreview = timelineFoldedPreview(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
       } else if (XML_ENVELOPE_RESULT_TOOLS.has(message.name) && message.result.trimStart().startsWith('<')) {
         // Defensive: every XML-envelope tool above (read/write/skill/
         // read_image) has its own parser branch, so this arm only fires
@@ -21370,7 +20635,7 @@ export class TuiApp {
     const timelineReceipt = child.status === 'ok' ? parseTimelineReceipt(child.meta) : undefined
     const receiptDelta = timelineReceipt === undefined
       ? ''
-      : ` · ${timelineReceiptDelta(timelineReceipt, this.timelineReceiptDecimals())}`
+      : ` · ${timelineReceiptDelta(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())}`
     if (timelineReceipt !== undefined) {
       // Long raw arguments must not hide the frozen receipt delta or the
       // status pill at the right edge; budget the title/summary around them.
@@ -21486,7 +20751,7 @@ export class TuiApp {
       }
       if (timelineReceipt !== undefined) {
         const resultStart = row + rows
-        const receiptLines = timelineReceiptBodyLines(timelineReceipt, this.timelineReceiptDecimals())
+        const receiptLines = timelineReceiptBodyLines(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
         regions.push({ sourceKey: transcriptSearchSourceKey({ kind: 'subcall-field', subCallIds: path, field: 'result' }), anchorRow: resultStart, rowStart: resultStart, rowEnd: resultStart + receiptLines.length, enumerable: false })
         const resultPrefix = `${pad}  `
         for (const line of receiptLines) {
@@ -22110,7 +21375,7 @@ export class TuiApp {
     if (timelineReceipt !== undefined) {
       addContiguousTextRows(
         card,
-        timelineReceiptBodyLines(timelineReceipt, this.timelineReceiptDecimals())
+        timelineReceiptBodyLines(timelineReceipt, this.dockOverlays.timelineReceiptDecimals())
           .map(line => color.textDim(sanitizeDisplayText(line))),
       )
       return
@@ -22945,13 +22210,7 @@ export class TuiApp {
         this.lastFooterGeometry = { surface, width, height, total: available }
         this.renderFooter()
       }
-        this.syncDeliveredFilesOverlayGeometry()
-        this.syncActionCardOverlayGeometry()
-        this.syncAutoResumeOverlayGeometry()
-        this.syncSessionHubOverlayGeometry()
-        this.syncWorktreeOverlayGeometry()
-        this.syncTimelineOverlayGeometry()
-        this.syncQueueInspectorOverlayGeometry()
+      this.hostedOverlayRegistry.syncAllGeometries()
     } finally {
       this.syncingSurfaceGeometry = false
     }
@@ -23073,15 +22332,7 @@ export class TuiApp {
 
   /** Toggle the todo panel between the transcript and the editor. */
   toggleTodoPanel(): boolean {
-    if (this.timelineController?.isOverlayOpen() === true) {
-      this.timelineController.closeOverlay()
-      return false
-    }
-    if (this.timelineController?.hasActiveTree() === true) {
-      if (!this.timelineEntryAllowed()) return false
-      this.timelineController.openFromDock()
-      return false
-    }
+    if (this.dockOverlays.toggleTimelineFromDock()) return false
     this.todoPanelVisible = !this.todoPanelVisible
     // Hiding resets the expansion: the next todo-toggle shows the compact panel.
     if (!this.todoPanelVisible) this.todoExpanded = false
@@ -23279,7 +22530,7 @@ export class TuiApp {
    * full list). Shared by renderDock and the extension state mirror
    * (P1-5). */
   private todoSummaryText(todos: readonly TodoItem[] = this.displayTodos()): string {
-    if (this.timelineController?.hasActiveTree() === true) return ''
+    if (this.dockOverlays.timelineOwnsDock()) return ''
     if (this.todoPanelVisible || todos.length === 0) return ''
     const active = todos.filter(todo => todo.status !== 'completed')
     const done = todos.length - active.length
@@ -23906,8 +23157,8 @@ export class TuiApp {
     // The activity notify re-renders the footer.
     this.projectActivity()
     this.renderQueuePane()
-    if (this.queueInspectorPanel !== undefined) {
-      if (!this.viewerQueueInspectAllowed()) this.closeQueueInspector()
+    if (this.dockOverlays.hasQueueInspector()) {
+      if (!this.dockOverlays.viewerQueueInspectAllowed()) this.dockOverlays.closeQueueInspector()
       else this.requestRender()
     }
     // Commit a changed tail with the queue in the same frame. Unrelated
@@ -23978,7 +23229,7 @@ export class TuiApp {
     const layout = this.computeQueueLayout(safeWidth, safeHeight)
     const items = this.queueItems
     const viewer = this.viewerMode !== undefined
-    const viewerInspect = viewer && this.viewerQueueInspectAllowed()
+    const viewerInspect = viewer && this.dockOverlays.viewerQueueInspectAllowed()
     const manageKey = this.keybindings.keyHint('app.queue.open')
     const steerKey = this.keybindings.keyHint('app.input.steer')
     const recallKey = this.keybindings.keyHint('app.input.dequeue')
@@ -24367,7 +23618,7 @@ export class TuiApp {
    * — every fact has exactly one home.
    */
   private renderDock(): void {
-    const timelineLine = this.timelineDockLine(this.terminal.columns)
+    const timelineLine = this.dockOverlays.timelineDockLine(this.terminal.columns)
     if (timelineLine !== '') {
       this.extensionHost?.setDockMaxRows(1)
       const extensionDock = this.extensionHost?.dockText() ?? ''
@@ -25280,7 +24531,7 @@ export class TuiApp {
    *  without it has no operable entry for a capped tail, so the tail fails
    *  open instead of hiding files behind a command nothing executes. */
   private deliveredFilesEntryAvailable(): boolean {
-    return this.deliveredFiles !== undefined
+    return this.dockOverlays.hasDeliveredFilesCapability()
   }
 
   /** Whether a painted per-file `Details` / list `Browse all` verb on the
@@ -25294,15 +24545,7 @@ export class TuiApp {
     // A mount WITHOUT the browser capability has no executable action at all
     // (the click would silently do nothing), so it must not paint one — the
     // tail fails open there instead (`deliveredFilesEntryAvailable`).
-    if (this.deliveredFiles === undefined) return false
-    return this.fullscreen !== undefined
-  }
-
-  /** Whether the Delivered files OVERLAY receives pointer events: the overlay
-   *  is a managed alt-screen surface of its own, so its pointer owner is the
-   *  live AltScreen — never a DisplayPreset. Evaluated live by the panel
-   *  because the SAME panel survives a fullscreen screen swap. */
-  private deliveredFilesOverlayPointerOwned(): boolean {
+    if (!this.dockOverlays.hasDeliveredFilesCapability()) return false
     return this.fullscreen !== undefined
   }
 
@@ -25631,695 +24874,12 @@ export class TuiApp {
     onCancel: () => void,
     options: PickerOptions = {},
   ): PickerHandle {
-    if (options.categories !== undefined && options.categories.length > 0) {
-      return this.openCategorizedPicker(items, onSelect, onCancel,
-        options as PickerOptions & { categories: readonly PickerCategory[] })
-    }
-    // Selected-row label marquee (plan §7): ONE driver per picker, armed
-    // only while the SELECTED row overflows, disposed on close. The
-    // truncatePrimary seam keeps the tree connector / current marker as a
-    // fixed prefix — only the title scrolls (plan §7.7).
-    const marquee = options.marquee === undefined ? undefined : new SelectedMarquee({
-      requestRender: () => this.requestRender(),
-      now: options.marquee.now,
-    })
-    const layout = marquee === undefined ? {} : {
-      truncatePrimary: (ctx: SearchablePickerTruncatePrimaryContext) => {
-        if (!ctx.isSelected) return truncateToWidth(ctx.text, ctx.maxWidth, '')
-        const parts = options.marquee!.labelPartsOf?.(ctx.text) ?? { prefix: '', title: ctx.text }
-        const prefixWidth = visibleWidth(parts.prefix)
-        const window = marquee.render({
-          key: ctx.item.value,
-          text: parts.title,
-          maxWidth: Math.max(1, ctx.maxWidth - prefixWidth),
-          selected: true,
-        })
-        return parts.prefix + window
-      },
-    }
-    const list = new SearchablePicker(
-      items.map(item => ({ ...item })),
-      10,
-      selectListTheme,
-      layout,
-      {
-        enableSearch: options.enableSearch,
-        header: options.header,
-        noMatchText: options.noMatchText,
-        showHint: options.showHint,
-        initialQuery: options.initialQuery,
-      },
-    )
-    if (marquee !== undefined) {
-      // A selection move re-anchors the marquee cycle (fresh pause).
-      list.onSelectionChange = () => marquee.reset()
-    }
-    // The marquee wraps the list in the filter adapter (search edits must
-    // restart the cycle even without a selection move — review P2); the
-    // adapter also reports typed filter changes to the caller's
-    // `onFilterChange` (the Session Browser's debounced content search).
-    // With no marquee the adapter still mounts: the filter-change report
-    // is a picker-wide capability, not a marquee side effect.
-    const mounted = new MarqueeFilterAdapter(list, () => {
-      marquee?.reset()
-      options.onFilterChange?.(list.getFilter())
-    })
-    const configuredWidth = Number.isFinite(options.width) ? Math.max(1, Math.floor(options.width!)) : 64
-    const configuredMaxHeight = Number.isFinite(options.maxHeight) ? Math.max(1, Math.floor(options.maxHeight!)) : 24
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    const frame = new ResponsiveOverlayFrame(mounted, geometryOf, geometry => {
-      list.setMaxRows(Math.max(1, geometry.maxHeight - 2))
-    })
-    const handle = this.showOverlayOnHost(frame, { width: configuredWidth, maxHeight: configuredMaxHeight })
-    // Phase 4: an abort signal closes the picker and fires onCancel (the
-    // imperative select broker's fiber-cancellation path). The listener
-    // is removed on a normal select/cancel AND on the handle's close
-    // (round-1 finding 4 + round-5 asymmetry: a settled promise must not
-    // retain the listener on the caller's signal).
-    let onAbort: (() => void) | undefined
-    const removeAbortListener = (): void => {
-      if (onAbort !== undefined && options.signal !== undefined) {
-        options.signal.removeEventListener('abort', onAbort)
-        onAbort = undefined
-      }
-    }
-    // A closed picker never reports filter changes (a late programmatic
-    // setFilter on the handle must not wake a dead picker's caller). Set
-    // BEFORE the abort handling: a pre-aborted signal closes the picker
-    // synchronously, and the returned handle must already be inert.
-    let closed = false
-    const markClosed = (): void => { closed = true }
-    if (options.signal !== undefined) {
-      onAbort = (): void => {
-        markClosed()
-        handle.hide()
-        onCancel()
-      }
-      if (options.signal.aborted) {
-        onAbort()
-        onAbort = undefined
-      } else {
-        options.signal.addEventListener('abort', onAbort, { once: true })
-      }
-    }
-    list.onSelect = (item) => {
-      removeAbortListener()
-      marquee?.dispose()
-      handle.hide()
-      markClosed()
-      onSelect(item.value)
-    }
-    list.onCancel = () => {
-      removeAbortListener()
-      marquee?.dispose()
-      handle.hide()
-      markClosed()
-      onCancel()
-    }
-    return {
-      close: () => {
-        removeAbortListener()
-        marquee?.dispose()
-        handle.hide()
-        markClosed()
-      },
-      setItems: (next) => {
-        list.setItems(next.map(item => ({ ...item })))
-        this.requestRender()
-      },
-      getFilter: () => list.getFilter(),
-      setFilter: (filter) => {
-        const before = list.getFilter()
-        list.setFilter(filter)
-        this.requestRender()
-        // Programmatic filters report exactly like typed ones (same value
-        // → no callback; closed OR disposed picker → no callback — the
-        // app's final dispose hides overlays without the handle's close
-        // path, so the disposal fence is checked explicitly).
-        if (!closed && !this.disposed && list.getFilter() !== before) {
-          options.onFilterChange?.(list.getFilter())
-        }
-      },
-      _removeAbortListener: removeAbortListener,
-    }
+    return this.pickersHost.openPicker(items, onSelect, onCancel, options)
   }
 
-  /**
-   * Open a CATEGORIZED picker: the overlay opens on `categories[0]` and Tab
-   * cycles the tabs (each category re-runs its `items` factory and re-titles
-   * the picker with its own header; the live search query is carried across
-   * the switch). All close paths (select, cancel, handle.close, signal
-   * abort) clear the Tab-cycling state. Consumer-side only — the Host
-   * SearchablePicker keeps its header baked into the constructor, so a
-   * category switch rebuilds the overlay rather than mutating it.
-   */
-  private openCategorizedPicker(
-    items: readonly PickerItem[],
-    onSelect: (value: string) => void,
-    onCancel: () => void,
-    options: PickerOptions & { categories: readonly PickerCategory[] },
-  ): PickerHandle {
-    const categories = options.categories
-    let currentIndex = 0
-    let overlay: OverlayHandle | undefined
-    let list: SearchablePicker | undefined
-    // Selected-row label marquee (plan §7): ONE driver for the whole
-    // categorized picker (a category switch rebuilds the picker, the
-    // marquee survives — the fresh list re-anchors it), disposed on close.
-    const marquee = options.marquee === undefined ? undefined : new SelectedMarquee({
-      requestRender: () => this.requestRender(),
-      now: options.marquee.now,
-    })
-    const layout = marquee === undefined ? {} : {
-      truncatePrimary: (ctx: SearchablePickerTruncatePrimaryContext) => {
-        if (!ctx.isSelected) return truncateToWidth(ctx.text, ctx.maxWidth, '')
-        const parts = options.marquee!.labelPartsOf?.(ctx.text) ?? { prefix: '', title: ctx.text }
-        const prefixWidth = visibleWidth(parts.prefix)
-        const window = marquee.render({
-          key: ctx.item.value,
-          text: parts.title,
-          maxWidth: Math.max(1, ctx.maxWidth - prefixWidth),
-          selected: true,
-        })
-        return parts.prefix + window
-      },
-    }
-    // The live search query, carried across category switches (the rebuilt
-    // picker re-applies it via initialQuery). `initialQuery` is CONSUMED
-    // ONLY here, at lifecycle creation: from this point every change
-    // (typed input, programmatic setFilter, setItems refresh, category
-    // cycle, setCategory) reads and writes this one live query, so a
-    // cleared query (an empty string) is a valid canonical state and never
-    // falls back to the initial value (X041).
-    let query = options.initialQuery ?? ''
-    // The externally-filtered mode state (review P1): the active category
-    // declares `externalFilter`, the separate search Input owns the query,
-    // and the picker never filters internally.
-    let externalMode = false
-    let searchInput: Input | undefined
-    // A closed picker never reports filter changes (a late programmatic
-    // setFilter on the handle must not wake a dead picker's caller).
-    let closed = false
-    // ONE filter-notification state for the whole categorized picker: the
-    // initial seed, typed edits, and programmatic setFilter (internal and
-    // external) all report through it, so a value is never notified twice
-    // and a stale seed can never override a newer report (the X041
-    // canonical-query contract). `undefined` means "nothing reported yet",
-    // so the first report of any value (including an empty string) passes.
-    let lastNotifiedFilter: string | undefined
-    const notifyFilterChange = (value: string): void => {
-      if (closed || this.disposed) return
-      if (value === lastNotifiedFilter) return
-      lastNotifiedFilter = value
-      marquee?.reset()
-      options.onFilterChange?.(value)
-    }
-    let onAbort: (() => void) | undefined
-    const state: CategorizedPickerState = {
-      categories,
-      index: 0,
-      close: () => {
-        closed = true
-        if (this.activeCategorizedPicker === state) this.activeCategorizedPicker = undefined
-        if (onAbort !== undefined && options.signal !== undefined) {
-          options.signal.removeEventListener('abort', onAbort)
-          onAbort = undefined
-        }
-        marquee?.dispose()
-        overlay?.hide()
-      },
-      cycle: () => {
-        // Carry the CURRENT search query into the rebuilt category (the
-        // external search Input owns it in the externally-filtered mode).
-        query = externalMode ? searchInput?.getValue() ?? query : list?.getFilter() ?? query
-        // A non-cyclable category (the search projection) is entered only
-        // programmatically: Tab never leaves it while a query is active
-        // (the browse tabs must not wrap global search results), and the
-        // cycle skips it in browse mode.
-        if (categories[currentIndex]!.cyclable === false && query.trim() !== '') return
-        let next = (currentIndex + 1) % categories.length
-        while (next !== currentIndex && categories[next]!.cyclable === false) next = (next + 1) % categories.length
-        currentIndex = next
-        state.index = currentIndex
-        activate()
-      },
-    }
-    const activate = (): void => {
-      // A category switch is a NEW view: the marquee must restart from the
-      // fresh anchor even when the same row (same value/label/width)
-      // survives the switch — the identity check alone would let it
-      // continue mid-cycle (review round 3).
-      marquee?.reset()
-      const category = categories[currentIndex]!
-      // The externally-filtered mode (review P1): the caller's items are
-      // the membership authority — the picker renders WITHOUT its
-      // internal substring filter, and a separate search Input feeds
-      // `onFilterChange`. A Host-authoritative hit must never be dropped
-      // by a substring re-filter.
-      externalMode = category.externalFilter === true
-      const next = new SearchablePicker(
-        category.items().map(item => ({ ...item })),
-        10,
-        selectListTheme,
-        layout,
-        {
-          enableSearch: externalMode ? false : options.enableSearch,
-          header: category.header,
-          noMatchText: options.noMatchText,
-          showHint: options.showHint,
-          // The LIVE query only: initialQuery was consumed once at
-          // lifecycle creation and must never resurrect after a clear
-          // (X041). In the externally-filtered mode the separate Host
-          // Input owns the query, so the internal search stays off.
-          initialQuery: externalMode ? '' : query,
-        },
-      )
-      if (marquee !== undefined) next.onSelectionChange = () => marquee.reset()
-      next.onSelect = (item) => {
-        query = externalMode ? searchInput?.getValue() ?? query : next.getFilter()
-        state.close()
-        onSelect(item.value)
-      }
-      next.onCancel = () => {
-        query = externalMode ? searchInput?.getValue() ?? query : next.getFilter()
-        state.close()
-        onCancel()
-      }
-      overlay?.hide()
-      list = next
-      // Search edits inside a category must restart the marquee too (the
-      // picker fires no selection change for query edits); the adapter
-      // also reports typed filter changes to the caller's `onFilterChange`
-      // (the Session Browser's debounced content search). In the
-      // externally-filtered mode the separate search Input reports
-      // instead, and the picker never filters internally.
-      let mounted: Component
-      if (externalMode) {
-        const input = new Input()
-        if (query !== '') {
-          const seeded = query
-          // The input ALWAYS shows the live query (a harvested/known
-          // query must not vanish from the rebuilt category); only the
-          // NOTIFICATION is conditional — a query the caller has never
-          // seen (the initialQuery seed, or a query harvested from a
-          // category whose filter never notified the caller) must reach
-          // it through onFilterChange, because the Input would otherwise
-          // display it while category.items() computed membership without
-          // it. The notification is deferred so the caller may use the
-          // picker handle, and doubly fenced at drain time: reported only
-          // while THIS input is still the ACTIVE external input AND still
-          // holds the seeded value — a synchronous setCategory/setFilter
-          // after open replaces the active input or its value, so a stale
-          // seed can never override the newer state.
-          input.setValue(seeded)
-          if (seeded !== lastNotifiedFilter) {
-            queueMicrotask(() => {
-              if (closed || this.disposed) return
-              if (searchInput !== input) return
-              if (input.getValue() !== seeded) return
-              notifyFilterChange(seeded)
-            })
-          }
-        }
-        searchInput = input
-        mounted = new ExternalSearchList(input, next, (value) => {
-          notifyFilterChange(value)
-        })
-      } else {
-        searchInput = undefined
-        mounted = new MarqueeFilterAdapter(next, () => {
-          notifyFilterChange(next.getFilter())
-        })
-      }
-      const configuredWidth = Number.isFinite(options.width) ? Math.max(1, Math.floor(options.width!)) : 64
-      const configuredMaxHeight = Number.isFinite(options.maxHeight) ? Math.max(1, Math.floor(options.maxHeight!)) : 24
-      const geometryOf = (): ResponsiveOverlayGeometry => {
-        const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
-        const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
-        return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-      }
-      const frame = new ResponsiveOverlayFrame(mounted, geometryOf, geometry => {
-        // The externally-filtered composite renders the search Input +
-        // blank ABOVE the picker, OUTSIDE its maxRows budget — reserve
-        // those 2 rows so the frame never overflows the terminal (review
-        // round 6: the normal mode's input lives INSIDE the picker).
-        next.setMaxRows(Math.max(1, geometry.maxHeight - (externalMode ? 4 : 2)))
-      })
-      overlay = this.showOverlayOnHost(frame, { width: configuredWidth, maxHeight: configuredMaxHeight })
-    }
-    // Phase 4 parity: an abort signal closes the CURRENT overlay and fires
-    // onCancel. The listener lives once on the signal — category switches
-    // replace the overlay, never the listener. An ALREADY-aborted signal
-    // settles synchronously: the picker must never mount (activate) after
-    // its own cancellation.
-    let aborted = false
-    if (options.signal !== undefined) {
-      onAbort = (): void => {
-        aborted = true
-        state.close()
-        onCancel()
-      }
-      if (options.signal.aborted) {
-        onAbort()
-        onAbort = undefined
-      } else {
-        options.signal.addEventListener('abort', onAbort, { once: true })
-      }
-    }
-    // The caller's items are the initial rows; the first category's factory
-    // re-runs on activation and wins. A pre-aborted signal never mounts.
-    void items
-    if (!aborted) {
-      activate()
-      this.activeCategorizedPicker = state
-    }
-    return {
-      close: () => state.close(),
-      setItems: () => {
-        // Categorized: re-run the ACTIVE category's items factory (the
-        // factory reads live state); the argument is a compatibility no-op.
-        if (list === undefined) return
-        list.setItems(categories[currentIndex]!.items().map(item => ({ ...item })))
-        this.requestRender()
-      },
-      refresh: () => {
-        if (list === undefined) return
-        list.setItems(categories[currentIndex]!.items().map(item => ({ ...item })))
-        this.requestRender()
-      },
-      setCategory: (id) => {
-        const index = categories.findIndex(category => category.id === id)
-        if (index === -1) return
-        // Carry the CURRENT search query into the rebuilt category (the
-        // external search Input owns it in the externally-filtered mode).
-        query = externalMode ? searchInput?.getValue() ?? query : list?.getFilter() ?? query
-        currentIndex = index
-        state.index = index
-        activate()
-      },
-      getCategory: () => categories[currentIndex]!.id,
-      getFilter: () => externalMode ? searchInput?.getValue() ?? '' : list?.getFilter() ?? '',
-      setFilter: (filter) => {
-        if (externalMode) {
-          if (searchInput === undefined) return
-          const before = searchInput.getValue()
-          searchInput.setValue(filter)
-          this.requestRender()
-          // Programmatic filters report exactly like typed ones (same
-          // value → no callback; closed OR disposed picker → no callback)
-          // through the single notification state.
-          if (searchInput.getValue() !== before) {
-            notifyFilterChange(searchInput.getValue())
-          }
-          return
-        }
-        if (list === undefined) return
-        // The internal `query` mirrors the edit so a later category switch
-        // carries the PROGRAMMATIC filter exactly like a typed one.
-        const before = list.getFilter()
-        query = filter
-        list.setFilter(filter)
-        this.requestRender()
-        // Programmatic filters report exactly like typed ones (same value
-        // → no callback; closed OR disposed picker → no callback — the
-        // app's final dispose hides overlays without the state close path,
-        // so the disposal fence is checked explicitly, mirroring the plain
-        // picker).
-        if (list.getFilter() !== before) {
-          notifyFilterChange(list.getFilter())
-        }
-      },
-      _removeAbortListener: () => {
-        if (onAbort !== undefined && options.signal !== undefined) {
-          options.signal.removeEventListener('abort', onAbort)
-          onAbort = undefined
-        }
-      },
-    }
-  }
-
-  /**
-   * Open the task browser overlay (the `/tasks` entry or
-   * `/tasks` Full Task Center). Unlike the generic {@link openPicker}, rows carry a
-   * status word + start timestamp so the panel can render status dots,
-   * right-aligned status/elapsed columns, live counts, and a 1s elapsed
-   * tick. Selection calls `onSelect` with the row value and then acts on its
-   * disposition: `'close'` dismisses the browser, `'keep-open'` keeps it
-   * mounted underneath a child detail overlay (the Job View). Esc calls
-   * `onCancel`.
-   * @param items - task rows (see TaskPanelItem).
-   * @param onSelect - confirmed row value → navigation disposition. A child
-   *   detail overlay opened by the callback (e.g. the Job View) hides the
-   *   browser through the overlay stack; `'keep-open'` preserves the exact
-   *   browser instance/state for the detail's Esc.
-   * @param onCancel - dismissed without a choice; receives the view state
-   *   captured BEFORE the browser frame is disposed (embedder/test
-   *   information — the Quick→Full restore consumer retired with the modal
-   *   Quick, B4-B).
-   * @param options - header/search/sizing configuration.
-   * @returns a handle to close the browser or replace its rows (e.g. when
-   * jobs change while it is open).
-   */
-  /** Geometry of one Session Hub projection (centered percentage window aligned with Delivered files). */
-  private sessionHubGeometry(options: SessionHubOpenOptions): { readonly width: number; readonly maxHeight: number; readonly key: string } {
-    const columns = Math.max(1, Math.floor(this.terminal.columns))
-    const rows = Math.max(1, Math.floor(this.terminal.rows))
-    const resolve = (value: number | `${number}%` | undefined, dimension: number, fallback: () => number): number => {
-      if (value === undefined) return Math.max(1, fallback())
-      if (typeof value === 'number') {
-        if (!Number.isFinite(value)) return Math.max(1, fallback())
-        return Math.max(1, Math.min(dimension, Math.floor(value)))
-      }
-      const percentage = parseFloat(value)
-      if (!Number.isFinite(percentage)) return Math.max(1, fallback())
-      return Math.max(1, Math.min(dimension, Math.floor((dimension * percentage) / 100)))
-    }
-    const widthAvail = options.width === undefined ? columns : Math.max(1, columns - 2)
-    const maxHeightAvail = options.maxHeight === undefined ? rows : Math.max(1, rows - 2)
-    const width = resolve(options.width, widthAvail, () =>
-      columns < 80 ? columns : Math.min(120, Math.max(72, Math.floor(columns * 0.80))))
-    const maxHeight = resolve(options.maxHeight, maxHeightAvail, () =>
-      rows < 20 ? Math.max(1, rows - 2) : Math.min(38, Math.max(1, Math.floor(rows * 0.75))))
-    return { width, maxHeight, key: `${width}:${maxHeight}` }
-  }
-
-  private createSessionHubFrame(
-    overlay: SessionHubOverlay,
-    options: SessionHubOpenOptions,
-    token: { active: boolean },
-    onDispose: () => void,
-  ): ResponsiveOverlayFrame {
-    const content = new SessionHubOwnedContent(overlay, token)
-    return new ResponsiveOverlayFrame(
-      content,
-      () => {
-        const geometry = this.sessionHubGeometry(options)
-        return {
-          width: geometry.width,
-          maxHeight: geometry.maxHeight,
-          key: `${this.terminal.columns}:${this.terminal.rows}:${geometry.width}:${geometry.maxHeight}`,
-        }
-      },
-      (geometry) => {
-        overlay.setLayout(
-          Math.max(1, Math.floor(geometry.width) - 4),
-          Math.max(1, Math.floor(geometry.maxHeight) - 2),
-          Math.max(1, Math.floor(this.terminal.columns)),
-        )
-      },
-      () => { if (token.active) onDispose() },
-    )
-  }
-
-  private syncSessionHubOverlayGeometry(): void {
-    for (const record of [...this.sessionHubRecords]) {
-      if (record.screen !== this.activeScreen) continue
-      const geometry = this.sessionHubGeometry(record.options)
-      if (geometry.key === record.geometryKey) continue
-      if (record.handle.isHidden() || !this.overlayBroker.isFrontmostVisible(record.handle)) continue
-      record.geometryKey = geometry.key
-      record.frameToken.active = false
-      const token = { active: true }
-      const frame = this.createSessionHubFrame(record.component, record.options, token, () => record.retireOnce('external'))
-      record.frame = frame
-      record.frameToken = token
-      const wasFocused = record.handle.isFocused()
-      const previous = this.overlayBroker.rawOf(record.handle)
-      const raw = record.screen.showOverlay(frame, {
-        width: geometry.width,
-        maxHeight: geometry.maxHeight,
-        disposeOnHide: true,
-        initialFocus: false,
-      })
-      this.overlayBroker.rebind(record.handle, raw)
-      if (wasFocused) raw.focus({ preserveOrder: true })
-      previous?.hide()
-    }
-  }
-
-  /**
-   * Open the Session Hub overlay (PR4). `openTaskBrowser` remains the thin
-   * legacy forwarding wrapper (`initialTab: 'work'`, `sidechatAvailable: false`).
-   */
+  /** Open the Session Hub overlay (PR4). */
   openSessionHub(options: SessionHubOpenOptions): SessionHubHandle {
-    if (this.disposed) {
-      const work = options.work
-      const fallbackState = (): TaskBrowserViewState => ({
-        mode: 'full',
-        openedFrom: 'command',
-        scope: work?.scope ?? 'all',
-        typeFilter: work?.typeFilter ?? null,
-        searchMode: false,
-        searchQuery: '',
-        selectedId: work?.selectedId ?? work?.preferredValue ?? null,
-        expandedIds: new Set(work?.expandedIds ?? []),
-        collapsedIds: new Set(work?.collapsedIds ?? []),
-      })
-      return {
-        close: () => {},
-        setItems: () => {},
-        setRefreshState: () => {},
-        setTeamPage: () => {},
-        setSideState: () => {},
-        setTerminalsState: () => {},
-        setJobPreview: () => {},
-        setActiveTab: () => {},
-        getActiveTab: () => options.initialTab ?? 'work',
-        setWorkBinding: () => {},
-        refreshViewContext: () => {},
-        getViewState: fallbackState,
-        visibleItems: () => [],
-        viewportItems: () => [],
-      }
-    }
-    const geometry = this.sessionHubGeometry(options)
-    const screen = this.activeScreen
-    let overlay!: SessionHubOverlay
-    let handle: OverlayHandle | undefined
-    let closing = false
-    let retired = false
-    const recordHolder: { record?: SessionHubOverlayRecord } = {}
-    const retireOnce = (reason: TaskBrowserCloseReason): void => {
-      if (retired) return
-      retired = true
-      const record = recordHolder.record
-      if (record !== undefined) {
-        this.sessionHubRecords.delete(record)
-        this.overlayRemounts.delete(record.handle)
-      }
-      options.onRetired?.(reason)
-    }
-    let requestClose: (reason: TaskBrowserCloseReason) => void = () => {}
-    const copySessionId = (sessionId: string): void => {
-      const copy = this.copySelection
-      const runner = this.events.runOwned
-      if (copy === undefined || runner === undefined || retired || this.disposed) {
-        if (!retired && !this.disposed) this.notify('Copy failed', 'error')
-        return
-      }
-      runner('session id copy', () => copy(sessionId), {
-        onResult: (ok) => {
-          if (retired || this.disposed) return
-          this.notify(ok ? 'Session ID copied' : 'Copy failed', ok ? 'info' : 'error')
-        },
-        onError: () => {
-          if (retired || this.disposed) return
-          this.notify('Copy failed', 'error')
-        },
-      })
-    }
-    const overlayOptions = {
-      requestRender: () => this.requestRender(),
-      mouseActionsEnabled: () => this.fullscreen !== undefined,
-      onSelect: (value: string, selectOptions?: { readonly forceFullscreen?: boolean }): void => {
-        const disposition = options.onSelect(value, selectOptions)
-        if (disposition === 'close') requestClose('select')
-      },
-      onCancel: (): void => {
-        const state = overlay.getViewState()
-        requestClose('cancel')
-        options.onCancel(state)
-      },
-      ...(options.initialTab === undefined ? {} : { initialTab: options.initialTab }),
-      ...(options.work === undefined ? {} : { work: options.work }),
-      ...(options.work?.header === undefined ? {} : { header: options.work.header }),
-      ...(options.work?.singleTabWork === true ? { singleTabWork: true } : {}),
-      ...(options.sidechatAvailable === undefined ? {} : { sidechatAvailable: options.sidechatAvailable }),
-      ...(options.side === undefined ? {} : { side: options.side }),
-      ...(options.terminalsAvailable === undefined ? {} : { terminalsAvailable: options.terminalsAvailable }),
-      ...(options.terminals === undefined ? {} : { terminals: options.terminals }),
-      ...(options.canSplitRight === undefined ? {} : { canSplitRight: options.canSplitRight }),
-      ...(options.onViewContextChange === undefined ? {} : { onViewContextChange: options.onViewContextChange }),
-      ...(options.onSideOpen === undefined ? {} : {
-        onSideOpen: (sessionId: string, selectOptions?: { readonly forceFullscreen?: boolean }) => {
-          options.onSideOpen?.(sessionId, selectOptions)
-        },
-      }),
-      ...(options.canSplitSide === undefined ? {} : { canSplitSide: options.canSplitSide }),
-      ...(options.onSideNew === undefined ? {} : { onSideNew: options.onSideNew }),
-      ...(options.onSideRenameStart === undefined ? {} : { onSideRenameStart: options.onSideRenameStart }),
-      ...(options.onSideRenameCommit === undefined ? {} : { onSideRenameCommit: options.onSideRenameCommit }),
-      ...(options.onSideRenameCancel === undefined ? {} : { onSideRenameCancel: options.onSideRenameCancel }),
-      ...(options.onSideArchive === undefined ? {} : { onSideArchive: options.onSideArchive }),
-      ...(options.onSideArchiveConfirm === undefined ? {} : { onSideArchiveConfirm: options.onSideArchiveConfirm }),
-      ...(options.onSideArchiveCancel === undefined ? {} : { onSideArchiveCancel: options.onSideArchiveCancel }),
-      ...(options.onSideUndo === undefined ? {} : { onSideUndo: options.onSideUndo }),
-      onSideCopy: copySessionId,
-      ...(options.onTerminalAttach === undefined ? {} : { onTerminalAttach: options.onTerminalAttach }),
-      ...(options.onTerminalCreate === undefined ? {} : { onTerminalCreate: options.onTerminalCreate }),
-      ...(options.onTerminalHandBack === undefined ? {} : { onTerminalHandBack: options.onTerminalHandBack }),
-      ...(options.onTerminalHandBackConfirm === undefined ? {} : { onTerminalHandBackConfirm: options.onTerminalHandBackConfirm }),
-      ...(options.onTerminalClose === undefined ? {} : { onTerminalClose: options.onTerminalClose }),
-    }
-    overlay = new SessionHubOverlay(overlayOptions)
-    const frameToken = { active: true }
-    const frame = this.createSessionHubFrame(overlay, options, frameToken, () => retireOnce('external'))
-    requestClose = (reason: TaskBrowserCloseReason): void => {
-      if (closing || retired) return
-      closing = true
-      runSyncDisposalSteps('session hub close', [
-        () => retireOnce(reason),
-        () => handle?.hide(),
-      ])
-    }
-    handle = this.showOverlayOnHost(frame, { width: geometry.width, maxHeight: geometry.maxHeight })
-    const record: SessionHubOverlayRecord = {
-      component: overlay,
-      frame,
-      frameToken,
-      handle,
-      screen,
-      options,
-      geometryKey: geometry.key,
-      retireOnce,
-    }
-    recordHolder.record = record
-    if (retired) {
-      handle.hide()
-    } else {
-      this.sessionHubRecords.add(record)
-      this.requestRender()
-    }
-    return {
-      close: () => requestClose('external'),
-      setItems: (items, preferredValue) => overlay.setItems(items, preferredValue),
-      setRefreshState: (state, error) => overlay.setRefreshState(state, error),
-      setTeamPage: value => overlay.setTeamPage(value),
-      setSideState: state => overlay.setSideState(state),
-      setTerminalsState: state => overlay.setTerminalsState(state),
-      setJobPreview: state => overlay.setJobPreview(state),
-      setActiveTab: tab => overlay.setActiveTab(tab),
-      getActiveTab: () => overlay.getActiveTab(),
-      setWorkBinding: work => overlay.setWorkBinding(work),
-      refreshViewContext: () => overlay.refreshViewContext(),
-      getViewState: () => overlay.getViewState(),
-      visibleItems: () => overlay.visibleItems(),
-      viewportItems: () => overlay.viewportItems(),
-    }
+    return this.sessionHubHost.openSessionHub(options)
   }
 
   /**
@@ -26335,203 +24895,17 @@ export class TuiApp {
     onCancel: (state: TaskBrowserViewState) => void,
     options: TaskBrowserOptions,
   ): TaskBrowserHandle {
-    const work: SessionHubWorkOpenOptions = {
-      items,
-      ...(options.header === undefined ? {} : { header: options.header }),
-      ...(options.noMatchText === undefined ? {} : { noMatchText: options.noMatchText }),
-      ...(options.enableSearch === undefined ? {} : { enableSearch: options.enableSearch }),
-      ...(options.maxVisible === undefined ? {} : { maxVisible: options.maxVisible }),
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
-      ...(options.typeFilter === undefined ? {} : { typeFilter: options.typeFilter }),
-      ...(options.expandedIds === undefined ? {} : { expandedIds: options.expandedIds }),
-      ...(options.collapsedIds === undefined ? {} : { collapsedIds: options.collapsedIds }),
-      ...(options.selectedId === undefined ? {} : { selectedId: options.selectedId }),
-      ...(options.preferredValue === undefined ? {} : { preferredValue: options.preferredValue }),
-      ...(options.loading === undefined ? {} : { loading: options.loading }),
-      ...(options.refreshError === undefined ? {} : { refreshError: options.refreshError }),
-      ...(options.groupLabels === undefined ? {} : { groupLabels: options.groupLabels }),
-      ...(options.onRefresh === undefined ? {} : { onRefresh: options.onRefresh }),
-      ...(options.onStop === undefined ? {} : { onStop: options.onStop }),
-      ...(options.canSplitRow === undefined ? {} : { canSplitRow: options.canSplitRow }),
-      ...(options.onViewportExpose === undefined ? {} : { onViewportExpose: options.onViewportExpose }),
-      ...(options.team === undefined ? {} : { team: options.team }),
-      ...(options.interactionCurrent === undefined ? {} : { interactionCurrent: options.interactionCurrent }),
-      singleTabWork: options.singleTabWork === true,
-    }
-    return this.openSessionHub({
-      initialTab: 'work',
-      sidechatAvailable: false,
-      terminalsAvailable: false,
-      work,
-      ...(options.width === undefined ? {} : { width: options.width }),
-      ...(options.maxHeight === undefined ? {} : { maxHeight: options.maxHeight }),
-      onSelect,
-      onCancel,
-      ...(options.onRetired === undefined ? {} : { onRetired: options.onRetired }),
-    })
+    return this.sessionHubHost.openTaskBrowser(items, onSelect, onCancel, options)
   }
 
-  /**
-   * Open the ONE delivered-files browser (Delivered files PR1 / M6).
-   *
-   * NOT a second public extension API: `/deliverables` and the fullscreen
-   * transcript's painted `Browse all` / `Details` verbs are its only callers,
-   * and both pass the catalog the application owner just derived.
-   *
-   * The captured catalog is re-validated against the LIVE display subject
-   * before mounting (a session/child/Fold replacement between capture and
-   * mount must never show another subject's files), and a repeated open reuses
-   * the ONE live lease instead of stacking a second overlay.
-   */
+  /** Open the ONE delivered-files browser (Delivered files PR1 / M6). */
   openDeliveredFiles(snapshot: DeliveredFilesSnapshot, intent?: DeliveredFilesOpenIntent): void {
-    if (this.disposed) return
-    const capability = this.deliveredFiles
-    if (capability === undefined) return
-    if (!capability.isCurrent(snapshot)) return
-    // The PANEL is the lease identity, not the raw handle: a repeated open
-    // issued from a callback inside the mount must coalesce even though the
-    // handle does not exist yet.
-    if (this.deliveredFilesPanel !== undefined) {
-      this.deliveredFilesOverlay?.focus()
-      return
-    }
-    const preview = this.deliveredFilePreview?.(snapshot)
-    const panel = new DeliveredFilesPanel({
-      snapshot,
-      ...(intent === undefined ? {} : { initial: intent }),
-      // The panel repaints for ITS OWN content changes (filter, page, Turn,
-      // selection, copy/preview state). A painted text selection names cells of
-      // the frame being replaced, so it is dropped BEFORE that frame is
-      // repainted (dsh-pi-tui divergence X068). The fork's own drag-highlight
-      // repaint never runs through this callback, so an in-flight gesture
-      // survives it.
-      requestRender: () => {
-        // `preserveClickHistory`: repainting the panel's own content is not a
-        // corpus replacement, and dropping the fork's multi-click window here
-        // would turn every double-click into two single clicks (the first
-        // click's own disclosure repaint runs through this callback).
-        this.fullscreen?.resetTextSelection({ preserveClickHistory: true })
-        this.requestRender()
-      },
-      close: () => this.closeDeliveredFiles(),
-      copyPath: (path, settle) => this.copyDeliveredFilePath(snapshot, path, settle),
-      // Delivered files PR2: the Host read capability BOUND to this snapshot's
-      // subject, resolved once per open. The panel never chooses a Session.
-      ...(preview === undefined ? {} : { preview }),
-      // A per-row verb / footer action is painted only where a pointer can
-      // reach it: PiTui enables terminal mouse reporting on the fullscreen alt
-      // screen alone. LIVE, not captured: the SAME panel survives a fullscreen
-      // screen swap, so the answer must follow the surface it is painted on.
-      // This is the OVERLAY's own pointer ownership and deliberately ignores
-      // the DisplayPreset (the overlay is not the transcript click ladder).
-      pointerActions: () => this.deliveredFilesOverlayPointerOwned(),
-      // The ONE owned-task entry (AGENTS.md): every preview request is an owned
-      // workflow, so its failure reaches diagnostics instead of escaping.
-      ...(this.events.runOwned === undefined
-        ? {}
-        : {
-            runOwned: (label: string, task: () => Promise<void>) => {
-              this.events.runOwned!(label, () => task(), {})
-            },
-          }),
-      reportUnclassifiedFailure: (message, error) => this.deliverablePreviewFailure(message, error),
-    })
-    const frame = this.createDeliveredFilesFrame(panel)
-    // ONE geometry result feeds the host options, the responsive frame's
-    // outer size and the panel's row grant. A terminal resize rebinds this
-    // SAME logical lease with fresh options instead of using a wider canvas
-    // (a wider canvas would overwrite the transcript beside the frame).
-    const size = this.deliveredFilesOverlaySize()
-    const overlayOptions = deliveredFilesOverlayOptions(size)
-    // PUBLISH THE LEASE BEFORE THE MOUNT. `showOverlayOnHost` can synchronously
-    // run a plugin onFocus callback or start a fullscreen swap whose remount
-    // pass re-creates this node's projection, and BOTH must observe the
-    // committed panel: the remount below checks this identity, and a reentrant
-    // open must coalesce instead of stacking a second overlay.
-    this.deliveredFilesPanel = panel
-    this.deliveredFilesSnapshot = snapshot
-    this.deliveredFilesScreen = this.activeScreen
-    this.deliveredFilesGeometryKey = this.currentDeliveredFilesGeometryKey()
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        overlayOptions,
-        {
-          // REMOUNTABLE: a fullscreen screen swap must keep the SAME panel
-          // (filter/turn/selection/scroll survive it) behind a fresh projection.
-          remountable: true,
-          remount: (logical) => {
-            if (this.deliveredFilesPanel !== panel) return
-            const next = this.createDeliveredFilesFrame(panel)
-            this.deliveredFilesScreen = this.activeScreen
-            const nextSize = this.deliveredFilesOverlaySize()
-            this.deliveredFilesGeometryKey = this.currentDeliveredFilesGeometryKey()
-            this.rebindOverlayRaw(logical, next, deliveredFilesOverlayOptions(nextSize))
-          },
-        },
-      )
-    } catch (error) {
-      // Release the precommit ONLY while THIS mount still owns it. A callback
-      // inside a failing mount may already have closed this lease and installed
-      // a NEWER one (close → open B → A throws): erasing B's fields here would
-      // leave its broker node live with no app lease identity, and the next open
-      // (which coalesces on the panel field) would stack a second overlay.
-      if (this.deliveredFilesPanel === panel) {
-        this.deliveredFilesPanel = undefined
-        this.deliveredFilesSnapshot = undefined
-        this.deliveredFilesScreen = undefined
-        this.deliveredFilesGeometryKey = undefined
-      }
-      panel.dispose()
-      throw error
-    }
-    if (this.deliveredFilesPanel !== panel) {
-      // A callback inside the mount already closed (or replaced) this lease:
-      // the fresh physical projection is orphaned and must not survive.
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.deliveredFilesOverlay = handle
+    this.dockOverlays.openDeliveredFiles(snapshot, intent)
   }
 
-  /** Report one UNCLASSIFIED preview failure to the surface diagnostics. */
-  private deliverablePreviewFailure(message: string, error: unknown): void {
-    this.onDeliveredFileDiagnostic?.(message, error)
-  }
-
-  /** Close the live delivered-files browser (idempotent). The lease identity is
-   *  dropped BEFORE the broker close can run focus callbacks, so a callback
-   *  that re-opens the browser mounts a NEW lease instead of writing into the
-   *  retired one. */
+  /** Close the live delivered-files browser (idempotent). */
   closeDeliveredFiles(): void {
-    const overlay = this.deliveredFilesOverlay
-    const panel = this.deliveredFilesPanel
-    // The selection lives on the SCREEN, not in the panel: closing the modal
-    // must drop it before the frame disappears, so a stale highlight or a
-    // later release can never copy text from this overlay. (dsh-pi-tui
-    // divergence X068.)
-    if (this.deliveredFilesScreen !== undefined && this.deliveredFilesScreen === this.activeScreen) {
-      this.fullscreen?.resetTextSelection()
-    }
-    this.deliveredFilesOverlay = undefined
-    this.deliveredFilesPanel = undefined
-    this.deliveredFilesSnapshot = undefined
-    this.deliveredFilesScreen = undefined
-    this.deliveredFilesGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    panel?.dispose()
-  }
-
-  /** Retire a live delivered-files browser whose captured catalog no longer
-   *  describes the CURRENT display subject/projection. */
-  private retireStaleDeliveredFiles(): void {
-    const snapshot = this.deliveredFilesSnapshot
-    if (snapshot === undefined) return
-    if (this.deliveredFiles?.isCurrent(snapshot) === true) return
-    this.closeDeliveredFiles()
+    this.dockOverlays.closeDeliveredFiles()
   }
 
   /**
@@ -26540,381 +24914,37 @@ export class TuiApp {
    * attaches once here and its `present()` drives the overlay below.
    */
   attachQueueManager(controller: QueueManagerController): void {
-    this.queueManager = controller
-    const presentation: QueueManagerPresentation = {
-      present: () => this.presentQueueManager(),
-      retire: () => this.closeQueueManager(),
-    }
-    controller.attach(presentation)
+    this.dockOverlays.attachQueueManager(controller)
   }
 
-  /** A2: whether the active viewer target is an interactive direct-child
-   * continuable viewer whose exact read-only queue authority is verified. */
-  private viewerQueueInspectAllowed(target: SubagentViewerTarget | undefined = this.viewerMode): boolean {
-    if (target === undefined) return false
-    if (target.mode !== 'continuable') return false
-    if (resolveViewerAccess(target.mode, target.access) !== 'interactive-direct-child') return false
-    return this.events.canInspectViewerQueue?.(target.childSessionId) === true
-  }
-
-  /** The Queue entry's shared admission: no blocking modal or workspace lease
-   * owns the surface, and no other managed overlay holds the keyboard (the live
-   * Queue/Inspector overlay itself may toggle closed). */
-  private queueEntryAllowed(): boolean {
-    if (this.disposed) return false
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
-    if (this.deliveredFilesPanel !== undefined || this.modelPickerOverlay !== undefined) return false
-    if (this.queueOverlay === undefined && this.queueInspectorOverlay === undefined
-      && this.overlayBroker.hasFocusedOverlay()) return false
-    return true
-  }
-
-  /** The inspector's live read model: the full pending presentation for the
-   * viewed child, with local echoes separated from Host occurrences. */
-  private queueInspectorModel(): QueueInspectorModel {
-    return {
-      items: this.queueItems.map(item => ({
-        key: item.local === true ? `local:${item.id}` : `occ:${item.id}`,
-        ...(item.local === true ? {} : { id: item.id }),
-        text: item.text,
-        local: item.local === true,
-      })),
-      running: this.queueRunning,
-      subjectLabel: this.viewerMode?.label ?? 'main',
-    }
-  }
-
-  private createQueueInspectorFrame(panel: QueueInspectorPanel): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      panel,
-      () => {
-        const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  /** Mount (or update) the read-only Queue Inspector overlay for the verified
-   * interactive direct-child viewer. Logical fields are committed BEFORE the
-   * managed mount so a synchronous focus callback always sees the live owner. */
-  private openQueueInspector(initialItemId?: string): void {
-    if (this.disposed) return
-    const existing = this.queueInspectorPanel
-    if (existing !== undefined) {
-      if (initialItemId === undefined) this.closeQueueInspector()
-      else existing.selectOccurrence(initialItemId)
-      return
-    }
-    const panel = new QueueInspectorPanel({
-      readModel: () => this.queueInspectorModel(),
-      ...(initialItemId === undefined ? {} : { initialItemId }),
-      requestRender: () => this.requestRender(),
-      screen: () => this.activeScreen,
-      close: () => { this.closeQueueInspector() },
-      isToggleAction: (data) => this.keybindings.matches(data, 'app.queue.open'),
-    })
-    const frame = this.createQueueInspectorFrame(panel)
-    const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    this.queueInspectorPanel = panel
-    this.queueInspectorScreen = this.activeScreen
-    this.queueInspectorGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.queueInspectorPanel !== panel) return
-            const next = this.createQueueInspectorFrame(panel)
-            this.queueInspectorScreen = this.activeScreen
-            const live = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-            this.queueInspectorGeometryKey = live.key
-            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.queueInspectorPanel === panel) {
-        this.queueInspectorPanel = undefined
-        this.queueInspectorScreen = undefined
-        this.queueInspectorGeometryKey = undefined
-      }
-      panel.dispose()
-      throw error
-    }
-    if (this.queueInspectorPanel !== panel) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.queueInspectorOverlay = handle
-    this.requestRender()
-  }
-
-  /** Close the live read-only Queue Inspector overlay (idempotent). Fields are
-   * dropped BEFORE the broker hide can run focus callbacks. */
-  private closeQueueInspector(): void {
-    const overlay = this.queueInspectorOverlay
-    const panel = this.queueInspectorPanel
-    this.queueInspectorOverlay = undefined
-    this.queueInspectorPanel = undefined
-    this.queueInspectorScreen = undefined
-    this.queueInspectorGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    panel?.dispose()
-  }
-
-  /** Keep the mounted Inspector's physical geometry aligned with the live
-   * terminal/screen (the same fence as the Timeline overlay). */
-  private syncQueueInspectorOverlayGeometry(): void {
-    const panel = this.queueInspectorPanel
-    const handle = this.queueInspectorOverlay
-    const screen = this.queueInspectorScreen
-    if (panel === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    if (geometry.key === this.queueInspectorGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.queueInspectorGeometryKey = geometry.key
-    const frame = this.createQueueInspectorFrame(panel)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
-  }
-
-  /** The ONE entry shared by the Dock header/rows and `app.queue.open`. A
-   *  managed overlay already owns the keyboard: never stack the queue panel on
-   *  it (the host key ladder resolves actions before the overlay capture). */
-  private openQueueEntry(initialItemId?: string): void {
-    if (!this.queueEntryAllowed()) return
-    const viewer = this.viewerMode
-    if (viewer !== undefined) {
-      if (!this.viewerQueueInspectAllowed(viewer)) {
-        this.notify('Queue management is unavailable in a subagent viewer', 'info')
-        return
-      }
-      if (this.queueInspectorPanel !== undefined) {
-        if (initialItemId === undefined) this.closeQueueInspector()
-        else this.queueInspectorPanel.selectOccurrence(initialItemId)
-        return
-      }
-      this.openQueueInspector(initialItemId)
-      return
-    }
-    this.events.onOpenQueue?.(initialItemId)
-  }
-
-  /**
-   * The controller's presentation commit: mount the panel on first open,
-   * repaint it afterwards, and close the physical overlay when the controller
-   * is closed (Esc, a session switch or an owner change).
-   */
-  private presentQueueManager(): void {
-    if (this.disposed) return
-    const controller = this.queueManager
-    if (controller === undefined) return
-    if (!controller.isOpen()) {
-      this.closeQueueManager()
-      return
-    }
-    if (this.queuePanel === undefined) {
-      this.mountQueueManagerPanel(controller)
-      return
-    }
-    if (this.queueScreen !== this.activeScreen) {
-      // A workspace lease owns the visible screen: the projection stays parked
-      // on its return screen and resumes with the ordinary repaint funnel.
-      return
-    }
-    this.requestRender()
-  }
-
-  private mountQueueManagerPanel(controller: QueueManagerController): void {
-    const panel = new QueuePanel({
-      controller,
-      requestRender: () => this.requestRender(),
-      screen: () => this.activeScreen,
-      close: () => { controller.close() },
-    })
-    const frame = this.createQueueManagerFrame(panel)
-    const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    // Publish the lease BEFORE the mount: a focus callback inside the mount may
-    // synchronously re-enter this presentation.
-    this.queuePanel = panel
-    this.queueScreen = this.activeScreen
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          // REMOUNTABLE: a fullscreen screen swap keeps the SAME panel (edit
-          // draft, selection, scroll) behind a fresh physical projection.
-          remountable: true,
-          remount: (logical) => {
-            if (this.queuePanel !== panel) return
-            const next = this.createQueueManagerFrame(panel)
-            this.queueScreen = this.activeScreen
-            const live = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.queuePanel === panel) {
-        this.queuePanel = undefined
-        this.queueScreen = undefined
-      }
-      panel.dispose()
-      throw error
-    }
-    if (this.queuePanel !== panel) {
-      // A focus callback inside the mount already closed/replaced this lease:
-      // the fresh projection is orphaned and must not survive.
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.queueOverlay = handle
-  }
-
-  /** The frame's geometry callback, the host options and the panel's row grant
-   *  all read ONE live geometry result (D10 snap-down ladder). */
-  private createQueueManagerFrame(panel: QueuePanel): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      panel,
-      () => {
-        const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  /** Close the live Queue manager overlay (idempotent). The lease identity is
-   *  dropped BEFORE the broker close can run focus callbacks. */
+  /** Close the live Queue manager overlay (idempotent). */
   closeQueueManager(): void {
-    const overlay = this.queueOverlay
-    const panel = this.queuePanel
-    this.queueOverlay = undefined
-    this.queuePanel = undefined
-    this.queueScreen = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    panel?.dispose()
-  }
-
-  /**
-   * Install the ONE application-level Worktree controller on this mounted
-   * PiTui surface. Exactly one surface is mounted per process; the controller
-   * attaches once here and its `present()` drives the Dock and overlay below.
-   */
-  /** Current Timeline display precision for historical receipt presentation. */
-  private timelineReceiptDecimals(): number {
-    return this.timelineController?.settingsSnapshot().progressDecimals ?? 2
+    this.dockOverlays.closeQueueManager()
   }
 
   /** Rebuild cached tool cards after lazy Timeline receipt support/settings change. */
   invalidateTimelineReceipts(): void {
-    this.timelineReceiptRevision += 1
-    if (this.disposed) return
-    this.rebuildMessages('other')
+    this.dockOverlays.invalidateTimelineReceipts()
   }
 
   /** Install the application-level native Timeline controller on this surface. */
   attachTimelineController(controller: TimelineController): void {
-    const previous = this.timelineController
-    const previousPresentation = this.timelinePresentationObject
-    if (previous !== undefined && previousPresentation !== undefined && previous !== controller) {
-      previous.detach(previousPresentation)
-    }
-    this.timelineController = controller
-    const presentation: TimelinePresentation = {
-      present: () => this.presentTimeline(),
-      retire: () => {
-        this.closeTimelineOverlay()
-        this.renderDock()
-      },
-      entryAllowed: () => this.timelineEntryAllowed(),
-    }
-    this.timelinePresentationObject = presentation
-    controller.attach(presentation)
+    this.dockOverlays.attachTimelineController(controller)
   }
 
-  private detachTimelineController(): void {
-    const controller = this.timelineController
-    const presentation = this.timelinePresentationObject
-    this.timelineController = undefined
-    this.timelinePresentationObject = undefined
-    this.closeTimelineOverlay()
-    if (controller !== undefined && presentation !== undefined) controller.detach(presentation)
-    this.renderDock()
-  }
-
+  /** Install the application-level Worktree controller on this surface. */
   attachWorktreeController(controller: WorktreeController): void {
-    const previous = this.worktreeController
-    const previousPresentation = this.worktreePresentationObject
-    if (previous !== undefined && previousPresentation !== undefined && previous !== controller) {
-      previous.detach(previousPresentation)
-    }
-    this.worktreeController = controller
-    const presentation: WorktreePresentation = {
-      present: () => this.presentWorktree(),
-      retire: () => {
-        this.closeWorktreeOverlay()
-        this.rebuildWorktreeDock()
-      },
-      entryAllowed: () => this.worktreeEntryAllowed(),
-    }
-    this.worktreePresentationObject = presentation
-    controller.attach(presentation)
-    this.rebuildWorktreeDock()
-    this.presentWorktreeOverlay()
-  }
-
-  private detachWorktreeController(): void {
-    const controller = this.worktreeController
-    const presentation = this.worktreePresentationObject
-    this.worktreeController = undefined
-    this.worktreePresentationObject = undefined
-    this.closeWorktreeOverlay()
-    if (controller !== undefined && presentation !== undefined) controller.detach(presentation)
+    this.dockOverlays.attachWorktreeController(controller)
   }
 
   /** The shared Worktree entry used by the Dock, `app.worktree.open` and `/worktree`. */
   openWorktreeEntry(): void {
-    if (this.disposed) return
-    if (this.events.onOpenWorktree !== undefined) this.events.onOpenWorktree()
-    else this.worktreeController?.openEntry()
-  }
-
-  /** Whether the Worktree overlay may open over the current surface chrome. */
-  private worktreeEntryAllowed(): boolean {
-    if (this.disposed) return false
-    if (this.worktreeOverlay !== undefined || this.worktreePanel !== undefined) return false
-    if (this.overlayBroker.hasFocusedOverlay()) return false
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
-    return true
+    this.dockOverlays.openWorktreeEntry()
   }
 
   /** Rebuild the Worktree Dock model from the controller + live keymap hint. */
   private rebuildWorktreeDock(): void {
-    const controller = this.worktreeController
-    const presentation = controller?.dockPresentation()
+    const presentation = this.dockOverlays.worktreeDockPresentation()
     if (presentation === undefined || !presentation.visible) {
       const hidden: DockWorktreeModel = { visible: false, title: '', action: 'none', hint: '' }
       this.worktreeDock.setModel(hidden)
@@ -26942,881 +24972,60 @@ export class TuiApp {
     this.rebuildWorktreeDock()
   }
 
-  private presentWorktree(): void {
-    if (this.disposed) return
-    this.rebuildWorktreeDock()
-    this.presentWorktreeOverlay()
-  }
-
-  private presentWorktreeOverlay(): void {
-    if (this.disposed) return
-    const controller = this.worktreeController
-    if (controller === undefined || !controller.isOverlayOpen()) {
-      this.closeWorktreeOverlay()
-      return
-    }
-    if (this.worktreePanel === undefined) {
-      this.mountWorktreePanel(controller)
-      return
-    }
-    if (this.worktreeScreen !== this.activeScreen) return
-    this.requestRender()
-  }
-
-  private mountWorktreePanel(controller: WorktreeController): void {
-    const panel = new WorktreePanel({
-      controller,
-      requestRender: () => this.requestRender(),
-      screen: () => this.activeScreen,
-      close: () => { controller.closeOverlay() },
-    })
-    const frame = this.createWorktreeFrame(panel)
-    const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    this.worktreePanel = panel
-    this.worktreeScreen = this.activeScreen
-    this.worktreeGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.worktreePanel !== panel) return
-            const next = this.createWorktreeFrame(panel)
-            this.worktreeScreen = this.activeScreen
-            const live = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
-            this.worktreeGeometryKey = live.key
-            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.worktreePanel === panel) {
-        this.worktreePanel = undefined
-        this.worktreeScreen = undefined
-        this.worktreeGeometryKey = undefined
-      }
-      panel.dispose()
-      throw error
-    }
-    if (this.worktreePanel !== panel) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.worktreeOverlay = handle
-  }
-
-  private createWorktreeFrame(panel: WorktreePanel): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      panel,
-      () => {
-        const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  private syncWorktreeOverlayGeometry(): void {
-    const panel = this.worktreePanel
-    const handle = this.worktreeOverlay
-    const screen = this.worktreeScreen
-    if (panel === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    if (geometry.key === this.worktreeGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.worktreeGeometryKey = geometry.key
-    const frame = this.createWorktreeFrame(panel)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
-  }
-
-  /** Close the live Worktree overlay (idempotent). The lease identity is
-   * dropped BEFORE the broker close can run focus callbacks. */
+  /** Close the live Worktree overlay (idempotent). */
   closeWorktreeOverlay(): void {
-    const overlay = this.worktreeOverlay
-    const panel = this.worktreePanel
-    this.worktreeOverlay = undefined
-    this.worktreePanel = undefined
-    this.worktreeScreen = undefined
-    this.worktreeGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    panel?.dispose()
-  }
-
-  /** Whether the active Timeline tree currently owns the single dock row. */
-  private timelineOwnsDock(): boolean {
-    return this.timelineController?.hasActiveTree() === true
-  }
-
-  /** Whether the Timeline overlay may open over the current surface chrome. */
-  private timelineEntryAllowed(): boolean {
-    if (this.disposed) return false
-    if (this.timelineOverlay !== undefined || this.timelinePanel !== undefined) return false
-    if (this.overlayBroker.hasFocusedOverlay()) return false
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) return false
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return false
-    return true
-  }
-
-  /** Current Timeline dock line (empty when no active tree owns the dock). */
-  private timelineDockLine(width: number): string {
-    const controller = this.timelineController
-    if (controller === undefined) return ''
-    const summary = controller.dockSummary()
-    if (summary === undefined) return ''
-    return formatTimelineDockLine(
-      summary,
-      controller.settingsSnapshot(),
-      width,
-      this.keybindings.keyHint('app.todo.toggle'),
-    )
-  }
-
-  /** Commit controller state to the dock, chrome and mounted overlay. */
-  private presentTimeline(): void {
-    if (this.disposed) return
-    const controller = this.timelineController
-    if (controller === undefined) {
-      this.closeTimelineOverlay()
-      return
-    }
-    if (controller.hasActiveTree() && (this.todoPanelVisible || this.todoExpanded)) {
-      this.todoPanelVisible = false
-      this.todoExpanded = false
-      this.renderTodoPanel()
-    }
-    const headlessReady = peekTimelineHeadless() !== undefined
-    const decimals = controller.settingsSnapshot().progressDecimals
-    if (headlessReady !== this.timelineReceiptReady || decimals !== this.timelineDecimals) {
-      this.timelineReceiptReady = headlessReady
-      this.timelineDecimals = decimals
-      this.invalidateTimelineReceipts()
-    }
-    this.syncExtensionState()
-    this.renderDock()
-    this.renderFooter()
-    this.requestRender()
-    if (controller.isOverlayOpen()) this.presentTimelineOverlay()
-    else this.closeTimelineOverlay()
-  }
-
-  private presentTimelineOverlay(): void {
-    if (this.disposed) return
-    const controller = this.timelineController
-    if (controller === undefined || !controller.isOverlayOpen()) {
-      this.closeTimelineOverlay()
-      return
-    }
-    if (this.timelinePanel === undefined) {
-      this.mountTimelinePanel(controller)
-      return
-    }
-    if (this.timelineScreen !== this.activeScreen) return
-    this.requestRender()
-  }
-
-  private mountTimelinePanel(controller: TimelineController): void {
-    const panel = new TimelinePanel({
-      controller,
-      requestRender: () => this.requestRender(),
-      screen: () => this.activeScreen,
-      close: () => { controller.closeOverlay() },
-      isToggleAction: data => this.keybindings.matches(data, 'app.todo.toggle'),
-      displayTodos: () => this.displayTodos(),
-    })
-    const frame = this.createTimelineFrame(panel)
-    const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    this.timelinePanel = panel
-    this.timelineScreen = this.activeScreen
-    this.timelineGeometryKey = geometry.key
-    let handle: OverlayHandle
-    try {
-      handle = this.showOverlayOnHost(
-        frame,
-        { width: geometry.width, maxHeight: geometry.maxHeight },
-        {
-          remountable: true,
-          remount: (logical) => {
-            if (this.timelinePanel !== panel) return
-            const next = this.createTimelineFrame(panel)
-            this.timelineScreen = this.activeScreen
-            const live = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
-            this.timelineGeometryKey = live.key
-            this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
-          },
-        },
-      )
-    } catch (error) {
-      if (this.timelinePanel === panel) {
-        this.timelinePanel = undefined
-        this.timelineScreen = undefined
-        this.timelineGeometryKey = undefined
-      }
-      panel.dispose()
-      throw error
-    }
-    if (this.timelinePanel !== panel) {
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.timelineOverlay = handle
-  }
-
-  private createTimelineFrame(panel: TimelinePanel): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      panel,
-      () => {
-        const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
-        return { width: geometry.width, maxHeight: geometry.maxHeight, key: geometry.key }
-      },
-      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  private syncTimelineOverlayGeometry(): void {
-    const panel = this.timelinePanel
-    const handle = this.timelineOverlay
-    const screen = this.timelineScreen
-    if (panel === undefined || handle === undefined || screen === undefined) return
-    if (this.activeScreen !== screen) return
-    const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    if (geometry.key === this.timelineGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.timelineGeometryKey = geometry.key
-    const frame = this.createTimelineFrame(panel)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    const raw = screen.showOverlay(frame, {
-      width: geometry.width,
-      maxHeight: geometry.maxHeight,
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    previous?.hide()
+    this.dockOverlays.closeWorktreeOverlay()
   }
 
   /** Close the live Timeline overlay (idempotent). */
   closeTimelineOverlay(): void {
-    const overlay = this.timelineOverlay
-    const panel = this.timelinePanel
-    this.timelineOverlay = undefined
-    this.timelinePanel = undefined
-    this.timelineScreen = undefined
-    this.timelineGeometryKey = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    panel?.dispose()
-  }
-
-  private worktreeDockPaintAllowsPress(x: number, y: number): boolean {
-    const paint = this.worktreeDockPaint
-    if (paint === undefined || this.fullscreen === undefined) return false
-    if (paint.screen !== this.fullscreen) return false
-    if (this.terminal.columns !== paint.columns || this.terminal.rows !== paint.termRows) return false
-    if (paint.geometryRevision !== this.worktreePointerGeometryRevision) return false
-    if (paint.version !== this.worktreeDock.modelVersion() || this.lastPaintWorktreeVersion !== paint.version) return false
-    if (y !== paint.row || x < paint.startCol || x >= paint.endCol) return false
-    if (this.worktreeController?.isAdvertisedAvailable() !== true) return false
-    return this.worktreeEntryAllowed()
-  }
-
-  /** Resolve a fullscreen press against the last-painted Worktree Dock box.
-   * Returns true for every cell inside the painted Dock box (action or
-   * inert), false outside it. */
-  private handleWorktreeDockPress(x: number, y: number): boolean {
-    const paint = this.worktreeDockPaint
-    if (paint === undefined) return false
-    if (paint.screen !== this.fullscreen) return false
-    const box = paint.box
-    if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
-    this.worktreeDock.clearPointerGesture()
-    if (!this.worktreeDockPaintAllowsPress(x, y)) return true
-    this.worktreeDock.press(paint.action, paint.geometryRevision)
-    this.pointerGesture = {
-      kind: 'worktree-dock',
-      gesture: {
-        version: paint.version,
-        geometryRevision: paint.geometryRevision,
-        action: paint.action,
-        columns: paint.columns,
-        termRows: paint.termRows,
-      },
-    }
-    return true
-  }
-
-  /** Complete or reject the Worktree Dock click inside its painted box.
-   * Every cell inside the box is consumed (inert when no valid action span). */
-  private completeWorktreeDockClick(x: number, y: number): boolean {
-    const paint = this.worktreeDockPaint
-    if (paint === undefined) return false
-    if (paint.screen !== this.fullscreen) return false
-    const box = paint.box
-    if (y < box.y || y >= box.y + box.height || x < box.x || x >= box.x + box.width) return false
-    const pressed = this.pointerGestureOf('worktree-dock')
-    this.clearPointerGestureIf('worktree-dock')
-    if (pressed === undefined) {
-      this.worktreeDock.clearPointerGesture()
-      return true
-    }
-    const valid = this.worktreeDockPaintAllowsPress(x, y)
-      && pressed.version === paint.version
-      && pressed.geometryRevision === paint.geometryRevision
-      && pressed.action === paint.action
-      && pressed.columns === this.terminal.columns
-      && pressed.termRows === this.terminal.rows
-    if (!valid) {
-      this.worktreeDock.clearPointerGesture()
-      return true
-    }
-    if (this.worktreeDock.consumeClick(pressed.action, pressed.geometryRevision)) {
-      this.openWorktreeEntry()
-    }
-    return true
-  }
-
-  /** The live terminal key a delivered-files physical projection was mounted
-   *  at. The formula is a pure function of columns/rows, so this is the same
-   *  thing as the derived size key without recomputing the size twice. */
-  private currentDeliveredFilesGeometryKey(): string {
-    return `${Math.max(1, Math.floor(this.terminal.columns))}:${Math.max(1, Math.floor(this.terminal.rows))}`
-  }
-
-  /**
-   * Rebind the ONE delivered-files lease after a terminal geometry change.
-   *
-   * The host overlay options are numeric (the frozen formula is not a simple
-   * percentage), so a new size needs a fresh physical projection. The logical
-   * lease, panel state, filter/cursor/scroll and keyboard intent survive: the
-   * old raw is hidden, the fresh frame is mounted at the SAME live
-   * `deliveredFilesOverlaySize()` result, and a focused panel takes the
-   * keyboard back WITHOUT being promoted (or retargeting a click).
-   *
-   * A hidden/suppressed projection, or one currently behind another visible
-   * root, is not touched: appending a fresh raw would paint it above that
-   * owner. The key stays stale until it is the frontmost visible lease again;
-   * the ordinary render-request funnel then lands here.
-   */
-  private syncDeliveredFilesOverlayGeometry(): void {
-    const panel = this.deliveredFilesPanel
-    const handle = this.deliveredFilesOverlay
-    const screen = this.deliveredFilesScreen
-    if (panel === undefined || handle === undefined || screen === undefined) return
-    // A workspace lease temporarily makes `activeScreen` the Settings/Image
-    // screen while this projection stays parked on the STOPPED return screen.
-    // Never move it onto the temporary screen; the return surface's own
-    // `resumeReturnSurface()` request re-enters here after it becomes active.
-    if (this.activeScreen !== screen) return
-    const key = this.currentDeliveredFilesGeometryKey()
-    if (key === this.deliveredFilesGeometryKey) return
-    if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
-    this.deliveredFilesGeometryKey = key
-    const size = this.deliveredFilesOverlaySize()
-    const frame = this.createDeliveredFilesFrame(panel)
-    const wasFocused = handle.isFocused()
-    const previous = this.overlayBroker.rawOf(handle)
-    // TRANSACTION ORDER: mount + rebind the fresh projection FIRST. Neither
-    // call runs a focus callback (`initialFocus:false`), so a newer overlay
-    // cannot appear between them. Only then move the keyboard if the OLD raw
-    // was the physical owner. Do NOT hide the old raw first: its focused
-    // `hide()` synchronously falls back to `preFocus`, whose plugin onFocus may
-    // legally open and focus an even newer overlay — the outer rebind must not
-    // then steal that newer focus.
-    const raw = screen.showOverlay(frame, {
-      ...deliveredFilesOverlayOptions(size),
-      disposeOnHide: false,
-      initialFocus: false,
-    })
-    this.overlayBroker.rebind(handle, raw)
-    if (wasFocused) raw.focus({ preserveOrder: true })
-    // No write after the focus transition except retiring the old projection:
-    // the old raw is no longer the physical owner (the new raw was focused, or
-    // a newer callback owner superseded it), so its hide cannot trigger the
-    // fork's focus fallback. If the focus callback closed/replaced this lease,
-    // `previous` is an orphaned projection and hiding it is still safe.
-    previous?.hide()
-  }
-
-  /** The delivered-files overlay's geometry: the ONE centered percentage
-   *  window documented as the design-language §12.2 per-surface exception.
-   *  The frame, the host options and the panel's row grant all read THIS
-   *  result. */
-  private deliveredFilesOverlaySize(): { width: number; maxHeight: number; margin: number | undefined } {
-    const geometry = deliveredFilesOverlayGeometry(this.terminal.columns, this.terminal.rows)
-    return { width: geometry.width, maxHeight: geometry.maxHeight, margin: undefined }
-  }
-
-  private createDeliveredFilesFrame(panel: DeliveredFilesPanel): ResponsiveOverlayFrame {
-    return new ResponsiveOverlayFrame(
-      panel,
-      () => {
-        const size = this.deliveredFilesOverlaySize()
-        return {
-          width: size.width,
-          maxHeight: size.maxHeight,
-          key: `${this.terminal.columns}:${this.terminal.rows}:${size.width}:${size.maxHeight}`,
-        }
-      },
-      (geometry) => panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)),
-    )
-  }
-
-  /** Copy the RAW declared Host path through the ONE Client clipboard owner,
-   *  gated on the SAME currentness as the panel's data. */
-  private copyDeliveredFilePath(
-    snapshot: DeliveredFilesSnapshot,
-    path: string,
-    settle: (ok: boolean) => void,
-  ): void {
-    if (this.deliveredFiles?.isCurrent(snapshot) !== true) return
-    const copy = this.copySelection
-    const runner = this.events.runOwned
-    if (copy === undefined || runner === undefined) {
-      settle(false)
-      return
-    }
-    runner('delivered path copy', () => copy(path), {
-      onResult: ok => settle(ok),
-      onError: () => settle(false),
-    })
-  }
-
-  /**
-   * The delivered-files action of one PAINTED transcript tail cell
-   * (Delivered files PR1): the list verb opens THIS message's Turn, the
-   * per-file verb opens that exact file's Details. The catalog is captured
-   * fresh HERE, so the opener never reuses a stale projection, and it is
-   * always the SAME opener `/deliverables` uses.
-   */
-  private activateDeliveredFiles(
-    message: TranscriptMessage,
-    action: 'browse' | 'details',
-    fileIndex: number | undefined,
-  ): void {
-    if (message.kind !== 'assistant') return
-    const capability = this.deliveredFiles
-    if (capability === undefined) return
-    const snapshot = capability.snapshot()
-    if (snapshot === undefined) return
-    if (action === 'browse') {
-      this.openDeliveredFiles(snapshot, { turn: message.turn, page: 'files' })
-      return
-    }
-    const files = message.deliverables ?? []
-    const file = fileIndex === undefined ? undefined : files[fileIndex]
-    if (file === undefined) return
-    this.openDeliveredFiles(snapshot, { turn: message.turn, path: file.path, page: 'details' })
+    this.dockOverlays.closeTimelineOverlay()
   }
 
   /**
    * Mount the `/model` picker as a root-owned responsive capturing overlay.
-   * A narrow seam: the component owns every picker state (the single model list
-   * with its inline per-model effort); the host owns only the responsive frame,
-   * the row-budget grant and the OverlayBroker registration/ownership. Returns
-   * a closer.
-   *
-   * There is exactly ONE `/model` picker slot: mounting a new picker SUPERSEDES
-   * the previous one (close + dispose it) so a repeated `/model` can never leave
-   * an older loading/completed panel hidden beneath the new one waiting to
-   * reappear.
    */
   openModelPicker(component: Component & RowBudgetAware & { retireIfStale?(): void }): () => void {
-    if (this.disposed) {
-      component.dispose?.()
-      return () => {}
-    }
-    // A new `/model` interaction retires any previous Team-disable confirmation
-    // seat: that seat belongs to the previous interaction's exact capture.
-    this.closeTeamDisableConfirmation()
-    if (this.modelPickerComponent !== undefined) this.closeModelPicker()
-    // Retiring the previous panel can synchronously run a hide/dispose callback
-    // that mounts a NEWER panel. That newer owner already published its slot;
-    // this invocation must retire itself instead of overwriting it.
-    if (this.modelPickerComponent !== undefined) {
-      component.dispose?.()
-      return () => {}
-    }
-    this.modelPickerComponent = component
-    try {
-      this.mountModelPickerOverlay(component)
-    } catch (error) {
-      // A synchronous focus/blur callback inside the mount may already have
-      // superseded this component with a newer panel. Only clear the slot this
-      // mount still owns; never retire the newer owner.
-      if (this.modelPickerComponent === component) {
-        this.modelPickerComponent = undefined
-        this.modelPickerOverlay = undefined
-      }
-      component.dispose?.()
-      throw error
-    }
-    // EXACT component closure: a fullscreen screen swap remounts the SAME
-    // component behind a fresh handle (the user's close must still reach it),
-    // while a stale closer from a replaced panel must never close panel B.
-    return () => {
-      if (this.modelPickerComponent !== component) return
-      this.closeModelPicker()
-    }
+    return this.pickersHost.openModelPicker(component)
   }
 
   /**
    * Retire the mounted `/model` panel when its captured Session subject (owner
-   * or generation) is no longer current. Called from the SAME synchronous
-   * publication-commit seams and generation reset as the History seat: before
-   * the new owner's first editable frame, not after an async notification.
-   * Presentation only — it closes THIS panel's input/mouse/mount/close
-   * eligibility and never cancels an admitted write, clears a business marker
-   * or touches a successor. Strictly non-throwing.
+   * or generation) is no longer current.
    */
   retireStaleModelPicker(): void {
-    if (this.disposed) return
-    const component = this.modelPickerComponent
-    if (component === undefined || component.retireIfStale === undefined) return
-    try {
-      component.retireIfStale()
-    } catch (error) {
-      this.routeTerminalSettlementFailure('model picker publication retirement', error)
-    }
+    this.pickersHost.retireStaleModelPicker()
   }
 
   /**
-   * Mount the independent `TeamDisableConfirmation` seat. It is a sibling
-   * overlay, NOT part of the `/model` picker: closing `/model` leaves it alive
-   * with its captured Session scope, and its Confirm performs the one Host
-   * write. Returns the closer; the seat never changes the Host on Cancel/Esc.
+   * Mount the independent `TeamDisableConfirmation` seat.
    */
   openTeamDisableConfirmation(request: TeamDisableConfirmationRequest): () => void {
-    this.closeTeamDisableConfirmation()
-    let handle: OverlayHandle | undefined
-    // The hide latch is INDEPENDENT of the component's teardown notification:
-    // the component commits `closed` before it asks the owner to hide, and the
-    // owner must still perform the ONE hide.
-    let hidden = false
-    let closeHandle: () => void = () => {}
-    const component = new TeamDisableConfirmation({
-      ...request,
-      requestRender: () => { this.requestRender() },
-      close: () => { closeHandle() },
-      onClosed: () => {
-        if (this.teamConfirmationOverlay?.handle === handle) this.teamConfirmationOverlay = undefined
-        request.onClosed?.()
-      },
-    })
-    const frame = new FocusForwardingFrame(component, true)
-    handle = this.showOverlayOnHost(frame, { width: 64, maxHeight: 14 })
-    closeHandle = (): void => {
-      if (hidden) return
-      hidden = true
-      if (this.teamConfirmationOverlay?.handle === handle) this.teamConfirmationOverlay = undefined
-      handle?.hide()
-    }
-    this.teamConfirmationOverlay = { handle, component, close: closeHandle }
-    return closeHandle
+    return this.pickersHost.openTeamDisableConfirmation(request)
   }
 
   /**
-   * M6 UX PR1: present the ONE Client-local Exit Choice. The coordinator owns
-   * the model (title/copy/options and the ONE select callback); this app owns
-   * only the overlay lifetime. The seat is REMOUNTABLE across a fullscreen
-   * screen swap and is published before its physical mount, so a blur/focus
-   * callback that runs inside that mount can preempt it without leaving a
-   * hidden ghost the coordinator still believes is open.
-   * @param model - the coordinator's frozen choice model.
+   * M6 UX PR1: present the ONE Client-local Exit Choice.
    */
   openExitChoice(model: ExitChoiceModel): void {
-    // A real Host Question/Approval owns the seat. The Client choice must
-    // never stack above it; it is withdrawn with ZERO business action.
-    if (this.approvals.isActive() || this.activeQuestions !== undefined) {
-      model.dismiss()
-      return
-    }
-    this.closeExitChoice()
-    const component = new ExitChoicePanel({
-      model,
-      requestRender: () => { this.requestRender() },
-      onClosed: () => {
-        if (this.clientExitChoiceOverlay?.component === component) this.clientExitChoiceOverlay = undefined
-      },
-    })
-    const seat: NonNullable<TuiApp['clientExitChoiceOverlay']> = {
-      component,
-      model,
-      handle: undefined,
-      preempted: false,
-      close: () => {},
-    }
-    // Publish the logical seat BEFORE the mount: showOverlayOnHost can
-    // synchronously run another overlay's blur/focus callbacks, whose Host
-    // modal must be able to withdraw this seat while it is mounting.
-    this.clientExitChoiceOverlay = seat
-    const geometryOptions = { width: 64, maxHeight: 20 }
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, geometryOptions.width))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, geometryOptions.maxHeight))
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    const createFrame = (): ResponsiveOverlayFrame => new ResponsiveOverlayFrame(
-      component,
-      geometryOf,
-      geometry => { component.setMaxRows(Math.max(1, geometry.maxHeight - 2)) },
-    )
-    let handle: OverlayHandle | undefined
-    handle = this.showOverlayOnHost(createFrame(), { width: geometryOptions.width, maxHeight: geometryOptions.maxHeight }, {
-      remountable: true,
-      // A fullscreen screen swap REBINDS the same seat: destroying the only
-      // projection while the coordinator still owns an open choice would leave
-      // an invisible decision that blocks every later exit intent.
-      remount: (logical) => {
-        if (this.clientExitChoiceOverlay !== seat) return
-        this.rebindOverlayRaw(logical, createFrame(), { width: geometryOptions.width, maxHeight: geometryOptions.maxHeight })
-      },
-    })
-    seat.handle = handle
-    let hidden = false
-    seat.close = (): void => {
-      if (hidden) return
-      hidden = true
-      if (this.clientExitChoiceOverlay === seat) this.clientExitChoiceOverlay = undefined
-      if (seat.handle !== undefined) this.overlayRemounts.delete(seat.handle)
-      seat.handle?.hide()
-      // A remountable overlay opts out of disposeOnHide: the final close owns
-      // the component's lifecycle explicitly.
-      component.dispose()
-    }
-    if (seat.preempted) {
-      // A mount-time callback already withdrew the seat: never publish a
-      // visible ghost after it.
-      seat.close()
-    }
+    this.pickersHost.openExitChoice(model)
   }
 
   /** Replace the painted model of the OPEN Exit Choice (a phase transition). */
   updateExitChoice(model: ExitChoiceModel): void {
-    const seat = this.clientExitChoiceOverlay
-    if (seat === undefined) return
-    seat.model = model
-    seat.component.setModel(model)
-    this.requestRender()
+    this.pickersHost.updateExitChoice(model)
   }
 
   /** Hide the open Exit Choice. Never a business action. */
   closeExitChoice(): void {
-    const seat = this.clientExitChoiceOverlay
-    if (seat === undefined) return
-    this.clientExitChoiceOverlay = undefined
-    seat.close()
-  }
-
-  /**
-   * Withdraw the open Exit Choice because a real Host modal took the seat.
-   * The model's dismiss() reaches the coordinator with ZERO business action
-   * (no Host write, no exit); a later user intent opens a fresh choice. Safe
-   * during the synchronous mount window: the seat is already published, and
-   * the pending physical handle is hidden as soon as it exists.
-   */
-  private preemptClientExitChoice(): void {
-    const seat = this.clientExitChoiceOverlay
-    if (seat === undefined) return
-    seat.preempted = true
-    this.clientExitChoiceOverlay = undefined
-    seat.model.dismiss()
-    seat.close()
-  }
-
-  /** Close the Team-disable confirmation seat, if one is open and not
-   *  mid-write. An in-flight write owns the seat until settlement; a new
-   *  `/model` must not tear it down (the command's shared Team latch also
-   *  refuses a second write while it is unsettled). */
-  private closeTeamDisableConfirmation(): void {
-    const seat = this.teamConfirmationOverlay
-    if (seat === undefined) return
-    if (!seat.component.requestClose()) return
-    seat.close()
-  }
-
-  /** Mount the `/model` picker frame around its (retained) component. The
-   *  overlay is REMOUNTABLE: a fullscreen screen swap rebinds it without
-   *  disposing the component, so query/view/selection/effort cursor are
-   *  preserved (plan §9.3/§19.6). */
-  private mountModelPickerOverlay(component: Component & RowBudgetAware): void {
-    const frame = this.createModelPickerFrame(component)
-    const handle = this.showOverlayOnHost(
-      frame,
-      { width: 88, maxHeight: 28 },
-      {
-        remountable: true,
-        remount: (logical) => {
-          if (this.modelPickerComponent !== component) return
-          const next = this.createModelPickerFrame(component)
-          this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
-        },
-      },
-    )
-    if (this.modelPickerComponent !== component) {
-      // A synchronous focus/blur callback during the physical mount started a
-      // newer model panel. This raw handle belongs to the retired one: drop its
-      // remount registration and hide it, but NEVER overwrite the newer
-      // owner's slot/close handle.
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.modelPickerOverlay = handle
-  }
-
-  private createModelPickerFrame(component: Component & RowBudgetAware): ResponsiveOverlayFrame {
-    const configuredWidth = 88
-    const configuredMaxHeight = 28
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    return new ResponsiveOverlayFrame(component, geometryOf, geometry => {
-      component.setMaxRows?.(Math.max(1, geometry.maxHeight - 2))
-    })
-  }
-
-  /** Close the /model picker for good: drop the handle and dispose the
-   *  retained component explicitly (a remountable overlay opts out of
-   *  disposeOnHide, so the final close owns the component lifecycle). */
-  private closeModelPicker(): void {
-    const overlay = this.modelPickerOverlay
-    const component = this.modelPickerComponent
-    this.modelPickerOverlay = undefined
-    this.modelPickerComponent = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    component?.dispose?.()
+    this.pickersHost.closeExitChoice()
   }
 
   /**
    * Mount the `/preset` picker as a root-owned responsive capturing overlay.
-   * This is the panel's OWN slot beside `/model`: the host owns the responsive
-   * frame, the row-budget grant and the OverlayBroker registration/ownership;
-   * the component owns every local page/zone/scroll state and all business
-   * authority stays in the command.
-   *
-   * ONE logical overlay: mounting a new picker SUPERSEDES the previous one, and
-   * the returned closer is IDENTITY-SAFE — a stale adapter/async callback that
-   * still holds the old closer can never retire a later panel. A mount that
-   * throws releases the slot and the component before rethrowing, so the
-   * command can report a real error instead of leaving a ghost overlay.
    */
   openPresetPicker(component: Component & RowBudgetAware): () => void {
-    if (this.disposed) {
-      component.dispose?.()
-      return () => {}
-    }
-    if (this.presetPickerComponent !== undefined) this.closePresetPicker()
-    // Retiring the previous panel can synchronously run a hide/dispose callback
-    // that mounts a NEWER panel. That newer owner already published its slot;
-    // this invocation must retire itself instead of overwriting it.
-    if (this.presetPickerComponent !== undefined) {
-      component.dispose?.()
-      return () => {}
-    }
-    this.presetPickerComponent = component
-    try {
-      this.mountPresetPickerOverlay(component)
-    } catch (error) {
-      // A synchronous focus/blur callback inside the mount may already have
-      // superseded this component with a newer panel. Only clear the slot this
-      // mount still owns; never retire the newer owner.
-      if (this.presetPickerComponent === component) {
-        this.presetPickerComponent = undefined
-        this.presetPickerOverlay = undefined
-      }
-      component.dispose?.()
-      throw error
-    }
-    return () => {
-      if (this.presetPickerComponent !== component) return
-      this.closePresetPicker()
-    }
-  }
-
-  /** Mount the `/preset` picker frame around its (retained) component. The
-   *  overlay is REMOUNTABLE: a fullscreen screen swap rebinds it without
-   *  disposing the component, so the query/page/selection/reading position are
-   *  preserved while the PHYSICAL frame is recreated at the live geometry. */
-  private mountPresetPickerOverlay(component: Component & RowBudgetAware): void {
-    const frame = this.createPresetPickerFrame(component)
-    if (this.presetPickerComponent !== component) {
-      // A synchronous setMaxRows/mount callback already superseded this panel
-      // before the physical mount: release the frame instead of stacking it
-      // over the newer owner.
-      frame.dispose?.()
-      return
-    }
-    const handle = this.showOverlayOnHost(
-      frame,
-      { width: 88, maxHeight: 28 },
-      {
-        remountable: true,
-        remount: (logical) => {
-          if (this.presetPickerComponent !== component) return
-          const next = this.createPresetPickerFrame(component)
-          this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
-        },
-      },
-    )
-    if (this.presetPickerComponent !== component) {
-      // A synchronous focus/blur callback during the physical mount started a
-      // newer Preset panel. This raw handle belongs to the retired one: drop its
-      // remount registration and hide it, but NEVER overwrite the newer
-      // owner's slot/close handle.
-      this.overlayRemounts.delete(handle)
-      handle.hide()
-      return
-    }
-    this.presetPickerOverlay = handle
-  }
-
-  private createPresetPickerFrame(component: Component & RowBudgetAware): ResponsiveOverlayFrame {
-    // The design-language wide overlay step (long values/badges/detail column):
-    // min(terminal, 88×28), with the panel's own row-budget ladder below it.
-    const configuredWidth = 88
-    const configuredMaxHeight = 28
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, configuredWidth))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, configuredMaxHeight))
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    return new ResponsiveOverlayFrame(component, geometryOf, geometry => {
-      component.setMaxRows?.(Math.max(1, geometry.maxHeight - 2))
-    })
-  }
-
-  /** Close the `/preset` picker for good: clear the slot and its remount
-   *  registration FIRST (a synchronous hide/teardown callback must already see
-   *  no owner), then hide the overlay and dispose the retained component once. */
-  private closePresetPicker(): void {
-    const overlay = this.presetPickerOverlay
-    const component = this.presetPickerComponent
-    this.presetPickerOverlay = undefined
-    this.presetPickerComponent = undefined
-    if (overlay !== undefined) this.overlayRemounts.delete(overlay)
-    overlay?.hide()
-    component?.dispose?.()
+    return this.pickersHost.openPresetPicker(component)
   }
 
   /** Track an action-first editor even when it is mounted inside the Settings
@@ -27928,9 +25137,9 @@ export class TuiApp {
         throw new Error('a blocking modal owns the surface')
       }
     }
-    this.worktreeController?.closeOverlay()
-    this.timelineController?.closeOverlay()
-    this.closeQueueInspector()
+    this.dockOverlays.closeWorktreeControllerOverlay()
+    this.dockOverlays.closeTimelineControllerOverlay()
+    this.dockOverlays.closeQueueInspector()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
@@ -28673,9 +25882,9 @@ export class TuiApp {
     onClose?: () => void,
   ): WorkspaceLeaseRecord {
     this.assertWorkspaceLeaseAvailable(kind === 'settings' ? 'Settings' : kind === 'sessions' ? 'Sessions' : kind === 'image' ? 'Image' : 'Schedule')
-    this.worktreeController?.closeOverlay()
-    this.timelineController?.closeOverlay()
-    this.closeQueueInspector()
+    this.dockOverlays.closeWorktreeControllerOverlay()
+    this.dockOverlays.closeTimelineControllerOverlay()
+    this.dockOverlays.closeQueueInspector()
     this.clearFullscreenPointerGestures()
     const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
     const returnFocus = returnScreen.getFocusedComponent()
@@ -29639,7 +26848,7 @@ export class TuiApp {
     // M6 UX PR1: a real Host modal always outranks the Client-local Exit
     // Choice. A blocked request that is already aborted never takes the seat
     // and must not withdraw the choice either.
-    if (request.signal?.aborted !== true) this.preemptClientExitChoice()
+    if (request.signal?.aborted !== true) this.pickersHost.preemptClientExitChoice()
     // Phase 3B / B1-A modal precedence: the blocking owner ARRIVES — leave the
     // Job workspace BEFORE the approval claims the seat, so the restored surface
     // is the one the approval mounts on and no second keyboard owner can exist.
@@ -30004,7 +27213,7 @@ export class TuiApp {
   ): Promise<TuiQuestionAnswer[]> {
     // M6 UX PR1: a foreground Question is a real Host modal and wins the seat
     // over the Client-local Exit Choice.
-    this.preemptClientExitChoice()
+    this.pickersHost.preemptClientExitChoice()
     // A disposed surface must never leave the caller hanging: settle
     // rejected immediately (M0 stale-generation contract — the runner's
     // questions provider may fire during exit teardown).

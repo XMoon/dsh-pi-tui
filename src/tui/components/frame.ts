@@ -190,7 +190,7 @@ export interface RowBudgetAware {
  * no modal handle needs to be replaced during a resize (and its broker graph
  * remains untouched).
  */
-export class ResponsiveOverlayFrame extends FocusForwardingFrame {
+export class ResponsiveOverlayFrame<TComponent extends Component = Component> extends FocusForwardingFrame {
   private readonly geometryOf: () => ResponsiveOverlayGeometry
   private readonly onGeometry: ((geometry: ResponsiveOverlayGeometry) => void) | undefined
   /** Teardown notification: fired exactly once when the overlay is hidden and
@@ -203,7 +203,7 @@ export class ResponsiveOverlayFrame extends FocusForwardingFrame {
   private lastPaintGeometryKey = ''
 
   constructor(
-    child: Component,
+    child: TComponent,
     geometryOf: () => ResponsiveOverlayGeometry,
     onGeometry?: (geometry: ResponsiveOverlayGeometry) => void,
     onDispose?: () => void,

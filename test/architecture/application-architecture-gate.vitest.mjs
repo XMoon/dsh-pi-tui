@@ -57,6 +57,7 @@ import {
   SOURCE_EXTENSIONS,
   STARTUP_REMOTE_COMPOSITION_RULE,
   staticImportCandidates,
+  TUI_APP_HOSTED_OVERLAY_TARGETS,
 } from '../../scripts/application-architecture-gate.mjs'
 
 /** One synthetic source entry; `findViolations` only needs rel + source. */
@@ -1173,6 +1174,125 @@ test('tui/surface modules must not import the tui-app composition root by any re
   ]) {
     const violations = findViolations([entry(file, `import { TuiApp } from '${specifier}'\n`), root])
     assert.deepEqual(violations, [], `${file} is outside src/tui/surface/** and must not be flagged`)
+  }
+})
+
+test('tui-app must not import the hosted overlay modules migrated out of the facade (Phase 1A)', () => {
+  const RULE = 'tui-app-imports-hosted-overlays'
+  const config = ARCHITECTURE_RULES.find(candidate => candidate.id === RULE)
+  assert.ok(config, `${RULE} rule must be registered`)
+  const hostedOverlayTargets = [
+    'tui/pickers/searchable-picker.ts',
+    'tui/pickers/picker-adapters.ts',
+    'tui/pickers/team-disable-confirmation.ts',
+    'tui/hub/session-hub-overlay.ts',
+    'tui/auto-resume/overlay.ts',
+    'tui/commands/action-cards.ts',
+    'tui/deliverables/delivered-files-panel.ts',
+    'tui/deliverables/overlay-size.ts',
+    'tui/queue/queue-panel.ts',
+    'tui/queue/queue-inspector-panel.ts',
+    'tui/worktree/worktree-panel.ts',
+    'tui/timeline/timeline-panel.ts',
+    'tui/interaction/exit-choice.ts',
+  ]
+  assert.equal(hostedOverlayTargets.length, 13)
+  assert.deepEqual([...TUI_APP_HOSTED_OVERLAY_TARGETS].sort(), [...hostedOverlayTargets].sort())
+  // The rule governs the composition root only, never the hosted overlay owners.
+  assert.equal(config.applies('tui-app.ts'), true)
+  assert.equal(config.applies('tui-app-extra.ts'), false)
+  assert.equal(config.applies('tui/surface/overlays/action-cards-host.ts'), false)
+
+  const targetStubs = hostedOverlayTargets.map(target => entry(target, 'export const value = 1\nexport type Value = 1\n'))
+
+  // Every migrated module is rejected from `src/tui-app.ts` under every spelling
+  // the gate canonicalizes onto its on-disk source: static value/side-effect,
+  // re-export, type-only, literal and template value-dynamic imports, plus the
+  // NodeNext emitted `.js` and extension-less spellings.
+  const spellings = [
+    [specifier => `import { value } from '${specifier}'\n`, 'static import'],
+    [specifier => `import '${specifier}'\n`, 'side-effect import'],
+    [specifier => `import type { Value } from '${specifier}'\n`, 'type-only import'],
+    [specifier => `export { value } from '${specifier}'\n`, 're-export'],
+    [specifier => `const load = () => import('${specifier}')\n`, 'literal value dynamic import'],
+    [specifier => `const load = () => import(\`${specifier}\`)\n`, 'template value dynamic import'],
+  ]
+  for (const target of hostedOverlayTargets) {
+    const base = `./${target}`
+    const variants = [
+      [base, '.ts spelling'],
+      [base.replace(/\.ts$/, '.js'), 'emitted .js spelling'],
+      [base.replace(/\.ts$/, ''), 'extension-less spelling'],
+    ]
+    for (const [specifier, variant] of variants) {
+      for (const [buildSource, form] of spellings) {
+        const violations = findViolations([entry('tui-app.ts', buildSource(specifier)), ...targetStubs])
+        assert.equal(violations.length, 1, `${target} (${variant}, ${form}) must be rejected exactly once`)
+        assert.equal(violations[0].rule, RULE)
+        assert.equal(violations[0].file, 'tui-app.ts')
+        assert.equal(violations[0].line, 1)
+      }
+    }
+  }
+
+  // Modules deliberately retained for later phases stay importable from the
+  // facade, and the rule matches exact migrated paths rather than name prefixes.
+  const retainedTargets = [
+    'tui/panels/approval-dialog.ts',
+    'tui/panels/question-panel.ts',
+    'tui/queue/dock-queue.ts',
+    'tui/worktree/dock-worktree.ts',
+    'tui/timeline/format.ts',
+    'tui/timeline/receipt-presentation.ts',
+    'tui/pickers/searchable-picker-extra.ts',
+    'tui/queue/queue-panel-state.ts',
+    'tui/timeline/timeline-panel-state.ts',
+    'tui/surface/overlays/index.ts',
+  ]
+  const retainedStubs = retainedTargets.map(target => entry(target, 'export const value = 1\nexport type Value = 1\n'))
+  for (const target of retainedTargets) {
+    assert.equal(resolveRelativeImport('tui-app.ts', `./${target}`), target)
+    for (const source of [
+      `import { value } from './${target}'\n`,
+      `import type { Value } from './${target}'\n`,
+      `export { value } from './${target}'\n`,
+      `const load = () => import('./${target}')\n`,
+      `const load = () => import(\`./${target}\`)\n`,
+      `import { value } from './${target.replace(/\.ts$/, '.js')}'\n`,
+      `import { value } from './${target.replace(/\.ts$/, '')}'\n`,
+    ]) {
+      assert.deepEqual(
+        findViolations([entry('tui-app.ts', source), ...retainedStubs]),
+        [],
+        `${source.trim()} must stay allowed from the facade`,
+      )
+    }
+  }
+
+  // Scope: other src modules (the new hosted overlay owners, the bootstrap
+  // composition zone) may import the migrated modules without tripping this
+  // facade lock, in static, type-only and literal-dynamic spellings.
+  const scopedImporters = [
+    ['tui/surface/overlays/action-cards-host.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['tui/surface/overlays/index.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['app/bootstrap.ts', target => `../${target}`],
+  ]
+  for (const target of hostedOverlayTargets) {
+    for (const [file, specifierFor] of scopedImporters) {
+      const specifier = specifierFor(target)
+      assert.equal(resolveRelativeImport(file, specifier), target)
+      for (const source of [
+        `import { value } from '${specifier}'\n`,
+        `import type { Value } from '${specifier}'\n`,
+        `const load = () => import('${specifier}')\n`,
+      ]) {
+        assert.deepEqual(
+          findViolations([entry(file, source), ...targetStubs]),
+          [],
+          `${file} importing ${target} must not trigger ${RULE}`,
+        )
+      }
+    }
   }
 })
 

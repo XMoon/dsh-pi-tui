@@ -372,10 +372,10 @@ test('a fullscreen Dock click opens the real Worktree overlay and the pointer jo
   await h.waitFor(() => h.rows().some(line => line.includes('Enable Worktree')), 'the Setup overlay')
   assert.equal(h.controller.isOverlayOpen(), true)
   const debugApp = h.app as unknown as {
-    readonly worktreePanel?: { readonly focused: boolean }
+    readonly dockOverlays: { worktreePanelForTest(): { readonly focused: boolean } | undefined }
     readonly overlayBroker: { hasFocusedOverlay(): boolean }
   }
-  assert.equal(debugApp.worktreePanel?.focused, true, 'the mounted Worktree panel owns physical focus')
+  assert.equal(debugApp.dockOverlays.worktreePanelForTest()?.focused, true, 'the mounted Worktree panel owns physical focus')
   assert.equal(debugApp.overlayBroker.hasFocusedOverlay(), true, 'the Worktree overlay owns logical focus')
 
   const baseRow = h.cell('Base main')

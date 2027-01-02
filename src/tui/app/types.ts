@@ -37,7 +37,6 @@ import type {
 } from '../../app/submission/user-shell.ts'
 import type { PastedImageIntakePort } from '../../app/surface/pasted-image-intake.ts'
 import type { PendingTailRow } from '../../app/surface/pending-presentation.ts'
-import type { SessionHubOpenOptions } from '../../app/surface/session-hub-presentation-port.ts'
 import type { StreamingToolPreview } from '../../app/surface/streaming-tool-preparing.ts'
 import type { TeamBrowserPresentation } from '../../app/surface/task-presentation-port.ts'
 import type { TaskPanelItem } from '../../app/surface/task-presentation.ts'
@@ -75,7 +74,6 @@ import type {
   TranscriptSearchMatch,
   TurnActivity,
 } from '../../transcript.ts'
-import type { ResponsiveOverlayFrame } from '../components/frame.ts'
 import type { DraftPreviewRemoveHit } from '../components/media/draft-image-preview.ts'
 import type { ImageThumbnail } from '../components/media/image-thumbnail.ts'
 import type { TranscriptGutterComponent } from '../components/transcript-leaves.ts'
@@ -87,7 +85,6 @@ import type {
   FooterClickId,
   FooterPaintProjection,
 } from '../footer/composer.ts'
-import type { SessionHubOverlay } from '../hub/session-hub-overlay.ts'
 import type {
   QuestionFlow,
   QuestionFlowDraft,
@@ -658,17 +655,6 @@ export interface PickerOptions {
  * the owner-notification signal, not a product action.)
  */
 export type TaskBrowserCloseReason = 'cancel' | 'select' | 'external'
-
-export interface SessionHubOverlayRecord {
-  readonly component: SessionHubOverlay
-  frame: ResponsiveOverlayFrame
-  frameToken: { active: boolean }
-  readonly handle: OverlayHandle
-  readonly screen: TuiMainScreen | TuiAltScreen
-  readonly options: SessionHubOpenOptions
-  geometryKey: string
-  readonly retireOnce: (reason: TaskBrowserCloseReason) => void
-}
 
 /** Options for {@link TuiApp.openTaskBrowser}. */
 export interface TaskBrowserOptions {

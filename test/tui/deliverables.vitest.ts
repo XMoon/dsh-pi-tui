@@ -1924,7 +1924,9 @@ test('the folded 2 MiB page at 12 and 40 columns stays lazily wrapped across rep
     await vt.waitForRender()
     vt.sendInput('\r')
     await vt.waitForRender()
-    panel = (app as unknown as { deliveredFilesPanel?: unknown }).deliveredFilesPanel
+    panel = (app as unknown as {
+      readonly dockOverlays: { deliveredFilesPanelForTest(): unknown }
+    }).dockOverlays.deliveredFilesPanelForTest()
     interface WrapProbe { readonly wrappedSourceLines: number; readonly wrappedPhysicalRows: number }
     const probe = panel as WrapProbe
     assert.ok(probe !== undefined, `${columns} cols: the panel is live`)
