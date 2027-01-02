@@ -1305,7 +1305,7 @@ test('tui-app must not import the hosted overlay modules migrated out of the fac
   }
 })
 
-test('tui-app must not import the transcript renderer/projection modules migrated out of the facade (Phases 2A + 2B)', () => {
+test('tui-app must not import the transcript renderer/projection/search modules migrated out of the facade (Phases 2A + 2B + 2C)', () => {
   const RULE = 'tui-app-imports-transcript-renderers'
   const config = ARCHITECTURE_RULES.find(candidate => candidate.id === RULE)
   assert.ok(config, `${RULE} rule must be registered`)
@@ -1322,8 +1322,13 @@ test('tui-app must not import the transcript renderer/projection modules migrate
     'tui/components/transcript/compact-work.ts',
     'tui/components/transcript/focus-activity.ts',
     'tui/components/transcript/context-cluster.ts',
+    'tui/interaction/transcript-search.ts',
+    'tui/components/transcript/search-presentation.ts',
+    'tui/components/transcript/search-viewport.ts',
+    'tui/components/transcript/assistant-markdown-source-proof.ts',
+    'tui/app/search-snippet.ts',
   ]
-  assert.equal(transcriptRendererTargets.length, 12)
+  assert.equal(transcriptRendererTargets.length, 17)
   assert.deepEqual([...TUI_APP_TRANSCRIPT_RENDERER_TARGETS].sort(), [...transcriptRendererTargets].sort())
   // The rule governs the composition root only, never the migrated renderer
   // owners or any other src module.
@@ -1335,6 +1340,7 @@ test('tui-app must not import the transcript renderer/projection modules migrate
   assert.equal(config.applies('tui/surface/transcript/viewport-anchor.ts'), false)
   assert.equal(config.applies('tui/surface/transcript/tool-body-renderer.ts'), false)
   assert.equal(config.applies('tui/surface/transcript/index.ts'), false)
+  assert.equal(config.applies('tui/surface/transcript/search-controller.ts'), false)
 
   const targetStubs = transcriptRendererTargets.map(target => entry(target, 'export const value = 1\nexport type Value = 1\n'))
 
@@ -1368,14 +1374,12 @@ test('tui-app must not import the transcript renderer/projection modules migrate
 
   // Modules deliberately retained for later phases stay importable from the
   // facade, and the rule matches exact migrated paths rather than name
-  // prefixes: local-shell-card / assistant-markdown-source-proof are used by
-  // the Phase 2C search path, pending-context is Phase 3, and
-  // interaction/transcript-search is Phase 2C.
+  // prefixes: local-shell-card and search-reveal-helpers are still used by
+  // the facade, and pending-context is Phase 3.
   const retainedTargets = [
     'tui/components/transcript/local-shell-card.ts',
-    'tui/components/transcript/assistant-markdown-source-proof.ts',
     'tui/components/transcript/pending-context.ts',
-    'tui/interaction/transcript-search.ts',
+    'tui/app/search-reveal-helpers.ts',
     'tui/components/transcript/compact-text-preview-extra.ts',
     'tui/components/transcript/diff-projection.ts',
     'tui/components/media/svg-thumbnail-extra.ts',
@@ -1409,6 +1413,7 @@ test('tui-app must not import the transcript renderer/projection modules migrate
     ['tui/surface/transcript/tool-body-renderer.ts', target => `../../${target.replace(/^tui\//, '')}`],
     ['tui/surface/transcript/projection-controller.ts', target => `../../${target.replace(/^tui\//, '')}`],
     ['tui/surface/transcript/disclosure-store.ts', target => `../../${target.replace(/^tui\//, '')}`],
+    ['tui/surface/transcript/search-controller.ts', target => `../../${target.replace(/^tui\//, '')}`],
     ['tui/surface/overlays/example-host.ts', target => `../../${target.replace(/^tui\//, '')}`],
     ['app/bootstrap.ts', target => `../${target}`],
   ]

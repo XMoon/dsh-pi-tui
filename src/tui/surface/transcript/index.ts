@@ -1,9 +1,9 @@
 /**
- * Transcript rendering surface (Phases 2A + 2B): pure message and tool-body
- * renderers plus the disclosure store, projection controller, and viewport
- * anchor controller migrated out of the TuiApp facade. The facade composes
- * them through narrow host contracts and keeps only thin public delegates;
- * surfaces never import the facade.
+ * Transcript rendering surface (Phases 2A + 2B + 2C): pure message and
+ * tool-body renderers plus the disclosure store, projection controller,
+ * viewport anchor controller, and search controller migrated out of the
+ * TuiApp facade. The facade composes them through narrow host contracts and
+ * keeps only thin public delegates; surfaces never import the facade.
  * @module @xmoon76/dsh-pi-tui/tui/surface/transcript
  */
 
@@ -31,5 +31,12 @@ export type {
 } from './projection-controller.ts'
 export { TranscriptViewportAnchorController } from './viewport-anchor.ts'
 export type { TranscriptViewportAnchorHost } from './viewport-anchor.ts'
+export { TranscriptSearchController } from './search-controller.ts'
+export type { TranscriptSearchHost } from './search-controller.ts'
+export type {
+  FullSearchSourceNotice,
+  TranscriptSearchCoverage,
+  TranscriptSearchScope,
+} from '../../interaction/transcript-search.ts'
 export type { VisualAssistantBody } from '../../components/transcript/visual-assistant-body.ts'
 export type { ImageThumbnailTheme } from '../../components/media/image-thumbnail.ts'

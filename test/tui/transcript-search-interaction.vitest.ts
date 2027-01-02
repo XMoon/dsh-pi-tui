@@ -197,9 +197,7 @@ function unprovenToolTarget(): { message: TranscriptMessage; match: TranscriptSe
 }
 
 function overlayBounds(app: TuiApp): { row: number; col: number; width: number; height: number } {
-  const overlay = (app as unknown as {
-    searchOverlay?: { getBounds(): { row: number; col: number; width: number; height: number } | undefined }
-  }).searchOverlay?.getBounds()
+  const overlay = app.searchOverlayForTest()?.getBounds()
   assert.ok(overlay !== undefined, 'the Search overlay must be painted')
   return overlay
 }
@@ -1481,8 +1479,7 @@ test('a parked Search keeps its own collapsed child across a plan View/reading l
   ;(app as unknown as { toggleSubCallExpanded(subCallId: string): void }).toggleSubCallExpanded('search-child')
   await vt.waitForRender()
   assert.ok(!body().includes('needle body line'), `precondition: the explicit collapse holds:\n${body()}`)
-  const internals = app as unknown as { searchSuppressedSubCalls: Set<string> }
-  assert.equal(internals.searchSuppressedSubCalls.has('search-child'), true, 'the search request records the collapse')
+  assert.equal(app.searchSuppressedSubCallsForTest().has('search-child'), true, 'the search request records the collapse')
   // A plan review arrives (the search stays suspended behind it) and the user
   // enters reading, then returns.
   const settle = app.askQuestions([{
@@ -1495,12 +1492,12 @@ test('a parked Search keeps its own collapsed child across a plan View/reading l
   await vt.waitForRender()
   assert.ok(body().includes('## Scope'), `the plan lease opens its own card:\n${body()}`)
   assert.ok(!body().includes('needle body line'), `the plan lease never re-opens the search-collapsed child:\n${body()}`)
-  assert.equal(internals.searchSuppressedSubCalls.has('search-child'), true,
+  assert.equal(app.searchSuppressedSubCallsForTest().has('search-child'), true,
     'the plan lease never writes/clears the search request\'s suppression record')
   vt.sendInput('\x1b') // Esc back to the decision list (release the plan lease)
   await vt.waitForRender()
   assert.equal((app as unknown as { planInspection?: unknown }).planInspection, undefined, 'the plan lease is released')
-  assert.equal(internals.searchSuppressedSubCalls.has('search-child'), true,
+  assert.equal(app.searchSuppressedSubCallsForTest().has('search-child'), true,
     'the search request keeps its own collapse after the plan lease ends')
   assert.ok(!body().includes('needle body line'), `the search child stays collapsed for the search request:\n${body()}`)
   vt.sendInput('\x1b') // official dismiss

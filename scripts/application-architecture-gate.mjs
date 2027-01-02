@@ -125,19 +125,21 @@
  *      `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
  *      `tui/timeline/format.ts`) stay
  *      importable.
- *  15. (Phases 2A + 2B) `src/tui-app.ts` must not import the twelve
- *      transcript renderer/projection modules whose TuiApp usage moved
+ *  15. (Phases 2A + 2B + 2C) `src/tui-app.ts` must not import the seventeen
+ *      transcript renderer/projection/search modules whose TuiApp usage moved
  *      completely into `src/tui/surface/transcript/**` (exact resolved paths:
  *      static, type-only, re-export, type-query, `require` and literal
  *      value-dynamic spellings): the six Phase 2A renderer modules
  *      (`svg-thumbnail.ts`, `file-attachment.ts`, `diff.ts`, `chart-body.ts`,
- *      `visual-assistant-body.ts`, `compact-text-preview.ts`) plus the six
+ *      `visual-assistant-body.ts`, `compact-text-preview.ts`), the six
  *      Phase 2B projection/disclosure modules (`image-thumbnail.ts`,
  *      `receipt-presentation.ts`, `transcript-render-profile.ts`,
- *      `compact-work.ts`, `focus-activity.ts`, `context-cluster.ts`). The
- *      retained modules (`local-shell-card.ts`,
- *      `assistant-markdown-source-proof.ts`, `pending-context.ts`,
- *      `interaction/transcript-search.ts`) stay importable until their later
+ *      `compact-work.ts`, `focus-activity.ts`, `context-cluster.ts`), and the
+ *      five Phase 2C search modules (`interaction/transcript-search.ts`,
+ *      `search-presentation.ts`, `search-viewport.ts`,
+ *      `assistant-markdown-source-proof.ts`, `app/search-snippet.ts`). The
+ *      retained modules (`local-shell-card.ts`, `pending-context.ts`,
+ *      `app/search-reveal-helpers.ts`) stay importable until their later
  *      phases.
  *
  * Root source placement (plan §20.3): `scripts/source-root-baseline.json` is a
@@ -456,18 +458,18 @@ export const TUI_APP_HOSTED_OVERLAY_TARGETS = new Set([
 ])
 
 /**
- * Phases 2A + 2B: the twelve transcript renderer/projection modules whose
- * TuiApp usage moved completely into `src/tui/surface/transcript/**`. Once a
- * module has zero residual facade imports, `src/tui-app.ts` must reach its
- * behavior through the composed `TranscriptMessageRenderer`,
- * `TranscriptToolBodyRenderer`, `TranscriptProjectionController` and
- * `TranscriptDisclosureStore`; a direct static, type-only or literal-dynamic
+ * Phases 2A + 2B + 2C: the seventeen transcript renderer/projection/search
+ * modules whose TuiApp usage moved completely into
+ * `src/tui/surface/transcript/**`. Once a module has zero residual facade
+ * imports, `src/tui-app.ts` must reach its behavior through the composed
+ * `TranscriptMessageRenderer`, `TranscriptToolBodyRenderer`,
+ * `TranscriptProjectionController`, `TranscriptDisclosureStore` and
+ * `TranscriptSearchController`; a direct static, type-only or literal-dynamic
  * edge would silently re-couple the facade to the migrated mechanics. The set
  * is exact (no name prefixes): modules deliberately retained for later phases
  * (`tui/components/transcript/local-shell-card.ts`,
- * `tui/components/transcript/assistant-markdown-source-proof.ts`,
  * `tui/components/transcript/pending-context.ts`,
- * `tui/interaction/transcript-search.ts`) stay importable.
+ * `tui/app/search-reveal-helpers.ts`) stay importable.
  */
 export const TUI_APP_TRANSCRIPT_RENDERER_TARGETS = new Set([
   'tui/components/media/svg-thumbnail.ts',
@@ -483,6 +485,12 @@ export const TUI_APP_TRANSCRIPT_RENDERER_TARGETS = new Set([
   'tui/components/transcript/compact-work.ts',
   'tui/components/transcript/focus-activity.ts',
   'tui/components/transcript/context-cluster.ts',
+  // Phase 2C: transcript search interaction / presentation / proof owners.
+  'tui/interaction/transcript-search.ts',
+  'tui/components/transcript/search-presentation.ts',
+  'tui/components/transcript/search-viewport.ts',
+  'tui/components/transcript/assistant-markdown-source-proof.ts',
+  'tui/app/search-snippet.ts',
 ])
 
 /**
@@ -828,11 +836,11 @@ export const ARCHITECTURE_RULES = [
     checksValueDynamicImport: true,
   },
   {
-    // Phases 2A + 2B: the transcript message/tool-body renderers and the
-    // disclosure/projection modules moved into `src/tui/surface/transcript/**`.
-    // Each migrated module has zero residual facade imports; `src/tui-app.ts`
-    // must compose the transcript surface instead of importing its former
-    // dependencies directly.
+    // Phases 2A + 2B + 2C: the transcript message/tool-body renderers, the
+    // disclosure/projection modules, and the search owner moved into
+    // `src/tui/surface/transcript/**`. Each migrated module has zero residual
+    // facade imports; `src/tui-app.ts` must compose the transcript surface
+    // instead of importing its former dependencies directly.
     id: 'tui-app-imports-transcript-renderers',
     message:
       'src/tui-app.ts must not import the transcript renderer modules migrated into src/tui/surface/transcript/** '

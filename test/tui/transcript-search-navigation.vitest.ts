@@ -460,11 +460,10 @@ interface SearchPaintedRects {
  * production geometry, never re-derive the overlay's width/margin formula. */
 function searchPaintedRects(app: TuiApp): SearchPaintedRects {
   const internals = app as unknown as {
-    searchOverlay?: { getBounds(): { row: number; col: number; width: number; height: number } | undefined }
     fullscreen?: { getPaintedBox(component: unknown): { x: number; y: number; width: number; height: number } | undefined }
     fullscreenScroll?: unknown
   }
-  const overlay = internals.searchOverlay?.getBounds()
+  const overlay = app.searchOverlayForTest()?.getBounds()
   assert.ok(overlay !== undefined, 'the Search overlay is painted in this frame')
   const viewport = internals.fullscreen?.getPaintedBox(internals.fullscreenScroll)
   assert.ok(viewport !== undefined, 'the transcript ScrollView is painted in this frame')

@@ -33,7 +33,6 @@ import {
   isKeyRepeat,
   matchesKey,
   parseKey,
-  sliceByColumn,
   stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
@@ -47,10 +46,7 @@ import {
   type TuiInputListenerResult,
   type KeyId,
   type TuiMouseDispatchResult,
-  AltScreenSearchIndex,
   dispatchMouseEvent,
-  type AltScreenSearchMatch,
-  type AltScreenSearchSegment,
 } from '@xmoon76/pi-tui'
 import { layoutSelectionRowsForText } from './tui/components/transcript/selection-provenance.ts'
 import { claimProcessTuiSlot, releaseProcessTuiSlot } from './tui/process-slot.ts'
@@ -74,10 +70,8 @@ import type { TimelineController } from './app/timeline/controller.ts'
 export { Frame } from './tui/components/frame.ts'
 import { WelcomeCard } from './tui/components/welcome-card.ts'
 import {
-  DELIVERED_FILES_FOLDED_LIMIT,
   DeliveredFilesComponent,
   TranscriptGutterComponent,
-  UserBubbleComponent,
   transcriptContentWidth,
 } from './tui/components/transcript-leaves.ts'
 // The stable transcript-leaf exports stay importable from this facade (TS4
@@ -162,13 +156,7 @@ import {
   toolTitle,
   type ToolPresenter,
 } from './tui/transcript/tool-presentation.ts'
-import {
-  TranscriptSearchComponent,
-  type FullSearchSourceNotice,
-  type TranscriptSearchCoverage,
-  type TranscriptSearchScope,
-} from './tui/interaction/transcript-search.ts'
-export type { TranscriptSearchCoverage, TranscriptSearchScope } from './tui/interaction/transcript-search.ts'
+export type { TranscriptSearchCoverage, TranscriptSearchScope } from './tui/surface/transcript/index.ts'
 import {
   createNativeKittyGraphics,
   type ImageGraphics,
@@ -195,49 +183,22 @@ import { SaveLocationPrompt, SaveLocationFrame, type SaveLocationDeps, type Save
 export type { QuestionFlowDraft } from './tui/interaction/question.ts'
 export type { SaveLocationResult } from './tui/interaction/save-location.ts'
 import { createInstalledAutocompleteProvider } from './tui/interaction/autocomplete/installed-provider.ts'
-import { recentTurnThreshold, transcriptSearchMatchKey, transcriptSearchSourceKey, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, workflowPhaseKey } from './transcript.ts'
+import { recentTurnThreshold, type PresentedFilePresentation, type TranscriptMessage, type TurnActivity, workflowPhaseKey } from './transcript.ts'
 import type { UserShellPresentationPlacement, UserShellSubmissionState } from './app/submission/user-shell.ts'
 import { eligibleFinalAssistant } from './domain/transcript/final-assistant.ts'
 import { classifyTranscriptMessage, transcriptTurnOf } from './domain/transcript/semantics.ts'
-import {
-  SearchHighlightComponent,
-  buildSourceGeometry,
-  cardAnchorForRenderedLines,
-  searchMatchInsideRegion,
-  selectRenderedSearchMatch,
-  selectRenderedSearchScrollRange,
-  type RenderedSearchSelection,
-  type RenderedSearchScrollRange,
-  type RenderedSearchSelector,
-  type SearchHighlightPaintSelector,
-  type SearchSourceRegion,
-} from './tui/components/transcript/search-presentation.ts'
-import {
-  preparePlainTextSourceProbe,
-  provePlainTextPaintedSegments,
-} from './tui/components/transcript/plain-text-source-proof.ts'
-import { AssistantMarkdownComponent } from './tui/components/transcript/assistant-markdown-source-proof.ts'
-import {
-  chooseSearchViewportTop,
-  selectReadableSearchCandidate,
-  type PaintedTargetSegment,
-  type PhysicalRect,
-} from './tui/components/transcript/search-viewport.ts'
 import { workflowPhasePresentations } from './tui/transcript/workflow-presentation.ts'
 import type { WorkflowRunDisclosureState } from './tui/transcript/workflow-disclosure.ts'
-import { latestLine } from './domain/transcript/text.ts'
-import { rawSourceRangeForNormalizedMatch } from './domain/transcript/search.ts'
 import { fileAttachmentSummary } from './domain/media/file-summary.ts'
 import type { TranscriptWindowState } from './domain/transcript/window.ts'
 import { createScrollRenderProfiler } from './tui/diagnostics/scroll-profile.ts'
 import type { CompactionPhase } from './app/surface/compaction-presentation.ts'
 import type { StreamingToolPreview } from './app/surface/streaming-tool-preparing.ts'
-import { focusHeldBackFinalByTurn, focusLiveTailPlacement, focusMaterializedMessages, focusProjectionTurnOf, projectFocus } from './tui/transcript/focus-projection.ts'
+import { focusHeldBackFinalByTurn, focusLiveTailPlacement, focusProjectionTurnOf, projectFocus } from './tui/transcript/focus-projection.ts'
 import { compactPreparingSummary } from './tui/components/transcript/compact-process-preview.ts'
 import { projectCompact } from './tui/transcript/compact-projection.ts'
 import { clusterByMemberOf, projectTranscriptStructure, type TranscriptStructureBlock, type TranscriptWorkSpan } from './tui/transcript/structure.ts'
-import { transcriptRevealAncestryFor, transcriptRevealPathFor } from './tui/transcript/reveal.ts'
-import { deepestCommonTranscriptContainer, sameTranscriptContainerOwner, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
+import { deepestCommonTranscriptContainer, type TranscriptContainerOwner, type TranscriptContainerPath } from './tui/transcript/container-owner.ts'
 import { clusterAdjacentAmbientContext, type ContextCluster } from './tui/transcript/context-structure.ts'
 import { agentContextSenderName, type SenderLabelLookup } from './tui/components/transcript/agent-context-title.ts'
 import { PendingContextComponent } from './tui/components/transcript/pending-context.ts'
@@ -251,7 +212,7 @@ import type { TranscriptInheritedHistoryFacts } from './app/surface/display-seam
 import { thinkingPreviewTail } from './tui/components/transcript/thinking-preview.ts'
 import { FocusTimingStore } from './tui/transcript/focus-timing.ts'
 import { WorkingIndicator, workingFramesFor } from './tui/components/working-indicator.ts'
-import { iconFor, iconLead, iconPrefix } from './tui/icons.ts'
+import { iconFor, iconPrefix } from './tui/icons.ts'
 import type { IconStyle } from './domain/display/icons.ts'
 import { submitAckLabel, type SubmitPendingDetail } from './app/submission/ack.ts'
 import { cancellationError } from './runtime/process/tasks.ts'
@@ -279,8 +240,12 @@ import {
   TranscriptDisclosureStore,
   TranscriptMessageRenderer,
   TranscriptProjectionController,
+  TranscriptSearchController,
   TranscriptViewportAnchorController,
+  type FullSearchSourceNotice,
   type ImageThumbnailTheme,
+  type TranscriptSearchCoverage,
+  type TranscriptSearchScope,
   type TranscriptRendererHost,
   type TranscriptVisualBodyRecord,
   type TranscriptWindowSnapshot,
@@ -316,7 +281,6 @@ import type {
 } from './app/companion/plugin-panel-host.ts'
 import { computeBodyHeight, ScrollableExtensionViewShell } from './tui/components/scrollable-extension-view.ts'
 import type {
-  AssistantMarkdownSourceProof,
   CanonicalTranscriptIndex,
   DisplaySubjectPresentation,
   EditorWorkspaceEntryControl,
@@ -353,13 +317,9 @@ import type {
   PointerGesturePayload,
   QuestionState,
   RenderedTranscriptBlock,
-  RenderedViewSearchHit,
-  RenderedViewSearchState,
-  RevealResolution,
   SaveLocationState,
   ScheduleWorkspaceBindings,
   ScheduleWorkspaceHandle,
-  SearchOcclusionCorrection,
   SearchRevealPath,
   SessionWorkspaceHandle,
   SessionWorkspaceOpenOptions,
@@ -378,9 +338,7 @@ import type {
   TranscriptImageOccurrence,
   TranscriptPresentationDiagnostics,
   TranscriptRenderBlock,
-  TranscriptSearchAction,
   TranscriptSearchCloseReason,
-  TranscriptSearchOpening,
   TranscriptSearchPresentation,
   TranscriptSearchPresentationDiagnostics,
   TranscriptSearchPresentationTarget,
@@ -403,7 +361,6 @@ import type {
 
 import {
   EXPAND_RECENT_TURNS,
-  isDeliveredFilesDisclosureCandidate,
   isFoldableMessageDisclosure,
   isUserMessageDisclosureCandidate,
 } from './tui/app/disclosure.ts'
@@ -417,19 +374,8 @@ import {
   viewerBackOwnerId,
 } from './tui/app/pointer-gesture.ts'
 import {
-  SNIPPET_MAX_SOURCE_LENGTH,
-  sameSearchTarget,
-  searchSourceLabel,
-  searchSourceSnippetTextIsSafe,
-  snippetEndAfter,
-  snippetStartBefore,
-  snippetTokenEnd,
-  snippetTokenStart,
-} from './tui/app/search-snippet.ts'
-import {
   InheritedHistoryFoldComponent,
   PendingUserComponent,
-  expandedThinkingTextComponent,
   userDisclosureComponentOf,
 } from './tui/app/transcript-components.ts'
 import {
@@ -466,17 +412,12 @@ import {
   releaseAbortBinding,
   rollbackBlockingPresentation,
   settle,
-  terminalCommand,
 } from './tui/app/overlay-input-helpers.ts'
 import {
   applyRevealOwners,
   blankRowContainerCollapseOwner,
   focusLiveTurnOf,
-  normalTranscriptBlockHeight,
-  paintedSegmentsForSelection,
-  projectFullSearchSourceSnippet,
   rowContainerPath,
-  searchTargetRendersNoOccurrence,
 } from './tui/app/search-reveal-helpers.ts'
 import {
   actionCardRowActionAt,
@@ -1414,10 +1355,6 @@ export class TuiApp {
 
   /** Fullscreen (alt-screen) instance; absent in regular mode. */
   private fullscreen: TuiAltScreen | undefined
-  /** A temporary Fullscreen used only to make the Regular transcript navigable. */
-  private temporarySearchReaderReturnToRegular = false
-  /** One-shot authorization consumed by setFullscreen at the call boundary. */
-  private temporarySearchReaderTransitionPermit = false
   private fullscreenTransitionDepth = 0
   /** The fullscreen mouse-wheel step (transcript lines per wheel event).
    * A Client runtime preference: the fork's `wheelScrollLines` is a
@@ -1428,100 +1365,12 @@ export class TuiApp {
   private wheelScrollLines = 1
   /** Per-screen scheme-report registrations, rebuilt on screen switches. */
   private schemeDisposers: (() => void)[] = []
-  /** The mounted transcript-search overlay, while one is open. */
-  private searchOverlay: OverlayHandle | undefined
-  /** The search input component, while one is open (for result/scope projection). */
-  private searchComponent: TranscriptSearchComponent | undefined
-  private searchOpening: TranscriptSearchOpening | undefined
-  private transcriptSearchCoverage: TranscriptSearchCoverage = 'loaded-history'
-  /** The temporary search presentation target: while set, its owner turn /
-   * card is revealed and the query highlighted — presentation only, never
-   * written into any user disclosure map. */
-  private searchTarget: TranscriptSearchPresentationTarget | undefined
-  /** Current mounted-rendered View query and occurrence selection. */
-  private renderedViewSearch: RenderedViewSearchState | undefined
-  /** The representative cards of the CURRENT semantic search result set
-   * (runner-owned). Only these cards may receive a weak visual highlight; a
-   * card that merely renders the query in UI chrome is never decorated. */
-  private searchMatchMessages: ReadonlySet<TranscriptMessage> = new Set()
-  /** Bumped whenever the search presentation target changes: part of the
-   * message-component cache identity so a Workflow search context row / PTC
-   * search reveal is rebuilt even when the semantic expansion is unchanged. */
-  private searchPresentationRevision = 0
-  /** Whether the CURRENT search target may force its reveal (plan §6): an
-   * explicit navigation grants it, an explicit user collapse revokes it until
-   * the next navigation. Never written into user disclosure maps. */
-  private searchRevealGranted = false
-  /** The Host-ownership admission latched at grant time for a long-user
-   * target: a later plugin unload / registry settle must NOT resurrect a
-   * reveal that was not admitted (the "no phantom Host expansion" invariant). */
-  private searchRevealHostOwned = false
-  /** The long-user expand affordance the surface offered AT GRANT TIME. A
-   * regular grant without the key never becomes a fullscreen click reveal
-   * later (no surface-change resurrection); a key-based grant stops applying
-   * once the key is disabled. */
-  private searchRevealAffordance: 'fullscreen' | 'key' | 'none' = 'none'
-  /** PTC sub-calls the user explicitly collapsed while the search reveal had
-   * them open: they stay collapsed until the next explicit navigation. */
-  private readonly searchSuppressedSubCalls = new Set<string>()
-  /** The block-relative transcript range of the current search selection
-   * (welcome card excluded), recomputed on every rebuild/remeasure. */
-  private currentSearchTranscriptRange: RenderedSearchScrollRange | undefined
-  /** The CURRENT render epoch's proven target cells in transcript DOCUMENT
-   * rows (welcome included). Absent for an anchor-only target: the occlusion
-   * solver then uses the conservative full-width target rows instead of
-   * guessing columns. Never persisted, never reused across a width/proof
-   * epoch. */
-  private currentSearchPaintedSegments: readonly PaintedTargetSegment[] | undefined
-  /** The CURRENT render epoch's Source-only notice for a Full target without a
-   * proven cell. `revision`/`query` bind it to the epoch that produced it. */
-  private searchSourceNotice: (FullSearchSourceNotice & { readonly query: string; readonly revision: number }) | undefined
-  /** Whether the CURRENT render epoch has any proving channel for the target's
-   * semantic source, i.e. an unvisited same-card occurrence could still prove
-   * exact. Disposable metadata bound to query/revision/message; it never feeds
-   * the corpus or a stored geometry map. */
-  private searchExactChannelAvailable: {
-    readonly revision: number
-    readonly query: string
-    readonly message: TranscriptMessage
-    readonly available: boolean
-  } | undefined
-  /** Monotonic epoch for NON-search structural state (resize, theme, display
-   * preset, disclosure, content remeasure). The navigation projection caches a
-   * target's qualification; that cache must expire when the frame that proved
-   * it changed, but MUST NOT expire on every ordinary search jump (which only
-   * bumps `searchPresentationRevision`). */
-  private searchQualificationEpoch = 0
-  /** One-shot occlusion correction eligibility, registered by an explicit
-   * navigation (or a resize) and consumed by the next painted-frame commit. */
-  private pendingSearchOcclusionCorrection: SearchOcclusionCorrection | undefined
-  /** One-entry memo for the CURRENT target's snippet: a passive rebuild of the
-   * same settled source must not re-project its raw grapheme context. */
-  private searchSourceSnippetMemo: {
-    readonly revision: number
-    readonly query: string
-    readonly message: TranscriptMessage
-    readonly text: string
-    readonly snippet: string | undefined
-  } | undefined
   /** The transcript content height (welcome card + rows + hint/notify) measured
    * by the LAST rebuild/remeasure. `scrollToSearchTarget` reads it instead of
    * re-rendering the whole mounted view for every ordinary search jump. */
   private transcriptContentHeight = 0
   /** The window-hint + notify chrome rows as of the last rebuild. */
   private transcriptChromeHeight = 0
-  /** Test-only structural counters for the search presentation hot path. */
-  private readonly searchPresentationDiagnostics: TranscriptSearchPresentationDiagnostics = {
-    rebuilds: 0,
-    remeasures: 0,
-    renderedMatchLookups: 0,
-    renderedMatchResultCacheHits: 0,
-    fullRenders: 0,
-    transcriptSets: 0,
-    plainTextProofs: 0,
-    markdownProofs: 0,
-    occlusionCorrections: 0,
-  }
   /** Test-only structural/content invalidation counters. */
   private readonly transcriptPresentationDiagnostics: TranscriptPresentationDiagnostics = {
     setCalls: 0,
@@ -1584,6 +1433,8 @@ export class TuiApp {
   private readonly transcriptDisclosure: TranscriptDisclosureStore
   private readonly transcriptProjection: TranscriptProjectionController
   private readonly transcriptViewport: TranscriptViewportAnchorController
+  /** Phase 2C: transcript search lifecycle, presentation, and geometry owner. */
+  private readonly transcriptSearch: TranscriptSearchController
   private get expandedOverride(): Map<TranscriptMessage, boolean> {
     return this.transcriptDisclosure.expandedOverrides()
   }
@@ -1889,13 +1740,6 @@ export class TuiApp {
    * second transcript model, disclosure owner or durable state.
    */
   private focusProjectionFacts: FocusProjectionFacts | undefined
-  /**
-   * The bounded resolution of the current search/plan reveal requests. Built
-   * once per projection (or once at an explicit action boundary when no current
-   * projection exists) from the effective root scope and actual Work headers;
-   * every row/container lookup reuses it.
-   */
-  private revealResolution: RevealResolution | undefined
   /** Memoized Ctrl+O process/user boundaries for the current window + master. */
   private expandBoundaryMemo: { readonly messages: readonly TranscriptMessage[]; readonly master: boolean; readonly boundary: number } | undefined
   private userExpandBoundaryMemo: { readonly messages: readonly TranscriptMessage[]; readonly master: boolean; readonly boundary: number } | undefined
@@ -1907,17 +1751,6 @@ export class TuiApp {
    * reveal is layered separately by {@link workSpanExpanded}.
    */
   private openWorkOwners: ReadonlySet<TranscriptMessage> = new Set()
-  /** `focusRootHidesSearchTarget()` memo: the collapsed Focus visibility of one
-   * search target for one committed transcript publication. The epoch moves on
-   * every `setTranscript()` commit, so an in-place row mutation or a late
-   * continuation that reflows a command can never keep a stale verdict. */
-  private collapsedFocusHiddenMemo: {
-    readonly publication: number
-    readonly messages: readonly TranscriptMessage[]
-    readonly activities: ReadonlyMap<number, TurnActivity>
-    readonly target: TranscriptMessage
-    readonly hidden: boolean
-  } | undefined
   /** Increments on every committed transcript publication. Presentation memos
    * that read the whole window are keyed by it (the array identity alone is not
    * enough: a fold may mutate original row objects in place). */
@@ -2164,7 +1997,6 @@ export class TuiApp {
     // iterm2:  no managed handle; a Direct terminal keeps the legacy path.
     // none:    no managed handle and every consumer paints text.
     this.imageProtocolPreference = imageProtocolPreference(process.env)
-    this.transcriptSearchCoverage = options.initialSearchCoverage ?? 'loaded-history'
     let graphics: ImageGraphics | undefined
     switch (this.imageProtocolPreference) {
       case 'none':
@@ -3235,7 +3067,7 @@ export class TuiApp {
       requestRender: () => this.requestRender(),
       messageRows: () => this.messageRows,
       focusExpandedTurns: () => this.transcriptDisclosure.focusExpandedTurns(),
-      searchTargetTurn: () => this.searchTargetTurn(),
+      searchTargetTurn: () => this.transcriptSearch.searchTargetTurn(),
       planInspectionTurn: () => this.planInspectionTurn(),
       displayPreset: () => this.displayState.preset,
       isFullscreen: () => this.fullscreen !== undefined,
@@ -3262,22 +3094,22 @@ export class TuiApp {
       contextClusterExpanded: cluster => this.contextClusterExpanded(cluster),
       contextClusterDefaultExpanded: () => this.contextClusterDefaultExpanded(),
       localShellEntryInCurrentWindow: entry => this.localShellEntryInCurrentWindow(entry),
-      searchTarget: () => this.searchTarget,
-      searchRevealedMessage: () => this.searchRevealedMessage(),
-      searchTargetTurn: () => this.searchTargetTurn(),
-      searchTargetPhaseKey: () => this.searchTargetPhaseKey(),
-      searchForcesWorkflowRunOpen: runId => this.searchForcesWorkflowRunOpen(runId),
-      searchForcesWorkflowPhaseOpen: (runId, phaseKey) => this.searchForcesWorkflowPhaseOpen(runId, phaseKey),
-      searchForcesMessageExpanded: message => this.searchForcesMessageExpanded(message),
-      searchForcesSubCall: subCallId => this.searchForcesSubCall(subCallId),
-      searchRevealsWork: owner => this.searchRevealsWork(owner),
-      searchRevealsCluster: owner => this.searchRevealsCluster(owner),
+      searchTarget: () => this.transcriptSearch.currentSearchTarget(),
+      searchRevealedMessage: () => this.transcriptSearch.searchRevealedMessage(),
+      searchTargetTurn: () => this.transcriptSearch.searchTargetTurn(),
+      searchTargetPhaseKey: () => this.transcriptSearch.searchTargetPhaseKey(),
+      searchForcesWorkflowRunOpen: runId => this.transcriptSearch.searchForcesWorkflowRunOpen(runId),
+      searchForcesWorkflowPhaseOpen: (runId, phaseKey) => this.transcriptSearch.searchForcesWorkflowPhaseOpen(runId, phaseKey),
+      searchForcesMessageExpanded: message => this.transcriptSearch.searchForcesMessageExpanded(message),
+      searchForcesSubCall: subCallId => this.transcriptSearch.searchForcesSubCall(subCallId),
+      searchRevealsWork: owner => this.transcriptSearch.searchRevealsWork(owner),
+      searchRevealsCluster: owner => this.transcriptSearch.searchRevealsCluster(owner),
       planInspection: () => this.planInspection,
       planInspectionTurn: () => this.planInspectionTurn(),
       planRevealsWork: owner => this.planRevealsWork(owner),
       planRevealsCluster: owner => this.planRevealsCluster(owner),
-      suppressSearchReveal: () => { this.suppressSearchReveal() },
-      suppressSearchSubCall: subCallId => { this.searchSuppressedSubCalls.add(subCallId) },
+      suppressSearchReveal: () => { this.transcriptSearch.suppressSearchReveal() },
+      suppressSearchSubCall: subCallId => { this.transcriptSearch.suppressSubCall(subCallId) },
       revokePlanInspectionLease: () => { this.revokePlanInspectionLease() },
       forcesMessageExpandedTemporarily: message => this.forcesMessageExpandedTemporarily(message),
       isHostUserDisclosure: message => this.isHostUserDisclosure(message),
@@ -3332,7 +3164,7 @@ export class TuiApp {
         if (this.observeFocusTiming()) this.focusTiming.clearPauseWindows()
       },
       updateWorkflowDisclosure: messages => this.transcriptDisclosure.updateWorkflowDisclosure(messages),
-      applySearchPresentation: presentation => this.applySearchPresentation(presentation),
+      applySearchPresentation: presentation => this.transcriptSearch.applySearchPresentation(presentation),
       focusProjectionExpandedTurns: () => this.focusProjectionExpandedTurns(),
       pruneTranscriptContainerDisclosuresToWindow: () => this.transcriptDisclosure.pruneTranscriptContainerDisclosuresToWindow(),
       reconcileVisualViewerFence: () => { this.mediaViewersHost.reconcileVisualViewerFence() },
@@ -3342,15 +3174,12 @@ export class TuiApp {
         this.dockOverlays.retireStaleWorktreeController()
       },
       bumpTranscriptPublicationEpoch: () => { this.transcriptPublicationEpoch += 1 },
-      bumpSearchQualificationEpoch: () => { this.searchQualificationEpoch += 1 },
-      clearSearchExactState: () => {
-        this.searchSourceNotice = undefined
-        this.searchExactChannelAvailable = undefined
-      },
-      searchPresentationDiagnostics: () => this.searchPresentationDiagnostics,
+      bumpSearchQualificationEpoch: () => { this.transcriptSearch.bumpQualificationEpoch() },
+      clearSearchExactState: () => { this.transcriptSearch.clearSearchExactState() },
+      searchPresentationDiagnostics: () => this.transcriptSearch.searchDiagnostics(),
       transcriptPresentationDiagnostics: () => this.transcriptPresentationDiagnostics,
-      renderedViewSearch: () => this.renderedViewSearch,
-      searchTarget: () => this.searchTarget,
+      renderedViewSearch: () => this.transcriptSearch.currentRenderedViewSearch(),
+      searchTarget: () => this.transcriptSearch.currentSearchTarget(),
       messageRows: () => this.messageRows,
       setMessageRows: rows => { this.messageRows = rows },
       markFullscreenRowsDirty: () => { this.fullscreenRowsDirty = true },
@@ -3365,14 +3194,11 @@ export class TuiApp {
       renderTranscriptBlocks: (projectionExpanded, width, blocks) => this.renderTranscriptBlocks(projectionExpanded, width, blocks),
       renderTranscriptBlock: (block, projectionExpanded, boundary, userBoundary, width, resolvedComponent) => this.renderTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width, resolvedComponent),
       componentForTranscriptBlock: (block, projectionExpanded, boundary, userBoundary, width) => this.componentForTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width),
-      decorateCurrentOwnerHeader: (renderedBlocks, width) => this.decorateCurrentOwnerHeader(renderedBlocks, width),
+      decorateCurrentOwnerHeader: (renderedBlocks, width) => this.transcriptSearch.decorateCurrentOwnerHeader(renderedBlocks, width),
       remeasureTranscriptBlocks: (blocks, width) => this.remeasureTranscriptBlocks(blocks, width),
-      updateRenderedViewSearchGeometry: (renderedBlocks, width, paddingRows) => this.updateRenderedViewSearchGeometry(renderedBlocks, width, paddingRows),
-      resolveCurrentSearchGeometry: (selection, blockContentRow) => this.resolveCurrentSearchGeometry(selection, blockContentRow),
-      setCurrentSearchGeometry: (range, segments) => {
-        this.currentSearchTranscriptRange = range
-        this.currentSearchPaintedSegments = segments
-      },
+      updateRenderedViewSearchGeometry: (renderedBlocks, width, paddingRows) => this.transcriptSearch.updateRenderedViewSearchGeometry(renderedBlocks, width, paddingRows),
+      resolveCurrentSearchGeometry: (selection, blockContentRow) => this.transcriptSearch.resolveCurrentSearchGeometry(selection, blockContentRow),
+      setCurrentSearchGeometry: (range, segments) => { this.transcriptSearch.setCurrentSearchGeometry(range, segments) },
       renderTranscriptChrome: mount => this.renderTranscriptChrome(mount),
       transcriptChromeHeight: () => this.transcriptChromeHeight,
       setTranscriptContentHeight: height => { this.transcriptContentHeight = height },
@@ -3410,6 +3236,91 @@ export class TuiApp {
       scrollProfilerEnabled: () => this.scrollProfiler.enabled,
       addScrollFrameRemeasureMs: ms => { this.scrollFrameRemeasureMs += ms },
     })
+    // Phase 2C: transcript search controller over a narrow host seam. The
+    // controller owns every search state field and all search lifecycle,
+    // presentation, reveal, highlight, proof, and viewport logic.
+    this.transcriptSearch = new TranscriptSearchController({
+      isDisposed: () => this.disposed,
+      isFullscreen: () => this.fullscreen !== undefined,
+      fullscreenScreen: () => this.fullscreen,
+      mainScreen: () => this.tui,
+      activeScreen: () => this.activeScreen,
+      fullscreenScroll: () => this.fullscreenScroll,
+      fullscreenRowsDirty: () => this.fullscreenRowsDirty,
+      fullscreenTransitionDepth: () => this.fullscreenTransitionDepth,
+      terminalColumns: () => this.terminal.columns,
+      terminalRows: () => this.terminal.rows,
+      isTerminalPresentationActive: () => this.terminalPresentation.isPresentationActive(),
+      setFullscreen: (enabled, options) => { this.setFullscreen(enabled, options) },
+      requestRender: force => this.requestRender(force),
+      showOverlayOnHost: (component, options, ownership) => this.showOverlayOnHost(component, options, ownership),
+      hasVisibleModalOverlay: () => this.overlayBroker.hasVisibleModalOverlay(),
+      hasFocusedOverlay: () => this.overlayBroker.hasFocusedOverlay(),
+      isOnlyVisibleOverlay: overlay => this.overlayBroker.isOnlyVisibleModal(overlay),
+      hasActiveWorkspace: () => this.workspaceLeaseHost.hasActiveWorkspace(),
+      hasActiveQuestions: () => this.activeQuestions !== undefined,
+      approvalsHasPending: () => this.approvals.hasPending(),
+      hasActiveSaveLocation: () => this.activeSaveLocation !== undefined,
+      hasOptionalSeat: () => this.optionalSeat !== undefined,
+      isTaskQuickFocused: () => this.taskQuick.focused,
+      resolveKeybinding: data => this.keybindings.resolve(data, this.keybindingContext()),
+      toggleExpandKeyAvailable: () => this.keybindings.keyHint('app.transcript.toggleExpand') !== '',
+      notifySearchQuery: query => { this.events.onSearchQuery?.(query) },
+      admitSearchOpen: scope => this.events.onSearchOpen?.(scope),
+      requestSearchScope: scope => { this.events.onSearchScope?.(scope) },
+      notifySearchClosed: reason => { this.events.onSearchClose?.(reason) },
+      displayPreset: () => this.displayState.preset,
+      messages: () => this.messages,
+      turnActivities: () => this.transcriptProjection.turnActivities,
+      mountedTranscriptBlocks: () => this.mountedTranscriptBlocks,
+      messageComponents: () => this.messageComponents,
+      transcriptPublicationEpoch: () => this.transcriptPublicationEpoch,
+      transcriptWelcomeHeight: () => this.transcriptWelcomeHeight,
+      transcriptContentHeight: () => this.transcriptContentHeight,
+      transcriptRenderWidth: () => this.transcriptRenderWidth(),
+      iconStyle: () => this.iconStyle,
+      searchSourceRegionsByMessage: message => this.transcriptProjection.searchSourceRegionsByMessage.get(message),
+      canonicalStructureIndex: () => this.canonicalStructureIndex(),
+      openWorkOwners: () => this.openWorkOwners,
+      focusProjectionExpandedTurns: () => this.focusProjectionExpandedTurns(),
+      focusMaterializedWorkOwners: projectionExpanded => this.focusMaterializedWorkOwners(projectionExpanded),
+      planRevealTarget: () => this.planRevealTarget(),
+      expandBoundary: () => this.expandBoundary(),
+      userExpandBoundary: () => this.userExpandBoundary(),
+      transcriptDisclosureActionAvailable: () => this.transcriptDisclosureActionAvailable(),
+      workIsContainerForCurrentPreset: () => this.workIsContainerForCurrentPreset(),
+      contextClusterDefaultExpanded: () => this.contextClusterDefaultExpanded(),
+      messageFoldDisclosureAvailable: () => this.messageFoldDisclosureAvailable(),
+      thinkingDisclosureAvailable: () => this.thinkingDisclosureAvailable(),
+      deliveredFilesMasterOwned: () => this.deliveredFilesMasterOwned(),
+      deliveredFilesEntryAvailable: () => this.deliveredFilesEntryAvailable(),
+      userDisclosureAffordanceAvailable: () => this.userDisclosureAffordanceAvailable(),
+      userMessageCompactsAtCurrentWidth: message => this.userMessageCompactsAtCurrentWidth(message),
+      isHostUserDisclosure: message => this.isHostUserDisclosure(message),
+      expandedContextClusterOwners: () => this.transcriptDisclosure.expandedContextClusterOwners(),
+      regularBulkOwnsTurn: turn => this.regularBulkOwnsTurn(turn),
+      effectiveMessageExpanded: (message, boundary, userBoundary, includeTemporaryReveal) =>
+        this.transcriptDisclosure.effectiveMessageExpanded(message, boundary, userBoundary, includeTemporaryReveal),
+      forcesMessageExpandedTemporarily: message => this.forcesMessageExpandedTemporarily(message),
+      forcesSubCallExpandedTemporarily: subCallId => this.forcesSubCallExpandedTemporarily(subCallId),
+      promoteExpandedOverride: message => this.transcriptDisclosure.promoteExpandedOverride(message),
+      promoteWorkOwner: owner => this.transcriptDisclosure.promoteWorkOwner(owner),
+      promoteContextClusterOwner: owner => this.transcriptDisclosure.promoteContextClusterOwner(owner),
+      promoteFocusTurn: turn => this.transcriptDisclosure.promoteFocusTurn(turn),
+      promoteSubCalls: subCallIds => this.transcriptDisclosure.promoteSubCalls(subCallIds),
+      promoteWorkflowRun: runId => this.transcriptDisclosure.promoteWorkflowRun(runId),
+      promoteWorkflowPhase: (runId, phaseKey) => this.transcriptDisclosure.promoteWorkflowPhase(runId, phaseKey),
+      bumpWorkflowDisclosureRevision: () => { this.transcriptDisclosure.bumpWorkflowDisclosureRevision() },
+      ensureMessageComponent: message => {
+        this.componentForMessage(message, this.expandBoundary(), this.transcriptRenderWidth(), this.userExpandBoundary())
+      },
+      clearFocusLiveHeightState: () => { this.transcriptViewport.clearFocusLiveHeightState() },
+      rebuildMessages: reason => { this.transcriptProjection.rebuildMessages(reason) },
+      refreshMessageRows: () => { this.transcriptProjection.refreshMessageRows() },
+      isInheritedHistoryFoldedActive: () => this.isInheritedHistoryFoldedActive(),
+      clearInheritedHistoryFold: () => { this.inheritedHistoryFolded = false },
+      recordSearchOwnerResolution: () => { this.transcriptPresentationDiagnostics.searchOwnerResolutions += 1 },
+    }, options.initialSearchCoverage ?? 'loaded-history')
     this.mediaViewersHost = new MediaViewersHost(this.overlayMountHost, {
       workspaceHost: this.workspaceLeaseHost,
       mountedImageOccurrences: () => this.mountedImageOccurrences(),
@@ -3454,7 +3365,7 @@ export class TuiApp {
       present: () => this.present,
       renderers: () => this.renderers,
       themeRevision: () => this.themeController.currentThemeRevision(),
-      searchPresentationRevision: () => this.searchPresentationRevision,
+      searchPresentationRevision: () => this.transcriptSearch.currentSearchPresentationRevision(),
       subCallExpandedRevision: () => this.transcriptDisclosure.subCallExpandedRevision(),
       actionCardRevision: () => this.actionCardsHost.revision,
       hasActionCardPort: () => this.actionCardsHost.hasActionCardPort,
@@ -3468,7 +3379,7 @@ export class TuiApp {
       forcesSubCallExpandedTemporarily: id => this.forcesSubCallExpandedTemporarily(id),
       workflowRunOpen: message => this.transcriptDisclosure.workflowRunOpen(message),
       workflowPhaseOpen: (runId, phaseKey, phase) => this.transcriptDisclosure.workflowPhaseOpen(runId, phaseKey, phase),
-      searchContextMember: message => this.searchContextMember(message),
+      searchContextMember: message => this.transcriptSearch.searchContextMember(message),
       actionCardTailProposal: message => this.actionCardsHost.actionCardTailProposal(message),
       withActionCardTail: (body, message, width) => this.actionCardsHost.withActionCardTail(body, message, width),
       deliveredFilesPointerOwned: () => this.deliveredFilesPointerOwned(),
@@ -3860,8 +3771,7 @@ export class TuiApp {
     // loss, so the released observation is a cancellation and the restarted
     // surface re-delivers the still-current demand once.
     this.themeController.invalidateAutoThemeObservation()
-    this.temporarySearchReaderReturnToRegular = false
-    this.temporarySearchReaderTransitionPermit = false
+    this.transcriptSearch.clearTemporarySearchReaderFlags()
     this.workspaceLeaseHost.freezeWorkspaceLeases()
     // The stop is a terminal-ownership transition: NEW workspace leases are
     // refused for its whole duration, so a synchronous callback run by the
@@ -4005,8 +3915,7 @@ export class TuiApp {
     // No automatic observation survives the surface: the running flight's
     // disposed check refuses every commit, and the tenure/pending facts retire.
     this.themeController.retireForDispose()
-    this.temporarySearchReaderReturnToRegular = false
-    this.temporarySearchReaderTransitionPermit = false
+    this.transcriptSearch.clearTemporarySearchReaderFlags()
     this.pasteRanges.retireAll()
     this.pasteEditAnchor = undefined
     // M3-6 PR3: the final teardown is ONE ordered non-truncating batch. Every
@@ -4170,8 +4079,7 @@ export class TuiApp {
       () => { this.transcriptProjection.clearPendingTailRows() },
       // The transcript-search overlay dies with the surface: stale handles
       // must never focus() or repaint a dead component.
-      () => { this.searchOverlay = undefined },
-      () => { this.searchComponent = undefined },
+      () => { this.transcriptSearch.clearHandlesForDispose() },
       // D5: dispose the pre-retired /model and /preset retained components,
       // each attempt independent of the other's throw.
       () => this.pickersHost.disposeComponents(),
@@ -4749,7 +4657,7 @@ export class TuiApp {
     //   parent-owned lifecycle key is consumed here, BEFORE the host
     //   ladder, so the viewer can never steer/queue/recall-all the parent
     //   session or exit the TUI from inside the child view.
-    if (this.viewerMode !== undefined && this.searchOpening === undefined && !this.overlayBroker.hasFocusedOverlay()) {
+    if (this.viewerMode !== undefined && !this.transcriptSearch.isOpeningSearch() && !this.overlayBroker.hasFocusedOverlay()) {
       // A viewer owns this input stage; no parent keyboard exit request can
       // be confirmed from inside it. Treat the viewer event as fresh input
       // and discard any stale parent confirmation.
@@ -4825,12 +4733,12 @@ export class TuiApp {
     // the search TOGGLE (app.transcript.search) is user-configurable, so
     // a remap of the toggle must work while the overlay is open too —
     // matching the EFFECTIVE keys (review finding).
-    if (this.searchOpening !== undefined && this.searchOverlay === undefined) {
+    if (this.transcriptSearch.isOpeningSearch() && !this.transcriptSearch.isSearching()) {
       if (this.keybindings.matchesDefault(data, 'app.transcript.search.close')) this.closeTranscriptSearch()
       this.clearExitConfirmation()
       return { consume: true }
     }
-    if (this.searchOverlay !== undefined) {
+    if (this.transcriptSearch.isSearching()) {
       // The search overlay owns this input; it is a fresh interaction, never
       // the second half of a parent keyboard exit confirmation.
       this.clearExitConfirmation()
@@ -4847,17 +4755,17 @@ export class TuiApp {
         return { consume: true }
       }
       if (this.keybindings.matchesDefault(data, 'app.transcript.search.scope')) {
-        const current = this.searchComponent?.getScope()
+        const current = this.transcriptSearch.searchScope()
         if (current !== undefined) {
-          this.switchOpenTranscriptSearchScope(current === 'view' ? 'full' : 'view')
+          this.transcriptSearch.switchOpenTranscriptSearchScope(current === 'view' ? 'full' : 'view')
         }
         return { consume: true }
       }
-      const action = this.transcriptSearchActionForInput(data)
+      const action = this.transcriptSearch.transcriptSearchActionForInput(data)
       if (action !== undefined) {
         const scope = action === 'app.transcript.search.view' ? 'view' : 'full'
-        if (this.searchComponent?.getScope() === scope) this.closeTranscriptSearch()
-        else this.switchOpenTranscriptSearchScope(scope)
+        if (this.transcriptSearch.searchScope() === scope) this.closeTranscriptSearch()
+        else this.transcriptSearch.switchOpenTranscriptSearchScope(scope)
         return { consume: true }
       }
       if (this.keybindings.matches(data, 'app.transcript.jumpLatest')) {
@@ -5571,8 +5479,9 @@ export class TuiApp {
             // rebuild so one pass paints both, and keep the root contract's
             // own `anchor-turn` viewport (never a generic user anchor).
             this.transcriptDisclosure.clearUserDisclosureOverrides()
-            if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
-              this.suppressSearchReveal()
+            const searchTarget = this.transcriptSearch.currentSearchTarget()
+            if (searchTarget !== undefined && isUserMessageDisclosureCandidate(searchTarget.message)) {
+              this.transcriptSearch.suppressSearchReveal()
             }
             this.transcriptDisclosure.toggleFullscreenFocusRoots()
           } else if (this.transcriptDisclosure.hasVisibleExpandedUserDisclosure()) {
@@ -5580,7 +5489,7 @@ export class TuiApp {
               this.transcriptDisclosure.clearUserDisclosureOverrides()
               // An explicit user collapse revokes the temporary search reveal
               // (the semantic match/highlight stays current).
-              this.suppressSearchReveal()
+              this.transcriptSearch.suppressSearchReveal()
             })
           } else {
             this.transcriptDisclosure.toggleFullscreenFocusRoots()
@@ -5607,8 +5516,9 @@ export class TuiApp {
             this.transcriptDisclosure.clearRegularMasterOwnedDisclosures()
             this.transcriptDisclosure.clearDeliveredFilesMasterDisclosure()
             this.revokePlanInspectionLease()
-            if (this.searchTarget !== undefined && isUserMessageDisclosureCandidate(this.searchTarget.message)) {
-              this.suppressSearchReveal()
+            const searchTarget = this.transcriptSearch.currentSearchTarget()
+            if (searchTarget !== undefined && isUserMessageDisclosureCandidate(searchTarget.message)) {
+              this.transcriptSearch.suppressSearchReveal()
             }
           })
         } else {
@@ -5755,14 +5665,6 @@ export class TuiApp {
     }
   }
 
-  private transcriptSearchActionForInput(data: string): TranscriptSearchAction | undefined {
-    const resolution = this.keybindings.resolve(data, this.keybindingContext())
-    if (resolution?.owner !== 'host') return undefined
-    return resolution.action === 'app.transcript.search' || resolution.action === 'app.transcript.search.view'
-      ? resolution.action
-      : undefined
-  }
-
   /** The live keybinding context (plan §6): built in ONE place so the
    * resolver never reads TuiApp private fields. `editorEmpty` is LAZY —
    * the live editor is only read when a rule predicate actually needs it
@@ -5778,7 +5680,7 @@ export class TuiApp {
       viewerMode: this.viewerMode === undefined || keyboardOwner
         ? 'none'
         : isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access)) ? 'continuable' : 'readonly',
-      searchActive: this.searchOverlay !== undefined,
+      searchActive: this.transcriptSearch.isSearching(),
       overlayActive: keyboardOwner,
       agentRunning: this.isDisplayedSubjectBusy(),
       editorEmpty: () => this.seatEditor().getText().trim() === '',
@@ -5808,7 +5710,7 @@ export class TuiApp {
         ? 'none'
         : isViewerAccessInteractive(resolveViewerAccess(this.viewerMode.mode, this.viewerMode.access)) ? 'continuable' : 'readonly',
       hasOverlay: keyboardOwner,
-      searchActive: this.searchOverlay !== undefined,
+      searchActive: this.transcriptSearch.isSearching(),
       // The router's physical-key seams (the read-only viewer fold
       // pass-through, the search overlay ownership) consult the EFFECTIVE
       // keymap, so a user remap stays authoritative (review finding).
@@ -6275,82 +6177,6 @@ export class TuiApp {
     return this.fullscreen !== undefined
   }
 
-  private transcriptSearchScreenIsEligible(
-    screen: TuiMainScreen | TuiAltScreen,
-    searchOverlay?: OverlayHandle,
-  ): boolean {
-    const overlayAdmission = searchOverlay === undefined
-      ? !this.overlayBroker.hasVisibleModalOverlay() && !this.overlayBroker.hasFocusedOverlay()
-      : this.overlayBroker.isOnlyVisibleModal(searchOverlay)
-        && this.overlayBroker.hasFocusedOverlay()
-        && searchOverlay.isFocused()
-    return !this.disposed
-      && this.fullscreenTransitionDepth === 0
-      && this.terminalPresentation.isPresentationActive()
-      && this.activeScreen === screen
-      && overlayAdmission
-      && !this.workspaceLeaseHost.hasActiveWorkspace()
-      && this.activeQuestions === undefined
-      && !this.approvals.hasPending()
-      && this.activeSaveLocation === undefined
-      && this.optionalSeat === undefined
-      && !this.taskQuick.focused
-  }
-
-  private beginTemporarySearchReaderIfRegular(): TuiAltScreen | undefined {
-    if (this.fullscreen !== undefined) {
-      return this.transcriptSearchScreenIsEligible(this.fullscreen) ? this.fullscreen : undefined
-    }
-    if (!this.transcriptSearchScreenIsEligible(this.tui)) return undefined
-
-    this.temporarySearchReaderReturnToRegular = true
-    this.temporarySearchReaderTransitionPermit = true
-    try {
-      this.setFullscreen(true, { persistPreference: false, onlyWhenIdle: true })
-    } finally {
-      this.temporarySearchReaderTransitionPermit = false
-    }
-
-    const screen = this.fullscreen
-    if (screen !== undefined && this.activeScreen === screen) return screen
-    this.temporarySearchReaderReturnToRegular = false
-    return undefined
-  }
-
-  private rollbackTemporarySearchReader(screen: TuiAltScreen): void {
-    if (!this.temporarySearchReaderReturnToRegular || this.disposed
-      || !this.transcriptSearchScreenIsEligible(screen)
-      || this.fullscreen !== screen || this.activeScreen !== screen
-      || this.workspaceLeaseHost.hasActiveWorkspace()
-      || this.searchOverlay !== undefined || this.searchOpening !== undefined) {
-      this.temporarySearchReaderReturnToRegular = false
-      return
-    }
-    this.temporarySearchReaderTransitionPermit = true
-    try {
-      this.setFullscreen(false, { persistPreference: false })
-    } finally {
-      this.temporarySearchReaderTransitionPermit = false
-      this.temporarySearchReaderReturnToRegular = false
-    }
-  }
-
-  private returnTemporarySearchReaderIfCurrent(screen: TuiAltScreen): void {
-    if (!this.temporarySearchReaderReturnToRegular) return
-    if (this.searchOverlay !== undefined || this.searchOpening !== undefined) return
-    if (!this.transcriptSearchScreenIsEligible(screen) || this.fullscreen !== screen) {
-      this.temporarySearchReaderReturnToRegular = false
-      return
-    }
-    this.temporarySearchReaderTransitionPermit = true
-    try {
-      this.setFullscreen(false, { persistPreference: false, onlyWhenIdle: true })
-    } finally {
-      this.temporarySearchReaderTransitionPermit = false
-      this.temporarySearchReaderReturnToRegular = false
-    }
-  }
-
   /** Set the fullscreen mouse-wheel step (transcript lines per wheel
    * event) for the NEXT alt-screen mount. Defensive normalize; never
    * reads Host settings — a pure Client runtime preference. The live
@@ -6394,8 +6220,7 @@ export class TuiApp {
    *   ordinary behavior.
    */
   setFullscreen(enabled: boolean, options?: { readonly persistPreference?: boolean; readonly onlyWhenIdle?: boolean }): void {
-    const temporarySearchReaderTransition = this.temporarySearchReaderTransitionPermit
-    this.temporarySearchReaderTransitionPermit = false
+    const temporarySearchReaderTransition = this.transcriptSearch.consumeTemporarySearchReaderTransitionPermit()
     this.fullscreenTransitionDepth += 1
     try {
       this.setFullscreenTransition(enabled, options, temporarySearchReaderTransition)
@@ -6438,8 +6263,8 @@ export class TuiApp {
     // issued for the current owner is a cancellation from here on, and the
     // hand-off completion point re-delivers the still-current demand.
     this.themeController.invalidateAutoThemeObservation()
-    if (this.temporarySearchReaderReturnToRegular && !temporarySearchReaderTransition) {
-      this.temporarySearchReaderReturnToRegular = false
+    if (this.transcriptSearch.isTemporarySearchReader() && !temporarySearchReaderTransition) {
+      this.transcriptSearch.clearTemporarySearchReaderFlags()
     }
     this.clearRenderedViewSearch({ rebuild: false })
     // B4-B: the on-demand Task Quick is retired on ANY screen hand-off — the
@@ -6464,7 +6289,7 @@ export class TuiApp {
     // temporary SEARCH reveal is separate state: the runner closes the search
     // overlay on a surface swap, which clears the target.
     if (enabled && !this.userDisclosureAffordanceAvailable()
-      && !this.temporarySearchReaderReturnToRegular) {
+      && !this.transcriptSearch.isTemporarySearchReader()) {
       this.transcriptDisclosure.clearUserDisclosureOverrides()
     }
     this.transcriptViewport.clearFocusLiveHeightState()
@@ -6479,7 +6304,7 @@ export class TuiApp {
     // the overlay is mounted only after this screen transaction completes.
     const enteringTemporarySearchReader = temporarySearchReaderTransition && enabled && this.fullscreen === undefined
     if (!enteringTemporarySearchReader
-      && (this.searchOverlay !== undefined || this.searchOpening !== undefined)) {
+      && (this.transcriptSearch.isSearching() || this.transcriptSearch.isOpeningSearch())) {
       this.closeTranscriptSearch('surface-change')
     }
     if (!enabled) this.overlayBroker.detachPhysical()
@@ -6527,12 +6352,12 @@ export class TuiApp {
           if (this.keybindings.matches(data, 'app.transcript.jumpLatest')) {
             return this.events.onTranscriptJumpLatest?.() === true
           }
-          const action = this.transcriptSearchActionForInput(data)
+          const action = this.transcriptSearch.transcriptSearchActionForInput(data)
           if (action !== undefined) {
-            if (this.searchOverlay !== undefined) {
+            if (this.transcriptSearch.isSearching()) {
               const scope = action === 'app.transcript.search.view' ? 'view' : 'full'
-              if (this.searchComponent?.getScope() === scope) this.closeTranscriptSearch()
-              else this.switchOpenTranscriptSearchScope(scope)
+              if (this.transcriptSearch.searchScope() === scope) this.closeTranscriptSearch()
+              else this.transcriptSearch.switchOpenTranscriptSearchScope(scope)
               return true
             }
             return this.dispatchResolvedAction(action, data)
@@ -6770,7 +6595,7 @@ export class TuiApp {
       // starts from the bulk preference again (plan §6.2's preferred cleanup
       // — the regular surface's only Thinking state is the bulk preference).
       // Search reveals are separate temporary state and write no override.
-      if (!this.temporarySearchReaderReturnToRegular) this.transcriptDisclosure.clearThinkingExpansionOverrides()
+      if (!this.transcriptSearch.isTemporarySearchReader()) this.transcriptDisclosure.clearThinkingExpansionOverrides()
       // The alt screen's exit repaint starts at the hardware cursor row, so
       // rows above it (e.g. a dialog the alt screen composited) survive in
       // the terminal buffer. Force a full repaint so the regular surface
@@ -6853,221 +6678,9 @@ export class TuiApp {
     this.publishFocusSeat()
   }
 
-  /**
-   * Open the transcript-search overlay for the configured search action and
-   * focus its input. The search itself runs in the host against the folded
-   * transcript; this surface only collects the query and reports navigation keys.
-   */
-  startTranscriptSearch(scope: TranscriptSearchScope = 'full'): void {
-    if (this.disposed) return
-    if (this.searchOverlay !== undefined) {
-      if (this.searchComponent?.getScope() !== scope) this.switchOpenTranscriptSearchScope(scope)
-      else this.searchOverlay.focus()
-      return
-    }
-    if (this.searchOpening !== undefined) return
 
-    const temporaryReader = this.fullscreen === undefined || this.temporarySearchReaderReturnToRegular
-    const component = new TranscriptSearchComponent({
-      onQueryChange: query => this.events.onSearchQuery?.(query),
-      onScopeRequest: next => this.switchOpenTranscriptSearchScope(next),
-      readViewResult: () => this.renderedViewSearchStatus(),
-      readTemporaryReader: () => this.isTemporarySearchReader(),
-      readCoverage: () => this.transcriptSearchCoverage,
-      readSourceNotice: () => this.currentFullSearchNotice(),
-      readTerminalRows: () => this.terminal.rows,
-      initialScope: scope,
-    })
-    const opening: TranscriptSearchOpening = {
-      screen: this.fullscreen,
-      component,
-      temporaryReader,
-      admitted: false,
-      openCallbackInFlight: true,
-      mountInFlight: false,
-      closeRequested: false,
-      closeReason: 'dismiss',
-      closeNotified: false,
-    }
-    this.searchOpening = opening
-    this.searchComponent = component
 
-    let screen: TuiAltScreen | undefined
-    try {
-      screen = this.beginTemporarySearchReaderIfRegular()
-    } catch (error) {
-      opening.openCallbackInFlight = false
-      opening.screen = this.fullscreen
-      runSyncDisposalStepsWithPrimary('transcript search reader open unwind', error, [
-        () => this.finishSearchOpening(opening),
-        () => {
-          if (this.searchOpening === undefined && this.searchOverlay === undefined && this.fullscreen === undefined) {
-            this.temporarySearchReaderReturnToRegular = false
-          }
-        },
-      ])
-    }
-    if (screen === undefined) {
-      opening.openCallbackInFlight = false
-      this.finishSearchOpening(opening)
-      return
-    }
-    opening.screen = screen
-    if (opening.closeRequested || !this.transcriptSearchScreenIsEligible(screen)) {
-      opening.openCallbackInFlight = false
-      opening.closeReason = 'surface-change'
-      this.finishSearchOpening(opening)
-      return
-    }
 
-    let admitted: boolean | void
-    try {
-      admitted = this.events.onSearchOpen?.(scope)
-    } catch (error) {
-      opening.openCallbackInFlight = false
-      opening.admitted = true
-      opening.closeRequested = true
-      opening.closeReason = 'surface-change'
-      runSyncDisposalStepsWithPrimary('transcript search admission unwind', error, [
-        () => this.finishSearchOpening(opening),
-        () => {
-          if (opening.temporaryReader && this.searchOpening === undefined
-            && this.searchOverlay === undefined && this.fullscreen === undefined) {
-            this.temporarySearchReaderReturnToRegular = false
-          }
-        },
-      ])
-    }
-    opening.openCallbackInFlight = false
-    opening.admitted = admitted !== false
-    if (!opening.admitted) {
-      this.finishSearchOpening(opening)
-      return
-    }
-    if (opening.closeRequested || this.searchOpening !== opening
-      || !this.transcriptSearchScreenIsEligible(screen)) {
-      if (!opening.closeRequested) {
-        opening.closeRequested = true
-        opening.closeReason = 'surface-change'
-      }
-      this.finishSearchOpening(opening)
-      return
-    }
-
-    opening.mountInFlight = true
-    let overlay: OverlayHandle
-    try {
-      overlay = this.showOverlayOnHost(component, {
-        anchor: 'top-right',
-        width: '40%',
-        minWidth: 24,
-        margin: 1,
-        viewportPassthrough: true,
-      })
-    } catch (error) {
-      opening.mountInFlight = false
-      opening.closeRequested = true
-      opening.closeReason = 'surface-change'
-      runSyncDisposalStepsWithPrimary('transcript search open unwind', error, [
-        () => this.finishSearchOpening(opening),
-      ])
-      return
-    }
-    opening.mountInFlight = false
-    if (opening.closeRequested || this.searchOpening !== opening
-      || this.fullscreen !== screen || this.activeScreen !== screen) {
-      if (!opening.closeRequested) {
-        opening.closeRequested = true
-        opening.closeReason = 'surface-change'
-      }
-      this.searchOverlay = overlay
-      this.searchComponent = component
-      this.closeTranscriptSearch(opening.closeReason)
-      return
-    }
-    this.searchOverlay = overlay
-    this.searchComponent = component
-    if (opening.closeRequested || this.searchOpening !== opening
-      || !this.transcriptSearchScreenIsEligible(screen, overlay)) {
-      opening.closeRequested = true
-      if (opening.closeReason === 'dismiss') opening.closeReason = 'surface-change'
-      this.closeTranscriptSearch(opening.closeReason)
-      return
-    }
-    this.searchOpening = undefined
-  }
-
-  private switchOpenTranscriptSearchScope(scope: TranscriptSearchScope): void {
-    if (this.searchOverlay === undefined || this.searchComponent === undefined) return
-    if (this.searchComponent.getScope() === scope) return
-    this.events.onSearchScope?.(scope)
-  }
-
-  private finishSearchOpening(opening: TranscriptSearchOpening): void {
-    if (opening.openCallbackInFlight || opening.mountInFlight) return
-    if (this.searchOpening === opening) this.searchOpening = undefined
-    if (this.searchComponent === opening.component && this.searchOverlay === undefined) {
-      this.searchComponent = undefined
-    }
-    if (!opening.admitted) {
-      if (opening.temporaryReader && opening.screen !== undefined) {
-        this.rollbackTemporarySearchReader(opening.screen)
-      }
-      return
-    }
-    if (!opening.closeRequested || opening.closeNotified) return
-    opening.closeNotified = true
-    runSyncDisposalSteps('transcript search opening close', [
-      () => this.events.onSearchClose?.(opening.closeReason),
-      () => {
-        if (!opening.temporaryReader || opening.screen === undefined) return
-        if (opening.closeReason === 'surface-change') this.rollbackTemporarySearchReader(opening.screen)
-        else this.returnTemporarySearchReaderIfCurrent(opening.screen)
-      },
-    ])
-  }
-
-  /** Close the managed Search overlay and report one lifecycle reason. */
-  closeTranscriptSearch(reason: TranscriptSearchCloseReason = 'dismiss'): boolean {
-    const closedFullscreen = this.fullscreen?.clearSearch() ?? false
-    const opening = this.searchOpening
-    const overlay = this.searchOverlay
-    if (overlay === undefined) {
-      if (opening === undefined) return closedFullscreen
-      opening.closeRequested = true
-      opening.closeReason = reason
-      this.finishSearchOpening(opening)
-      return true
-    }
-
-    const screen = this.fullscreen
-    const temporaryReader = this.temporarySearchReaderReturnToRegular
-    const readerOwner = opening?.screen ?? screen
-    // Retire the old logical owner BEFORE hide() can synchronously run focus hooks.
-    this.searchOverlay = undefined
-    this.searchComponent = undefined
-    this.pendingSearchOcclusionCorrection = undefined
-    this.clearCurrentSearchTargetGeometry()
-    if (opening !== undefined) {
-      opening.closeRequested = true
-      opening.closeReason = reason
-      opening.closeNotified = true
-      if (this.searchOpening === opening) this.searchOpening = undefined
-    }
-    let closeCurrentSearch = false
-    runSyncDisposalSteps('transcript search close', [
-      () => overlay.hide(),
-      () => {
-        closeCurrentSearch = this.searchOverlay === undefined && this.searchOpening?.admitted !== true
-        if (closeCurrentSearch) this.events.onSearchClose?.(reason)
-      },
-      () => {
-        if (!closeCurrentSearch || !temporaryReader || readerOwner === undefined) return
-        this.returnTemporarySearchReaderIfCurrent(readerOwner)
-      },
-    ])
-    return true
-  }
 
   /**
    * Ctrl+R input-history search: replace the EDITOR SEAT with the History
@@ -7207,6 +6820,146 @@ export class TuiApp {
     this.inputHistory.closeHistorySearch()
   }
 
+  // ── Transcript search facade delegates (owner: TranscriptSearchController) ─
+
+  startTranscriptSearch(scope: TranscriptSearchScope = 'full'): void {
+    this.transcriptSearch.startTranscriptSearch(scope)
+  }
+
+  closeTranscriptSearch(reason: TranscriptSearchCloseReason = 'dismiss'): boolean {
+    return this.transcriptSearch.closeTranscriptSearch(reason)
+  }
+
+  setSearchResult(index: number, count: number): void {
+    this.transcriptSearch.setSearchResult(index, count)
+  }
+
+  setSearchScope(scope: TranscriptSearchScope): void {
+    this.transcriptSearch.setSearchScope(scope)
+  }
+
+  setTranscriptSearchCoverage(coverage: TranscriptSearchCoverage): void {
+    this.transcriptSearch.setTranscriptSearchCoverage(coverage)
+  }
+
+  isTemporarySearchReader(): boolean {
+    return this.transcriptSearch.isTemporarySearchReader()
+  }
+
+  transcriptSearchCoverageForTest(): TranscriptSearchCoverage {
+    return this.transcriptSearch.transcriptSearchCoverageForTest()
+  }
+
+  isSearching(): boolean {
+    return this.transcriptSearch.isSearching()
+  }
+
+  revealInheritedHistoryForSearch(): boolean {
+    return this.transcriptSearch.revealInheritedHistoryForSearch()
+  }
+
+  setRenderedViewSearchQuery(query: string): { currentIndex: number; count: number } {
+    return this.transcriptSearch.setRenderedViewSearchQuery(query)
+  }
+
+  stepRenderedViewSearch(direction: 1 | -1): { currentIndex: number; count: number } {
+    return this.transcriptSearch.stepRenderedViewSearch(direction)
+  }
+
+  clearRenderedViewSearch(options: { rebuild?: boolean } = {}): void {
+    this.transcriptSearch.clearRenderedViewSearch(options)
+  }
+
+  renderedViewSearchStatus(): { currentIndex: number; count: number } | undefined {
+    return this.transcriptSearch.renderedViewSearchStatus()
+  }
+
+  setTranscriptSearchTarget(target: TranscriptSearchPresentationTarget | undefined): void {
+    this.transcriptSearch.setTranscriptSearchTarget(target)
+  }
+
+  setTranscriptSearchPresentation(presentation: TranscriptSearchPresentation): boolean {
+    return this.transcriptSearch.setTranscriptSearchPresentation(presentation)
+  }
+
+  finishTranscriptSearchPresentation(
+    matchMessages: ReadonlySet<TranscriptMessage>,
+    options: { preserveCurrentReveal?: boolean; rebuild?: boolean } = {},
+  ): boolean {
+    return this.transcriptSearch.finishTranscriptSearchPresentation(matchMessages, options)
+  }
+
+  setSearchMatchMessages(messages: ReadonlySet<TranscriptMessage>): void {
+    this.transcriptSearch.setSearchMatchMessages(messages)
+  }
+
+  rebindTranscriptSearchTarget(message: TranscriptMessage | undefined): void {
+    this.transcriptSearch.rebindTranscriptSearchTarget(message)
+  }
+
+  searchPresentationDiagnosticsForTest(): TranscriptSearchPresentationDiagnostics {
+    return this.transcriptSearch.searchPresentationDiagnosticsForTest()
+  }
+
+  resetSearchPresentationDiagnosticsForTest(): void {
+    this.transcriptSearch.resetSearchPresentationDiagnosticsForTest()
+  }
+
+  transcriptSearchPresentationForTest(): {
+    readonly query: string
+    readonly matchId: number
+    readonly matchTurn: number
+    readonly occurrence: number
+    readonly sourceOccurrence: number
+    readonly sourceKey: string
+    readonly message: TranscriptMessage | undefined
+    readonly revealGranted: boolean
+  } | undefined {
+    return this.transcriptSearch.transcriptSearchPresentationForTest()
+  }
+
+  searchMatchMessagesForTest(): ReadonlySet<TranscriptMessage> {
+    return this.transcriptSearch.searchMatchMessagesForTest()
+  }
+
+  revealSearchMatch(message: TranscriptMessage & { turn: number }): void {
+    this.transcriptSearch.revealSearchMatch(message)
+  }
+
+  currentFullSearchNotice(): FullSearchSourceNotice | undefined {
+    return this.transcriptSearch.currentFullSearchNotice()
+  }
+
+  searchQualificationEpochForRuntime(): number {
+    return this.transcriptSearch.searchQualificationEpochForRuntime()
+  }
+
+  currentFullNavigationQualification(): {
+    readonly semanticMatchKey: string
+    readonly representativeId: number
+    readonly currentnessEpoch: number
+    readonly verdict: 'exact' | 'auxiliary' | 'card'
+    readonly groupScope: 'occurrence' | 'source-run' | 'whole-card'
+  } | undefined {
+    return this.transcriptSearch.currentFullNavigationQualification()
+  }
+
+  scrollToSearchTarget(): void {
+    this.transcriptSearch.scrollToSearchTarget()
+  }
+
+  searchOverlayForTest(): OverlayHandle | undefined {
+    return this.transcriptSearch.searchOverlayForTest()
+  }
+
+  searchComponentForTest(): ReturnType<TranscriptSearchController['searchComponentForTest']> {
+    return this.transcriptSearch.searchComponentForTest()
+  }
+
+  searchSuppressedSubCallsForTest(): ReadonlySet<string> {
+    return this.transcriptSearch.searchSuppressedSubCallsForTest()
+  }
+
   /**
    * Phase 3B / B3-B: retire a mounted History optional-seat tenant whose
    * captured Session scope is no longer current. Called by the runner at the
@@ -7290,37 +7043,6 @@ export class TuiApp {
     })
   }
 
-  /** Publish the current match position for the overlay header (1-based, total). */
-  setSearchResult(index: number, count: number): void {
-    this.searchComponent?.setResult(index, count)
-    this.searchComponent?.invalidate()
-  }
-
-  setSearchScope(scope: TranscriptSearchScope): void {
-    this.searchComponent?.setScope(scope)
-    this.requestRender()
-  }
-
-  setTranscriptSearchCoverage(coverage: TranscriptSearchCoverage): void {
-    if (this.transcriptSearchCoverage === coverage) return
-    this.transcriptSearchCoverage = coverage
-    this.searchComponent?.invalidate()
-    this.requestRender()
-  }
-
-  isTemporarySearchReader(): boolean {
-    return this.temporarySearchReaderReturnToRegular
-  }
-
-  transcriptSearchCoverageForTest(): TranscriptSearchCoverage {
-    return this.transcriptSearchCoverage
-  }
-
-  /** Whether the transcript search is open. */
-  isSearching(): boolean {
-    return this.searchOverlay !== undefined
-  }
-
   /** Rebuild the history LOCATION hint. The gutter only says where the
    * window is; how to get back to the live tail is the fullscreen
    * jump-to-latest affordance's job (the floating `↓ Latest · key` label),
@@ -7347,14 +7069,6 @@ export class TuiApp {
 
   isInheritedHistoryFoldedActive(): boolean {
     return this.sideMode !== undefined && this.inheritedHistoryFolded && this.hasInheritedHistoryFacts()
-  }
-
-  /** Only flips the flag for the immediately following repaintTarget; never
-   * rebuilds messages or rewrites lastCommittedInheritedFolded here. */
-  revealInheritedHistoryForSearch(): boolean {
-    if (!this.isInheritedHistoryFoldedActive()) return false
-    this.inheritedHistoryFolded = false
-    return true
   }
 
   private shouldShowInheritedFoldBanner(): boolean {
@@ -7513,319 +7227,6 @@ export class TuiApp {
     return [...this.canonicalStructureIndex().workSpans]
   }
 
-  /** Set the transient rendered-window query. Full search remains a separate
-   * semantic owner and must be retired before this test/V2 seam is activated. */
-  setRenderedViewSearchQuery(query: string): { currentIndex: number; count: number } {
-    if (query.trim() === '') {
-      this.clearRenderedViewSearch()
-      return { currentIndex: -1, count: 0 }
-    }
-    if (this.fullscreen === undefined || this.fullscreenScroll === undefined) {
-      throw new Error('rendered View search requires the mounted fullscreen transcript')
-    }
-    if (this.searchTarget !== undefined || this.searchMatchMessages.size > 0) {
-      throw new Error('rendered View search cannot overlap Full search presentation')
-    }
-    const width = this.transcriptRenderWidth()
-    const current = this.renderedViewSearch
-    if (current?.query === query && current.width === width) {
-      return { currentIndex: current.currentIndex, count: current.hits.length }
-    }
-    this.renderedViewSearch = {
-      query,
-      hits: [],
-      blocks: [],
-      currentIndex: -1,
-      width,
-    }
-    this.transcriptProjection.rebuildMessages('search-presentation')
-    const next = this.renderedViewSearch!
-    this.scrollToSearchTarget()
-    this.requestRender()
-    return { currentIndex: next.currentIndex, count: next.hits.length }
-  }
-
-  /** Move the rendered occurrence cursor without rescanning or rebuilding. */
-  stepRenderedViewSearch(direction: 1 | -1): { currentIndex: number; count: number } {
-    const state = this.renderedViewSearch
-    if (state === undefined) return { currentIndex: -1, count: 0 }
-    if (this.fullscreenScroll === undefined) {
-      throw new Error('rendered View search lost its fullscreen transcript')
-    }
-    if (this.fullscreenRowsDirty) this.transcriptProjection.refreshMessageRows()
-    const current = this.renderedViewSearch!
-    const count = current.hits.length
-    if (count === 0) return { currentIndex: -1, count: 0 }
-    const currentIndex = current.currentIndex < 0
-      ? direction > 0 ? 0 : count - 1
-      : (current.currentIndex + direction + count) % count
-    const previousHit = current.hits[current.currentIndex]
-    const nextHit = current.hits[currentIndex]!
-    this.renderedViewSearch = { ...current, currentIndex }
-    const blockIndices = new Set<number>()
-    if (previousHit !== undefined) blockIndices.add(previousHit.blockIndex)
-    blockIndices.add(nextHit.blockIndex)
-    for (const blockIndex of blockIndices) {
-      this.applyRenderedViewSearchSelection(this.mountedTranscriptBlocks[blockIndex]!, blockIndex, current.width)
-    }
-    this.currentSearchTranscriptRange = {
-      startRow: nextHit.firstTranscriptRow,
-      endRow: nextHit.lastTranscriptRow,
-    }
-    // The selected rendered occurrence's OWN segments are the current epoch's
-    // painted cells; a hit without segments keeps the conservative anchor.
-    const nextEntry = this.mountedTranscriptBlocks[nextHit.blockIndex]
-    const nextSelection = nextEntry?.searchSelection
-    const selectionStart = nextSelection?.scrollRange?.startRow
-    this.currentSearchPaintedSegments = nextSelection === undefined || selectionStart === undefined
-      ? undefined
-      : paintedSegmentsForSelection(nextSelection, nextHit.firstTranscriptRow - selectionStart)
-        ?.map(segment => ({ ...segment, documentRow: this.transcriptWelcomeHeight + segment.documentRow }))
-    this.scrollToSearchTarget()
-    this.requestRender()
-    return { currentIndex, count }
-  }
-
-  /** Clear only View decoration; never promotes or mutates Full disclosure. */
-  clearRenderedViewSearch(options: { rebuild?: boolean } = {}): void {
-    if (this.renderedViewSearch === undefined) return
-    this.renderedViewSearch = undefined
-    this.clearCurrentSearchTargetGeometry()
-    for (const entry of this.mountedTranscriptBlocks) {
-      if (entry.mountedComponent instanceof SearchHighlightComponent) entry.mountedComponent.clear()
-      entry.searchSelection = undefined
-      entry.searchSelector = undefined
-      entry.renderedViewMatches = undefined
-      entry.renderedViewIndex = undefined
-    }
-    if (options.rebuild !== false) this.transcriptProjection.rebuildMessages('search-presentation')
-  }
-
-  /** Read the active rendered-window projection without exposing its hits. */
-  renderedViewSearchStatus(): { currentIndex: number; count: number } | undefined {
-    const state = this.renderedViewSearch
-    return state === undefined ? undefined : { currentIndex: state.currentIndex, count: state.hits.length }
-  }
-
-  /** Set (or clear) the TEMPORARY search presentation target (plan §6). The
-   * target drives effective reveal (Focus Thought, secondary cards, Thinking,
-   * long user, PTC ancestors, Workflow run/phase, the Workflow hidden-member
-   * context row) and the rendered occurrence highlight. Search navigation stays
-   * presentation-only; an ordinary dismiss may promote the CURRENT effective
-   * reveal through the close transaction into an existing user owner. */
-  setTranscriptSearchTarget(target: TranscriptSearchPresentationTarget | undefined): void {
-    this.setTranscriptSearchPresentation({ matchMessages: this.searchMatchMessages, target, grantReveal: true })
-  }
-
-  /** Commit the representative set and the current target ATOMICALLY (perf plan
-   * S2 §5.1): a query change / Next / Prev reaches the message tree as ONE
-   * rebuild. Returns whether anything actually changed. */
-  setTranscriptSearchPresentation(presentation: TranscriptSearchPresentation): boolean {
-    if (!this.applySearchPresentation(presentation)) return false
-    this.transcriptProjection.rebuildMessages('search-presentation')
-    return true
-  }
-
-  /** Finish one transcript-search close transaction. An ordinary dismiss may
-   * promote only the CURRENT effective search reveal into an existing durable
-   * disclosure owner; the presentation is then cleared in the same rebuild. */
-  finishTranscriptSearchPresentation(
-    matchMessages: ReadonlySet<TranscriptMessage>,
-    options: { preserveCurrentReveal?: boolean; rebuild?: boolean } = {},
-  ): boolean {
-    if (options.preserveCurrentReveal === true) this.promoteCurrentSearchReveal()
-    this.searchSuppressedSubCalls.clear()
-    if (!this.applySearchPresentation({ matchMessages, target: undefined, grantReveal: false })) return false
-    if (options.rebuild !== false) this.transcriptProjection.rebuildMessages('search-presentation')
-    return true
-  }
-
-  /** Promote the CURRENT effective search reveal into the existing disclosure
-   * owners. Search navigation remains presentation-only until this boundary;
-   * this method never creates a second search-pinned state. */
-  private promoteCurrentSearchReveal(): boolean {
-    const target = this.searchTarget
-    if (!this.searchRevealGranted || target === undefined) return false
-
-    const message = target.message
-    let changed = false
-    const messageReveal = this.forcesMessageExpandedTemporarily(message)
-    // Long-user disclosure has a real Host owner on either surface when the
-    // navigation-time ownership/affordance latch admitted the reveal.
-    if (isUserMessageDisclosureCandidate(message) && messageReveal
-      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
-      changed = true
-    }
-    // Foldable message cards have a durable per-card owner on EITHER surface
-    // after F6: fullscreen through the click affordance, regular through the
-    // shared Ctrl+O master (which normalizes these overrides on collapse).
-    // Surfaced context uses this local owner without becoming Thought-owned.
-    if (isFoldableMessageDisclosure(message) && messageReveal
-      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
-      changed = true
-    }
-    // A delivered-files tail has the same durable owner ONLY where the current
-    // surface's Ctrl+O actually owns it (regular / fullscreen Full).
-    if (isDeliveredFilesDisclosureCandidate(message) && messageReveal
-      && this.deliveredFilesMasterOwned()
-      && this.transcriptDisclosure.promoteExpandedOverride(message)) {
-      changed = true
-    }
-
-    // A revealed Work span / ambient cluster becomes the SAME kind of
-    // user-controllable owner the Focus root and the foldable cards get.
-    const revealPath = this.searchRevealOwnerFor(message)
-    for (const owner of revealPath ?? []) {
-      if (owner.kind === 'work' && this.transcriptDisclosure.promoteWorkOwner(owner.owner)) {
-        changed = true
-      }
-      if (owner.kind === 'context-cluster' && this.transcriptDisclosure.promoteContextClusterOwner(owner.owner)) {
-        changed = true
-      }
-    }
-
-    // A real Focus Thought root is represented by the current turn's activity
-    // in the current transcript projection.
-    const turn = this.searchTargetTurn()
-    if (isFocusDisplayPreset(this.displayState.preset) && turn !== undefined
-      && this.messages.includes(message) && this.transcriptProjection.turnActivities.has(turn)
-      && this.focusRootHidesSearchTarget(message)
-      && this.transcriptDisclosure.promoteFocusTurn(turn)) {
-      changed = true
-    }
-
-    if (this.fullscreen !== undefined && target.match.source.kind === 'subcall-field') {
-      const subCallIds: string[] = []
-      for (const subCallId of target.match.source.subCallIds) {
-        if (!this.forcesSubCallExpandedTemporarily(subCallId)) continue
-        subCallIds.push(subCallId)
-      }
-      if (this.transcriptDisclosure.promoteSubCalls(subCallIds)) changed = true
-    }
-
-    if (message.kind === 'workflow') {
-      let workflowChanged = false
-      if (this.transcriptDisclosure.promoteWorkflowRun(message.runId)) workflowChanged = true
-      const phaseKey = this.searchTargetPhaseKey()
-      if (phaseKey !== undefined && this.transcriptDisclosure.promoteWorkflowPhase(message.runId, phaseKey)) {
-        workflowChanged = true
-      }
-      if (workflowChanged) {
-        this.transcriptDisclosure.bumpWorkflowDisclosureRevision()
-        changed = true
-      }
-    }
-
-    if (changed) this.transcriptViewport.clearFocusLiveHeightState()
-    return changed
-  }
-
-  /** Apply a search presentation to the live state WITHOUT rebuilding. The
-   * projection-commit path calls this before the single `setTranscript()`
-   * rebuild, so the target/reveal is in effect when the render blocks are
-   * built. Returns whether anything changed. */
-  private applySearchPresentation(presentation: TranscriptSearchPresentation): boolean {
-    // Every Full-owner commit, including the passive `setTranscript()` path,
-    // retires a mounted View projection before its semantic state is applied.
-    const retiredViewSearch = this.renderedViewSearch !== undefined
-    if (retiredViewSearch) this.clearRenderedViewSearch({ rebuild: false })
-    let changed = false
-    if (this.searchMatchMessages !== presentation.matchMessages) {
-      this.searchMatchMessages = presentation.matchMessages
-      changed = true
-    }
-    const next = presentation.target
-    // Compare SEMANTICALLY, never by object reference: the runner builds a
-    // fresh target object per repaint, and reference inequality would re-grant
-    // the reveal (undoing a user collapse) on every passive projection.
-    const sameTarget = sameSearchTarget(this.searchTarget, next)
-    // An EXPLICIT navigation (grantReveal) ALWAYS re-grants and re-opens every
-    // PTC sub-call the user collapsed while the previous target held them open
-    // — even when it wraps to the SAME match (a single-result Next/Prev), which
-    // `sameTarget` alone would treat as a no-op. A passive rebind never does.
-    const navigation = presentation.grantReveal === true && next !== undefined
-    if (!sameTarget || navigation) {
-      this.searchTarget = next
-      if (next === undefined) {
-        this.searchRevealGranted = false
-        this.searchRevealHostOwned = false
-        this.searchRevealAffordance = 'none'
-      } else if (presentation.grantReveal === true) {
-        // Every explicit navigation (re-)grants the temporary reveal. A long
-        // user reveal latches HOST ownership and the surface affordance here so
-        // a later plugin unload / surface swap cannot resurrect an expansion
-        // that was not admitted at navigation time.
-        this.searchRevealGranted = true
-        // The runner sets the target BEFORE the anchored window is repainted, so
-        // a long-user hit may not have a cached component yet. Seed it first so
-        // the Host-ownership decision is real rather than a false "not owned".
-        if (isUserMessageDisclosureCandidate(next.message) && this.messageComponents.get(next.message) === undefined) {
-          this.componentForMessage(next.message, this.expandBoundary(), this.transcriptRenderWidth(), this.userExpandBoundary())
-        }
-        this.searchRevealHostOwned = !isUserMessageDisclosureCandidate(next.message)
-          || this.isHostUserDisclosure(next.message)
-        this.searchRevealAffordance = !this.userDisclosureAffordanceAvailable()
-          ? 'none'
-          : this.fullscreen !== undefined ? 'fullscreen' : 'key'
-        // A new navigation re-opens every PTC sub-call the previous target's
-        // reveal had covered.
-        this.searchSuppressedSubCalls.clear()
-      }
-      // A passive rebind (grantReveal !== true) with a replaced card object
-      // keeps the existing grant/reveal flags — a user collapse stays revoked.
-      changed = true
-    }
-    if (!changed) return retiredViewSearch
-    this.searchPresentationRevision += 1
-    this.transcriptViewport.clearFocusLiveHeightState()
-    return true
-  }
-
-  /** Publish the current semantic-match representatives (deduped by card, the
-   * runner owns this). Weak highlights are limited to this set; passing the
-   * same reference is a no-op. */
-  setSearchMatchMessages(messages: ReadonlySet<TranscriptMessage>): void {
-    this.setTranscriptSearchPresentation({ matchMessages: messages, target: this.searchTarget, grantReveal: false })
-  }
-
-  /** Rebind the CURRENT search target to the freshly projected card object for
-   * the SAME match (a live group reflow replaces the representative object).
-   * The runner calls this after every passive repaint while search is active,
-   * so object identity is never the long-lived authority. Presentation-only:
-   * it does NOT re-grant the reveal, so a user collapse stays collapsed. */
-  rebindTranscriptSearchTarget(message: TranscriptMessage | undefined): void {
-    const target = this.searchTarget
-    if (target === undefined) return
-    if (message === undefined) {
-      this.setTranscriptSearchTarget(undefined)
-      return
-    }
-    if (target.message === message) return
-    this.setTranscriptSearchPresentation({
-      matchMessages: this.searchMatchMessages,
-      target: { query: target.query, match: target.match, message },
-      grantReveal: false,
-    })
-  }
-
-  /** Test-only presentation work counters (perf plan S1 §4.1). */
-  searchPresentationDiagnosticsForTest(): TranscriptSearchPresentationDiagnostics {
-    return { ...this.searchPresentationDiagnostics }
-  }
-
-  /** Reset the test-only presentation work counters. */
-  resetSearchPresentationDiagnosticsForTest(): void {
-    this.searchPresentationDiagnostics.rebuilds = 0
-    this.searchPresentationDiagnostics.remeasures = 0
-    this.searchPresentationDiagnostics.renderedMatchLookups = 0
-    this.searchPresentationDiagnostics.renderedMatchResultCacheHits = 0
-    this.searchPresentationDiagnostics.fullRenders = 0
-    this.searchPresentationDiagnostics.transcriptSets = 0
-    this.searchPresentationDiagnostics.plainTextProofs = 0
-    this.searchPresentationDiagnostics.markdownProofs = 0
-    this.searchPresentationDiagnostics.occlusionCorrections = 0
-  }
-
   /** Test-only transcript presentation counters. */
   transcriptPresentationDiagnosticsForTest(): TranscriptPresentationDiagnostics {
     return { ...this.transcriptPresentationDiagnostics }
@@ -7844,89 +7245,6 @@ export class TuiApp {
     return this.transcriptContentHeight
   }
 
-  /** The live search presentation identity (perf plan S5 §8.1 harness): the
-   * current target's stable match key, the resolved card object and the reveal
-   * grant. Test-only. */
-  transcriptSearchPresentationForTest(): {
-    readonly query: string
-    readonly matchId: number
-    readonly matchTurn: number
-    readonly occurrence: number
-    readonly sourceOccurrence: number
-    readonly sourceKey: string
-    readonly message: TranscriptMessage | undefined
-    readonly revealGranted: boolean
-  } | undefined {
-    const target = this.searchTarget
-    if (target === undefined) return undefined
-    return {
-      query: target.query,
-      matchId: target.match.id,
-      matchTurn: target.match.turn,
-      occurrence: target.match.occurrence,
-      sourceOccurrence: target.match.sourceOccurrence,
-      sourceKey: transcriptSearchSourceKey(target.match.source),
-      message: target.message,
-      revealGranted: this.searchRevealGranted,
-    }
-  }
-
-  /** The published weak-match representative cards. Test-only. */
-  searchMatchMessagesForTest(): ReadonlySet<TranscriptMessage> {
-    return this.searchMatchMessages
-  }
-
-  /** Revoke the temporary search reveal (an explicit user collapse): the
-   * semantic match/highlight stay current, but the target no longer forces
-   * its card open until the next explicit navigation. */
-  private suppressSearchReveal(): void {
-    if (!this.searchRevealGranted) return
-    this.searchRevealGranted = false
-    this.searchPresentationRevision += 1
-  }
-
-  /** Message-only convenience over {@link setTranscriptSearchTarget} for a
-   * caller that resolved a card without an occurrence identity (the search
-   * overlay always uses the full target). */
-  revealSearchMatch(message: TranscriptMessage & { turn: number }): void {
-    // A turn-less control/standalone card has no semantic turn to anchor a
-    // weak-match reveal; callers with a real Fold search match pass its
-    // placement-anchored occurrence identity instead.
-    this.setTranscriptSearchTarget({
-      query: '',
-      match: {
-        id: -1,
-        turn: message.turn,
-        occurrence: 0,
-        source: { kind: 'message' },
-        sourceOccurrence: 0,
-      },
-      message,
-    })
-  }
-
-  /** The current search target's owner turn, but ONLY when collapsed Focus
-   * actually HIDES that row (Focus temporary reveal). Gated on the grant: after
-   * an explicit collapse the target must not force the Focus root open either.
-   *
-   * This is the reveal-NECESSITY authority: it resolves the collapsed Focus
-   * projection itself (the same visibility rules the renderer uses), so a user
-   * prompt, the final assistant, a committed answer, a compaction card, a
-   * surfaced interaction, an UNQUALIFIED mid-turn notice (a post-Thought
-   * visible row) or a fail-open delivered tail that is already on screen never
-   * opens — or promotes — a Thought root. A proven Working `tool-jobs` Notice
-   * is hidden and resolves through the Work/Thought ancestry instead. */
-  private searchTargetTurn(): number | undefined {
-    if (!this.searchRevealGranted) return undefined
-    if (!isFocusDisplayPreset(this.displayState.preset)) return undefined
-    const message = this.searchTarget?.message
-    if (message === undefined) return undefined
-    const turn = focusProjectionTurnOf(message)
-    if (turn === undefined) return undefined
-    if (!this.focusRootHidesSearchTarget(message)) return undefined
-    return turn
-  }
-
   /** The plan inspection's owner turn, but ONLY when collapsed Focus actually
    * hides the located card: the ONE-SHOT presentation opens the Thought root
    * the same way a search navigation does (the plan's card may live inside a
@@ -7937,44 +7255,8 @@ export class TuiApp {
     if (!isFocusDisplayPreset(this.displayState.preset)) return undefined
     const turn = focusProjectionTurnOf(message)
     if (turn === undefined) return undefined
-    if (!this.focusRootHidesSearchTarget(message)) return undefined
+    if (!this.transcriptSearch.focusRootHidesSearchTarget(message)) return undefined
     return turn
-  }
-
-  /** Whether the COLLAPSED Focus projection hides one row (so the search target
-   * needs the Focus-root reveal). Computed from the real `projectFocus`
-   * collapsed output — never from "the row has a turn" — and memoized per
-   * committed publication/activity/target. An UNQUALIFIED mid-turn notice, a
-   * bridged command and a fail-open (disjoint) region row are already visible,
-   * so they never need the root reveal; a proven Working `tool-jobs` Notice is
-   * hidden with the Work/Thought and does. */
-  private focusRootHidesSearchTarget(message: TranscriptMessage): boolean {
-    // Fast fail before projecting: a turn-less row cannot be hidden by a root.
-    if (focusProjectionTurnOf(message) === undefined) return false
-    const memo = this.collapsedFocusHiddenMemo
-    if (memo !== undefined && memo.publication === this.transcriptPublicationEpoch
-      && memo.messages === this.messages && memo.activities === this.transcriptProjection.turnActivities
-      && memo.target === message) return memo.hidden
-    const blocks = projectFocus(
-      this.messages,
-      this.transcriptProjection.turnActivities,
-      new Set(),
-      true,
-    )
-    const visible = blocks.some(block => block.kind === 'message' && block.message === message)
-    // A row hidden while collapsed is recoverable only if the ACTUAL expanded
-    // projection can materialize it. A suppressed pending/final (or a raw
-    // fail-open Work member) must stay source-only: opening the root would not
-    // reveal it, so it mints no temporary reveal and no dismiss promotion.
-    const recoverable = !visible && focusMaterializedMessages(this.messages, this.transcriptProjection.turnActivities).has(message)
-    this.collapsedFocusHiddenMemo = {
-      publication: this.transcriptPublicationEpoch,
-      messages: this.messages,
-      activities: this.transcriptProjection.turnActivities,
-      target: message,
-      hidden: recoverable,
-    }
-    return recoverable
   }
 
   /** Whether the CURRENT search target owns this message (effective reveal).
@@ -7989,72 +7271,7 @@ export class TuiApp {
     if (this.planInspection?.message === message) {
       return this.expandedOverride.get(message) !== false
     }
-    return this.searchForcesMessageExpanded(message)
-  }
-
-  /** Whether the CURRENT SEARCH navigation forces this card open (its own
-   * request only; the plan lease is a different request). */
-  private searchForcesMessageExpanded(message: TranscriptMessage): boolean {
-    if (!this.searchRevealGranted || this.searchTarget?.message !== message) return false
-    if (isUserMessageDisclosureCandidate(message)) {
-      if (!this.searchRevealHostOwned) return false
-      // The affordance latched at grant time must still be available. The
-      // capability gates every kind (a surface that presents the fold in full has
-      // no long-user disclosure at all), and the LATCHED KIND still decides the
-      // rest: a key-based grant stops applying once the key is disabled and never
-      // becomes a fullscreen click reveal later.
-      const affordanceAvailable = this.userRevealAffordanceAvailable()
-      if (!affordanceAvailable || !this.userMessageCompactsAtCurrentWidth(message)) return false
-      // A prompt the master already expanded is visible; revealing it again
-      // would only mint a redundant durable override on dismiss (plan §35).
-      return !this.messageExpandedIgnoringSearch(message)
-    }
-    return this.searchNeedsMessageDisclosureReveal(message)
-  }
-
-  /** Whether the CURRENT granted match is ACTUALLY hidden by this message's own
-   * disclosure, so a temporary reveal is necessary. A card the surface presents
-   * in full (no operable owner), a card already expanded without the search, a
-   * delivered file inside the folded limit, and a non-foldable row are all
-   * already visible — search must neither expand them nor mint an owner on
-   * dismiss (plan §35). */
-  private searchNeedsMessageDisclosureReveal(message: TranscriptMessage): boolean {
-    if (isDeliveredFilesDisclosureCandidate(message)) {
-      if (!this.deliveredFilesMasterOwned() && !this.deliveredFilesEntryAvailable()) return false
-      const source = this.searchTarget?.match.source
-      // Only the hidden tail (index beyond the folded limit) needs a reveal; a
-      // hit in the already-visible files or the assistant body does not.
-      if (source?.kind !== 'assistant-deliverable') return false
-      if (source.index < DELIVERED_FILES_FOLDED_LIMIT) return false
-      // A tail the master already expanded needs no temporary reveal, and
-      // promoting it on dismiss would mint a redundant durable override.
-      return !this.messageExpandedIgnoringSearch(message)
-    }
-    // Thinking is Alt+T-owned, never the Ctrl+O master: its reveal necessity
-    // must not depend on `messageFoldDisclosureAvailable()`. A surface without
-    // an operable Thinking owner fails open, so nothing is hidden to reveal.
-    if (message.kind === 'thinking') {
-      return this.thinkingDisclosureAvailable() && !this.messageExpandedIgnoringSearch(message)
-    }
-    if (!isFoldableMessageDisclosure(message)) return false
-    if (!this.messageFoldDisclosureAvailable()) return false
-    return !this.messageExpandedIgnoringSearch(message)
-  }
-
-  /** The effective expansion of one foldable message with the GRANTED search
-   * reveal ignored — the "is anything actually hidden?" probe. */
-  private messageExpandedIgnoringSearch(message: TranscriptMessage): boolean {
-    return this.transcriptDisclosure.effectiveMessageExpanded(message, this.expandBoundary(), this.userExpandBoundary(), true)
-  }
-
-  /** Whether the CURRENT SEARCH target's PTC path contains this sub-call
-   * (the search request's own force; the plan inspection never reads or writes
-   * this request's suppression record). */
-  private searchForcesSubCall(subCallId: string): boolean {
-    if (!this.searchRevealGranted) return false
-    if (this.searchSuppressedSubCalls.has(subCallId)) return false
-    const source = this.searchTarget?.match.source
-    return source?.kind === 'subcall-field' && source.subCallIds.includes(subCallId)
+    return this.transcriptSearch.searchForcesMessageExpanded(message)
   }
 
   /** Whether a temporary request (the plan inspection or the search
@@ -8066,49 +7283,7 @@ export class TuiApp {
     // of that child revokes the whole lease (see toggleSubCallExpanded), so no
     // plan-scoped suppression record is needed.
     if (this.planInspection?.subCallId === subCallId) return true
-    return this.searchForcesSubCall(subCallId)
-  }
-
-  /** Whether the current search target is inside this Workflow run (temporary
-   * reveal; never written into the run's `userOpen`). */
-  private searchForcesWorkflowRunOpen(runId: string): boolean {
-    if (!this.searchRevealGranted) return false
-    const target = this.searchTarget
-    if (target === undefined || target.message.kind !== 'workflow') return false
-    if (target.message.runId !== runId) return false
-    const kind = target.match.source.kind
-    return kind === 'workflow-run' || kind === 'workflow-phase' || kind === 'workflow-member'
-  }
-
-  /** Whether the current search target is inside this Workflow phase. */
-  private searchForcesWorkflowPhaseOpen(runId: string, phaseKey: string): boolean {
-    if (!this.searchRevealGranted) return false
-    const target = this.searchTarget
-    if (target === undefined || target.message.kind !== 'workflow') return false
-    if (target.message.runId !== runId) return false
-    const source = target.match.source
-    if (source.kind === 'workflow-phase') return source.phaseKey === phaseKey
-    if (source.kind === 'workflow-member') return source.phaseKey === phaseKey
-    return false
-  }
-
-  /** The phase key the current search target lives in, when its source names
-   * a Workflow phase or member. */
-  private searchTargetPhaseKey(): string | undefined {
-    const source = this.searchTarget?.match.source
-    if (source?.kind === 'workflow-phase') return source.phaseKey
-    if (source?.kind === 'workflow-member') return source.phaseKey
-    return undefined
-  }
-
-  /** The Workflow member the current search target locates inside this card
-   * (the search-only context row owner), when the source names one. */
-  private searchContextMember(message: Extract<TranscriptMessage, { kind: 'workflow' }>): { phaseKey: string; seq: number } | undefined {
-    if (!this.searchRevealGranted) return undefined
-    const target = this.searchTarget
-    if (target === undefined || target.message !== message) return undefined
-    const source = target.match.source
-    return source.kind === 'workflow-member' ? { phaseKey: source.phaseKey, seq: source.seq } : undefined
+    return this.transcriptSearch.searchForcesSubCall(subCallId)
   }
 
   /** Whether the CURRENT rendered presentation of one user message is the
@@ -8176,7 +7351,7 @@ export class TuiApp {
    * through here so the test-only `fullRenders` counter observes a real render
    * (perf plan S1 §4.1). */
   private renderedTranscriptContentHeight(width: number): number {
-    this.searchPresentationDiagnostics.fullRenders += 1
+    this.transcriptSearch.recordFullRender()
     return this.messagesView.render(width).length
   }
 
@@ -8202,7 +7377,7 @@ export class TuiApp {
    * fullscreen does not inherit the keyboard full-reveal). */
   private focusProjectionExpandedTurns(): ReadonlySet<number> {
     const base = this.focusProjectionExpandedTurnsBase()
-    const targetTurn = this.searchTargetTurn()
+    const targetTurn = this.transcriptSearch.searchTargetTurn()
     const planTurn = this.planInspectionTurn()
     const reveal = targetTurn ?? planTurn
     if (reveal === undefined) return base
@@ -8262,8 +7437,7 @@ export class TuiApp {
     const workOwners = this.effectiveWorkDisclosureOwners(regularFocusRootTurns)
     this.openWorkOwners = workOwners
     if (policy.turnLayer === 'open' && policy.processLayer === 'collapsed') {
-      const resolution = this.buildRevealResolution(projectionExpanded)
-      this.revealResolution = resolution
+      const resolution = this.transcriptSearch.buildRevealResolution(projectionExpanded)
       const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
       const expandedWorkOwners = new Set(workOwners)
       applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
@@ -8292,8 +7466,7 @@ export class TuiApp {
       // window.
       const materializedWorkOwners = new Set<TranscriptMessage>()
       for (const block of blocks) if (block.kind === 'work') materializedWorkOwners.add(block.span.owner)
-      const resolution = this.buildRevealResolution(projectionExpanded, materializedWorkOwners)
-      this.revealResolution = resolution
+      const resolution = this.transcriptSearch.buildRevealResolution(projectionExpanded, materializedWorkOwners)
       const expandedClusters = new Set(this.effectiveExpandedClusterOwners())
       const expandedWorkOwners = new Set(workOwners)
       applyRevealOwners(resolution.unionPath, expandedWorkOwners, expandedClusters)
@@ -8302,8 +7475,7 @@ export class TuiApp {
       this.publishProjectionFacts(final, true)
       return final
     }
-    const resolution = this.buildRevealResolution(projectionExpanded)
-    this.revealResolution = resolution
+    const resolution = this.transcriptSearch.buildRevealResolution(projectionExpanded)
     const final = this.materializeTranscriptStructure(structure)
     this.publishProjectionFacts(final, false)
     return final
@@ -8439,14 +7611,6 @@ export class TuiApp {
     return owners
   }
 
-  /** The currently GRANTED search target message: undefined once an explicit
-   * collapse revoked the temporary reveal (the semantic target itself stays
-   * current). Every Compact forced-expansion decision reads THIS, never the
-   * raw `searchTarget`, so a revoked reveal cannot keep a span open. */
-  private searchRevealedMessage(): TranscriptMessage | undefined {
-    return this.searchRevealGranted ? this.searchTarget?.message : undefined
-  }
-
   /** The plan inspection target, unless the user explicitly collapsed it. */
   private planRevealTarget(): TranscriptMessage | undefined {
     const target = this.planInspection?.message
@@ -8472,136 +7636,13 @@ export class TuiApp {
     return owners
   }
 
-  /**
-   * Resolve BOTH current temporary requests once from the effective root scope
-   * and actual materialized Work headers. The result is bounded by the two
-   * supported leases, never by rows/Work spans.
-   */
-  private buildRevealResolution(
-    projectionExpanded: ReadonlySet<number>,
-    materializedWorkOwners?: ReadonlySet<TranscriptMessage>,
-  ): RevealResolution {
-    const policy = displayPolicyFor(this.displayState.preset)
-    const disclosureAvailable = this.transcriptDisclosureActionAvailable()
-    const workIsContainer = this.workIsContainerForCurrentPreset()
-    const actualWorkOwners = policy.focusBehavior && workIsContainer
-      ? materializedWorkOwners ?? this.focusMaterializedWorkOwners(projectionExpanded)
-      : undefined
-    const searchTarget = this.searchRevealedMessage()
-    const planTarget = this.planRevealTarget()
-    const searchPath = searchTarget === undefined
-      ? undefined
-      : this.revealPathForTarget(searchTarget, workIsContainer, actualWorkOwners)
-    const planPath = planTarget === undefined
-      ? undefined
-      : this.revealPathForTarget(planTarget, workIsContainer, actualWorkOwners)
-    const union: TranscriptContainerOwner[] = []
-    const addOwners = (path: SearchRevealPath | undefined): void => {
-      for (const owner of path ?? []) {
-        if (union.some(existing => sameTranscriptContainerOwner(existing, owner))) continue
-        union.push(owner)
-      }
-    }
-    addOwners(planPath)
-    addOwners(searchPath)
-    return {
-      messages: this.messages,
-      publication: this.transcriptPublicationEpoch,
-      preset: this.displayState.preset,
-      fullscreen: this.fullscreen !== undefined,
-      disclosureAvailable,
-      openWorkOwners: this.openWorkOwners,
-      searchTarget,
-      planTarget,
-      materializedWorkOwners: actualWorkOwners,
-      searchPath,
-      planPath,
-      unionPath: union.length === 0 ? undefined : union,
-    }
-  }
-
-  private revealPathForTarget(
-    message: TranscriptMessage,
-    workIsContainer: boolean,
-    materializedWorkOwners: ReadonlySet<TranscriptMessage> | undefined,
-  ): SearchRevealPath | undefined {
-    this.transcriptPresentationDiagnostics.searchOwnerResolutions += 1
-    const ancestry = transcriptRevealAncestryFor(message, {
-      workByMember: this.canonicalStructureIndex().workByMember,
-      clusterByMember: this.canonicalStructureIndex().clusterByMember,
-      workIsContainer,
-      clusterIsContainer: !this.contextClusterDefaultExpanded(),
-      ...(materializedWorkOwners === undefined ? {} : { workOwnersMaterialized: materializedWorkOwners }),
-    })
-    return transcriptRevealPathFor(ancestry, {
-      workOpen: span => this.openWorkOwners.has(span.owner),
-      // The cluster's live openness: a manual disclosure, the regular bulk
-      // master's recent-turn expansion (never the temporary reveal itself —
-      // resolving it would recurse).
-      clusterOpen: cluster => this.transcriptDisclosure.expandedContextClusterOwners().has(cluster.owner)
-        || this.regularBulkOwnsTurn(cluster.turn),
-    })
-  }
-
-  /** The current two-request resolution. The projection publishes it once; an
-   * explicit action with no current resolution builds it once and reuses that
-   * result for every lookup in the action. */
-  private currentRevealResolution(): RevealResolution {
-    const searchTarget = this.searchRevealedMessage()
-    const planTarget = this.planRevealTarget()
-    const current = this.revealResolution
-    if (current !== undefined
-      && current.messages === this.messages
-      && current.publication === this.transcriptPublicationEpoch
-      && current.preset === this.displayState.preset
-      && current.fullscreen === (this.fullscreen !== undefined)
-      && current.disclosureAvailable === this.transcriptDisclosureActionAvailable()
-      && current.openWorkOwners === this.openWorkOwners
-      && current.searchTarget === searchTarget
-      && current.planTarget === planTarget) {
-      return current
-    }
-    const resolution = this.buildRevealResolution(this.focusProjectionExpandedTurns())
-    this.revealResolution = resolution
-    return resolution
-  }
-
-  /**
-   * The user-controllable disclosure containers that currently HIDE one
-   * transcript row. The search reveal and the dismissal promotion both read
-   * THIS single resolution, so they can never disagree about who owns the row.
-   */
-  private searchRevealOwnerFor(message: TranscriptMessage): SearchRevealPath | undefined {
-    const resolution = this.currentRevealResolution()
-    if (message === resolution.searchTarget) return resolution.searchPath
-    return this.revealPathForTarget(
-      message,
-      this.workIsContainerForCurrentPreset(),
-      resolution.materializedWorkOwners,
-    )
-  }
-
-  /** The CURRENT search navigation's own reveal path. */
-  private searchRevealPathOwners(): SearchRevealPath | undefined {
-    return this.currentRevealResolution().searchPath
-  }
-
   /** The ONE-SHOT plan inspection's own reveal path. */
   private planRevealPathOwners(): SearchRevealPath | undefined {
-    return this.currentRevealResolution().planPath
-  }
-
-  /** Whether ONE request's path hides a row inside this Work span / cluster. */
-  private searchRevealsWork(owner: TranscriptMessage): boolean {
-    return this.searchRevealPathOwners()?.some(node => node.kind === 'work' && node.owner === owner) === true
+    return this.transcriptSearch.currentRevealResolution().planPath
   }
 
   private planRevealsWork(owner: TranscriptMessage): boolean {
     return this.planRevealPathOwners()?.some(node => node.kind === 'work' && node.owner === owner) === true
-  }
-
-  private searchRevealsCluster(owner: TranscriptMessage): boolean {
-    return this.searchRevealPathOwners()?.some(node => node.kind === 'context-cluster' && node.owner === owner) === true
   }
 
   private planRevealsCluster(owner: TranscriptMessage): boolean {
@@ -8609,7 +7650,7 @@ export class TuiApp {
   }
 
   private temporaryRevealOwner(): SearchRevealPath | undefined {
-    return this.currentRevealResolution().unionPath
+    return this.transcriptSearch.currentRevealResolution().unionPath
   }
 
   /** Whether one Work span is opened ONLY by the granted search reveal. */
@@ -9238,8 +8279,8 @@ export class TuiApp {
       let deliverables: ReadonlyArray<TranscriptDeliverableHit> = []
       let actionCards: ReadonlyArray<TranscriptActionCardHit> = []
       let subCallHits: ReadonlyArray<{ top: number; height: number; subCallId: string }> | undefined
-      let subCallRegions: ReadonlyArray<SearchSourceRegion> | undefined
-      let deliverableRegions: ReadonlyArray<SearchSourceRegion> | undefined
+      let subCallRegions: Parameters<TranscriptSearchController['decorateBlock']>[4]
+      let deliverableRegions: Parameters<TranscriptSearchController['decorateBlock']>[5]
       let workflowHits: ReadonlyArray<{ top: number; height: number; hit: WorkflowHit }> | undefined
       let userDisclosureHits: readonly UserDisclosureHit[] | undefined
       const containerPath = rowContainerPath(block)
@@ -9279,15 +8320,8 @@ export class TuiApp {
           ? undefined
           : workflowInfo.hits.map(hit => ({ ...hit, top: hit.top + rendered.length - workflowInfo.total }))
       }
-      let mountedComponent: Component | undefined
-      let searchSelection: RenderedSearchSelection | undefined
-      let searchSelector: RenderedSearchSelector | undefined
-      const presentation = this.blockSearchPresentation(block, component, rendered, width, subCallRegions, deliverableRegions)
-      if (presentation.selector !== undefined && presentation.selection !== undefined) {
-        searchSelection = presentation.selection
-        searchSelector = presentation.selector
-        mountedComponent = new SearchHighlightComponent(component, presentation.selector, presentation.selection, width, rendered)
-      }
+      const { mountedComponent, searchSelection, searchSelector } =
+        this.transcriptSearch.decorateBlock(block, component, rendered, width, subCallRegions, deliverableRegions)
       const componentVersion = block.kind === 'message'
         ? this.messageComponents.get(block.message)?.contentVersion
         : undefined
@@ -9322,790 +8356,22 @@ export class TuiApp {
     const rendered = blocks.map(block =>
       this.renderTranscriptBlock(block, projectionExpanded, boundary, userBoundary, width),
     )
-    this.decorateCurrentOwnerHeader(rendered, width)
+    this.transcriptSearch.decorateCurrentOwnerHeader(rendered, width)
     return rendered
   }
 
-  /** The current Full target may be hidden inside a folded Work/Context card:
-   * decorate that card's REAL materialized header as the card anchor, and never
-   * a hidden member row. When the target's own message row is materialized the
-   * message-level selection already owns the highlight. */
-  private decorateCurrentOwnerHeader(renderedBlocks: RenderedTranscriptBlock[], width: number): void {
-    const target = this.searchTarget
-    if (target === undefined || target.query === '') return
-    const materialized = renderedBlocks.some(entry =>
-      entry.block.kind === 'message' && entry.block.message === target.message)
-    if (materialized) return
-    // A Work span's members INCLUDE its nested snapshot-context cluster, so a
-    // raw first-match pick would paint the OUTER Activity header even while the
-    // inner collapsed cluster is the real hiding owner. Prefer the deepest
-    // materialized container (the same outer→inner ancestry the reveal uses);
-    // ties keep the later render order.
-    let ownerIndex = -1
-    let ownerDepth = -1
-    renderedBlocks.forEach((entry, index) => {
-      const owns = entry.block.kind === 'work' && entry.block.span.members.includes(target.message)
-        || entry.block.kind === 'context-cluster' && entry.block.cluster.members.includes(target.message)
-      if (!owns) return
-      const depth = entry.containerPath?.length ?? 0
-      if (depth >= ownerDepth) {
-        ownerIndex = index
-        ownerDepth = depth
-      }
-    })
-    if (ownerIndex < 0) return
-    // A target change / disclosure change must never leave the previous owner's
-    // anchor painted on a different header.
-    for (let index = 0; index < renderedBlocks.length; index += 1) {
-      if (index === ownerIndex) continue
-      const entry = renderedBlocks[index]!
-      if (entry.block.kind === 'message') continue
-      if (entry.searchSelection === undefined && entry.searchSelector === undefined) continue
-      entry.searchSelection = undefined
-      entry.searchSelector = undefined
-      if (entry.mountedComponent instanceof SearchHighlightComponent) entry.mountedComponent.clear()
-    }
-    const owner = renderedBlocks[ownerIndex]!
-    const anchor = cardAnchorForRenderedLines(owner.rendered)
-    // The target row itself is hidden by the container's own disclosure: this
-    // is the honest `unproven` state until an explicit reveal materializes it.
-    this.recordSearchSourceNotice(target, 'unproven')
-    const selector: RenderedSearchSelector = { query: target.query, sourceOccurrence: 0 }
-    const selection: RenderedSearchSelection = {
-      matches: [],
-      selectedIndex: -1,
-      selectedRow: anchor?.row,
-      exact: false,
-      ...(anchor === undefined
-        ? {}
-        : { cardAnchor: anchor, scrollRange: { startRow: anchor.row, endRow: anchor.row } }),
-      sourceDisposition: 'unproven',
-    }
-    const mounted = owner.mountedComponent
-    if (mounted instanceof SearchHighlightComponent) {
-      mounted.updateSelector(selector, selection, width, owner.rendered)
-    } else {
-      const wrapper = new SearchHighlightComponent(owner.component, selector, selection, width, owner.rendered)
-      owner.mountedComponent = wrapper
-    }
-    owner.searchSelector = selector
-    owner.searchSelection = selection
-  }
 
-  /** Resolve rendered matches through the cache owned by the live message
-   * component entry. `componentForMessage()` has already established this
-   * entry before the normal search-presentation pass reaches this helper. */
-  private renderedSearchMatchesFor(
-    message: TranscriptMessage,
-    rendered: readonly string[],
-    query: string,
-  ): readonly AltScreenSearchMatch[] {
-    const entry = this.messageComponents.get(message)
-    if (entry === undefined) throw new Error('rendered search requires a live message component entry')
-    const index = entry.renderedSearchIndex ??= new AltScreenSearchIndex()
-    const result = index.search(rendered, query)
-    this.searchPresentationDiagnostics.renderedMatchLookups += 1
-    if (!result.changed) this.searchPresentationDiagnostics.renderedMatchResultCacheHits += 1
-    return result.matches
-  }
 
-  /** Search one mounted block, reusing the live message cache only when its
-   * component identity still belongs to that exact message object. */
-  private renderedViewMatchesFor(
-    entry: RenderedTranscriptBlock,
-    query: string,
-  ): readonly AltScreenSearchMatch[] {
-    if (entry.rendered.length === 0) return []
-    if (entry.block.kind === 'inherited-history-fold') return []
-    if (entry.block.kind === 'message') {
-      const messageEntry = this.messageComponents.get(entry.block.message)
-      if (messageEntry?.component === entry.component) {
-        return this.renderedSearchMatchesFor(entry.block.message, entry.rendered, query)
-      }
-    }
-    const index = entry.renderedViewIndex ??= new AltScreenSearchIndex()
-    const result = index.search(entry.rendered, query)
-    this.searchPresentationDiagnostics.renderedMatchLookups += 1
-    if (!result.changed) this.searchPresentationDiagnostics.renderedMatchResultCacheHits += 1
-    return result.matches
-  }
 
-  /** Rebuild the ephemeral View hits from one measured mounted batch. */
-  private updateRenderedViewSearchGeometry(
-    renderedBlocks: readonly RenderedTranscriptBlock[],
-    width: number,
-    paddingRows: ReadonlyMap<number, number>,
-  ): void {
-    const previous = this.renderedViewSearch
-    if (previous === undefined) return
-    if (this.fullscreen === undefined || this.fullscreenScroll === undefined) {
-      throw new Error('rendered View search requires the mounted fullscreen transcript')
-    }
 
-    const hits: RenderedViewSearchHit[] = []
-    let transcriptRow = 0
-    for (let blockIndex = 0; blockIndex < renderedBlocks.length; blockIndex += 1) {
-      const entry = renderedBlocks[blockIndex]!
-      const matches = this.renderedViewMatchesFor(entry, previous.query)
-      entry.renderedViewMatches = matches
-      const height = normalTranscriptBlockHeight(entry, blockIndex, renderedBlocks.length)
-      if (height > 0) {
-        for (let localMatchIndex = 0; localMatchIndex < matches.length; localMatchIndex += 1) {
-          const match = matches[localMatchIndex]!
-          const first = match.segments[0]
-          const last = match.segments.at(-1)
-          if (first === undefined || last === undefined) continue
-          // Keep the fork match-key format without adding a private import from
-          // the protected package; the matcher remains the geometry authority.
-          hits.push({
-            component: entry.component,
-            blockIndex,
-            localMatchIndex,
-            matchKey: `${first.row}:${first.startCol}:${last.row}:${last.endCol}`,
-            firstTranscriptRow: transcriptRow + first.row,
-            lastTranscriptRow: transcriptRow + last.row,
-          })
-        }
-      }
-      transcriptRow += height + (paddingRows.get(blockIndex) ?? 0)
-    }
 
-    const sameSource = previous.width === width
-      && previous.blocks.length === renderedBlocks.length
-      && previous.blocks.every((snapshot, index) => {
-        const entry = renderedBlocks[index]!
-        return snapshot.component === entry.component
-          && snapshot.lines.length === entry.rendered.length
-          && snapshot.lines.every((line, row) => line === entry.rendered[row])
-      })
-    const sameHits = sameSource
-      && previous.hits.length === hits.length
-      && previous.hits.every((hit, index) => {
-        const next = hits[index]!
-        return hit.component === next.component
-          && hit.blockIndex === next.blockIndex
-          && hit.localMatchIndex === next.localMatchIndex
-          && hit.matchKey === next.matchKey
-          && hit.firstTranscriptRow === next.firstTranscriptRow
-          && hit.lastTranscriptRow === next.lastTranscriptRow
-      })
-    let currentIndex = sameHits ? previous.currentIndex : -1
-    if (hits.length > 0 && currentIndex < 0) {
-      const viewportTop = this.fullscreenScroll.scrollTop - this.transcriptWelcomeHeight
-      const afterTop = hits.findIndex(hit => hit.firstTranscriptRow >= viewportTop)
-      currentIndex = afterTop < 0 ? 0 : afterTop
-    }
-    const nextState = {
-      query: previous.query,
-      hits,
-      blocks: renderedBlocks.map(entry => ({ component: entry.component, lines: entry.rendered })),
-      currentIndex,
-      width,
-    }
-    this.renderedViewSearch = nextState
-    this.currentSearchTranscriptRange = currentIndex < 0
-      ? undefined
-      : {
-          startRow: hits[currentIndex]!.firstTranscriptRow,
-          endRow: hits[currentIndex]!.lastTranscriptRow,
-        }
-    for (let blockIndex = 0; blockIndex < renderedBlocks.length; blockIndex += 1) {
-      this.applyRenderedViewSearchSelection(renderedBlocks[blockIndex]!, blockIndex, width)
-    }
-  }
 
-  private applyRenderedViewSearchSelection(
-    entry: RenderedTranscriptBlock,
-    blockIndex: number,
-    width: number,
-  ): void {
-    const state = this.renderedViewSearch
-    if (state === undefined) return
-    const matches = entry.renderedViewMatches ?? []
-    if (matches.length === 0) {
-      if (entry.mountedComponent instanceof SearchHighlightComponent) entry.mountedComponent.clear()
-      entry.searchSelection = undefined
-      entry.searchSelector = undefined
-      return
-    }
-    const hit = state.hits[state.currentIndex]
-    const selectedIndex = hit?.blockIndex === blockIndex ? hit.localMatchIndex : -1
-    const selectedMatch = selectedIndex < 0 ? undefined : matches[selectedIndex]
-    const first = selectedMatch?.segments[0]
-    const last = selectedMatch?.segments.at(-1)
-    const selector: SearchHighlightPaintSelector = { query: state.query }
-    const selection: RenderedSearchSelection = {
-      matches,
-      selectedIndex,
-      selectedRow: undefined,
-      exact: false,
-      ...(first === undefined || last === undefined
-        ? {}
-        : { scrollRange: { startRow: first.row, endRow: last.row } }),
-    }
-    const mounted = entry.mountedComponent
-    if (mounted instanceof SearchHighlightComponent) {
-      mounted.updateSelector(selector, selection, width, entry.rendered)
-    } else {
-      const wrapper = new SearchHighlightComponent(entry.component, selector, selection, width, entry.rendered)
-      entry.mount?.replace(wrapper)
-      entry.mountedComponent = wrapper
-    }
-    entry.searchSelector = selector
-    entry.searchSelection = selection
-  }
 
-  /** Publish (or clear) the CURRENT render epoch's Source-only notice. The
-   * notice is presentation metadata for one epoch: it never feeds matching,
-   * span proof or a cache key, and the query/revision guard makes a stale pass
-   * unable to speak for a newer target. */
-  private recordSearchSourceNotice(
-    target: TranscriptSearchPresentationTarget,
-    disposition: 'not-painted' | 'unproven' | undefined,
-  ): void {
-    if (disposition === undefined) {
-      this.searchSourceNotice = undefined
-      return
-    }
-    const snippet = this.fullSearchSourceSnippet(target)
-    this.searchSourceNotice = {
-      kind: disposition,
-      sourceLabel: searchSourceLabel(target.match.source, target.message),
-      ...(snippet === undefined ? {} : { snippet }),
-      query: target.query,
-      revision: this.searchPresentationRevision,
-    }
-  }
 
-  /**
-   * The Source-only notice for the CURRENT Full target, or `undefined`.
-   *
-   * Reads only current state: another scope, an exact cell proof, no current
-   * target, a missing/hidden/superseded Search overlay, or a notice from an
-   * older presentation epoch all return `undefined` instead of a stale fact.
-   */
-  currentFullSearchNotice(): FullSearchSourceNotice | undefined {
-    const target = this.searchTarget
-    const overlay = this.searchOverlay
-    if (target === undefined || overlay === undefined || overlay.isHidden()) return undefined
-    if (this.searchComponent?.getScope() !== 'full') return undefined
-    if (!this.overlayBroker.isOnlyVisibleModal(overlay)) return undefined
-    const notice = this.searchSourceNotice
-    if (notice === undefined) return undefined
-    if (notice.query !== target.query || notice.revision !== this.searchPresentationRevision) return undefined
-    return {
-      kind: notice.kind,
-      sourceLabel: notice.sourceLabel,
-      ...(notice.snippet === undefined ? {} : { snippet: notice.snippet }),
-    }
-  }
 
-  /** The current frame's non-search structural epoch. Runtime clears its
-   * disposable qualification cache when this moves; ordinary search commits do
-   * not move it. */
-  searchQualificationEpochForRuntime(): number {
-    return this.searchQualificationEpoch
-  }
 
-  currentFullNavigationQualification(): {
-    readonly semanticMatchKey: string
-    readonly representativeId: number
-    readonly currentnessEpoch: number
-    readonly verdict: 'exact' | 'auxiliary' | 'card'
-    readonly groupScope: 'occurrence' | 'source-run' | 'whole-card'
-  } | undefined {
-    const target = this.searchTarget
-    const overlay = this.searchOverlay
-    if (target === undefined || overlay === undefined || overlay.isHidden()) return undefined
-    if (this.searchComponent?.getScope() !== 'full' || !this.overlayBroker.isOnlyVisibleModal(overlay)) return undefined
-    const key = transcriptSearchMatchKey(target.match)
-    const entry = this.mountedTranscriptBlocks.find(candidate =>
-      candidate.block.kind === 'message' && candidate.block.message === target.message)
-    const selection = entry?.searchSelection
-    if (selection?.exact === true) {
-      return {
-        semanticMatchKey: key,
-        representativeId: target.match.id,
-        currentnessEpoch: this.searchPresentationRevision,
-        verdict: 'exact',
-        groupScope: 'occurrence',
-      }
-    }
-    if (selection === undefined) {
-      const owner = this.mountedTranscriptBlocks.find(candidate =>
-        candidate.block.kind === 'work' && candidate.block.span.members.includes(target.message)
-        || candidate.block.kind === 'context-cluster' && candidate.block.cluster.members.includes(target.message),
-      )
-      if (owner === undefined && entry === undefined) return undefined
-    }
-    const sourceNotice = this.currentFullSearchNotice()
-    const visibleMatches = selection?.matches.length ?? 0
-    // A not-painted card with NO rendered occurrence proves every raw hit on
-    // this representative unlocatable at this frame: one card target. With
-    // visible homonyms the card may still hold exact-capable occurrences, so
-    // only the unresolved source run may merge.
-    if (sourceNotice?.kind === 'not-painted') {
-      return {
-        semanticMatchKey: key,
-        representativeId: target.match.id,
-        currentnessEpoch: this.searchPresentationRevision,
-        verdict: 'card',
-        groupScope: visibleMatches === 0 ? 'whole-card' : 'source-run',
-      }
-    }
-    const channel = this.searchExactChannelAvailable
-    const exactChannel = channel !== undefined
-      && channel.revision === this.searchPresentationRevision
-      && channel.query === target.query
-      && channel.message === target.message
-      && channel.available
-    const auxiliary = visibleMatches > 0
-    // A card WITH a proving channel may hide exact-capable unvisited occurrences:
-    // merge only this unresolved source run. Without any proving channel the
-    // whole card is unlocatable and its hits collapse into one card target.
-    return {
-      semanticMatchKey: key,
-      representativeId: target.match.id,
-      currentnessEpoch: this.searchPresentationRevision,
-      verdict: auxiliary ? 'auxiliary' : 'card',
-      groupScope: auxiliary && exactChannel ? 'source-run' : 'whole-card',
-    }
-  }
 
-  /** The optional Source-only context: ONLY a Host-owned single-text User
-   * message or an EXPANDED Host Thinking body may contribute one. Every
-   * Assistant Markdown (including a hidden href), Tool/Command/Workflow,
-   * Plugin, Visual and Delivered source is label-only, and a collapsed or
-   * mixed-content body has no raw span to project.
-   */
-  private fullSearchSourceSnippet(target: TranscriptSearchPresentationTarget): string | undefined {
-    const source = target.match.source
-    if (source.kind !== 'message') return undefined
-    const message = target.message
-    if (message.kind !== 'user' && message.kind !== 'thinking') return undefined
-    const entry = this.messageComponents.get(message)
-    if (entry === undefined || entry.rendererId !== undefined) return undefined
-    // A COLLAPSED Host Thinking card paints only its compact preview: its raw
-    // body is hidden transcript text, so it is never a snippet source. The
-    // search reveal expands a Thinking target; only an explicit user collapse
-    // reaches this state, and then the notice stays label-only.
-    if (message.kind === 'thinking' && entry.expanded !== true) return undefined
-    if (message.kind === 'user' && message.content?.some(part => part.type !== 'text') === true) return undefined
-    const memo = this.searchSourceSnippetMemo
-    if (memo !== undefined && memo.revision === this.searchPresentationRevision
-      && memo.query === target.query && memo.message === message && memo.text === message.text) {
-      return memo.snippet
-    }
-    const snippet = projectFullSearchSourceSnippet(target, message)
-    this.searchSourceSnippetMemo = {
-      revision: this.searchPresentationRevision,
-      query: target.query,
-      message,
-      text: message.text,
-      snippet,
-    }
-    return snippet
-  }
 
-  /** The rendered search presentation of ONE block while a search is active.
-   * The current target builds PROVEN source geometry from the renderer-declared
-   * regions; every other VISIBLE message block that is a semantic match card is
-   * decorated WEAKLY (approximate visual hint, never semantic identity). */
-  private blockSearchPresentation(
-    block: TranscriptRenderBlock,
-    component: Component,
-    rendered: readonly string[],
-    renderWidth: number,
-    subCallRegions: ReadonlyArray<SearchSourceRegion> | undefined,
-    deliverableRegions: ReadonlyArray<SearchSourceRegion> | undefined,
-  ): { selector?: RenderedSearchSelector; selection?: RenderedSearchSelection; current: boolean } {
-    const target = this.searchTarget
-    if (target === undefined || target.query === '' || block.kind !== 'message') return { current: false }
-    const current = block.message === target.message
-    // Non-current cards must be SEMANTIC match representatives: a card that
-    // merely renders the query in UI chrome is never highlighted.
-    if (!current && !this.searchMatchMessages.has(block.message)) return { current: false }
-    const messageEntry = this.messageComponents.get(block.message)
-    let hostThinkingBodyRange: { anchorRow: number; rowStart: number; rowEnd: number } | undefined
-    if (block.message.kind === 'thinking' && messageEntry !== undefined && messageEntry.rendererId === undefined) {
-      const displayText = sanitizeDisplayText(block.message.text)
-      const hasBody = messageEntry.expanded ? displayText !== '' : latestLine(displayText) !== ''
-      const titleRows = messageEntry.expanded
-        ? new Text(color.textDim(`${iconLead('thinking', this.iconStyle)}Thinking`), 0, 0).render(renderWidth).length
-        : 1
-      hostThinkingBodyRange = hasBody
-        ? {
-            anchorRow: titleRows,
-            rowStart: titleRows,
-            rowEnd: messageEntry.expanded ? rendered.length : Math.min(rendered.length, 2),
-          }
-        : { anchorRow: 0, rowStart: rendered.length, rowEnd: rendered.length }
-    }
-    const renderedMatches = this.renderedSearchMatchesFor(block.message, rendered, target.query)
-    const bodyRange = hostThinkingBodyRange
-    const matches = bodyRange === undefined
-      ? renderedMatches
-      : renderedMatches.filter(match => match.segments.every(segment =>
-          segment.row >= bodyRange.rowStart && segment.row < bodyRange.rowEnd))
-    if (!current && matches.length === 0) return { current: false }
-    if (current
-      && matches.length === 0
-      // Only a message-corpus target can be a consumed marker. A deliverable
-      // path/description hit has no rendered occurrence when its folded tail is
-      // collapsed but is a fully legitimate anchor target; never suppress it.
-      && target.match.source.kind === 'message'
-      && searchTargetRendersNoOccurrence(block.message, target.query)) {
-      // The source text IS consumed by the card's own Visual rendering: this is
-      // the ONE non-Assistant NOT_PAINTED evidence, and the notice must reach it
-      // even though the block owns no semantic occurrence. Only the REAL card
-      // anchor may be decorated; no visual row or homonym is invented.
-      this.recordSearchSourceNotice(target, 'not-painted')
-      this.searchExactChannelAvailable = {
-        revision: this.searchPresentationRevision,
-        query: target.query,
-        message: block.message,
-        available: false,
-      }
-      const anchor = cardAnchorForRenderedLines(rendered)
-      const anchorSelector: RenderedSearchSelector = {
-        query: target.query,
-        sourceOccurrence: target.match.sourceOccurrence,
-      }
-      const anchorSelection: RenderedSearchSelection = {
-        matches: [],
-        selectedIndex: -1,
-        selectedRow: anchor?.row,
-        exact: false,
-        ...(anchor === undefined
-          ? {}
-          : { cardAnchor: anchor, scrollRange: { startRow: anchor.row, endRow: anchor.row } }),
-        sourceDisposition: 'not-painted',
-      }
-      return { selector: anchorSelector, selection: anchorSelection, current }
-    }
-    if (current) {
-      const regions = this.searchSourceRegionsFor(
-        block.message,
-        rendered,
-        subCallRegions,
-        deliverableRegions,
-        hostThinkingBodyRange,
-      )
-      const geometry = buildSourceGeometry(matches, rendered, regions, transcriptSearchSourceKey(target.match.source), target.query)
-      // Host plain text (a pure-text User bubble or an EXPANDED Host Thinking
-      // body) can prove this one source occurrence against the cells it really
-      // painted. A collapsed compact bubble, a plugin renderer, mixed content
-      // and a body-less Thinking card stay on the PR-A source anchor.
-      const plainTextProofHost = messageEntry !== undefined
-        && messageEntry.rendererId === undefined
-        && (block.message.kind === 'user'
-          ? block.message.content?.some(part => part.type !== 'text') !== true
-            && messageEntry.component instanceof UserBubbleComponent
-            && messageEntry.component.compactMarkerRow() === undefined
-          : block.message.kind === 'thinking'
-            && messageEntry.expanded === true
-            && hostThinkingBodyRange !== undefined
-            && hostThinkingBodyRange.rowStart < hostThinkingBodyRange.rowEnd
-            && messageEntry.component instanceof Text)
-      // A single Host-native Assistant Markdown card can prove its own painted
-      // source cells through the SAME live renderer. The final component
-      // identity decides ownership: a plugin renderer, a composite card
-      // (multi-block / open-opaque / visual / delivered / interrupted) or a
-      // stale cached instance keeps the honest source anchor and is never
-      // scanned for a homonym inside one of its private children.
-      const assistantProofHost = block.message.kind === 'assistant'
-        && messageEntry !== undefined
-        && messageEntry.rendererId === undefined
-        && messageEntry.component === component
-        && component instanceof AssistantMarkdownComponent
-        && block.message.content === undefined
-        && block.message.displayBlocks === undefined
-        && block.message.interrupted !== true
-        && (block.message.deliverables?.length ?? 0) === 0
-        && (assistantVisualPresentation(block.message)?.publications.length ?? 0) === 0
-      const selector: RenderedSearchSelector = {
-        query: target.query,
-        sourceOccurrence: target.match.sourceOccurrence,
-        ...(target.match.normalizedSourceRange === undefined ? {} : { normalizedSourceRange: target.match.normalizedSourceRange }),
-        ...(hostThinkingBodyRange === undefined && !plainTextProofHost ? {} : { suppressMatchesOnStaleGeometry: true }),
-        ...(geometry === undefined ? {} : { geometry }),
-      }
-      let painted: readonly AltScreenSearchSegment[] | undefined
-      let disposition: 'not-painted' | 'unproven' | undefined
-      if (plainTextProofHost && messageEntry !== undefined
-        && (block.message.kind === 'user' || block.message.kind === 'thinking')
-        && target.match.source.kind === 'message' && target.match.normalizedSourceRange !== undefined) {
-        const proof = preparePlainTextSourceProbe(
-          block.message.text,
-          target.match.normalizedSourceRange,
-          target.query.trim().toLowerCase(),
-        )
-        if (proof !== undefined) {
-          this.searchPresentationDiagnostics.plainTextProofs += 1
-          if (block.message.kind === 'user' && messageEntry.component instanceof UserBubbleComponent) {
-            painted = provePlainTextPaintedSegments(
-              rendered,
-              messageEntry.component.renderSourceProbe(proof.taggedDisplayText, renderWidth),
-              proof.expectedVisibleMatch,
-            )
-          } else if (block.message.kind === 'thinking') {
-            painted = provePlainTextPaintedSegments(
-              rendered,
-              expandedThinkingTextComponent(proof.taggedDisplayText, this.iconStyle).render(renderWidth),
-              proof.expectedVisibleMatch,
-            )
-          }
-        }
-      } else if (assistantProofHost && block.message.kind === 'assistant'
-        && component instanceof AssistantMarkdownComponent
-        && target.match.source.kind === 'message' && target.match.normalizedSourceRange !== undefined) {
-        const proof = this.proveAssistantMarkdownSourceCells(
-          block.message.text,
-          target.match.normalizedSourceRange,
-          target.query,
-          component,
-          rendered,
-          renderWidth,
-        )
-        if (proof.kind === 'proven') painted = proof.segments
-        else disposition = proof.kind
-      }
-      // Everything the current renderer cannot prove (tool/command/workflow/
-      // plugin/composite/collapsed bodies, an ineligible source kind) is
-      // honestly `unproven`, never "no visible cell".
-      disposition ??= painted === undefined ? 'unproven' : undefined
-      let selection = selectRenderedSearchMatch(matches, selector)
-      if (painted !== undefined) {
-        selection = {
-          ...selection,
-          exact: true,
-          selectedIndex: -1,
-          exactPaintedSegments: painted,
-          selectedRow: painted[0]!.row,
-        }
-      }
-      // The Source-only notice belongs to the FINAL selection, not to one proof
-      // channel: a direct-field region (Workflow run/phase/member, Tool,
-      // Command, deliverable) can be exact through `buildSourceGeometry()` even
-      // though the dedicated User/Thinking/Assistant channel produced nothing.
-      // Record it only when the committed selection is genuinely non-exact.
-      this.recordSearchSourceNotice(target, selection.exact ? undefined : disposition)
-      const targetSourceKey = transcriptSearchSourceKey(target.match.source)
-      // A proving channel is CARD-WIDE: the card may hold an exact-capable
-      // occurrence from a DIFFERENT source (an inline phase status beside a
-      // hidden summary-phase status), so whole-card merging is only safe when no
-      // source on this card can ever prove a cell at this size.
-      const provingRegion = regions.some(region => {
-        if (region.enumerable === false || region.sourceText === undefined) return false
-        const regionGeometry = buildSourceGeometry(matches, rendered, [region], region.sourceKey, target.query)
-        return (regionGeometry?.occurrences.length ?? 0) > 0
-      })
-      const proofHostAvailable = target.match.source.kind === 'message'
-        && target.match.normalizedSourceRange !== undefined
-        && (block.message.kind === 'user' || block.message.kind === 'thinking' ? plainTextProofHost : assistantProofHost)
-      this.searchExactChannelAvailable = {
-        revision: this.searchPresentationRevision,
-        query: target.query,
-        message: block.message,
-        available: painted !== undefined || provingRegion || proofHostAvailable,
-      }
-      const scrollRange = selectRenderedSearchScrollRange(matches, selection, selector, regions)
-      const cardAnchor = selection.exact ? undefined : cardAnchorForRenderedLines(rendered)
-      const scopedMatches = targetSourceKey === 'message'
-        // A message target's scroll hint must stay inside its own body: a
-        // delivered-files tail, PTC sub-call or other declared field region is a
-        // DIFFERENT semantic source and must never become the candidate pool.
-        ? matches.filter(match => !regions.some(region =>
-            region.sourceKey !== 'message' && searchMatchInsideRegion(match, region)))
-        : matches.filter(match => regions.some(region =>
-            region.sourceKey === targetSourceKey && searchMatchInsideRegion(match, region)))
-      const auxiliaryMatches = disposition === 'not-painted' ? [] : scopedMatches
-      // A card with no authorized region for this source (e.g. a Tool result
-      // body) still has REAL visible words: a POSITION-ONLY body region is the
-      // authorized scroll hint, never header or status-count chrome. The
-      // not-painted path never borrows a homonym this way.
-      // Never fall back to the whole-card match set: for a message target that
-      // would re-admit a delivered tail / sub-call word the scoped pool above
-      // deliberately excluded. An empty scoped pool means no scroll hint.
-      const scrollCandidates = auxiliaryMatches
-      // The base range is the first eligible body candidate; geometry later
-      // prefers a candidate already visible and unoccluded. This is a viewport
-      // hint only, never source proof.
-      const scrollCandidate = scrollCandidates[0]
-      const visibleWordRange = selection.exact || scrollCandidate === undefined
-        ? undefined
-        : (() => {
-            const first = scrollCandidate.segments[0]
-            const last = scrollCandidate.segments.at(-1)
-            return first === undefined || last === undefined
-              ? undefined
-              : { startRow: first.row, endRow: last.row }
-          })()
-      const candidateSegments = selection.exact || scrollCandidates.length === 0
-        ? undefined
-        : scrollCandidates.flatMap(match => match.segments)
-      const targetRange = visibleWordRange ?? scrollRange ?? (cardAnchor === undefined
-        ? undefined
-        : { startRow: cardAnchor.row, endRow: cardAnchor.row })
-      const committedSelection: RenderedSearchSelection = {
-        ...selection,
-        ...(candidateSegments === undefined ? {} : { candidateSegments }),
-        ...(selection.exact
-          ? {}
-          : { selectedRow: targetRange?.startRow ?? selection.selectedRow }),
-        ...(targetRange === undefined ? {} : { scrollRange: targetRange }),
-        ...(cardAnchor === undefined ? {} : { cardAnchor }),
-      }
-      return {
-        selector,
-        selection: selection.exact || disposition === undefined
-          ? committedSelection
-          : { ...committedSelection, sourceDisposition: disposition },
-        current,
-      }
-    }
-    const selector: RenderedSearchSelector = {
-      query: target.query,
-      sourceOccurrence: 0,
-      weakOnly: true,
-      ...(hostThinkingBodyRange === undefined ? {} : { suppressMatchesOnStaleGeometry: true }),
-    }
-    return { selector, selection: selectRenderedSearchMatch(matches, selector), current }
-  }
-
-  /**
-   * Prove ONE current Assistant Markdown semantic range against the cells the
-   * CURRENT Host card really painted. A failed proof is classified, not
-   * discarded: `not-painted` is F1's own evidence that the source has no
-   * visible cell, every other rejection is `unproven`.
-   *
-   * The semantic source range is normalized/lowercase; the card paints
-   * `sanitizeDisplayText(message.text)`. The projection is accepted only when
-   * the raw range survives lowercasing, the query still describes THIS range,
-   * and the per-part sanitized projection is additive over the whole source
-   * (so a control sequence or sanitized-away codepoint is never guessed onto a
-   * visible homonym). The F1 proof then answers for the card's own Markdown,
-   * and its card-relative segments are re-read from the current `rendered`
-   * rows: only cells that reproduce exactly `safeHit` in order are accepted.
-   */
-  private proveAssistantMarkdownSourceCells(
-    messageText: string,
-    normalizedSourceRange: { readonly start: number; readonly end: number },
-    query: string,
-    component: AssistantMarkdownComponent,
-    rendered: readonly string[],
-    renderWidth: number,
-  ): AssistantMarkdownSourceProof {
-    const normalizedQuery = query.trim().toLowerCase()
-    if (normalizedQuery === '') return { kind: 'unproven' }
-    const rawRange = rawSourceRangeForNormalizedMatch(messageText, normalizedSourceRange)
-    if (rawRange === undefined) return { kind: 'unproven' }
-    // The range must still describe the CURRENT query over the CURRENT source:
-    // an offset from an older query is not evidence for this one.
-    if (messageText.toLowerCase().slice(normalizedSourceRange.start, normalizedSourceRange.end) !== normalizedQuery) {
-      return { kind: 'unproven' }
-    }
-    const rawBefore = messageText.slice(0, rawRange.start)
-    const rawHit = messageText.slice(rawRange.start, rawRange.end)
-    const rawAfter = messageText.slice(rawRange.end)
-    const safeBefore = sanitizeDisplayText(rawBefore)
-    const safeHit = sanitizeDisplayText(rawHit)
-    const safeAfter = sanitizeDisplayText(rawAfter)
-    // A per-part projection that does not reassemble the whole painted source
-    // (raw control sequences, CRLF/Tab state, removed escape spans) is not a
-    // local range in the sanitized component source.
-    if (safeHit === '' || safeBefore + safeHit + safeAfter !== sanitizeDisplayText(messageText)) {
-      return { kind: 'unproven' }
-    }
-    this.searchPresentationDiagnostics.markdownProofs += 1
-    const proof = component.proveSourceSpan(
-      { start: safeBefore.length, end: safeBefore.length + safeHit.length },
-      renderWidth,
-    )
-    // NOT_PAINTED (a hidden link destination / markup delimiter) is real
-    // evidence that the source HAS no visible cell; UNPROVEN (reflow, rewritten
-    // glyph, ambiguous token origin) is only an absent position proof. Both
-    // keep the source anchor.
-    if (proof.kind === 'NOT_PAINTED') return { kind: 'not-painted' }
-    if (proof.kind !== 'PROVEN') return { kind: 'unproven' }
-    // The proof speaks for the render epoch it measured; the mounted rows are
-    // that same epoch. Every segment must sit inside a real row, stay ordered
-    // and reproduce the projected source text from the ACTUAL cells. The
-    // component's bullet/indent offset means a segment can never begin in the
-    // bullet band, and a wrongly shifted one would not recover `safeHit`.
-    let previousRow = -1
-    let previousEndCol = -1
-    const collected: string[] = []
-    for (const segment of proof.segments) {
-      const line = rendered[segment.row]
-      if (line === undefined) return { kind: 'unproven' }
-      const lineWidth = visibleWidth(line)
-      if (segment.row < previousRow) return { kind: 'unproven' }
-      if (segment.row === previousRow && segment.startCol < previousEndCol) return { kind: 'unproven' }
-      if (segment.startCol < 0 || segment.endCol <= segment.startCol || segment.endCol > lineWidth) return { kind: 'unproven' }
-      collected.push(stripTerminalSequences(sliceByColumn(line, segment.startCol, segment.endCol - segment.startCol, true)))
-      previousRow = segment.row
-      previousEndCol = segment.endCol
-    }
-    if (collected.join('') !== safeHit) return { kind: 'unproven' }
-    return { kind: 'proven', segments: proof.segments }
-  }
-
-  /** The proven source regions of one rendered card: renderer-recorded absolute
-   * regions, offset-adjusted PTC sub-call regions, deliverable field regions,
-   * and (for message-kind cards) the whole card as the `message` source region. */
-  private searchSourceRegionsFor(
-    message: TranscriptMessage,
-    renderedLines: readonly string[],
-    subCallRegions: ReadonlyArray<SearchSourceRegion> | undefined,
-    deliverableRegions: ReadonlyArray<SearchSourceRegion> | undefined,
-    thinkingBodyRange: { anchorRow: number; rowStart: number; rowEnd: number } | undefined,
-  ): SearchSourceRegion[] {
-    const renderedLength = renderedLines.length
-    const regions: SearchSourceRegion[] = []
-    if (subCallRegions !== undefined) regions.push(...subCallRegions)
-    const cardRegions = this.transcriptProjection.searchSourceRegionsByMessage.get(message)
-    if (cardRegions !== undefined) regions.push(...cardRegions)
-    if (deliverableRegions !== undefined) regions.push(...deliverableRegions)
-    // Message-kind cards include UI chrome or transformed content, so their
-    // message source stays position-only. Host Thinking starts below its title
-    // when a body row is present; plugin-owned and body-less cards anchor at top.
-    if (message.kind !== 'tool' && message.kind !== 'workflow') {
-      if (message.kind === 'thinking' && thinkingBodyRange !== undefined) {
-        regions.push({ sourceKey: 'message', ...thinkingBodyRange, enumerable: false })
-      } else {
-        regions.push({ sourceKey: 'message', anchorRow: 0, rowStart: 0, rowEnd: renderedLength, enumerable: false })
-      }
-    }
-    // A Tool card's result BODY has no exact channel, but it is still a real
-    // visible surface: a position-only body region (row 0 is the header) lets
-    // the viewport preference land on a body word without claiming proof or
-    // borrowing header/status chrome.
-    if (message.kind === 'tool' && renderedLength > 1) {
-      // The shell command row is CALL presentation, not the result body: a
-      // terminal/local-shell card paints `$ command` (or `PS> command`) at row 1,
-      // so its result body starts at row 2. This is a position-only hint, never
-      // an exact channel; the structural predicate avoids mistaking a result
-      // line that merely STARTS with `$ ` for the call row.
-      const commandRow = isLocalShellCard(message) || terminalCommand(message.name, message.args) !== ''
-      const rowStart = commandRow ? 2 : 1
-      // PTC sub-call rows belong to their own cards/sources, not to the root
-      // result body: clamp the position-only hint before the first sub-call.
-      const subCallStart = subCallRegions?.reduce((min, region) => Math.min(min, region.rowStart), Number.POSITIVE_INFINITY)
-        ?? Number.POSITIVE_INFINITY
-      const rowEnd = Math.min(renderedLength, subCallStart)
-      if (rowEnd > rowStart) {
-        regions.push({
-          sourceKey: transcriptSearchSourceKey({ kind: 'tool-field', field: 'result' }),
-          anchorRow: 0,
-          rowStart,
-          rowEnd,
-          enumerable: false,
-        })
-      }
-    }
-    return regions
-  }
 
   /**
    * The PAINTED action cells of an Assistant card's delivered-files tail
@@ -10220,7 +8486,9 @@ export class TuiApp {
       const workflowHits = workflowInfo === undefined
         ? undefined
         : workflowInfo.hits.map(hit => ({ ...hit, top: hit.top + rendered.length - workflowInfo.total }))
-      const searchPresentation = this.blockSearchPresentation(entry.block, entry.component, rendered, width, subCallRegions, deliverableRegions)
+      const searchPresentation = this.transcriptSearch.blockSearchPresentation(
+        entry.block, entry.component, rendered, width, subCallRegions, deliverableRegions,
+      )
       const searchSelection = searchPresentation.selection
       return {
         ...entry,
@@ -10248,49 +8516,6 @@ export class TuiApp {
 
 
 
-  /** Resolve the CURRENT target's search range against the live viewport. An
-   * auxiliary target carries every eligible visible candidate; prefer one the
-   * user can already see and that the Search overlay does not cover, then fall
-   * back to distance from the viewport centre. Exact/card-anchor targets keep
-   * their proven or anchor geometry unchanged. */
-  private resolveCurrentSearchGeometry(
-    selection: RenderedSearchSelection,
-    blockContentRow: number,
-  ): { range: RenderedSearchScrollRange; segments: readonly PaintedTargetSegment[] | undefined } | undefined {
-    const fallback = selection.scrollRange
-    const candidates = selection.candidateSegments ?? []
-    if (fallback === undefined && candidates.length === 0) return undefined
-    let chosen: AltScreenSearchSegment | undefined = candidates[0]
-    const scroll = this.fullscreenScroll
-    const overlay = this.searchOverlayRect()
-    const viewport = scroll === undefined ? undefined : this.fullscreen?.getPaintedBox(scroll)
-    if (candidates.length > 0 && scroll !== undefined && viewport !== undefined) {
-      const welcome = this.transcriptWelcomeHeight
-      const picked = selectReadableSearchCandidate({
-        viewport,
-        ...(overlay === undefined ? {} : { overlay }),
-        scrollTop: scroll.scrollTop,
-        candidates: candidates.map(segment => ({
-          documentRow: welcome + blockContentRow + segment.row,
-          startCol: segment.startCol,
-          endCol: segment.endCol,
-        })),
-      })
-      if (picked !== undefined) {
-        chosen = {
-          row: picked.documentRow - welcome - blockContentRow,
-          startCol: picked.startCol,
-          endCol: picked.endCol,
-        }
-      }
-    }
-    const startRow = blockContentRow + (chosen?.row ?? fallback!.startRow)
-    const endRow = blockContentRow + (chosen?.row ?? fallback!.endRow)
-    const segments = chosen === undefined
-      ? paintedSegmentsForSelection(selection, blockContentRow)
-      : [{ documentRow: blockContentRow + chosen.row, startCol: chosen.startCol, endCol: chosen.endCol }]
-    return { range: { startRow, endRow }, segments }
-  }
 
   /**
    * Set the agent-busy flag (pi parity): while busy, a single Esc stops
@@ -10338,135 +8563,6 @@ export class TuiApp {
     this.setCompactionPhase(active ? 'summarizing' : 'idle')
   }
 
-  /** Retire the current-epoch search target geometry (range, proven cells and
-   * Source-only notice) as ONE fact: every seam that loses the target must use
-   * this so a stale cell/notice can never scroll or paint for a newer state. */
-  private clearCurrentSearchTargetGeometry(): void {
-    this.currentSearchTranscriptRange = undefined
-    this.currentSearchPaintedSegments = undefined
-    this.searchSourceNotice = undefined
-    this.searchExactChannelAvailable = undefined
-    this.searchSourceSnippetMemo = undefined
-  }
-
-  /** The real overlay rectangle in the SAME 0-based screen units as
-   * `TuiAltScreen.getPaintedBox`. Undefined while the box is hidden or was
-   * never painted. */
-  private searchOverlayRect(): PhysicalRect | undefined {
-    const overlay = this.searchOverlay
-    if (overlay === undefined || overlay.isHidden()) return undefined
-    const bounds = overlay.getBounds()
-    if (bounds === undefined || bounds.width <= 0 || bounds.height <= 0) return undefined
-    return { x: bounds.col, y: bounds.row, width: bounds.width, height: bounds.height }
-  }
-
-  /** Reveal the fullscreen transcript viewport on the current search range.
-   * Reuses the geometry the last rebuild/remeasure already measured (an
-   * ordinary search jump must NOT re-render the whole mounted view). When the
-   * Search overlay and the ScrollView have both really painted, the jump is
-   * solved against those TWO rectangles so a target behind the box is moved out
-   * from under it; otherwise the historical "already visible or one third down"
-   * placement stays in force. Regular mode has no app-owned ScrollView — its
-   * materialized window is the contract. */
-  scrollToSearchTarget(): void {
-    const scroll = this.fullscreenScroll
-    const searchRange = this.currentSearchTranscriptRange
-    if (scroll === undefined || searchRange === undefined) return
-    const viewportHeight = scroll.viewportHeight
-    scroll.updateLayout(this.transcriptContentHeight, viewportHeight, () => this.requestRender())
-    if (viewportHeight <= 0) return
-
-    const before = scroll.scrollTop
-    const welcomeHeight = this.transcriptWelcomeHeight
-    const viewport = this.fullscreen?.getPaintedBox(scroll)
-    const overlay = this.searchOverlayRect()
-    if (viewport !== undefined && overlay !== undefined) {
-      const choice = chooseSearchViewportTop({
-        viewport,
-        overlay,
-        currentScrollTop: before,
-        maxScrollTop: Math.max(0, this.transcriptContentHeight - viewportHeight),
-        targetRows: { start: welcomeHeight + searchRange.startRow, end: welcomeHeight + searchRange.endRow },
-        segments: this.currentSearchPaintedSegments ?? [],
-      })
-      if (choice.scrollTop !== before) scroll.scrollTo(choice.scrollTop, { disableFollow: true })
-    } else {
-      const targetStart = welcomeHeight + searchRange.startRow
-      const targetEnd = welcomeHeight + searchRange.endRow
-      const visibleBottom = before + viewportHeight - 1
-      if (!(targetStart >= before && targetEnd <= visibleBottom)) {
-        scroll.scrollTo(Math.max(0, targetStart - Math.floor(viewportHeight / 3)), { disableFollow: true })
-      }
-    }
-    // The box that painted this jump may have been a frame old (the Source-only
-    // notice can change the box height), so one correction is allowed on the
-    // next REAL frame; it re-solves with those boxes and never recurses.
-    this.registerSearchOcclusionCorrection()
-  }
-
-  /** Record the ONE post-paint correction allowed for the current navigation.
-   * Only an explicit navigation (or a resize) reaches here; a passive
-   * projection/stream/scroll repaint never does. */
-  private registerSearchOcclusionCorrection(): void {
-    const overlay = this.searchOverlay
-    const screen = this.fullscreen
-    const component = this.searchComponent
-    if (overlay === undefined || screen === undefined || component === undefined) return
-    const scope = component.getScope()
-    const query = scope === 'full' ? this.searchTarget?.query : this.renderedViewSearch?.query
-    if (query === undefined) return
-    this.pendingSearchOcclusionCorrection = {
-      screen,
-      overlay,
-      scope,
-      query,
-      presentationRevision: this.searchPresentationRevision,
-      viewIndex: this.renderedViewSearch?.currentIndex ?? -1,
-      columns: this.terminal.columns,
-      termRows: this.terminal.rows,
-    }
-  }
-
-  /** Consume the pending correction against the frame that just painted: only
-   * the same screen/overlay/scope/query/selection epoch may move the viewport,
-   * and at most once. A mismatch only retires the eligibility. */
-  private applyPendingSearchOcclusionCorrection(): boolean {
-    const pending = this.pendingSearchOcclusionCorrection
-    if (pending === undefined) return false
-    this.pendingSearchOcclusionCorrection = undefined
-    if (this.fullscreen !== pending.screen
-      || this.searchOverlay !== pending.overlay
-      || this.searchComponent?.getScope() !== pending.scope
-      || pending.overlay.isHidden()
-      || this.terminal.columns !== pending.columns
-      || this.terminal.rows !== pending.termRows
-      || !this.overlayBroker.isOnlyVisibleModal(pending.overlay)
-      || this.searchPresentationRevision !== pending.presentationRevision
-      || (this.renderedViewSearch?.currentIndex ?? -1) !== pending.viewIndex) return false
-    const query = pending.scope === 'full' ? this.searchTarget?.query : this.renderedViewSearch?.query
-    if (query !== pending.query) return false
-    const scroll = this.fullscreenScroll
-    const searchRange = this.currentSearchTranscriptRange
-    const viewport = scroll === undefined ? undefined : pending.screen.getPaintedBox(scroll)
-    const overlay = this.searchOverlayRect()
-    if (scroll === undefined || searchRange === undefined || viewport === undefined || overlay === undefined) return false
-    if (scroll.viewportHeight <= 0) return false
-    const before = scroll.scrollTop
-    const welcomeHeight = this.transcriptWelcomeHeight
-    const choice = chooseSearchViewportTop({
-      viewport,
-      overlay,
-      currentScrollTop: before,
-      maxScrollTop: Math.max(0, this.transcriptContentHeight - scroll.viewportHeight),
-      targetRows: { start: welcomeHeight + searchRange.startRow, end: welcomeHeight + searchRange.endRow },
-      segments: this.currentSearchPaintedSegments ?? [],
-    })
-    if (choice.scrollTop === before) return false
-    this.searchPresentationDiagnostics.occlusionCorrections += 1
-    scroll.scrollTo(choice.scrollTop, { disableFollow: true })
-    return true
-  }
-
   /** Discard any open scroll-profiler frame window WITHOUT emitting. Called
    * by every seam that terminates or pauses the paint loop (fullscreen
    * swap/exit, external-editor suspend, stop, dispose): the suspended
@@ -10487,7 +8583,7 @@ export class TuiApp {
    * `ImageThumbnail` render-request wiring MUST go through here. */
   private settleThumbnailRender(): void {
     this.fullscreenRowsDirty = true
-    this.searchQualificationEpoch += 1
+    this.transcriptSearch.bumpQualificationEpoch()
     // A pixel settle changes an image body's painted geometry. On the
     // fullscreen surface the scroll view can otherwise consider the frame
     // unchanged, so force the repaint that publishes the new row map/hits.
@@ -10888,7 +8984,7 @@ export class TuiApp {
       // A resize re-wraps every block at the new width: the committed row
       // geometry cannot survive it even when no rebuild ran yet.
       this.fullscreenRowsDirty = true
-      this.searchQualificationEpoch += 1
+      this.transcriptSearch.bumpQualificationEpoch()
     }
     const scroll = this.fullscreenScroll
     const paintedHeight = (component: Component): number => this.fullscreen?.getPaintedBox(component)?.height ?? 0
@@ -10960,10 +9056,8 @@ export class TuiApp {
     // A resize re-wraps the transcript and may move the overlay: the current
     // target gets ONE re-solve against the new real boxes, and only while a
     // Search target still exists. No target, no scroll.
-    if (resized && this.searchOverlay !== undefined && this.currentSearchTranscriptRange !== undefined) {
-      this.registerSearchOcclusionCorrection()
-    }
-    if (this.applyPendingSearchOcclusionCorrection()) this.requestRender()
+    if (resized) this.transcriptSearch.registerSearchOcclusionCorrection()
+    if (this.transcriptSearch.applyPendingSearchOcclusionCorrection()) this.requestRender()
     if (this.scrollProfiler.enabled && this.scrollFramePending) {
       const now = performance.now()
       this.scrollProfiler.emit({
@@ -10980,7 +9074,7 @@ export class TuiApp {
         viewport: scroll?.viewportHeight ?? 0,
         scrollTop: scroll?.scrollTop ?? 0,
         preset: this.displayPreset(),
-        searchActive: this.searchOverlay !== undefined || this.searchOpening !== undefined,
+        searchActive: this.transcriptSearch.isSearching() || this.transcriptSearch.isOpeningSearch(),
       })
       this.scrollFramePending = false
     }
@@ -12182,7 +10276,7 @@ export class TuiApp {
       // arms a removal gesture against the submitted document.
       if (!this.draftWriteAdmitted()) return
       if (this.activeQuestions !== undefined || this.approvals.isActive()) return
-      if (this.overlayBlocksTranscriptPointer() || this.searchOverlayCoversCell(x, y)) return
+      if (this.overlayBlocksTranscriptPointer() || this.transcriptSearch.searchOverlayCoversCell(x, y)) return
       const row = y - preview.top
       const remove = preview.removes.find(candidate =>
         candidate.row === row
@@ -12319,7 +10413,7 @@ export class TuiApp {
     // that actually covers the cell owns the press instead.
     const viewerBack = snapshot.viewerBack
     if (viewerBack !== undefined && y === viewerBack.top && x < viewerBack.cells
-      && !this.searchOverlayCoversCell(x, y)) {
+      && !this.transcriptSearch.searchOverlayCoversCell(x, y)) {
       this.pointerGesture = {
         kind: 'fullscreen-cell',
         gesture: {
@@ -12400,21 +10494,7 @@ export class TuiApp {
    * hidden) — blocks exactly as before. */
   private overlayBlocksTranscriptPointer(): boolean {
     if (!this.overlayBroker.hasVisibleModalOverlay()) return false
-    return !this.overlayBroker.isOnlyVisibleModal(this.searchOverlay)
-  }
-
-  /** Whether the passthrough transcript-search overlay ACTUALLY covers one
-   *  screen cell in its last rendered frame. The search box is the ONE modal
-   *  that lets background pointer gestures through, so a fullscreen `‹ back`
-   *  click must obey its real hit instead of piercing a box drawn over the
-   *  navigation cells (viewer UX plan §6.2). */
-  private searchOverlayCoversCell(x: number, y: number): boolean {
-    const overlay = this.searchOverlay
-    if (overlay === undefined || overlay.isHidden()) return false
-    const bounds = overlay.getBounds()
-    if (bounds === undefined || bounds.width <= 0 || bounds.height <= 0) return false
-    return y >= bounds.row && y < bounds.row + bounds.height
-      && x >= bounds.col && x < bounds.col + bounds.width
+    return !this.transcriptSearch.searchOverlayIsOnlyVisibleModal()
   }
 
   private handleFullscreenClick(x: number, y: number): void {
@@ -12444,7 +10524,7 @@ export class TuiApp {
       this.clearPointerGestureIf('draft-preview')
       if (pressedPreview.viewerGeneration !== this.viewerGeneration) return
       if (this.activeQuestions !== undefined || this.approvals.isActive()) return
-      if (this.overlayBlocksTranscriptPointer() || this.searchOverlayCoversCell(x, y)) return
+      if (this.overlayBlocksTranscriptPointer() || this.transcriptSearch.searchOverlayCoversCell(x, y)) return
       const preview = this.draftPreviewHitAt(y)
       if (preview === undefined) return
       if (preview.columns !== pressedPreview.columns || preview.termRows !== pressedPreview.termRows) return
@@ -12653,7 +10733,7 @@ export class TuiApp {
       const subject = this.statusStore.snapshot().view.subject
       if ((subject.kind !== 'subagent' && subject.kind !== 'side') || subject.id !== viewerBack.subjectId) return
       if (x >= viewerBack.cells || x >= this.viewerSubjectBarNavigationCells) return
-      if (this.searchOverlayCoversCell(x, y)) return
+      if (this.transcriptSearch.searchOverlayCoversCell(x, y)) return
       this.lastEscapeAt = undefined
       if (this.events.onViewerBack !== undefined) this.events.onViewerBack()
       else this.events.onSingleEscape?.()
@@ -13050,16 +11130,7 @@ export class TuiApp {
     // The temporary search presentation is session-scoped too: a switched-in
     // session must never inherit the old session's reveal/highlight or hold
     // its message objects.
-    if (this.searchTarget !== undefined) {
-      this.searchTarget = undefined
-      this.searchRevealGranted = false
-      this.searchRevealHostOwned = false
-      this.searchPresentationRevision += 1
-      this.clearCurrentSearchTargetGeometry()
-      this.pendingSearchOcclusionCorrection = undefined
-    }
-    this.searchSuppressedSubCalls.clear()
-    this.searchMatchMessages = new Set()
+    this.transcriptSearch.clearSessionOverrides()
     // A session switch is a pointer-gesture boundary too.
     this.clearFullscreenPointerGestures()
     this.fullscreenPaintSnapshot = undefined
@@ -13821,7 +11892,7 @@ export class TuiApp {
     // inside the scroll content: `transcriptWelcomeHeight`, the fullscreen row
     // map and the scroll anchor all ride the measurement).
     if (this.welcomeCard.setHidden(presentation !== undefined)) {
-      this.searchQualificationEpoch += 1
+      this.transcriptSearch.bumpQualificationEpoch()
       this.transcriptProjection.refreshMessageRows()
       this.requestRender()
     }
@@ -16151,7 +14222,7 @@ export class TuiApp {
     if (this.workspaceLeaseHost.hasActiveWorkspace()) return false
     if (this.taskQuick.focused) return false
     if (this.viewerMode !== undefined || this.sideMode !== undefined) return false
-    if (this.searchOverlay !== undefined) return false
+    if (this.transcriptSearch.isSearching()) return false
     if (this.keybindings.leaderMachine()?.pending === true) return false
     return true
   }
@@ -16946,7 +15017,9 @@ export class TuiApp {
     const expanded = this.transcriptDisclosure.toggleThinkingExpandedValue()
     // An explicit collapse of the Thinking DETAIL revokes the temporary search
     // reveal of a Thinking target (an expand keeps it redundant).
-    if (!expanded && this.searchTarget?.message.kind === 'thinking') this.suppressSearchReveal()
+    if (!expanded && this.transcriptSearch.currentSearchTarget()?.message.kind === 'thinking') {
+      this.transcriptSearch.suppressSearchReveal()
+    }
     this.transcriptProjection.rebuildMessages()
     return expanded
   }
@@ -19009,23 +17082,6 @@ export class TuiApp {
    * bounded width-aware body preview and the subject-derived waiting line. */
   private pendingContextComponentFor(row: PendingContextRow): PendingContextComponent {
     return new PendingContextComponent(row.text, this.queueRunning, this.iconStyle)
-  }
-
-  /**
-   * Whether the CURRENT search reveal's latched affordance is still usable.
-   * Separate from {@link userDisclosureAffordanceAvailable} because the grant
-   * kind matters: a `key` grant must not silently become a fullscreen click
-   * reveal after the key is disabled.
-   */
-  private userRevealAffordanceAvailable(): boolean {
-    if (!this.messageFoldDisclosureAvailable()) return false
-    if (this.searchRevealAffordance === 'fullscreen') {
-      return this.fullscreen !== undefined || this.keybindings.keyHint('app.transcript.toggleExpand') !== ''
-    }
-    if (this.searchRevealAffordance === 'key') {
-      return this.keybindings.keyHint('app.transcript.toggleExpand') !== ''
-    }
-    return false
   }
 
   /** Whether the long-user fold has a usable expand affordance on THIS

@@ -155,7 +155,6 @@ test('rendered View: an occurrence under the Search box moves out, while a left-
       text: `alpha ${from + index}\nbeta ${from + index}`,
     }))
   const internals = (app: TuiApp): {
-    searchOverlay?: { getBounds(): { row: number; col: number; width: number; height: number } | undefined }
     fullscreen?: { getPaintedBox(component: unknown): { x: number; y: number; width: number; height: number } | undefined }
     fullscreenScroll?: { scrollTop: number; scrollTo(top: number, options?: object): void }
   } => app as unknown as never
@@ -180,7 +179,7 @@ test('rendered View: an occurrence under the Search box moves out, while a left-
       assert.deepEqual(app.setRenderedViewSearchQuery('needle'), { currentIndex: 0, count: 1 },
         'the mounted rendered occurrence is the View authority')
       await vt.waitForRender()
-      const bounds = internals(app).searchOverlay?.getBounds()
+      const bounds = app.searchOverlayForTest()?.getBounds()
       assert.ok(bounds !== undefined, 'the View Search overlay is painted')
       const viewport = internals(app).fullscreen?.getPaintedBox(internals(app).fullscreenScroll)
       assert.ok(viewport !== undefined, 'the transcript ScrollView is painted')
