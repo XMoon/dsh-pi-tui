@@ -113,12 +113,15 @@
  *      composition root in any static, type-only, type-query, `require` or
  *      literal value-dynamic spelling: a surface receives an injected narrow
  *      contract instead of reaching back into the app root.
- *  14. (Phase 1A) `src/tui-app.ts` must not import the 13 hosted overlay /
- *      picker modules that moved completely into
- *      `src/tui/surface/overlays/**` (exact resolved paths: static, type-only,
- *      re-export, type-query, `require` and literal value-dynamic spellings).
- *      The facade composes those surfaces through the hosted overlay owners;
- *      the modules deliberately retained for later phases (`tui/panels/*`,
+ *  14. (Phase 1A/1B) `src/tui-app.ts` must not import the 20 hosted overlay /
+ *      picker / workspace-viewer modules whose TuiApp usage moved completely
+ *      into the hosted overlay/workspace modules under `src/tui/surface/**`
+ *      (exact resolved paths: static, type-only, re-export, type-query,
+ *      `require` and literal value-dynamic spellings). The facade composes
+ *      those surfaces through the hosted overlay/workspace owners; the modules
+ *      deliberately retained
+ *      for later phases (`tui/panels/approval-dialog.ts`,
+ *      `tui/panels/task-quick-accessory.ts`, `tui/panels/history-panel.ts`,
  *      `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
  *      `tui/timeline/format.ts`, `tui/timeline/receipt-presentation.ts`) stay
  *      importable.
@@ -405,12 +408,14 @@ export function isDomainTranscriptSubtree(srcRel) {
 }
 
 /**
- * Phase 1A: the 13 hosted overlay / picker modules that move COMPLETELY out of
- * `src/tui-app.ts` into `src/tui/surface/overlays/**`. Their state and
- * rendering are owned by the hosted overlay hosts, so the composition root
- * composes the hosts and never imports these targets again. The set is exact
- * (no name prefixes): modules deliberately retained for later phases
- * (`tui/panels/*`, `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
+ * Phase 1A/1B: the 20 hosted overlay / picker / workspace-viewer modules that
+ * move COMPLETELY out of `src/tui-app.ts` into `src/tui/surface/**`. Their
+ * state and rendering are owned by the hosted overlay/workspace hosts, so the
+ * composition root composes the hosts and never imports these targets again.
+ * The set is exact (no name prefixes): modules deliberately retained for later
+ * phases (`tui/panels/approval-dialog.ts`,
+ * `tui/panels/task-quick-accessory.ts`, `tui/panels/history-panel.ts`,
+ * `tui/queue/dock-queue.ts`, `tui/worktree/dock-worktree.ts`,
  * `tui/timeline/format.ts`, `tui/timeline/receipt-presentation.ts`) stay
  * importable.
  */
@@ -428,6 +433,13 @@ export const TUI_APP_HOSTED_OVERLAY_TARGETS = new Set([
   'tui/worktree/worktree-panel.ts',
   'tui/timeline/timeline-panel.ts',
   'tui/interaction/exit-choice.ts',
+  'tui/panels/job-inspector-panel.ts',
+  'tui/panels/output-viewer-panel.ts',
+  'tui/panels/session-workspace-panel.ts',
+  'tui/panels/settings-workspace-panel.ts',
+  'tui/schedule/workspace-panel.ts',
+  'tui/components/media/image-workspace.ts',
+  'tui/components/media/svg-viewer.ts',
 ])
 
 /**
@@ -756,17 +768,18 @@ export const ARCHITECTURE_RULES = [
     checksBareDynamicImport: true,
   },
   {
-    // Phase 1A: the hosted overlay / picker state moved out of the facade into
-    // `src/tui/surface/overlays/**`. Once a module is completely migrated with
-    // zero residual facade imports, `src/tui-app.ts` must reach it only through
-    // its hosted overlay owner; a direct static, type-only or literal-dynamic
+    // Phase 1A/1B: the hosted overlay/picker/workspace state moved out of the
+    // facade into `src/tui/surface/**`. Once a module is completely migrated
+    // with zero residual facade imports, `src/tui-app.ts` must reach it only
+    // through its hosted owner; a direct static, type-only or literal-dynamic
     // edge would silently re-couple the facade to the migrated mechanics. The
     // forbidden targets are exact resolved module paths, so retained modules
-    // (`tui/panels/*`, dock/format/receipt-presentation owners) stay importable.
+    // (approval/task-quick/history panels, dock/format/receipt-presentation
+    // owners) stay importable.
     id: 'tui-app-imports-hosted-overlays',
     message:
-      'src/tui-app.ts must not import the hosted overlay/picker modules migrated to src/tui/surface/overlays/** '
-      + '(compose them through the hosted overlay hosts instead)',
+      'src/tui-app.ts must not import the hosted overlay/workspace modules migrated to src/tui/surface/** '
+      + '(compose them through the hosted overlay/workspace hosts instead)',
     applies: (srcRel) => srcRel === 'tui-app.ts',
     forbids: (resolved) => TUI_APP_HOSTED_OVERLAY_TARGETS.has(resolved),
     checksValueDynamicImport: true,

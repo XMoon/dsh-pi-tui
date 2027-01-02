@@ -121,15 +121,7 @@ export {
   type ApprovalOutcome,
   type ApprovalPromptRequest,
 } from './tui/panels/approval-dialog.ts'
-import {
-  OUTPUT_VIEWER_MAX_HEIGHT,
-  OUTPUT_VIEWER_WIDTH,
-  type OutputViewerBar,
-  OutputViewerPanel,
-} from './tui/panels/output-viewer-panel.ts'
 import { ImageThumbnail } from './tui/components/media/image-thumbnail.ts'
-import { ImageWorkspacePanel } from './tui/components/media/image-workspace.ts'
-import type { SvgViewerSource } from './tui/components/media/svg-viewer.ts'
 import type { ImageAttachmentRefLike } from './domain/media/types.ts'
 import type { DeliveredFilesSnapshot } from './domain/deliverables/catalog.ts'
 import { DraftImagePreview, DRAFT_PREVIEW_COMPACT_WIDTH, DRAFT_PREVIEW_MAX_ROWS, type DraftPreviewRemoveHit } from './tui/components/media/draft-image-preview.ts'
@@ -153,21 +145,10 @@ import type {
   SessionHubOpenOptions,
 } from './app/surface/session-hub-presentation-port.ts'
 import { planTaskQuickLayout, TaskQuickAccessory } from './tui/panels/task-quick-accessory.ts'
-import { JobInspectorPanel } from './tui/panels/job-inspector-panel.ts'
-import {
-  SettingsWorkspacePanel,
-  type SettingsWorkspaceSource,
-} from './tui/panels/settings-workspace-panel.ts'
-import { SessionWorkspacePanel, type SessionWorkspacePanelHost } from './tui/panels/session-workspace-panel.ts'
-import { ScheduleWorkspacePanel } from './tui/schedule/workspace-panel.ts'
-import type {
-  SessionInspectorSelection,
-} from './app/command/session-browser-presentation.ts'
 import { SESSION_ARCHIVE_ANSWER_REFUSED_NOTICE } from './app/command/session-archive-action.ts'
 import { recordClientCommandErrorNotice } from './app/command/client-command-registry.ts'
-import type { ScheduleWorkspaceSnapshot } from './app/schedule/presentation.ts'
 import type { TaskPanelItem } from './app/surface/task-presentation.ts'
-import type { JobInspectorState, TaskBrowserViewState } from './app/surface/task-runtime.ts'
+import type { TaskBrowserViewState } from './app/surface/task-runtime.ts'
 import type { TaskBrowserSummary } from './app/surface/task-browser-runtime.ts'
 import type { StatusStore } from './domain/status/store.ts'
 import type { DisplayState, DisplayPreset, DisplayPresetApplyResult } from './domain/display/preset.ts'
@@ -383,13 +364,17 @@ import { formatBytes } from './domain/media/format.ts'
 import type { RendererRegistry } from './extension/internal/renderer-registry.ts'
 import { OverlayBroker } from './tui/interaction/overlay-broker.ts'
 import { HostedOverlayRegistry, type OverlayMountHost } from './tui/surface/kernel/hosted-overlay-registry.ts'
+import { WorkspaceLeaseHost } from './tui/surface/kernel/workspace-lease-host.ts'
 import {
   ActionCardsHost,
   DockOverlaysHost,
+  MediaViewersHost,
   PickersHost,
   SessionHubOverlayHost,
+  WorkspaceLaunchers,
   type ActionCardOverlayInitial,
   type DeliveredFilesOpenIntent,
+  type SettingsWorkspaceSource,
   type TeamDisableConfirmationRequest,
 } from './tui/surface/overlays/index.ts'
 import { EditorSeatMount } from './tui/interaction/editor-seat.ts'
@@ -429,7 +414,6 @@ import type {
   HistoryOpenScope,
   JobInspectorHandle,
   JobInspectorOpenOptions,
-  JobWorkspaceRecord,
   LeftWorkspaceArm,
   LocalShellEntry,
   MessageComponentEntry,
@@ -495,7 +479,6 @@ import type {
   WorkPreparingOwner,
   WorkflowAction,
   WorkflowHit,
-  WorkspaceLeasePanel,
   WorkspaceLeaseRecord,
 } from './tui/app/types.ts'
 
@@ -539,7 +522,6 @@ import {
   FOCUS_ANCHOR_TOP_PADDING,
   FOLDED_COMMAND_LINES,
   FOLDED_DIFF_LINES,
-  JOB_COPY_UNAVAILABLE_NOTICE,
   JOB_LOCAL_FIND_RESERVED_KEYS,
   MAX_SETTLED_LOCAL_SHELL_CARDS,
   MIN_RECOGNIZABLE_TITLE_CONTENT_CELLS,
@@ -1089,7 +1071,10 @@ export class TuiApp {
     // workspace replaces the return surface for the whole lease, so binding the
     // stopped return screen would query a screen nobody reads from.
     const screen: SixelScreenObservation =
-      this.workspaceLease?.screen ?? this.jobWorkspace?.screen ?? this.fullscreen ?? this.tui
+      this.workspaceLeaseHost.currentWorkspaceLease()?.screen
+      ?? this.workspaceLeaseHost.currentJobWorkspace()?.screen
+      ?? this.fullscreen
+      ?? this.tui
     graphics.observeScreen(screen, this.terminal.columns, this.terminal.rows)
   }
   /** The extension surface host (M2), when the runner attached one. */
@@ -1319,12 +1304,6 @@ export class TuiApp {
   /** The transient first-Press latch of {@link EditorWorkspaceEntryControl}. */
   private leftWorkspaceArm: LeftWorkspaceArm | undefined
   /**
-   * One-shot callbacks armed by Alt+W: the Session Workspace close (or a
-   * blocking-owner pre-emption) releases the root navigation hold. A set keeps
-   * the close path independent of the lease's own `onClose`.
-   */
-  private readonly workspaceCloseHooks = new Set<() => void>()
-  /**
    * M3-3B final-answer enrichment: the authoritative settled answers of one
    * timed `ask_user_question` call (the `userQuestions.settled` projection),
    * keyed by the card's `callId`. A timed-out call's own tool result records
@@ -1533,34 +1512,6 @@ export class TuiApp {
   /** One-shot authorization consumed by setFullscreen at the call boundary. */
   private temporarySearchReaderTransitionPermit = false
   private fullscreenTransitionDepth = 0
-  /**
-   * The ONE current Job workspace lease (Phase 3B / B1-A), or undefined. Its
-   * `screen` is the physical owner while it is set: `activeScreen` derives the
-   * whole render/input/focus arbitration from THIS record, so no parallel
-   * `isJobOpen` boolean can disagree with the physical owner.
-   */
-  private jobWorkspace: JobWorkspaceRecord | undefined
-  /**
-   * The ONE current Settings workspace lease (Phase 3B / B2-A), or undefined.
-   * It is MUTUALLY EXCLUSIVE with `jobWorkspace`: the two share one screen-lease
-   * freeze latch and one `activeScreen` derivation, so no two physical owners
-   * can ever coexist.
-   */
-  private workspaceLease: WorkspaceLeaseRecord | undefined
-  /**
-   * Nesting depth of the windows that refuse a NEW workspace screen lease
-   * (Job OR Settings) even though the surface is not disposed. Two kinds of
-   * window push it: a stop/suspend transition (the surface is between that stop
-   * and its paired start, and a lease opened by a synchronous callback would
-   * outlive the stop), and a blocking owner's (Question/Approval/Save) own
-   * commit window (it abandons a workspace FIRST, and a lease opened by a
-   * callback during that abandonment would coexist with the blocking owner — a
-   * workspace itself refuses to lease while a blocking modal is active). A
-   * DEPTH, not a latch, so an inner window (a stop raised inside an `$EDITOR`
-   * suspend) cannot release an outer one. It never claims the physical owner; it
-   * only withholds NEW leases.
-   */
-  private workspaceLeaseFreezeDepth = 0
   /** The fullscreen mouse-wheel step (transcript lines per wheel event).
    * A Client runtime preference: the fork's `wheelScrollLines` is a
    * constructor-time alt-screen option, so this value feeds the NEXT
@@ -1716,9 +1667,12 @@ export class TuiApp {
   private readonly sessionHubHost: SessionHubOverlayHost
   private readonly dockOverlays: DockOverlaysHost
   private readonly pickersHost: PickersHost
-  /** Client-local editor panels need explicit disposal when the physical
-   * overlay stack is torn down for a screen swap or final surface dispose. */
-  private readonly keybindingEditorPanels = new Set<Component>()
+  /** Single owner of the temporary workspace screen lease and lifecycle. */
+  private readonly workspaceLeaseHost: WorkspaceLeaseHost
+  /** Job / Settings / Session / Schedule workspace launchers + tracked editors. */
+  private readonly workspaceLaunchers: WorkspaceLaunchers
+  /** Image / SVG / Output viewer launches and the SVG viewer source fence. */
+  private readonly mediaViewersHost: MediaViewersHost
   /** M8: still-owned plugin overlay leases (closed by the final dispose —
    * plan §13.3: leases are generation-scoped). */
   private readonly extensionOverlayLeases = new Set<import('./extension/public-types.ts').TuiOverlayHandle>()
@@ -2179,8 +2133,6 @@ export class TuiApp {
   /** Bumped on every session-subject replacement: the ONE visual epoch every
    * handle, selection, copy receipt and viewer fence is compared against. */
   private visualEpoch = 0
-  /** The open SVG viewer's source fence: the exact handle it was opened for. */
-  private svgViewerFence: { readonly handle: TranscriptVisualHandle } | undefined
   /** Transient collector of the occurrences produced while one message
    * component is built; consumed by `buildMessage`. */
   private capturedImageOccurrences: TranscriptImageOccurrence[] | undefined
@@ -2728,9 +2680,10 @@ export class TuiApp {
         // so the global Transcript search handler is never entered (and no
         // fork search overlay is opened) — the leader completion is not a
         // "dispatch then repair" path.
+        const jobWorkspace = this.workspaceLeaseHost.currentJobWorkspace()
         if ((action === 'app.transcript.search' || action === 'app.transcript.search.view')
-          && this.jobWorkspace !== undefined) {
-          this.jobWorkspace.panel.openFind()
+          && jobWorkspace !== undefined) {
+          jobWorkspace.panel.openFind()
           return true
         }
         // A response modal may arm the shared leader machine, but only the
@@ -3314,7 +3267,7 @@ export class TuiApp {
         }),
         viewer: () => this.viewerMode,
         canInspectViewerQueue: childSessionId => this.events.canInspectViewerQueue?.(childSessionId) === true,
-        hasBlockingModalOrWorkspace: () => this.jobWorkspace !== undefined || this.workspaceLease !== undefined
+        hasBlockingModalOrWorkspace: () => this.workspaceLeaseHost.hasActiveWorkspace()
           || this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
         hasOpenModelPicker: () => this.pickersHost.hasOpenModelPicker(),
         onOpenQueue: initialItemId => this.events.onOpenQueue?.(initialItemId),
@@ -3430,6 +3383,104 @@ export class TuiApp {
       onFirstPaint: () => {
         if (this.taskQuick.getItems().length > 0) this.renderFooter()
       },
+    })
+    // Phase 1B: compose the workspace lease kernel and its two surface hosts
+    // after the shared screen, presentation, theme, overlay and task-quick
+    // primitives exist. Neither host receives `this`; both get narrow callbacks.
+    this.workspaceLeaseHost = new WorkspaceLeaseHost({
+      terminal: this.terminal,
+      tui: this.tui,
+      fullscreen: () => this.fullscreen,
+      activeScreen: () => this.activeScreen,
+      altScreenImageProtocol: () => this.altScreenImageProtocol,
+      sixelScreenPort: () => sixelScreenPortOf(this.graphics),
+      copySelection: () => this.copySelection,
+      wheelScrollLines: () => this.wheelScrollLines,
+      isDisposed: () => this.disposed,
+      blockingModalActive: () => this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
+      taskQuick: {
+        focused: () => this.taskQuick.focused,
+        leave: () => this.leaveTaskQuick(),
+      },
+      closeTransientOverlays: () => {
+        this.dockOverlays.closeWorktreeControllerOverlay()
+        this.dockOverlays.closeTimelineControllerOverlay()
+        this.dockOverlays.closeQueueInspector()
+      },
+      clearFullscreenPointerGestures: () => this.clearFullscreenPointerGestures(),
+      presentation: {
+        leave: () => this.terminalPresentation.leaveTerminalPresentation(),
+        enter: () => this.terminalPresentation.enterTerminalPresentation(),
+        invalidateAutoThemeObservation: () => this.themeController.invalidateAutoThemeObservation(),
+        isTrackingTerminalTheme: () => this.themeController.isTrackingTerminalTheme(),
+        completeScreenHandoff: () => this.themeController.completeScreenHandoff(),
+        refreshSchemeRegistrations: () => this.refreshSchemeRegistrations(),
+      },
+      requestRender: (force) => this.requestRender(force),
+      routeInput: (data) => this.routeInput(data),
+      protocolSinkFence: (data) => this.protocolSinkFence(data),
+      routeTerminalSettlementFailure: (label, error) => this.routeTerminalSettlementFailure(label, error),
+      currentNotice: () => this.currentNotice(),
+      runOwned: () => this.events.runOwned,
+      notify: (text, kind) => this.notify(text, kind),
+    })
+    this.workspaceLaunchers = new WorkspaceLaunchers({
+      workspaceHost: this.workspaceLeaseHost,
+      terminal: this.terminal,
+      tui: this.tui,
+      fullscreen: () => this.fullscreen,
+      activeScreen: () => this.activeScreen,
+      altScreenImageProtocol: () => this.altScreenImageProtocol,
+      sixelScreenPort: () => sixelScreenPortOf(this.graphics),
+      copySelection: () => this.copySelection,
+      wheelScrollLines: () => this.wheelScrollLines,
+      isDisposed: () => this.disposed,
+      blockingModalActive: () => this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
+      taskQuick: {
+        focused: () => this.taskQuick.focused,
+        leave: () => this.leaveTaskQuick(),
+      },
+      closeTransientOverlays: () => {
+        this.dockOverlays.closeWorktreeControllerOverlay()
+        this.dockOverlays.closeTimelineControllerOverlay()
+        this.dockOverlays.closeQueueInspector()
+      },
+      clearFullscreenPointerGestures: () => this.clearFullscreenPointerGestures(),
+      presentation: {
+        leave: () => this.terminalPresentation.leaveTerminalPresentation(),
+        enter: () => this.terminalPresentation.enterTerminalPresentation(),
+        invalidateAutoThemeObservation: () => this.themeController.invalidateAutoThemeObservation(),
+        isTrackingTerminalTheme: () => this.themeController.isTrackingTerminalTheme(),
+        completeScreenHandoff: () => this.themeController.completeScreenHandoff(),
+        refreshSchemeRegistrations: () => this.refreshSchemeRegistrations(),
+      },
+      requestRender: (force) => this.requestRender(force),
+      routeInput: (data) => this.routeInput(data),
+      protocolSinkFence: (data) => this.protocolSinkFence(data),
+      runOwned: () => this.events.runOwned,
+      notify: (text, kind) => this.notify(text, kind),
+      resolveKey: data => this.keybindings.resolve(data, this.keybindingContext()),
+      keysFor: action => this.keybindings.keysFor(action),
+      leaderKeysFor: action => this.keybindings.leaderKeysFor(action),
+      leaderKey: () => this.keybindings.leaderMachine()?.leaderKey,
+    })
+    this.mediaViewersHost = new MediaViewersHost(this.overlayMountHost, {
+      workspaceHost: this.workspaceLeaseHost,
+      mountedImageOccurrences: () => this.mountedImageOccurrences(),
+      mountedImageOccurrence: (message, imageIndex) => this.mountedImageOccurrence(message, imageIndex),
+      identityToken: target => this.identityToken(target),
+      imageLoader: this.imageLoader,
+      svgRasterLoader: this.svgRasterLoader,
+      graphics: this.graphics,
+      imageProtocolPreference: this.imageProtocolPreference,
+      imageTheme: this.imageTheme,
+      hasBlockingModal: () => this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined,
+      visualSourceCurrent: handle => this.visualSourceCurrent(handle),
+      clearVisualSelection: () => { this.visualSelection = undefined },
+      copyVisualPayload: handle => this.copyVisualPayload(handle),
+      notify: (text, kind) => this.notify(text, kind),
+      requestRender: (force) => this.requestRender(force),
+      taskStopKeyHint: () => this.keybindings.keyHint('tasks.stop'),
     })
     this.editorSeat = new EditorSeatMount()
     this.editorSeat.replace(this.editor)
@@ -3698,9 +3749,9 @@ export class TuiApp {
     // owner. Leave the workspace first (the SAME close path Esc uses, restoring
     // the surface the user was in), then suspend that surface. The exclusive
     // operation owns the lease freeze across suspend, external work and resume.
-    this.jobWorkspace?.close()
+    this.workspaceLeaseHost.currentJobWorkspace()?.close()
     if (this.disposed || this.surfaceStopped) return
-    this.workspaceLease?.close()
+    this.workspaceLeaseHost.currentWorkspaceLease()?.close()
     if (this.disposed || this.surfaceStopped) return
     this.keybindings.cancelLeader()
     this.clearExitConfirmation()
@@ -3798,7 +3849,7 @@ export class TuiApp {
     this.themeController.invalidateAutoThemeObservation()
     this.temporarySearchReaderReturnToRegular = false
     this.temporarySearchReaderTransitionPermit = false
-    this.workspaceLeaseFreezeDepth += 1
+    this.workspaceLeaseHost.freezeWorkspaceLeases()
     // The stop is a terminal-ownership transition: NEW workspace leases are
     // refused for its whole duration, so a synchronous callback run by the
     // workspace close below cannot mint a screen that would outlive the stop. The
@@ -3824,8 +3875,8 @@ export class TuiApp {
       // cancellations or the scheme cleanup. A close that synchronously restores
       // the return surface only re-asserts presentation, which the
       // `leaveTerminalPresentation` closing step below releases again.
-      () => this.jobWorkspace?.close(),
-      () => this.workspaceLease?.close(),
+      () => this.workspaceLeaseHost.currentJobWorkspace()?.close(),
+      () => this.workspaceLeaseHost.currentWorkspaceLease()?.close(),
       () => this.closeTranscriptSearch('surface-change'),
       () => this.clearNotify(),
       // Issue #8: the exit-confirmation timer dies with the surface — a stopped
@@ -3867,7 +3918,7 @@ export class TuiApp {
       () => this.terminalPresentation.leaveTerminalPresentation(),
       // The transition is over (the batch attempted every sibling even when one
       // threw): a later start()/round-trip may lease a workspace again.
-      () => { this.workspaceLeaseFreezeDepth -= 1 },
+      () => { this.workspaceLeaseHost.unfreezeWorkspaceLeases() },
     ])
   }
 
@@ -3997,8 +4048,8 @@ export class TuiApp {
       // keeps a terminal input handler into the dying surface, and the overlay
       // teardown below never meets a foreign physical owner. `disposed` is
       // already latched, so the close deliberately skips the screen restore.
-      () => this.jobWorkspace?.close(),
-      () => this.workspaceLease?.close(),
+      () => this.workspaceLeaseHost.currentJobWorkspace()?.close(),
+      () => this.workspaceLeaseHost.currentWorkspaceLease()?.close(),
       // The optional tenant is released FIRST (its identity is already gone):
       // no later settlement, projection or focus path in this batch may touch
       // it, and no stale surface callback can survive the teardown.
@@ -4048,7 +4099,7 @@ export class TuiApp {
       // user's cursor hidden after exit. Each entry is an INDEPENDENT step, so
       // one rejected prompt cannot strand its siblings' promises.
       ...this.approvals.teardownSettlementSteps(),
-      () => this.disposeTrackedKeybindingEditors(),
+      () => this.workspaceLaunchers.disposeTrackedKeybindingEditors(),
       // Every physical overlay unmount happens BEFORE stop(): removing the
       // last overlay writes hideCursor, and stop() ends with showCursor —
       // the reverse order would leave the user's cursor hidden after exit
@@ -4574,7 +4625,7 @@ export class TuiApp {
     // host-reserved focus/mouse/protocol paths before them) already had their
     // chance, and the three blocking entries leave the workspace BEFORE it could
     // swallow a key they need.
-    if (this.jobWorkspace !== undefined) {
+    if (this.workspaceLeaseHost.currentJobWorkspace() !== undefined) {
       // The EFFECTIVE exit request is Host-reserved and keeps its own admission
       // even here: physical Escape stays the workspace's close (the reserved-Esc
       // rule outranks a remap), while any other effective exit key runs the ONE
@@ -4620,7 +4671,7 @@ export class TuiApp {
           // then let the Job panel apply the key's fixed local meaning.
           leader.cancel()
           this.clearExitConfirmation()
-          this.jobWorkspace.panel.handleInput(data)
+          this.workspaceLeaseHost.currentJobWorkspace()!.panel.handleInput(data)
           return { consume: true }
         }
         const findCompletion = leader.pending && !physicalEscape && leader.leaderBindings.some(
@@ -4661,7 +4712,7 @@ export class TuiApp {
         }
       }
       this.clearExitConfirmation()
-      this.jobWorkspace.panel.handleInput(data)
+      this.workspaceLeaseHost.currentJobWorkspace()!.panel.handleInput(data)
       return { consume: true }
     }
     // Phase 3B / B2-A: a leased Settings workspace screen owns ordinary input.
@@ -4670,9 +4721,10 @@ export class TuiApp {
     // blocking owners above already had their chance, and the three blocking
     // entries abandon this workspace before it could swallow a key they need)
     // keeps input out of the hidden editor, transcript and host actions.
-    if (this.workspaceLease !== undefined) {
+    const workspaceLease = this.workspaceLeaseHost.currentWorkspaceLease()
+    if (workspaceLease !== undefined) {
       this.clearExitConfirmation()
-      this.workspaceLease.panel.handleInput?.(data)
+      workspaceLease.panel.handleInput?.(data)
       return { consume: true }
     }
     // The subagent viewer input policy is MODE-AWARE:
@@ -5808,7 +5860,10 @@ export class TuiApp {
    * ACTIVE screen (M0 naming; previously overlayHost).
    */
   private get activeScreen(): TuiMainScreen | TuiAltScreen {
-    return this.jobWorkspace?.screen ?? this.workspaceLease?.screen ?? this.fullscreen ?? this.tui
+    return this.workspaceLeaseHost.currentJobWorkspace()?.screen
+      ?? this.workspaceLeaseHost.currentWorkspaceLease()?.screen
+      ?? this.fullscreen
+      ?? this.tui
   }
 
   /**
@@ -5954,7 +6009,7 @@ export class TuiApp {
   ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
     if (this.exclusiveTerminalInFlight || this.disposed || this.surfaceStopped) return { ok: false }
     this.exclusiveTerminalInFlight = true
-    this.workspaceLeaseFreezeDepth += 1
+    this.workspaceLeaseHost.freezeWorkspaceLeases()
     let diagnosticLease: (() => void) | undefined
     try {
       diagnosticLease = borrowDiagnosticScope()
@@ -6006,7 +6061,7 @@ export class TuiApp {
         diagnosticLease?.()
       } finally {
         this.exclusiveTerminalHandoffCompleted = false
-        this.workspaceLeaseFreezeDepth -= 1
+        this.workspaceLeaseHost.unfreezeWorkspaceLeases()
         this.exclusiveTerminalInFlight = false
       }
     }
@@ -6324,8 +6379,7 @@ export class TuiApp {
       && this.terminalPresentation.isPresentationActive()
       && this.activeScreen === screen
       && overlayAdmission
-      && this.jobWorkspace === undefined
-      && this.workspaceLease === undefined
+      && !this.workspaceLeaseHost.hasActiveWorkspace()
       && this.activeQuestions === undefined
       && !this.approvals.hasPending()
       && this.activeSaveLocation === undefined
@@ -6357,7 +6411,7 @@ export class TuiApp {
     if (!this.temporarySearchReaderReturnToRegular || this.disposed
       || !this.transcriptSearchScreenIsEligible(screen)
       || this.fullscreen !== screen || this.activeScreen !== screen
-      || this.jobWorkspace !== undefined || this.workspaceLease !== undefined
+      || this.workspaceLeaseHost.hasActiveWorkspace()
       || this.searchOverlay !== undefined || this.searchOpening !== undefined) {
       this.temporarySearchReaderReturnToRegular = false
       return
@@ -6410,8 +6464,7 @@ export class TuiApp {
    *  synchronously, so the Command layer never keeps a private shadow copy of
    *  these owners. */
   private surfaceIsIdleForFullscreenHandoff(): boolean {
-    return this.jobWorkspace === undefined
-      && this.workspaceLease === undefined
+    return !this.workspaceLeaseHost.hasActiveWorkspace()
       && this.activeQuestions === undefined
       && !this.approvals.isActive()
       && this.activeSaveLocation === undefined
@@ -6456,7 +6509,7 @@ export class TuiApp {
     // preference. The request is simply not applied while a workspace is leased
     // — the preference value itself is untouched and takes effect after the user
     // leaves it.
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) return
+    if (this.workspaceLeaseHost.hasActiveWorkspace()) return
     // The post-close hand-off of a VERIFIED Settings choice re-proves the whole
     // idle claim here, synchronously, immediately before the swap: a Question,
     // an approval sheet, a Save prompt, a Job/workspace lease or a replacement
@@ -6505,7 +6558,7 @@ export class TuiApp {
       this.clearUserDisclosureOverrides()
     }
     this.clearFocusLiveHeightState()
-    this.disposeTrackedKeybindingEditors()
+    this.workspaceLaunchers.disposeTrackedKeybindingEditors()
     // The LOGICAL broker graph, the Question/Save suspensions, visibility
     // intent, focus intent and z-order all SURVIVE the swap: only the raw
     // physical projections die with the old screen (detachPhysical). The
@@ -6757,8 +6810,7 @@ export class TuiApp {
       } catch (error) {
         if (!temporarySearchReaderTransition) throw error
         const stillOwnsFailedTransition = (): boolean => !this.disposed
-          && this.jobWorkspace === undefined
-          && this.workspaceLease === undefined
+          && !this.workspaceLeaseHost.hasActiveWorkspace()
           && (this.fullscreen === undefined || this.fullscreen === alt)
         const remounts = this.overlayBroker.remountOrder()
         runSyncDisposalStepsWithPrimary('fullscreen screen transition unwind', error, [
@@ -6770,7 +6822,7 @@ export class TuiApp {
           },
           () => {
             if (!stillOwnsFailedTransition()) return
-            if (mainStopAttempted) this.resumeReturnSurface(this.tui, returnFocus)
+            if (mainStopAttempted) this.workspaceLeaseHost.resumeReturnSurface(this.tui, returnFocus)
             else this.terminalPresentation.enterTerminalPresentation()
           },
           ...remounts.map(handle => () => {
@@ -7588,7 +7640,7 @@ export class TuiApp {
         visible: blocks.length,
         rows: this.messageRows.length,
       })
-      this.reconcileVisualViewerFence()
+      this.mediaViewersHost.reconcileVisualViewerFence()
       return
     }
 
@@ -7605,7 +7657,7 @@ export class TuiApp {
         visible: blocks.length,
         rows: this.messageRows.length,
       })
-      this.reconcileVisualViewerFence()
+      this.mediaViewersHost.reconcileVisualViewerFence()
       return
     }
     if (result.kind === 'content') {
@@ -7619,12 +7671,12 @@ export class TuiApp {
         visible: blocks.length,
         rows: this.messageRows.length,
       })
-      this.reconcileVisualViewerFence()
+      this.mediaViewersHost.reconcileVisualViewerFence()
       return
     }
     this.transcriptPresentationDiagnostics.noopCommits += 1
     this.transcriptRenderProfiler.finish(profileStart, classifiedAt, 'noop', { visible: blocks.length, rows: this.messageRows.length })
-    this.reconcileVisualViewerFence()
+    this.mediaViewersHost.reconcileVisualViewerFence()
   }
 
   /** Replace ONLY the turn activities (the messages stay). The runner
@@ -15382,7 +15434,7 @@ export class TuiApp {
     // across the switch. The Job lease is normally released by its Task Runtime
     // owner; this is the ONE session-scoped choke point the hydration seam calls,
     // so both leases are released here.
-    this.closeLeasedWorkspaces('session switch')
+    this.workspaceLeaseHost.closeLeasedWorkspaces('session switch')
     this.clearFocusLiveHeightState()
     this.expandedOverride.clear()
     // The temporary search presentation is session-scoped too: a switched-in
@@ -18460,8 +18512,7 @@ export class TuiApp {
     if (this.activeSaveLocation !== undefined) return false
     if (this.optionalTenantOwnsSeat()) return false
     if (this.overlayBroker.hasFocusedOverlay()) return false
-    if (this.jobWorkspace !== undefined) return false
-    if (this.workspaceLease !== undefined) return false
+    if (this.workspaceLeaseHost.hasActiveWorkspace()) return false
     if (this.keybindings.leaderMachine()?.pending === true) return false
     return true
   }
@@ -18576,8 +18627,7 @@ export class TuiApp {
     if (this.activeSaveLocation !== undefined) return false
     if (this.optionalTenantOwnsSeat()) return false
     if (this.overlayBroker.hasFocusedOverlay()) return false
-    if (this.jobWorkspace !== undefined) return false
-    if (this.workspaceLease !== undefined) return false
+    if (this.workspaceLeaseHost.hasActiveWorkspace()) return false
     if (this.taskQuick.focused) return false
     if (this.viewerMode !== undefined || this.sideMode !== undefined) return false
     if (this.searchOverlay !== undefined) return false
@@ -25032,32 +25082,13 @@ export class TuiApp {
    * workspace rather than as a standalone overlay. The returned unregister
    * callback is idempotent. */
   trackKeybindingEditor(panel: Component): () => void {
-    this.keybindingEditorPanels.add(panel)
-    let active = true
-    return () => {
-      if (!active) return
-      active = false
-      this.keybindingEditorPanels.delete(panel)
-    }
-  }
-
-  private disposeTrackedKeybindingEditors(): void {
-    // The owning FocusForwardingFrame + disposeOnHide dispose a MOUNTED
-    // panel on overlay hide (X007), but a tracked panel may have NO owning
-    // overlay (trackKeybindingEditor also covers panels hosted inside the
-    // Settings workspace) — so the tracking set disposes here, and the
-    // panel's own disposed guard makes the later frame-dispose a no-op.
-    // M3-6 PR3: each panel is an INDEPENDENT step — one panel's throwing
-    // dispose cannot strand its siblings.
-    const panels = [...this.keybindingEditorPanels]
-    this.keybindingEditorPanels.clear()
-    runSyncDisposalSteps('keybinding editor disposal', panels.map(panel => () => panel.dispose?.()))
+    return this.workspaceLaunchers.trackKeybindingEditor(panel)
   }
 
   /** The standalone content-row cap of the Keyboard shortcuts page (the
    *  same-lease Settings body lowers it through `setMaxRows`). */
   keybindingEditorMaxRows(): number {
-    return Math.max(1, this.terminal.rows - 4)
+    return this.workspaceLaunchers.keybindingEditorMaxRows()
   }
 
   /**
@@ -25092,1010 +25123,54 @@ export class TuiApp {
     })
   }
 
-  /**
-   * Open the selected-Job fullscreen workspace (Phase 3B / B1-A): a temporary
-   * `TuiAltScreen` whose layout root AND keyboard focus target is the Job
-   * `JobInspectorPanel`. The screen that opened it (the regular surface or the
-   * transcript alt screen) is only STOPPED with `preserveScreen` — its object
-   * tree, focus, draft and scroll state survive the round trip, nothing is
-   * disposed or rebuilt, and `TuiApp.fullscreen` (the USER's transcript display
-   * mode) is never touched, so no `onFullscreenChange` is emitted.
-   *
-   * The lease is committed to `this.jobWorkspace` BEFORE the physical switch, so
-   * every render request, input route and re-entrant closer observes the same
-   * current owner. Exactly ONE `TuiBase` owns the shared terminal at any time.
-   * @param options - the captured Job state plus the opener's intents.
-   * @returns the instance-fenced handle of THIS workspace.
-   */
+  /** Open the selected-Job fullscreen workspace through WorkspaceLaunchers. */
   openJobInspector(options: JobInspectorOpenOptions): JobInspectorHandle {
-    if (this.disposed) throw new Error('cannot lease a Job workspace screen on a disposed surface')
-    // A lifecycle transition (stop/suspend) or a blocking owner's commit window
-    // owns the surface right now: a lease opened here would outlive the stop or
-    // coexist with the blocking owner, so it is refused.
-    if (this.workspaceLeaseFreezeDepth > 0) {
-      throw new Error('cannot lease a Job workspace screen while the surface is completing a transition')
-    }
-    if (this.jobWorkspace !== undefined) throw new Error('a Job workspace screen is already leased')
-    if (this.workspaceLease !== undefined) throw new Error('another workspace screen is already leased')
-    // A blocking owner outranks the Job view: refuse the lease and leave the
-    // current keyboard owner untouched (the opener releases its observation).
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) {
-      throw new Error('a blocking modal owns the surface')
-    }
-    if (this.taskQuick.focused) {
-      // A workspace lease retires the transient Quick owner instead of restoring
-      // it after close. Focus changes are synchronous callback boundaries, so
-      // re-prove that no newer owner took the surface before capturing return focus.
-      this.leaveTaskQuick()
-      if (this.disposed) throw new Error('cannot lease a Job workspace screen on a disposed surface')
-      if (this.workspaceLeaseFreezeDepth > 0) {
-        throw new Error('cannot lease a Job workspace screen while the surface is completing a transition')
-      }
-      if (this.jobWorkspace !== undefined) throw new Error('a Job workspace screen is already leased')
-      if (this.workspaceLease !== undefined) throw new Error('another workspace screen is already leased')
-      if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) {
-        throw new Error('a blocking modal owns the surface')
-      }
-    }
-    this.dockOverlays.closeWorktreeControllerOverlay()
-    this.dockOverlays.closeTimelineControllerOverlay()
-    this.dockOverlays.closeQueueInspector()
-    this.clearFullscreenPointerGestures()
-    const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
-    const returnFocus = returnScreen.getFocusedComponent()
-    const token: object = {}
-    let record: JobWorkspaceRecord
-    const panel = new JobInspectorPanel(options.initial, {
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      notice: () => this.currentNotice(),
-      onClose: () => record.close(),
-      canStop: options.canStop,
-      onStop: options.onStop,
-      // Phase 3B / B1-C: the panel captures the payload SYNCHRONOUSLY and this
-      // app owns only the delivery. The clipboard capability stays the SAME
-      // Client-local `copySelection` the rest of the surface already uses (no
-      // Host port, no new clipboard service, no remote OS clipboard), and the
-      // settlement re-proves THIS workspace record before it may notify: a
-      // stale copy that lands after the user left Job A can neither repaint nor
-      // address a replacement viewer.
-      onCopy: (request) => {
-        // An intent with no payload is a real answer, not a failure: report the
-        // named reason the panel captured and write nothing (plan §3).
-        const unavailable = request.unavailable
-        if (unavailable !== undefined) {
-          if (this.jobWorkspace === record) this.notify(JOB_COPY_UNAVAILABLE_NOTICE[unavailable], 'info')
-          return
-        }
-        const copy = this.copySelection
-        const runner = this.events.runOwned
-        // A missing capability is reported, never silently swallowed: the copy
-        // verb must not look inert when the composition is incomplete.
-        if (copy === undefined || runner === undefined || finalized || this.jobWorkspace !== record) {
-          if (this.jobWorkspace === record) this.notify('Copy failed', 'error')
-          return
-        }
-        // Fire-and-forget through the owned-task entry (AGENTS.md hard rule —
-        // never a bare `void promise`): a rejection is classified, never an
-        // unhandled rejection.
-        runner('job copy', () => copy(request.text), {
-          onResult: (ok) => {
-            if (this.disposed || this.jobWorkspace !== record) return
-            // `true` only proves the strategy EMITTED the bytes (OSC52 has no
-            // clipboard ACK), so the wording never claims the system clipboard
-            // received them.
-            this.notify(ok ? 'Copy sent' : 'Copy failed', ok ? 'info' : 'error')
-          },
-          onError: () => {
-            if (this.disposed || this.jobWorkspace !== record) return
-            this.notify('Copy failed', 'error')
-          },
-        })
-      },
-      // The alt screen's OWN last-painted geometry (X054): the Command reader
-      // resolves a drag against the frame the user really saw.
-      paintedBox: (component) => screen.getPaintedBox(component),
-      // The Command page suspends the fork's own copy-on-select so a rapid
-      // second click on its exact-copy button cannot be re-read as a word
-      // selection; the Output page restores whatever this screen started with.
-      setNativeCopyOnSelect: (enabled) => screen.setCopyOnSelect(enabled ? nativeCopyOnSelect : false),
-      // Phase 3B / B1-B: the EFFECTIVE Find binding is scoped to the Job's own
-      // Output. The panel decides from the LIVE resolution, so a remap, a
-      // disable or a conflict moves the key for the Job too — never a static
-      // `Ctrl+F` string and never the Transcript's search handler.
-      isFindKey: (data) => {
-        const resolution = this.keybindings.resolve(data, this.keybindingContext())
-        return resolution !== undefined && (resolution.action === 'app.transcript.search' || resolution.action === 'app.transcript.search.view')
-      },
-      // One action advertises ONE key (design language §7.1): the keymap's primary
-      // effective binding. The Job reserves the physical Home/End viewport keys
-      // (plan §5.1) AND `Tab` (the workspace's own page toggle), so a Find binding
-      // remapped onto one of them can never act in the Job and must never be
-      // advertised as if it could — the next live binding, then a leader sequence,
-      // takes its place. `/` stays the always-available Job-local alias, advertised
-      // when nothing is left to name.
-      findHint: () => {
-        const direct = [
-           ...this.keybindings.keysFor('app.transcript.search.view'),
-           ...this.keybindings.keysFor('app.transcript.search'),
-         ]
-          .filter(key => !JOB_LOCAL_FIND_RESERVED_KEYS.has(key))
-        const first = direct[0]
-        if (first !== undefined) return formatKeyId(first)
-        const leader = [
-          ...this.keybindings.leaderKeysFor('app.transcript.search.view'),
-          ...this.keybindings.leaderKeysFor('app.transcript.search'),
-        ].find(key => !JOB_LOCAL_FIND_RESERVED_KEYS.has(key))
-        return leader === undefined ? '' : formatLeaderSequence(leader)
-      },
-      isLocalKeyPreempted: (key) =>
-        this.keybindings.keysFor('app.exit.request').includes(key)
-        || this.keybindings.leaderMachine()?.leaderKey === key,
-      focusComponent: (component) => screen.setFocus(component),
-    })
-    const screen = new TuiAltScreen(this.terminal, undefined, undefined, {
-      imageProtocolOverride: this.altScreenImageProtocol,
-      ...(sixelScreenPortOf(this.graphics) === undefined ? {} : { sixelScreen: sixelScreenPortOf(this.graphics) }),
-      deferViewportListener: true,
-      copySelection: this.copySelection,
-      wheelScrollLines: this.wheelScrollLines,
-      // The frame-completion boundary consumes the ONE pending Job search
-      // reveal (and leaves a search whose row the frame could not show), so no
-      // layout is ever mutated from inside `render()`.
-      onFramePainted: () => panel.onFramePainted(),
-    })
-    const nativeCopyOnSelect = screen.getCopyOnSelect()
-    screen.setLayoutRoot(panel)
-    // Registration order IS dispatch order (X043): the host router first, then
-    // the viewport listener (wheel/selection), then the protocol sink fence —
-    // the same order the transcript alt screen installs. This screen owns NO
-    // transcript boundary: its wheel can only move the Job body, never the main
-    // transcript.
-    screen.addInputListener((data) => this.routeInput(data))
-    // A terminal focus-out can never be followed by the release of an in-flight
-    // Command drag, so the workspace releases that gesture (and its temporary
-    // edge timer) here, BEFORE the viewport listener drops the fork's own
-    // capture. The report is not consumed: the host focus tracker still sees it.
-    screen.addInputListener((data) => {
-      if (data === '\x1b[O') panel.onTerminalBlur()
-      return undefined
-    })
-    screen.installViewportListener()
-    screen.addInputListener((data) => this.protocolSinkFence(data))
-
-    let finalized = false
-    /** The instance latch + detach: idempotent and non-throwing, committed
-     *  BEFORE any callback of this workspace, so a re-entrant closer can never
-     *  act twice and a stale record can never be treated as the owner. */
-    const finalizeOnce = (): void => {
-      if (finalized) return
-      finalized = true
-      if (this.jobWorkspace === record) this.jobWorkspace = undefined
-    }
-    const close = (): void => {
-      if (finalized) return
-      // ONE ordered non-truncating batch: the latch first, then the screen and
-      // panel release, the return-surface restore and the exactly-once owner
-      // notification — a throwing sibling never strands another obligation.
-      // The restore runs BEFORE the notification, so a synchronously leased
-      // newer workspace observes (and may legitimately replace) the restored
-      // physical state.
-      runSyncDisposalSteps('job workspace close', [
-        finalizeOnce,
-        () => this.themeController.invalidateAutoThemeObservation(),
-        () => screen.stop({ preserveScreen: true }),
-        () => panel.dispose(),
-        () => {
-          // Restore ONLY while no newer physical owner exists: a callback during
-          // the release above may have leased a newer workspace or legitimately
-          // swapped the surface, and a stale workspace never overwrites it.
-          if (!this.disposed && this.jobWorkspace === undefined && this.activeScreen === returnScreen) {
-            this.resumeReturnSurface(returnScreen, returnFocus)
-          }
-        },
-        () => { options.onClose?.() },
-      ])
-    }
-    /** A synchronous callback during ANY physical step of the open sequence may
-     *  close or replace THIS workspace. The stale opener must then abandon its
-     *  own sequence (the catch below rethrows) instead of starting a screen for
-     *  a record that is already gone. */
-    const assertStillOpening = (): void => {
-      if (finalized) throw new Error('the Job workspace was superseded while it was opening')
-    }
-    record = { token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
-    this.jobWorkspace = record
-    try {
-      this.themeController.invalidateAutoThemeObservation()
-      this.terminalPresentation.leaveTerminalPresentation()
-      assertStillOpening()
-      returnScreen.stop({ preserveScreen: true })
-      assertStillOpening()
-      screen.start()
-      assertStillOpening()
-      // Mode 2031 is per screen: the freshly started screen syncs the CURRENT
-      // tracking choice now that it owns the terminal.
-      screen.setTerminalColorSchemeNotifications(this.themeController.isTrackingTerminalTheme())
-      // The stopped screen cleared the physical progress indicator; re-assert
-      // the desired state on the new owner and let it hear scheme reports.
-      this.terminalPresentation.enterTerminalPresentation()
-      assertStillOpening()
-      this.refreshSchemeRegistrations()
-      screen.setFocus(panel)
-      this.themeController.completeScreenHandoff()
-    } catch (error) {
-      // A failed mount must never leave half a surface: latch/detach THIS record,
-      // release its screen and panel, restore the surface that opened it, and
-      // rethrow the real failure (the opener releases its observation lease on
-      // the same path). A re-entrant closer that already handled this record left
-      // `finalized` set, so every step below is skipped.
-      const alreadyClosed = finalized
-      runSyncDisposalStepsWithPrimary('job workspace open unwind', error, [
-        finalizeOnce,
-        () => { if (!alreadyClosed) screen.stop({ preserveScreen: true }) },
-        () => { if (!alreadyClosed) panel.dispose() },
-        () => {
-          if (!alreadyClosed && !this.disposed && this.jobWorkspace === undefined && this.activeScreen === returnScreen) {
-            this.resumeReturnSurface(returnScreen, returnFocus)
-          }
-        },
-      ])
-    }
-    return {
-      update: (state: JobInspectorState): void => {
-        // Instance fence: a stale handle can neither repaint nor notify a newer
-        // workspace.
-        if (finalized || this.jobWorkspace?.token !== token) return
-        panel.update(state)
-      },
-      close: () => close(),
-    }
+    return this.workspaceLaunchers.openJobInspector(options)
   }
 
-  /**
-   * Open the fullscreen Settings workspace (Phase 3B / B2-A): a temporary
-   * `TuiAltScreen` whose layout root AND keyboard focus target is the
-   * `SettingsWorkspacePanel`. The screen that opened it (the regular surface or
-   * the transcript alt screen) is only STOPPED with `preserveScreen` — its
-   * object tree, focus, draft and scroll state survive the round trip, nothing
-   * is disposed or rebuilt, and `TuiApp.fullscreen` (the USER's transcript
-   * display mode) is never touched, so no `onFullscreenChange` is emitted.
-   *
-   * The lease is committed to `this.workspaceLease` BEFORE the physical
-   * switch, so every render request, input route and re-entrant closer observes
-   * the same current owner. It is MUTUALLY EXCLUSIVE with the Job lease: at most
-   * ONE workspace screen owns the terminal, and a blocking Question/Approval/Save
-   * owner refuses the lease entirely.
-   * @param source - the readonly read projection of the `/settings` command.
-   * @param options - the pages, the write channel and the teardown notification.
-   * @returns the instance-fenced handle of THIS workspace.
-   */
+  /** Open the fullscreen Settings workspace through WorkspaceLaunchers. */
   openSettingsWorkspace(
     source: SettingsWorkspaceSource,
     options: SettingsWorkspaceOpenOptions,
   ): SettingsWorkspaceHandle {
-    this.assertWorkspaceLeaseAvailable('Settings')
-    let record: WorkspaceLeaseRecord
-    // The ONE close reason of THIS open (C2-R2): the panel's own L0 gesture
-    // sets `user-exit`, and every other teardown keeps the conservative
-    // `forced`.
-    let closeReason: SettingsWorkspaceCloseReason = 'forced'
-    const panel = new SettingsWorkspacePanel(source, {
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      notice: () => this.currentNotice(),
-      aboutVersionFacts: options.aboutVersionFacts,
-      ...(options.aboutStatusSource === undefined ? {} : { aboutStatusSource: options.aboutStatusSource }),
-      ...(options.onAboutEnter === undefined ? {} : { onAboutEnter: options.onAboutEnter }),
-      ...(options.onAboutLeave === undefined ? {} : { onAboutLeave: options.onAboutLeave }),
-      onClose: () => {
-        // The user's OWN close gesture (L0 Esc / Close): record it BEFORE the
-        // lease is retired, so the notification that follows the restore sees
-        // the real reason.
-        closeReason = 'user-exit'
-        record.close()
-      },
-      ...(options.onOpenPlugins === undefined ? {} : { onOpenPlugins: options.onOpenPlugins }),
-      ...(options.createModelsPage === undefined ? {} : { createModelsPage: options.createModelsPage }),
-      ...(options.createAccountPage === undefined ? {} : { createAccountPage: options.createAccountPage }),
-      ...(options.createSubagentSettingsPage === undefined
-        ? {}
-        : { createSubagentSettingsPage: options.createSubagentSettingsPage }),
-      ...(options.createAuxiliaryModelsPage === undefined
-        ? {}
-        : { createAuxiliaryModelsPage: options.createAuxiliaryModelsPage }),
-      ...(options.createHostNumericSettingsPage === undefined
-        ? {}
-        : { createHostNumericSettingsPage: options.createHostNumericSettingsPage }),
-      ...(options.createWebSettingsPage === undefined
-        ? {}
-        : { createWebSettingsPage: options.createWebSettingsPage }),
-      ...(options.createFooterConfiguratorPage === undefined
-        ? {}
-        : { createFooterConfiguratorPage: options.createFooterConfiguratorPage }),
-      ...(options.createKeybindingsPage === undefined
-        ? {}
-        : { createKeybindingsPage: options.createKeybindingsPage }),
-      ...(options.createMcpServersPage === undefined
-        ? {}
-        : { createMcpServersPage: options.createMcpServersPage }),
-      ...(options.createComputerUsePage === undefined
-        ? {}
-        : { createComputerUsePage: options.createComputerUsePage }),
-      ...(options.createWebUiPage === undefined
-        ? {}
-        : { createWebUiPage: options.createWebUiPage }),
-      ...(options.createAcpAccessPage === undefined
-        ? {}
-        : { createAcpAccessPage: options.createAcpAccessPage }),
-      ...(options.createRemoteAccessPage === undefined
-        ? {}
-        : { createRemoteAccessPage: options.createRemoteAccessPage }),
-      ...(options.createCompanionPanePage === undefined
-        ? {}
-        : { createCompanionPanePage: options.createCompanionPanePage }),
-      // The clipboard capability stays the SAME Client-local `copySelection` the
-      // rest of the surface already uses; the settlement re-proves THIS workspace
-      // record before it may notify.
-      onCopy: (text) => {
-        const copy = this.copySelection
-        const runner = this.events.runOwned
-        if (copy === undefined || runner === undefined || this.workspaceLease !== record) {
-          if (this.workspaceLease === record) this.notify('Copy failed', 'error')
-          return
-        }
-        runner('settings copy', () => copy(text), {
-          onResult: (ok) => {
-            if (this.disposed || this.workspaceLease !== record) return
-            // `true` only proves the strategy EMITTED the bytes (OSC52 has no
-            // clipboard ACK), so the wording never claims the system clipboard
-            // received them.
-            this.notify(ok ? 'Copy sent' : 'Copy failed', ok ? 'info' : 'error')
-          },
-          onError: () => {
-            if (this.disposed || this.workspaceLease !== record) return
-            this.notify('Copy failed', 'error')
-          },
-        })
-      },
-      // The ONE owned write channel of a writable row (B2-B). The command owns
-      // the Host semantics; this surface only runs it through its owned task
-      // entry and re-proves THIS workspace record before the settlement may
-      // repaint.
-      onCommit: (request, settle) => {
-        const commit = options.onCommit
-        const runner = this.events.runOwned
-        if (commit === undefined || runner === undefined) {
-          settle({ outcome: 'not-saved', reason: 'the settings writer is unavailable' })
-          return
-        }
-        runner('settings field write', () => commit(request), {
-          onResult: (outcome) => {
-            if (this.disposed || this.workspaceLease !== record) return
-            settle(outcome)
-          },
-          onError: (error) => {
-            if (this.disposed || this.workspaceLease !== record) return
-            settle({ outcome: 'not-saved', reason: safeErrorMessage(error) })
-          },
-        })
-      },
-      daemonSetup: options.daemonSetup,
-      ...(options.onDaemonSetupStatus === undefined ? {} : {
-        onDaemonSetupStatus: (settle) => options.onDaemonSetupStatus!(outcome => {
-          if (this.disposed || this.workspaceLease !== record) return
-          settle(outcome)
-        }),
-      }),
-      ...(options.onDaemonSetupConfirm === undefined ? {} : {
-        onDaemonSetupConfirm: (choice, settle) => options.onDaemonSetupConfirm!(choice, result => {
-          if (this.disposed || this.workspaceLease !== record) return
-          settle(result)
-        }),
-      }),
-    }, {
-      // A typed row deeplink restores ITS row: a re-entry from a specialist
-      // page (or the Web page) never lands the user on the default theme row.
-      ...options.initialRowId === undefined ? {} : { initialRowId: options.initialRowId },
-      ...options.initialSpecialist === undefined ? {} : { initialSpecialist: options.initialSpecialist },
-      ...options.initialCategory === undefined ? {} : { initialCategory: options.initialCategory },
-      ...options.initialModelsView === undefined ? {} : { initialModelsView: options.initialModelsView },
-      ...options.initialAccountView === undefined ? {} : { initialAccountView: options.initialAccountView },
-    })
-    record = this.leaseWorkspaceScreen('settings', panel, () => options.onClose?.(closeReason))
-    const close = (): void => record.close()
-    return {
-      close,
-      refreshRow: (rowId, facts) => {
-        if (this.disposed || this.workspaceLease !== record || record.kind !== 'settings') return
-        ;(record.panel as SettingsWorkspacePanel).refreshRow(rowId, facts)
-        this.requestRender()
-      },
-      invalidateChoice: (field) => {
-        if (this.disposed || this.workspaceLease !== record || record.kind !== 'settings') return
-        ;(record.panel as SettingsWorkspacePanel).invalidateChoice(field)
-        this.requestRender()
-      },
-      whenInitialSpecialistSettled: () => {
-        if (this.disposed || this.workspaceLease !== record || record.kind !== 'settings') {
-          return Promise.resolve({ ok: false, reason: 'the Settings workspace was superseded before the page opened' })
-        }
-        return (record.panel as SettingsWorkspacePanel).whenInitialSpecialistSettled()
-      },
-    }
+    return this.workspaceLaunchers.openSettingsWorkspace(source, options)
   }
 
-  /**
-   * M5-U-C: open the ONE PiTUI fullscreen Session Workspace on the SAME
-   * temporary physical-screen lease as Settings/Image. The lease is latched
-   * before anything else happens: a refused lease (blocking Question/Approval/
-   * Save, another workspace, a transition freeze or a disposed surface) throws
-   * synchronously, and the command layer is the ONE owner of the resulting
-   * error. A successful open does NOT start any Host read; the caller starts
-   * the per-open Workspace follow only after this method returns.
-   * @param options - the captured subject, callbacks and the command intent.
-   * @returns the instance-fenced handle of THIS workspace.
-   */
+  /** Open the fullscreen Session Workspace through WorkspaceLaunchers. */
   openSessionWorkspace(options: SessionWorkspaceOpenOptions): SessionWorkspaceHandle {
-    this.assertWorkspaceLeaseAvailable('Sessions')
-    let record!: WorkspaceLeaseRecord
-    // An owner-origin close (the command/presenter retired this open) must not
-    // re-enter the owner's `onClose`; a user Esc, modal pre-emption or teardown
-    // still notifies it exactly once through the lease's close path.
-    let closingFromOwner = false
-    let disposed = false
-    const panelHost: SessionWorkspacePanelHost = {
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      notice: () => this.workspaceNotice(),
-      onQueryChange: (raw) => {
-        if (this.workspaceLease === record) options.onQueryChange(raw)
-      },
-      ...(options.onLoadMoreSearch === undefined ? {} : {
-        onLoadMoreSearch: () => {
-          if (!this.disposed && this.workspaceLease === record) options.onLoadMoreSearch!()
-        },
-      }),
-      onResume: (sessionId) => {
-        if (this.workspaceLease === record) options.onResume(sessionId)
-      },
-      ...(options.onInspectorSelection === undefined ? {} : {
-        onInspectorSelection: (selection: SessionInspectorSelection | undefined) => {
-          if (this.workspaceLease === record) options.onInspectorSelection?.(selection)
-        },
-      }),
-      readMarkdown: (sessionId, signal) => {
-        if (this.disposed || record === undefined || this.workspaceLease !== record) {
-          return Promise.reject(new Error('the Session Workspace lease is no longer current'))
-        }
-        return options.readMarkdown(sessionId, signal)
-      },
-      onClose: () => {
-        record.close()
-      },
-      // Optional capabilities stay OPTIONAL all the way to the panel: an
-      // always-present wrapper would paint an action whose owner can never
-      // settle it (a permanently pending Add/New).
-      ...(options.onUseDirectory === undefined ? {} : {
-        onUseDirectory: (workspaceId: string, canonicalPath: string) => {
-          if (this.workspaceLease === record) options.onUseDirectory?.(workspaceId, canonicalPath)
-        },
-      }),
-      ...(options.onNewSession === undefined ? {} : {
-        onNewSession: (workspaceId: string, settle?: Parameters<NonNullable<SessionWorkspacePanelHost['onNewSession']>>[1]) => {
-          if (this.workspaceLease === record) options.onNewSession?.(workspaceId, settle)
-        },
-      }),
-      ...(options.onAddDirectory === undefined ? {} : {
-        onAddDirectory: (
-          path: string,
-          settle: (outcome: import('./app/command/session-browser-presentation.ts').SessionBrowserDirectorySettlement) => void,
-          addOptions?: import('./app/command/session-browser-presentation.ts').SessionBrowserAddDirectoryOptions,
-        ) => {
-          if (this.workspaceLease === record) options.onAddDirectory?.(path, settle, addOptions)
-        },
-      }),
-      // PR3: an absent browse capability stays absent — never a fabricated
-      // always-ready reader. A read started during panel construction belongs
-      // to the open that is still committing; once the record exists any
-      // other lease is stale and refuses the read.
-      ...(options.onListDirectory === undefined ? {} : {
-        onListDirectory: (path: string | undefined, signal: AbortSignal) => {
-          if (record !== undefined && this.workspaceLease !== record) {
-            return Promise.reject(new Error('the Session Workspace lease was released'))
-          }
-          return options.onListDirectory!(path, signal)
-        },
-      }),
-      ...(options.onArchiveSession === undefined ? {} : {
-        onArchiveSession: (sessionId: string, viewRevision: number) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
-          }
-          return options.onArchiveSession!(sessionId, viewRevision)
-        },
-      }),
-      ...(options.archiveCurrentSupported === undefined ? {} : { archiveCurrentSupported: options.archiveCurrentSupported }),
-      ...(options.onConfirmArchiveStop === undefined ? {} : {
-        onConfirmArchiveStop: (sessionId: string, viewRevision: number) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
-          }
-          return options.onConfirmArchiveStop!(sessionId, viewRevision)
-        },
-      }),
-      ...(options.onUnarchiveSession === undefined ? {} : {
-        onUnarchiveSession: (sessionId: string, viewRevision: number) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Archive unavailable' } as const)
-          }
-          return options.onUnarchiveSession!(sessionId, viewRevision)
-        },
-      }),
-      ...(options.onPinSession === undefined ? {} : {
-        onPinSession: (sessionId: string, viewRevision: number) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
-          }
-          return options.onPinSession!(sessionId, viewRevision)
-        },
-      }),
-      ...(options.onUnpinSession === undefined ? {} : {
-        onUnpinSession: (sessionId: string, viewRevision: number) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Pin unavailable' } as const)
-          }
-          return options.onUnpinSession!(sessionId, viewRevision)
-        },
-      }),
-      ...(options.onRenameSession === undefined ? {} : {
-        onRenameSession: (target, rawTitle, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Rename unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat())
-            && !this.disposed && this.workspaceLease === record
-          if (!live()) return Promise.resolve({ kind: 'stale' } as const)
-          return options.onRenameSession!(target, rawTitle, live)
-        },
-      }),
-      ...(options.onRenameAdmission === undefined ? {} : {
-        onRenameAdmission: (target) => {
-          if (this.disposed || this.workspaceLease !== record) return { kind: 'unavailable', notice: 'Rename unavailable' } as const
-          return options.onRenameAdmission!(target)
-        },
-      }),
-      ...(options.onForkSession === undefined ? {} : {
-        onForkSession: (target, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Fork unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat())
-            && !this.disposed && this.workspaceLease === record
-          return options.onForkSession!(target, live)
-        },
-      }),
-      ...(options.onCopySessionId === undefined ? {} : {
-        onCopySessionId: (sessionId: string) => {
-          if (this.disposed || this.workspaceLease !== record) return Promise.resolve(false)
-          return options.onCopySessionId!(sessionId)
-        },
-      }),
-      ...(options.onRenameWorkspace === undefined ? {} : {
-        onRenameWorkspace: (target, rawTitle, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
-          return options.onRenameWorkspace!(target, rawTitle, live)
-        },
-      }),
-      ...(options.onMoveWorkspace === undefined ? {} : {
-        onMoveWorkspace: (target, direction, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
-          return options.onMoveWorkspace!(target, direction, live)
-        },
-      }),
-      ...(options.onRemoveWorkspace === undefined ? {} : {
-        onRemoveWorkspace: (target, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
-          return options.onRemoveWorkspace!(target, live)
-        },
-      }),
-      ...(options.onArchiveAllWorkspaceSessions === undefined ? {} : {
-        onArchiveAllWorkspaceSessions: (target, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat()) && !this.disposed && this.workspaceLease === record
-          return options.onArchiveAllWorkspaceSessions!(target, live)
-        },
-      }),
-      ...(options.workspaceMoveAnchor === undefined ? {} : { workspaceMoveAnchor: options.workspaceMoveAnchor }),
-      ...(options.workspaceOrderPosition === undefined ? {} : { workspaceOrderPosition: options.workspaceOrderPosition }),
-      ...(options.onUpdateWorkspaceEnvironment === undefined ? {} : {
-        onUpdateWorkspaceEnvironment: (target, environmentId, resources, liveSeat) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', notice: 'Workspace action unavailable' } as const)
-          }
-          const live = (): boolean => (liveSeat === undefined || liveSeat())
-            && !this.disposed && this.workspaceLease === record
-          return options.onUpdateWorkspaceEnvironment!(target, environmentId, resources, live)
-        },
-      }),
-      ...(options.onCheckWorkspaceEnvironmentResources === undefined ? {} : {
-        onCheckWorkspaceEnvironmentResources: (resources, signal) => {
-          if (this.disposed || this.workspaceLease !== record) {
-            return Promise.resolve({ kind: 'unavailable', message: 'Workspace folder check unavailable' } as const)
-          }
-          return options.onCheckWorkspaceEnvironmentResources!(resources, signal)
-        },
-      }),
-      ...(options.onSetViewOption === undefined ? {} : {
-        onSetViewOption: (option) => {
-          if (this.disposed || this.workspaceLease !== record) return
-          options.onSetViewOption!(option)
-        },
-      }),
-    }
-    const panel = new SessionWorkspacePanel(panelHost, {
-      initialMode: options.initialMode,
-      initialBrowseScope: options.initialBrowseScope,
-      initialDirectoryChooser: options.initialDirectoryChooser,
-       currentWorkspaceId: options.currentWorkspaceId,
-       initialDirectoryEntry: options.initialDirectoryEntry,
-       initialDirectoryPath: options.initialDirectoryPath,
-       currentSessionId: options.subject.currentSessionId,
-
-
-    })
-    record = this.leaseWorkspaceScreen('sessions', panel, () => {
-      if (!closingFromOwner) options.onClose()
-    })
-    const owns = (): boolean => !this.disposed && !disposed && this.workspaceLease === record
-    return {
-      setSnapshot: (snapshot, options) => {
-        if (!owns()) return
-        const normalized = typeof options === 'string' ? { initialQuery: options } : options
-        panel.setSnapshot(snapshot, normalized === undefined ? undefined : {
-          ...(normalized.initialQuery === undefined ? {} : { initialQuery: normalized.initialQuery }),
-          ...(normalized.inspectorOnly === true ? { inspectorOnly: true } : {}),
-        })
-      },
-      workspaceUnavailable: (message) => {
-        if (!owns()) return
-        panel.workspaceUnavailable(message)
-      },
-      setActivityFacts: (facts) => {
-        if (!owns()) return
-        panel.setActivityFacts(facts)
-      },
-      activityUnavailable: (message) => {
-        if (!owns()) return
-        panel.activityUnavailable(message)
-      },
-      close: () => {
-        if (disposed) return
-        disposed = true
-        closingFromOwner = true
-        record.close()
-      },
-      isDisposed: () => disposed || this.disposed || this.workspaceLease !== record,
-    }
+    return this.workspaceLaunchers.openSessionWorkspace(options)
   }
 
-  /**
-   * Open the fullscreen Schedule workspace (S5-PR4): the SAME ONE temporary
-   * `TuiAltScreen` lease primitive as Settings/Image, with the bundle's single
-   * `ScheduleWorkspacePanel` as layout root, keyboard focus target and mouse
-   * hitmap owner. The screen that opened it is only STOPPED with
-   * `preserveScreen` — its tree, draft, focus and scroll survive the round trip.
-   *
-   * The lease is committed BEFORE the physical switch, and it is mutually
-   * exclusive with the Job, Settings and Image workspaces: at most ONE
-   * workspace owns the terminal. A blocking Question/Approval/Save owner still
-   * refuses the lease outright.
-   * @param bindings - the controller-backed snapshot source, the ONE intent
-   *   dispatch and the teardown notification of THIS open.
-   * @returns the instance-fenced handle of THIS workspace.
-   */
+  /** Open the fullscreen Schedule workspace through WorkspaceLaunchers. */
   openScheduleWorkspace(bindings: ScheduleWorkspaceBindings): ScheduleWorkspaceHandle {
-    this.assertWorkspaceLeaseAvailable('Schedule')
-    // The lease record exists only after the panel is constructed; a close
-    // request can only arrive from input, so the thunk is never called during
-    // construction and the binding is resolved by then.
-    let record: WorkspaceLeaseRecord | undefined
-    const panel = new ScheduleWorkspacePanel({
-      snapshot: bindings.snapshot,
-      dispatch: bindings.dispatch,
-      requestRender: () => this.requestRender(),
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      close: () => record?.close(),
-      ...(bindings.onUseRecommendation === undefined ? {} : { onUseRecommendation: bindings.onUseRecommendation }),
-    })
-    record = this.leaseWorkspaceScreen('schedule', panel, () => bindings.onClose?.())
-    const close = (): void => record.close()
-    return {
-      close,
-      update: (snapshot: ScheduleWorkspaceSnapshot) => {
-        if (this.disposed || this.workspaceLease !== record || record.kind !== 'schedule') return
-        panel.setSnapshot(snapshot)
-        this.requestRender()
-      },
-    }
-  }
-
-  /**
-   * Refuse a workspace lease unless the surface is idle and unclaimed. A
-   * lifecycle transition, a Job lease, a second workspace, or a blocking
-   * Question/Approval/Save owner all refuse; a focused Task Quick is retired
-   * and the decision is re-proved before returning focus is captured.
-   */
-  private assertWorkspaceLeaseAvailable(which: string): void {
-    if (this.disposed) throw new Error(`cannot lease a ${which} workspace screen on a disposed surface`)
-    if (this.workspaceLeaseFreezeDepth > 0) {
-      throw new Error(`cannot lease a ${which} workspace screen while the surface is completing a transition`)
-    }
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) {
-      throw new Error('a workspace screen is already leased')
-    }
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) {
-      throw new Error('a blocking modal owns the surface')
-    }
-    if (!this.taskQuick.focused) return
-    this.leaveTaskQuick()
-    if (this.disposed) throw new Error(`cannot lease a ${which} workspace screen on a disposed surface`)
-    if (this.workspaceLeaseFreezeDepth > 0) {
-      throw new Error(`cannot lease a ${which} workspace screen while the surface is completing a transition`)
-    }
-    if (this.jobWorkspace !== undefined || this.workspaceLease !== undefined) {
-      throw new Error('a workspace screen is already leased')
-    }
-    if (this.activeQuestions !== undefined || this.approvals.isActive() || this.activeSaveLocation !== undefined) {
-      throw new Error('a blocking modal owns the surface')
-    }
-  }
-
-  /**
-  /**
-   * The ONE temporary fullscreen lease primitive shared by the Settings
-   * workspace and the Image UX picker/Viewer: same Alt Screen start/stop,
-   * return-focus restore, re-entrant cleanup and mutual exclusion. It commits
-   * the record to `this.workspaceLease` BEFORE the physical switch, so every
-   * render request, input route and closer observes the same current owner.
-   * The Plugin Manager is a CHILD of the Settings lease and never takes a
-   * workspace screen of its own.
-   */
-  private leaseWorkspaceScreen(
-    kind: 'settings' | 'image' | 'sessions' | 'schedule',
-    panel: WorkspaceLeasePanel,
-    onClose?: () => void,
-  ): WorkspaceLeaseRecord {
-    this.assertWorkspaceLeaseAvailable(kind === 'settings' ? 'Settings' : kind === 'sessions' ? 'Sessions' : kind === 'image' ? 'Image' : 'Schedule')
-    this.dockOverlays.closeWorktreeControllerOverlay()
-    this.dockOverlays.closeTimelineControllerOverlay()
-    this.dockOverlays.closeQueueInspector()
-    this.clearFullscreenPointerGestures()
-    const returnScreen: TuiMainScreen | TuiAltScreen = this.fullscreen ?? this.tui
-    const returnFocus = returnScreen.getFocusedComponent()
-    // A same-process temporary screen (the Session Workspace) never hands the
-    // PTY to another owner: the progress presentation must stay authoritative
-    // across the lease rather than churn clear -> settled-record (which would
-    // resurrect a settled `done` the current owner already reported). Settings
-    // and Image keep their historical leave/enter handoff unchanged.
-    const preserveTerminalPresentation = kind === 'sessions'
-    const token: object = {}
-    const screen = new TuiAltScreen(this.terminal, undefined, undefined, {
-      imageProtocolOverride: this.altScreenImageProtocol,
-      ...(sixelScreenPortOf(this.graphics) === undefined ? {} : { sixelScreen: sixelScreenPortOf(this.graphics) }),
-      deferViewportListener: true,
-      copySelection: this.copySelection,
-      wheelScrollLines: this.wheelScrollLines,
-      onCellPress: (x, y) => panel.onCellPress?.(x, y),
-      onCellClick: (x, y) => panel.onCellClick?.(x, y),
-    })
-    screen.setLayoutRoot(panel)
-    screen.setCopyOnSelect(false)
-    screen.addInputListener((data) => this.routeInput(data))
-    screen.installViewportListener()
-    screen.addInputListener((data) => this.protocolSinkFence(data))
-
-    let finalized = false
-    let record!: WorkspaceLeaseRecord
-    /** The instance latch + detach: idempotent and non-throwing, committed
-     *  BEFORE any callback of this workspace, so a re-entrant closer can never
-     *  act twice and a stale record can never be treated as the owner. */
-    const finalizeOnce = (): void => {
-      if (finalized) return
-      finalized = true
-      if (this.workspaceLease === record) this.workspaceLease = undefined
-    }
-    const close = (): void => {
-      if (finalized) return
-      runSyncDisposalSteps('workspace close', [
-        finalizeOnce,
-        () => this.themeController.invalidateAutoThemeObservation(),
-        () => screen.stop({ preserveScreen: true }),
-        () => panel.dispose?.(),
-        () => {
-          // Restore ONLY while no newer physical owner exists.
-          if (!this.disposed && this.workspaceLease === undefined && this.activeScreen === returnScreen) {
-            this.resumeReturnSurface(returnScreen, returnFocus, preserveTerminalPresentation)
-          }
-        },
-        () => { onClose?.() },
-        // The split Client's Alt+W hold is released by the physical close of
-        // the Browser lease (including a blocking-owner pre-emption), never by
-        // the mere key press. One-shot: the hooks clear themselves.
-        () => {
-          for (const hook of [...this.workspaceCloseHooks]) hook()
-          this.workspaceCloseHooks.clear()
-        },
-      ])
-    }
-    /** A synchronous callback during ANY physical step of the open sequence may
-     *  close or replace THIS workspace. The stale opener then abandons its own
-     *  sequence instead of starting a screen for a record that is already gone. */
-    const assertStillOpening = (): void => {
-      if (this.workspaceLease !== record) throw new Error(`the ${kind} workspace was superseded while it was opening`)
-    }
-    record = { kind, token, screen, panel, returnScreen, returnFocus, finalizeOnce, close }
-    this.workspaceLease = record
-    try {
-      this.themeController.invalidateAutoThemeObservation()
-      if (!preserveTerminalPresentation) this.terminalPresentation.leaveTerminalPresentation()
-      assertStillOpening()
-      returnScreen.stop({ preserveScreen: true })
-      assertStillOpening()
-      screen.start()
-      assertStillOpening()
-      screen.setTerminalColorSchemeNotifications(this.themeController.isTrackingTerminalTheme())
-      if (!preserveTerminalPresentation) this.terminalPresentation.enterTerminalPresentation()
-      assertStillOpening()
-      this.refreshSchemeRegistrations()
-      screen.setFocus(panel)
-      this.themeController.completeScreenHandoff()
-    } catch (error) {
-      const alreadyClosed = this.workspaceLease !== record
-      runSyncDisposalStepsWithPrimary(`${kind} workspace open unwind`, error, [
-        finalizeOnce,
-        () => { if (!alreadyClosed) screen.stop({ preserveScreen: true }) },
-        () => { if (!alreadyClosed) panel.dispose?.() },
-        () => {
-          if (!alreadyClosed && !this.disposed && this.workspaceLease === undefined && this.activeScreen === returnScreen) {
-            this.resumeReturnSurface(returnScreen, returnFocus, preserveTerminalPresentation)
-          }
-        },
-      ])
-      throw error
-    }
-    return record
+    return this.workspaceLaunchers.openScheduleWorkspace(bindings)
   }
 
   /** The live terminal row budget for a fullscreen workspace panel. */
   workspaceRows(): number {
-    return this.terminal.rows
+    return this.workspaceLeaseHost.workspaceRows()
   }
 
   /** The live terminal column budget for a fullscreen workspace panel. */
   workspaceColumns(): number {
-    return this.terminal.columns
+    return this.workspaceLeaseHost.workspaceColumns()
   }
 
   /** The ONE app-owned transient notice (a workspace paints it, never owns it). */
   workspaceNotice(): { readonly text: string; readonly kind: 'info' | 'error' } | undefined {
-    return this.currentNotice()
+    return this.workspaceLeaseHost.workspaceNotice()
   }
 
   /** Deliver exact text through the SAME Client-local clipboard owner the rest
    * of the surface uses (OSC52 emits bytes; it never claims a system-clipboard
    * acknowledgement). */
   copyWorkspaceText(text: string): void {
-    const copy = this.copySelection
-    const runner = this.events.runOwned
-    if (copy === undefined || runner === undefined) {
-      this.notify('Copy failed', 'error')
-      return
-    }
-    runner('workspace copy', () => copy(text), {
-      onResult: (ok) => {
-        if (this.disposed) return
-        this.notify(ok ? 'Copy sent' : 'Copy failed', ok ? 'info' : 'error')
-      },
-      onError: () => {
-        if (this.disposed) return
-        this.notify('Copy failed', 'error')
-      },
-    })
+    this.workspaceLeaseHost.copyWorkspaceText(text)
   }
 
-  /**
-   * Re-enter the surface a workspace paused: start the SAME screen object
-   * (`preserveScreen` kept its renderer identity), re-assert terminal
-   * presentation and the scheme fan-out, and repaint from row 0. Focus is only
-   * re-assigned when the paused screen has NO focused component left — its own
-   * focus survived the pause, and the workspace never forces the editor back.
-   */
-  private resumeReturnSurface(
-    screen: TuiMainScreen | TuiAltScreen,
-    returnFocus: Component | null,
-    preserveTerminalPresentation = false,
-  ): void {
-    screen.start()
-    if (screen === this.tui) {
-      // The alt screen's stop disabled focus reporting (?1004l rides the
-      // mouse-disable sequence) and the regular screen keeps needing focus
-      // events (the host's completion-notification tracker observes them) — the
-      // same re-assert setFullscreen(false) performs on a swap back to regular.
-      try {
-        this.terminal.write(ENABLE_FOCUS_REPORTING)
-      } catch {
-        // A broken stdout degrades focus reporting silently.
-      }
-    }
-    if (screen.getFocusedComponent() === null) screen.setFocus(returnFocus)
-    if (!preserveTerminalPresentation) this.terminalPresentation.enterTerminalPresentation()
-    this.refreshSchemeRegistrations()
-    // A detection issued from the temporary workspace screen died with it; when the latest
-    // DELIBERATE selection still follows the terminal, the restored screen re-samples, so
-    // the runtime palette cannot stay stale until some later report that a terminal may
-    // never send.
-    this.themeController.completeScreenHandoff()
-    this.requestRender(true)
-  }
-
-  /**
-   * Abandon a leased workspace (Job OR Settings) because a BLOCKING owner
-   * (Question/Approval/Save Location) is arriving. NEW workspace leases are
-   * refused across the whole abandonment, so a synchronous callback it runs can
-   * never lease a workspace that would then coexist with the blocking owner (a
-   * workspace itself refuses to lease while a blocking modal is active). The
-   * abandonment failure is REPORTED through the failure channel instead of
-   * propagating: the blocking owner's own commit is an independent obligation
-   * and must never be stranded by a throwing close (a failing screen stop, panel
-   * release or owner notification). A no-op when nothing is leased.
-   */
-  private abandonWorkspaceForBlockingOwner(): void {
-    this.closeLeasedWorkspaces('blocking owner')
-  }
-
-  /**
-   * Release EVERY leased workspace screen (Job OR Settings) through its own
-   * close path under ONE lease-freeze window: a synchronous callback the close
-   * runs can never lease a replacement that would then coexist with whatever
-   * caused the release. Each failure is reported through the failure channel
-   * instead of propagating, so one throwing close can never strand its sibling.
-   * A no-op when nothing is leased.
-   */
-  private closeLeasedWorkspaces(context: string): void {
-    if (this.jobWorkspace === undefined && this.workspaceLease === undefined) return
-    const freezeDepthBefore = this.workspaceLeaseFreezeDepth
-    this.workspaceLeaseFreezeDepth = freezeDepthBefore + 1
-    try {
-      try {
-        this.jobWorkspace?.close()
-      } catch (error) {
-        this.routeTerminalSettlementFailure(`job workspace abandonment (${context})`, error)
-      }
-      const lease = this.workspaceLease
-      try {
-        lease?.close()
-      } catch (error) {
-        this.routeTerminalSettlementFailure(`${lease?.kind ?? 'workspace'} workspace abandonment (${context})`, error)
-      }
-    } finally {
-      this.workspaceLeaseFreezeDepth = freezeDepthBefore
-    }
+  /** Headless-test hook: the live workspace lease record, or undefined. */
+  workspaceLeaseForTest(): WorkspaceLeaseRecord | undefined {
+    return this.workspaceLeaseHost.workspaceLeaseForTest()
   }
 
   /**
@@ -26132,116 +25207,17 @@ export class TuiApp {
   /** A workspace lease must be idle and unclaimed (the shared lease primitive
    * re-asserts exactly these conditions before the physical switch). */
   private canLeaseImageWorkspace(): boolean {
-    return !this.disposed
-      && this.workspaceLeaseFreezeDepth === 0
-      && this.jobWorkspace === undefined
-      && this.workspaceLease === undefined
-      && this.activeQuestions === undefined
-      && !this.approvals.isActive()
-      && this.activeSaveLocation === undefined
+    return this.mediaViewersHost.canLeaseImageWorkspace()
   }
 
-  /**
-   * `/view-image` (Image UX PR2): open the LEAASED image workspace in its list
-   * state. The list is the CURRENT mounted transcript window's occurrence
-   * snapshot (`SearchablePicker`, no full-text search); Enter opens the Viewer
-   * as the same screen's second internal state, Esc returns to the list and a
-   * second Esc closes the workspace, restoring the original transcript screen
-   * untouched. No occurrence → a notice, never a screen, never a read.
-   *
-   * ARCHITECTURE (Owner decision, 2026-10-24): this is a temporary physical
-   * screen lease (like the Settings/Job workspaces), not a capturing overlay:
-   * the pinned pi-tui overlay compositor drops any row whose BASE is an inline
-   * image line, so a framed overlay cannot reliably paint the transcript
-   * image or cover the rows behind it. A leased screen renders the image as a
-   * normal BASE line of its own screen — the proven path.
-   */
+  /** `/view-image`: open the leased image workspace in its list state. */
   openTranscriptImagePicker(): void {
-    if (!this.canLeaseImageWorkspace()) return
-    const occurrences = this.mountedImageOccurrences()
-    if (occurrences.length === 0) {
-      this.notify('No images in the current transcript window', 'info')
-      return
-    }
-    const byValue = new Map<string, TranscriptImageOccurrence>()
-    const candidates = occurrences.map((occurrence, index) => {
-      const value = `${this.identityToken(occurrence.message)}:${occurrence.imageIndex}`
-      byValue.set(value, occurrence)
-      // The attachment name is UNTRUSTED and it lands on a terminal row. The
-      // picker only folds line breaks (`singlePhysicalLine`) — it is NOT a
-      // terminal-control filter — so the projection belongs HERE, at the
-      // presentation boundary that owns this label
-      // (`docs/architecture/terminal-output.md`). The durable ref, scope,
-      // candidate identity and loader path keep the ORIGINAL name.
-      const name = sanitizedPhysicalLine(occurrence.ref.name ?? 'image')
-      return {
-        value,
-        label: `#${index + 1} · ${name} · ${occurrence.ref.width}×${occurrence.ref.height} · ${occurrence.ref.mediaType}`,
-      }
-    })
-    let record: WorkspaceLeaseRecord | undefined
-    const panel = new ImageWorkspacePanel({
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      ...(this.imageLoader === undefined ? {} : { loader: this.imageLoader }),
-      ...(this.graphics === undefined ? {} : { graphics: this.graphics }),
-      imageProtocolPreference: this.imageProtocolPreference,
-      theme: this.imageTheme ?? { fallbackColor: (text: string) => text },
-      candidates,
-      // Currentness at SELECTION time: a candidate that left the mounted
-      // window (a page change, a folded Tool card, a session switch already
-      // closes the screen) never authorizes a read of a retired scope.
-      resolve: (value) => {
-        const snapshot = byValue.get(value)
-        if (snapshot === undefined) return undefined
-        const current = this.mountedImageOccurrence(snapshot.message, snapshot.imageIndex)
-        return current === undefined ? undefined : { ref: current.ref, scope: current.scope }
-      },
-      onStale: () => {
-        record?.close()
-        this.notify('the image left the current transcript window', 'info')
-      },
-      onClose: () => record?.close(),
-      initial: { kind: 'list' },
-    })
-    record = this.leaseWorkspaceScreen('image', panel)
+    this.mediaViewersHost.openTranscriptImagePicker()
   }
 
-  /**
-   * Open the image workspace DIRECTLY in its Viewer state (a fullscreen image
-   * body click): the same leased screen and Viewer panel, without the list
-   * below, so Esc closes the workspace and restores the transcript exactly.
-   * The occurrence must still belong to the current mounted batch; it reads
-   * through the immutable captured scope and never rebuilds/scrolls the
-   * transcript.
-   */
+  /** Open the image workspace DIRECTLY in its Viewer state. */
   openImageViewer(occurrence: TranscriptImageOccurrence): void {
-    if (!this.canLeaseImageWorkspace()) return
-    const current = this.mountedImageOccurrence(occurrence.message, occurrence.imageIndex)
-    if (current === undefined) {
-      this.notify('the image left the current transcript window', 'info')
-      return
-    }
-    let record: WorkspaceLeaseRecord | undefined
-    const panel = new ImageWorkspacePanel({
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      ...(this.imageLoader === undefined ? {} : { loader: this.imageLoader }),
-      ...(this.graphics === undefined ? {} : { graphics: this.graphics }),
-      imageProtocolPreference: this.imageProtocolPreference,
-      theme: this.imageTheme ?? { fallbackColor: (text: string) => text },
-      candidates: [],
-      resolve: () => undefined,
-      onStale: () => {
-        record?.close()
-        this.notify('the image left the current transcript window', 'info')
-      },
-      onClose: () => record?.close(),
-      initial: { kind: 'viewer', source: { ref: current.ref, scope: current.scope } },
-    })
-    record = this.leaseWorkspaceScreen('image', panel)
+    this.mediaViewersHost.openImageViewer(occurrence)
   }
 
   // ── PR2.5 published-visual selection / Copy / Viewer ────────────────────
@@ -26403,86 +25379,12 @@ export class TuiApp {
     })
   }
 
-  /**
-   * Open one published SVG in the EXISTING leased image workspace, as its
-   * `svg-viewer` variant: the same physical screen lease, the same
-   * `preserveScreen` return stack and the same close owner as `/view-image`.
-   * The source string is captured immutably here; the viewer never re-derives
-   * publication authority and never starts a rasterizer of its own.
-   */
+  /** Open one published SVG in the existing leased image workspace. */
   private openSvgViewer(handle: TranscriptVisualHandle): void {
-    const source = handle.publication.source
-    if (source.svg === undefined || source.svgSource === undefined) {
-      this.notify('Chart has no viewer', 'info')
-      return
-    }
-    if (!this.visualSourceCurrent(handle)) return
-    if (!this.canLeaseImageWorkspace()) return
-    const viewerSource: SvgViewerSource = {
-      title: source.svg.title,
-      svgSource: source.svgSource,
-      digest: source.svg.digest,
-      onCopy: () => this.copyVisualPayload(handle),
-    }
-    let record: WorkspaceLeaseRecord | undefined
-    const panel = new ImageWorkspacePanel({
-      rows: () => this.terminal.rows,
-      columns: () => this.terminal.columns,
-      requestRender: () => this.requestRender(),
-      ...(this.imageLoader === undefined ? {} : { loader: this.imageLoader }),
-      ...(this.svgRasterLoader === undefined ? {} : { svgLoader: this.svgRasterLoader }),
-      ...(this.graphics === undefined ? {} : { graphics: this.graphics }),
-      imageProtocolPreference: this.imageProtocolPreference,
-      theme: this.imageTheme ?? { fallbackColor: (text: string) => text },
-      candidates: [],
-      resolve: () => undefined,
-      onStale: () => {
-        record?.close()
-        this.notify('the visual left the current transcript window', 'info')
-      },
-      onClose: () => record?.close(),
-      initial: { kind: 'svg-viewer', source: viewerSource },
-    })
-    this.svgViewerFence = { handle }
-    record = this.leaseWorkspaceScreen('image', panel, () => {
-      if (this.svgViewerFence?.handle === handle) this.svgViewerFence = undefined
-    })
+    this.mediaViewersHost.openSvgViewer(handle)
   }
 
-  /**
-   * Retire the SVG viewer when its source is no longer the current legit
-   * occurrence (a session switch, a newer final Assistant row, a replaced
-   * publication or a window change). The selection is display-only and dies
-   * with it; the raster subscription dies with the viewer's own dispose and
-   * the loader aborts only that variant's unused request.
-   */
-  private reconcileVisualViewerFence(): void {
-    const fence = this.svgViewerFence
-    if (fence === undefined) return
-    if (this.visualSourceCurrent(fence.handle)) return
-    this.svgViewerFence = undefined
-    this.visualSelection = undefined
-    this.closeLeasedWorkspaces('visual source changed')
-  }
-
-  /**
-   * Open the live output viewer: a titled text panel with a fixed bottom
-   * action hint, refreshed by a timer while open (the caller returns the
-   * accumulated output each tick; a terminal job's final read is
-   * idempotent). Esc closes; the `tasks.stop` semantic key fires `onStop`
-   * while `canStop()` is live (a settled job stops advertising/handling
-   * Stop). Returns a closer (also invoked on Esc).
-   *
-   * Height contract: the body absorbs the row budget and shrinks (to zero)
-   * before the bottom hint, so `Esc back/close` survives a long body or a
-   * short terminal — down to a TWO-row terminal (top border + hint). A
-   * ONE-row terminal is below the bordered-overlay floor and can only paint
-   * the frame's top border (see the OutputViewerPanel notes).
-   * @param options - title, initial body, refresh callback, stop/close hooks.
-   *   `closeHint: 'back'` renders `Esc back` for a viewer that returns to a
-   *   parent overlay (Job View); the default `'close'` is for standalone
-   *   notices (e.g. the authorization notice).
-   */
+  /** Open the live output viewer through MediaViewersHost. */
   openOutputViewer(options: {
     title: string
     initial: string
@@ -26493,113 +25395,12 @@ export class TuiApp {
     onClose?: () => void
     intervalMs?: number
   }): () => void {
-    // A finally-disposed surface must not mint a live refresh timer: the
-    // inert overlay handle would never dispose the panel, so the unref'd
-    // interval would keep calling options.refresh() forever.
-    if (this.disposed) return () => {}
-    // The overlay mounts on the CURRENT active screen; the panel's pointer route
-    // exists only while THAT screen is still the active fullscreen surface, so a
-    // Regular/Main viewer never gains an application mouse path.
-    const hostScreen = this.activeScreen
-    // ONE live capability source for both the chrome and the key handler: a
-    // job that settles (or leaves the registry) while the viewer is open
-    // stops offering Stop on the next tick and its key becomes a no-op.
-    const stopAvailable = (): boolean => options.onStop !== undefined && (options.canStop?.() ?? true)
-    const closeVerb = options.closeHint === 'back' ? 'Back' : 'Close'
-    const hintOf = (): OutputViewerBar => {
-      const close = options.closeHint === 'back' ? 'Esc back' : 'Esc close'
-      const closeHint = color.textDim(close)
-      const stopKey = this.keybindings.keyHint('tasks.stop')
-      const stop = stopAvailable() && stopKey !== ''
-      return {
-        // The historical keyboard-only forms (the Regular/Main surface).
-        legacy: stop
-          ? { hint: color.textDim(`${stopKey} stop · ${close}`), fallback: closeHint }
-          : { hint: closeHint, fallback: closeHint },
-        // The ONE fullscreen bar: the same live truth as complete affordances;
-        // the keycap is the SAME effective binding the key handler matches.
-        actions: [
-          ...(stop ? [{ action: 'stop' as const, text: `Stop [${stopKey.length === 1 ? stopKey.toUpperCase() : stopKey}]`, priority: 2, role: 'secondary' as const }] : []),
-          { action: 'close' as const, text: `${closeVerb} [Esc]`, priority: 8, role: 'secondary' as const },
-        ],
-      }
-    }
-    const initialHint = hintOf().legacy
-    const panel = new OutputViewerPanel(options.title, options.initial, initialHint.hint, initialHint.fallback)
-    // ONE per-open finalizer is the ONLY notification owner: Esc, the returned
-    // closer and the frame's physical `onDispose` all funnel here, so
-    // `onClose` fires exactly once however the overlay died (including a
-    // fullscreen screen swap / final teardown that never called the closer).
-    let finalized = false
-    const finalizeOnce = (): void => {
-      if (finalized) return
-      finalized = true                 // precommit BEFORE the user callback
-      options.onClose?.()
-    }
-    let closeRequested = false
-    const requestClose = (): void => {
-      if (closeRequested || finalized) return
-      closeRequested = true            // precommit BEFORE hide/onDispose
-      // The panel OWNS the refresh interval: hide() runs the disposeOnHide
-      // chain (FocusForwardingFrame.dispose → OutputViewerPanel.dispose →
-      // clearInterval), so a final surface teardown that never calls this
-      // closer still stops the timer. The finalizer is an INDEPENDENT
-      // obligation: a throwing hide must not strand the observer release.
-      runSyncDisposalSteps('output viewer close', [
-        () => handle.hide(),
-        () => finalizeOnce(),
-      ])
-    }
-    panel.handleInput = (data: string): void => {
-      if (matchesKey(data, 'escape')) {
-        requestClose()
-        return
-      }
-      // The tasks.* actions are CAPTURING-scope component actions: the host
-      // keymap excludes them, so the semantic match goes through the
-      // component keymap (the same seam TaskBrowserPanel uses).
-      if (componentKeymap.matches(data, 'tasks.stop') && stopAvailable()) options.onStop?.()
-    }
-    const geometryOf = (): ResponsiveOverlayGeometry => {
-      const width = Math.max(1, Math.min(this.terminal.columns, OUTPUT_VIEWER_WIDTH))
-      const maxHeight = Math.max(1, Math.min(this.terminal.rows, OUTPUT_VIEWER_MAX_HEIGHT))
-      // Raw terminal dims keep the key resize-sensitive once the viewer's
-      // caps are reached (the shared last-painted-geometry mouse fence).
-      return { width, maxHeight, key: `${this.terminal.columns}:${this.terminal.rows}:${width}:${maxHeight}` }
-    }
-    // The panel paints the live fullscreen bar from the SAME capability source,
-    // and the pointer route is gated on the REAL mount screen: while a fullscreen
-    // swap rebinds the overlay elsewhere the captured identity stops matching and
-    // the route fails closed. The two sinks are the existing close-once intent
-    // and the existing tasks.stop semantic.
-    panel.setBar(hintOf)
-    panel.setMouseRoute({
-      enabled: () => hostScreen === this.activeScreen && hostScreen instanceof TuiAltScreen,
-      stopAvailable,
-      onStop: () => options.onStop?.(),
-      onClose: () => requestClose(),
-    })
-    // The responsive shell mirrors the fork's clamped overlay budget into
-    // the panel, so the body row budget (and the bottom hint) match the
-    // physically granted box on resize and short terminals. The -2 drops
-    // the frame's own top/bottom border rows (the panel budgets its
-    // CONTENT, exactly like the picker/task-browser shells).
-    const frame = new ResponsiveOverlayFrame(panel, geometryOf, geometry =>
-      panel.setMaxRows(Math.max(1, geometry.maxHeight - 2)), finalizeOnce)
-    const handle = this.showOverlayOnHost(frame, {
-      width: OUTPUT_VIEWER_WIDTH,
-      maxHeight: OUTPUT_VIEWER_MAX_HEIGHT,
-    })
-    // Mounting is not a callback-free atomic step: the focus transition can
-    // synchronously run an existing plugin's onBlur, which may swap the screen
-    // (or tear the surface down) and thereby dispose THIS viewer while the
-    // mount call is still returning. The finalizer has already run, so the
-    // owned panel is disposed and an interval started here would never be
-    // cleared — arm the timer only while the viewer is still live.
-    if (!finalized) {
-      panel.startRefreshing(options.refresh, () => this.requestRender(), options.intervalMs ?? 1000)
-    }
-    return requestClose
+    return this.mediaViewersHost.openOutputViewer(options)
+  }
+
+  /** Headless-test hook: the open SVG viewer's source fence, or undefined. */
+  svgViewerFenceForTest(): { readonly handle: TranscriptVisualHandle } | undefined {
+    return this.mediaViewersHost.svgViewerFenceForTest()
   }
 
   /** Record one deliberate theme selection (see {@link themeFollowsTerminal}). */
@@ -26624,14 +25425,10 @@ export class TuiApp {
     })
   }
 
-  /** Push the runtime facts of an open Settings workspace back through its pull
-   *  projection: the Detail's `Runtime` row is the LIVE fact, so it must follow every
-   *  runtime change — including one the workspace's own pending commit applied before
-   *  its write settled. */
+  /** Push the runtime facts of an open Settings workspace back through its
+   *  pull projection. */
   private refreshSettingsWorkspaceFacts(): void {
-    const workspace = this.workspaceLease
-    if (workspace === undefined || workspace.kind !== 'settings') return
-    ;(workspace.panel as SettingsWorkspacePanel).rereadFacts()
+    this.workspaceLaunchers.refreshSettingsWorkspaceFacts()
   }
 
   /** Switch the active color theme and repaint everything. Every surface
@@ -26753,7 +25550,7 @@ export class TuiApp {
     // Session Reader's Markdown). Its invalidate() is the existing per-open
     // seam; without it a palette switch repaints chrome but leaves the body in
     // the previous palette.
-    this.workspaceLease?.panel.invalidate?.()
+    this.workspaceLeaseHost.currentWorkspaceLease()?.panel.invalidate?.()
     for (const shell of this.companionPanelOverlayShells) shell.invalidate()
     // The open Settings workspace projects the runtime fact from a PULL snapshot: a
     // palette change must reach it at the moment it happens, not at the next explicit
@@ -26798,8 +25595,8 @@ export class TuiApp {
     // the SAME state sync: `auto` chosen inside the workspace would otherwise subscribe
     // nothing (and a switch to a manual theme would keep the subscription) until the
     // lease ended. Job and Settings are the two leases.
-    this.jobWorkspace?.screen.setTerminalColorSchemeNotifications(following)
-    this.workspaceLease?.screen.setTerminalColorSchemeNotifications(following)
+    this.workspaceLeaseHost.currentJobWorkspace()?.screen.setTerminalColorSchemeNotifications(following)
+    this.workspaceLeaseHost.currentWorkspaceLease()?.screen.setTerminalColorSchemeNotifications(following)
   }
 
   /** (Re)register the scheme-report fan-out on every screen. */
@@ -26816,8 +25613,10 @@ export class TuiApp {
     if (this.fullscreen !== undefined) screens.push(this.fullscreen)
     // A Job or Settings workspace screen owns the terminal just like the
     // transcript alt screen: scheme reports arrive THERE while it is leased.
-    if (this.jobWorkspace !== undefined) screens.push(this.jobWorkspace.screen)
-    if (this.workspaceLease !== undefined) screens.push(this.workspaceLease.screen)
+    const jobWorkspace = this.workspaceLeaseHost.currentJobWorkspace()
+    if (jobWorkspace !== undefined) screens.push(jobWorkspace.screen)
+    const workspaceLease = this.workspaceLeaseHost.currentWorkspaceLease()
+    if (workspaceLease !== undefined) screens.push(workspaceLease.screen)
     for (const screen of screens) {
       this.schemeDisposers.push(screen.onTerminalColorSchemeChange((scheme) => {
         // A scheme report means the terminal's REAL background may have changed,
@@ -26863,7 +25662,7 @@ export class TuiApp {
     // on-demand Task Quick is preempted for an interaction that can never
     // appear on the screen.
     if (request.signal?.aborted !== true) {
-      this.abandonWorkspaceForBlockingOwner()
+      this.workspaceLeaseHost.abandonWorkspaceForBlockingOwner()
       // B4-B: a blocking owner retires the on-demand Task Quick at its
       // composition commit (main-plan §5).
       this.leaveTaskQuick()
@@ -27155,7 +25954,7 @@ export class TuiApp {
       release = undefined
       run?.()
     }
-    removeCloseHook = this.armWorkspaceCloseHook(releaseOnce)
+    removeCloseHook = this.workspaceLeaseHost.armWorkspaceCloseHook(releaseOnce)
     try {
       navigation.open()
     } catch (error) {
@@ -27166,17 +25965,10 @@ export class TuiApp {
     // The command opens the fullscreen lease SYNCHRONOUSLY; a refused/absent
     // lease means the Browser never appeared, so the dialog must come back
     // instead of leaving the editor under a hold that no close would release.
-    if (this.workspaceLease?.kind !== 'sessions') {
+    if (this.workspaceLeaseHost.currentWorkspaceLease()?.kind !== 'sessions') {
       releaseOnce()
       this.notify('Sessions could not be opened; the dialog is back.', 'error')
     }
-  }
-
-  /** Arm ONE one-shot callback for the next physical workspace close. */
-  private armWorkspaceCloseHook(hook: () => void): () => void {
-    const entry = (): void => { hook() }
-    this.workspaceCloseHooks.add(entry)
-    return () => { this.workspaceCloseHooks.delete(entry) }
   }
 
   /**
@@ -27459,7 +26251,7 @@ export class TuiApp {
     // abandonment refuses NEW workspace leases across its callbacks, so a
     // callback can never lease a screen the question would then be invisible
     // behind.
-    this.abandonWorkspaceForBlockingOwner()
+    this.workspaceLeaseHost.abandonWorkspaceForBlockingOwner()
     // The abandonment above runs the workspace's owner callback, which can
     // synchronously present a NEWER Question. That newer flow already owns the
     // seat, and a callback's newer operation always wins: this OLDER request
@@ -27964,7 +26756,7 @@ export class TuiApp {
       // abandonment refuses NEW workspace leases across its callbacks, so a
       // callback can never lease a screen the prompt would then be invisible
       // behind.
-      this.abandonWorkspaceForBlockingOwner()
+      this.workspaceLeaseHost.abandonWorkspaceForBlockingOwner()
       if (this.disposed) {
         // The abandonment disposed the surface: the caller must never hang.
         reject(cancellationError('save location cancelled'))

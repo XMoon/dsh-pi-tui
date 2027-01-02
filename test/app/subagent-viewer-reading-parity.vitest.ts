@@ -494,10 +494,10 @@ function visualInternals(app: TuiApp): {
   svgViewerFence?: unknown
   visualSelection?: unknown
 } {
-  return app as unknown as {
-    workspaceLease?: unknown
-    svgViewerFence?: unknown
-    visualSelection?: unknown
+  return {
+    workspaceLease: app.workspaceLeaseForTest(),
+    svgViewerFence: app.svgViewerFenceForTest(),
+    visualSelection: (app as unknown as { visualSelection?: unknown }).visualSelection,
   }
 }
 

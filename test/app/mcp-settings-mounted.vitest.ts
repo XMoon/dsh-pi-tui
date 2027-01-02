@@ -473,13 +473,13 @@ function setup(options: {
       return currentManager
     },
     embeddedMcpPage: () => {
-      const lease = (app as unknown as { workspaceLease?: { kind?: string; panel?: unknown } }).workspaceLease
+      const lease = app.workspaceLeaseForTest()
       if (lease === undefined || lease.kind !== 'settings') return undefined
       const panel = lease.panel as { specialistPage?: EmbeddedSpecialistPage } | undefined
       return panel?.specialistPage
     },
     settingsPanel: () => {
-      const lease = (app as unknown as { workspaceLease?: { kind?: string; panel?: unknown } }).workspaceLease
+      const lease = app.workspaceLeaseForTest()
       if (lease === undefined || lease.kind !== 'settings') return undefined
       const panel = lease.panel as { onCellPress?: unknown; onCellClick?: unknown } | undefined
       if (panel?.onCellPress === undefined || panel.onCellClick === undefined) return undefined

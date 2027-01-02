@@ -71,7 +71,6 @@ interface Harness {
   readonly applications: () => CuaApplicationState
   readonly page: () => EmbeddedSpecialistPage | undefined
   readonly invalidateObservation: () => void
-  readonly settingsPanel: () => { onCellPress(x: number, y: number): void; onCellClick(x: number, y: number): void } | undefined
   readonly invoke: (name: string, rawInput?: string) => Promise<unknown>
   readonly view: () => string
 }
@@ -276,17 +275,10 @@ function setup(options: {
       for (const listener of [...observationListeners]) listener()
     },
     page: () => {
-      const lease = (app as unknown as { workspaceLease?: { kind?: string; panel?: unknown } }).workspaceLease
+      const lease = app.workspaceLeaseForTest()
       if (lease === undefined || lease.kind !== 'settings') return undefined
       const panel = lease.panel as { specialistPage?: EmbeddedSpecialistPage } | undefined
       return panel?.specialistPage
-    },
-    settingsPanel: () => {
-      const lease = (app as unknown as { workspaceLease?: { kind?: string; panel?: unknown } }).workspaceLease
-      if (lease === undefined || lease.kind !== 'settings') return undefined
-      const panel = lease.panel as { onCellPress?: unknown; onCellClick?: unknown } | undefined
-      if (panel?.onCellPress === undefined || panel.onCellClick === undefined) return undefined
-      return panel as { onCellPress(x: number, y: number): void; onCellClick(x: number, y: number): void }
     },
     invoke: async (name, rawInput = '') => {
       const definition = runner.clientCommands.get(name)

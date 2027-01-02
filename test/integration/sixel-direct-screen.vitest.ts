@@ -991,7 +991,7 @@ test('/view-image LIST→Viewer→Back [Esc]→same list→Close [Esc] restores 
   terminal.sendInput('\x1b')
   const closed = await waitViewport(terminal, '🖼️', 'the restored main screen')
   assert.ok(!closed.includes('Images · current transcript'), 'the list closed')
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined, 'the workspace lease is closed')
+  assert.equal(app.workspaceLeaseForTest(), undefined, 'the workspace lease is closed')
   assert.ok(!terminal.writes.join('').includes('SIXC'), 'no internal candidate marker reaches Terminal.write')
   assert.ok(!terminal.writes.join('').includes(dcs), 'the closed Viewer raster is never replayed')
 })
@@ -1016,10 +1016,10 @@ test('a fullscreen transcript body click opens the direct Viewer; text/blank cel
   // wide image never open a Viewer.
   terminal.sendInput(`\x1b[<0;2;${infoRow}M`)
   terminal.sendInput(`\x1b[<0;2;${infoRow}m`)
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined, 'the info row opens no Viewer')
+  assert.equal(app.workspaceLeaseForTest(), undefined, 'the info row opens no Viewer')
   terminal.sendInput(`\x1b[<0;30;${infoRow + 1}M`)
   terminal.sendInput(`\x1b[<0;30;${infoRow + 1}m`)
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined, 'blank cells right of the pixels open no Viewer')
+  assert.equal(app.workspaceLeaseForTest(), undefined, 'blank cells right of the pixels open no Viewer')
 
   // A real painted body cell opens the direct Viewer (no list below it).
   const beforeViewer = paintedRasters(terminal).length
@@ -1036,7 +1036,7 @@ test('a fullscreen transcript body click opens the direct Viewer; text/blank cel
   terminal.writes.length = 0
   terminal.sendInput('\x1b')
   const restored = await waitViewport(terminal, '🖼️ bands.png · 80×40', 'the restored transcript')
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined, 'Esc close leaves no lease')
+  assert.equal(app.workspaceLeaseForTest(), undefined, 'Esc close leaves no lease')
   assert.ok(!restored.includes('Images · current transcript'), 'Esc close never opens a list')
   assert.ok(!restored.includes('Image · bands.png'), 'the Viewer chrome is gone after Esc')
 })
@@ -1191,7 +1191,7 @@ test('the Viewer grant survives the frozen resize matrix and a Main↔Alt round 
   await waitViewport(terminal, 'Images · current transcript', 'the list after the fullscreen Viewer')
   terminal.sendInput('\x1b')
   const back = await waitViewport(terminal, 'bands.png', 'the fullscreen transcript after the workspace')
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined, 'the second Esc closed the workspace')
+  assert.equal(app.workspaceLeaseForTest(), undefined, 'the second Esc closed the workspace')
   assert.ok(!terminal.writes.join('').includes('SIXC'), 'no candidate marker survives the round trip')
   app.setFullscreen(false)
   await waitViewport(terminal, 'bands.png', 'the main transcript after leaving Alt')
@@ -1459,7 +1459,7 @@ test('a published Assistant SIXEL figure exposes the committed hit and its exact
   const pressPixelFirst = pressTopRow + committed.startRow
   assert.ok(pressPixelFirst > pressTopRow)
 
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   // Title/description, the leading spacer, and the cell just RIGHT of the last
   // painted pixel are all inert. The input path is synchronous, so the lease
   // state is an authoritative immediate probe (no timing window).
@@ -2021,7 +2021,7 @@ test('negative: an unsupported raster and a narrow layout expose no image body h
   // The fallback row is informational: no painted pixel body may become a hit.
   terminal.sendInput(`\x1b[<0;4;${infoRow + 1}M`)
   terminal.sendInput(`\x1b[<0;4;${infoRow + 1}m`)
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined,
+  assert.equal(app.workspaceLeaseForTest(), undefined,
     'the text fallback opens no Viewer')
   // A narrow layout paints the info row only and keeps the same rule.
   terminal.emitResize(40, 24)
@@ -2030,7 +2030,7 @@ test('negative: an unsupported raster and a narrow layout expose no image body h
   const narrowInfo = rowOf(narrow, 'anim.gif')
   terminal.sendInput(`\x1b[<0;4;${narrowInfo + 1}M`)
   terminal.sendInput(`\x1b[<0;4;${narrowInfo + 1}m`)
-  assert.equal((app as unknown as { workspaceLease?: unknown }).workspaceLease, undefined,
+  assert.equal(app.workspaceLeaseForTest(), undefined,
     'the narrow fallback opens no Viewer')
 })
 
@@ -2162,7 +2162,7 @@ test('a real top-cropped transcript image maps the visible rows and opens the di
   await terminal.waitForRender()
 
   const projection = app as unknown as TopCropProjection
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   const readImage = (): {
     entryIndex: number
     entry: TopCropRowEntry
@@ -2446,7 +2446,7 @@ test('a real top-cropped Assistant SVG maps the visible pixel rows and keeps the
   const fact = svgFactFromArgs({ title: 'Service topology', description: 'Gateway -> App', svg })
   const bodyRows = svgDetailRows(fact).length
   const projection = app as unknown as TopCropProjection
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   const readVisual = (): {
     entryIndex: number
     entry: TopCropRowEntry
@@ -2658,7 +2658,7 @@ test('a bottom-cropped image hit survives resize, a capturing overlay and a Scre
   await terminal.waitForRender()
 
   const projection = app as unknown as TopCropProjection
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   const readImage = (): { entryIndex: number; attachment: TopCropImageHit; entryTop: number; screenRow: number; rows: number } => {
     const entryIndex = projection.messageRows.findIndex(entry => entry.message === message)
     assert.notEqual(entryIndex, -1, 'the bracketed image message is mounted')
@@ -3073,7 +3073,7 @@ test('an image occurrence folds and unfolds in Full, Compact and Focus while its
   await tick(200)
 
   const projection = app as unknown as TopCropProjection
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   const imageEntry = (): { index: number; height: number; bodyRows: number } => {
     const index = projection.messageRows.findIndex(entry => entry.attachments.length > 0)
     assert.notEqual(index, -1, 'the image occurrence is mounted')
@@ -3180,7 +3180,7 @@ test('a press released after a real scroll or resize never transfers the image V
 
   const projection = app as unknown as TopCropProjection
   const snapshot = (): typeof projection.fullscreenPaintSnapshot => projection.fullscreenPaintSnapshot
-  const workspaceOpen = (): boolean => (app as unknown as { workspaceLease?: unknown }).workspaceLease !== undefined
+  const workspaceOpen = (): boolean => app.workspaceLeaseForTest() !== undefined
   const entryIndexOf = (attachmentId: string): number =>
     projection.messageRows.findIndex(entry =>
       (entry.message as { content?: readonly { type: string; attachment?: { attachmentId?: string } }[] } | undefined)
