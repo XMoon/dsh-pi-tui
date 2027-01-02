@@ -1085,6 +1085,97 @@ test('app owners must not import the TUI implementation layer (TS4 §11/§12)', 
   assert.equal(remoteEdgeWrapped[0].rule, 'remote-dynamic-import-owner')
 })
 
+test('tui/surface modules must not import the tui-app composition root by any relative spelling', () => {
+  const RULE = 'tui-surface-imports-tui-app'
+  const root = entry('tui-app.ts', 'export class TuiApp {}\n')
+  // Every spelling that names the root is rejected: static import/re-export,
+  // type-only import/re-export, `import()` type query, import-equals require,
+  // and literal value dynamic imports (string and no-substitution template).
+  // The nested `.js` case proves NodeNext's emitted-extension spelling is
+  // canonicalized to the same on-disk root.
+  const rejected = [
+    ['tui/surface/model-picker-surface.ts', "import { TuiApp } from '../../tui-app.ts'\n", 'static import'],
+    ['tui/surface/model-picker-surface.ts', "import '../../tui-app.ts'\n", 'side-effect import'],
+    ['tui/surface/model-picker-surface.ts', "import type { TuiApp } from '../../tui-app.ts'\n", 'type-only import'],
+    ['tui/surface/model-picker-surface.ts', "import { type TuiApp } from '../../tui-app.ts'\n", 'inline type import'],
+    ['tui/surface/model-picker-surface.ts', "export { TuiApp } from '../../tui-app.ts'\n", 're-export'],
+    ['tui/surface/model-picker-surface.ts', "export * from '../../tui-app.ts'\n", 'star re-export'],
+    ['tui/surface/model-picker-surface.ts', "export type { TuiApp } from '../../tui-app.ts'\n", 'type-only re-export'],
+    ['tui/surface/model-picker-surface.ts', "type App = import('../../tui-app.ts').TuiApp\n", 'import() type query'],
+    ['tui/surface/model-picker-surface.mts', "import TuiAppModule = require('../../tui-app.ts')\n", 'import-equals require'],
+    ['tui/surface/model-picker-surface.ts', "const load = () => import('../../tui-app.ts')\n", 'literal value dynamic import'],
+    ['tui/surface/model-picker-surface.ts', 'const load = () => import(`../../tui-app.ts`)\n', 'template value dynamic import'],
+    ['tui/surface/model-picker-surface.ts', "import { TuiApp } from '../../tui-app'\n", 'extensionless static import'],
+    ['tui/surface/picker/model-picker-panel.ts', "import { TuiApp } from '../../../tui-app.js'\n", 'nested emitted-extension static import'],
+  ]
+  for (const [file, source, label] of rejected) {
+    const violations = findViolations([entry(file, source), root])
+    assert.equal(violations.length, 1, `${file} (${label}) must be rejected exactly once`)
+    assert.equal(violations[0].rule, RULE)
+    assert.equal(violations[0].file, file)
+    assert.equal(violations[0].line, 1)
+  }
+  // A specifier may also climb out of `src/` and re-enter through the
+  // repository root (`../../../src/tui-app.ts`). It resolves to the SAME
+  // on-disk composition root, so every spelling must be rejected like the
+  // direct form (`ts`/`js`/extensionless, static/type/re-export/dynamic).
+  const reentered = [
+    ['tui/surface/model-picker-surface.ts', "import { TuiApp } from '../../../src/tui-app.ts'\n", 're-entering static import'],
+    ['tui/surface/model-picker-surface.ts', "import type { TuiApp } from '../../../src/tui-app.ts'\n", 're-entering type-only import'],
+    ['tui/surface/model-picker-surface.ts', "export { TuiApp } from '../../../src/tui-app.js'\n", 're-entering re-export (.js)'],
+    ['tui/surface/model-picker-surface.ts', "type App = import('../../../src/tui-app.ts').TuiApp\n", 're-entering import() type query'],
+    ['tui/surface/model-picker-surface.mts', "import TuiAppModule = require('../../../src/tui-app')\n", 're-entering import-equals require (extensionless)'],
+    ['tui/surface/model-picker-surface.ts', "const load = () => import('../../../src/tui-app.js')\n", 're-entering literal value dynamic import (.js)'],
+    ['tui/surface/model-picker-surface.ts', 'const load = () => import(`../../../src/tui-app.ts`)\n', 're-entering template value dynamic import'],
+    ['tui/surface/picker/model-picker-panel.ts', "import { TuiApp } from '../../../../src/tui-app.ts'\n", 'nested re-entering static import'],
+  ]
+  for (const [file, source, label] of reentered) {
+    const violations = findViolations([entry(file, source), root])
+    assert.equal(violations.length, 1, `${file} (${label}) must be rejected exactly once`)
+    assert.equal(violations[0].rule, RULE)
+    assert.equal(violations[0].file, file)
+    assert.equal(violations[0].line, 1)
+  }
+  // The shared resolver canonicalizes the re-entering spelling onto the real
+  // `src/`-relative target, while a path that stays outside `src/` is not
+  // re-rooted onto a `src/**` module.
+  assert.equal(resolveRelativeImport('tui/surface/model-picker-surface.ts', '../../../src/tui-app.ts'), 'tui-app.ts')
+  assert.equal(resolveRelativeImport('tui/surface/model-picker-surface.ts', '../../../src/tui-app.js'), 'tui-app.js')
+  assert.equal(resolveRelativeImport('tui/surface/model-picker-surface.ts', '../../../src/tui-app'), 'tui-app')
+  assert.equal(resolveRelativeImport('tui/surface/model-picker-surface.ts', '../../../tui-app.ts'), '../tui-app.ts')
+  assert.equal(resolveRelativeImport('tui/surface/model-picker-surface.ts', '../../../test/support/x.ts'), '../test/support/x.ts')
+  // Positive controls: surface siblings and lower TUI mechanics stay open, in
+  // both static and literal value-dynamic spellings. Each importer rel is kept
+  // distinct from the target stubs (findViolations keys imports by rel).
+  const allowedTargets = [
+    entry('tui/surface/peer.ts', 'export const peer = 1\n'),
+    entry('tui/interaction/input-router.ts', 'export const router = 1\n'),
+  ]
+  const allowed = [
+    ['tui/surface/example.ts', "import { peer } from './peer.ts'\n"],
+    ['tui/surface/example.ts', "import { router } from '../interaction/input-router.ts'\n"],
+    ['tui/surface/picker/example.ts', "import { peer } from '../peer.ts'\n"],
+    ['tui/surface/picker/example.ts', "import type { Router } from '../../interaction/input-router.ts'\n"],
+    ['tui/surface/example.ts', "const load = () => import('../interaction/input-router.ts')\n"],
+  ]
+  for (const [file, source] of allowed) {
+    assert.deepEqual(
+      findViolations([entry(file, source), ...allowedTargets]),
+      [],
+      `${file} ${source.trim()} must stay allowed`,
+    )
+  }
+  // The rule is scoped to the `src/tui/surface/**` subtree: a similarly-named
+  // path outside it is not governed by this lock.
+  for (const [file, specifier] of [
+    ['tui/surface-adjacent/example.ts', '../../tui-app.ts'],
+    ['tui/surface.ts', '../tui-app.ts'],
+  ]) {
+    const violations = findViolations([entry(file, `import { TuiApp } from '${specifier}'\n`), root])
+    assert.deepEqual(violations, [], `${file} is outside src/tui/surface/** and must not be flagged`)
+  }
+})
+
 test('ownership boundaries are non-vacuous (app/domain/runtime -> tui locks)', () => {
   // The TS5 owners are exactly the files the plan names. Each direction lock
   // must reject a concrete `tui/**` import from its layer (type-only included),

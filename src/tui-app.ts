@@ -1749,16 +1749,12 @@ export class TuiApp {
   private modelPickerComponent: (Component & RowBudgetAware & { retireIfStale?(): void }) | undefined
   /** The live overlay handle of the /model picker (hide() closes it). */
   private modelPickerOverlay: OverlayHandle | undefined
-  /** The live responsive frame of the /model picker. */
-  private modelPickerFrame: ResponsiveOverlayFrame | undefined
   /** The `/preset` picker component while one is open: its OWN root-owned
    *  remountable slot (never shared with `/model`). Retained across a
    *  fullscreen screen swap so the same panel keeps its query/page/selection. */
   private presetPickerComponent: (Component & RowBudgetAware) | undefined
   /** The live overlay handle of the `/preset` picker (hide() closes it). */
   private presetPickerOverlay: OverlayHandle | undefined
-  /** The live responsive frame of the `/preset` picker. */
-  private presetPickerFrame: ResponsiveOverlayFrame | undefined
   /** The independent Team-disable confirmation seat (a logical Root seat of
    *  its own: it outlives the /model overlay and owns its write admission). */
   private teamConfirmationOverlay: {
@@ -1989,15 +1985,12 @@ export class TuiApp {
     readonly proposals: ReadonlyMap<TranscriptMessage, ActionCardProposal>
   } | undefined
   private actionCardOverlay: OverlayHandle | undefined
-  private actionCardOverlayFrame: ResponsiveOverlayFrame | undefined
   private actionCardOverlayComponent: ActionCardOverlay | undefined
   private actionCardOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
   private actionCardOverlayGeometryKey: string | undefined
   private actionCardPluginOpener: (() => { readonly kind: string; readonly text?: string } | void) | undefined
-  private actionCardCommandFence = false
   /** The ONE Session auto-resume decision overlay lease. */
   private autoResumeOverlay: OverlayHandle | undefined
-  private autoResumeOverlayFrame: ResponsiveOverlayFrame | undefined
   private autoResumeOverlayComponent: SessionAutoResumeOverlay | undefined
   private autoResumeOverlayScreen: TuiMainScreen | TuiAltScreen | undefined
   private autoResumeOverlayGeometryKey: string | undefined
@@ -2011,7 +2004,6 @@ export class TuiApp {
   /** The ONE live delivered-files overlay lease (PR1): a repeated open reuses
    *  it instead of mounting a second overlay. */
   private deliveredFilesOverlay: OverlayHandle | undefined
-  private deliveredFilesFrame: ResponsiveOverlayFrame | undefined
   private deliveredFilesPanel: DeliveredFilesPanel | undefined
   /** The catalog the live overlay was opened for (the currentness fence). */
   private deliveredFilesSnapshot: DeliveredFilesSnapshot | undefined
@@ -2027,15 +2019,11 @@ export class TuiApp {
    *  the live overlay lease/presentation. The panel reads the manager's view
    *  DTO; every intent goes back through it. */
   private queueManager: QueueManagerController | undefined
-  private queuePresentationObject: QueueManagerPresentation | undefined
   private queueOverlay: OverlayHandle | undefined
-  private queueFrame: ResponsiveOverlayFrame | undefined
   private queuePanel: QueuePanel | undefined
   private queueScreen: TuiMainScreen | TuiAltScreen | undefined
-  private queueGeometryKey: string | undefined
   /** A2: the read-only Queue Inspector overlay lease for a viewer. */
   private queueInspectorOverlay: OverlayHandle | undefined
-  private queueInspectorFrame: ResponsiveOverlayFrame | undefined
   private queueInspectorPanel: QueueInspectorPanel | undefined
   private queueInspectorScreen: TuiMainScreen | TuiAltScreen | undefined
   private queueInspectorGeometryKey: string | undefined
@@ -2043,7 +2031,6 @@ export class TuiApp {
   private worktreeController: WorktreeController | undefined
   private worktreePresentationObject: WorktreePresentation | undefined
   private worktreeOverlay: OverlayHandle | undefined
-  private worktreeFrame: ResponsiveOverlayFrame | undefined
   private worktreePanel: WorktreePanel | undefined
   private worktreeScreen: TuiMainScreen | TuiAltScreen | undefined
   private worktreeGeometryKey: string | undefined
@@ -2053,7 +2040,6 @@ export class TuiApp {
   private timelinePresentationObject: TimelinePresentation | undefined
   private timelineReceiptRevision = 0
   private timelineOverlay: OverlayHandle | undefined
-  private timelineFrame: ResponsiveOverlayFrame | undefined
   private timelinePanel: TimelinePanel | undefined
   private timelineScreen: TuiMainScreen | TuiAltScreen | undefined
   private timelineGeometryKey: string | undefined
@@ -4045,13 +4031,11 @@ export class TuiApp {
     const modelPickerComponent = this.modelPickerComponent
     this.modelPickerComponent = undefined
     this.modelPickerOverlay = undefined
-    this.modelPickerFrame = undefined
     // The `/preset` slot is a SEPARATE retained root overlay: pre-retire it so
     // no late read/write callback can repaint or focus a dying surface.
     const presetPickerComponent = this.presetPickerComponent
     this.presetPickerComponent = undefined
     this.presetPickerOverlay = undefined
-    this.presetPickerFrame = undefined
     // Phase 3A / PR-B: pre-retire the optional seat tenant BEFORE any modal
     // settlement below can run its restore path — the identity is dropped and
     // the latch is committed here, the caller's cleanup rides the SAME
@@ -20311,7 +20295,6 @@ export class TuiApp {
     if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
     this.actionCardOverlayGeometryKey = geometry.key
     const frame = this.createActionCardFrame(component)
-    this.actionCardOverlayFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     const raw = screen.showOverlay(frame, {
@@ -20343,7 +20326,6 @@ export class TuiApp {
     const frame = this.createActionCardFrame(component)
     const geometry = this.actionCardOverlayGeometry()
     this.actionCardOverlayComponent = component
-    this.actionCardOverlayFrame = frame
     this.actionCardOverlayScreen = this.activeScreen
     this.actionCardOverlayGeometryKey = geometry.key
     let handle: OverlayHandle
@@ -20356,7 +20338,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.actionCardOverlayComponent !== component) return
             const nextFrame = this.createActionCardFrame(component)
-            this.actionCardOverlayFrame = nextFrame
             this.actionCardOverlayScreen = this.activeScreen
             const live = this.actionCardOverlayGeometry()
             this.actionCardOverlayGeometryKey = live.key
@@ -20367,7 +20348,6 @@ export class TuiApp {
     } catch (error) {
       if (this.actionCardOverlayComponent === component) {
         this.actionCardOverlayComponent = undefined
-        this.actionCardOverlayFrame = undefined
         this.actionCardOverlayScreen = undefined
         this.actionCardOverlayGeometryKey = undefined
       }
@@ -20392,7 +20372,6 @@ export class TuiApp {
       this.fullscreen?.resetTextSelection()
     }
     this.actionCardOverlay = undefined
-    this.actionCardOverlayFrame = undefined
     this.actionCardOverlayComponent = undefined
     this.actionCardOverlayScreen = undefined
     this.actionCardOverlayGeometryKey = undefined
@@ -20437,7 +20416,6 @@ export class TuiApp {
     if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
     this.autoResumeOverlayGeometryKey = geometry.key
     const frame = this.createAutoResumeFrame(component)
-    this.autoResumeOverlayFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     const raw = screen.showOverlay(frame, {
@@ -20471,7 +20449,6 @@ export class TuiApp {
     const frame = this.createAutoResumeFrame(component)
     const geometry = this.autoResumeOverlayGeometry()
     this.autoResumeOverlayComponent = component
-    this.autoResumeOverlayFrame = frame
     this.autoResumeOverlayScreen = this.activeScreen
     this.autoResumeOverlayGeometryKey = geometry.key
     let handle: OverlayHandle
@@ -20484,7 +20461,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.autoResumeOverlayComponent !== component) return
             const nextFrame = this.createAutoResumeFrame(component)
-            this.autoResumeOverlayFrame = nextFrame
             this.autoResumeOverlayScreen = this.activeScreen
             const live = this.autoResumeOverlayGeometry()
             this.autoResumeOverlayGeometryKey = live.key
@@ -20495,7 +20471,6 @@ export class TuiApp {
     } catch (error) {
       if (this.autoResumeOverlayComponent === component) {
         this.autoResumeOverlay = undefined
-        this.autoResumeOverlayFrame = undefined
         this.autoResumeOverlayComponent = undefined
         this.autoResumeOverlayScreen = undefined
         this.autoResumeOverlayGeometryKey = undefined
@@ -20521,7 +20496,6 @@ export class TuiApp {
       this.fullscreen?.resetTextSelection()
     }
     this.autoResumeOverlay = undefined
-    this.autoResumeOverlayFrame = undefined
     this.autoResumeOverlayComponent = undefined
     this.autoResumeOverlayScreen = undefined
     this.autoResumeOverlayGeometryKey = undefined
@@ -26475,7 +26449,6 @@ export class TuiApp {
     // committed panel: the remount below checks this identity, and a reentrant
     // open must coalesce instead of stacking a second overlay.
     this.deliveredFilesPanel = panel
-    this.deliveredFilesFrame = frame
     this.deliveredFilesSnapshot = snapshot
     this.deliveredFilesScreen = this.activeScreen
     this.deliveredFilesGeometryKey = this.currentDeliveredFilesGeometryKey()
@@ -26491,7 +26464,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.deliveredFilesPanel !== panel) return
             const next = this.createDeliveredFilesFrame(panel)
-            this.deliveredFilesFrame = next
             this.deliveredFilesScreen = this.activeScreen
             const nextSize = this.deliveredFilesOverlaySize()
             this.deliveredFilesGeometryKey = this.currentDeliveredFilesGeometryKey()
@@ -26507,7 +26479,6 @@ export class TuiApp {
       // (which coalesces on the panel field) would stack a second overlay.
       if (this.deliveredFilesPanel === panel) {
         this.deliveredFilesPanel = undefined
-        this.deliveredFilesFrame = undefined
         this.deliveredFilesSnapshot = undefined
         this.deliveredFilesScreen = undefined
         this.deliveredFilesGeometryKey = undefined
@@ -26545,7 +26516,6 @@ export class TuiApp {
       this.fullscreen?.resetTextSelection()
     }
     this.deliveredFilesOverlay = undefined
-    this.deliveredFilesFrame = undefined
     this.deliveredFilesPanel = undefined
     this.deliveredFilesSnapshot = undefined
     this.deliveredFilesScreen = undefined
@@ -26575,7 +26545,6 @@ export class TuiApp {
       present: () => this.presentQueueManager(),
       retire: () => this.closeQueueManager(),
     }
-    this.queuePresentationObject = presentation
     controller.attach(presentation)
   }
 
@@ -26649,7 +26618,6 @@ export class TuiApp {
     const frame = this.createQueueInspectorFrame(panel)
     const geometry = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
     this.queueInspectorPanel = panel
-    this.queueInspectorFrame = frame
     this.queueInspectorScreen = this.activeScreen
     this.queueInspectorGeometryKey = geometry.key
     let handle: OverlayHandle
@@ -26662,7 +26630,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.queueInspectorPanel !== panel) return
             const next = this.createQueueInspectorFrame(panel)
-            this.queueInspectorFrame = next
             this.queueInspectorScreen = this.activeScreen
             const live = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
             this.queueInspectorGeometryKey = live.key
@@ -26673,7 +26640,6 @@ export class TuiApp {
     } catch (error) {
       if (this.queueInspectorPanel === panel) {
         this.queueInspectorPanel = undefined
-        this.queueInspectorFrame = undefined
         this.queueInspectorScreen = undefined
         this.queueInspectorGeometryKey = undefined
       }
@@ -26695,7 +26661,6 @@ export class TuiApp {
     const overlay = this.queueInspectorOverlay
     const panel = this.queueInspectorPanel
     this.queueInspectorOverlay = undefined
-    this.queueInspectorFrame = undefined
     this.queueInspectorPanel = undefined
     this.queueInspectorScreen = undefined
     this.queueInspectorGeometryKey = undefined
@@ -26717,7 +26682,6 @@ export class TuiApp {
     if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
     this.queueInspectorGeometryKey = geometry.key
     const frame = this.createQueueInspectorFrame(panel)
-    this.queueInspectorFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     const raw = screen.showOverlay(frame, {
@@ -26790,9 +26754,7 @@ export class TuiApp {
     // Publish the lease BEFORE the mount: a focus callback inside the mount may
     // synchronously re-enter this presentation.
     this.queuePanel = panel
-    this.queueFrame = frame
     this.queueScreen = this.activeScreen
-    this.queueGeometryKey = geometry.key
     let handle: OverlayHandle
     try {
       handle = this.showOverlayOnHost(
@@ -26805,10 +26767,8 @@ export class TuiApp {
           remount: (logical) => {
             if (this.queuePanel !== panel) return
             const next = this.createQueueManagerFrame(panel)
-            this.queueFrame = next
             this.queueScreen = this.activeScreen
             const live = queueOverlayGeometry(this.terminal.columns, this.terminal.rows)
-            this.queueGeometryKey = live.key
             this.rebindOverlayRaw(logical, next, { width: live.width, maxHeight: live.maxHeight })
           },
         },
@@ -26816,9 +26776,7 @@ export class TuiApp {
     } catch (error) {
       if (this.queuePanel === panel) {
         this.queuePanel = undefined
-        this.queueFrame = undefined
         this.queueScreen = undefined
-        this.queueGeometryKey = undefined
       }
       panel.dispose()
       throw error
@@ -26852,10 +26810,8 @@ export class TuiApp {
     const overlay = this.queueOverlay
     const panel = this.queuePanel
     this.queueOverlay = undefined
-    this.queueFrame = undefined
     this.queuePanel = undefined
     this.queueScreen = undefined
-    this.queueGeometryKey = undefined
     if (overlay !== undefined) this.overlayRemounts.delete(overlay)
     overlay?.hide()
     panel?.dispose()
@@ -27017,7 +26973,6 @@ export class TuiApp {
     const frame = this.createWorktreeFrame(panel)
     const geometry = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
     this.worktreePanel = panel
-    this.worktreeFrame = frame
     this.worktreeScreen = this.activeScreen
     this.worktreeGeometryKey = geometry.key
     let handle: OverlayHandle
@@ -27030,7 +26985,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.worktreePanel !== panel) return
             const next = this.createWorktreeFrame(panel)
-            this.worktreeFrame = next
             this.worktreeScreen = this.activeScreen
             const live = worktreeOverlayGeometry(this.terminal.columns, this.terminal.rows)
             this.worktreeGeometryKey = live.key
@@ -27041,7 +26995,6 @@ export class TuiApp {
     } catch (error) {
       if (this.worktreePanel === panel) {
         this.worktreePanel = undefined
-        this.worktreeFrame = undefined
         this.worktreeScreen = undefined
         this.worktreeGeometryKey = undefined
       }
@@ -27078,7 +27031,6 @@ export class TuiApp {
     if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
     this.worktreeGeometryKey = geometry.key
     const frame = this.createWorktreeFrame(panel)
-    this.worktreeFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     const raw = screen.showOverlay(frame, {
@@ -27098,7 +27050,6 @@ export class TuiApp {
     const overlay = this.worktreeOverlay
     const panel = this.worktreePanel
     this.worktreeOverlay = undefined
-    this.worktreeFrame = undefined
     this.worktreePanel = undefined
     this.worktreeScreen = undefined
     this.worktreeGeometryKey = undefined
@@ -27191,7 +27142,6 @@ export class TuiApp {
     const frame = this.createTimelineFrame(panel)
     const geometry = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
     this.timelinePanel = panel
-    this.timelineFrame = frame
     this.timelineScreen = this.activeScreen
     this.timelineGeometryKey = geometry.key
     let handle: OverlayHandle
@@ -27204,7 +27154,6 @@ export class TuiApp {
           remount: (logical) => {
             if (this.timelinePanel !== panel) return
             const next = this.createTimelineFrame(panel)
-            this.timelineFrame = next
             this.timelineScreen = this.activeScreen
             const live = timelineOverlayGeometry(this.terminal.columns, this.terminal.rows)
             this.timelineGeometryKey = live.key
@@ -27215,7 +27164,6 @@ export class TuiApp {
     } catch (error) {
       if (this.timelinePanel === panel) {
         this.timelinePanel = undefined
-        this.timelineFrame = undefined
         this.timelineScreen = undefined
         this.timelineGeometryKey = undefined
       }
@@ -27252,7 +27200,6 @@ export class TuiApp {
     if (handle.isHidden() || !this.overlayBroker.isFrontmostVisible(handle)) return
     this.timelineGeometryKey = geometry.key
     const frame = this.createTimelineFrame(panel)
-    this.timelineFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     const raw = screen.showOverlay(frame, {
@@ -27271,7 +27218,6 @@ export class TuiApp {
     const overlay = this.timelineOverlay
     const panel = this.timelinePanel
     this.timelineOverlay = undefined
-    this.timelineFrame = undefined
     this.timelinePanel = undefined
     this.timelineScreen = undefined
     this.timelineGeometryKey = undefined
@@ -27385,7 +27331,6 @@ export class TuiApp {
     this.deliveredFilesGeometryKey = key
     const size = this.deliveredFilesOverlaySize()
     const frame = this.createDeliveredFilesFrame(panel)
-    this.deliveredFilesFrame = frame
     const wasFocused = handle.isFocused()
     const previous = this.overlayBroker.rawOf(handle)
     // TRANSACTION ORDER: mount + rebind the fresh projection FIRST. Neither
@@ -27519,7 +27464,6 @@ export class TuiApp {
       if (this.modelPickerComponent === component) {
         this.modelPickerComponent = undefined
         this.modelPickerOverlay = undefined
-        this.modelPickerFrame = undefined
       }
       component.dispose?.()
       throw error
@@ -27714,7 +27658,6 @@ export class TuiApp {
    *  preserved (plan §9.3/§19.6). */
   private mountModelPickerOverlay(component: Component & RowBudgetAware): void {
     const frame = this.createModelPickerFrame(component)
-    this.modelPickerFrame = frame
     const handle = this.showOverlayOnHost(
       frame,
       { width: 88, maxHeight: 28 },
@@ -27723,7 +27666,6 @@ export class TuiApp {
         remount: (logical) => {
           if (this.modelPickerComponent !== component) return
           const next = this.createModelPickerFrame(component)
-          this.modelPickerFrame = next
           this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
         },
       },
@@ -27760,7 +27702,6 @@ export class TuiApp {
     const overlay = this.modelPickerOverlay
     const component = this.modelPickerComponent
     this.modelPickerOverlay = undefined
-    this.modelPickerFrame = undefined
     this.modelPickerComponent = undefined
     if (overlay !== undefined) this.overlayRemounts.delete(overlay)
     overlay?.hide()
@@ -27803,7 +27744,6 @@ export class TuiApp {
       if (this.presetPickerComponent === component) {
         this.presetPickerComponent = undefined
         this.presetPickerOverlay = undefined
-        this.presetPickerFrame = undefined
       }
       component.dispose?.()
       throw error
@@ -27827,7 +27767,6 @@ export class TuiApp {
       frame.dispose?.()
       return
     }
-    this.presetPickerFrame = frame
     const handle = this.showOverlayOnHost(
       frame,
       { width: 88, maxHeight: 28 },
@@ -27837,9 +27776,6 @@ export class TuiApp {
           if (this.presetPickerComponent !== component) return
           const next = this.createPresetPickerFrame(component)
           this.rebindOverlayRaw(logical, next, { width: 88, maxHeight: 28 })
-          // Rebinding can synchronously run focus/blur callbacks that start a
-          // newer Preset panel; never overwrite the newer frame slot.
-          if (this.presetPickerComponent === component) this.presetPickerFrame = next
         },
       },
     )
@@ -27877,7 +27813,6 @@ export class TuiApp {
     const overlay = this.presetPickerOverlay
     const component = this.presetPickerComponent
     this.presetPickerOverlay = undefined
-    this.presetPickerFrame = undefined
     this.presetPickerComponent = undefined
     if (overlay !== undefined) this.overlayRemounts.delete(overlay)
     overlay?.hide()
